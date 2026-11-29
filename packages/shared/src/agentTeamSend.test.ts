@@ -15,12 +15,15 @@ import {
   implicitAgentTeamTeammateId,
   initialAgentTeamRequest,
   isAgentTeamThread,
+  resolveAgentTeamAssignments,
   resolveTeamSelectionsFromRoleAssignments,
   sanitizeModelSelectionOptions,
 } from "./agentTeamSend.ts";
 
-it("uses the Inspector lane for the Performance Inspector alias", () => {
-  expect(agentTeamTeammateLane(" Performance_Inspector ")).toBe("inspector");
+it("uses exact configured role IDs rather than legacy request aliases to choose a lane", () => {
+  expect(agentTeamTeammateLane("performance-specialist")).toBe("inspector");
+  expect(agentTeamTeammateLane("performance-inspector")).toBe("general");
+  expect(agentTeamTeammateLane("Coder")).toBe("general");
 });
 
 it("resolves implicit roster teammate IDs only for implicit role lanes", () => {
@@ -46,6 +49,41 @@ describe("agent team lead preamble", () => {
     expect(hasAgentTeamLeadPreamble(text)).toBe(expected);
     expect(isAgentTeamThread([{ text }])).toBe(expected);
   });
+});
+
+describe("resolveAgentTeamAssignments", () => {
+  it("keeps each roster separate and preserves distinct options", () => {
+    const instanceId = ProviderInstanceId.make("codex");
+    const primary = { instanceId, model: "same", options: [{ id: "effort", value: "high" }] };
+    const secondary = { instanceId, model: "same", options: [{ id: "effort", value: "low" }] };
+    const roles = [
+      { ...DEFAULT_AGENT_ROLES[0]!, fallbackModelSelection: secondary },
+      { ...DEFAULT_AGENT_ROLES[1]!, fallbackModelSelection: null },
+    ];
+    const assignments = { [roles[1]!.id]: primary };
+    expect(resolveAgentTeamAssignments("team1", roles, assignments)).toEqual(assignments);
+    expect(resolveAgentTeamAssignments("team2", roles, assignments)).toEqual({
+      [roles[0]!.id]: secondary,
+    });
+    expect(resolveAgentTeamAssignments("team1", roles, undefined)).toEqual({});
+    expect(resolveAgentTeamAssignments("team2", [], assignments)).toEqual({});
+  });
+
+  it.each(["__proto__", "constructor"])(
+    "preserves a %s role as an enumerable assignment with options",
+    (id) => {
+      const selection = {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "same",
+        options: [{ id: "effort", value: "low" }],
+      };
+      const roles = [{ ...DEFAULT_AGENT_ROLES[0]!, id, fallbackModelSelection: selection }];
+      const resolved = resolveAgentTeamAssignments("team2", roles, undefined);
+
+      expect(Object.entries(resolved)).toEqual([[id, selection]]);
+      expect(Object.hasOwn(resolved, id)).toBe(true);
+    },
+  );
 });
 
 describe("sanitizeModelSelectionOptions", () => {
@@ -272,12 +310,13 @@ describe("buildAgentTeamLeadPrompt", () => {
     const customPrompt = `${coderOpening}. ${"Review the fixtures. ".repeat(10)}Private tail.`;
     const result = buildAgentTeamLeadPrompt({
       selections: [orchestrator, coder],
-      roleAssignments: { orchestrator, coder, general: coder, auditor: coder },
+      roleAssignments: { orchestrator, coder, general: coder, auditor: coder, constructor: coder },
       roles: [
         { id: "orchestrator", label: "Orchestrator", prompt: "Custom lead brief" },
         { id: "coder", label: "Coder", prompt: customPrompt },
         { id: "general", label: "General", prompt: `${generalOpening}.\nUse local evidence.` },
         { id: "auditor", label: "Auditor", prompt: `${auditorOpening}.\nUse local evidence.` },
+        { id: "constructor", label: "Custom", prompt: "Private glossary instructions." },
       ],
       isFollowUp: false,
       providerFor,
@@ -301,6 +340,8 @@ describe("buildAgentTeamLeadPrompt", () => {
     expect(leadPrompt).not.toContain("Private tail.");
     expect(leadPrompt).not.toContain(customPrompt);
     expect(leadPrompt).toContain('teammateId "auditor"');
+    expect(leadPrompt).toContain('teammateId "constructor"');
+    expect(leadPrompt).not.toContain("Private glossary instructions.");
     expect(leadPrompt).not.toContain("Brief:");
     expect(hasAgentTeamLeadPreamble(leadPrompt)).toBe(true);
   });
@@ -356,7 +397,7 @@ describe("buildAgentTeamLeadPrompt", () => {
       providerFor,
     })!.leadPrompt;
     expect(aliasPrompt).toContain(
-      'role "inspector". Use for: read-only bottleneck evidence. teammateId "performance-inspector".',
+      'role "general". Use for: general support. teammateId "performance-inspector".',
     );
 
     const architectOpening = "Sketch the cobalt boundaries";

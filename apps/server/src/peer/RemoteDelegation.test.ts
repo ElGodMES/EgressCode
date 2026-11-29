@@ -30,8 +30,10 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
@@ -40,13 +42,22 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as Tracer from "effect/Tracer";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as TestClock from "effect/testing/TestClock";
-import type * as SqlClient from "effect/sql/SqlClient";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
 import { McpSchema, McpServer } from "effect/ai";
 
 import * as ServerConfig from "../config.ts";
+import { derive } from "@egresscode/provider-core/server/IdAllocator";
+import {
+  mutateTeamChecklist,
+  readTeamChecklist,
+  readTeamDelegatedTaskContext,
+  teamScratchpadScope,
+} from "../teamScratchpadStore.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { taskPrompt } from "../mcp/delegatedTaskModes.ts";
+import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
@@ -72,6 +83,7 @@ import * as SourceControlRepositoryService from "../sourceControl/SourceControlR
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
+import * as PeerMcpClient from "./PeerMcpClient.ts";
 import { descriptorOf, layerLinkingEnvironment, linkTo, servePeer } from "./PeerLinks.testkit.ts";
 import * as RemoteDelegation from "./RemoteDelegation.ts";
 import * as PeerLinkRequests from "./PeerLinkRequests.ts";
@@ -104,7 +116,8 @@ interface TimelineEntry {
 type ReportRun = Pick<
   OrchestrationV2Run,
   "id" | "ordinal" | "delegatedTaskId" | "manualContinuationOfRunId"
->;
+> &
+  Partial<Pick<OrchestrationV2Run, "status" | "userMessageId">>;
 
 interface BoxThread {
   readonly reportBodyReads: Ref.Ref<number>;
@@ -115,6 +128,7 @@ interface BoxThread {
   readonly holdRefill: Ref.Ref<boolean>;
   readonly beforeTail: Ref.Ref<Effect.Effect<void>>;
   readonly launched: Ref.Ref<ThreadId | null>;
+  readonly launchedIds: Ref.Ref<ReadonlySet<ThreadId>>;
   /** The link session that launched it, as the box stamps it. */
   readonly linkOrigin: Ref.Ref<{ readonly sessionId: string; readonly label: string } | null>;
   /** The parent the launch names, so the thread there can link back to it. */
@@ -183,6 +197,7 @@ const makeBoxThread = Effect.gen(function* () {
     ),
     delegatedFrom: yield* Ref.make<ThreadLaunch.ThreadLaunchInput["delegatedFrom"] | null>(null),
     launchedWith: yield* Ref.make<LaunchedWith | null>(null),
+    launchedIds: yield* Ref.make<ReadonlySet<ThreadId>>(new Set()),
     message: yield* Ref.make<string | null>(null),
     status: yield* Ref.make<OrchestrationV2Run["status"]>("running"),
     reply: yield* Ref.make<string | null>("Working…"),
@@ -247,8 +262,8 @@ const boxProjects: ReadonlyArray<Project> = [
   },
 ];
 
-const serveBox = (thread: BoxThread) => {
-  return servePeer(box, boxToolkitLayer(thread));
+const serveBox = (thread: BoxThread, beforeProjectCheck = Effect.void) => {
+  return servePeer(box, boxToolkitLayer(thread, beforeProjectCheck));
 };
 
 const boxRunId = RunId.make("run:box");
@@ -256,7 +271,7 @@ const boxLaterRunId = RunId.make("run:box-later");
 const boxQueuedRunId = RunId.make("run:box-queued");
 const continuationOf = (runId: RunId) => RunId.make(`${runId}:restarted`);
 
-const boxToolkitLayer = (thread: BoxThread) => {
+const boxToolkitLayer = (thread: BoxThread, beforeProjectCheck: Effect.Effect<void>) => {
   const runId = boxRunId;
   const interrupts = new Set<string>();
   const shellOf = (threadId: ThreadId) =>
@@ -296,7 +311,12 @@ const boxToolkitLayer = (thread: BoxThread) => {
             runs: runless
               ? []
               : history.length === 0
-                ? [runOf(status)]
+                ? [
+                    {
+                      ...runOf(status),
+                      userMessageId: MessageId.make(threadId),
+                    },
+                  ]
                 : history.map((row) => ({
                     ...runOf(row.id === runId ? status : "completed"),
                     ...row,
@@ -607,6 +627,9 @@ const boxToolkitLayer = (thread: BoxThread) => {
       Ref.get(thread.runless).pipe(
         Effect.flatMap((runless) =>
           Ref.set(thread.launched, input.threadId!).pipe(
+            Effect.andThen(
+              Ref.update(thread.launchedIds, (ids) => new Set(ids).add(input.threadId!)),
+            ),
             Effect.andThen(Ref.set(thread.linkOrigin, input.linkOrigin ?? null)),
             Effect.andThen(Ref.set(thread.delegatedFrom, input.delegatedFrom ?? null)),
             Effect.andThen(Ref.set(thread.message, input.initialMessage?.text ?? null)),
@@ -680,7 +703,9 @@ const boxToolkitLayer = (thread: BoxThread) => {
     Layer.provide(
       Layer.mock(ProjectService.ProjectService)({
         getById: (id) =>
-          Effect.succeed(Option.fromNullishOr(boxProjects.find((project) => project.id === id))),
+          beforeProjectCheck.pipe(
+            Effect.as(Option.fromNullishOr(boxProjects.find((project) => project.id === id))),
+          ),
         // More than a page, so finding the project with this repository pages.
         listPage: ({ cursor, limit }) =>
           Effect.succeed({
@@ -750,6 +775,8 @@ const makeLaptop = (
   /** Runs as each follow attempt here starts, on its follower's fiber. */
   beforeFollow: Effect.Effect<void, Orchestrator.OrchestratorV2Error> = Effect.void,
   options?: {
+    readonly providers?: ReadonlyArray<ServerProvider>;
+    readonly beforeResolveProject?: Effect.Effect<void>;
     readonly onDelegate?: (
       input: Parameters<RemoteDelegation.RemoteDelegation["Service"]["delegate"]>[1],
     ) => Effect.Effect<void>;
@@ -797,10 +824,14 @@ const makeLaptop = (
         Layer.mock(ProjectService.ProjectService)({
           // A cold enrichment cache: the project itself reports no identity yet.
           getById: () =>
-            Effect.succeedSome({
-              workspaceRoot: "/home/me/app",
-              repositoryIdentity: null,
-            } as never),
+            (options?.beforeResolveProject ?? Effect.void).pipe(
+              Effect.andThen(
+                Effect.succeedSome({
+                  workspaceRoot: "/home/me/app",
+                  repositoryIdentity: null,
+                } as never),
+              ),
+            ),
         }),
       ),
       Layer.provide(
@@ -823,12 +854,17 @@ const makeLaptop = (
               const service = yield* RemoteDelegation.RemoteDelegation;
               return {
                 ...service,
-                delegate: (scope, input) =>
-                  options.onDelegate!(input).pipe(Effect.andThen(service.delegate(scope, input))),
+                delegate: (scope, input, ...original) =>
+                  options.onDelegate!(input).pipe(
+                    Effect.andThen(service.delegate(scope, input, ...original)),
+                  ),
               };
             }),
           ).pipe(Layer.provideMerge(baseRemoteLayer));
-    const layerHere = McpHttpServer.layerOrchestratorToolkit.pipe(
+    const layerHere = Layer.merge(
+      McpHttpServer.layerOrchestratorToolkit,
+      OrchestratorMcpService.layer,
+    ).pipe(
       Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
       Layer.provideMerge(remoteLayer),
       Layer.provide(Layer.succeedContext(linking)),
@@ -837,12 +873,19 @@ const makeLaptop = (
       Layer.provideMerge(layerThreads),
       Layer.provide(
         Layer.mock(ProviderRegistry.ProviderRegistry)({
-          getProviders: Effect.succeed([]),
+          getProviders: Effect.succeed(options?.providers ?? []),
         }),
       ),
-      Layer.provide(Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({})),
+      Layer.provide(
+        Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+          list: () =>
+            Effect.succeed(options?.providers?.map((provider) => provider.instanceId) ?? []),
+        }),
+      ),
       Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
-      Layer.provide(Layer.mock(ProjectService.ProjectService)({})),
+      Layer.provide(
+        Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+      ),
       Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
       Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
       Layer.provide(Layer.mock(ThreadLaunch.ThreadLaunchService)({})),
@@ -1041,6 +1084,25 @@ const taskResult = (laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>, ta
       ),
     );
 
+const captureLaunchCalls = (nativeFetch: typeof globalThis.fetch) => {
+  const calls: string[] = [];
+  const fetch: typeof globalThis.fetch = (input, init) => {
+    const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : null;
+    if (body?.startsWith("{")) {
+      const rpc = JSON.parse(body);
+      const name = rpc.params?.name;
+      if (
+        rpc.method === "tools/call" &&
+        (name === "ec_thread_launch" || name === "ec_thread_launch_lookup")
+      ) {
+        calls.push(name);
+      }
+    }
+    return nativeFetch(input, init);
+  };
+  return { calls, fetch };
+};
+
 const captureThreadReads = (nativeFetch: typeof globalThis.fetch, legacy = false) => {
   const reads: Array<OrchestratorMcpThreadReadInput> = [];
   const responses = new Map<OrchestratorMcpThreadReadInput, OrchestratorMcpThreadReadResult>();
@@ -1101,6 +1163,1556 @@ const captureThreadReads = (nativeFetch: typeof globalThis.fetch, legacy = false
   };
   return { reads, fetch, expectRefills };
 };
+
+const setAcceptedSlot = (
+  a: Effect.Success<ReturnType<typeof makeLaptop>>,
+  slot: "team1" | null,
+  ordinal: number,
+) =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const id = MessageId.make("message:seed-user:laptop-parent");
+
+    yield* a.sink.write({
+      events: [
+        {
+          id: EventId.make("accepted-slot-" + ordinal),
+          type: "message.updated",
+          threadId: parentThreadId,
+          runId: parentRunId,
+          occurredAt: now,
+          payload: {
+            id,
+            threadId: parentThreadId,
+            runId: parentRunId,
+            nodeId: parentRootNode,
+            role: "user",
+            text: "Initial task.",
+            createdBy: "user",
+            creationSource: "web",
+            attachments: [],
+            streaming: false,
+            createdAt: now,
+            updatedAt: now,
+            acceptedTeamSteer: {
+              slot,
+              messageId: MessageId.make("accepted-" + ordinal),
+              ordinal,
+            },
+          },
+        },
+      ],
+    });
+  });
+
+it.effect(
+  "linked peer acceptance keeps the winning private brief across two simultaneous reservations",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const peer = yield* serveBox(thread);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const linking = yield* layerLinkingEnvironment(
+          laptop,
+          undefined,
+          Layer.succeedContext(database),
+        ).pipe(Layer.build);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const request = {
+          task: "Audit the release.",
+          target: { environmentId: box.environmentId },
+          clientRequestId: "competing-senders",
+        };
+        const caller = yield* McpInvocationContext.requireThreadScope(parentScope, "delegate_task");
+        const commandId = RemoteDelegation.remoteDelegationCommandId(
+          parentScope.requestNamespace,
+          request.clientRequestId,
+        );
+        const makeSender = Effect.gen(function* () {
+          const ready = yield* Deferred.make<void>();
+          const proceed = yield* Deferred.make<void>();
+          const sender = yield* makeLaptop(database, offers, linking, Effect.void, {
+            beforeResolveProject: Deferred.succeed(ready, undefined).pipe(
+              Effect.andThen(Deferred.await(proceed)),
+            ),
+          });
+          return { ready, proceed, sender };
+        });
+        const first = yield* makeSender;
+        const second = yield* makeSender;
+        yield* linkTo(first.sender.links, peer, "full-access");
+        yield* seedParent(first.sender);
+        const accepted = yield* Deferred.make<void>();
+        const launchCount = yield* Ref.make(0);
+        yield* Ref.set(
+          thread.afterLaunch,
+          Ref.update(launchCount, (count) => count + 1).pipe(
+            Effect.andThen(Deferred.succeed(accepted, undefined)),
+            Effect.andThen(Effect.never),
+          ),
+        );
+        const dispatch = (sender: typeof first, teammateId: string) =>
+          sender.sender.remote.delegate(
+            caller,
+            {
+              ...request,
+              teammateId,
+              configuredRoleBrief: "Private instructions for " + teammateId,
+            },
+            request,
+          );
+        const winner = yield* dispatch(first, "first").pipe(Effect.forkScoped);
+        const loser = yield* dispatch(second, "second").pipe(Effect.forkScoped);
+        yield* Deferred.await(first.ready);
+        yield* Deferred.await(second.ready);
+        yield* Deferred.succeed(first.proceed, undefined);
+        yield* Deferred.await(accepted);
+        yield* Fiber.interrupt(winner);
+        const sql = Context.get(database, SqlClient.SqlClient);
+        const proof = yield* sql`SELECT json_extract(value, '$.brief.teammateId') AS teammateId,
+        json_extract(value, '$.brief.configuredRoleBrief') AS configuredRoleBrief,
+        json_extract(value, '$.publicTask') AS publicTask,
+        json_extract(value, '$.launch.message') AS message FROM remote_delegation_admissions WHERE id = ${commandId}`;
+        const message = yield* Ref.get(thread.message);
+        expect(message).toBe(
+          taskPrompt({
+            ...request,
+            teammateId: "first",
+            configuredRoleBrief: "Private instructions for first",
+          }),
+        );
+        expect(proof).toEqual([
+          {
+            teammateId: "first",
+            configuredRoleBrief: "Private instructions for first",
+            publicTask: request.task,
+            message,
+          },
+        ]);
+        yield* Deferred.succeed(second.proceed, undefined);
+        const recorded = yield* Fiber.join(loser);
+        const restarted = yield* makeLaptop(database, offers, linking);
+        const replay = yield* restarted.remote.delegate(caller, request, request);
+        expect(replay.taskId).toBe(recorded.taskId);
+        expect(
+          yield* sql`SELECT json_extract(value, '$.recorded') AS recorded,
+        json_extract(value, '$.brief.teammateId') AS teammateId,
+        json_extract(value, '$.brief.configuredRoleBrief') AS configuredRoleBrief
+        FROM remote_delegation_admissions WHERE id = ${commandId}`,
+        ).toEqual([
+          {
+            recorded: 1,
+            teammateId: "first",
+            configuredRoleBrief: "Private instructions for first",
+          },
+        ]);
+        expect(
+          (yield* restarted.projections.getThreadRecords(parentThreadId, ["subagents"])).subagents,
+        ).toMatchObject([{ id: replay.taskId, prompt: request.task }]);
+        expect(yield* Ref.get(launchCount)).toBe(1);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each(["fresh dispatch", "restart with an older admission"] as const)(
+  "linked peer acceptance only records the public prompt after %s",
+  (scenario) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const peer = yield* serveBox(thread);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const linking = yield* layerLinkingEnvironment(
+          laptop,
+          undefined,
+          Layer.succeedContext(database),
+        ).pipe(Layer.build);
+        const sender = yield* makeLaptop(database, offers, linking);
+        yield* linkTo(sender.links, peer, "full-access");
+        yield* seedParent(sender);
+        const request = {
+          task: "Audit the exact release notes.\n\nKeep the examples.",
+          target: { environmentId: box.environmentId },
+          clientRequestId: "public-task-text",
+        };
+        const childInput = {
+          ...request,
+          teammateId: "coder",
+          configuredRoleBrief: "Private release audit instructions.",
+        };
+        const caller = yield* McpInvocationContext.requireThreadScope(parentScope, "delegate_task");
+        const launch = sender.remote.delegate(caller, childInput, request);
+        let recorder = sender;
+        if (scenario === "restart with an older admission") {
+          const accepted = yield* Deferred.make<void>();
+          yield* Ref.set(
+            thread.afterLaunch,
+            Deferred.succeed(accepted, undefined).pipe(Effect.andThen(Effect.never)),
+          );
+          const pending = yield* launch.pipe(Effect.forkScoped);
+          yield* Deferred.await(accepted);
+          yield* Fiber.interrupt(pending);
+          const commandId = RemoteDelegation.remoteDelegationCommandId(
+            parentScope.requestNamespace,
+            request.clientRequestId,
+          );
+          const sql = Context.get(database, SqlClient.SqlClient);
+          yield* sql`UPDATE remote_delegation_admissions
+            SET value = CAST(json_remove(CAST(value AS TEXT), '$.publicTask') AS BLOB)
+            WHERE id = ${commandId}`;
+          recorder = yield* makeLaptop(database, offers, linking);
+        }
+        const dispatch =
+          recorder === sender ? launch : recorder.remote.delegate(caller, request, request);
+        const { taskId } = yield* dispatch;
+        const message = yield* Ref.get(thread.message);
+        expect(message).toBe(taskPrompt(childInput));
+        expect(message).toContain(childInput.configuredRoleBrief);
+        expect(
+          (yield* recorder.projections.getThreadRecords(parentThreadId, ["subagents"])).subagents,
+        ).toMatchObject([{ id: taskId, prompt: request.task }]);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each(["model_unavailable", "invalid_request", "capability_denied"] as const)(
+  "linked peer acceptance allows a corrected same-key launch after a definitive %s refusal",
+  (code) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const peer = yield* serveBox(thread);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const { calls, fetch } = captureLaunchCalls(yield* FetchHttpClient.Fetch);
+        const sender = yield* makeLaptop(database, offers).pipe(
+          Effect.provideService(FetchHttpClient.Fetch, fetch),
+        );
+        const launchCount = yield* Ref.make(0);
+        yield* Ref.set(
+          thread.afterLaunch,
+          Ref.update(launchCount, (count) => count + 1),
+        );
+        yield* linkTo(
+          sender.links,
+          peer,
+          code === "capability_denied" ? "read-only" : "full-access",
+        );
+        yield* seedParent(sender);
+        const request = {
+          task: "Check the release.",
+          clientRequestId: "correct-rejected-launch",
+          recordToScratchpad: { heading: "Release audit" },
+          target: {
+            environmentId: box.environmentId,
+            projectId: code === "invalid_request" ? ProjectId.make("missing-project") : boxProject,
+            providerInstanceId: boxClaude.instanceId,
+            model: code === "model_unavailable" ? "removed-model" : boxClaude.models[0]!.slug,
+          },
+        };
+        const scope = yield* teamScratchpadScope(parentThreadId);
+        const commandId = RemoteDelegation.remoteDelegationCommandId(
+          parentScope.requestNamespace,
+          request.clientRequestId,
+        );
+        const taskId = derive.delegatedTaskNode({ commandId });
+        const rejected = yield* sender.call("delegate_task", request);
+        expect(rejected.isError).toBe(true);
+        expect(JSON.stringify(rejected.content)).toContain(code);
+        expect(calls).toEqual(["ec_thread_launch"]);
+        expect(yield* Ref.get(launchCount)).toBe(0);
+        expect(yield* readTeamDelegatedTaskContext(scope, taskId)).toBeUndefined();
+        if (code === "capability_denied") yield* linkTo(sender.links, peer, "full-access");
+        const corrected = {
+          ...request,
+          target: { ...request.target, projectId: boxProject, model: boxClaude.models[0]!.slug },
+        };
+        const accepted = yield* sender.call("delegate_task", corrected);
+        expect(accepted.structuredContent, JSON.stringify(accepted.content)).toMatchObject({
+          taskId,
+        });
+        expect(calls).toEqual(["ec_thread_launch", "ec_thread_launch"]);
+        expect(yield* Ref.get(launchCount)).toBe(1);
+        expect((yield* sender.call("delegate_task", corrected)).structuredContent).toMatchObject({
+          taskId,
+        });
+        expect(calls).toEqual(["ec_thread_launch", "ec_thread_launch"]);
+        expect(yield* Ref.get(launchCount)).toBe(1);
+        expect(yield* readTeamDelegatedTaskContext(scope, taskId)).toMatchObject({
+          taskId,
+          recordToScratchpad: request.recordToScratchpad,
+        });
+        expect(
+          (yield* sender.projections.getThreadRecords(parentThreadId, ["subagents"])).subagents,
+        ).toHaveLength(1);
+      }),
+    ).pipe(
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "ec-rejected-linked-registration-" }).pipe(
+          Layer.provideMerge(Layer.merge(NodeHttpServer.layerTest, NodeServices.layer)),
+        ),
+      ),
+    ),
+);
+
+it.effect.each(["admission delete", "registration removal"] as const)(
+  "linked peer acceptance resumes a confirmed refusal after failed %s",
+  (failure) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const checking = yield* Deferred.make<void>();
+        const refuse = yield* Deferred.make<void>();
+        const thread = yield* makeBoxThread;
+        const peer = yield* serveBox(
+          thread,
+          Deferred.succeed(checking, undefined).pipe(Effect.andThen(Deferred.await(refuse))),
+        );
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const sql = Context.get(database, SqlClient.SqlClient);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const { calls, fetch } = captureLaunchCalls(yield* FetchHttpClient.Fetch);
+        const linking = yield* layerLinkingEnvironment(
+          laptop,
+          undefined,
+          Layer.succeedContext(database),
+        ).pipe(Layer.build, Effect.provideService(FetchHttpClient.Fetch, fetch));
+        const sender = yield* makeLaptop(database, offers, linking);
+        yield* linkTo(sender.links, peer, "full-access");
+        yield* seedParent(sender);
+        const team = yield* teamScratchpadScope(parentThreadId);
+        const checklist = yield* mutateTeamChecklist(team, {
+          action: "add_item",
+          text: "Run smoke checks.",
+        });
+        const checklistItemId = checklist.items[0]!.id;
+        const request = {
+          task: "Run smoke checks.",
+          clientRequestId: "recover-refused-launch",
+          recordToScratchpad: { heading: "Rejected audit" },
+          target: {
+            environmentId: box.environmentId,
+            projectId: ProjectId.make("missing-project"),
+          },
+        };
+        const commandId = RemoteDelegation.remoteDelegationCommandId(
+          parentScope.requestNamespace,
+          request.clientRequestId,
+        );
+        const taskId = derive.delegatedTaskNode({ commandId });
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const registrationPath = path.join(team.dir, "delegated-tasks.json");
+        const pending = yield* sender
+          .call("delegate_task", { ...request, checklistItemId })
+          .pipe(Effect.forkScoped);
+        yield* Effect.raceFirst(
+          Deferred.await(checking),
+          Fiber.join(pending).pipe(
+            Effect.map((reply) => expect.unreachable(JSON.stringify(reply.content))),
+          ),
+        );
+        const intent = yield* fs.readFileString(registrationPath);
+        expect((yield* readTeamChecklist(team)).items).toMatchObject([
+          { id: checklistItemId, status: "in_progress", claim: commandId },
+        ]);
+        const reservation = sql<{
+          attemptId: string;
+        }>`SELECT json_extract(value, '$.attemptId') AS attemptId
+          FROM remote_delegation_admissions WHERE id = ${commandId}`;
+        const original = yield* reservation;
+        expect(original).toHaveLength(1);
+        if (failure === "admission delete") {
+          yield* sql`CREATE TRIGGER fail_admission_delete BEFORE DELETE ON remote_delegation_admissions
+            BEGIN SELECT RAISE(ABORT, 'injected admission delete failure'); END`;
+        } else {
+          // The actual team store rejects malformed history instead of silently rewriting it.
+          yield* fs.writeFileString(registrationPath, "invalid JSON");
+        }
+        yield* Deferred.succeed(refuse, undefined);
+        const response = yield* Fiber.join(pending);
+        expect(response.isError).toBe(true);
+        expect(JSON.stringify(response.content)).toContain("invalid_request");
+        expect(calls).toEqual(["ec_thread_launch"]);
+        expect(yield* reservation).toEqual(original);
+        if (failure === "admission delete") {
+          expect(yield* readTeamDelegatedTaskContext(team, taskId)).toBeUndefined();
+          yield* sql`DROP TRIGGER fail_admission_delete`;
+        }
+
+        const restarted = yield* makeLaptop(database, offers, linking);
+        const corrected = {
+          ...request,
+          recordToScratchpad: { heading: "Corrected audit" },
+          target: { ...request.target, projectId: boxProject },
+        };
+        if (failure === "registration removal") {
+          const blocked = yield* restarted.call("delegate_task", corrected);
+          expect(blocked.isError).toBe(true);
+          expect(yield* reservation).toEqual(original);
+          expect(calls).toEqual(["ec_thread_launch"]);
+          expect((yield* readTeamChecklist(team)).items).toMatchObject([
+            { id: checklistItemId, status: "in_progress", claim: commandId },
+          ]);
+          yield* fs.writeFileString(registrationPath, intent);
+        }
+        const accepted = yield* restarted.call("delegate_task", corrected);
+        expect(accepted.structuredContent, JSON.stringify(accepted.content)).toMatchObject({
+          taskId,
+        });
+        expect(yield* reservation).not.toEqual(original);
+        expect((yield* readTeamChecklist(team)).items).toMatchObject([
+          { id: checklistItemId, status: "pending" },
+        ]);
+        expect((yield* restarted.call("delegate_task", corrected)).structuredContent).toMatchObject(
+          {
+            taskId,
+          },
+        );
+        expect(calls).toEqual(["ec_thread_launch", "ec_thread_launch"]);
+        expect([...(yield* Ref.get(thread.launchedIds))]).toHaveLength(1);
+        expect(yield* readTeamDelegatedTaskContext(team, taskId)).toMatchObject({
+          taskId,
+          recordToScratchpad: corrected.recordToScratchpad,
+        });
+      }),
+    ).pipe(
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "ec-refusal-cleanup-recovery-" }).pipe(
+          Layer.provideMerge(Layer.merge(NodeHttpServer.layerTest, NodeServices.layer)),
+        ),
+      ),
+    ),
+);
+
+it.effect.each(["completed", "interrupt requested"] as const)(
+  "linked peer acceptance preserves admission and registration after a definitive refusal when the parent is %s",
+  (parentState) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const checking = yield* Deferred.make<void>();
+        const refuse = yield* Deferred.make<void>();
+        const thread = yield* makeBoxThread;
+        const peer = yield* serveBox(
+          thread,
+          Deferred.succeed(checking, undefined).pipe(Effect.andThen(Deferred.await(refuse))),
+        );
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const { calls, fetch } = captureLaunchCalls(yield* FetchHttpClient.Fetch);
+        const linking = yield* layerLinkingEnvironment(
+          laptop,
+          undefined,
+          Layer.succeedContext(database),
+        ).pipe(Layer.build, Effect.provideService(FetchHttpClient.Fetch, fetch));
+        const sender = yield* makeLaptop(database, offers, linking);
+        yield* linkTo(sender.links, peer, "full-access");
+        yield* seedParent(sender);
+        const request = {
+          task: "Audit the release.",
+          clientRequestId: "refused-after-parent-stops",
+          recordToScratchpad: { heading: "Release audit" },
+          target: {
+            environmentId: box.environmentId,
+            projectId: ProjectId.make("missing-project"),
+          },
+        };
+        const scope = yield* teamScratchpadScope(parentThreadId);
+        const commandId = RemoteDelegation.remoteDelegationCommandId(
+          parentScope.requestNamespace,
+          request.clientRequestId,
+        );
+        const taskId = derive.delegatedTaskNode({ commandId });
+        const pending = yield* sender.call("delegate_task", request).pipe(Effect.forkScoped);
+        yield* Deferred.await(checking);
+        expect(calls).toEqual(["ec_thread_launch"]);
+        const sql = Context.get(database, SqlClient.SqlClient);
+        const reservation = sql`SELECT json_extract(value, '$.attemptId') AS attemptId
+          FROM remote_delegation_admissions WHERE id = ${commandId}`;
+        const before = yield* reservation;
+        expect(before).toHaveLength(1);
+        const registration = yield* readTeamDelegatedTaskContext(scope, taskId);
+        expect(registration).toMatchObject({
+          taskId,
+          recordToScratchpad: request.recordToScratchpad,
+        });
+
+        const now = yield* DateTime.now;
+        const run = (yield* sender.projections.getRun(parentThreadId, parentRunId))!;
+        const event = {
+          id: EventId.make("parent-stopped-before-refusal"),
+          threadId: parentThreadId,
+          runId: parentRunId,
+          occurredAt: now,
+        };
+        yield* sender.sink.write({
+          events: [
+            parentState === "completed"
+              ? {
+                  ...event,
+                  type: "run.updated",
+                  payload: { ...run, status: "completed", completedAt: now },
+                }
+              : {
+                  ...event,
+                  type: "turn-item.updated",
+                  payload: {
+                    id: TurnItemId.make("interrupt-before-refusal"),
+                    threadId: parentThreadId,
+                    runId: parentRunId,
+                    nodeId: parentRootNode,
+                    providerThreadId: run.providerThreadId,
+                    providerTurnId: null,
+                    nativeItemRef: null,
+                    parentItemId: null,
+                    ordinal: 1,
+                    status: "completed",
+                    title: "Interrupt requested",
+                    startedAt: now,
+                    completedAt: now,
+                    updatedAt: now,
+                    type: "run_interrupt_request",
+                    message: "Stop",
+                  },
+                },
+          ],
+        });
+        if (parentState === "interrupt requested") {
+          expect(
+            yield* sender.projections.hasRunInterruptRequest(parentThreadId, parentRunId),
+          ).toBe(true);
+        }
+        yield* Deferred.succeed(refuse, undefined);
+        const refused = yield* Fiber.join(pending);
+        expect(refused.isError).toBe(true);
+        expect(JSON.stringify(refused.content)).toContain("invalid_request");
+        expect(yield* reservation).toEqual(before);
+        expect(yield* readTeamDelegatedTaskContext(scope, taskId)).toEqual(registration);
+
+        const replay = yield* sender.call("delegate_task", request);
+        expect(replay.isError).toBe(true);
+        expect(calls).toEqual(["ec_thread_launch", "ec_thread_launch_lookup"]);
+        expect(yield* reservation).toEqual(before);
+        expect(yield* readTeamDelegatedTaskContext(scope, taskId)).toEqual(registration);
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+      }),
+    ).pipe(
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "ec-late-linked-refusal-" }).pipe(
+          Layer.provideMerge(Layer.merge(NodeHttpServer.layerTest, NodeServices.layer)),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "linked peer acceptance keeps a superseding reservation when a stale rejection arrives",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const checking = yield* Deferred.make<void>();
+        const proceed = yield* Deferred.make<void>();
+        const thread = yield* makeBoxThread;
+        const peer = yield* serveBox(
+          thread,
+          Deferred.succeed(checking, undefined).pipe(Effect.andThen(Deferred.await(proceed))),
+        );
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const linking = yield* layerLinkingEnvironment(
+          laptop,
+          undefined,
+          Layer.succeedContext(database),
+        ).pipe(Layer.build);
+        const sender = yield* makeLaptop(database, offers, linking);
+        yield* linkTo(sender.links, peer, "full-access");
+        yield* seedParent(sender);
+        const request = {
+          task: "Audit the release.",
+          clientRequestId: "stale-project-rejection",
+          target: {
+            environmentId: box.environmentId,
+            projectId: ProjectId.make("missing-project"),
+            providerInstanceId: boxClaude.instanceId,
+            model: boxClaude.models[0]!.slug,
+          },
+        };
+        const caller = yield* McpInvocationContext.requireThreadScope(parentScope, "delegate_task");
+        const pending = yield* sender.remote
+          .delegate(caller, request)
+          .pipe(Effect.flip, Effect.forkScoped);
+        yield* Deferred.await(checking);
+        const commandId = RemoteDelegation.remoteDelegationCommandId(
+          parentScope.requestNamespace,
+          request.clientRequestId,
+        );
+        const sql = Context.get(database, SqlClient.SqlClient);
+        yield* sql`UPDATE remote_delegation_admissions SET value = CAST(json_set(value, '$.attemptId', 'new-attempt') AS BLOB) WHERE id = ${commandId}`;
+        yield* Deferred.succeed(proceed, undefined);
+        expect((yield* Fiber.join(pending)).message).toContain("admission has changed");
+        expect(
+          yield* sql`SELECT json_extract(value, '$.attemptId') AS attempt FROM remote_delegation_admissions WHERE id = ${commandId}`,
+        ).toEqual([{ attempt: "new-attempt" }]);
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("linked peer acceptance rejects a fresh launch when Single Agent wins admission", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const ready = yield* Deferred.make<void>();
+      const proceed = yield* Deferred.make<void>();
+      const a = yield* makeLaptop(database, offers, undefined, Effect.void, {
+        providers: [boxClaude],
+        beforeResolveProject: Deferred.succeed(ready, undefined).pipe(
+          Effect.andThen(Deferred.await(proceed)),
+        ),
+      });
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedParent(a);
+      const now = yield* DateTime.now;
+      yield* a.settings.updateSettings({
+        providerInstances: { [boxClaude.instanceId]: { driver: boxClaude.driver, enabled: true } },
+      });
+      const selection = { instanceId: boxClaude.instanceId, model: boxClaude.models[0]!.slug };
+      yield* a.orchestrator.dispatch({
+        type: "thread.metadata.update",
+        threadId: parentThreadId,
+        commandId: CommandId.make("set-team"),
+        agentRoleAssignments: { coder: selection },
+      });
+      yield* setAcceptedSlot(a, "team1", 1);
+      const request = {
+        task: "Run the suite.",
+        teammateId: "coder",
+        target: {
+          environmentId: box.environmentId,
+          providerInstanceId: instanceId,
+          model: "gpt-5.4",
+        },
+        clientRequestId: "linked-admission-race",
+      };
+      const pending = yield* a.call("delegate_task", request).pipe(Effect.forkScoped);
+      yield* Effect.raceFirst(
+        Deferred.await(ready),
+        Fiber.join(pending).pipe(
+          Effect.flatMap((result) =>
+            Effect.die(
+              new Error(
+                "Linked call returned before project resolution: " + JSON.stringify(result.content),
+              ),
+            ),
+          ),
+        ),
+      );
+      yield* setAcceptedSlot(a, null, 2);
+      yield* Deferred.succeed(proceed, undefined);
+      const refused = yield* Fiber.join(pending);
+      expect(refused.isError).toBe(true);
+      expect(JSON.stringify(refused.content)).toContain("parent_not_active");
+      expect(yield* Ref.get(thread.launched)).toBeNull();
+      expect((yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents).toHaveLength(0);
+      yield* setAcceptedSlot(a, "team1", 3);
+      const accepted = yield* a.call("delegate_task", request);
+      expect(accepted.isError, JSON.stringify(accepted.content)).toBe(false);
+      const [task] = (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents;
+      expect(task).toMatchObject({ teamSlot: "team1", modelSelection: selection });
+      yield* setAcceptedSlot(a, null, 4);
+      const retried = yield* a.call("delegate_task", request);
+      expect(retried.structuredContent).toMatchObject({
+        taskId: task!.id,
+        remoteChild: { threadId: task!.remoteChild!.threadId },
+      });
+      const single = yield* a.call("delegate_task", {
+        ...request,
+        clientRequestId: "new-in-single",
+      });
+      expect(JSON.stringify(single.content)).toContain("capability_denied");
+      expect((yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents).toHaveLength(1);
+      const parentRun = (yield* a.projections.getRun(parentThreadId, parentRunId))!;
+      yield* a.sink.write({
+        events: [
+          {
+            id: EventId.make("completed-parent"),
+            type: "run.updated",
+            threadId: parentThreadId,
+            runId: parentRunId,
+            occurredAt: now,
+            payload: { ...parentRun, status: "completed", completedAt: now },
+          },
+        ],
+      });
+      const afterCompletion = yield* a.call("delegate_task", request);
+      expect(afterCompletion.structuredContent).toMatchObject({ taskId: task!.id });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each([
+  "Single Agent",
+  "completed parent",
+  "a local receipt write failure during recovery",
+  "revoked link",
+  "disconnected link",
+  "re-paired link",
+  "admission without grant",
+  "revocation after concurrent recovery",
+  "legacy admission",
+] as const)(
+  "linked peer acceptance replays the admitted launch after losing its response and restarting with %s",
+  (state) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const linking = yield* layerLinkingEnvironment(
+          laptop,
+          undefined,
+          Layer.succeedContext(database),
+        ).pipe(Layer.build);
+        const launched = yield* Deferred.make<void>();
+        const request = {
+          task: "Run the original suite.",
+          clientRequestId: "lost-response",
+          teammateId: "coder",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: instanceId,
+            model: "gpt-5.4",
+          },
+        };
+        const original = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const before = yield* makeLaptop(database, offers, linking, Effect.void, {
+              providers: [boxClaude],
+            });
+            yield* seedParent(before);
+            yield* linkTo(before.links, b, "full-access");
+            yield* before.settings.updateSettings({
+              providerInstances: {
+                [boxClaude.instanceId]: { driver: boxClaude.driver, enabled: true },
+              },
+            });
+            yield* before.orchestrator.dispatch({
+              type: "thread.metadata.update",
+              threadId: parentThreadId,
+              commandId: CommandId.make("original-roster"),
+              agentRoleAssignments: {
+                coder: { instanceId: boxClaude.instanceId, model: boxClaude.models[0]!.slug },
+              },
+            });
+            yield* setAcceptedSlot(before, "team1", 1);
+            yield* Ref.set(
+              thread.afterLaunch,
+              Deferred.succeed(launched, undefined).pipe(Effect.andThen(Effect.never)),
+            );
+            const pending = yield* before.call("delegate_task", request).pipe(Effect.forkScoped);
+            yield* Deferred.await(launched);
+            yield* Fiber.interrupt(pending);
+            expect(
+              (yield* before.projections.getThreadRecords(parentThreadId, ["subagents"])).subagents,
+            ).toHaveLength(0);
+            return {
+              id: yield* Ref.get(thread.launched),
+              prompt: yield* Ref.get(thread.message),
+              selection: (yield* Ref.get(thread.launchedWith))?.modelSelection,
+            };
+          }),
+        );
+        const retryLaunches = yield* Ref.make(0);
+        yield* Ref.set(
+          thread.afterLaunch,
+          Ref.update(retryLaunches, (n) => n + 1),
+        );
+        const after = yield* makeLaptop(database, offers, linking);
+        yield* setAcceptedSlot(after, null, 2);
+        if (state !== "Single Agent") {
+          const now = yield* DateTime.now;
+          const run = (yield* after.projections.getRun(parentThreadId, parentRunId))!;
+          yield* after.sink.write({
+            events: [
+              {
+                id: EventId.make("completed-before-recovery"),
+                type: "run.updated",
+                threadId: parentThreadId,
+                runId: parentRunId,
+                occurredAt: now,
+                payload: { ...run, status: "completed", completedAt: now },
+              },
+            ],
+          });
+        }
+        const changed = yield* after.call("delegate_task", {
+          ...request,
+          task: "A different prompt.",
+        });
+        expect(JSON.stringify(changed.content)).toContain("invalid_request");
+        const wrongSession = yield* after.call("delegate_task", request, {
+          ...parentScope,
+          thread: { ...parentScope.thread!, providerSessionId: "different-session" },
+        });
+        expect(wrongSession.isError).toBe(true);
+        const differentDestination = yield* after.call("delegate_task", {
+          ...request,
+          target: { ...request.target, environmentId: "different-environment" },
+        });
+        expect(differentDestination.isError).toBe(true);
+        const fresh = yield* after.call("delegate_task", { ...request, clientRequestId: "fresh" });
+        expect(JSON.stringify(fresh.content)).toContain(
+          state === "Single Agent" ? "capability_denied" : "parent_not_active",
+        );
+        if (state !== "Single Agent") {
+          const local = yield* after.call("delegate_task", { task: request.task });
+          expect(JSON.stringify(local.content)).toContain("parent_not_active");
+          const unrelated = yield* after.call("delegate_task", request, {
+            ...parentScope,
+            thread: { ...parentScope.thread!, threadId: ThreadId.make("unrelated") },
+          });
+          expect(unrelated.isError).toBe(true);
+          const otherTool = yield* after.call("task_status", { taskId: "unrecorded" });
+          expect(JSON.stringify(otherTool.content)).toContain("parent_not_active");
+        }
+        expect(yield* Ref.get(retryLaunches)).toBe(0);
+        if (
+          state === "disconnected link" ||
+          state === "re-paired link" ||
+          state === "admission without grant" ||
+          state === "revoked link" ||
+          state === "legacy admission"
+        ) {
+          if (state === "re-paired link") yield* linkTo(after.links, b, "full-access");
+          if (state === "disconnected link") yield* after.links.unlink(box.environmentId);
+          if (state === "revoked link") {
+            const [session] = yield* b.linkedSessions;
+            yield* b.auth.revokeSession(session!.sessionId);
+          }
+          if (state === "legacy admission" || state === "admission without grant") {
+            const sql = Context.get(database, SqlClient.SqlClient);
+            const key = RemoteDelegation.remoteDelegationCommandId(
+              parentScope.requestNamespace,
+              request.clientRequestId,
+            );
+            yield* sql`
+              UPDATE remote_delegation_admissions
+              SET value = CAST(json_remove(CAST(value AS TEXT), ${state === "legacy admission" ? "$.requestFingerprint" : "$.grantId"}) AS BLOB)
+              WHERE id = ${key}
+            `;
+          }
+          const refused = yield* after.call("delegate_task", request);
+          expect(refused.isError).toBe(true);
+          const reason = {
+            "disconnected link": "not linked to",
+            "re-paired link": "original link",
+            "admission without grant": "original link",
+            "revoked link": "no longer accepts this link",
+            "legacy admission": "invalid_request",
+          }[state];
+          expect(JSON.stringify(refused.content)).toContain(reason);
+          if (state === "re-paired link") {
+            const lookup = () =>
+              after.forwarding
+                .call(
+                  parentScope,
+                  ProjectToolkit.tools.ec_thread_launch_lookup,
+                  box.environmentId,
+                  {
+                    projectId: boxProject,
+                    clientRequestId: `delegate:${parentThreadId}:${request.clientRequestId}`,
+                  },
+                )
+                .pipe(Effect.flip);
+            expect((yield* lookup()).code).toBe("thread_not_found");
+            yield* linkTo(after.links, b, "read-only");
+            expect((yield* lookup()).code).toBe("capability_denied");
+          }
+          expect(yield* Ref.get(retryLaunches)).toBe(0);
+          expect(
+            (yield* after.projections.getThreadRecords(parentThreadId, ["subagents"])).subagents,
+          ).toHaveLength(0);
+          expect([...(yield* Ref.get(thread.launchedIds))]).toEqual([original.id]);
+          return;
+        }
+        if (state === "revocation after concurrent recovery") {
+          const winner = yield* after.call("delegate_task", request);
+          expect(winner.structuredContent).toMatchObject({
+            remoteChild: { threadId: original.id },
+          });
+          const [session] = yield* b.linkedSessions;
+          yield* b.auth.revokeSession(session!.sessionId);
+          yield* Ref.set(retryLaunches, 0);
+          // The other caller proved the pending fingerprint before waiting on the command lock.
+          const caller = yield* McpInvocationContext.requireThreadScope(
+            parentScope,
+            "delegate_task",
+          );
+          const refused = yield* after.remote
+            .delegate(caller, request, request, true)
+            .pipe(Effect.flip);
+          expect(refused.message).toContain("no longer accepts this link");
+          expect(yield* Ref.get(retryLaunches)).toBe(0);
+          expect([...(yield* Ref.get(thread.launchedIds))]).toEqual([original.id]);
+          return;
+        }
+        if (state === "a local receipt write failure during recovery") {
+          yield* Ref.set(thread.reportRuns, [
+            {
+              id: boxRunId,
+              ordinal: 1,
+              status: "completed",
+              userMessageId: MessageId.make(original.id!),
+            },
+            { id: boxLaterRunId, ordinal: 2, status: "running" },
+          ]);
+          const sql = Context.get(database, SqlClient.SqlClient);
+          const commandId = RemoteDelegation.remoteDelegationCommandId(
+            parentScope.requestNamespace,
+            request.clientRequestId,
+          );
+          yield* sql`
+            CREATE TRIGGER fail_remote_receipt BEFORE INSERT ON orchestration_command_receipts
+            WHEN NEW.command_type = 'delegated_task.remote.request'
+            BEGIN SELECT RAISE(ABORT, 'injected receipt write failure'); END
+          `;
+          const refused = yield* after.call("delegate_task", request);
+          expect(refused.isError).toBe(true);
+          expect(JSON.stringify(refused.content)).toContain("Unable to record the delegated task.");
+          expect(yield* Ref.get(thread.stops)).toEqual([]);
+          expect(yield* Ref.get(retryLaunches)).toBe(0);
+          expect(
+            yield* sql`SELECT id FROM remote_delegation_admissions WHERE id = ${commandId}`,
+          ).toEqual([{ id: commandId }]);
+          expect(
+            (yield* after.projections.getThreadRecords(parentThreadId, ["subagents"])).subagents,
+          ).toHaveLength(0);
+          yield* sql`DROP TRIGGER fail_remote_receipt`;
+        }
+        const reply = yield* after.call("delegate_task", request);
+        expect(reply.isError, JSON.stringify(reply.content)).toBe(false);
+        expect(reply.structuredContent).toMatchObject({ remoteChild: { threadId: original.id } });
+        expect(yield* Ref.get(thread.stops)).toEqual([]);
+        const tracked = yield* after.call("task_status", {
+          taskId: (reply.structuredContent as { taskId: string }).taskId,
+        });
+        expect(tracked.structuredContent).toMatchObject({ remoteChild: { threadId: original.id } });
+        expect([...(yield* Ref.get(thread.launchedIds))]).toEqual([original.id]);
+        expect(yield* Ref.get(retryLaunches)).toBe(0);
+        expect(yield* Ref.get(thread.message)).toEqual(original.prompt);
+        expect((yield* Ref.get(thread.launchedWith))?.modelSelection).toEqual(original.selection);
+        expect(
+          (yield* after.projections.getThreadRecords(parentThreadId, ["subagents"])).subagents,
+        ).toMatchObject([
+          {
+            runId: parentRunId,
+            modelSelection: original.selection,
+            remoteChild: { threadId: original.id, runId: boxRunId },
+          },
+        ]);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each([
+  { failure: "HTTP failure", expected: "503" },
+  { failure: "HTTP 404 followed by a tool refusal", expected: "invalid_request" },
+  { failure: "HTTP authentication failure", expected: "capability_denied" },
+  { failure: "transport loss", expected: "orchestration_error" },
+  { failure: "JSON-RPC error", expected: "invalid_request" },
+  { failure: "incomplete tool error", expected: "orchestration_error" },
+  { failure: "mismatched tool response", expected: "invalid_request" },
+  { failure: "mismatched mode refusal response", expected: "runtime_mode_escalation_denied" },
+  { failure: "non-object structured content", expected: "invalid_request" },
+  { failure: "unsupported refusal media type", expected: "invalid_request" },
+] as const)(
+  "linked peer acceptance only looks up the launch after $failure on the initial submission",
+  ({ failure, expected }) =>
+    Effect.gen(function* () {
+      const nativeFetch = yield* FetchHttpClient.Fetch;
+      const calls: string[] = [];
+      const fetch: typeof nativeFetch = async (input, init) => {
+        if (init?.body instanceof Uint8Array) {
+          const body = new TextDecoder().decode(init.body);
+          if (body.startsWith("{")) {
+            const rpc = JSON.parse(body);
+            if (rpc.method === "tools/call") {
+              calls.push(rpc.params.name);
+              if (rpc.params.name === "ec_thread_launch" && calls.length === 1) {
+                switch (failure) {
+                  case "HTTP failure":
+                    return new Response(null, { status: 503 });
+                  case "HTTP 404 followed by a tool refusal":
+                    return new Response(null, { status: 404 });
+                  case "HTTP authentication failure":
+                    return new Response(null, { status: 401 });
+                  case "transport loss":
+                    throw new TypeError("Peer response lost");
+                  case "JSON-RPC error":
+                    return Response.json({
+                      jsonrpc: "2.0",
+                      id: rpc.id,
+                      error: { code: -32602, message: "Invalid params" },
+                    });
+                  case "incomplete tool error":
+                  case "mismatched tool response":
+                  case "mismatched mode refusal response":
+                  case "non-object structured content":
+                  case "unsupported refusal media type":
+                    return Response.json(
+                      {
+                        jsonrpc: "2.0",
+                        id: failure.startsWith("mismatched") ? 0 : rpc.id,
+                        result: {
+                          isError: true,
+                          ...(failure === "non-object structured content" && {
+                            structuredContent: "not an object",
+                          }),
+                          content: [
+                            {
+                              type: "text",
+                              text: JSON.stringify({
+                                code:
+                                  failure === "mismatched mode refusal response"
+                                    ? expected
+                                    : "invalid_request",
+                                ...(failure !== "incomplete tool error" && { message: "Refused" }),
+                              }),
+                            },
+                          ],
+                        },
+                      },
+                      failure === "unsupported refusal media type"
+                        ? { headers: { "content-type": "text/plain" } }
+                        : undefined,
+                    );
+                }
+              }
+            }
+          }
+        }
+        return nativeFetch(input, init);
+      };
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const thread = yield* makeBoxThread;
+          const b = yield* serveBox(thread);
+          const offers = yield* SubscriptionRef.make<
+            ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+          >([]);
+          const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+          const linking = yield* layerLinkingEnvironment(
+            laptop,
+            undefined,
+            Layer.succeedContext(database),
+          ).pipe(Layer.build);
+          const a = yield* makeLaptop(database, offers, linking);
+          yield* linkTo(a.links, b, "full-access");
+          yield* seedParent(a);
+          const afterRenewal = failure === "HTTP 404 followed by a tool refusal";
+          const request = {
+            task: "Run the suite.",
+            target: {
+              environmentId: box.environmentId,
+              projectId: afterRenewal ? ProjectId.make("missing-project") : boxProject,
+            },
+            clientRequestId: "before-first-submission",
+          };
+          const first = yield* a.call("delegate_task", request);
+          expect(first.isError).toBe(true);
+          expect(JSON.stringify(first.content)).toContain(expected);
+          expect(calls).toEqual(
+            afterRenewal ? ["ec_thread_launch", "ec_thread_launch"] : ["ec_thread_launch"],
+          );
+          const sql = Context.get(database, SqlClient.SqlClient);
+          const commandId = RemoteDelegation.remoteDelegationCommandId(
+            parentScope.requestNamespace,
+            request.clientRequestId,
+          );
+          const reservation = sql<{
+            attemptId: string;
+          }>`SELECT json_extract(value, '$.attemptId') AS attemptId
+            FROM remote_delegation_admissions WHERE id = ${commandId}`;
+          const before = yield* reservation;
+          expect(before).toHaveLength(1);
+          calls.length = 0;
+          for (const _attempt of [1, 2]) {
+            const retry = yield* a.call("delegate_task", request);
+            expect(retry.isError).toBe(true);
+            expect(JSON.stringify(retry.content)).toContain("not found");
+          }
+          expect(calls).toEqual(["ec_thread_launch_lookup", "ec_thread_launch_lookup"]);
+          expect(yield* reservation).toEqual(before);
+          expect(yield* Ref.get(thread.launched)).toBeNull();
+        }),
+      ).pipe(
+        Effect.provide(NodeHttpServer.layerTest),
+        Effect.provideService(FetchHttpClient.Fetch, fetch),
+      );
+    }),
+);
+
+it.effect.each([
+  { scenario: "current JSON reply", stale: false, event: undefined, released: true },
+  { scenario: "earlier overlapping JSON reply", stale: true, event: undefined, released: false },
+  { scenario: "named SSE message", stale: false, event: "message", released: true },
+  { scenario: "default SSE message", stale: false, event: "", released: true },
+  { scenario: "non-message SSE event", stale: false, event: "notification", released: false },
+  {
+    scenario: "SSE reply followed by a heartbeat",
+    stale: false,
+    event: "",
+    tail: "heartbeat",
+    released: true,
+  },
+  {
+    scenario: "SSE reply cut off before dispatch",
+    stale: false,
+    event: "",
+    tail: "incomplete",
+    released: false,
+  },
+])(
+  "linked peer acceptance correlates refusal evidence from $scenario",
+  ({ stale, event, tail, released }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const nativeFetch = yield* FetchHttpClient.Fetch;
+        const earlier = Promise.withResolvers<{ id: string | number; session: string | null }>();
+        const finishEarlier = Promise.withResolvers<void>();
+        const secondPosted = Promise.withResolvers<void>();
+        const finishSecond = Promise.withResolvers<void>();
+        const calls: string[] = [];
+        const refusal = (id: string | number) => ({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            isError: true,
+            content: [{ type: "text", text: '{"code":"invalid_request","message":"Refused"}' }],
+          },
+        });
+        const fetch: typeof nativeFetch = async (input, init) => {
+          if (!(init?.body instanceof Uint8Array)) return nativeFetch(input, init);
+          const body = new TextDecoder().decode(init.body);
+          if (!body.startsWith("{")) return nativeFetch(input, init);
+          const rpc = JSON.parse(body);
+          if (rpc.method !== "tools/call") return nativeFetch(input, init);
+          calls.push(rpc.params.name);
+          if (rpc.params.name === "ec_thread_launch") {
+            const session = new Headers(init.headers).get("mcp-session-id");
+            if (calls.length === 1) {
+              earlier.resolve({ id: rpc.id, session });
+              await finishEarlier.promise;
+              return Response.json(refusal(rpc.id));
+            }
+            if (calls.length === 2) {
+              const previous = await earlier.promise;
+              expect(session).not.toBeNull();
+              expect(session).toBe(previous.session);
+              secondPosted.resolve();
+              await finishSecond.promise;
+              const reply = refusal(stale ? previous.id : rpc.id);
+              if (event === undefined) return Response.json(reply);
+              const eventField = event === "" ? "" : `event: ${event}\r\n`;
+              const frame = `: heartbeat\r\n\r\ndata: ${JSON.stringify(reply)}\r\n${eventField}`;
+              const end = tail === "incomplete" ? "" : "\r\n";
+              const heartbeat = tail === "heartbeat" ? ": heartbeat\r\n" : "";
+              return new Response(frame + end + heartbeat, {
+                headers: { "content-type": "text/event-stream" },
+              });
+            }
+          }
+          return nativeFetch(input, init);
+        };
+        const thread = yield* makeBoxThread;
+        const peer = yield* serveBox(thread);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const linking = yield* layerLinkingEnvironment(
+          laptop,
+          undefined,
+          Layer.succeedContext(database),
+        ).pipe(Layer.build, Effect.provideService(FetchHttpClient.Fetch, fetch));
+        const sender = yield* makeLaptop(database, offers, linking);
+        yield* linkTo(sender.links, peer, "full-access");
+        yield* seedParent(sender);
+        const request = {
+          task: "Run the suite.",
+          target: { environmentId: box.environmentId, projectId: boxProject },
+          clientRequestId: "response-under-test",
+        };
+        const earlierLaunch = yield* sender
+          .call("delegate_task", { ...request, clientRequestId: "earlier-response" })
+          .pipe(Effect.forkScoped);
+        yield* Effect.promise(() => earlier.promise);
+        const pending = yield* sender.call("delegate_task", request).pipe(Effect.forkScoped);
+        yield* Effect.promise(() => secondPosted.promise);
+
+        const sql = Context.get(database, SqlClient.SqlClient);
+        const admission = (clientRequestId: string) => {
+          const commandId = RemoteDelegation.remoteDelegationCommandId(
+            parentScope.requestNamespace,
+            clientRequestId,
+          );
+          return sql<{ attemptId: string }>`
+            SELECT json_extract(value, '$.attemptId') AS attemptId
+            FROM remote_delegation_admissions WHERE id = ${commandId}
+          `;
+        };
+        const original = yield* admission(request.clientRequestId);
+        finishSecond.resolve();
+        const first = yield* Fiber.join(pending);
+        finishEarlier.resolve();
+        expect((yield* Fiber.join(earlierLaunch)).isError).toBe(true);
+        expect(first.isError).toBe(true);
+        expect(JSON.stringify(first.content)).toContain("invalid_request");
+        expect(calls).toEqual(["ec_thread_launch", "ec_thread_launch"]);
+        expect(yield* admission("earlier-response")).toEqual([]);
+        expect(original).toHaveLength(1);
+        expect(yield* admission(request.clientRequestId)).toEqual(released ? [] : original);
+
+        const retry = yield* sender.call("delegate_task", request);
+        expect(calls[2]).toBe(released ? "ec_thread_launch" : "ec_thread_launch_lookup");
+        expect(retry.isError).toBe(!released);
+        if (released) {
+          expect(yield* Ref.get(thread.launched)).not.toBeNull();
+        } else {
+          expect(JSON.stringify(retry.content)).toContain("not found");
+          expect(yield* admission(request.clientRequestId)).toEqual(original);
+          expect(yield* Ref.get(thread.launched)).toBeNull();
+        }
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each(["launch", "lookup", "neither"] as const)(
+  "linked peer acceptance checks the wire ID when overlapping success replies mismatch on %s",
+  (mismatch) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const nativeFetch = yield* FetchHttpClient.Fetch;
+        const earlier = Promise.withResolvers<{ response: Response; session: string | null }>();
+        const finishEarlier = Promise.withResolvers<void>();
+        const calls: Array<{ name: string; id: number }> = [];
+        const fetch: typeof nativeFetch = async (input, init) => {
+          if (!(init?.body instanceof Uint8Array)) return nativeFetch(input, init);
+          const body = new TextDecoder().decode(init.body);
+          if (!body.startsWith("{")) return nativeFetch(input, init);
+          const rpc = JSON.parse(body);
+          const name = rpc.params?.name;
+          if (
+            rpc.method !== "tools/call" ||
+            (name !== "ec_thread_launch" && name !== "ec_thread_launch_lookup")
+          ) {
+            return nativeFetch(input, init);
+          }
+          calls.push({ name, id: rpc.id });
+          const index = calls.length;
+          const session = new Headers(init.headers).get("mcp-session-id");
+          const response = await nativeFetch(input, init);
+          if (index === 1) {
+            earlier.resolve({ response: response.clone(), session });
+            await finishEarlier.promise;
+          } else if (index === 2) {
+            const previous = await earlier.promise;
+            expect(session).not.toBeNull();
+            expect(session).toBe(previous.session);
+            if (mismatch === "launch") return previous.response.clone();
+            if (mismatch === "lookup") return new Response(null, { status: 502 });
+          } else if (index === 3 && mismatch === "lookup") {
+            return (await earlier.promise).response.clone();
+          }
+          return response;
+        };
+
+        const thread = yield* makeBoxThread;
+        const peer = yield* serveBox(thread);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const linking = yield* layerLinkingEnvironment(
+          laptop,
+          undefined,
+          Layer.succeedContext(database),
+        ).pipe(Layer.build, Effect.provideService(FetchHttpClient.Fetch, fetch));
+        const sender = yield* makeLaptop(database, offers, linking);
+        yield* linkTo(sender.links, peer, "full-access");
+        yield* seedParent(sender);
+        const request = {
+          task: "Run the suite.",
+          target: { environmentId: box.environmentId, projectId: boxProject },
+          clientRequestId: "success-under-test",
+        };
+        const earlierLaunch = yield* sender
+          .call("delegate_task", { ...request, clientRequestId: "earlier-success" })
+          .pipe(Effect.forkScoped);
+        yield* Effect.promise(() => earlier.promise);
+        const earlierChild = yield* Ref.get(thread.launched);
+        const first = yield* sender.call("delegate_task", request);
+        const currentChild = yield* Ref.get(thread.launched);
+        expect(earlierChild).not.toBeNull();
+        expect(currentChild).not.toBeNull();
+        expect(currentChild).not.toBe(earlierChild);
+
+        const records = sender.projections.getThreadRecords(parentThreadId, ["subagents"]);
+        const commandId = RemoteDelegation.remoteDelegationCommandId(
+          parentScope.requestNamespace,
+          request.clientRequestId,
+        );
+        const sql = Context.get(database, SqlClient.SqlClient);
+        const admission = sql<{ attemptId: string; refused: boolean | null }>`
+          SELECT json_extract(value, '$.attemptId') AS attemptId,
+            json_extract(value, '$.refused') AS refused
+          FROM remote_delegation_admissions WHERE id = ${commandId}
+        `;
+        let accepted = first;
+        if (mismatch !== "neither") {
+          expect(first.isError, JSON.stringify(first.content)).toBe(true);
+          expect((yield* records).subagents).toEqual([]);
+          const original = yield* admission;
+          expect(original).toEqual([{ attemptId: expect.any(String), refused: null }]);
+          if (mismatch === "lookup") {
+            const staleLookup = yield* sender.call("delegate_task", request);
+            expect(staleLookup.isError, JSON.stringify(staleLookup.content)).toBe(true);
+            expect((yield* records).subagents).toEqual([]);
+            expect(yield* admission).toEqual(original);
+          }
+          accepted = yield* sender.call("delegate_task", request);
+        }
+
+        expect(accepted.isError, JSON.stringify(accepted.content)).toBe(false);
+        expect(accepted.structuredContent).toMatchObject({
+          remoteChild: { threadId: currentChild },
+        });
+        expect((yield* records).subagents).toHaveLength(1);
+        finishEarlier.resolve();
+        const previous = yield* Fiber.join(earlierLaunch);
+        expect(previous.structuredContent).toMatchObject({
+          remoteChild: { threadId: earlierChild },
+        });
+        expect((yield* records).subagents).toHaveLength(2);
+        expect(calls.map(({ name }) => name)).toEqual([
+          "ec_thread_launch",
+          "ec_thread_launch",
+          ...(mismatch === "neither" ? [] : ["ec_thread_launch_lookup"]),
+          ...(mismatch === "lookup" ? ["ec_thread_launch_lookup"] : []),
+        ]);
+        expect(new Set(calls.map(({ id }) => id)).size).toBe(calls.length);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each([
+  { scenario: "HTTP 307", redirectStatus: 307, malformed: undefined, media: "json" },
+  { scenario: "HTTP 308", redirectStatus: 308, malformed: undefined, media: "json" },
+  { scenario: "unknown launch block", malformed: "launch", media: "json" },
+  { scenario: "incomplete lookup block", malformed: "lookup", media: "sse" },
+  {
+    scenario: "non-object launch structuredContent",
+    malformed: "launch",
+    malformedFields: { structuredContent: "not an object" },
+    media: "json",
+  },
+  {
+    scenario: "non-object launch _meta",
+    malformed: "launch",
+    malformedFields: { _meta: [] },
+    media: "sse",
+  },
+  {
+    scenario: "non-object lookup structuredContent",
+    malformed: "lookup",
+    malformedFields: { structuredContent: null },
+    media: "sse",
+  },
+  {
+    scenario: "non-object lookup _meta",
+    malformed: "lookup",
+    malformedFields: { _meta: false },
+    media: "sse",
+  },
+  { scenario: "valid JSON launch", malformed: undefined, media: "json" },
+  { scenario: "valid SSE launch", malformed: undefined, media: "sse" },
+] as const)("linked peer acceptance requires a direct, valid receipt after $scenario", (fixture) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const linking = yield* layerLinkingEnvironment(
+        laptop,
+        undefined,
+        Layer.succeedContext(database),
+      ).pipe(Layer.build);
+      const origin = "https://peer.example";
+      const link = {
+        environmentId: box.environmentId,
+        label: box.label,
+        urls: [origin],
+        access: "full-access",
+        linkedAt: DateTime.makeUnsafe(0),
+        expiresAt: DateTime.makeUnsafe(60_000),
+        lastReachedAt: null,
+        lastError: null,
+      } as const;
+      const child = { threadId: ThreadId.make("fixture-child"), runId: boxRunId };
+      const calls: string[] = [];
+      const redirectStatus = "redirectStatus" in fixture ? fixture.redirectStatus : undefined;
+      const fetch: typeof globalThis.fetch = async (input, init) => {
+        expect(String(input)).toBe(`${origin}/mcp`);
+        expect(init?.method).toBe("POST");
+        if (!(init?.body instanceof Uint8Array)) throw new Error("Missing fixture MCP body");
+        const rpc = JSON.parse(new TextDecoder().decode(init.body));
+        if (rpc.method === "initialize") {
+          calls.push(rpc.method);
+          return new Response(null, { headers: { "mcp-session-id": "fixture-session" } });
+        }
+        expect(new Headers(init.headers).get("mcp-session-id")).toBe("fixture-session");
+        if (rpc.method === "notifications/initialized") {
+          calls.push(rpc.method);
+          return new Response(null, { status: 202 });
+        }
+        expect(rpc.method).toBe("tools/call");
+        const name = rpc.params.name;
+        if (name === "ec_thread_read") return new Response(null, { status: 503 });
+        expect(["ec_thread_launch", "ec_thread_launch_lookup"]).toContain(name);
+        calls.push(name);
+        const launch = name === "ec_thread_launch";
+        if (launch && redirectStatus !== undefined) {
+          // Log what automatic following would do without dispatching another request.
+          if (init.redirect === undefined || init.redirect === "follow") {
+            calls.push("would follow redirect with a second POST");
+          }
+          return new Response(null, {
+            status: redirectStatus,
+            headers: { location: "/unused-redirect-target" },
+          });
+        }
+        if (launch && fixture.malformed === "lookup") return new Response(null, { status: 502 });
+        const firstLookup = !launch && calls.filter((call) => call === name).length === 1;
+        if (firstLookup && fixture.malformed !== "lookup")
+          return new Response(null, { status: 502 });
+        const receipt = launch
+          ? { ...child, projectId: boxProject, modelSelection, status: "running" }
+          : child;
+        const malformed = launch
+          ? fixture.malformed === "launch"
+          : firstLookup && fixture.malformed === "lookup";
+        const malformedFields = "malformedFields" in fixture ? fixture.malformedFields : undefined;
+        const type =
+          malformed && malformedFields === undefined ? (launch ? "unknown" : "image") : "text";
+        const objectFields = { structuredContent: { receipt }, _meta: { fixture: true } };
+        const fields = malformed
+          ? malformedFields
+          : !launch || fixture.media === "sse"
+            ? objectFields
+            : undefined;
+        const reply = {
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: { content: [{ type, text: JSON.stringify(receipt) }], ...fields },
+        };
+        return fixture.media === "sse" || !launch
+          ? new Response(`data: ${JSON.stringify(reply)}\r\n\r\n: heartbeat\r\n`, {
+              headers: { "content-type": "text/event-stream" },
+            })
+          : Response.json(reply);
+      };
+      const peer = yield* PeerMcpClient.layer.pipe(
+        Layer.provideMerge(
+          Layer.mock(PeerLinks.PeerLinks)({
+            enabled: Effect.succeed(true),
+            get: () => Effect.succeedSome(link),
+            grantId: () => Effect.succeed("fixture-grant"),
+            resolve: () => Effect.succeed({ link, url: origin, token: "fixture" }),
+            recordOutcome: () => Effect.void,
+          }),
+        ),
+        Layer.provide(FetchHttpClient.layer),
+        Layer.build,
+        Effect.provideService(FetchHttpClient.Fetch, fetch),
+      );
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const sender = yield* makeLaptop(
+        database,
+        offers,
+        Context.merge(linking, peer),
+        Effect.never,
+      );
+      yield* seedParent(sender);
+      const request = {
+        task: "Synthetic fixture task.",
+        target: { environmentId: box.environmentId, projectId: boxProject },
+        clientRequestId: "offline-receipt",
+      };
+      const sql = Context.get(database, SqlClient.SqlClient);
+      const commandId = RemoteDelegation.remoteDelegationCommandId(
+        parentScope.requestNamespace,
+        request.clientRequestId,
+      );
+      const admission = sql<{ attemptId: string; recorded: number | null; refused: number | null }>`
+        SELECT json_extract(value, '$.attemptId') AS attemptId,
+          json_extract(value, '$.recorded') AS recorded, json_extract(value, '$.refused') AS refused
+        FROM remote_delegation_admissions WHERE id = ${commandId}
+      `;
+      const records = sender.projections.getThreadRecords(parentThreadId, ["subagents"]);
+      const first = yield* sender.call("delegate_task", request);
+      const launched = ["initialize", "notifications/initialized", "ec_thread_launch"];
+      expect(calls).toEqual(launched);
+      let accepted = first;
+      if (redirectStatus !== undefined || fixture.malformed !== undefined) {
+        expect(first.isError, JSON.stringify(first.content)).toBe(true);
+        expect(JSON.stringify(first.content)).toContain(
+          fixture.malformed === "launch" ? "unexpected shape" : "orchestration_error",
+        );
+        expect((yield* records).subagents).toEqual([]);
+        const original = yield* admission;
+        expect(original).toEqual([
+          { attemptId: expect.any(String), recorded: null, refused: null },
+        ]);
+        const lookup = yield* sender.call("delegate_task", request);
+        expect(lookup.isError, JSON.stringify(lookup.content)).toBe(true);
+        expect(JSON.stringify(lookup.content)).toContain(
+          fixture.malformed === "lookup" ? "unexpected shape" : "502",
+        );
+        expect((yield* records).subagents).toEqual([]);
+        expect(yield* admission).toEqual(original);
+        accepted = yield* sender.call("delegate_task", request);
+        expect(calls).toEqual([...launched, "ec_thread_launch_lookup", "ec_thread_launch_lookup"]);
+        expect(yield* admission).toEqual([{ ...original[0], recorded: 1 }]);
+      }
+      expect(accepted.isError, JSON.stringify(accepted.content)).toBe(false);
+      expect(accepted.structuredContent).toMatchObject({
+        remoteChild: { environmentId: box.environmentId, threadId: child.threadId },
+      });
+      expect((yield* records).subagents).toMatchObject([{ remoteChild: child }]);
+    }),
+  ),
+);
 
 it.effect("a task delegated to the box wakes the laptop's parent when it ends there", () =>
   Effect.scoped(
@@ -1841,7 +3453,12 @@ it.effect("a task's result is its own run's whole last reply, not a later run's"
       const { taskId } = result.structuredContent as { taskId: NodeId };
       // The role reaches the thread there, as it does a child here.
       expect(yield* Ref.get(thread.message)).toBe(
-        taskPrompt({ role: "review", task: "Review the diff." }),
+        taskPrompt({
+          role: "review",
+          teammateId: "reviewer",
+          resolvedSpecialistRole: "reviewer",
+          task: "Review the diff.",
+        }),
       );
 
       // A reply longer than one read, then a later run's reply on the same thread.
@@ -3183,27 +4800,27 @@ it.effect("forwards remote tier and default role tokenBudget to RemoteDelegation
         {
           role: "implementation",
           tier: "routine",
-          expectedBudget: { soft: 100_000, hard: 160_000 },
+          expectedBudget: { soft: 200_000, hard: 400_000 },
         },
         {
           role: "implementation",
           tier: "complex",
-          expectedBudget: { soft: 180_000, hard: 280_000 },
+          expectedBudget: { soft: 360_000, hard: 720_000 },
         },
         {
           role: "review",
           tier: "routine",
-          expectedBudget: { soft: 64_000, hard: 120_000 },
+          expectedBudget: { soft: 128_000, hard: 256_000 },
         },
         {
           role: "review",
           tier: "complex",
-          expectedBudget: { soft: 120_000, hard: 200_000 },
+          expectedBudget: { soft: 240_000, hard: 480_000 },
         },
         {
           role: "planner",
           tier: "routine",
-          expectedBudget: { soft: 64_000, hard: 120_000 },
+          expectedBudget: { soft: 256_000, hard: 512_000 },
         },
         {
           role: "general",
@@ -3287,7 +4904,7 @@ it.effect(
           },
           {
             args: { role: "review", tier: "complex" },
-            expectedBudget: { soft: 24_000, hard: 40_000 },
+            expectedBudget: { soft: 48_000, hard: 80_000 },
           },
         ] as const;
 

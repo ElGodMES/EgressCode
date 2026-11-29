@@ -194,6 +194,7 @@ export interface StartThreadTurnInput extends ThreadCommandInput {
     readonly text: string;
     readonly attachments: ReadonlyArray<ChatAttachment | UploadChatAttachment>;
     readonly context?: import("@egresscode/contracts").OrchestrationMessageContext;
+    readonly teamSlot?: import("@egresscode/contracts").AgentTeamSlot | null;
     readonly idleCompaction?: import("@egresscode/contracts").OrchestrationV2IdleCompaction;
   };
   readonly modelSelection?: ModelSelection;
@@ -818,6 +819,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
       workspaceStrategy,
       initialMessage: {
         messageId: input.message.messageId,
+        ...(input.message.teamSlot === undefined ? {} : { teamSlot: input.message.teamSlot }),
         text: input.message.text,
         ...(context ? { context } : {}),
         attachments,
@@ -836,6 +838,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
         creationSource: input.creationSource ?? "web",
         threadId: input.threadId,
         messageId: input.message.messageId,
+        ...(input.message.teamSlot === undefined ? {} : { teamSlot: input.message.teamSlot }),
         ...(input.manualContinuationOfRunId === undefined
           ? {}
           : { manualContinuationOfRunId: input.manualContinuationOfRunId }),
@@ -873,6 +876,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
       creationSource: input.creationSource ?? "web",
       threadId: input.threadId,
       messageId: input.message.messageId,
+      ...(input.message.teamSlot === undefined ? {} : { teamSlot: input.message.teamSlot }),
       text: input.message.text,
       ...(context ? { context } : {}),
       ...(input.message.idleCompaction === undefined

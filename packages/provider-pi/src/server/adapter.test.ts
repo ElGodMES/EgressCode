@@ -330,8 +330,8 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
               "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
           };
         }
-        return promptDisposition && isStreaming
-          ? { ...base, data: { disposition: "queued" } }
+        return promptDisposition
+          ? { ...base, data: { disposition: isStreaming ? "queued" : "started" } }
           : base;
       case "get_available_models":
         return { ...base, data: { models } };
@@ -363,6 +363,8 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
         }
         serviceTier = null;
         return { ...base, data: { text: "Hello pi", cancelled: false } };
+      case "compact":
+        return null;
       case "clear_queue":
         return clearQueue === "unknown_command"
           ? { ...base, success: false, error: "Unknown command: clear_queue" }
@@ -874,7 +876,7 @@ describe("PiAdapterV2", () => {
           [],
           command === "compact" ? "/compact" : "Hello pi",
         );
-        yield* fake.takeRequest(command);
+        const request = yield* fake.takeRequest(command);
         if (failure === "model error") {
           yield* fake.emit({
             type: "message_end",
@@ -885,6 +887,7 @@ describe("PiAdapterV2", () => {
           yield* fake.emit({
             type: "response",
             command,
+            id: request["id"],
             success: false,
             error: "Request rejected",
           });
@@ -4688,7 +4691,7 @@ describe("PiAdapterV2", () => {
         runtimePolicy,
       });
       yield* startTurn(runtime, providerThread, "default", [], "/compact");
-      yield* fake.takeRequest("compact");
+      const request = yield* fake.takeRequest("compact");
       if (compactionEnd !== null) {
         yield* fake.emit({ type: "compaction_start", reason: "manual" });
         yield* fake.emit({
@@ -4698,7 +4701,13 @@ describe("PiAdapterV2", () => {
           ...compactionEnd,
         });
       }
-      yield* fake.emit({ type: "response", command: "compact", success: false, error });
+      yield* fake.emit({
+        type: "response",
+        id: request["id"],
+        command: "compact",
+        success: false,
+        error,
+      });
       const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
       assert.deepEqual(
         terminal.type === "turn.terminal"
@@ -4739,7 +4748,7 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("steers /compact as RPC compact instead of a prompt", () =>
+  it.effect("recovers a confirmed compact after a receipt write fails", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
       const { runtime, takeEvent } = yield* openRuntime(fake);
@@ -4757,7 +4766,21 @@ describe("PiAdapterV2", () => {
       const providerTurnId =
         running.type === "provider_turn.updated" ? running.providerTurn.id : undefined;
       yield* fake.emit({ type: "agent_start" });
+      const firstWrite = yield* Deferred.make<void>();
+      let attempts = 0;
+      let commits = 0;
       yield* runtime.steerTurn({
+        deferAcceptance: () =>
+          Effect.gen(function* () {
+            if (++attempts === 1) {
+              yield* Deferred.succeed(firstWrite, undefined);
+              return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                driver: PI_PROVIDER,
+                detail: "Receipt store unavailable",
+              });
+            }
+            commits++;
+          }),
         threadId: THREAD_ID,
         runId: RunId.make("run:thread-pi-test:1"),
         providerThread,
@@ -4791,11 +4814,22 @@ describe("PiAdapterV2", () => {
           event.turnItem.type === "compaction" &&
           event.turnItem.status === "completed",
       );
-      yield* fake.emit({ type: "response", command: "compact", success: true });
+      const receipt = { type: "response", id: compact["id"], command: "compact", success: true };
+      yield* fake.emit(receipt);
+      yield* Deferred.await(firstWrite);
+      yield* TestClock.adjust("1 second");
+      yield* fake.emit(receipt);
       yield* fake.emit({ type: "agent_settled" });
-      yield* fake.takeRequest("get_state");
       const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
       assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
+      assert.equal(attempts, 2);
+      assert.equal(commits, 1);
+      assert.lengthOf(
+        fake.allRequests().filter((request) => request["type"] === "compact"),
+        1,
+      );
+      yield* startTurn(runtime, providerThread, "default", [], "Next turn", undefined, 2);
+      yield* fake.takeRequest("prompt");
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
@@ -6841,9 +6875,11 @@ describe("PiAdapterV2", () => {
   it.effect.each([
     { outcome: "Pi reads it", status: "completed" },
     { outcome: "Stop clears it unread", status: "cancelled" },
+    { outcome: "Pi cannot confirm receipt", status: "declined" },
   ] as const)("reports a queued steer unread until $outcome", ({ status }) =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
+      if (status === "declined") fake.omitPromptDisposition();
       fake.setClearQueue({ steering: ["Steer behind a command"], followUp: [] });
       fake.setStreaming(false);
       const { runtime, takeEvent } = yield* openRuntime(fake);
@@ -6864,8 +6900,21 @@ describe("PiAdapterV2", () => {
       fake.setStreaming(true);
       yield* fake.emit({ type: "agent_start" });
 
+      yield* fake.emit({
+        type: "extension_ui_request",
+        method: "notify",
+        message: "Prompt disposition received",
+      });
+      yield* takeEvent(
+        (event) => event.type === "turn_item.updated" && event.turnItem.type === "system_notice",
+      );
       const messageId = "message:thread-pi-test:queued-steer" as never;
-      yield* runtime.steerTurn({
+      let accepted = false;
+      const offer = runtime.steerTurn({
+        deferAcceptance: () =>
+          Effect.sync(() => {
+            accepted = true;
+          }),
         threadId: THREAD_ID,
         runId: RunId.make("run:thread-pi-test:1"),
         providerThread,
@@ -6878,7 +6927,15 @@ describe("PiAdapterV2", () => {
           creationSource: "web",
         },
       });
+      if (status === "declined") {
+        const failure = yield* Effect.flip(offer);
+        assert.equal(failure._tag, "ProviderAdapterSteerDeclinedError");
+        assert.isFalse(accepted);
+        return;
+      }
+      yield* offer;
       const queued = yield* takeEvent((event) => event.type === "steer.updated");
+      assert.isFalse(accepted);
       assert.deepInclude(queued, { messageId, status: "pending" });
 
       if (status === "completed") {
@@ -6890,6 +6947,7 @@ describe("PiAdapterV2", () => {
         yield* fake.emit({ type: "agent_settled", aborted: true });
       }
       const settled = yield* takeEvent((event) => event.type === "steer.updated");
+      assert.equal(accepted, status === "completed");
       assert.deepInclude(settled, { messageId, status });
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
@@ -6941,7 +6999,16 @@ describe("PiAdapterV2", () => {
       yield* fake.takeRequest("get_state");
       const compact = steer.startsWith("compact-");
       fake.deferNextLifecycle("prompt");
+      let accepts = 0;
       const steerInput = {
+        ...(handled || compact
+          ? {
+              deferAcceptance: () =>
+                Effect.sync(() => {
+                  accepts++;
+                }),
+            }
+          : {}),
         threadId: THREAD_ID,
         runId: RunId.make("run:thread-pi-test:1"),
         providerThread,
@@ -6955,6 +7022,7 @@ describe("PiAdapterV2", () => {
         },
       } satisfies ProviderAdapter.ProviderAdapterV2SteerInput;
       yield* runtime.steerTurn(steerInput);
+      assert.equal(accepts, 0);
       const steeredPrompt = yield* fake.takeRequest(compact ? "compact" : "prompt");
       yield* fake.resolveDeferredState({
         isStreaming: false,
@@ -6962,14 +7030,37 @@ describe("PiAdapterV2", () => {
         pendingMessageCount: 0,
       });
       if (compact) {
+        let secondAccepts = 0;
         if (steer.startsWith("compact-queued-")) {
-          yield* runtime.steerTurn(steerInput);
-          yield* fake.takeRequest("compact");
+          yield* runtime.steerTurn({
+            ...steerInput,
+            message: {
+              ...steerInput.message,
+              messageId: "message:thread-pi-test:second" as never,
+              text: "/compact again",
+            },
+            deferAcceptance: () =>
+              Effect.sync(() => {
+                secondAccepts++;
+              }),
+          });
+          const second = yield* fake.takeRequest("compact");
           // Put a current probe before a notice in the pump, independent of fork scheduling.
           for (const acknowledged of [false, true]) {
             if (acknowledged) {
-              yield* fake.emit({ type: "response", command: "compact", success: true });
+              yield* fake.emit({
+                type: "response",
+                id: second["id"],
+                command: "compact",
+                success: !steer.endsWith("rejected"),
+              });
               yield* fake.takeRequest("get_state");
+              yield* fake.emit({
+                type: "response",
+                id: second["id"],
+                command: "compact",
+                success: true,
+              });
             }
             yield* fake.emit({
               type: "ec.settle_probe",
@@ -6989,16 +7080,24 @@ describe("PiAdapterV2", () => {
             );
             assert.equal(barrier.type, "turn_item.updated");
             assert.equal(runtime.providerSession.status, "running");
+            assert.equal(accepts, 0);
+            assert.equal(secondAccepts, Number(acknowledged && steer.endsWith("accepted")));
           }
         }
         yield* fake.emit({
           type: "response",
           command: "compact",
-          success: !steer.endsWith("rejected"),
+          id: steeredPrompt["id"],
+          success: steer.startsWith("compact-queued-") || !steer.endsWith("rejected"),
           error: "Compact refused",
         });
         const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
         assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
+        assert.equal(
+          accepts,
+          Number(steer.startsWith("compact-queued-") || steer.endsWith("accepted")),
+        );
+        assert.equal(secondAccepts, Number(steer === "compact-queued-accepted"));
         return;
       }
       if (steer !== "starts") {
@@ -7012,6 +7111,7 @@ describe("PiAdapterV2", () => {
         });
         const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
         assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
+        assert.equal(accepts, Number(steer === "handled"));
         return;
       }
 
@@ -7053,6 +7153,7 @@ describe("PiAdapterV2", () => {
       yield* fake.takeRequest("get_state");
       const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
       assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
+      assert.equal(accepts, Number(handled));
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 });

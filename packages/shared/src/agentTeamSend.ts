@@ -3,6 +3,7 @@ import {
   normalizeAgentRoles,
   type AgentRole,
   type AgentRoleAssignments,
+  type AgentTeamSlot,
   type ModelSelection,
   type OrchestratorMcpTaskRole,
   type ProviderInstanceId,
@@ -72,16 +73,8 @@ const BUILTIN_TEAMMATE_CAPABILITIES = new Map<string, readonly [OrchestratorMcpT
   ["integration-specialist", ["implementation", "cross-surface wiring and parity verification"]],
 ]);
 
-function canonicalTeammateId(id: string): string {
-  const normalized = id
-    .trim()
-    .toLowerCase()
-    .replace(/[\s_]+/gu, "-");
-  return normalized === "performance-inspector" ? "performance-specialist" : normalized;
-}
-
 export function agentTeamTeammateLane(id: string): OrchestratorMcpTaskRole {
-  return BUILTIN_TEAMMATE_CAPABILITIES.get(canonicalTeammateId(id))?.[0] ?? "general";
+  return BUILTIN_TEAMMATE_CAPABILITIES.get(id)?.[0] ?? "general";
 }
 
 const IMPLICIT_TEAMMATE_IDS: Partial<Record<OrchestratorMcpTaskRole, string>> = {
@@ -105,6 +98,19 @@ export type AgentTeamProviderSnapshot = {
   readonly isAvailable: boolean;
   readonly status: "ready" | "warning" | "error" | "disabled";
 };
+
+export function resolveAgentTeamAssignments(
+  slot: AgentTeamSlot,
+  roles: readonly AgentRole[],
+  assignments: AgentRoleAssignments | undefined,
+): AgentRoleAssignments {
+  if (slot === "team1") return assignments ?? {};
+  const resolved: Record<string, ModelSelection> = Object.create(null);
+  for (const role of roles) {
+    if (role.fallbackModelSelection) resolved[role.id] = role.fallbackModelSelection;
+  }
+  return resolved;
+}
 
 export function resolveTeamSelectionsFromRoleAssignments(
   roleAssignments: AgentRoleAssignments | undefined,
@@ -272,7 +278,7 @@ export function formatAgentTeamLeadPrompt(input: {
     const assigned = input.roleAssignments.get(role.id);
     if (!assigned) continue;
     const selection = input.sanitizeSelection?.(assigned) ?? assigned;
-    const lane = agentTeamTeammateLane(canonicalTeammateId(role.id));
+    const lane = agentTeamTeammateLane(role.id);
     const key = assignedSelectionKey(lane, selection);
     laneSelectionCounts.set(key, (laneSelectionCounts.get(key) ?? 0) + 1);
   }
@@ -285,9 +291,9 @@ export function formatAgentTeamLeadPrompt(input: {
       provider?.enabled && provider.isAvailable && provider.status === "ready"
         ? ""
         : "\n  (provider unavailable, report it instead of delegating to it)";
-    const canonicalId = canonicalTeammateId(role?.id ?? "");
-    const lane = agentTeamTeammateLane(canonicalId);
-    const summary = BUILTIN_TEAMMATE_CAPABILITIES.get(canonicalId)?.[1] ?? "general support";
+    const id = role?.id ?? "";
+    const lane = agentTeamTeammateLane(id);
+    const summary = BUILTIN_TEAMMATE_CAPABILITIES.get(id)?.[1] ?? "general support";
     const teammateHint =
       role !== undefined &&
       (role.id !== IMPLICIT_TEAMMATE_IDS[lane] ||

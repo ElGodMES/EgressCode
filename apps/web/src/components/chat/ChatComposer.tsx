@@ -123,7 +123,6 @@ import {
   type TeamSendOverride,
 } from "./chatViewSend";
 import {
-  formatSendToTeamChipTooltip,
   formatSendingToTeamStatus,
   formatTeamRosterTooltip,
   formatTeamRosterTriggerLabel,
@@ -131,9 +130,6 @@ import {
   resolveSendToTeamBlockReason,
   resolveSendToTeamControlVisibility,
   sendToTeamDisabledTooltip as formatSendToTeamDisabledTooltip,
-  shouldClearSendToTeamOnEligibilityLoss,
-  shouldClearSendToTeamOnMultiSelect,
-  shouldShowSendWithoutTeam,
   shouldShowTeamRosterTrigger,
 } from "./sendToTeamComposer.logic";
 import {
@@ -141,9 +137,9 @@ import {
   NO_TEAM_ROLES_LABEL,
   SEND_TO_TEAM_LABEL,
   SEND_TO_TEAM_PLACEHOLDER,
-  SEND_TO_TEAM_SHORT,
 } from "./sendToTeamComposer.i18n";
-import { useMessages } from "gt-react";
+import { resolveAgentTeamAssignments } from "@egresscode/shared/agentTeamSend";
+import { useGT, useMessages } from "gt-react";
 import { ComposerStashBadge } from "./ComposerStashBadge";
 import { ComposerStashMenu } from "./ComposerStashMenu";
 import { useComposerTriggerState } from "./useComposerTriggerState";
@@ -403,9 +399,7 @@ export interface ChatComposerProps {
   draftId: DraftId | null;
   multipleModelSelections: ReadonlyArray<ModelSelection> | null;
   supportsMultipleModels: boolean;
-  onMultipleModelSelectionsChange: React.Dispatch<
-    React.SetStateAction<ReadonlyArray<ModelSelection> | null>
-  >;
+  onMultipleModelSelectionsChange: (selections: ReadonlyArray<ModelSelection> | null) => void;
 
   activeThreadId: ThreadId | null;
   activeThread: Thread | undefined;
@@ -575,7 +569,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     reportedModelSelection,
     activeProjectId,
     agentRoles,
-    agentRoleAssignments,
+    agentRoleAssignments: primaryRoleAssignments,
     projectName,
     compactThreadUnavailable,
     compactDisabled,
@@ -946,8 +940,46 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     lockedInstanceId:
       activeThread?.runtime?.providerInstanceId ?? activeThreadModelSelection?.instanceId,
   });
+  const routeSendToTeamKey = scopedThreadKey(routeThreadRef);
+  const [localTeamSendOverridesByRoute, setLocalTeamSendOverridesByRoute] = useState<
+    Readonly<Record<string, TeamSendOverride>>
+  >({});
+  const effectiveTeamSendOverride =
+    props.teamSendOverride ??
+    readTeamSendOverride(localTeamSendOverridesByRoute, routeSendToTeamKey);
+  const { sendToTeam, sendWithoutTeam } = effectiveTeamSendOverride;
+  const gt = useGT();
+  const selectedSlot = effectiveTeamSendOverride.teamSlot;
+  const updateTeamSlot = useStableCallback((teamSlot: "team1" | "team2" | null) => {
+    const patch = { teamSlot, sendToTeam: teamSlot !== null, sendWithoutTeam: teamSlot === null };
+    if (props.teamSendOverride === undefined) {
+      setLocalTeamSendOverridesByRoute((current) =>
+        applyTeamSendOverridePatch(current, routeSendToTeamKey, patch),
+      );
+    }
+    props.onTeamSendOverrideChange?.(routeSendToTeamKey, patch);
+  });
+  const selectTeam = useStableCallback((teamSlot: "team1" | "team2" | null) => {
+    setMultipleModelSelections(null);
+    updateTeamSlot(teamSlot);
+  });
+  const selectModels = useStableCallback((selections: ReadonlyArray<ModelSelection> | null) => {
+    if (selections !== null) updateTeamSlot(null);
+    setMultipleModelSelections(selections);
+  });
+  const alternateAssignments = resolveAgentTeamAssignments(
+    "team2",
+    agentRoles,
+    primaryRoleAssignments,
+  );
+  const agentRoleAssignments =
+    selectedSlot === "team2" ? alternateAssignments : primaryRoleAssignments;
+  const selectedTeamLead = selectedSlot != null ? agentRoleAssignments.orchestrator : undefined;
+  const dispatchProviderEntry = selectedTeamLead
+    ? providerInstanceEntries.find((entry) => entry.instanceId === selectedTeamLead.instanceId)
+    : selectedProviderEntry;
   const noProviderAvailable =
-    selectedProviderEntry === undefined && multipleModelSelections === null;
+    dispatchProviderEntry === undefined && multipleModelSelections === null;
   const providerCatalogPending = noProviderAvailable && !providerCatalogKnown;
   const showProviderUnavailable = noProviderAvailable && !providerCatalogPending;
   const providerSetupInstanceId = noProviderAvailable
@@ -977,8 +1009,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       : clampManagedRuntimeMode(managedPolicy, compatibleRuntimeMode, compatibleRuntimeModes);
 
   const providerSendBlockReason = getAntigravitySendBlockReason(
-    selectedProviderEntry?.snapshot,
-    selectedModel,
+    dispatchProviderEntry?.snapshot,
+    selectedTeamLead?.model ?? selectedModel,
   );
   const sendDisabledReason =
     externalSendDisabledReason ??
@@ -2531,42 +2563,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     : composerControlsCollapsed
       ? 0
       : expandedControlsIconOnlyBlockCount;
-  const routeSendToTeamKey = scopedThreadKey(routeThreadRef);
-  const [localTeamSendOverridesByRoute, setLocalTeamSendOverridesByRoute] = useState<
-    Readonly<Record<string, TeamSendOverride>>
-  >({});
-  const effectiveTeamSendOverride =
-    props.teamSendOverride ??
-    readTeamSendOverride(localTeamSendOverridesByRoute, routeSendToTeamKey);
-  const { sendToTeam, sendWithoutTeam } = effectiveTeamSendOverride;
-  const setSendWithoutTeam = useStableCallback((next: boolean) => {
-    if (props.teamSendOverride === undefined) {
-      setLocalTeamSendOverridesByRoute((current) =>
-        applyTeamSendOverridePatch(current, routeSendToTeamKey, { sendWithoutTeam: next }),
-      );
-    }
-    props.onTeamSendOverrideChange?.(routeSendToTeamKey, { sendWithoutTeam: next });
-  });
   const threadMessages = props.threadMessages;
   const teamSelectionsForThread = useAtomValue(teamThreadSelectionsAtom(routeSendToTeamKey));
   const isExistingTeamThread =
     teamSelectionsForThread !== null ||
     (routeKind === "server" && isAgentTeamThread(threadMessages));
-  const teamSendAvailable = shouldShowSendWithoutTeam({
-    routeKind,
-    multipleModelCount: multipleModelSelections?.length ?? 0,
-    hasOrchestrator: agentRoleAssignments.orchestrator !== undefined,
-    isExistingTeamThread,
-  });
   const composerMessages = useMessages();
-  const setSendToTeam = useStableCallback((next: boolean) => {
-    if (props.teamSendOverride === undefined) {
-      setLocalTeamSendOverridesByRoute((current) =>
-        applyTeamSendOverridePatch(current, routeSendToTeamKey, { sendToTeam: next }),
-      );
-    }
-    props.onTeamSendOverrideChange?.(routeSendToTeamKey, { sendToTeam: next });
-  });
+  const setSendToTeam = useStableCallback((next: boolean) =>
+    selectTeam(next ? (selectedSlot ?? "team1") : null),
+  );
   const roleAssignmentCount = Object.keys(agentRoleAssignments).length;
   const sendToTeamVisibility = resolveSendToTeamControlVisibility({
     multipleModelSelections,
@@ -2576,6 +2581,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   });
   const teamRoster = resolveTeamSelectionsFromRoleAssignments(agentRoleAssignments);
   const teamBlockReason = resolveSendToTeamBlockReason({
+    strictRoster: true,
     roleAssignments: agentRoleAssignments,
     providerInstanceEntries,
   });
@@ -2594,9 +2600,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           entry.model === orchestratorAssignment.model,
       )
     : undefined;
-  const teammateCount = Math.max(0, teamRoster.length - 1);
-  const sendToTeamDisabled =
-    roleAssignmentCount === 0 || teamBlockReason !== null || teamRoster.length < 2;
+  const teammateCount = Math.max(0, roleAssignmentCount - 1);
+  const sendToTeamDisabled = teamBlockReason !== null;
   const sendToTeamDisabledTooltip = formatSendToTeamDisabledTooltip(
     teamBlockReason,
     roleAssignmentCount === 0,
@@ -2619,19 +2624,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           noTeamRolesLabel: composerMessages(NO_TEAM_ROLES_LABEL),
           teamRolesSummaryLabel,
         };
-  const sendToTeamFooterToggle =
-    sendToTeamVisibility === "footer-and-picker"
-      ? {
-          disabled: sendToTeamDisabled,
-          disabledTooltip: sendToTeamDisabledTooltip,
-          enabledTooltip: formatSendToTeamChipTooltip(
-            orchestratorDisplay?.shortLabel ?? "Orchestrator",
-            teammateCount,
-          ),
-          label: composerMessages(SEND_TO_TEAM_LABEL),
-          shortLabel: composerMessages(SEND_TO_TEAM_SHORT),
-        }
-      : undefined;
   const showTeamRoster = shouldShowTeamRosterTrigger({
     sendToTeam,
     isExistingTeamThread,
@@ -2649,30 +2641,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       )
     : undefined;
   const teamRosterModels = showTeamRoster ? teamRoster : undefined;
-  // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- clears team intent when multi-select or eligibility changes
-  useEffect(() => {
-    if (shouldClearSendToTeamOnMultiSelect(multipleModelSelections)) {
-      setSendToTeam(false);
-      return;
-    }
-    if (
-      shouldClearSendToTeamOnEligibilityLoss({
-        sendToTeam,
-        visibility: sendToTeamVisibility,
-        blockReason: teamBlockReason,
-        noRoles: roleAssignmentCount === 0,
-      })
-    ) {
-      setSendToTeam(false);
-    }
-  }, [
-    multipleModelSelections,
-    sendToTeam,
-    sendToTeamVisibility,
-    teamBlockReason,
-    roleAssignmentCount,
-    setSendToTeam,
-  ]);
   const agentRoleBadges = (() => {
     if (Object.keys(agentRoleAssignments).length === 0) return undefined;
     const badges = new Map<string, string>();
@@ -2716,7 +2684,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       roleBadges={agentRoleBadges}
       multipleModelsEnabled={routeKind === "draft" && supportsMultipleModels}
       multipleModelSelections={multipleModelSelections}
-      onMultipleModelSelectionsChange={setMultipleModelSelections}
+      onMultipleModelSelectionsChange={selectModels}
       selectedModelSelection={selectedModelSelection}
       onProviderModelSelect={onProviderModelSelect}
       activeThreadModelSelection={activeThreadModelSelection}
@@ -2731,11 +2699,61 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       onModelPickerOpenChange={setIsComposerModelPickerOpen}
       modelPickerIconClassName={composerProviderState.modelPickerIconClassName}
       getModelDisabledReason={getModelDisabledReason}
-      sendToTeamVisibility={sendToTeamVisibility}
       sendToTeam={sendToTeam}
-      onSendToTeamChange={setSendToTeam}
       teamSendHeader={teamSendHeader}
-      sendToTeamFooterToggle={sendToTeamFooterToggle}
+      teamModeControl={
+        !isEditingQueuedMessage && pendingUserInputs.length === 0 && !isComposerApprovalState ? (
+          <select
+            className="h-7 min-w-0 max-w-32 shrink rounded-md border bg-background px-1 text-xs"
+            aria-label={gt("Agent mode")}
+            value={
+              multipleModelSelections !== null
+                ? "models"
+                : selectedSlot === undefined
+                  ? "default"
+                  : (selectedSlot ?? "single")
+            }
+            onChange={(event) => {
+              const value = event.target.value;
+              if (value === "single" || value === "team1" || value === "team2")
+                selectTeam(value === "single" ? null : value);
+            }}
+          >
+            {multipleModelSelections !== null && (
+              <option value="models" disabled>
+                {gt("Models")}
+              </option>
+            )}
+            {selectedSlot === undefined && (
+              <option value="default" disabled>
+                {gt("Execution mode")}
+              </option>
+            )}
+            <option value="single">{gt("Single agent")}</option>
+            {(["team1", "team2"] as const).map((slot) => {
+              const reason = resolveSendToTeamBlockReason({
+                strictRoster: true,
+                roleAssignments: slot === "team2" ? alternateAssignments : primaryRoleAssignments,
+                providerInstanceEntries,
+              });
+              const label = slot === "team1" ? gt("Team 1") : gt("Team 2");
+              return (
+                <option key={slot} value={slot} disabled={reason !== null}>
+                  {reason === null
+                    ? label
+                    : label +
+                      " \u00b7 " +
+                      (reason === "orchestrator-unavailable"
+                        ? gt("Orchestrator unavailable")
+                        : reason === "teammates-unavailable"
+                          ? gt("No teammates available")
+                          : gt("Assign an orchestrator and a teammate in Settings"))}
+                </option>
+              );
+            })}
+          </select>
+        ) : null
+      }
       teamTriggerLabel={teamTriggerLabel}
       teamTriggerTooltip={teamTriggerTooltip}
       teamRosterModels={teamRosterModels}
@@ -3499,7 +3517,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         selectedModel,
         selectedProviderModels,
       }),
-      setMultipleModelSelections,
+      setMultipleModelSelections: selectModels,
       validateProviderInput: (providerInput: string) => {
         const validationMessage = getComposerSubmissionValidationMessage({
           prompt: promptRef.current,
@@ -3553,7 +3571,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       reportedModelSelection,
       selectedModelSelection,
       multipleModelSelections,
-      setMultipleModelSelections,
+      selectModels,
       routeKind,
       noProviderAvailable,
       providerSendBlockReason,
@@ -4004,17 +4022,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   <XIcon className="size-3.5" aria-hidden="true" />
                 </button>
               </div>
-            ) : null}
-
-            {teamSendAvailable ? (
-              <label className="mx-3 mb-1 flex items-center gap-2 text-xs text-muted-foreground sm:mx-4">
-                <input
-                  type="checkbox"
-                  checked={sendWithoutTeam}
-                  onChange={(event) => setSendWithoutTeam(event.target.checked)}
-                />
-                Send without the team
-              </label>
             ) : null}
 
             {isComposerCollapsedMobile && speechInput.state.phase === "idle" ? null : (

@@ -629,6 +629,25 @@ describe("thread outbox drain delivery cleanup", () => {
 });
 
 describe("thread outbox delivered creation recovery", () => {
+  it.effect.each(["team2", null] as const)(
+    "restores the edited task's %s slot after launch",
+    (teamSlot) =>
+      Effect.gen(function* () {
+        const launched = queuedMessage({ messageId: "edited-team", text: "launch" });
+        const kept = { ...launched, text: "resend me", teamSlot };
+        const draftKey = `${kept.environmentId}:${kept.threadId}`;
+        composerDrafts.updateComposerDraftSettings(draftKey, { teamSlot: "team1" });
+        yield* Effect.promise(() => harness.manager.enqueue(launched));
+        yield* Effect.promise(() => harness.manager.update(kept));
+        expect(yield* handled(recoverEditedCreationAfterDelivery(launched))).toBe(true);
+        const persisted = yield* Effect.promise(() => new harness.draftFile.File().text());
+        expect(JSON.parse(persisted)).toMatchObject({
+          drafts: { [draftKey]: { text: kept.text, teamSlot } },
+        });
+        expect(remainingMessages()).toEqual([]);
+      }),
+  );
+
   it.effect("keeps an edit accepted while the older payload is persisted to the draft", () =>
     Effect.gen(function* () {
       const message = queuedMessage({
@@ -1099,6 +1118,10 @@ describe("resolveOutboxTurnDispatchPlan", () => {
       ],
       settings: {
         ...DEFAULT_UNIFIED_SETTINGS,
+        providerInstances: {
+          [codexInstanceId]: { driver: ProviderDriverKind.make("codex"), enabled: true },
+          [claudeInstanceId]: { driver: ProviderDriverKind.make("claudeAgent"), enabled: true },
+        },
         agentRoles: [...DEFAULT_AGENT_ROLES],
         agentRoleAssignments: {
           orchestrator: claudeSelection,
@@ -1121,6 +1144,79 @@ describe("resolveOutboxTurnDispatchPlan", () => {
       messages: [],
     } as unknown as OrchestrationV2ThreadProjection;
   }
+
+  it("delivers an explicitly queued alternate team under native execution and keeps Single agent on its composer model", () => {
+    const config = makeServerConfig({
+      ...DEFAULT_UNIFIED_SETTINGS.adaptiveExecution,
+      executionMode: "native",
+    });
+    const input = {
+      projectId: null,
+      threadProjection: null,
+      messageText: "continue",
+      composerSelection: claudeSelection,
+      serverConfig: {
+        ...config,
+        settings: {
+          ...config.settings!,
+          agentRoles: [
+            { id: "orchestrator", label: "Lead", fallbackModelSelection: codexSelection },
+            { id: "worker", label: "Worker", fallbackModelSelection: claudeSelection },
+          ],
+        },
+      },
+    };
+    expect(resolveOutboxTurnDispatchPlan({ ...input, teamSlot: "team2" })).toMatchObject({
+      kind: "ready",
+      modelSelection: codexSelection,
+    });
+    for (const messageText of ["/compact", "/clear"]) {
+      expect(
+        resolveOutboxTurnDispatchPlan({ ...input, teamSlot: "team2", messageText }),
+      ).toMatchObject({
+        kind: "ready",
+        modelSelection: codexSelection,
+        messageText,
+      });
+      expect(
+        resolveOutboxTurnDispatchPlan({
+          ...input,
+          serverConfig: config,
+          teamSlot: "team2",
+          messageText,
+        }),
+      ).toMatchObject({
+        kind: "blocked",
+      });
+    }
+    const projectId = ProjectId.make("project");
+    expect(
+      resolveOutboxTurnDispatchPlan({
+        ...input,
+        teamSlot: "team2",
+        projectId,
+        composerSelection: codexSelection,
+        messageText: "/compact",
+        serverConfig: {
+          ...input.serverConfig,
+          settings: {
+            ...input.serverConfig.settings,
+            projectSettingsOverrides: {
+              [projectId]: { providerInstances: { [codexInstanceId]: { enabled: false } } },
+            },
+          },
+        },
+      }),
+    ).toMatchObject({ kind: "blocked" });
+    expect(resolveOutboxTurnDispatchPlan({ ...input, teamSlot: null })).toMatchObject({
+      kind: "ready",
+      modelSelection: claudeSelection,
+      messageText: "continue",
+    });
+    expect(
+      resolveOutboxTurnDispatchPlan({ ...input, serverConfig: config, teamSlot: "team2" }),
+    ).toMatchObject({ kind: "blocked" });
+  });
 
   it("suppresses team routing on an existing team thread when mode is augmented, manual without team enabled, or teamPolicy is disabled", () => {
     const baseAdaptive = DEFAULT_UNIFIED_SETTINGS.adaptiveExecution;

@@ -98,9 +98,9 @@ describe("reviewDelegationRetryCap", () => {
     );
   });
 
-  it("allows 16 review passes and 12 implementation fixes without raising the stall limit", () => {
+  it("allows 100 review passes and 12 implementation fixes without raising the stall limit", () => {
     assert.equal(MAX_STALLED_REVIEW_ATTEMPTS, 2);
-    assert.equal(MAX_ITEM_REVIEW_PASSES, 16);
+    assert.equal(MAX_ITEM_REVIEW_PASSES, 100);
     assert.equal(MAX_ITEM_IMPLEMENTATION_FIXES, 12);
   });
 

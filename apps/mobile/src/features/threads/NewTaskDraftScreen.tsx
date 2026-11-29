@@ -623,6 +623,7 @@ export function NewTaskDraftScreen(props: {
       return null;
     }
     if (
+      draft.teamSlot == null &&
       environmentConnected &&
       isModelSelectionUnavailable(
         selectedEnvironmentServerConfig,
@@ -687,7 +688,12 @@ export function NewTaskDraftScreen(props: {
     }
     // Persist locally before clearing or leaving the draft; server setup runs on the thread.
     flow.setSubmitting(true);
-    const queued = await settlePromise(() => enqueueThreadOutboxMessage(message));
+    const queued = await settlePromise(() =>
+      enqueueThreadOutboxMessage({
+        ...message,
+        ...(draft.teamSlot === undefined ? {} : { teamSlot: draft.teamSlot }),
+      }),
+    );
     flow.setSubmitting(false);
     if (AsyncResult.isFailure(queued)) {
       const error = squashAtomCommandFailure(queued);

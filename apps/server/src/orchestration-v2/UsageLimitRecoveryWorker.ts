@@ -5,12 +5,13 @@ import {
   type OrchestrationV2Command,
   type OrchestrationV2InternalCommand,
   type OrchestrationV2UsageLimitAlternate,
+  type OrchestrationV2Subagent,
   type ServerProvider,
 } from "@egresscode/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import type { OrchestrationV2DomainEvent } from "@egresscode/contracts";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
@@ -18,7 +19,6 @@ import {
   parseUsageLimitResetAtMs,
   usageLimitAlternateSelections,
 } from "@egresscode/shared/usageLimits";
-import { delegatedRoleFromPrompt } from "../mcp/delegatedTaskModes.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -201,28 +201,25 @@ const makeSweep = Effect.gen(function* () {
       const projectSettings = resolveProjectSettings(preferences, thread.projectId).settings;
       const roles = thread.agentRoles ?? projectSettings.agentRoles ?? [];
       const assignments = thread.agentRoleAssignments ?? projectSettings.agentRoleAssignments;
-      let parentTaskPrompt: string | undefined;
+      let parentTask: OrchestrationV2Subagent | undefined;
       if (
         roles.some((role) => role.fallbackModelSelection != null) &&
         thread.delegatedTaskId != null &&
-        thread.parentThreadId != null &&
-        delegatedRoleFromPrompt(thread.firstUserPrompt) === undefined
+        thread.parentThreadId != null
       ) {
         const taskId = thread.delegatedTaskId;
         const parent = yield* projections
-          .getThreadRecords(thread.parentThreadId, ["subagents"], {
-            omitSettledSubagents: { except: [taskId] },
-          })
-          .pipe(Effect.option);
-        if (Option.isSome(parent)) {
-          parentTaskPrompt = parent.value.subagents.find((task) => task.id === taskId)?.prompt;
-        }
+          .getThreadRecords(thread.parentThreadId, ["subagents"], { subagentIds: [taskId] })
+          .pipe(Effect.catchIf(ProjectionStore.isThreadNotFound, () => Effect.succeed(null)));
+        parentTask = parent?.subagents.find(
+          (task) => task.id === taskId && task.childThreadId === thread.id,
+        );
       }
       return usageLimitAlternateSelections({
         limitedSelection: thread.modelSelection,
         roleFallbackSelection:
-          recoveryRole(thread, roles, assignments, parentTaskPrompt)?.fallbackModelSelection ??
-          null,
+          recoveryRole(thread, roles, assignments, parentTask?.prompt, parentTask?.assignedRole)
+            ?.fallbackModelSelection ?? null,
         fallbackSelection: projectSettings.fallbackModelSelection,
         providers,
         now: nowMs,
@@ -269,13 +266,27 @@ const makeSweep = Effect.gen(function* () {
         nowMs,
         preferences.snoozeLimitedThreads,
       );
-      const offer =
-        command?.type === "message.dispatch" ||
-        thread.pendingRuntimeRequest !== null ||
-        (thread.limitRecovery?.runId === thread.latestRunId &&
-          thread.limitRecovery.resetAt === thread.usageLimitResetAt)
-          ? null
-          : usageLimitChoiceCommand(thread, yield* alternatesFor(thread), nowMs);
+      let offer: ReturnType<typeof usageLimitChoiceCommand> = null;
+      if (
+        command?.type !== "message.dispatch" &&
+        thread.pendingRuntimeRequest === null &&
+        !(
+          thread.limitRecovery?.runId === thread.latestRunId &&
+          thread.limitRecovery.resetAt === thread.usageLimitResetAt
+        )
+      ) {
+        const alternates = yield* Effect.result(alternatesFor(thread));
+        if (Result.isFailure(alternates)) {
+          acted = true;
+          yield* Effect.logWarning("orchestration-v2.limit-recovery.parent-read-failed", {
+            threadId: thread.id,
+            parentThreadId: thread.parentThreadId,
+            error: alternates.failure,
+          });
+          continue;
+        }
+        offer = usageLimitChoiceCommand(thread, alternates.success, nowMs);
+      }
       if (command === null && offer === null) continue;
       yield* Effect.gen(function* () {
         if (offer !== null) {

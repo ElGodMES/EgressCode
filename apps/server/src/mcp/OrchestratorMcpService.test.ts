@@ -4,6 +4,7 @@ import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { vi } from "vite-plus/test";
 import {
+  AgentRole,
   CommandId,
   ContextTransferId,
   DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
@@ -41,6 +42,7 @@ import {
   TurnItemId,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2StoredEvent,
+  type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   type ServerProvider,
   ServerSettings as ServerSettingsContract,
@@ -52,25 +54,31 @@ import * as KeyedLock from "@egresscode/shared/KeyedLock";
 import { checkpointWorkspace } from "@egresscode/provider-testing/replayWorkspace";
 import * as EffectAcpErrors from "effect-acp/errors";
 import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
+import * as EventStore from "../orchestration-v2/EventStore.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ExecutionTelemetryMonitor from "../orchestration-v2/ExecutionTelemetryMonitor.ts";
 import { resolveEffectiveSubagentBudget } from "../orchestration-v2/SubagentTokenBudgetGuard.ts";
@@ -78,6 +86,7 @@ import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
 import { buildAgentTeamLeadPrompt } from "@egresscode/shared/agentTeamSend";
 import { MAX_LINEAGE_DEPTH } from "@egresscode/shared/scratchpad";
 import * as LegacyV1ThreadImporter from "../orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
+import { ChildProcessSpawner } from "effect/process";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -132,6 +141,8 @@ import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
+import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
+import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
@@ -141,6 +152,8 @@ import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import * as ThreadMetadataMcpService from "./ThreadMetadataMcpService.ts";
 import * as OrchestratorHandlers from "./toolkits/orchestrator/handlers.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
+import * as ThreadHandlers from "./toolkits/thread/handlers.ts";
+import { ThreadToolkit } from "./toolkits/thread/tools.ts";
 import {
   ACP_CALLER_DRIVERS,
   ACP_INLINE_CAP_BYTES,
@@ -155,6 +168,7 @@ import {
   isLeafInspectorPrompt,
   isPlannerPrompt,
   LEAF_INSPECTOR_PROMPT_MARKER,
+  PLANNER_PROMPT_MARKER,
   PREINJECTED_ROOT_CONTEXT_GUIDANCE,
   PREINJECTED_STANDING_CHILD_PREAMBLE,
   resolveRuntimeMode,
@@ -183,15 +197,23 @@ vi.mock("./delegatedTaskReceiptGitState.ts", async (importOriginal) => {
   };
 });
 
-vi.mock("@egresscode/shared/KeyedLock", async (importOriginal) => {
-  const actual = await importOriginal<typeof KeyedLock>();
-  return {
-    ...actual,
-    make: vi.fn(actual.make),
-  };
-});
+type LocalDelegation = Extract<OrchestrationV2ServerCommand, { type: "delegated_task.request" }>;
+type ObservedLocalLaunch = LocalDelegation &
+  NonNullable<Orchestrator.DelegationBinding["localLaunch"]>;
+const currentLocalLaunch = Orchestrator.AuthenticatedDelegation.pipe(
+  Effect.map((binding) => {
+    assert.isDefined(binding?.localLaunch);
+    return binding!.localLaunch!;
+  }),
+);
 
 const decodeTarget = Schema.decodeUnknownEffect(OrchestratorMcpTarget);
+const decodeAgentRole = Schema.decodeEffect(AgentRole);
+const decodePersistedTeammateBrief = Schema.decodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({ teammateId: Schema.String, configuredRoleBrief: Schema.String }),
+  ),
+);
 const decodeDelegateTaskInput = Schema.decodeUnknownResult(OrchestratorMcpDelegateTaskInput);
 const decodeServerSettings = Schema.decodeUnknownResult(ServerSettingsContract);
 
@@ -2272,7 +2294,10 @@ describe("OrchestratorMcpService provider resolution", () => {
             streamStoredEventsFrom: () => Stream.never,
             dispatch: (command) =>
               command.type === "delegated_task.request"
-                ? Ref.update(dispatchedPrompts, (prompts) => [...prompts, command.task]).pipe(
+                ? currentLocalLaunch.pipe(
+                    Effect.flatMap(({ childMessage }) =>
+                      Ref.update(dispatchedPrompts, (prompts) => [...prompts, childMessage]),
+                    ),
                     Effect.andThen(
                       Ref.modify(dispatchedTaskPayloads, (queue) => [queue[0], queue.slice(1)]),
                     ),
@@ -3476,7 +3501,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             "# Secondary Companion Instructions\nUse companion RPC contracts.\n",
           );
 
-          const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+          const dispatched = yield* Ref.make<ReadonlyArray<ObservedLocalLaunch>>([]);
           const recordedTasks = yield* Ref.make<
             ReadonlyArray<{
               readonly id: NodeId;
@@ -3512,8 +3537,9 @@ describe("OrchestratorMcpService provider resolution", () => {
               delegatedTaskResultPending: () => Effect.succeed(false),
               dispatch: (command) =>
                 Effect.gen(function* () {
-                  yield* Ref.update(dispatched, (prev) => [...prev, command]);
                   if (command.type === "delegated_task.request") {
+                    const launch = { ...command, ...(yield* currentLocalLaunch) };
+                    yield* Ref.update(dispatched, (prev) => [...prev, launch]);
                     const current = yield* Ref.get(recordedTasks);
                     const createdTask = {
                       id: NodeId.make(`node:ctx-${current.length + 1}`),
@@ -3524,6 +3550,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                       driver: "codex",
                       model: "gpt-5.4",
                       prompt: command.task,
+                      assignedRole: launch.assignedRole,
                       status: "completed",
                       result: "ok",
                     };
@@ -3597,15 +3624,10 @@ describe("OrchestratorMcpService provider resolution", () => {
             });
           }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
 
-          const requests = (yield* Ref.get(dispatched)).filter(
-            (
-              cmd,
-            ): cmd is Extract<OrchestrationV2ServerCommand, { type: "delegated_task.request" }> =>
-              cmd.type === "delegated_task.request",
-          );
+          const requests = yield* Ref.get(dispatched);
           assert.lengthOf(requests, 4);
 
-          const workerPrompt = requests[0]!.task;
+          const workerPrompt = requests[0]!.childMessage;
           assert.isTrue(
             workerPrompt.startsWith("Act as the implementation sub-agent for this task."),
           );
@@ -3622,7 +3644,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           assert.include(workerPrompt, "resolveMaxWaitTimeoutMs");
           assert.notInclude(workerPrompt, "MetroClient.ts");
 
-          const inspectorPrompt = requests[1]!.task;
+          const inspectorPrompt = requests[1]!.childMessage;
           assert.isTrue(inspectorPrompt.startsWith(LEAF_INSPECTOR_PROMPT_MARKER));
           assert.isTrue(isLeafInspectorPrompt(inspectorPrompt));
           assert.include(inspectorPrompt, 'ec_scratchpad or ec_checklist with action: "read" only');
@@ -3638,14 +3660,14 @@ describe("OrchestratorMcpService provider resolution", () => {
           assert.include(inspectorPrompt, "resolveMaxWaitTimeoutMs");
           assert.notInclude(inspectorPrompt, "MetroClient.ts");
 
-          const secondaryPrompt = requests[2]!.task;
+          const secondaryPrompt = requests[2]!.childMessage;
           assert.include(
             secondaryPrompt,
             `<preinjected_workspace_context root="${secondaryRoot}">`,
           );
           assert.include(secondaryPrompt, "# Secondary Companion Instructions");
           assert.equal(requests[3]!.interactionMode, "plan");
-          assert.isTrue(isPlannerPrompt(requests[3]!.task));
+          assert.isTrue(isPlannerPrompt(requests[3]!.childMessage));
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );
@@ -3712,7 +3734,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             ].join("\n"),
           );
 
-          const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+          const dispatched = yield* Ref.make<ReadonlyArray<ObservedLocalLaunch>>([]);
           const recordedTasks = yield* Ref.make<ReadonlyArray<unknown>>([]);
           const dependencies = Layer.mergeAll(
             NodeServices.layer,
@@ -3780,8 +3802,9 @@ describe("OrchestratorMcpService provider resolution", () => {
               delegatedTaskResultPending: () => Effect.succeed(false),
               dispatch: (command) =>
                 Effect.gen(function* () {
-                  yield* Ref.update(dispatched, (prev) => [...prev, command]);
                   if (command.type === "delegated_task.request") {
+                    const launch = { ...command, ...(yield* currentLocalLaunch) };
+                    yield* Ref.update(dispatched, (prev) => [...prev, launch]);
                     const current = yield* Ref.get(recordedTasks);
                     const createdTask = {
                       id: NodeId.make(`node:role-lessons-${current.length + 1}`),
@@ -3792,6 +3815,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                       driver: "codex",
                       model: "gpt-5.4",
                       prompt: command.task,
+                      assignedRole: launch.assignedRole,
                       status: "completed",
                       result: "ok",
                     };
@@ -3857,9 +3881,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))),
           );
 
-          const prompts = (yield* Ref.get(dispatched)).flatMap((cmd) =>
-            cmd.type === "delegated_task.request" ? [cmd.task] : [],
-          );
+          const prompts = (yield* Ref.get(dispatched)).map((launch) => launch.childMessage);
           assert.lengthOf(prompts, 2);
           if (selection === "retarget") {
             assert.include(prompts[0], "# Secondary Role Root");
@@ -3921,7 +3943,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           });
           const probeCalls = yield* Ref.make(0);
 
-          const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+          const dispatched = yield* Ref.make<ReadonlyArray<ObservedLocalLaunch>>([]);
           const recordedTasks = yield* Ref.make<ReadonlyArray<unknown>>([]);
           const dependencies = Layer.mergeAll(
             NodeServices.layer,
@@ -3943,8 +3965,9 @@ describe("OrchestratorMcpService provider resolution", () => {
               delegatedTaskResultPending: () => Effect.succeed(false),
               dispatch: (command) =>
                 Effect.gen(function* () {
-                  yield* Ref.update(dispatched, (prev) => [...prev, command]);
                   if (command.type === "delegated_task.request") {
+                    const launch = { ...command, ...(yield* currentLocalLaunch) };
+                    yield* Ref.update(dispatched, (prev) => [...prev, launch]);
                     const current = yield* Ref.get(recordedTasks);
                     const createdTask = {
                       id: NodeId.make(`node:host-env-${current.length + 1}`),
@@ -3955,6 +3978,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                       driver: "codex",
                       model: "gpt-5.4",
                       prompt: command.task,
+                      assignedRole: launch.assignedRole,
                       status: "completed",
                       result: "ok",
                     };
@@ -4012,9 +4036,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             });
           }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
 
-          const prompts = (yield* Ref.get(dispatched)).flatMap((cmd) =>
-            cmd.type === "delegated_task.request" ? [cmd.task] : [],
-          );
+          const prompts = (yield* Ref.get(dispatched)).map((launch) => launch.childMessage);
           assert.lengthOf(prompts, 2);
           const hostBlock = `${HOST_ENVIRONMENT_GUIDANCE}\n\n${hostXml}`;
           for (const prompt of prompts) {
@@ -4065,7 +4087,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           };
           const detachedRef = yield* Ref.make(false);
 
-          const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+          const dispatched = yield* Ref.make<ReadonlyArray<ObservedLocalLaunch>>([]);
           const recordedTasks = yield* Ref.make<
             ReadonlyArray<{
               readonly id: NodeId;
@@ -4110,8 +4132,9 @@ describe("OrchestratorMcpService provider resolution", () => {
               delegatedTaskResultPending: () => Effect.succeed(false),
               dispatch: (command) =>
                 Effect.gen(function* () {
-                  yield* Ref.update(dispatched, (prev) => [...prev, command]);
                   if (command.type === "delegated_task.request") {
+                    const launch = { ...command, ...(yield* currentLocalLaunch) };
+                    yield* Ref.update(dispatched, (prev) => [...prev, launch]);
                     const current = yield* Ref.get(recordedTasks);
                     const createdTask = {
                       id: NodeId.make(`node:bound-${current.length + 1}`),
@@ -4122,6 +4145,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                       driver: "codex",
                       model: "gpt-5.4",
                       prompt: command.task,
+                      assignedRole: launch.assignedRole,
                       status: "completed",
                       result: "ok",
                     };
@@ -4208,15 +4232,10 @@ describe("OrchestratorMcpService provider resolution", () => {
             Effect.provideService(HostProcess.HomeDirectory, homeRoot),
           );
 
-          const requests = (yield* Ref.get(dispatched)).filter(
-            (
-              cmd,
-            ): cmd is Extract<OrchestrationV2ServerCommand, { type: "delegated_task.request" }> =>
-              cmd.type === "delegated_task.request",
-          );
+          const requests = yield* Ref.get(dispatched);
           assert.lengthOf(requests, 4);
 
-          const worktreePrompt = requests[0]!.task;
+          const worktreePrompt = requests[0]!.childMessage;
           assert.notInclude(worktreePrompt, "<preinjected_workspace_context root=");
           assert.deepEqual(requests[0]!.workspaceStrategy, {
             type: "worktree",
@@ -4224,16 +4243,25 @@ describe("OrchestratorMcpService provider resolution", () => {
             startFromOrigin: false,
           });
 
-          assert.include(requests[1]!.task, `<preinjected_workspace_context root="${boundRoot}">`);
-          assert.include(requests[1]!.task, "# Bound Workspace Instructions");
+          assert.include(
+            requests[1]!.childMessage,
+            `<preinjected_workspace_context root="${boundRoot}">`,
+          );
+          assert.include(requests[1]!.childMessage, "# Bound Workspace Instructions");
           assert.isUndefined(requests[1]!.workspaceStrategy);
 
-          assert.include(requests[2]!.task, `<preinjected_workspace_context root="${boundRoot}">`);
-          assert.include(requests[2]!.task, "# Bound Workspace Instructions");
-          assert.notInclude(requests[2]!.task, "# Home Fallback Instructions");
+          assert.include(
+            requests[2]!.childMessage,
+            `<preinjected_workspace_context root="${boundRoot}">`,
+          );
+          assert.include(requests[2]!.childMessage, "# Bound Workspace Instructions");
+          assert.notInclude(requests[2]!.childMessage, "# Home Fallback Instructions");
 
-          assert.include(requests[3]!.task, `<preinjected_workspace_context root="${homeRoot}">`);
-          assert.include(requests[3]!.task, "# Home Fallback Instructions");
+          assert.include(
+            requests[3]!.childMessage,
+            `<preinjected_workspace_context root="${homeRoot}">`,
+          );
+          assert.include(requests[3]!.childMessage, "# Home Fallback Instructions");
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );
@@ -4285,6 +4313,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                     providerInstanceId: codexInstanceId,
                     model: "gpt-5.4",
                     prompt: command.task,
+                    assignedRole: (yield* currentLocalLaunch).assignedRole,
                     status: "running",
                     result: null,
                   },
@@ -5883,6 +5912,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           Effect.gen(function* () {
             const orchestrator = yield* Orchestrator.OrchestratorV2;
             return Layer.mock(RemoteDelegation.RemoteDelegation)({
+              pendingRunId: () => Effect.undefined,
               delegate: (_scope, input) =>
                 Effect.gen(function* () {
                   const run = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
@@ -10196,8 +10226,11 @@ describe("OrchestratorMcpService thread stop", () => {
   };
 
   // A provider whose turns run until they are interrupted.
-  const liveAdapter = (cwd: string): ProviderAdapter.ProviderAdapterV2["Service"] => ({
-    instanceId,
+  const liveAdapter = (
+    cwd: string,
+    selection: ModelSelection = modelSelection,
+  ): ProviderAdapter.ProviderAdapterV2["Service"] => ({
+    instanceId: selection.instanceId,
     driver,
     getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
@@ -10206,16 +10239,16 @@ describe("OrchestratorMcpService thread stop", () => {
         const now = yield* DateTime.now;
         const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
         return {
-          instanceId,
+          instanceId: selection.instanceId,
           driver,
           providerSessionId: input.providerSessionId,
           providerSession: {
             id: input.providerSessionId,
             driver,
-            providerInstanceId: instanceId,
+            providerInstanceId: selection.instanceId,
             status: "ready",
             cwd,
-            model: modelSelection.model,
+            model: selection.model,
             capabilities: CodexProviderCapabilitiesV2,
             createdAt: now,
             updatedAt: now,
@@ -10226,7 +10259,7 @@ describe("OrchestratorMcpService thread stop", () => {
             Effect.succeed({
               id: ProviderThreadId.make(`provider-thread:${appThreadId}`),
               driver,
-              providerInstanceId: instanceId,
+              providerInstanceId: selection.instanceId,
               providerSessionId: input.providerSessionId,
               appThreadId,
               ownerNodeId: null,
@@ -10257,7 +10290,7 @@ describe("OrchestratorMcpService thread stop", () => {
                 completedAt: null,
               },
             }).pipe(Effect.asVoid),
-          steerTurn: () => Effect.die("unused"),
+          steerTurn: () => Effect.void,
           interruptTurn: () => Effect.void,
           respondToRuntimeRequest: () => Effect.die("unused"),
           readThreadSnapshot: () => Effect.die("unused"),
@@ -10266,6 +10299,409 @@ describe("OrchestratorMcpService thread stop", () => {
         };
       }),
   });
+
+  it.effect("persists explicit team slot dispatch across two acknowledged steers", () =>
+    Effect.gen(function* () {
+      const cwd = yield* checkpointWorkspace("mcp-team-switch");
+      const team1 = { ...modelSelection, options: [{ id: "fastMode", value: false }] };
+      const team2 = {
+        instanceId: ProviderInstanceId.make("codex-team-two"),
+        model: "worker-two",
+        options: [{ id: "fastMode", value: true }],
+      };
+      const providers: ServerProvider[] = [team1, team2].map((selection) => ({
+        instanceId: selection.instanceId,
+        driver,
+        enabled: true,
+        installed: true,
+        version: "test",
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-09-13T00:00:00.000Z",
+        models: [
+          {
+            slug: selection.model,
+            name: selection.model,
+            isCustom: false,
+            capabilities: {
+              optionDescriptors: [{ id: "fastMode", type: "boolean", label: "Fast" }],
+            },
+          },
+        ],
+        slashCommands: [],
+        skills: [],
+      }));
+      const settings = {
+        providerInstances: Object.fromEntries(
+          providers.map((provider) => [provider.instanceId, { driver, enabled: true }]),
+        ),
+        agentRoles: DEFAULT_AGENT_ROLES.map((role) =>
+          role.id === "coder" ? { ...role, fallbackModelSelection: team2 } : role,
+        ),
+        agentRoleAssignments: { orchestrator: team1, coder: team1 },
+      };
+      const adapters = ProviderAdapterRegistry.layerFromAdapters([
+        liveAdapter(cwd, team1),
+        liveAdapter(cwd, team2),
+      ]);
+      const database = Layer.succeedContext(yield* Layer.build(SqlitePersistence.layerMemory));
+      const atAdmission = yield* Deferred.make<void>();
+      const resumeAdmission = yield* Deferred.make<void>();
+      const pauseNextAdmission = yield* Ref.make(false);
+      const replay = ProviderReplayHarness.layerWithRegistry(
+        { name: "mcp-team-switch" },
+        adapters,
+        {
+          databaseLayer: database,
+          runEffectWorker: false,
+          wrapProjectionStore: (store) => ({
+            ...store,
+            getNextTurnItemOrdinal: (id) =>
+              Effect.gen(function* () {
+                if (id === threadId && (yield* Ref.getAndSet(pauseNextAdmission, false))) {
+                  yield* Deferred.succeed(atAdmission, undefined);
+                  yield* Deferred.await(resumeAdmission);
+                }
+                return yield* store.getNextTurnItemOrdinal(id);
+              }),
+          }),
+          providers: Effect.succeed(providers),
+          settings,
+        },
+      );
+      const threads = ThreadManagementService.layer.pipe(
+        Layer.provideMerge(replay),
+        Layer.provide(ServerSettings.layerTest(settings)),
+        Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(database))),
+      );
+      const dependencies = layerOrchestratorService.pipe(
+        Layer.provideMerge(threads),
+        Layer.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            adapters,
+            ServerSettings.layerTest(settings),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed(providers),
+            }),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: (id) =>
+                Effect.succeedSome({ id, title: "Team switch", workspaceRoot: cwd } as Project),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          ),
+        ),
+      );
+      const sinkLayer = EventSink.layer.pipe(
+        Layer.provide(Layer.mergeAll(EventStore.layer, ProjectionStore.layer)),
+        Layer.provide(database),
+      );
+      const config = ServerConfig.layerTest(cwd, { prefix: "ec-team-resume-" });
+      const limited = yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const scope: McpInvocationScope = {
+          ...client,
+          client: undefined,
+          requestNamespace: "mcp-team-switch",
+          thread: {
+            threadId,
+            providerInstanceId: instanceId,
+            providerSessionId: "mcp-team-switch",
+          },
+        };
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create"),
+          threadId,
+          projectId: ProjectId.make("project:mcp-team-switch"),
+          title: "Team switch",
+          modelSelection: team1,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: cwd,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const running = yield* orchestrator.streamDomainEvents.pipe(
+          Stream.filter(
+            (event) =>
+              event.threadId === threadId &&
+              event.type === "provider-turn.updated" &&
+              event.payload.status === "running",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped,
+        );
+        const opening = MessageId.make("message:team-opening");
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("start"),
+          threadId,
+          messageId: opening,
+          text: "Use the team.",
+          attachments: [],
+          teamSlot: "team1",
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        yield* Fiber.join(running);
+        const initial = yield* orchestrator.getThreadProjection(threadId);
+        const leadRun = initial.runs[0]!;
+        const session = initial.providerThreads[0]!.providerSessionId;
+        assert.isNotNull(session);
+        const submitSteer = (slot: "team1" | "team2") =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(slot),
+            threadId,
+            messageId: MessageId.make("steer-" + slot),
+            text: "Switch teams.",
+            attachments: [],
+            teamSlot: slot,
+            dispatchMode: { type: "steer_active", targetRunId: leadRun.id },
+            createdBy: "user",
+            creationSource: "web",
+          });
+        const checkSteer = (slot: "team1" | "team2") =>
+          Effect.gen(function* () {
+            const current = yield* orchestrator.getThreadProjection(threadId);
+            assert.equal(
+              current.messages.find((row) => row.id === opening)?.acceptedTeamSteer?.slot,
+              slot,
+            );
+            assert.equal(current.runs[0]?.id, leadRun.id);
+            assert.equal(current.providerThreads[0]?.providerSessionId, session);
+          });
+        const send = (key: string, stale: ModelSelection) =>
+          service.delegateTask(scope, {
+            clientRequestId: key,
+            task: "Implement the fix.",
+            teammateId: "coder",
+            target: {
+              providerInstanceId: stale.instanceId,
+              model: stale.model,
+              options: stale.options,
+            },
+          });
+        const rawCommand = {
+          type: "delegated_task.request",
+          commandId: CommandId.make("untrusted-slot"),
+          parentThreadId: threadId,
+          parentRunId: leadRun.id,
+          parentNodeId: leadRun.rootNodeId!,
+          createdBy: "agent",
+          creationSource: "mcp",
+          modelSelection: team2,
+          teamSlot: "team1",
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          task: "Forged selection",
+        } as const;
+        const forged = yield* orchestrator.dispatch(rawCommand).pipe(Effect.flip);
+        assert.equal(forged._tag, "OrchestratorDispatchError");
+        const one = yield* send("one", team2);
+        const originalTask = (yield* orchestrator.getThreadProjection(threadId)).subagents[0]!;
+        const originalChild = (yield* orchestrator.getThreadProjection(one.childThreadId!))
+          .runs[0]!;
+        const failedAt = yield* DateTime.now;
+        yield* (yield* EventSink.EventSinkV2).write({
+          events: [
+            {
+              id: EventId.make("fail-before-resume"),
+              type: "run.updated",
+              threadId: originalChild.threadId,
+              runId: originalChild.id,
+              occurredAt: failedAt,
+              payload: { ...originalChild, status: "failed", completedAt: failedAt },
+            },
+            {
+              id: EventId.make("fail-task-before-resume"),
+              type: "subagent.updated",
+              threadId,
+              runId: leadRun.id,
+              occurredAt: failedAt,
+              payload: {
+                ...originalTask,
+                status: "failed",
+                result: "Worker exited.",
+                completedAt: failedAt,
+              },
+            },
+          ],
+        });
+        const reservationScope = yield* teamScratchpadScope(threadId);
+        yield* reserveTeamFiles(reservationScope, {
+          ownerThreadId: one.childThreadId!,
+          ownerLabel: "Coder",
+          root: cwd,
+          files: ["src/resume.ts"],
+          mode: "block",
+        });
+        const reservationsBefore = yield* listTeamReservations(reservationScope);
+        assert.lengthOf(reservationsBefore, 1);
+        yield* submitSteer("team2");
+        yield* Ref.set(pauseNextAdmission, true);
+        const racing = yield* service
+          .delegateTask(scope, {
+            clientRequestId: "racing-resume",
+            task: "Resume the interrupted implementation.",
+            teammateId: "coder",
+            resumeFromTaskId: one.taskId,
+          })
+          .pipe(Effect.result, Effect.forkScoped);
+        yield* Effect.raceFirst(
+          Deferred.await(atAdmission),
+          Fiber.join(racing).pipe(
+            Effect.flatMap((result) =>
+              Effect.die(new Error("Resume finished before admission: " + JSON.stringify(result))),
+            ),
+          ),
+        );
+        const accepted = yield* orchestrator.streamDomainEvents.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "message.updated" &&
+              event.payload.id === opening &&
+              event.payload.acceptedTeamSteer?.slot === "team2",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped,
+        );
+        const draining = yield* worker.drain().pipe(Effect.forkScoped);
+        yield* Fiber.join(accepted);
+        yield* checkSteer("team2");
+        assert.deepEqual(yield* listTeamReservations(reservationScope), reservationsBefore);
+        yield* Deferred.succeed(resumeAdmission, undefined);
+        const rejected = yield* Fiber.join(racing);
+        assert.isTrue(Result.isFailure(rejected));
+        if (Result.isFailure(rejected)) assert.equal(rejected.failure.code, "parent_not_active");
+        assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).subagents, 1);
+        assert.deepEqual(yield* listTeamReservations(reservationScope), reservationsBefore);
+        yield* Fiber.join(draining);
+        const two = yield* send("two", team1);
+        assert.equal((yield* send("one", team2)).childThreadId, one.childThreadId);
+        yield* submitSteer("team1");
+        yield* worker.drain();
+        yield* checkSteer("team1");
+        const three = yield* send("three", team2);
+        const parentTasks = (yield* orchestrator.getThreadProjection(threadId)).subagents;
+        assert.deepEqual(
+          [one, two, three].map(
+            ({ taskId }) => parentTasks.find((task) => task.id === taskId)?.teamSlot,
+          ),
+          ["team1", "team2", "team1"],
+        );
+        const transcript = yield* Effect.forEach([one, two, three], (child) =>
+          Effect.gen(function* () {
+            const projection = yield* orchestrator.getThreadProjection(child.childThreadId!);
+            return { child: projection.thread.id, selection: projection.runs[0]?.modelSelection };
+          }),
+        );
+        assert.equal(new Set(transcript.map((row) => row.child)).size, 3);
+        assert.deepEqual(
+          transcript.map((row) => row.selection),
+          [team1, team2, team1],
+        );
+        const limitedChild = yield* orchestrator.getThreadProjection(three.childThreadId!);
+        return {
+          run: limitedChild.runs[0]!,
+          task: parentTasks.find((task) => task.id === three.taskId)!,
+        };
+      }).pipe(
+        Effect.provide(dependencies),
+        Effect.provide(config),
+        Effect.provide(sinkLayer),
+        Effect.provide(NodeServices.layer),
+      );
+      const run = limited.run;
+      const now = yield* DateTime.now;
+      yield* EventSink.EventSinkV2.pipe(
+        Effect.flatMap((sink) =>
+          sink.write({
+            events: [
+              {
+                id: EventId.make("failed-on-quota"),
+                type: "run.updated",
+                threadId: run.threadId,
+                runId: run.id,
+                occurredAt: now,
+                payload: { ...run, status: "failed", completedAt: now },
+              },
+              {
+                id: EventId.make("quota-error"),
+                type: "turn-item.updated",
+                threadId: run.threadId,
+                runId: run.id,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make("item:quota"),
+                  threadId: run.threadId,
+                  runId: run.id,
+                  nodeId: run.rootNodeId,
+                  providerThreadId: run.providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 3,
+                  status: "failed",
+                  title: "Usage limit",
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  type: "error",
+                  failure: {
+                    class: "usage_limit",
+                    message: "Usage limit reached.",
+                    code: null,
+                    retryable: null,
+                    resetAt: null,
+                  },
+                },
+              },
+            ],
+          }),
+        ),
+        Effect.provide(sinkLayer),
+      );
+      const retry = Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        return yield* orchestrator.failoverSubagentUsageLimit(run.threadId, run.id);
+      });
+      for (let attempt = 0; attempt < 2; attempt++) {
+        assert.isNull(yield* retry.pipe(Effect.provide(replay)));
+      }
+      const { teamSlot: _slot, ...legacyTask } = limited.task;
+      yield* EventSink.EventSinkV2.pipe(
+        Effect.flatMap((sink) =>
+          sink.write({
+            events: [
+              {
+                id: EventId.make("legacy-task"),
+                type: "subagent.updated",
+                threadId,
+                runId: limited.task.runId!,
+                nodeId: limited.task.id,
+                occurredAt: now,
+                payload: legacyTask,
+              },
+            ],
+          }),
+        ),
+        Effect.provide(sinkLayer),
+      );
+      assert.isNotNull(yield* retry.pipe(Effect.provide(replay)));
+    }),
+  );
 
   it.effect.each([
     {
@@ -11069,7 +11505,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             Effect.gen(function* () {
               if (command.type === "delegated_task.request") {
                 if (command.task.includes("Review the managed receipt")) {
-                  yield* Ref.set(reviewerPrompt, command.task);
+                  yield* Ref.set(reviewerPrompt, (yield* currentLocalLaunch).childMessage);
                 }
                 const priorDispatch = yield* Ref.get(reuseDispatch);
                 if ((reusing || caseEquivalentInherited) && priorDispatch === undefined)
@@ -14332,7 +14768,8 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                   if (command.type !== "delegated_task.request") {
                     return { sequence: 2, storedEvents: [] } as never;
                   }
-                  yield* Ref.update(dispatchedPromptsRef, (list) => [...list, command.task]);
+                  const { childMessage } = yield* currentLocalLaunch;
+                  yield* Ref.update(dispatchedPromptsRef, (list) => [...list, childMessage]);
                   const id = IdAllocator.derive.delegatedTaskNode({ commandId: command.commandId });
                   const derivedChildId = IdAllocator.derive.delegatedTaskThread({
                     commandId: command.commandId,
@@ -14550,7 +14987,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           const stageRef = yield* Ref.make<
             "prior_running" | "prior_terminal" | "resumed_running" | "resumed_completed"
           >("prior_running");
-          const dispatchedCommandsRef = yield* Ref.make<Array<DelegatedTaskRequestCommand>>([]);
+          const dispatchedCommandsRef = yield* Ref.make<Array<ObservedLocalLaunch>>([]);
           const gitCallsRef = yield* Ref.make<
             Array<{ readonly cwd: string; readonly args: ReadonlyArray<string> }>
           >([]);
@@ -14702,7 +15139,8 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                   if (command.type === "delegated_task.request") {
                     const existing = yield* Ref.get(dispatchedCommandsRef);
                     const isFirst = existing.length === 0;
-                    yield* Ref.update(dispatchedCommandsRef, (list) => [...list, command]);
+                    const launch = { ...command, ...(yield* currentLocalLaunch) };
+                    yield* Ref.update(dispatchedCommandsRef, (list) => [...list, launch]);
                     const id = isFirst ? priorTaskId : resumedTaskId;
                     const resolvedChildThreadId = isFirst
                       ? priorChildThreadId
@@ -14854,23 +15292,26 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             assert.equal(commands.length, 2);
             const resumedCommand = commands[1]!;
             assert.equal(resumedCommand.resumedFromTaskId, priorTaskId);
-            assert.include(resumedCommand.task, "<recovery_context");
-            assert.include(resumedCommand.task, `sourceTaskId: ${priorTaskId}`);
-            assert.include(resumedCommand.task, `sourceStatus: ${priorStatus}`);
-            assert.include(resumedCommand.task, "checklistItemId: item-recover");
-            assert.include(resumedCommand.task, `originalBaseSha: ${originalBaseSha}`);
-            assert.include(resumedCommand.task, `handoffTaskIds: ${surveyTaskId}`);
-            assert.include(resumedCommand.task, surveySummary);
-            assert.include(resumedCommand.task, "### Latest ec_scratchpad tail");
+            assert.include(resumedCommand.childMessage, "<recovery_context");
+            assert.include(resumedCommand.childMessage, `sourceTaskId: ${priorTaskId}`);
+            assert.include(resumedCommand.childMessage, `sourceStatus: ${priorStatus}`);
+            assert.include(resumedCommand.childMessage, "checklistItemId: item-recover");
+            assert.include(resumedCommand.childMessage, `originalBaseSha: ${originalBaseSha}`);
+            assert.include(resumedCommand.childMessage, `handoffTaskIds: ${surveyTaskId}`);
+            assert.include(resumedCommand.childMessage, surveySummary);
+            assert.include(resumedCommand.childMessage, "### Latest ec_scratchpad tail");
             assert.include(
-              resumedCommand.task,
+              resumedCommand.childMessage,
               priorStatus === "failed" ? "END_OF_FAILED_REPORT" : "Parser progress",
             );
-            assert.include(resumedCommand.task, "### Git status");
-            assert.include(resumedCommand.task, `### Git diff --numstat (vs ${originalBaseSha})`);
-            assert.include(resumedCommand.task, "### Prior partial summary / error");
+            assert.include(resumedCommand.childMessage, "### Git status");
+            assert.include(
+              resumedCommand.childMessage,
+              `### Git diff --numstat (vs ${originalBaseSha})`,
+            );
+            assert.include(resumedCommand.childMessage, "### Prior partial summary / error");
 
-            const recoveryMatch = resumedCommand.task.match(
+            const recoveryMatch = resumedCommand.childMessage.match(
               /<recovery_context chars="\d+">[\s\S]*?<\/recovery_context>/,
             );
             assert.isNotNull(recoveryMatch);
@@ -14943,7 +15384,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           const isolatedBranch = "ec/isolated-worker";
           const resumeScope = makeResumeScope(testParentThreadId, "worktree");
 
-          const commandsRef = yield* Ref.make<Array<DelegatedTaskRequestCommand>>([]);
+          const commandsRef = yield* Ref.make<Array<ObservedLocalLaunch>>([]);
           const gitCwdsRef = yield* Ref.make<Array<string>>([]);
           const task2FailedRef = yield* Ref.make(false);
 
@@ -15059,7 +15500,8 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                 Effect.gen(function* () {
                   if (command.type === "delegated_task.request") {
                     const existing = yield* Ref.get(commandsRef);
-                    yield* Ref.update(commandsRef, (list) => [...list, command]);
+                    const launch = { ...command, ...(yield* currentLocalLaunch) };
+                    yield* Ref.update(commandsRef, (list) => [...list, launch]);
                     const isFirstResume = existing.length === 0;
                     const id = isFirstResume ? task2Id : task3Id;
                     const resolvedChildThreadId = isFirstResume ? child2Id : child3Id;
@@ -15173,11 +15615,14 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                 worktreePath: literalSeedRoot.trim(),
                 branch: isolatedBranch,
               });
-              assert.include(cmd.task, `<preinjected_workspace_context root="${literalSeedRoot}">`);
-              assert.include(cmd.task, "# Isolated Worktree Rules");
-              assert.notInclude(cmd.task, "# Parent Rules");
-              assert.include(cmd.task, "- worktreeReused: true");
-              assert.include(cmd.task, `- originalBaseSha: ${originalBaseSha}`);
+              assert.include(
+                cmd.childMessage,
+                `<preinjected_workspace_context root="${literalSeedRoot}">`,
+              );
+              assert.include(cmd.childMessage, "# Isolated Worktree Rules");
+              assert.notInclude(cmd.childMessage, "# Parent Rules");
+              assert.include(cmd.childMessage, "- worktreeReused: true");
+              assert.include(cmd.childMessage, `- originalBaseSha: ${originalBaseSha}`);
             }
             const cwds = yield* Ref.get(gitCwdsRef);
             assert.isTrue(cwds.length >= 2);
@@ -15940,8 +16385,18 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             assert.isUndefined(rollbackItem?.claim);
 
             const reservationsAfterRollback = yield* listTeamReservations(scratchpadScope);
-            assert.equal(reservationsAfterRollback.length, 1);
-            assert.equal(reservationsAfterRollback[0]?.ownerThreadId, testSiblingThreadId);
+            assert.sameMembers(
+              reservationsAfterRollback.map((r) => r.ownerThreadId),
+              [priorChild2Id, testSiblingThreadId],
+            );
+            assert.deepEqual(
+              reservationsAfterRollback.find((r) => r.ownerThreadId === priorChild2Id)?.files,
+              ["src/rollback.ts"],
+            );
+            assert.deepEqual(
+              (yield* Ref.get(dispatchedTasksRef)).map((task) => task.id),
+              [resumedTask1Id],
+            );
 
             const retriedResume2 = yield* service.delegateTask(resumeScope, {
               resumeFromTaskId: priorTask2Id,
@@ -15950,6 +16405,12 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               clientRequestId: "handoff-retry-2",
             });
             assert.equal(retriedResume2.taskId, resumedTask2Id);
+            assert.deepEqual(
+              (yield* listTeamReservations(scratchpadScope)).find(
+                (r) => r.ownerThreadId === resumedChild2Id,
+              )?.files,
+              ["src/rollback.ts"],
+            );
             assert.equal(
               (yield* readTeamChecklist(scratchpadScope)).items.find(
                 (item) => item.id === "item-rollback",
@@ -16478,6 +16939,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             });
 
             const remoteLayer = Layer.mock(RemoteDelegation.RemoteDelegation)({
+              pendingRunId: () => Effect.undefined,
               delegate: (_scope, forwardedInput) =>
                 Effect.gen(function* () {
                   const count = (yield* Ref.get(remoteForwardedRef)).length + 1;
@@ -17099,6 +17561,9 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
   const makePlanDelegationFixture = (
     workspaceRoot = process.cwd(),
     options?: {
+      readonly openingMessages?: () => ReadonlyArray<
+        Partial<OrchestrationV2ThreadProjection["messages"][number]>
+      >;
       readonly providers?: ReadonlyArray<ServerProvider>;
       readonly getProviders?: Effect.Effect<ReadonlyArray<ServerProvider>>;
       readonly remoteProviders?: OrchestratorMcpCapabilitiesResult["providers"];
@@ -17114,14 +17579,13 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
       readonly afterDispatch?: (
         commandId: CommandId,
       ) => Effect.Effect<void, Orchestrator.OrchestratorV2Error>;
-      readonly beforeRemoteDispatch?: Effect.Effect<void, OrchestratorMcpFailure>;
+      readonly onRemoteReply?: Effect.Effect<void, OrchestratorMcpFailure>;
       readonly afterRemoteDispatch?: Effect.Effect<void, OrchestratorMcpFailure>;
       readonly afterReceipt?: Effect.Effect<boolean>;
       readonly onSubagentRecords?: (
         fields: ReadonlyArray<string> | undefined,
         filter: { readonly subagentIds?: ReadonlyArray<NodeId> } | undefined,
       ) => Effect.Effect<void, Orchestrator.OrchestratorV2Error>;
-      readonly onGetSettings?: Effect.Effect<void>;
     },
   ) =>
     Effect.gen(function* () {
@@ -17131,9 +17595,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
       const testParentRunId = RunId.make("run:plan-parent-matrix");
       const testParentNodeId = NodeId.make("node:plan-parent-matrix");
       const planScope = makeResumeScope(testParentThreadId, "plan-parent-matrix");
-      const dispatchedRef = yield* Ref.make<
-        Array<Extract<OrchestrationV2ServerCommand, { readonly type: "delegated_task.request" }>>
-      >([]);
+      const dispatchedRef = yield* Ref.make<Array<ObservedLocalLaunch>>([]);
       const parentInteractionModeRef = yield* Ref.make<"plan" | "default">("plan");
       const receipts = new Map<CommandId, NodeId>();
       let remoteFallbackSequence = 0;
@@ -17142,15 +17604,24 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
         ...DEFAULT_AGENT_ROLES,
         { id: "performance-specialist", label: "Performance Inspector", prompt: performanceBrief },
       ]);
-      const remoteCalls: Array<
-        Parameters<RemoteDelegation.RemoteDelegation["Service"]["delegate"]>[1]
-      > = [];
+      type RemoteDelegateArgs = Parameters<
+        RemoteDelegation.RemoteDelegation["Service"]["delegate"]
+      >;
+      const remoteCalls: Array<RemoteDelegateArgs[1]> = [];
+      const remoteAdmissions = new Map<
+        CommandId,
+        {
+          readonly input: RemoteDelegateArgs[1];
+          readonly publicTask: string;
+        }
+      >();
       const subagentsRef = yield* Ref.make<
         Array<{
           readonly id: NodeId;
           readonly childThreadId: ThreadId | null;
           readonly prompt: string;
           readonly title?: string | null;
+          readonly assignedRole?: ObservedLocalLaunch["assignedRole"] | undefined;
           readonly status: "running" | "completed" | "failed";
           readonly remoteChild?: OrchestrationV2RemoteTaskChild | undefined;
         }>
@@ -17235,6 +17706,11 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             const owner = subagents.find((item) => item.childThreadId === threadId);
             return {
               ...idleThreadProjection(makePlanShell(threadId, parentMode)),
+              messages:
+                threadId === testParentThreadId
+                  ? (options?.openingMessages?.().map((message) => ({ threadId, ...message })) ??
+                    [])
+                  : [],
               thread: {
                 ...makePlanShell(threadId, parentMode),
                 ...(threadId === testParentThreadId
@@ -17246,6 +17722,9 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                   ? [
                       {
                         id: testParentRunId,
+                        ...(options?.openingMessages
+                          ? { userMessageId: MessageId.make("message:plan-opening") }
+                          : {}),
                         ordinal: 1,
                         status: "running",
                         rootNodeId: testParentNodeId,
@@ -17277,6 +17756,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                       driver: "codex",
                       model: "gpt-5.4",
                       prompt: item.prompt,
+                      assignedRole: item.assignedRole,
                       title: item.title ?? null,
                       status: item.status,
                       ...(item.remoteChild === undefined ? {} : { remoteChild: item.remoteChild }),
@@ -17309,8 +17789,11 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                     });
               if (!receipts.has(command.commandId)) {
                 receipts.set(command.commandId, id);
-                if (command.type === "delegated_task.request") {
-                  yield* Ref.update(dispatchedRef, (items) => [...items, command]);
+                const localLaunch =
+                  command.type === "delegated_task.request" ? yield* currentLocalLaunch : undefined;
+                if (command.type === "delegated_task.request" && localLaunch) {
+                  const launch = { ...command, ...localLaunch };
+                  yield* Ref.update(dispatchedRef, (items) => [...items, launch]);
                 }
                 yield* Ref.update(subagentsRef, (items) => [
                   ...items.map((item) =>
@@ -17320,6 +17803,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                     id,
                     childThreadId,
                     prompt: command.task,
+                    assignedRole: localLaunch?.assignedRole,
                     title: command.title ?? null,
                     status: "running" as const,
                     ...(command.type === "delegated_task.remote.request"
@@ -17368,7 +17852,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           }),
       });
 
-      const baseServerSettingsLayer = ServerSettings.layerTest({
+      const serverSettingsLayer = ServerSettings.layerTest({
         agentRoleAssignments: {
           inspector: { instanceId: codexInstanceId, model: "gpt-5.4" },
           "performance-inspector": { instanceId: codexInstanceId, model: "gpt-5.4" },
@@ -17384,20 +17868,6 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           },
         },
       });
-      const serverSettingsLayer =
-        options?.onGetSettings === undefined
-          ? baseServerSettingsLayer
-          : Layer.effect(
-              ServerSettings.ServerSettingsService,
-              Effect.gen(function* () {
-                const settings = yield* ServerSettings.ServerSettingsService;
-                return {
-                  ...settings,
-                  getSettings: settings.getSettings.pipe(Effect.tap(() => options.onGetSettings!)),
-                };
-              }),
-            ).pipe(Layer.provide(baseServerSettingsLayer));
-
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
         NodeCrypto.layer,
@@ -17445,7 +17915,9 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
         Layer.mock(GitVcsDriver.GitVcsDriver)({}),
         Layer.mock(SecretRequests.SecretRequests)({}),
         Layer.mock(RemoteDelegation.RemoteDelegation)({
-          delegate: (scope, input) =>
+          pendingRunId: (_scope, commandId) =>
+            Effect.sync(() => (remoteAdmissions.has(commandId) ? testParentRunId : undefined)),
+          delegate: (scope, input, request, _replay, lifecycle) =>
             Effect.gen(function* () {
               const requestKey =
                 input.clientRequestId ?? `remote-fallback-${++remoteFallbackSequence}`;
@@ -17453,32 +17925,48 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                 `command:mcp:${encodeURIComponent(scope.requestNamespace)}:remote-delegate:${encodeURIComponent(requestKey)}`,
               );
               const taskId = IdAllocator.derive.delegatedTaskNode({ commandId });
-              const childThreadId = IdAllocator.derive.delegatedTaskThread({ commandId });
-              remoteCalls.push(input);
-              yield* options?.beforeRemoteDispatch ?? Effect.void;
-              if (!receipts.has(commandId)) {
-                receipts.set(commandId, taskId);
+              if (receipts.has(commandId)) return { taskId };
+
+              const existing = remoteAdmissions.get(commandId);
+              const admitted = existing ?? {
+                input,
+                publicTask: request?.task ?? input.task,
+              };
+              if (!existing) {
+                if (lifecycle) yield* lifecycle.prepare;
+                remoteAdmissions.set(commandId, admitted);
+              }
+              remoteCalls.push(admitted.input);
+
+              const materialize =
+                lifecycle?.materialize({
+                  teammateId: admitted.input.teammateId,
+                  configuredRoleBrief: admitted.input.configuredRoleBrief,
+                  resolvedSpecialistRole: admitted.input.resolvedSpecialistRole,
+                }) ?? Effect.void;
+              yield* (options?.onRemoteReply ?? Effect.void).pipe(
+                Effect.tapError(() =>
+                  existing ? Effect.void : materialize.pipe(Effect.ignoreCause),
+                ),
+              );
+              yield* materialize;
+
+              yield* Effect.gen(function* () {
                 yield* Ref.update(subagentsRef, (items) => [
                   ...items,
                   {
                     id: taskId,
-                    childThreadId,
-                    prompt: input.task,
-                    title: input.title ?? null,
+                    childThreadId: IdAllocator.derive.delegatedTaskThread({ commandId }),
+                    prompt: admitted.publicTask,
+                    title: admitted.input.title ?? null,
                     status: "running" as const,
                   },
                 ]);
-                yield* options?.afterRemoteDispatch ?? Effect.void;
-              }
-              return {
-                taskId,
-                remoteChild: {
-                  environmentId: input.target.environmentId,
-                  threadId: childThreadId,
-                  label: "Linked",
-                  title: "Linked task",
-                },
-              };
+                receipts.set(commandId, taskId);
+                remoteAdmissions.delete(commandId);
+              }).pipe(Effect.uninterruptible);
+              yield* options?.afterRemoteDispatch ?? Effect.void;
+              return { taskId };
             }),
         }),
         Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
@@ -17740,8 +18228,11 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           const performanceCommand = (yield* Ref.get(dispatchedRef)).at(-1)!;
           assert.equal(performanceCommand.interactionMode, "plan");
           assert.equal(performanceCommand.runtimeMode, "approval-required");
-          assert.include(performanceCommand.task, "Act as the performance-specialist sub-agent");
-          assert.include(performanceCommand.task, performanceBrief);
+          assert.include(
+            performanceCommand.childMessage,
+            "Act as the performance-specialist sub-agent",
+          );
+          assert.include(performanceCommand.childMessage, performanceBrief);
           yield* markFailed(performance.taskId);
           yield* service.delegateTask(planScope, {
             role: "implementation",
@@ -17754,8 +18245,11 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           const resumedPerformance = (yield* Ref.get(dispatchedRef)).at(-1)!;
           assert.equal(resumedPerformance.interactionMode, "plan");
           assert.equal(resumedPerformance.runtimeMode, "approval-required");
-          assert.include(resumedPerformance.task, "Act as the performance-specialist sub-agent");
-          assert.include(resumedPerformance.task, performanceBrief);
+          assert.include(
+            resumedPerformance.childMessage,
+            "Act as the performance-specialist sub-agent",
+          );
+          assert.include(resumedPerformance.childMessage, performanceBrief);
 
           const allCommands = yield* Ref.get(dispatchedRef);
           const resumedCommands = allCommands.slice(matrix.length, -2);
@@ -17794,6 +18288,406 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
     routineModelSelection: briefSelection,
   };
   const linkedBriefTarget = { environmentId: EnvironmentId.make("environment:brief-peer") };
+
+  it.effect(
+    "rejects invalid explicit team slot contexts, ambiguous lanes, and unavailable selections",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const healthy = readyCodexProvider();
+        let exhausted = false;
+        const limited = {
+          ...healthy,
+          usageLimits: {
+            checkedAt: DateTime.formatIso(now),
+            windows: [
+              {
+                id: "limited",
+                label: "Quota",
+                kind: "session" as const,
+                usedPercent: 100,
+                resetsAt: DateTime.formatIso(DateTime.add(now, { minutes: 20 })),
+              },
+            ],
+          },
+        };
+        const id = MessageId.make("message:plan-opening");
+        let runId = RunId.make("unrelated-run");
+        const fixture = yield* makePlanDelegationFixture(undefined, {
+          openingMessages: () => [{ id, runId, role: "user", teamSlot: "team2" }],
+          getProviders: Effect.sync(() => [exhausted ? limited : healthy]),
+          remoteProviders: [],
+        });
+        const role = (id: string) => ({ id, label: id, fallbackModelSelection: briefSelection });
+        yield* Ref.set(fixture.rolesRef, [role("coder"), role("debugger"), role("inspector")]);
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const request = { role: "implementation" as const, task: "Implement the fix." };
+          const send = (extra: Partial<OrchestratorMcpDelegateTaskInput>) =>
+            service.delegateTask(fixture.planScope, { ...request, ...extra }).pipe(Effect.flip);
+          assert.equal((yield* send({})).code, "orchestration_error");
+          runId = RunId.make("run:plan-parent-matrix");
+          assert.equal((yield* send({})).code, "invalid_request");
+          assert.equal((yield* send({ role: "review" })).code, "invalid_request");
+          assert.equal((yield* send({ role: undefined })).code, "invalid_request");
+          assert.equal(
+            (yield* send({ teammateId: "coder", role: "review" })).code,
+            "invalid_request",
+          );
+          const wrongOwner = {
+            ...fixture.planScope,
+            thread: {
+              ...fixture.planScope.thread!,
+              providerInstanceId: ProviderInstanceId.make("unrelated"),
+            },
+          };
+          assert.equal(
+            (yield* service.delegateTask(wrongOwner, request).pipe(Effect.flip)).code,
+            "parent_not_active",
+          );
+          assert.equal(
+            (yield* service
+              .delegateTask(wrongOwner, { ...request, target: linkedBriefTarget })
+              .pipe(Effect.flip)).code,
+            "parent_not_active",
+          );
+          assert.equal(
+            (yield* send({ teammateId: "coder", target: linkedBriefTarget })).code,
+            "provider_unavailable",
+          );
+          exhausted = true;
+          for (const target of [{}, linkedBriefTarget]) {
+            assert.equal(
+              (yield* send({ teammateId: "coder", target })).code,
+              "provider_unavailable",
+            );
+          }
+          assert.deepEqual((yield* service.capabilities(fixture.planScope)).providers, []);
+          assert.isEmpty(yield* Ref.get(fixture.dispatchedRef));
+          assert.isEmpty(fixture.remoteCalls);
+        }).pipe(
+          Effect.provide(
+            OrchestratorMcpService.layer.pipe(Layer.provideMerge(fixture.dependencies)),
+          ),
+        );
+      }),
+  );
+
+  it.effect.each(["local", "linked"] as const)(
+    "binds explicit team slots across accepted steers and replays the original %s child",
+    (destination) =>
+      Effect.gen(function* () {
+        const first = { ...briefSelection, options: [{ id: "fastMode", value: false }] };
+        const second = {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "second-model",
+          options: [{ id: "fastMode", value: true }],
+        };
+        const id = MessageId.make("message:plan-opening");
+        const runId = RunId.make("run:plan-parent-matrix");
+        let acceptedTeamSteer: OrchestrationV2ThreadProjection["messages"][number]["acceptedTeamSteer"];
+        const fixture = yield* makePlanDelegationFixture(undefined, {
+          openingMessages: () => [
+            { id, runId: RunId.make("old-run"), role: "user", teamSlot: null },
+            { id: MessageId.make("other-message"), runId, role: "user", teamSlot: null },
+            { id, runId, role: "user", teamSlot: "team1", acceptedTeamSteer },
+          ],
+          agentRoleAssignments: { coder: first },
+          remoteProviders: [first, second].map((selection) =>
+            linkedProvider(selection.instanceId, ProviderDriverKind.make(selection.instanceId), [
+              { id: selection.model, options: [{ id: "fastMode", values: [true, false] }] },
+            ]),
+          ),
+          providers: [first, second].map(({ instanceId, model }) => ({
+            ...readyCodexProvider(),
+            instanceId,
+            driver: ProviderDriverKind.make(instanceId),
+            models: [
+              {
+                slug: model,
+                name: model,
+                isCustom: false,
+                capabilities: {
+                  optionDescriptors: [{ id: "fastMode", label: "Fast", type: "boolean" }],
+                },
+              },
+            ],
+          })),
+        });
+        yield* Ref.set(
+          fixture.rolesRef,
+          DEFAULT_AGENT_ROLES.map((role) =>
+            role.id === "coder" ? { ...role, fallbackModelSelection: second } : role,
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const request = (key: string, stale: ModelSelection) => ({
+            clientRequestId: key,
+            role: "implementation" as const,
+            task: "Implement the fix.",
+            tier: "routine" as const,
+            target: {
+              ...(destination === "linked" ? linkedBriefTarget : {}),
+              providerInstanceId: stale.instanceId,
+              model: stale.model,
+              options: stale.options,
+            },
+          });
+          const send = (key: string, stale: ModelSelection) =>
+            service.delegateTask(fixture.planScope, request(key, stale));
+          const original = yield* send("first", second);
+          acceptedTeamSteer = { slot: "team2", messageId: MessageId.make("switch"), ordinal: 2 };
+          const capabilities = yield* service.capabilities(fixture.planScope, { search: "second" });
+          assert.deepEqual(
+            capabilities.providers.map((p) => [p.providerInstanceId, p.models.map((m) => m.id)]),
+            [[second.instanceId, [second.model]]],
+          );
+          const switched = yield* send("second", first);
+          assert.notEqual(switched.childThreadId, original.childThreadId);
+          assert.equal((yield* send("first", second)).childThreadId, original.childThreadId);
+          acceptedTeamSteer = { ...acceptedTeamSteer, slot: "team1", ordinal: 3 };
+          yield* send("third", second);
+          const selections =
+            destination === "local"
+              ? (yield* Ref.get(fixture.dispatchedRef)).map((command) => command.modelSelection)
+              : fixture.remoteCalls.map(({ target }) => ({
+                  instanceId: target.providerInstanceId,
+                  model: target.model,
+                  options: target.options,
+                }));
+          assert.deepEqual(selections, [first, second, first]);
+          acceptedTeamSteer = { ...acceptedTeamSteer, slot: null, ordinal: 4 };
+          assert.equal((yield* send("single", second).pipe(Effect.flip)).code, "capability_denied");
+          assert.deepEqual((yield* service.capabilities(fixture.planScope)).providers, []);
+        }).pipe(
+          Effect.provide(
+            OrchestratorMcpService.layer.pipe(Layer.provideMerge(fixture.dependencies)),
+          ),
+        );
+      }),
+  );
+
+  it.effect.each(["local", "linked"] as const)(
+    "binds the resolved Performance Inspector brief to its configured target on %s dispatch",
+    (destination) =>
+      Effect.gen(function* () {
+        const fixture = yield* makePlanDelegationFixture();
+        const target = destination === "linked" ? linkedBriefTarget : {};
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const task = "Performance Inspector: examine allocations.";
+          for (const selectors of [
+            {},
+            { role: "inspector" as const },
+            { teammateId: "performance-specialist" },
+          ]) {
+            for (const mismatch of [
+              { model: "gpt-5.4-mini" },
+              { providerInstanceId: ProviderInstanceId.make("other-provider") },
+            ]) {
+              const result = yield* service
+                .delegateTask(fixture.planScope, {
+                  ...selectors,
+                  task,
+                  target: { ...target, ...mismatch },
+                })
+                .pipe(Effect.result);
+              assert.lengthOf(yield* Ref.get(fixture.dispatchedRef), 0);
+              assert.lengthOf(fixture.remoteCalls, 0);
+              assert.isTrue(Result.isFailure(result) && result.failure.code === "invalid_request");
+            }
+          }
+          yield* service.delegateTask(fixture.planScope, {
+            task,
+            target: { ...target, providerInstanceId: codexInstanceId, model: briefSelection.model },
+          });
+          if (destination === "linked") {
+            assert.propertyVal(
+              fixture.remoteCalls[0],
+              "configuredRoleBrief",
+              fixture.performanceBrief,
+            );
+          } else {
+            assert.include(
+              (yield* Ref.get(fixture.dispatchedRef))[0]!.childMessage,
+              fixture.performanceBrief,
+            );
+          }
+        }).pipe(
+          Effect.provide(
+            OrchestratorMcpService.layer.pipe(Layer.provideMerge(fixture.dependencies)),
+          ),
+        );
+      }),
+  );
+
+  it.effect.each(["local", "linked"] as const)(
+    "requires an exact configured role for an inferred Performance Inspector brief on %s dispatch",
+    (destination) =>
+      Effect.gen(function* () {
+        const fixture = yield* makePlanDelegationFixture();
+        const target = destination === "linked" ? linkedBriefTarget : {};
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          for (const sibling of [
+            { id: "Performance-Specialist", label: "Custom" },
+            { id: "custom", label: "Performance Specialist" },
+          ]) {
+            yield* Ref.set(fixture.rolesRef, [
+              {
+                ...sibling,
+                prompt: "Custom private brief",
+                routineModelSelection: briefSelection,
+              },
+            ]);
+            const result = yield* service
+              .delegateTask(fixture.planScope, {
+                task: "Performance Inspector: examine allocations.",
+                target,
+              })
+              .pipe(Effect.result);
+            assert.lengthOf(yield* Ref.get(fixture.dispatchedRef), 0);
+            assert.lengthOf(fixture.remoteCalls, 0);
+            assert.isTrue(Result.isFailure(result) && result.failure.code === "invalid_request");
+          }
+        }).pipe(
+          Effect.provide(
+            OrchestratorMcpService.layer.pipe(Layer.provideMerge(fixture.dependencies)),
+          ),
+        );
+      }),
+  );
+
+  it.effect.each(["local", "linked"] as const)(
+    "requires an own assignment or a configured fallback for a constructor role on %s dispatch",
+    (destination) =>
+      Effect.gen(function* () {
+        const fixture = yield* makePlanDelegationFixture();
+        const target = destination === "linked" ? linkedBriefTarget : {};
+        const role = yield* decodeAgentRole({
+          id: "constructor",
+          label: "Custom",
+          prompt: "Check the glossary.\n\n  Preserve literal indentation.",
+        });
+        const request = { teammateId: role.id, task: "Check the glossary.", target };
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* Ref.set(fixture.rolesRef, [role]);
+          const result = yield* service
+            .delegateTask(fixture.planScope, request)
+            .pipe(Effect.result);
+          assert.lengthOf(yield* Ref.get(fixture.dispatchedRef), 0);
+          assert.lengthOf(fixture.remoteCalls, 0);
+          assert.isTrue(Result.isFailure(result) && result.failure.code === "invalid_request");
+          const fallback = { ...briefSelection, model: "gpt-5.4-mini" };
+          yield* Ref.set(fixture.rolesRef, [
+            { ...role, fallbackModelSelection: fallback },
+            briefTeammate,
+          ]);
+          yield* service.delegateTask(fixture.planScope, request);
+          yield* service.delegateTask(fixture.planScope, {
+            ...request,
+            teammateId: briefTeammate.id,
+            clientRequestId: "select-other-teammate",
+          });
+          if (destination === "linked") {
+            assert.equal(fixture.remoteCalls[0]?.target.model, fallback.model);
+            assert.propertyVal(fixture.remoteCalls[0], "configuredRoleBrief", role.prompt);
+            assert.propertyVal(fixture.remoteCalls[1], "configuredRoleBrief", briefTeammate.prompt);
+          } else {
+            const [custom, other] = yield* Ref.get(fixture.dispatchedRef);
+            assert.equal(custom!.modelSelection.model, fallback.model);
+            assert.include(custom!.childMessage, `<role_brief>\n${role.prompt}\n</role_brief>`);
+            assert.include(
+              other!.childMessage,
+              `<role_brief>\n${briefTeammate.prompt}\n</role_brief>`,
+            );
+            assert.notInclude(other!.childMessage, role.prompt!);
+          }
+        }).pipe(
+          Effect.provide(
+            OrchestratorMcpService.layer.pipe(Layer.provideMerge(fixture.dependencies)),
+          ),
+        );
+      }),
+  );
+
+  it.effect.each(["missing", "lookup error", "owned"] as const)(
+    "requires thread ownership before reading a review handoff brief (%s)",
+    (ownership) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "ec-handoff-owner-" });
+        const config = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(workspace, { prefix: "ec-handoff-owner-state-" }),
+          ),
+        );
+        const handoffId = NodeId.make("node:handoff-fixture");
+        const fixture = yield* makePlanDelegationFixture(workspace, {
+          onSubagentRecords: (_fields, filter) =>
+            ownership === "lookup error" && filter?.subagentIds?.includes(handoffId)
+              ? Effect.fail(
+                  new OrchestratorProjectionError({
+                    threadId: ThreadId.make("thread:plan-parent-matrix"),
+                  }),
+                )
+              : Effect.void,
+        });
+        if (ownership === "owned") {
+          yield* Ref.set(fixture.subagentsRef, [
+            {
+              id: handoffId,
+              childThreadId: null,
+              status: "completed",
+              prompt: "Summarize the change.",
+            },
+          ]);
+        }
+        const reads: Array<string> = [];
+        const observedFs = Layer.succeed(FileSystem.FileSystem, {
+          ...fs,
+          readFileString: (target, encoding) => {
+            if (path.basename(path.dirname(target)) === "delegated-task-briefs") {
+              reads.push(target);
+              return Effect.succeed('{"teammateId":"coder"}');
+            }
+            return fs.readFileString(target, encoding);
+          },
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const result = yield* service
+            .delegateTask(fixture.planScope, {
+              role: "review",
+              task: "Review the supplied handoff.",
+              handoffTaskIds: [handoffId],
+            })
+            .pipe(Effect.result);
+          if (ownership === "owned") {
+            assert.isTrue(Result.isSuccess(result));
+            assert.isAbove(reads.length, 0);
+            assert.lengthOf(yield* Ref.get(fixture.dispatchedRef), 1);
+          } else {
+            assert.lengthOf(reads, 0);
+            assert.lengthOf(yield* Ref.get(fixture.dispatchedRef), 0);
+            if (Result.isSuccess(result)) assert.fail("Expected handoff rejection");
+            assert.equal(
+              result.failure.code,
+              ownership === "missing" ? "invalid_request" : "orchestration_error",
+            );
+          }
+        }).pipe(
+          Effect.provide(
+            OrchestratorMcpService.layer.pipe(
+              Layer.provideMerge(Layer.mergeAll(fixture.dependencies, config, observedFs)),
+            ),
+          ),
+        );
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 
   it.effect.each(["local", "linked"] as const)(
     "binds a selected role brief to the configured model on %s dispatch",
@@ -17970,7 +18864,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                 })()
               : (() => {
                   assert.deepEqual(dispatched[0]?.tokenBudget, expectedGeneralBudget);
-                  return dispatched[0]!.task;
+                  return dispatched[0]!.childMessage;
                 })();
           assert.include(childPrompt, `<role_brief>\n${generalBrief}\n</role_brief>`);
           assert.notInclude(childPrompt, "Reviewer private checklist.");
@@ -18096,9 +18990,9 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           const resumed = dispatched[1]!;
           assert.equal(resumed.runtimeMode, "full-access");
           assert.equal(resumed.interactionMode, "default");
-          assert.include(resumed.task, `<role_brief>\n${generalBrief}\n</role_brief>`);
-          assert.notInclude(resumed.task, "Act as the performance-specialist");
-          assert.notInclude(resumed.task, "Performance private brief.");
+          assert.include(resumed.childMessage, `<role_brief>\n${generalBrief}\n</role_brief>`);
+          assert.notInclude(resumed.childMessage, "Act as the performance-specialist");
+          assert.notInclude(resumed.childMessage, "Performance private brief.");
         }).pipe(
           Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
         );
@@ -18199,16 +19093,16 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           for (const resumed of [dispatched[1]!, dispatched[2]!]) {
             assert.equal(resumed.runtimeMode, "full-access");
             assert.equal(resumed.interactionMode, "default");
-            assert.include(resumed.task, `<role_brief>\n${generalBrief}\n</role_brief>`);
-            assert.notInclude(resumed.task, "Act as the performance-specialist");
-            assert.notInclude(resumed.task, "Performance private brief.");
+            assert.include(resumed.childMessage, `<role_brief>\n${generalBrief}\n</role_brief>`);
+            assert.notInclude(resumed.childMessage, "Act as the performance-specialist");
+            assert.notInclude(resumed.childMessage, "Performance private brief.");
           }
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect(
-    "persists linked General teammate identity for later local review-round accounting and rolls it back on uncommitted failure",
+    "persists linked General teammate identity for later local review-round accounting",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -18278,56 +19172,6 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             Effect.provide(
               OrchestratorMcpService.layer.pipe(
                 Layer.provideMerge(Layer.merge(fixture.dependencies, config)),
-              ),
-            ),
-          );
-
-          const rollbackConfig = Layer.succeedContext(
-            yield* Layer.build(
-              ServerConfig.layerTest(workspace, { prefix: "ec-linked-general-rollback-state-" }),
-            ),
-          );
-          const { stateDir: rollbackStateDir } = yield* ServerConfig.ServerConfig.pipe(
-            Effect.provide(rollbackConfig),
-          );
-          const rollbackDirectory = path.join(rollbackStateDir, "delegated-task-briefs");
-          const sawBriefBeforeRemoteFailure = yield* Ref.make(false);
-          const rollbackFixture = yield* makePlanDelegationFixture(workspace, {
-            beforeRemoteDispatch: Effect.gen(function* () {
-              const filesBefore = (yield* fs
-                .readDirectory(rollbackDirectory)
-                .pipe(Effect.orDie)).filter((file) => file.endsWith(".json"));
-              assert.lengthOf(filesBefore, 1);
-              yield* Ref.set(sawBriefBeforeRemoteFailure, true);
-              return yield* new OrchestratorMcpFailure({
-                code: "orchestration_error",
-                message: "Remote peer unreachable.",
-              });
-            }),
-          });
-          yield* Ref.set(rollbackFixture.rolesRef, roles);
-          yield* Effect.gen(function* () {
-            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-            const err = yield* service
-              .delegateTask(rollbackFixture.planScope, {
-                teammateId: "general",
-                role: "general",
-                title: "Reviewer",
-                task: "Check glossary remotely.",
-                target: linkedBriefTarget,
-                clientRequestId: "linked-general-rollback",
-              })
-              .pipe(Effect.flip);
-            assert.equal(err.message, "Remote peer unreachable.");
-            assert.isTrue(yield* Ref.get(sawBriefBeforeRemoteFailure));
-            const remaining = (yield* fs.readDirectory(rollbackDirectory)).filter((file) =>
-              file.endsWith(".json"),
-            );
-            assert.isEmpty(remaining);
-          }).pipe(
-            Effect.provide(
-              OrchestratorMcpService.layer.pipe(
-                Layer.provideMerge(Layer.merge(rollbackFixture.dependencies, rollbackConfig)),
               ),
             ),
           );
@@ -18506,10 +19350,13 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             clientRequestId: "emitted-inspector-lead",
           });
           const leadDispatched = (yield* Ref.get(leadFixture.dispatchedRef))[0]!;
-          assert.include(leadDispatched.task, LEAF_INSPECTOR_PROMPT_MARKER);
-          assert.include(leadDispatched.task, `<role_brief>\n${inspectorBrief}\n</role_brief>`);
-          assert.notInclude(leadDispatched.task, perfBrief);
-          assert.notInclude(leadDispatched.task, "Act as the performance-specialist");
+          assert.include(leadDispatched.childMessage, LEAF_INSPECTOR_PROMPT_MARKER);
+          assert.include(
+            leadDispatched.childMessage,
+            `<role_brief>\n${inspectorBrief}\n</role_brief>`,
+          );
+          assert.notInclude(leadDispatched.childMessage, perfBrief);
+          assert.notInclude(leadDispatched.childMessage, "Act as the performance-specialist");
         }).pipe(
           Effect.provide(
             OrchestratorMcpService.layer.pipe(Layer.provideMerge(leadFixture.dependencies)),
@@ -18529,10 +19376,13 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             clientRequestId: "emitted-inspector-planner",
           });
           const plannerDispatched = (yield* Ref.get(plannerFixture.dispatchedRef))[0]!;
-          assert.include(plannerDispatched.task, LEAF_INSPECTOR_PROMPT_MARKER);
-          assert.include(plannerDispatched.task, `<role_brief>\n${inspectorBrief}\n</role_brief>`);
-          assert.notInclude(plannerDispatched.task, perfBrief);
-          assert.notInclude(plannerDispatched.task, "Act as the performance-specialist");
+          assert.include(plannerDispatched.childMessage, LEAF_INSPECTOR_PROMPT_MARKER);
+          assert.include(
+            plannerDispatched.childMessage,
+            `<role_brief>\n${inspectorBrief}\n</role_brief>`,
+          );
+          assert.notInclude(plannerDispatched.childMessage, perfBrief);
+          assert.notInclude(plannerDispatched.childMessage, "Act as the performance-specialist");
         }).pipe(
           Effect.provide(
             OrchestratorMcpService.layer.pipe(Layer.provideMerge(plannerFixture.dependencies)),
@@ -18558,141 +19408,35 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           );
           const { stateDir } = yield* ServerConfig.ServerConfig.pipe(Effect.provide(config));
           const directory = path.resolve(path.join(stateDir, "delegated-task-briefs"));
-          const briefFiles = new Map<string, string>();
-          const tempFiles = new Map<string, string>();
-          const publishCountRef = yield* Ref.make(0);
-          const fiber2EnteredDispatchRef = yield* Ref.make(0);
-          const secondPublished = yield* Deferred.make<void>();
-          let tempCounter = 0;
-          const memBriefFs: FileSystem.FileSystem = {
-            ...fs,
-            makeDirectory: (target, options) =>
-              path.resolve(target) === directory ? Effect.void : fs.makeDirectory(target, options),
-            makeTempFile: (options) =>
-              options?.directory !== undefined && path.resolve(options.directory) === directory
-                ? Effect.sync(() => {
-                    const tempPath = path.join(
-                      directory,
-                      `${options.prefix ?? ".tmp-"}${tempCounter++}`,
-                    );
-                    tempFiles.set(tempPath, "");
-                    return tempPath;
-                  })
-                : fs.makeTempFile(options),
-            writeFileString: (target, data, options) =>
-              Effect.suspend(() => {
-                const resolved = path.resolve(target);
-                if (path.dirname(resolved) === directory) {
-                  tempFiles.set(resolved, data);
-                  return Effect.void;
-                }
-                return fs.writeFileString(target, data, options);
-              }),
-            rename: (oldPath, newPath) =>
-              Effect.suspend(() => {
-                const from = path.resolve(oldPath);
-                const to = path.resolve(newPath);
-                if (path.dirname(to) === directory) {
-                  const body = tempFiles.get(from) ?? briefFiles.get(from);
-                  if (body !== undefined) {
-                    return Effect.gen(function* () {
-                      tempFiles.delete(from);
-                      briefFiles.set(to, body);
-                      const count = yield* Ref.updateAndGet(publishCountRef, (n) => n + 1);
-                      if (count === 2) {
-                        yield* Deferred.succeed(secondPublished, undefined);
-                      }
-                    });
-                  }
-                }
-                return fs.rename(oldPath, newPath);
-              }),
-            remove: (target, options) =>
-              Effect.suspend(() => {
-                const resolved = path.resolve(target);
-                if (path.dirname(resolved) === directory) {
-                  return Effect.gen(function* () {
-                    if (
-                      briefFiles.has(resolved) &&
-                      (yield* Ref.get(fiber2EnteredDispatchRef)) > 0
-                    ) {
-                      yield* Deferred.await(secondPublished);
-                    }
-                    tempFiles.delete(resolved);
-                    briefFiles.delete(resolved);
-                  });
-                }
-                return fs.remove(target, options);
-              }),
-            readFileString: (target, encoding) =>
-              Effect.suspend(() => {
-                const resolved = path.resolve(target);
-                if (path.dirname(resolved) === directory && briefFiles.has(resolved)) {
-                  return Effect.succeed(briefFiles.get(resolved)!);
-                }
-                return fs.readFileString(target, encoding);
-              }),
-            readDirectory: (target, options) =>
-              Effect.suspend(() =>
-                path.resolve(target) === directory
-                  ? Effect.succeed([...briefFiles.keys()].map((entry) => path.basename(entry)))
-                  : fs.readDirectory(target, options),
-              ),
-          };
-
-          const attemptsRef = yield* Ref.make(0);
-          const activeRef = yield* Ref.make(0);
-          const overlappedRef = yield* Ref.make(false);
-          const secondSettingsCallsRef = yield* Ref.make(0);
-          const lockAcquisitionsRef = yield* Ref.make(0);
           const firstEntered = yield* Deferred.make<void>();
-          const secondAtAdmission = yield* Deferred.make<void>();
-          const secondAtLock = yield* Deferred.make<void>();
-          const secondEnteredDispatch = yield* Deferred.make<void>();
           const releaseFirst = yield* Deferred.make<void>();
-          const firstFinished = yield* Deferred.make<void>();
-          const { dependencies, planScope, rolesRef, settleTask } =
+          const secondAtLock = yield* Deferred.make<void>();
+          const generalBrief = "General private instructions.\nKeep glossary aligned.";
+          const lostReply = new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: "The peer reply was lost.",
+          });
+          const { dependencies, planScope, rolesRef, settleTask, remoteCalls } =
             yield* makePlanDelegationFixture(workspace, {
               maxReviewRounds: 1,
-              onGetSettings: Effect.gen(function* () {
-                if (yield* Deferred.isDone(firstEntered)) {
-                  const calls = yield* Ref.updateAndGet(secondSettingsCallsRef, (n) => n + 1);
-                  if (calls === 2) {
-                    yield* Deferred.succeed(secondAtAdmission, undefined);
-                  }
-                }
-              }),
-              onSubagentRecords: (_fields, filter) =>
-                Effect.gen(function* () {
-                  if (
-                    filter?.subagentIds !== undefined &&
-                    (yield* Deferred.isDone(secondAtAdmission)) &&
-                    !(yield* Deferred.isDone(releaseFirst))
-                  ) {
-                    yield* Ref.update(fiber2EnteredDispatchRef, (n) => n + 1);
-                    yield* Deferred.succeed(secondEnteredDispatch, undefined);
-                  }
-                }),
-              beforeRemoteDispatch: Effect.gen(function* () {
-                const attempt = yield* Ref.updateAndGet(attemptsRef, (n) => n + 1);
-                if (attempt === 1) {
-                  yield* Ref.update(activeRef, (n) => n + 1);
-                  yield* Deferred.succeed(firstEntered, undefined);
+              onRemoteReply: Effect.gen(function* () {
+                if (yield* Deferred.succeed(firstEntered, undefined)) {
                   yield* Deferred.await(releaseFirst);
-                  yield* Ref.update(activeRef, (n) => n - 1);
-                  return yield* new OrchestratorMcpFailure({
-                    code: "orchestration_error",
-                    message: "Transient remote failure.",
-                  });
+                  return yield* lostReply;
                 }
-                if ((yield* Ref.get(activeRef)) > 0) {
-                  yield* Ref.set(overlappedRef, true);
-                  yield* Deferred.succeed(releaseFirst, undefined);
-                }
-                yield* Deferred.await(firstFinished);
+                const files = yield* fs.readDirectory(directory).pipe(Effect.orDie);
+                const briefs = files.filter((file) => file.endsWith(".json"));
+                assert.lengthOf(briefs, 1);
+                const body = yield* fs
+                  .readFileString(path.join(directory, briefs[0]!))
+                  .pipe(Effect.orDie);
+                assert.equal(
+                  (yield* decodePersistedTeammateBrief(body).pipe(Effect.orDie))
+                    .configuredRoleBrief,
+                  generalBrief,
+                );
               }),
             });
-          const generalBrief = "General private instructions.\nKeep glossary aligned.";
           yield* Ref.set(rolesRef, [
             ...DEFAULT_AGENT_ROLES,
             {
@@ -18716,88 +19460,68 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           const expectedRemoteCommandId = CommandId.make(
             `command:mcp:${encodeURIComponent(planScope.requestNamespace)}:remote-delegate:${encodeURIComponent(request.clientRequestId)}`,
           );
-          const actualKeyedLock = yield* Effect.promise(() =>
-            vi.importActual<typeof KeyedLock>("@egresscode/shared/KeyedLock"),
+          const makeLock = KeyedLock.make;
+          const lockSpy = vi.spyOn(KeyedLock, "make").mockImplementation(<Key>() =>
+            Effect.map(makeLock<Key>(), (lock): KeyedLock.KeyedLock<Key> => ({
+              ...lock,
+              withLock: (key, effect) =>
+                Effect.gen(function* () {
+                  if (key === expectedRemoteCommandId && (yield* Deferred.isDone(firstEntered))) {
+                    yield* Deferred.succeed(secondAtLock, undefined);
+                    return yield* lock.withLock(
+                      key,
+                      Effect.gen(function* () {
+                        assert.isTrue(yield* Deferred.isDone(releaseFirst));
+                        return yield* effect;
+                      }),
+                    );
+                  }
+                  return yield* lock.withLock(key, effect);
+                }),
+            })),
           );
-          const installKeyedLockMock = () => {
-            vi.mocked(KeyedLock.make).mockImplementation((<Key>() =>
-              Effect.map(actualKeyedLock.make<Key>(), (lock) => ({
-                ...lock,
-                withLock: <A, E, R>(key: Key, effect: Effect.Effect<A, E, R>) =>
-                  Effect.gen(function* () {
-                    if (key === (expectedRemoteCommandId as unknown as Key)) {
-                      const queued = yield* Ref.updateAndGet(lockAcquisitionsRef, (n) => n + 1);
-                      if (queued === 2) {
-                        yield* Deferred.succeed(secondAtLock, undefined);
-                      }
-                    }
-                    return yield* lock.withLock(key, effect);
-                  }),
-              }))) as typeof KeyedLock.make);
-          };
-          const restoreKeyedLockMock = () => {
-            vi.mocked(KeyedLock.make).mockImplementation(actualKeyedLock.make);
-          };
-          installKeyedLockMock();
 
           const secondTaskId = yield* Effect.gen(function* () {
             const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-            const fiber1 = yield* service
-              .delegateTask(planScope, request)
-              .pipe(
-                Effect.provideService(FileSystem.FileSystem, memBriefFs),
-                Effect.result,
-                Effect.forkChild,
-              );
-            yield* Deferred.await(firstEntered);
-            const fiber2 = yield* service
-              .delegateTask(planScope, request)
-              .pipe(
-                Effect.provideService(FileSystem.FileSystem, memBriefFs),
-                Effect.result,
-                Effect.forkChild({ startImmediately: true }),
-              );
-            yield* Deferred.await(secondAtLock).pipe(
-              Effect.raceFirst(Deferred.await(secondEnteredDispatch)),
+            const dispatch = service.delegateTask(planScope, request).pipe(Effect.result);
+            const first = yield* Effect.forkChild(dispatch);
+            yield* Deferred.await(firstEntered).pipe(
+              Effect.raceFirst(
+                Fiber.join(first).pipe(Effect.map((early) => assert.fail(String(early)))),
+              ),
             );
-            const lockAcquisitionsBeforeRelease = yield* Ref.get(lockAcquisitionsRef);
-            const dispatchEnteredBeforeRelease = yield* Ref.get(fiber2EnteredDispatchRef);
-            const attemptsBeforeRelease = yield* Ref.get(attemptsRef);
-            const overlappedBeforeRelease = yield* Ref.get(overlappedRef);
+            const second = yield* Effect.forkChild(dispatch);
+            yield* Deferred.await(secondAtLock).pipe(
+              Effect.raceFirst(
+                Fiber.join(second).pipe(Effect.map((early) => assert.fail(String(early)))),
+              ),
+            );
+            assert.lengthOf(remoteCalls, 1);
             yield* Deferred.succeed(releaseFirst, undefined);
-            const res1 = yield* Fiber.join(fiber1);
-            assert.isTrue(Result.isFailure(res1));
-            if (Result.isFailure(res1)) {
-              assert.equal(res1.failure.message, "Transient remote failure.");
-            }
-            yield* Deferred.succeed(firstFinished, undefined);
-            const res2 = yield* Fiber.join(fiber2);
-            assert.isTrue(Result.isSuccess(res2));
-            assert.equal(lockAcquisitionsBeforeRelease, 2);
-            assert.equal(dispatchEnteredBeforeRelease, 0);
-            assert.equal(attemptsBeforeRelease, 1);
-            assert.isFalse(overlappedBeforeRelease);
-            return Result.isSuccess(res2) ? res2.success.taskId : NodeId.make("unreachable");
+            const failed = yield* Fiber.join(first);
+            if (Result.isSuccess(failed)) assert.fail("Expected first dispatch to fail");
+            assert.strictEqual(failed.failure, lostReply);
+            const retry = yield* Fiber.join(second);
+            if (Result.isFailure(retry)) assert.fail(retry.failure.message);
+            return retry.success.taskId;
           }).pipe(
-            Effect.ensuring(
-              Effect.all([
-                Deferred.succeed(releaseFirst, undefined),
-                Deferred.succeed(secondAtLock, undefined),
-                Deferred.succeed(secondEnteredDispatch, undefined),
-                Deferred.succeed(secondPublished, undefined),
-                Deferred.succeed(firstFinished, undefined),
-              ]),
-            ),
             Effect.provide(serviceLayer),
-            Effect.ensuring(Effect.sync(restoreKeyedLockMock)),
+            Effect.ensuring(Effect.sync(() => lockSpy.mockRestore())),
           );
 
-          assert.equal(yield* Ref.get(attemptsRef), 2);
-          assert.isFalse(yield* Ref.get(overlappedRef));
-          assert.equal(briefFiles.size, 1);
-          assert.include([...briefFiles.values()][0]!, '"teammateId":"general"');
+          assert.lengthOf(remoteCalls, 2);
+          const files = (yield* fs.readDirectory(directory)).filter((file) =>
+            file.endsWith(".json"),
+          );
+          assert.lengthOf(files, 1);
+          const file = path.join(directory, files[0]!);
+          const body = yield* fs.readFileString(file);
+          const persisted = yield* decodePersistedTeammateBrief(body);
+          assert.equal(persisted.teammateId, "general");
+          assert.equal(persisted.configuredRoleBrief, generalBrief);
 
           yield* settleTask(secondTaskId, "completed");
+          const recovered = yield* Ref.make<string | undefined>(undefined);
           yield* Effect.gen(function* () {
             const restarted = yield* OrchestratorMcpService.OrchestratorMcpService;
             const review = yield* restarted
@@ -18806,9 +19530,22 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                 task: "Review the diff locally.",
                 clientRequestId: "local-review-after-concurrent-linked",
               })
-              .pipe(Effect.provideService(FileSystem.FileSystem, memBriefFs));
+              .pipe(
+                Effect.provideService(FileSystem.FileSystem, {
+                  ...fs,
+                  readFileString: (target, encoding) =>
+                    fs
+                      .readFileString(target, encoding)
+                      .pipe(
+                        Effect.tap((text) =>
+                          path.resolve(target) === file ? Ref.set(recovered, text) : Effect.void,
+                        ),
+                      ),
+                }),
+              );
             assert.isDefined(review.taskId);
           }).pipe(Effect.provide(Layer.fresh(serviceLayer)));
+          assert.equal(yield* Ref.get(recovered), body);
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );
@@ -19110,10 +19847,10 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           assert.deepEqual(dispatched[0]?.modelSelection, briefSelection);
           assert.deepEqual(dispatched[1]?.modelSelection, fallbackSelection);
           assert.include(
-            dispatched[1]!.task,
+            dispatched[1]!.childMessage,
             `<role_brief>\n${briefTeammate.prompt}\n</role_brief>`,
           );
-          assert.notInclude(dispatched[1]!.task, "Act as the reviewer");
+          assert.notInclude(dispatched[1]!.childMessage, "Act as the reviewer");
         }).pipe(
           Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
         );
@@ -19192,9 +19929,12 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             clientRequestId: "emitted-unique-inspector-planner",
           });
           const plannerDispatched = (yield* Ref.get(plannerFixture.dispatchedRef))[0]!;
-          assert.include(plannerDispatched.task, LEAF_INSPECTOR_PROMPT_MARKER);
-          assert.include(plannerDispatched.task, `<role_brief>\n${inspectorBrief}\n</role_brief>`);
-          assert.notInclude(plannerDispatched.task, "Act as the performance-specialist");
+          assert.include(plannerDispatched.childMessage, LEAF_INSPECTOR_PROMPT_MARKER);
+          assert.include(
+            plannerDispatched.childMessage,
+            `<role_brief>\n${inspectorBrief}\n</role_brief>`,
+          );
+          assert.notInclude(plannerDispatched.childMessage, "Act as the performance-specialist");
         }).pipe(
           Effect.provide(
             OrchestratorMcpService.layer.pipe(Layer.provideMerge(plannerFixture.dependencies)),
@@ -19273,10 +20013,13 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             clientRequestId: "emitted-planner-perf-title-local",
           });
           const localDispatched = (yield* Ref.get(dispatchedRef))[0]!;
-          assert.isTrue(isPlannerPrompt(localDispatched.task));
-          assert.include(localDispatched.task, `<role_brief>\n${plannerBrief}\n</role_brief>`);
-          assert.notInclude(localDispatched.task, perfBrief);
-          assert.notInclude(localDispatched.task, "Act as the performance-specialist");
+          assert.isTrue(isPlannerPrompt(localDispatched.childMessage));
+          assert.include(
+            localDispatched.childMessage,
+            `<role_brief>\n${plannerBrief}\n</role_brief>`,
+          );
+          assert.notInclude(localDispatched.childMessage, perfBrief);
+          assert.notInclude(localDispatched.childMessage, "Act as the performance-specialist");
 
           yield* service.delegateTask(planScope, {
             role: emittedRole,
@@ -19297,10 +20040,13 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             clientRequestId: "legacy-planner-perf-title-local",
           });
           const legacyInitial = (yield* Ref.get(dispatchedRef))[1]!;
-          assert.isTrue(isPlannerPrompt(legacyInitial.task));
-          assert.include(legacyInitial.task, `<role_brief>\n${plannerBrief}\n</role_brief>`);
-          assert.notInclude(legacyInitial.task, perfBrief);
-          assert.notInclude(legacyInitial.task, "Act as the performance-specialist");
+          assert.isTrue(isPlannerPrompt(legacyInitial.childMessage));
+          assert.include(
+            legacyInitial.childMessage,
+            `<role_brief>\n${plannerBrief}\n</role_brief>`,
+          );
+          assert.notInclude(legacyInitial.childMessage, perfBrief);
+          assert.notInclude(legacyInitial.childMessage, "Act as the performance-specialist");
 
           yield* markFailed(legacyPlanner.taskId);
           yield* service.delegateTask(planScope, {
@@ -19309,10 +20055,193 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             clientRequestId: "legacy-planner-perf-title-resume",
           });
           const legacyResumed = (yield* Ref.get(dispatchedRef))[2]!;
-          assert.isTrue(isPlannerPrompt(legacyResumed.task));
-          assert.include(legacyResumed.task, `<role_brief>\n${plannerBrief}\n</role_brief>`);
-          assert.notInclude(legacyResumed.task, perfBrief);
-          assert.notInclude(legacyResumed.task, "Act as the performance-specialist");
+          assert.isTrue(isPlannerPrompt(legacyResumed.childMessage));
+          assert.include(
+            legacyResumed.childMessage,
+            `<role_brief>\n${plannerBrief}\n</role_brief>`,
+          );
+          assert.notInclude(legacyResumed.childMessage, perfBrief);
+          assert.notInclude(legacyResumed.childMessage, "Act as the performance-specialist");
+        }).pipe(
+          Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+        );
+      }),
+  );
+
+  it.effect.each([
+    { id: "coder", label: "Exact Coder", lane: "implementation", implicit: true },
+    { id: "Coder", label: "Custom Coder", lane: "general", implicit: false },
+    { id: "review", label: "Custom Review", lane: "general", implicit: false },
+    { id: "performance-inspector", label: "Custom Performance", lane: "general", implicit: false },
+  ] as const)("dispatches the configured $label roster role with only its own brief", (row) =>
+    Effect.gen(function* () {
+      const leadSelection = {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-opus-4-6",
+      };
+      const customCoderSelection = { ...briefSelection, model: "gpt-5.4-mini" };
+      const teammates = [
+        { id: "Coder", label: "Custom Coder" },
+        { id: "coder", label: "Exact Coder" },
+        { id: "review", label: "Custom Review" },
+        { id: "performance-inspector", label: "Custom Performance" },
+      ].map((role) => ({
+        ...role,
+        prompt: `Private ${role.label} instructions.\nUse the synthetic team fixture.`,
+        routineModelSelection: role.id === "Coder" ? customCoderSelection : briefSelection,
+      }));
+      const leadPrompt = buildAgentTeamLeadPrompt({
+        selections: [leadSelection, briefSelection, customCoderSelection],
+        roleAssignments: {
+          orchestrator: leadSelection,
+          Coder: customCoderSelection,
+          coder: briefSelection,
+          review: briefSelection,
+          "performance-inspector": briefSelection,
+        },
+        roles: teammates,
+        providerFor: (instanceId) => ({
+          instanceId,
+          displayName: "Fixture",
+          enabled: true,
+          isAvailable: true,
+          status: "ready",
+        }),
+        isFollowUp: false,
+      })!.leadPrompt;
+      const rosterLine = leadPrompt
+        .split("\n")
+        .find((line) => line.startsWith(`- ${row.label} (`))!;
+      const emittedLane = /role "([^"]+)"/.exec(rosterLine)?.[1];
+      const emittedId = /teammateId "([^"]+)"/.exec(rosterLine)?.[1];
+      assert.equal(emittedLane, row.lane);
+      assert.equal(emittedId, row.implicit ? undefined : row.id);
+      for (const teammate of teammates) assert.notInclude(leadPrompt, teammate.prompt);
+      const target = {
+        providerInstanceId: ProviderInstanceId.make(
+          /providerInstanceId "([^"]+)"/.exec(rosterLine)![1]!,
+        ),
+        model: /model "([^"]+)"/.exec(rosterLine)![1]!,
+      };
+
+      const fixture = yield* makePlanDelegationFixture();
+      yield* Ref.set(fixture.parentInteractionModeRef, "default");
+      yield* Ref.set(fixture.rolesRef, teammates);
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        yield* service.delegateTask(fixture.planScope, {
+          role: row.lane,
+          teammateId: emittedId,
+          target,
+          task: "Review the synthetic fixture.",
+          clientRequestId: `configured-roster-${row.id}`,
+        });
+        const [child] = yield* Ref.get(fixture.dispatchedRef);
+        for (const teammate of teammates) {
+          if (teammate.id === row.id) {
+            assert.include(child!.childMessage, `<role_brief>\n${teammate.prompt}\n</role_brief>`);
+          } else {
+            assert.notInclude(child!.childMessage, teammate.prompt);
+          }
+        }
+        if (row.lane === "general") {
+          assert.notInclude(child!.childMessage, "Read-only specialist role.");
+          assert.notInclude(child!.childMessage, "Act as the reviewer sub-agent");
+          assert.notInclude(child!.childMessage, "Act as the implementation sub-agent");
+          assert.notInclude(child!.childMessage, LEAF_INSPECTOR_PROMPT_MARKER);
+        } else {
+          assert.include(child!.childMessage, "Act as the implementation sub-agent");
+        }
+      }).pipe(
+        Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(fixture.dependencies))),
+      );
+    }),
+  );
+
+  it.effect.each([undefined, "", "  \n  "])(
+    "does not deliver a case-variant sibling brief to a Planner with %j as its brief",
+    (prompt) =>
+      Effect.gen(function* () {
+        const siblingBrief = "Private instructions for custom uppercase Planner only.";
+        const { dependencies, planScope, rolesRef, dispatchedRef } =
+          yield* makePlanDelegationFixture();
+        yield* Ref.set(rolesRef, [
+          { id: "Planner", label: "Custom Planner", prompt: siblingBrief },
+          {
+            id: "planner",
+            label: "Planner",
+            ...(prompt === undefined ? {} : { prompt }),
+            routineModelSelection: briefSelection,
+          },
+        ]);
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* service.delegateTask(planScope, {
+            teammateId: "planner",
+            task: "Plan the synthetic release.",
+          });
+          const [child] = yield* Ref.get(dispatchedRef);
+          assert.isTrue(isPlannerPrompt(child!.childMessage));
+          assert.notInclude(child!.childMessage, siblingBrief);
+          assert.notInclude(child!.childMessage, "<role_brief>");
+        }).pipe(
+          Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+        );
+      }),
+  );
+
+  it.effect.each(
+    (["local", "linked"] as const).flatMap((destination) =>
+      ([undefined, "", "  \n  "] as const).map((prompt) => ({ destination, prompt })),
+    ),
+  )(
+    "resolves built-in planner before a case-variant sibling on role-only $destination dispatch ($prompt)",
+    ({ destination, prompt }) =>
+      Effect.gen(function* () {
+        const siblingBrief = "Private instructions for custom uppercase Planner only.";
+        const { dependencies, planScope, rolesRef, dispatchedRef, remoteCalls, markFailed } =
+          yield* makePlanDelegationFixture();
+        yield* Ref.set(rolesRef, [
+          { id: "Planner", label: "Custom Planner", prompt: siblingBrief },
+          {
+            id: "planner",
+            label: "Planner",
+            ...(prompt === undefined ? {} : { prompt }),
+            routineModelSelection: briefSelection,
+          },
+        ]);
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const initial = yield* service.delegateTask(planScope, {
+            role: "planner",
+            task: "Plan the synthetic release.",
+            ...(destination === "linked" ? { target: linkedBriefTarget } : {}),
+            clientRequestId: `role-only-planner-case-variant-${destination}`,
+          });
+          if (destination === "linked") {
+            assert.equal(remoteCalls[0]?.teammateId, "planner");
+            assert.propertyVal(remoteCalls[0], "configuredRoleBrief", prompt);
+            const linkedPrompt = taskPrompt(remoteCalls[0]!);
+            assert.isTrue(isPlannerPrompt(linkedPrompt));
+            assert.notInclude(linkedPrompt, siblingBrief);
+            assert.notInclude(linkedPrompt, "<role_brief>");
+          } else {
+            const [child] = yield* Ref.get(dispatchedRef);
+            assert.isTrue(isPlannerPrompt(child!.childMessage));
+            assert.notInclude(child!.childMessage, siblingBrief);
+            assert.notInclude(child!.childMessage, "<role_brief>");
+
+            yield* markFailed(initial.taskId);
+            yield* service.delegateTask(planScope, {
+              resumeFromTaskId: initial.taskId,
+              task: "Continue planning the synthetic release.",
+              clientRequestId: "role-only-planner-case-variant-local-resume",
+            });
+            const [, resumed] = yield* Ref.get(dispatchedRef);
+            assert.isTrue(isPlannerPrompt(resumed!.childMessage));
+            assert.notInclude(resumed!.childMessage, siblingBrief);
+            assert.notInclude(resumed!.childMessage, "<role_brief>");
+          }
         }).pipe(
           Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
         );
@@ -19426,10 +20355,13 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           const coderDispatched = (yield* Ref.get(dispatchedRef))[0]!;
           assert.equal(coderDispatched.interactionMode, "default");
           assert.equal(coderDispatched.runtimeMode, "full-access");
-          assert.include(coderDispatched.task, "Act as the implementation sub-agent");
-          assert.include(coderDispatched.task, `<role_brief>\n${coderBrief}\n</role_brief>`);
-          assert.notInclude(coderDispatched.task, perfBrief);
-          assert.notInclude(coderDispatched.task, "Act as the performance-specialist");
+          assert.include(coderDispatched.childMessage, "Act as the implementation sub-agent");
+          assert.include(
+            coderDispatched.childMessage,
+            `<role_brief>\n${coderBrief}\n</role_brief>`,
+          );
+          assert.notInclude(coderDispatched.childMessage, perfBrief);
+          assert.notInclude(coderDispatched.childMessage, "Act as the performance-specialist");
 
           yield* markFailed(coderTask.taskId);
           yield* service.delegateTask(planScope, {
@@ -19442,9 +20374,9 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           const coderResumed = (yield* Ref.get(dispatchedRef))[1]!;
           assert.equal(coderResumed.interactionMode, "default");
           assert.equal(coderResumed.runtimeMode, "full-access");
-          assert.include(coderResumed.task, `<role_brief>\n${coderBrief}\n</role_brief>`);
-          assert.notInclude(coderResumed.task, perfBrief);
-          assert.notInclude(coderResumed.task, "Act as the performance-specialist");
+          assert.include(coderResumed.childMessage, `<role_brief>\n${coderBrief}\n</role_brief>`);
+          assert.notInclude(coderResumed.childMessage, perfBrief);
+          assert.notInclude(coderResumed.childMessage, "Act as the performance-specialist");
 
           yield* service.delegateTask(planScope, {
             role: roleMatch![1] as "implementation",
@@ -19484,9 +20416,12 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               assert.equal(siblingDispatched.interactionMode, "default");
               assert.equal(siblingDispatched.runtimeMode, "full-access");
             }
-            assert.include(siblingDispatched.task, `<role_brief>\n${sibling.brief}\n</role_brief>`);
-            assert.notInclude(siblingDispatched.task, perfBrief);
-            assert.notInclude(siblingDispatched.task, "Act as the performance-specialist");
+            assert.include(
+              siblingDispatched.childMessage,
+              `<role_brief>\n${sibling.brief}\n</role_brief>`,
+            );
+            assert.notInclude(siblingDispatched.childMessage, perfBrief);
+            assert.notInclude(siblingDispatched.childMessage, "Act as the performance-specialist");
           }
         }).pipe(
           Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
@@ -19514,8 +20449,20 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
   const makeRemoteLaunchHarness = (
     fixture: Effect.Success<ReturnType<typeof makePlanDelegationFixture>>,
     remoteProviders: OrchestratorMcpCapabilitiesResult["providers"],
+    database = SqlitePersistence.layerMemory,
+    afterSubmission: (
+      launch: CapturedRemoteLaunch,
+      accept: (threadId: ThreadId) => void,
+    ) => Effect.Effect<void, OrchestratorMcpFailure> = () => Effect.void,
+    beforeReservation: Effect.Effect<void> = Effect.void,
+    afterAdmission: Effect.Effect<void> = Effect.void,
   ) => {
     const launchedCalls: Array<CapturedRemoteLaunch> = [];
+    const acceptedChildren: Array<{
+      readonly threadId: ThreadId;
+      readonly launch: CapturedRemoteLaunch;
+    }> = [];
+    const lookupCalls: string[] = [];
     const remoteForwardingLayer = Layer.mock(PeerForwarding.PeerForwarding)({
       call: (_scope, tool, _environmentId, params) => {
         if (tool.name === "orchestrator_capabilities") {
@@ -19523,12 +20470,41 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
         }
         if (tool.name === "ec_thread_launch") {
           const launchParams = params as unknown as CapturedRemoteLaunch;
-          launchedCalls.push(launchParams);
-          return Effect.succeed({
-            threadId: ThreadId.make(`thread:remote-${launchedCalls.length}`),
-            runId: null,
-            modelSelection: launchParams.modelSelection,
-          } as never);
+          return Effect.gen(function* () {
+            launchedCalls.push(launchParams);
+            let childId: ThreadId | undefined;
+            const accept = (threadId: ThreadId) => {
+              acceptedChildren.push({ threadId, launch: launchParams });
+              childId = threadId;
+            };
+            yield* afterSubmission(launchParams, accept);
+            if (childId === undefined) {
+              accept(ThreadId.make(`thread:remote-${acceptedChildren.length + 1}`));
+            }
+            return {
+              threadId: childId,
+              runId: null,
+              modelSelection: launchParams.modelSelection,
+            } as never;
+          });
+        }
+        if (tool.name === "ec_thread_launch_lookup") {
+          const lookup = params as { clientRequestId: string; projectId: ProjectId };
+          return Effect.gen(function* () {
+            lookupCalls.push(lookup.clientRequestId);
+            const child = acceptedChildren.find(
+              ({ launch }) =>
+                launch.clientRequestId === lookup.clientRequestId &&
+                launch.projectId === lookup.projectId,
+            );
+            if (child === undefined) {
+              return yield* new OrchestratorMcpFailure({
+                code: "thread_not_found",
+                message: "The original linked launch was not found. Its admission remains pending.",
+              });
+            }
+            return { threadId: child.threadId, runId: null } as never;
+          });
         }
         return Effect.never;
       },
@@ -19539,8 +20515,30 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
     });
     const realRemoteDelegationLayer = RemoteDelegation.layer.pipe(
       Layer.provideMerge(remoteForwardingLayer),
-      Layer.provide(Layer.mock(PeerLinks.PeerLinks)({ get: () => Effect.succeedNone })),
-      Layer.provide(Layer.mock(ProjectionStore.ProjectionStoreV2)({})),
+      Layer.provide(
+        Layer.mock(PeerLinks.PeerLinks)({
+          get: () => Effect.succeedNone,
+          grantId: () => beforeReservation.pipe(Effect.as("test-grant")),
+        }),
+      ),
+      Layer.provide(database),
+      Layer.provide(
+        Layer.unwrap(
+          Effect.map(ThreadManagementService.ThreadManagementService, (threads) =>
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getThreadRecords: (id, fields, filter) =>
+                threads.getThreadRecords(id, fields, filter).pipe(Effect.orDie),
+              getRun: (id, runId) =>
+                threads.getThreadRecords(id, ["runs"]).pipe(
+                  Effect.map(({ runs }) => runs.find((run) => run.id === runId)),
+                  Effect.orDie,
+                ),
+              getRunMessage: () => Effect.undefined,
+              hasRunInterruptRequest: () => Effect.succeed(false),
+            }),
+          ),
+        ),
+      ),
       Layer.provide(
         Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
           resolve: () => Effect.succeed(null),
@@ -19552,15 +20550,577 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
         }),
       ),
     );
+    const remoteLayer = Layer.effect(
+      RemoteDelegation.RemoteDelegation,
+      Effect.map(RemoteDelegation.RemoteDelegation, (remote) => ({
+        ...remote,
+        delegate: (...args) => remote.delegate(...args).pipe(Effect.tap(() => afterAdmission)),
+      })),
+    ).pipe(Layer.provide(realRemoteDelegationLayer));
     const serviceLayer = OrchestratorMcpService.layer.pipe(
-      Layer.provideMerge(Layer.mergeAll(realRemoteDelegationLayer, remoteForwardingLayer)),
+      Layer.provideMerge(Layer.mergeAll(remoteLayer, remoteForwardingLayer)),
       Layer.provideMerge(fixture.dependencies),
     );
-    return { serviceLayer, launchedCalls };
+    return { serviceLayer, launchedCalls, acceptedChildren, lookupCalls };
   };
 
+  const makePersistedLinkedParent = Effect.fn("makePersistedLinkedParent")(function* (
+    workspace: string,
+    database: Layer.Layer<SqlClient.SqlClient>,
+    agentRoles: ReadonlyArray<AgentRole>,
+  ) {
+    const threadId = ThreadId.make("thread:persisted-linked-parent");
+    const planScope = makeResumeScope(threadId, "persisted-linked-parent");
+    const settings = ServerSettings.layerTest({ agentRoles: [...agentRoles] });
+    const receiptLayer = CommandReceiptStore.layer.pipe(Layer.provide(database));
+    const replay = ProviderReplayHarness.layerWithRegistry(
+      { name: "linked-recovery-parent", runtimePolicyOverride: { cwd: workspace } },
+      ProviderAdapterRegistry.layerSingle({
+        instanceId: codexInstanceId,
+        driver: ProviderDriverKind.make("codex"),
+        getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+        openSession: () => Effect.die("This fixture does not execute provider turns."),
+      }),
+      { databaseLayer: database, runEffectWorker: false },
+    );
+    const parent = yield* ThreadManagementService.layer.pipe(
+      Layer.provideMerge(Layer.mergeAll(replay, receiptLayer, settings)),
+      Layer.build,
+    );
+
+    const orchestrator = Context.get(parent, Orchestrator.OrchestratorV2);
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("linked-parent:create"),
+      threadId,
+      projectId: ProjectId.make("project:plan-parent-matrix"),
+      title: "Linked recovery parent",
+      modelSelection: briefSelection,
+      runtimeMode: "full-access",
+      interactionMode: "plan",
+      branch: null,
+      worktreePath: workspace,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("linked-parent:start"),
+      threadId,
+      messageId: MessageId.make("linked-parent:message"),
+      text: "Delegate the release work.",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    return {
+      threadId,
+      planScope,
+      threads: Context.get(parent, ThreadManagementService.ThreadManagementService),
+      receipts: Context.get(parent, CommandReceiptStore.CommandReceiptStoreV2),
+      settings,
+    };
+  });
+
+  it.effect.each([
+    "confirmed authenticated refusal",
+    "ambiguous uncorrelated refusal",
+    "confirmed refusal with failed registration cleanup",
+  ] as const)("recovers linked General registration after %s", (scenario) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspace = yield* fs.makeTempDirectoryScoped();
+        const config = Layer.succeedContext(
+          yield* Layer.build(ServerConfig.layerTest(workspace, workspace)),
+        );
+        const { stateDir } = yield* ServerConfig.ServerConfig.pipe(Effect.provide(config));
+        const briefDirectory = path.join(stateDir, "delegated-task-briefs");
+        const database = Layer.succeedContext(yield* Layer.build(SqlitePersistence.layerMemory));
+        const sql = yield* SqlClient.SqlClient.pipe(Effect.provide(database));
+        const fixture = yield* makePlanDelegationFixture(workspace);
+        const general = { ...briefTeammate, id: "general", label: "General" };
+        yield* Ref.set(fixture.rolesRef, [...DEFAULT_AGENT_ROLES, general]);
+        const checklistItemId = "linked-general-registration";
+        const request = {
+          teammateId: general.id,
+          role: "general" as const,
+          title: "Reviewer",
+          task: "Check glossary remotely.",
+          target: { ...linkedBriefTarget, projectId: ProjectId.make("project:remote-peer") },
+          clientRequestId: "linked-general-refusal",
+          checklistItemId,
+        };
+        const commandId = RemoteDelegation.remoteDelegationCommandId(
+          fixture.planScope.requestNamespace,
+          request.clientRequestId,
+        );
+        const taskId = IdAllocator.derive.delegatedTaskNode({ commandId });
+        const admission = sql<{ attemptId: string; refused: number | null }>`
+          SELECT json_extract(value, '$.attemptId') AS attemptId,
+                 json_extract(value, '$.refused') AS refused
+          FROM remote_delegation_admissions WHERE id = ${commandId}
+        `;
+        const origin = "https://peer.example";
+        const link = {
+          environmentId: request.target.environmentId,
+          label: "Fixture",
+          urls: [origin],
+          access: "full-access",
+          linkedAt: DateTime.makeUnsafe(0),
+          expiresAt: DateTime.makeUnsafe(60_000),
+          lastReachedAt: null,
+          lastError: null,
+        } as const;
+        const ambiguous = scenario === "ambiguous uncorrelated refusal";
+        const failCleanup = scenario === "confirmed refusal with failed registration cleanup";
+        const team = yield* teamScratchpadScope(fixture.planScope.thread!.threadId).pipe(
+          Effect.provide(config),
+        );
+        const registrationPath = path.join(team.dir, "delegated-tasks.json");
+        const savedIntent = yield* Ref.make("");
+        const outbound: string[] = [];
+        const refusal = {
+          code: "model_unavailable",
+          message: "The peer declined the launch.",
+        } as const;
+        const fetch: typeof globalThis.fetch = async (input, init) => {
+          assert.equal(String(input), `${origin}/mcp`);
+          const headers = new Headers(init?.headers);
+          assert.equal(headers.get("authorization"), "Bearer fixture-token");
+          if (!(init?.body instanceof Uint8Array)) throw new Error("Missing fixture MCP body");
+          const rpc = JSON.parse(new TextDecoder().decode(init.body));
+          if (rpc.method === "initialize")
+            return new Response(null, { headers: { "mcp-session-id": "fixture-session" } });
+          assert.equal(headers.get("mcp-session-id"), "fixture-session");
+          if (rpc.method === "notifications/initialized")
+            return new Response(null, { status: 202 });
+          assert.equal(rpc.method, "tools/call");
+          assert.equal(rpc.params.name, "ec_thread_launch");
+          assert.equal(rpc.params.arguments.projectId, request.target.projectId);
+          outbound.push(rpc.params.name);
+          return Response.json({
+            jsonrpc: "2.0",
+            id: ambiguous ? rpc.id + 1 : rpc.id,
+            result: { isError: true, content: [{ type: "text", text: JSON.stringify(refusal) }] },
+          });
+        };
+        const peer = yield* PeerMcpClient.PeerMcpClient.pipe(
+          Effect.provide(
+            PeerMcpClient.layer.pipe(
+              Layer.provide(
+                Layer.mock(PeerLinks.PeerLinks)({
+                  resolve: () => Effect.succeed({ link, url: origin, token: "fixture-token" }),
+                  recordOutcome: () => Effect.void,
+                }),
+              ),
+              Layer.provide(FetchHttpClient.layer),
+            ),
+          ),
+          Effect.provideService(FetchHttpClient.Fetch, fetch),
+        );
+        const ambiguousChildId = ThreadId.make("thread:linked-general-accepted");
+        const harness = makeRemoteLaunchHarness(
+          { ...fixture, dependencies: Layer.merge(fixture.dependencies, config) },
+          [],
+          database,
+          (launch, accept) =>
+            Effect.gen(function* () {
+              if (outbound.length > 0) return;
+              assert.isFalse(yield* fs.exists(briefDirectory).pipe(Effect.orDie));
+              assert.lengthOf(yield* admission.pipe(Effect.orDie), 1);
+              assert.include(yield* readTeamDelegatedTaskContext(team, taskId).pipe(Effect.orDie), {
+                commandId,
+                registrationState: "intent",
+              });
+              if (failCleanup) {
+                yield* Ref.set(
+                  savedIntent,
+                  yield* fs.readFileString(registrationPath).pipe(Effect.orDie),
+                );
+                yield* fs.writeFileString(registrationPath, "invalid JSON").pipe(Effect.orDie);
+              }
+              if (ambiguous) accept(ambiguousChildId);
+              yield* peer.call({
+                environmentId: request.target.environmentId,
+                tool: "ec_thread_launch",
+                arguments: { ...launch },
+                limits: { runtimeMode: "full-access", interactionMode: "plan" },
+                success: Schema.Unknown,
+              });
+            }).pipe(
+              Effect.provideService(FileSystem.FileSystem, fs),
+              Effect.provideService(Path.Path, path),
+            ),
+        );
+        yield* Effect.gen(function* () {
+          yield* mutateTeamChecklist(team, {
+            action: "set",
+            items: [{ id: checklistItemId, text: "Check glossary", owner: "General" }],
+          });
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const error = yield* service.delegateTask(fixture.planScope, request).pipe(Effect.flip);
+          assert.include(error, refusal);
+          assert.equal(
+            PeerMcpClient.getToolRefusalProvenance(error),
+            ambiguous ? "ambiguous" : "confirmed",
+          );
+          const [item] = (yield* readTeamChecklist(team)).items;
+          const retainedClaim = ambiguous || failCleanup;
+          assert.equal(item?.status, retainedClaim ? "in_progress" : "pending");
+          assert.equal(item?.claim, retainedClaim ? commandId : undefined);
+          if (failCleanup) {
+            assert.equal(yield* fs.readFileString(registrationPath), "invalid JSON");
+          } else {
+            const registration = yield* readTeamDelegatedTaskContext(team, taskId);
+            assert.equal(registration?.registrationState, ambiguous ? "intent" : undefined);
+          }
+        }).pipe(Effect.provide(harness.serviceLayer));
+        assert.deepEqual(outbound, ["ec_thread_launch"]);
+        assert.isEmpty(yield* Ref.get(fixture.subagentsRef));
+        assert.equal(yield* fs.exists(briefDirectory), ambiguous);
+        const retained = yield* admission;
+        assert.lengthOf(retained, ambiguous || failCleanup ? 1 : 0);
+        if (retained.length) assert.equal(retained[0]?.refused, failCleanup ? 1 : null);
+
+        const retry = Effect.flatMap(OrchestratorMcpService.OrchestratorMcpService, (service) =>
+          service.delegateTask(
+            fixture.planScope,
+            failCleanup
+              ? { ...request, task: "Check the corrected glossary.", checklistItemId: undefined }
+              : request,
+          ),
+        ).pipe(Effect.provide(Layer.fresh(harness.serviceLayer)));
+        if (failCleanup) {
+          const blocked = yield* retry.pipe(Effect.flip);
+          assert.equal(blocked.message, "Unable to clean up the refused linked registration.");
+          assert.deepEqual(yield* admission, retained);
+          assert.lengthOf(harness.launchedCalls, 1);
+          assert.isEmpty(harness.lookupCalls);
+          yield* fs.writeFileString(registrationPath, yield* Ref.get(savedIntent));
+        }
+        assert.equal((yield* retry).taskId, taskId);
+        assert.lengthOf(harness.launchedCalls, ambiguous ? 1 : 2);
+        assert.lengthOf(harness.lookupCalls, ambiguous ? 1 : 0);
+        assert.lengthOf(harness.acceptedChildren, 1);
+        const [recorded] = yield* Ref.get(fixture.subagentsRef);
+        assert.equal(
+          recorded?.remoteChild?.threadId,
+          ambiguous ? ambiguousChildId : harness.acceptedChildren[0]?.threadId,
+        );
+        if (failCleanup) {
+          const [item] = yield* readTeamChecklist(team).pipe(
+            Effect.map((checklist) => checklist.items),
+          );
+          assert.equal(item?.status, "pending");
+          assert.isUndefined(item?.claim);
+        }
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each(["accepted", "unaccepted"] as const)(
+    "recovers linked role brief checklist registration after an unconfirmed forwarding failure (%s)",
+    (peerOutcome) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const workspace = yield* fs.makeTempDirectoryScoped();
+          const config = Layer.succeedContext(
+            yield* Layer.build(ServerConfig.layerTest(workspace, workspace)),
+          );
+          const database = Layer.succeedContext(yield* Layer.build(SqlitePersistence.layerMemory));
+          const sql = yield* SqlClient.SqlClient.pipe(Effect.provide(database));
+          const fixture = yield* makePlanDelegationFixture(workspace);
+          const { threadId, planScope, threads, receipts, settings } =
+            yield* makePersistedLinkedParent(workspace, database, [
+              ...DEFAULT_AGENT_ROLES,
+              briefTeammate,
+            ]);
+          const request = {
+            teammateId: briefTeammate.id,
+            task: "Audit the release notes remotely.",
+            target: { ...linkedBriefTarget, projectId: ProjectId.make("project:remote-peer") },
+            clientRequestId: "linked-brief-unconfirmed-forward",
+            checklistItemId: "linked-brief-unconfirmed-item",
+          };
+          const commandId = RemoteDelegation.remoteDelegationCommandId(
+            planScope.requestNamespace,
+            request.clientRequestId,
+          );
+          const taskId = IdAllocator.derive.delegatedTaskNode({ commandId });
+          const admission = sql<{
+            attemptId: string;
+            clientRequestId: string | null;
+            recorded: number | null;
+          }>`
+            SELECT json_extract(value, '$.attemptId') AS attemptId,
+                   json_extract(value, '$.launch.clientRequestId') AS clientRequestId,
+                   json_extract(value, '$.recorded') AS recorded
+            FROM remote_delegation_admissions WHERE id = ${commandId}
+          `;
+          const admittedAtForward = yield* Deferred.make<Effect.Success<typeof admission>>();
+          const team = yield* teamScratchpadScope(threadId).pipe(Effect.provide(config));
+          const readParent = threads.getThreadRecords(threadId, ["subagents", "turnItems"]);
+          const readReceipt = receipts.getByCommandId(commandId);
+          yield* mutateTeamChecklist(team, {
+            action: "set",
+            items: [
+              { id: request.checklistItemId, text: "Audit release notes", owner: "Brief Auditor" },
+            ],
+          });
+          const forwardingFailure = new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: "Unconfirmed linked launch response.",
+          });
+          const peerChildId = ThreadId.make("thread:peer-auditor-accepted");
+          const harness = makeRemoteLaunchHarness(
+            {
+              ...fixture,
+              dependencies: Layer.mergeAll(
+                fixture.dependencies,
+                config,
+                settings,
+                Layer.succeed(ThreadManagementService.ThreadManagementService, threads),
+              ),
+            },
+            [],
+            database,
+            (launch, accept) =>
+              Effect.gen(function* () {
+                assert.isTrue(Option.isNone(yield* Effect.serviceOption(sql.transactionService)));
+                const rows = yield* admission.pipe(Effect.orDie);
+                assert.lengthOf(rows, 1);
+                assert.equal(rows[0]?.clientRequestId, launch.clientRequestId);
+                assert.isNull(rows[0]?.recorded);
+                assert.include(
+                  yield* readTeamDelegatedTaskContext(team, taskId).pipe(Effect.orDie),
+                  {
+                    commandId,
+                    registrationState: "intent",
+                  },
+                );
+                yield* Deferred.succeed(admittedAtForward, rows);
+                if (peerOutcome === "accepted") accept(peerChildId);
+                return yield* forwardingFailure;
+              }).pipe(
+                Effect.provideService(FileSystem.FileSystem, fs),
+                Effect.provideService(Path.Path, path),
+              ),
+          );
+          const dispatch = Effect.flatMap(
+            OrchestratorMcpService.OrchestratorMcpService,
+            (service) => service.delegateTask(planScope, request),
+          );
+          const error = yield* dispatch.pipe(Effect.flip, Effect.provide(harness.serviceLayer));
+          assert.strictEqual(error, forwardingFailure);
+          assert.isUndefined(PeerMcpClient.getToolRefusalProvenance(error));
+          const retained = yield* admission;
+          assert.deepEqual(retained, yield* Deferred.await(admittedAtForward));
+          const original = retained[0]!;
+          assert.isString(original.attemptId);
+          assert.isString(original.clientRequestId);
+          assert.include((yield* readTeamChecklist(team)).items[0], {
+            id: request.checklistItemId,
+            status: "in_progress",
+            claim: commandId,
+          });
+          assert.isEmpty((yield* readParent).subagents);
+          assert.deepEqual(yield* readReceipt, Option.none());
+          assert.lengthOf(harness.launchedCalls, 1);
+          assert.isEmpty(harness.lookupCalls);
+
+          const retry = dispatch.pipe(Effect.provide(Layer.fresh(harness.serviceLayer)));
+          if (peerOutcome === "unaccepted") {
+            const failure = yield* Effect.flip(retry);
+            assert.include(failure, { code: "thread_not_found" });
+            assert.lengthOf(harness.launchedCalls, 1);
+            assert.deepEqual(harness.lookupCalls, [original.clientRequestId]);
+            assert.isEmpty(harness.acceptedChildren);
+            assert.deepEqual(yield* admission, retained);
+            assert.isEmpty((yield* readParent).subagents);
+            assert.deepEqual(yield* readReceipt, Option.none());
+            return;
+          }
+          const recovered = yield* retry;
+          assert.lengthOf(harness.launchedCalls, 1);
+          assert.deepEqual(harness.lookupCalls, [original.clientRequestId]);
+          assert.deepEqual(
+            harness.acceptedChildren.map(({ threadId }) => threadId),
+            [peerChildId],
+          );
+          assert.equal(recovered.taskId, taskId);
+          assert.equal(recovered.remoteChild?.threadId, peerChildId);
+          assert.deepEqual(yield* admission, [
+            { attemptId: original.attemptId, clientRequestId: null, recorded: 1 },
+          ]);
+          const parent = yield* readParent;
+          assert.lengthOf(parent.subagents, 1);
+          assert.include(parent.subagents[0], { id: taskId, prompt: request.task });
+          assert.equal(parent.subagents[0]?.remoteChild?.threadId, peerChildId);
+          assert.include(
+            parent.turnItems.find((item) => item.nodeId === taskId),
+            {
+              type: "subagent",
+              prompt: request.task,
+            },
+          );
+          assert.isTrue(Option.isSome(yield* readReceipt));
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each(["fresh sender", "overlapping sender"] as const)(
+    "preserves the original teammate identity and brief after linked peer acceptance with a %s",
+    (sender) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const workspace = yield* fs.makeTempDirectoryScoped();
+          const config = Layer.succeedContext(
+            yield* Layer.build(ServerConfig.layerTest(workspace, workspace)),
+          );
+          const { stateDir } = yield* ServerConfig.ServerConfig.pipe(Effect.provide(config));
+          const directory = path.join(stateDir, "delegated-task-briefs");
+          const database = Layer.succeedContext(yield* Layer.build(SqlitePersistence.layerMemory));
+          const firstReady = yield* Deferred.make<void>();
+          const secondReady = yield* Deferred.make<void>();
+          const releaseFirst = yield* Deferred.make<void>();
+          const resume = yield* Deferred.make<void>();
+          const beforeReservation = Effect.gen(function* () {
+            if (sender === "fresh sender") return;
+            if (yield* Deferred.succeed(firstReady, undefined))
+              return yield* Deferred.await(releaseFirst);
+            yield* Deferred.succeed(secondReady, undefined);
+            yield* Deferred.await(resume);
+          });
+          const fixture = yield* makePlanDelegationFixture(workspace);
+          const original = {
+            ...briefTeammate,
+            prompt: "Audit the release notes.\nPreserve every quoted example.",
+          };
+          const revised = { ...original, prompt: "Revised private instructions." };
+          const peerChildId = ThreadId.make("thread:peer-original-teammate");
+          const harness = makeRemoteLaunchHarness(
+            { ...fixture, dependencies: Layer.merge(fixture.dependencies, config) },
+            [],
+            database,
+            (_launch, accept) =>
+              Effect.gen(function* () {
+                accept(peerChildId);
+                return yield* new OrchestratorMcpFailure({
+                  code: "orchestration_error",
+                  message: "Lost reply after peer acceptance.",
+                });
+              }),
+            beforeReservation,
+          );
+          const request = {
+            teammateId: original.id,
+            task: "Check the release notes.",
+            target: { ...linkedBriefTarget, projectId: ProjectId.make("project:remote-peer") },
+            clientRequestId: "peer-accepted-lost-response",
+          };
+          const dispatch = Effect.flatMap(
+            OrchestratorMcpService.OrchestratorMcpService,
+            (service) => service.delegateTask(fixture.planScope, request),
+          );
+          const retry = dispatch.pipe(Effect.provide(Layer.fresh(harness.serviceLayer)));
+          yield* Ref.set(fixture.rolesRef, [...DEFAULT_AGENT_ROLES, original]);
+          const first = yield* dispatch.pipe(
+            Effect.flip,
+            Effect.provide(harness.serviceLayer),
+            Effect.forkChild,
+          );
+          if (sender === "overlapping sender") yield* Deferred.await(firstReady);
+          if (sender === "overlapping sender")
+            yield* Ref.set(fixture.rolesRef, [...DEFAULT_AGENT_ROLES, revised]);
+          const overlapping =
+            sender === "overlapping sender" ? yield* Effect.forkChild(retry) : undefined;
+          if (overlapping) yield* Deferred.await(secondReady);
+          yield* Deferred.succeed(releaseFirst, undefined);
+          const failed = yield* Fiber.join(first);
+          assert.equal(failed.message, "Lost reply after peer acceptance.");
+          assert.isEmpty(yield* Ref.get(fixture.subagentsRef));
+          const files = (yield* fs.readDirectory(directory)).filter((file) =>
+            file.endsWith(".json"),
+          );
+          assert.lengthOf(files, 1);
+          const [file] = files;
+          const saved = yield* fs.readFileString(path.join(directory, file!));
+          const metadata = yield* decodePersistedTeammateBrief(saved);
+          assert.equal(metadata.teammateId, original.id);
+          assert.equal(metadata.configuredRoleBrief, original.prompt);
+          const childMessage = `${STANDING_CHILD_PREAMBLE}\n\n<role_brief>\n${original.prompt}\n</role_brief>\n\n${request.task}`;
+          assert.equal(harness.launchedCalls[0]?.message, childMessage);
+          const briefPath = path.join(directory, file!);
+          yield* fs.remove(briefPath);
+          yield* Ref.set(fixture.rolesRef, [...DEFAULT_AGENT_ROLES, revised]);
+          if (sender === "fresh sender") {
+            const interrupted = yield* Effect.exit(
+              dispatch.pipe(
+                Effect.provideService(FileSystem.FileSystem, {
+                  ...fs,
+                  rename: (from, to) => (to === briefPath ? Effect.interrupt : fs.rename(from, to)),
+                }),
+                Effect.provide(Layer.fresh(harness.serviceLayer)),
+              ),
+            );
+            assert.isTrue(
+              Exit.isFailure(interrupted) && Cause.hasInterruptsOnly(interrupted.cause),
+            );
+            assert.isFalse(yield* fs.exists(briefPath));
+            assert.isEmpty(yield* Ref.get(fixture.subagentsRef));
+          }
+          yield* Deferred.succeed(resume, undefined);
+          const result = yield* overlapping ? Fiber.join(overlapping) : retry;
+          assert.deepEqual(
+            harness.launchedCalls.map((call) => call.message),
+            [childMessage],
+          );
+          assert.deepEqual(
+            harness.acceptedChildren.map(({ threadId }) => threadId),
+            [peerChildId],
+          );
+          assert.equal(result.remoteChild?.threadId, peerChildId);
+          const tasks = yield* Ref.get(fixture.subagentsRef);
+          assert.lengthOf(tasks, 1);
+          assert.include(tasks[0], { id: result.taskId, prompt: request.task });
+          assert.equal(tasks[0]?.remoteChild?.threadId, peerChildId);
+          assert.equal(yield* fs.readFileString(path.join(directory, file!)), saved);
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect(
-    "clamps linked Researcher and Architect delegations to plan interactionMode in ec_thread_launch",
+    "delivers the parent-reporting instruction to an implicit linked stock Reviewer without a model assignment",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fixture = yield* makePlanDelegationFixture();
+          const harness = makeRemoteLaunchHarness(fixture, []);
+          yield* Effect.flatMap(OrchestratorMcpService.OrchestratorMcpService, (service) =>
+            service.delegateTask(fixture.planScope, {
+              role: "review",
+              task: "Review the change.",
+              target: { ...linkedBriefTarget, projectId: ProjectId.make("project:remote-peer") },
+            }),
+          ).pipe(Effect.provide(harness.serviceLayer));
+          assert.include(
+            harness.launchedCalls[0]!.message!,
+            "Report recurring pitfalls to the parent.",
+          );
+        }),
+      ),
+  );
+
+  it.effect(
+    "clamps linked specialist role modes and delivers the advertised Performance Inspector brief in ec_thread_launch",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -19644,9 +21204,53 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               target: remoteTarget,
               clientRequestId: "linked-perf-inspector",
             });
+            const roster = buildAgentTeamLeadPrompt({
+              selections: [{ instanceId: codexInstanceId, model: "lead" }, briefSelection],
+              roles: yield* Ref.get(fixture.rolesRef),
+              roleAssignments: {
+                orchestrator: { instanceId: codexInstanceId, model: "lead" },
+                "performance-specialist": briefSelection,
+                inspector: briefSelection,
+              },
+              providerFor: (instanceId) => ({
+                instanceId,
+                displayName: "Codex",
+                enabled: true,
+                isAvailable: true,
+                status: "ready",
+              }),
+              isFollowUp: false,
+            })!.leadPrompt;
+            const selectInspector = (label: string) => {
+              const line = roster.split("\n").find((entry) => entry.startsWith(`- ${label} (`))!;
+              assert.include(line, 'role "inspector"');
+              return {
+                role: "inspector" as const,
+                teammateId: /teammateId "([^"]+)"/.exec(line)![1]!,
+                target: {
+                  ...remoteTarget,
+                  providerInstanceId: ProviderInstanceId.make(
+                    /providerInstanceId "([^"]+)"/.exec(line)![1]!,
+                  ),
+                  model: /model "([^"]+)"/.exec(line)![1]!,
+                },
+                task: "Inspect hot paths.",
+              };
+            };
+            const denied = yield* service
+              .delegateTask(fixture.planScope, selectInspector("Inspector"))
+              .pipe(Effect.flip);
+            assert.include(
+              denied.message,
+              "Leaf Inspector delegation uses the parent environment.",
+            );
+            yield* service.delegateTask(
+              fixture.planScope,
+              selectInspector("Performance Inspector"),
+            );
           }).pipe(Effect.provide(serviceLayer));
 
-          assert.lengthOf(launchedCalls, 4);
+          assert.lengthOf(launchedCalls, 5);
           assert.equal(launchedCalls[0]?.interactionMode, "plan");
           assert.isUndefined(launchedCalls[0]?.runtimeMode);
           assert.include(launchedCalls[0]?.message ?? "", researcherBrief);
@@ -19658,6 +21262,9 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           assert.include(launchedCalls[2]?.message ?? "", architectBrief);
           assert.equal(launchedCalls[3]?.interactionMode, "plan");
           assert.equal(launchedCalls[3]?.runtimeMode, "approval-required");
+          assert.equal(launchedCalls[4]?.runtimeMode, "approval-required");
+          assert.equal(launchedCalls[4]?.interactionMode, "plan");
+          assert.include(launchedCalls[4]!.message!, `<role_brief>\n${perfBrief}\n</role_brief>`);
         }),
       ),
   );
@@ -20110,6 +21717,138 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
     constraints: [],
   });
 
+  it.effect.each(["local", "linked"] as const)(
+    "keeps a legacy Reviewer role and the custom review teammate's assignments separate on %s dispatch",
+    (destination) =>
+      Effect.gen(function* () {
+        const generalInstanceId = ProviderInstanceId.make("codex-general");
+        const effort = (value: string) => ({ id: "reasoningEffort", value });
+        const reviewer = { ...briefSelection, options: [effort("high")] };
+        const general = {
+          instanceId: generalInstanceId,
+          model: "gpt-5.4-mini",
+          options: [effort("low")],
+        };
+        const reviewerBrief = "Private instructions for the independent Reviewer.";
+        const generalBrief = "Private instructions for the custom General teammate.";
+        const provider = readyCodexProvider();
+        const values = ["low", "medium", "high"];
+        const optionDescriptors = [
+          {
+            id: "reasoningEffort",
+            label: "Reasoning effort",
+            type: "select" as const,
+            options: values.map((id) => ({ id, label: id })),
+          },
+        ];
+        const providers = [reviewer, general].map(({ instanceId, model }) => ({
+          ...provider,
+          instanceId,
+          models: [
+            {
+              slug: model,
+              name: model,
+              isCustom: false,
+              capabilities: { optionDescriptors },
+            },
+          ],
+        }));
+        const {
+          dependencies,
+          planScope,
+          parentInteractionModeRef,
+          rolesRef,
+          remoteCalls,
+          dispatchedRef,
+        } = yield* makePlanDelegationFixture(undefined, {
+          agentRoleAssignments: { review: general, reviewer },
+          providers,
+          remoteProviders: [reviewer, general].map(({ instanceId, model }) =>
+            linkedProvider(instanceId, provider.driver, [
+              { id: model, options: [{ id: "reasoningEffort", values }] },
+            ]),
+          ),
+        });
+        yield* Ref.set(parentInteractionModeRef, "default");
+        yield* Ref.set(rolesRef, [
+          { id: "review", label: "General Review", prompt: generalBrief },
+          { id: "reviewer", label: "Reviewer", prompt: reviewerBrief },
+        ]);
+        const target = destination === "linked" ? linkedBriefTarget : {};
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const request = { role: "review" as const, task: "Review the fixture.", target };
+          yield* service.delegateTask(planScope, {
+            ...request,
+            clientRequestId: "legacy-reviewer",
+          });
+          yield* service.delegateTask(planScope, {
+            ...request,
+            target: { ...target, options: [effort("medium")] },
+            clientRequestId: "legacy-reviewer-options",
+          });
+          yield* service.delegateTask(planScope, {
+            task: "Summarize the fixture.",
+            teammateId: "review",
+            target,
+            clientRequestId: "exact-custom-review",
+          });
+          yield* service.delegateTask(planScope, {
+            ...request,
+            target: {
+              ...target,
+              providerInstanceId: general.instanceId,
+              model: general.model,
+              options: [effort("medium")],
+            },
+            clientRequestId: "legacy-reviewer-target-override",
+          });
+          const expected = [
+            reviewer,
+            { ...reviewer, options: [effort("medium")] },
+            general,
+            { ...general, options: [effort("medium")] },
+          ];
+          if (destination === "linked") {
+            assert.deepEqual(
+              remoteCalls.map(({ target: { providerInstanceId: instanceId, model, options } }) => ({
+                instanceId,
+                model,
+                options,
+              })),
+              expected,
+            );
+            assert.deepEqual(
+              remoteCalls.map((call) => [
+                call.teammateId,
+                "configuredRoleBrief" in call ? call.configuredRoleBrief : undefined,
+              ]),
+              [
+                ["reviewer", reviewerBrief],
+                ["reviewer", reviewerBrief],
+                ["review", generalBrief],
+                ["reviewer", reviewerBrief],
+              ],
+            );
+          } else {
+            const children = yield* Ref.get(dispatchedRef);
+            assert.deepEqual(
+              children.map(({ modelSelection }) => modelSelection),
+              expected,
+            );
+            for (const child of [children[0]!, children[1]!, children[3]!]) {
+              assert.include(child.childMessage, reviewerBrief);
+              assert.notInclude(child.childMessage, generalBrief);
+            }
+            assert.include(children[2]!.childMessage, generalBrief);
+            assert.notInclude(children[2]!.childMessage, reviewerBrief);
+          }
+        }).pipe(
+          Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+        );
+      }),
+  );
+
   it.effect.each([
     ["local", "advertised"],
     ["linked", "advertised"],
@@ -20495,7 +22234,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
         });
         const [command] = yield* Ref.get(dispatchedRef);
         assert.isDefined(command);
-        assert.isTrue(isLeafInspectorPrompt(command.task));
+        assert.isTrue(isLeafInspectorPrompt(command.childMessage));
         const status = yield* service.taskStatus(planScope, child.taskId);
         assert.equal(status.taskId, child.taskId);
         const cancelled = yield* service.cancelTask(planScope, { taskId: child.taskId });
@@ -20666,10 +22405,10 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           });
           const [, resumed] = yield* Ref.get(dispatchedRef);
           assert.include(
-            resumed?.task,
+            resumed?.childMessage,
             "<role_brief>\n" + briefTeammate.prompt + "\n</role_brief>",
           );
-          assert.notInclude(resumed?.task, updatedBrief);
+          assert.notInclude(resumed?.childMessage, updatedBrief);
         }).pipe(Effect.provide(Layer.fresh(serviceLayer)));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -20716,7 +22455,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               task: "Audit the release.",
               clientRequestId: "role-change-source",
             });
-            assert.include((yield* Ref.get(dispatchedRef))[0]?.task, originalBrief.prompt);
+            assert.include((yield* Ref.get(dispatchedRef))[0]?.childMessage, originalBrief.prompt);
             yield* markFailed(initial.taskId);
             const resumed = yield* service.delegateTask(planScope, {
               resumeFromTaskId: initial.taskId,
@@ -20739,18 +22478,187 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
 
           const [, resumed, chained] = yield* Ref.get(dispatchedRef);
           for (const command of [resumed, chained]) {
-            assert.notInclude(command?.task, briefTeammate.prompt);
-            assert.notInclude(command?.task, originalBrief.prompt);
-            assert.include(command?.task, "<role_brief>\n" + coderBrief + "\n</role_brief>");
+            assert.notInclude(command?.childMessage, briefTeammate.prompt);
+            assert.notInclude(command?.childMessage, originalBrief.prompt);
+            assert.include(
+              command?.childMessage,
+              "<role_brief>\n" + coderBrief + "\n</role_brief>",
+            );
           }
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect(
-    "keeps an explicitly selected Performance Inspector alias read-only even on a Coder resume",
+    "keeps the explicitly selected built-in Performance Inspector read-only even on a Coder resume",
     () =>
       Effect.gen(function* () {
+        const inspectorSelection = {
+          instanceId: ProviderInstanceId.make("codex-inspector"),
+          model: "inspector-model",
+          options: [{ id: "fastMode", value: true }],
+        };
+        const workspace = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+          prefix: "ec-inspector-resume-",
+        });
+        const config = ServerConfig.layerTest(workspace, { prefix: "ec-inspector-resume-state-" });
+        const provider = readyCodexProvider();
+        const {
+          dependencies,
+          planScope,
+          dispatchedRef,
+          parentInteractionModeRef,
+          markFailed,
+          performanceBrief,
+        } = yield* makePlanDelegationFixture(workspace, {
+          providers: [
+            provider,
+            {
+              ...provider,
+              instanceId: inspectorSelection.instanceId,
+              models: [
+                {
+                  slug: inspectorSelection.model,
+                  name: "Inspector model",
+                  isCustom: true,
+                  capabilities: {
+                    optionDescriptors: [{ id: "fastMode", label: "Fast mode", type: "boolean" }],
+                  },
+                },
+              ],
+            },
+          ],
+          agentRoleAssignments: {
+            coder: briefSelection,
+            "performance-specialist": inspectorSelection,
+          },
+        });
+        yield* Ref.set(parentInteractionModeRef, "default");
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const scratchpad = yield* teamScratchpadScope(planScope.thread!.threadId);
+          const checklistItemId = "inspect-allocations";
+          yield* mutateTeamChecklist(scratchpad, {
+            action: "set",
+            items: [{ id: checklistItemId, text: "Investigate allocations" }],
+          });
+          const initial = yield* service.delegateTask(planScope, {
+            checklistItemId,
+            teammateId: "performance-specialist",
+            role: "inspector",
+            task: "Investigate allocations.",
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            clientRequestId: "role-brief-performance-selected",
+          });
+          const [command] = yield* Ref.get(dispatchedRef);
+          assert.equal(command?.runtimeMode, "approval-required");
+          assert.equal(command?.interactionMode, "plan");
+
+          yield* markFailed(initial.taskId);
+          const mismatch = yield* service
+            .delegateTask(planScope, {
+              resumeFromTaskId: initial.taskId,
+              role: "implementation",
+              target: {
+                providerInstanceId: briefSelection.instanceId,
+                model: briefSelection.model,
+              },
+              task: "Continue inspection.",
+            })
+            .pipe(Effect.flip);
+          assert.equal(mismatch.code, "invalid_request");
+          const result = yield* service.delegateTask(planScope, {
+            resumeFromTaskId: initial.taskId,
+            role: "implementation",
+            task: "Fix the allocation hot spot.",
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            clientRequestId: "role-brief-performance-selected-resume",
+          });
+          const [, resumed] = yield* Ref.get(dispatchedRef);
+          assert.deepEqual(resumed?.modelSelection, inspectorSelection);
+          const registration = yield* readTeamDelegatedTaskContext(scratchpad, result.taskId);
+          assert.equal(registration?.checklistItemId, checklistItemId);
+          assert.equal(registration?.ownerRole, "performance-specialist");
+          assert.equal(resumed?.runtimeMode, "approval-required");
+          assert.equal(resumed?.interactionMode, "plan");
+          assert.include(resumed?.childMessage, "Act as the performance-specialist sub-agent");
+          assert.include(
+            resumed?.childMessage,
+            "<role_brief>\n" + performanceBrief + "\n</role_brief>",
+          );
+          assert.include(resumed?.childMessage, '(`action: "read"` only)');
+          assert.notInclude(resumed?.childMessage, "ec_ws_replace");
+        }).pipe(
+          Effect.provide(
+            OrchestratorMcpService.layer.pipe(
+              Layer.provideMerge(Layer.merge(dependencies, config)),
+            ),
+          ),
+        );
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "does not leak Coder's private brief when resuming a Performance Inspector with an absent brief",
+    () =>
+      Effect.gen(function* () {
+        const coderPrivateBrief = "Private Coder brief: edit files and run targeted verification.";
+        const {
+          dependencies,
+          planScope,
+          rolesRef,
+          dispatchedRef,
+          parentInteractionModeRef,
+          markFailed,
+        } = yield* makePlanDelegationFixture();
+        yield* Ref.set(parentInteractionModeRef, "default");
+        yield* Ref.set(rolesRef, [
+          ...DEFAULT_AGENT_ROLES.map((role) =>
+            role.id === "coder" ? { ...role, prompt: coderPrivateBrief } : role,
+          ),
+          { id: "performance-specialist", label: "Performance Inspector" },
+        ]);
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const initial = yield* service.delegateTask(planScope, {
+            teammateId: "performance-specialist",
+            role: "inspector",
+            task: "Investigate allocations.",
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            clientRequestId: "role-brief-performance-absent-initial",
+          });
+          yield* markFailed(initial.taskId);
+          yield* service.delegateTask(planScope, {
+            resumeFromTaskId: initial.taskId,
+            role: "implementation",
+            task: "Fix the allocation hot spot.",
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            clientRequestId: "role-brief-performance-absent-resume-coder",
+          });
+          const [, resumed] = yield* Ref.get(dispatchedRef);
+          assert.equal(resumed?.runtimeMode, "approval-required");
+          assert.equal(resumed?.interactionMode, "plan");
+          assert.include(resumed?.childMessage, "Act as the performance-specialist sub-agent");
+          assert.include(resumed?.childMessage, "Read-only specialist role.");
+          assert.include(resumed?.childMessage, '(`action: "read"` only)');
+          assert.notInclude(resumed?.childMessage, coderPrivateBrief);
+          assert.notInclude(resumed?.childMessage, "<role_brief>");
+          assert.notInclude(resumed?.childMessage, "ec_ws_replace");
+        }).pipe(
+          Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+        );
+      }),
+  );
+
+  it.effect(
+    "keeps the Performance Inspector wrapper when resuming a Performance Inspector as Planner",
+    () =>
+      Effect.gen(function* () {
+        const plannerPrivateBrief = "Private Planner brief: create checklist specs and delegate.";
         const {
           dependencies,
           planScope,
@@ -20761,48 +22669,58 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           performanceBrief,
         } = yield* makePlanDelegationFixture();
         yield* Ref.set(parentInteractionModeRef, "default");
-        yield* Ref.update(rolesRef, (roles) =>
-          roles.map((role) =>
-            role.id === "performance-specialist" ? { ...role, id: "performance-inspector" } : role,
+        yield* Ref.set(rolesRef, [
+          ...DEFAULT_AGENT_ROLES.map((role) =>
+            role.id === "planner" ? { ...role, prompt: plannerPrivateBrief } : role,
           ),
-        );
+          {
+            id: "performance-specialist",
+            label: "Performance Inspector",
+            prompt: performanceBrief,
+          },
+        ]);
         yield* Effect.gen(function* () {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
           const initial = yield* service.delegateTask(planScope, {
-            teammateId: "performance-inspector",
+            teammateId: "performance-specialist",
             role: "inspector",
             task: "Investigate allocations.",
             runtimeMode: "full-access",
             interactionMode: "default",
-            clientRequestId: "role-brief-performance-alias",
+            clientRequestId: "role-brief-performance-planner-initial",
           });
-          const [command] = yield* Ref.get(dispatchedRef);
-          assert.equal(command?.runtimeMode, "approval-required");
-          assert.equal(command?.interactionMode, "plan");
-
           yield* markFailed(initial.taskId);
           yield* service.delegateTask(planScope, {
             resumeFromTaskId: initial.taskId,
-            role: "implementation",
-            task: "Fix the allocation hot spot.",
+            role: "planner",
+            task: "Plan the allocation fix.",
             runtimeMode: "full-access",
             interactionMode: "default",
-            clientRequestId: "role-brief-performance-alias-resume",
+            clientRequestId: "role-brief-performance-planner-resume",
           });
           const [, resumed] = yield* Ref.get(dispatchedRef);
           assert.equal(resumed?.runtimeMode, "approval-required");
           assert.equal(resumed?.interactionMode, "plan");
-          assert.include(resumed?.task, "Act as the performance-specialist sub-agent");
-          assert.include(resumed?.task, "<role_brief>\n" + performanceBrief + "\n</role_brief>");
-          assert.include(resumed?.task, '(`action: "read"` only)');
-          assert.notInclude(resumed?.task, "ec_ws_replace");
+          assert.include(resumed?.childMessage, "Act as the performance-specialist sub-agent");
+          assert.include(
+            resumed?.childMessage,
+            "<role_brief>\n" + performanceBrief + "\n</role_brief>",
+          );
+          assert.include(resumed?.childMessage, "Read-only specialist role.");
+          assert.include(resumed?.childMessage, '(`action: "read"` only)');
+          assert.isFalse(isPlannerPrompt(resumed!.childMessage));
+          assert.notInclude(resumed?.childMessage, PLANNER_PROMPT_MARKER);
+          assert.notInclude(resumed?.childMessage, "Act as the planner sub-agent");
+          assert.notInclude(resumed?.childMessage, "record scoped atomic ec_checklist");
+          assert.notInclude(resumed?.childMessage, plannerPrivateBrief);
+          assert.notInclude(resumed?.childMessage, "ec_ws_replace");
         }).pipe(
           Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
         );
       }),
   );
 
-  it.effect.each(["duplicate", "delimiter", "quoted", "restart"] as const)(
+  it.effect.each(["duplicate", "delimiter", "quoted", "restart", "updated on disk"] as const)(
     "resumes the structured role brief without parsing task text (%s)",
     (scenario) =>
       Effect.scoped(
@@ -20843,7 +22761,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             });
             if (scenario === "quoted") {
               assert.include(
-                (yield* Ref.get(dispatchedRef))[0]?.task,
+                (yield* Ref.get(dispatchedRef))[0]?.childMessage,
                 "<preinjected_workspace_context",
               );
             }
@@ -20854,13 +22772,40 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                 Effect.provide(Layer.fresh(OrchestratorMcpService.layer)),
               );
             }
+            let expectedBrief = brief;
+            if (scenario === "updated on disk") {
+              const rejected = yield* service
+                .delegateTask(planScope, {
+                  resumeFromTaskId: first.taskId,
+                  task: "Continue the release audit.",
+                  target: { projectId: ProjectId.make("other-project") },
+                })
+                .pipe(Effect.flip);
+              assert.equal(rejected.code, "invalid_request");
+              const path = yield* Path.Path;
+              const { stateDir } = yield* ServerConfig.ServerConfig;
+              const directory = path.join(stateDir, "delegated-task-briefs");
+              const files = (yield* fs.readDirectory(directory)).filter((name) =>
+                name.endsWith(".json"),
+              );
+              assert.lengthOf(files, 1);
+              const file = path.join(directory, files[0]!);
+              expectedBrief = "Use the revised private checklist.";
+              yield* fs.writeFileString(
+                file,
+                JSON.stringify({
+                  teammateId: briefTeammate.id,
+                  configuredRoleBrief: expectedBrief,
+                }),
+              );
+            }
             const second = yield* service.delegateTask(planScope, {
               resumeFromTaskId: first.taskId,
               task: "Continue the release audit.",
               clientRequestId: "role-brief-second",
             });
-            const resumedTask = (yield* Ref.get(dispatchedRef))[1]?.task;
-            assert.include(resumedTask, "<role_brief>\n" + brief + "\n</role_brief>");
+            const resumedTask = (yield* Ref.get(dispatchedRef))[1]?.childMessage;
+            assert.include(resumedTask, "<role_brief>\n" + expectedBrief + "\n</role_brief>");
             assert.notInclude(resumedTask, quoted);
             if (scenario === "restart") {
               yield* markFailed(second.taskId);
@@ -20873,7 +22818,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                 clientRequestId: "role-brief-third",
               });
               assert.include(
-                (yield* Ref.get(dispatchedRef))[2]?.task,
+                (yield* Ref.get(dispatchedRef))[2]?.childMessage,
                 "<role_brief>\n" + brief + "\n</role_brief>",
               );
             }
@@ -20974,7 +22919,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           });
           const [, resumed] = yield* Ref.get(dispatchedRef);
           assert.include(
-            resumed?.task,
+            resumed?.childMessage,
             "<role_brief>\n" + briefTeammate.prompt + "\n</role_brief>",
           );
         }).pipe(Effect.provide(Layer.fresh(serviceLayer)));
@@ -20987,8 +22932,6 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
     "pre-commit typed error",
     "pre-commit interruption",
     "post-claim pre-intent interruption",
-    "committed with masked receipt",
-    "committed with unavailable projection",
   ] as const)("recovers linked role brief checklist registration after %s", (scenario) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -21001,51 +22944,19 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             ServerConfig.layerTest(workspace, { prefix: "ec-linked-brief-recovery-state-" }),
           ),
         );
-        const committed =
-          scenario === "committed with masked receipt" ||
-          scenario === "committed with unavailable projection";
-        const message = "Linked dispatch acknowledgement failed.";
-        const failProjection = yield* Ref.make(false);
+        const defect = new Error("Linked dispatch acknowledgement failed.");
         const started = yield* Deferred.make<void>();
         const releaseDispatch = yield* Deferred.make<void>();
-        const fixture = yield* makePlanDelegationFixture(workspace, {
-          ...(committed
-            ? {
-                afterReceipt: Effect.succeed(false),
-                afterRemoteDispatch: Ref.set(
-                  failProjection,
-                  scenario === "committed with unavailable projection",
-                ).pipe(Effect.andThen(Effect.die(new Error(message)))),
-              }
-            : {
-                beforeRemoteDispatch:
-                  scenario === "pre-commit defect"
-                    ? Effect.die(new Error(message))
-                    : scenario === "pre-commit interruption"
-                      ? Deferred.succeed(started, undefined).pipe(
-                          Effect.andThen(Deferred.await(releaseDispatch)),
-                        )
-                      : scenario === "post-claim pre-intent interruption"
-                        ? Effect.void
-                        : Effect.fail(
-                            new OrchestratorMcpFailure({ code: "orchestration_error", message }),
-                          ),
-              }),
-          onSubagentRecords: (fields, filter) =>
-            Effect.gen(function* () {
-              if (
-                fields?.includes("subagents") &&
-                filter?.subagentIds !== undefined &&
-                (yield* Ref.getAndSet(failProjection, false))
-              ) {
-                return yield* new OrchestratorProjectionError({
-                  threadId: ThreadId.make("thread:plan-parent-matrix"),
-                  cause: new Error("Linked subagent projection unavailable."),
-                });
-              }
-            }),
-        });
-        const { dependencies, planScope, remoteCalls } = fixture;
+        const fixture = yield* makePlanDelegationFixture(workspace);
+        const { dependencies, planScope } = fixture;
+        const database = Layer.succeedContext(yield* Layer.build(SqlitePersistence.layerMemory));
+        const sql = yield* SqlClient.SqlClient.pipe(Effect.provide(database));
+        const harness = makeRemoteLaunchHarness(
+          { ...fixture, dependencies: Layer.merge(dependencies, config) },
+          [],
+          database,
+        );
+        const serviceLayer = harness.serviceLayer.pipe(Layer.provideMerge(config));
         yield* Effect.gen(function* () {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
           const scratchpad = yield* teamScratchpadScope(planScope.thread!.threadId);
@@ -21063,7 +22974,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           const dispatch = service.delegateTask(planScope, {
             role: "implementation",
             task: "Implement release fixes.",
-            target: linkedBriefTarget,
+            target: { ...linkedBriefTarget, projectId: ProjectId.make("project:remote-peer") },
             clientRequestId,
             checklistItemId,
           });
@@ -21097,53 +23008,285 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             yield* Fiber.interrupt(call);
             const exit = yield* Fiber.await(call);
             assert.isTrue(exit._tag === "Failure" && Cause.hasInterruptsOnly(exit.cause));
-            assert.isEmpty(remoteCalls);
-          } else if (scenario === "pre-commit interruption") {
-            const call = yield* dispatch.pipe(Effect.forkChild);
-            yield* Deferred.await(started);
-            const [claimed] = (yield* readTeamChecklist(scratchpad)).items;
-            assert.equal(claimed?.status, "in_progress");
-            assert.equal(claimed?.claim, remoteCommandId);
-            assert.include(yield* readTeamDelegatedTaskContext(scratchpad, taskId), {
-              taskId,
-              commandId: remoteCommandId,
-              checklistItemId,
-              registrationState: "intent",
-            });
-            yield* Fiber.interrupt(call);
-            const exit = yield* Fiber.await(call);
-            assert.isTrue(exit._tag === "Failure" && Cause.hasInterruptsOnly(exit.cause));
+            assert.isEmpty(harness.launchedCalls);
+            assert.isEmpty(harness.lookupCalls);
+            assert.isEmpty(
+              yield* sql`SELECT id FROM remote_delegation_admissions WHERE id = ${remoteCommandId}`,
+            );
           } else {
-            const exit = yield* Effect.exit(dispatch);
-            if (exit._tag !== "Failure") return assert.fail("Linked dispatch should fail.");
-            assert.include(Cause.pretty(exit.cause), message);
+            const path = yield* Path.Path;
+            const registrationPath = path.join(scratchpad.dir, "delegated-tasks.json");
+            const admission = sql`SELECT id FROM remote_delegation_admissions WHERE id = ${remoteCommandId}`;
+            const writeFailure = PlatformError.systemError({
+              _tag: "PermissionDenied",
+              module: "FileSystem",
+              method: "rename",
+              description: "Injected linked intent publication failure.",
+              pathOrDescriptor: registrationPath,
+            });
+            const faultFs: FileSystem.FileSystem = {
+              ...fs,
+              rename: (from, to) =>
+                to !== registrationPath
+                  ? fs.rename(from, to)
+                  : Effect.gen(function* () {
+                      assert.isTrue(
+                        Option.isSome(yield* Effect.serviceOption(sql.transactionService)),
+                      );
+                      assert.deepEqual(yield* admission.pipe(Effect.orDie), [
+                        { id: remoteCommandId },
+                      ]);
+                      const [claimed] = (yield* readTeamChecklist(scratchpad).pipe(Effect.orDie))
+                        .items;
+                      assert.equal(claimed?.status, "in_progress");
+                      assert.equal(claimed?.claim, remoteCommandId);
+                      assert.isFalse(yield* fs.exists(to).pipe(Effect.orDie));
+                      assert.include(
+                        yield* fs.readFileString(from).pipe(Effect.orDie),
+                        '"registrationState": "intent"',
+                      );
+                      assert.isEmpty(harness.launchedCalls);
+                      assert.isEmpty(harness.lookupCalls);
+                      yield* Deferred.succeed(started, undefined);
+                      if (scenario === "pre-commit interruption") {
+                        return yield* Deferred.await(releaseDispatch);
+                      }
+                      if (scenario === "pre-commit defect") return yield* Effect.die(defect);
+                      return yield* writeFailure;
+                    }).pipe(
+                      Effect.provideService(FileSystem.FileSystem, fs),
+                      Effect.provideService(Path.Path, path),
+                    ),
+            };
+            const faultedDispatch = dispatch.pipe(
+              Effect.provideService(FileSystem.FileSystem, faultFs),
+            );
+            if (scenario === "pre-commit interruption") {
+              const call = yield* faultedDispatch.pipe(Effect.forkChild);
+              assert.isTrue(
+                yield* Effect.raceFirst(
+                  Deferred.await(started).pipe(Effect.as(true)),
+                  Fiber.await(call).pipe(Effect.as(false)),
+                ),
+                "Dispatch exited before reaching linked intent publication.",
+              );
+              yield* Fiber.interrupt(call);
+              const exit = yield* Fiber.await(call);
+              assert.isTrue(exit._tag === "Failure" && Cause.hasInterruptsOnly(exit.cause));
+            } else {
+              const exit = yield* Effect.exit(faultedDispatch);
+              if (exit._tag !== "Failure") return assert.fail("Linked dispatch should fail.");
+              if (scenario === "pre-commit typed error") {
+                assert.deepEqual(
+                  Cause.findErrorOption(exit.cause),
+                  Option.some(
+                    new OrchestratorMcpFailure({
+                      code: "orchestration_error",
+                      message: `Failed to publish ${registrationPath}: ${writeFailure.message}`,
+                    }),
+                  ),
+                );
+                assert.isFalse(Cause.hasDies(exit.cause));
+                assert.isFalse(Cause.hasInterrupts(exit.cause));
+              } else {
+                assert.deepEqual(Cause.findDefect(exit.cause), Result.succeed(defect));
+                assert.isFalse(Cause.hasFails(exit.cause));
+                assert.isFalse(Cause.hasInterrupts(exit.cause));
+              }
+            }
+            assert.isTrue(yield* Deferred.isDone(started));
+            assert.isEmpty(yield* admission);
+            assert.isEmpty(harness.launchedCalls);
+            assert.isEmpty(harness.lookupCalls);
           }
-          assert.isFalse(yield* Ref.get(failProjection), "cleanup checked the task projection");
-
           const [item] = (yield* readTeamChecklist(scratchpad)).items;
-          const registration = yield* readTeamDelegatedTaskContext(scratchpad, taskId);
-          assert.equal(item?.id, checklistItemId);
-          if (committed) {
-            assert.equal(item?.status, "in_progress");
-            assert.equal(item?.claim, remoteCommandId);
-            assert.include(registration, {
-              taskId,
-              commandId: remoteCommandId,
-              checklistItemId,
-              registrationState: "intent",
-            });
-          } else {
-            assert.equal(item?.status, "pending");
-            assert.isUndefined(item?.claim);
-            assert.isUndefined(registration);
-          }
-        }).pipe(
-          Effect.provide(
-            OrchestratorMcpService.layer.pipe(
-              Layer.provideMerge(Layer.merge(dependencies, config)),
-            ),
+          assert.include(item, { id: checklistItemId, status: "pending" });
+          assert.isUndefined(item?.claim);
+          assert.isUndefined(yield* readTeamDelegatedTaskContext(scratchpad, taskId));
+          assert.isEmpty(yield* Ref.get(fixture.subagentsRef));
+        }).pipe(Effect.provide(serviceLayer));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each([
+    "committed with masked receipt",
+    "committed with unavailable projection",
+  ] as const)("recovers linked role brief checklist registration after %s", (scenario) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "ec-linked-committed-" });
+        const config = Layer.succeedContext(
+          yield* Layer.build(ServerConfig.layerTest(workspace, workspace)),
+        );
+        const database = Layer.succeedContext(yield* Layer.build(SqlitePersistence.layerMemory));
+        const sql = yield* SqlClient.SqlClient.pipe(Effect.provide(database));
+        const fixture = yield* makePlanDelegationFixture(workspace);
+        const { threadId, planScope, threads, receipts, settings } =
+          yield* makePersistedLinkedParent(workspace, database, [
+            ...DEFAULT_AGENT_ROLES,
+            briefTeammate,
+          ]);
+        const team = yield* teamScratchpadScope(threadId).pipe(Effect.provide(config));
+        const request = {
+          teammateId: briefTeammate.id,
+          task: "Audit the completed release fixes.",
+          target: { ...linkedBriefTarget, projectId: ProjectId.make("project:remote-peer") },
+          clientRequestId: "linked-brief-committed",
+          checklistItemId: "item-linked-brief",
+        };
+        yield* mutateTeamChecklist(team, {
+          action: "set",
+          items: [{ id: request.checklistItemId, text: "Audit fixes", owner: "Brief Auditor" }],
+        });
+        const commandId = RemoteDelegation.remoteDelegationCommandId(
+          planScope.requestNamespace,
+          request.clientRequestId,
+        );
+        const taskId = IdAllocator.derive.delegatedTaskNode({ commandId });
+        const peerChildId = ThreadId.make("thread:peer-committed-auditor");
+        const dropAcknowledgement = yield* Ref.make(true);
+        const lostAcknowledgement = new Error("Lost acknowledgement of the committed linked task.");
+        const Visibility = Context.Reference<
+          "visible" | "masked receipt" | "unavailable projection"
+        >("test/LinkedCommitVisibility", { defaultValue: () => "visible" });
+        const maskedReceipts = yield* Ref.make(0);
+        const fallbackReads = yield* Ref.make(0);
+        const unavailableReads = yield* Ref.make(0);
+        const observedThreads = Layer.succeed(ThreadManagementService.ThreadManagementService, {
+          ...threads,
+          hasReceipt: (id) =>
+            Effect.gen(function* () {
+              const found = yield* threads.hasReceipt(id);
+              if (found && id === commandId && (yield* Visibility) !== "visible") {
+                yield* Ref.update(maskedReceipts, (count) => count + 1);
+                return false;
+              }
+              return found;
+            }),
+          getThreadRecords: (id, fields, filter) =>
+            Effect.gen(function* () {
+              const visibility = yield* Visibility;
+              const readsTask =
+                id === threadId &&
+                fields.length === 1 &&
+                fields[0] === "subagents" &&
+                filter?.subagentIds?.includes(taskId);
+              if (readsTask && visibility === "unavailable projection") {
+                yield* Ref.update(unavailableReads, (count) => count + 1);
+                return yield* new OrchestratorProjectionError({
+                  threadId,
+                  cause: new Error("Linked subagent projection unavailable."),
+                });
+              }
+              const records = yield* threads.getThreadRecords(id, fields, filter);
+              if (readsTask && visibility === "masked receipt") {
+                yield* Ref.update(fallbackReads, (count) => count + 1);
+              }
+              return records;
+            }),
+        });
+        const harness = makeRemoteLaunchHarness(
+          {
+            ...fixture,
+            dependencies: Layer.mergeAll(fixture.dependencies, config, settings, observedThreads),
+          },
+          [],
+          database,
+          (_launch, accept) => Effect.sync(() => accept(peerChildId)),
+          Effect.void,
+          // The real admission and dispatch return before the caller loses their acknowledgement.
+          Ref.getAndSet(dropAcknowledgement, false).pipe(
+            Effect.flatMap((drop) => (drop ? Effect.die(lostAcknowledgement) : Effect.void)),
           ),
         );
+        const dispatch = Effect.flatMap(OrchestratorMcpService.OrchestratorMcpService, (service) =>
+          service.delegateTask(planScope, request),
+        );
+        const exit = yield* dispatch.pipe(Effect.provide(harness.serviceLayer), Effect.exit);
+        if (!Exit.isFailure(exit))
+          return assert.fail("The first sender received an acknowledgement.");
+        assert.deepEqual(Cause.findDefect(exit.cause), Result.succeed(lostAcknowledgement));
+        assert.isFalse(Cause.hasFails(exit.cause));
+        assert.isFalse(Cause.hasInterrupts(exit.cause));
+
+        const receipt = yield* receipts.getByCommandId(commandId);
+        assert.isTrue(Option.isSome(receipt), "Parent dispatch did not commit a receipt.");
+        if (Option.isSome(receipt)) {
+          assert.include(receipt.value, {
+            commandId,
+            threadId,
+            commandType: "delegated_task.remote.request",
+            status: "accepted",
+          });
+        }
+        const admission = sql<{ attemptId: string; recorded: number }>`
+          SELECT json_extract(value, '$.attemptId') AS attemptId,
+                 json_extract(value, '$.recorded') AS recorded
+          FROM remote_delegation_admissions WHERE id = ${commandId}
+        `;
+        const admitted = yield* admission;
+        assert.lengthOf(admitted, 1);
+        assert.isString(admitted[0]?.attemptId);
+        assert.equal(admitted[0]?.recorded, 1);
+        const readParent = threads.getThreadRecords(threadId, ["subagents", "turnItems"]);
+        const committed = yield* readParent;
+        assert.lengthOf(committed.subagents, 1);
+        assert.include(committed.subagents[0], { id: taskId, prompt: request.task });
+        assert.equal(committed.subagents[0]?.remoteChild?.threadId, peerChildId);
+        const turnItem = committed.turnItems.find((item) => item.nodeId === taskId);
+        assert.include(turnItem, { type: "subagent", prompt: request.task });
+        assert.include(
+          harness.launchedCalls[0]?.message,
+          `<role_brief>\n${briefTeammate.prompt}\n</role_brief>`,
+        );
+        const checkClaim = Effect.map(readTeamChecklist(team), ({ items: [item] }) => {
+          assert.include(item, {
+            id: request.checklistItemId,
+            status: "in_progress",
+            claim: commandId,
+          });
+        });
+        const registration = readTeamDelegatedTaskContext(team, taskId);
+        const intent = yield* registration;
+        if (intent === undefined) return assert.fail("Registration intent was not retained.");
+        assert.include(intent, {
+          taskId,
+          commandId,
+          checklistItemId: request.checklistItemId,
+          registrationState: "intent",
+        });
+        yield* checkClaim;
+
+        const retry = dispatch.pipe(Effect.provide(Layer.fresh(harness.serviceLayer)));
+        if (scenario === "committed with unavailable projection") {
+          const unavailable = yield* retry.pipe(
+            Effect.provideService(Visibility, "unavailable projection"),
+            Effect.flip,
+          );
+          assert.equal(unavailable.message, "Unable to verify delegated task state.");
+          assert.equal(yield* Ref.get(maskedReceipts), 1);
+          assert.equal(yield* Ref.get(unavailableReads), 1);
+          assert.deepEqual(yield* registration, intent);
+          yield* checkClaim;
+        }
+        const recovered = yield* retry.pipe(Effect.provideService(Visibility, "masked receipt"));
+        assert.isAbove(yield* Ref.get(fallbackReads), 0);
+        assert.isAbove(yield* Ref.get(maskedReceipts), yield* Ref.get(unavailableReads));
+        assert.equal(recovered.taskId, taskId);
+        assert.equal(recovered.remoteChild?.threadId, peerChildId);
+        assert.lengthOf(harness.launchedCalls, 1);
+        assert.deepEqual(
+          harness.acceptedChildren.map(({ threadId }) => threadId),
+          [peerChildId],
+        );
+        assert.isEmpty(harness.lookupCalls);
+        assert.deepEqual(yield* admission, admitted);
+        assert.deepEqual(yield* receipts.getByCommandId(commandId), receipt);
+        assert.deepEqual(yield* readParent, committed);
+        yield* checkClaim;
+        assert.deepEqual(yield* registration, { ...intent, registrationState: "bound" });
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
   );
@@ -21302,7 +23445,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             clientRequestId: "brief-crash-resume",
           });
           const [, resumed] = yield* Ref.get(dispatchedRef);
-          assert.notInclude(resumed?.task, briefTeammate.prompt);
+          assert.notInclude(resumed?.childMessage, briefTeammate.prompt);
           assert.isFalse(yield* fs.exists(file), "the retry removes the abandoned brief from disk");
         }).pipe(Effect.provide(Layer.fresh(serviceLayer)));
       }),
@@ -21484,10 +23627,15 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           );
           const layerSettings = ServerSettings.layerTest({
             agentRoles: [
-              ...DEFAULT_AGENT_ROLES,
+              ...DEFAULT_AGENT_ROLES.filter((role) => role.id !== "reviewer"),
               {
                 id: "glossary-auditor",
                 label: "Glossary Auditor",
+                routineModelSelection: briefSelection,
+              },
+              {
+                id: "reviewer",
+                label: "Reviewer",
                 prompt: childBrief,
                 routineModelSelection: briefSelection,
               },
@@ -21507,37 +23655,58 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
             Layer.provideMerge(layerSettings),
           );
-          const layerTest = OrchestratorMcpService.layer.pipe(
-            Layer.provideMerge(layerThreads),
-            Layer.provideMerge(configLayer),
-            Layer.provide(
-              Layer.mergeAll(
-                NodeServices.layer,
-                NodeCrypto.layer,
-                layerRegistry,
-                layerSettings,
-                Layer.mock(ProviderRegistry.ProviderRegistry)({
-                  getProviders: Effect.succeed([readyCodexProvider()]),
-                  refreshInstance: () => Effect.succeed([readyCodexProvider()]),
-                }),
-                Layer.mock(ProjectService.ProjectService)({
-                  getById: () =>
-                    Effect.succeedSome({
-                      id: testProjectId,
-                      title: "Disconnect Retry Project",
-                      workspaceRoot,
-                    } as Project),
-                }),
-                Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
-                Layer.mock(GitVcsDriver.GitVcsDriver)({
-                  resolveCommit: () =>
-                    Effect.succeed({ commitSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }),
-                }),
-                Layer.mock(SecretRequests.SecretRequests)({}),
-                Layer.mock(RemoteDelegation.RemoteDelegation)({}),
-                Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
-              ),
-            ),
+          const dependencies = Layer.mergeAll(
+            layerThreads,
+            configLayer,
+            Layer.mock(PeerForwarding.PeerForwarding)({}),
+            Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+            Layer.mock(PeerLinks.PeerLinks)({}),
+            Layer.mock(ThreadMetadataMcpService.ThreadMetadataMcpService)({}),
+            NodeServices.layer,
+            NodeCrypto.layer,
+            layerRegistry,
+            layerSettings,
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([readyCodexProvider()]),
+              refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+            }),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () =>
+                Effect.succeedSome({
+                  id: testProjectId,
+                  title: "Disconnect Retry Project",
+                  workspaceRoot,
+                } as Project),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({ prepareRun: () => Effect.void }),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              execute: ({ args, cwd, operation }) =>
+                args.includes("rev-parse")
+                  ? Effect.succeed({
+                      exitCode: ChildProcessSpawner.ExitCode(0),
+                      stdout: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                      stderr: "",
+                      stdoutTruncated: false,
+                      stderrTruncated: false,
+                    })
+                  : Effect.fail(
+                      new GitCommandError({
+                        operation,
+                        command: "git",
+                        cwd,
+                        detail: "No prepared checkout.",
+                      }),
+                    ),
+              resolveCommit: () =>
+                Effect.succeed({ commitSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+          const serviceLayer = OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies));
+          const layerTest = McpToolAccess.HandlersLayer.layer(OrchestratorHandlers.layer).pipe(
+            Layer.provideMerge(serviceLayer),
           );
 
           yield* Effect.gen(function* () {
@@ -21577,8 +23746,9 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             });
 
             const request = {
-              role: "implementation" as const,
-              task: "Implement feature without duplicate subagents.",
+              role: "general" as const,
+              teammateId: "glossary-auditor",
+              task: "Act as the reviewer sub-agent for this task.\nCheck the glossary.",
               mode: "async" as const,
               checklistItemId: "item-dedup",
               clientRequestId: "disconnect-retry-same-key",
@@ -21616,25 +23786,98 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             );
 
             // A new clientRequestId creates a distinct subagent and child thread.
-            const distinct = yield* service.delegateTask(dedupScope, {
-              role: "general",
-              teammateId: "glossary-auditor",
+            const reviewerRequest = {
+              role: "review",
+              teammateId: "reviewer",
+              isolation: "worktree",
               task: "Second independent task.",
               mode: "async",
               clientRequestId: "disconnect-retry-new-key",
-            });
+            } as const;
+            const distinct = yield* service.delegateTask(dedupScope, reviewerRequest);
+            const replay = yield* OrchestratorMcpService.OrchestratorMcpService.use((fresh) =>
+              fresh.delegateTask(dedupScope, reviewerRequest),
+            ).pipe(Effect.provide(OrchestratorMcpService.layer));
+            assert.equal(replay.taskId, distinct.taskId);
+            assert.equal(replay.childThreadId, distinct.childThreadId);
             assert.notEqual(distinct.taskId, first.taskId);
             assert.notEqual(distinct.childThreadId, first.childThreadId);
             const afterDistinct = yield* orchestrator.getThreadProjection(testParentThreadId);
             assert.equal(afterDistinct.subagents.length, 2);
-            const child = yield* orchestrator.getThreadProjection(distinct.childThreadId!);
-            assert.include(
-              child.messages.find((message) => message.role === "user")?.text,
-              childBrief,
+            const record = afterDistinct.subagents.find((task) => task.id === distinct.taskId);
+            const item = afterDistinct.turnItems.find(
+              (candidate) =>
+                candidate.type === "subagent" && candidate.subagentId === distinct.taskId,
             );
+            assert.equal(record?.assignedRole, "reviewer");
+            assert.equal(record?.prompt, reviewerRequest.task);
+            assert.notInclude(record?.title ?? "", childBrief);
+            assert.notInclude(afterDistinct.thread.title, childBrief);
+            assert.equal(item?.type === "subagent" && item.prompt, reviewerRequest.task);
+            assert.equal(item?.title, reviewerRequest.task);
+            const child = yield* orchestrator.getThreadProjection(distinct.childThreadId!);
+            assert.isDefined(child.runs[0]?.workspacePreparation);
+            const opening = child.messages.filter((message) => message.role === "user");
+            assert.lengthOf(opening, 1);
+            assert.lengthOf(opening[0]!.text.split(childBrief), 2);
+            assert.lengthOf(opening[0]!.text.split(reviewerRequest.task), 2);
+            assert.equal(afterRetry.subagents[0]?.assignedRole, "general");
+            const generalScope = makeResumeScope(first.childThreadId!, "local-general");
+            const siblingRead = yield* service.readThread(generalScope, {
+              threadId: distinct.childThreadId!,
+            });
+            assert.equal(siblingRead.thread.threadId, distinct.childThreadId);
+            const reviewerScope = makeResumeScope(distinct.childThreadId!, "local-reviewer");
+            const self = yield* service.readThread(reviewerScope, {
+              threadId: distinct.childThreadId!,
+            });
+            assert.equal(self.thread.threadId, distinct.childThreadId);
+            const denied = yield* service
+              .readThread(reviewerScope, { threadId: first.childThreadId! })
+              .pipe(Effect.flip);
+            assert.equal(denied.code, "capability_denied");
+            const toolkit = yield* OrchestratorToolkit;
+            const result = yield* toolkit
+              .handle("ec_thread_read", { threadId: first.childThreadId! })
+              .pipe(
+                Stream.unwrap,
+                Stream.runCollect,
+                Effect.provideService(McpInvocationContext.McpInvocationContext, reviewerScope),
+                Effect.result,
+              );
+            const failure = Result.isFailure(result)
+              ? result.failure
+              : result.success.at(-1)?.result;
+            assert.equal((failure as { code?: string })?.code, "capability_denied");
             assert.isFalse(
               afterDistinct.messages.some((message) => message.text.includes(childBrief)),
             );
+            const legacyId = CommandId.make("disconnect-retry:legacy");
+            const legacyTask = "Inspect the deferred checkout.";
+            const parentRun = afterDistinct.runs[0]!;
+            yield* threads.dispatch({
+              type: "delegated_task.request",
+              createdBy: "agent",
+              creationSource: "mcp",
+              commandId: legacyId,
+              parentThreadId: testParentThreadId,
+              parentRunId: parentRun.id,
+              parentNodeId: parentRun.rootNodeId!,
+              task: legacyTask,
+              modelSelection: briefSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              workspaceStrategy: { type: "worktree", baseRef: "main" },
+            });
+            const legacy = (yield* orchestrator.getThreadProjection(
+              testParentThreadId,
+            )).subagents.find(
+              (task) => task.id === IdAllocator.derive.delegatedTaskNode({ commandId: legacyId }),
+            );
+            assert.equal(legacy?.prompt, legacyTask);
+            assert.isUndefined(legacy?.assignedRole);
+            const legacyChild = yield* orchestrator.getThreadProjection(legacy!.childThreadId!);
+            assert.equal(legacyChild.messages[0]?.text, legacyTask);
           }).pipe(Effect.provide(layerTest));
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
@@ -22071,7 +24314,8 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                     const childThreadId = ThreadId.make(
                       `thread:mcp-readonly-child-${nextChildOrdinal}`,
                     );
-                    yield* Ref.update(dispatchedTasksRef, (list) => [...list, command.task]);
+                    const { childMessage } = yield* currentLocalLaunch;
+                    yield* Ref.update(dispatchedTasksRef, (list) => [...list, childMessage]);
                     yield* Ref.update(tasksRef, (map) => {
                       const next = new Map(map);
                       next.set(id, {
@@ -23545,7 +25789,8 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               dispatch: (command) =>
                 Effect.gen(function* () {
                   if (command.type === "delegated_task.request") {
-                    yield* Ref.update(dispatchedPromptsRef, (list) => [...list, command.task]);
+                    const { childMessage } = yield* currentLocalLaunch;
+                    yield* Ref.update(dispatchedPromptsRef, (list) => [...list, childMessage]);
                     const createdSubagent = {
                       id: IdAllocator.derive.delegatedTaskNode({
                         commandId: command.commandId,
@@ -23753,9 +25998,12 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               getProjectThreadRecords: (input) =>
                 Effect.succeed({
                   ...idleThreadProjection(
-                    input.threadId === coderSiblingThreadId ? coderShell : parentShell,
+                    input.threadId === coderSiblingThreadId
+                      ? coderShell
+                      : input.threadId === reviewerThreadId
+                        ? reviewerShell
+                        : parentShell,
                   ),
-                  thread: input.threadId === coderSiblingThreadId ? coderShell : parentShell,
                 } as unknown as OrchestrationV2ThreadProjection),
               getRunCount: () => Effect.succeed(0),
               getTimelinePage: () =>
@@ -23837,6 +26085,11 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               "ec_verify",
             );
 
+            const reviewerRead = yield* service.readThread(reviewerScope, {
+              threadId: reviewerThreadId,
+            });
+            assert.equal(reviewerRead.thread.threadId, reviewerThreadId);
+
             // Parent orchestrator thread can still read the Coder thread normally.
             const parentRead = yield* service.readThread(parentScope, {
               threadId: coderSiblingThreadId,
@@ -23847,8 +26100,246 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
       ).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect.each([
+    "lookup failure",
+    "missing task record",
+    "missing parent id",
+    "cycle",
+    "depth exhaustion",
+    "missing linked launch message",
+    "linked launch lookup failure",
+  ] as const)("denies cross-thread authorization with %s", (scenario) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-thread-access-ws-" });
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-thread-access-state-" }),
+          ),
+        );
+        const ids = Array.from({ length: MAX_LINEAGE_DEPTH + 2 }, (_, index) =>
+          ThreadId.make(`thread:access-lineage:${index}`),
+        );
+        const callerId = ids[0]!;
+        const parentId = ids[1]!;
+        const targetId = ThreadId.make("thread:access-target");
+        const projectId = ProjectId.make("project:access-lineage");
+        const root = {
+          ...liveThreadShell(targetId),
+          projectId,
+          worktreePath: workspaceRoot,
+        };
+        let lineageChanged = false;
+        const activeShell = (id: ThreadId) => {
+          if (id === targetId) return root;
+          const index = ids.indexOf(id);
+          let parentThreadId = index === 0 ? parentId : null;
+          if (lineageChanged && scenario === "depth exhaustion") {
+            parentThreadId = ids[index + 1] ?? null;
+          }
+          if (lineageChanged && scenario === "cycle" && id === parentId) {
+            parentThreadId = callerId;
+          }
+          const missingParent =
+            lineageChanged && scenario === "missing parent id" && id === callerId;
+          const linked = lineageChanged && scenario.includes("linked launch") && id === parentId;
+          return {
+            ...root,
+            id,
+            lineage: {
+              rootThreadId: targetId,
+              parentThreadId: missingParent ? null : parentThreadId,
+              relationshipToParent: parentThreadId !== null ? ("subagent" as const) : null,
+            },
+            ...(linked
+              ? {
+                  delegatedFrom: {
+                    threadId: ThreadId.make("thread:remote-access-parent"),
+                    environmentId: EnvironmentId.make("environment:remote-access-parent"),
+                    title: "Linked parent",
+                  },
+                }
+              : {}),
+          };
+        };
+        const inheritedItemId = TurnItemId.make("item:access-inherited");
+        const inheritedItem = {
+          position: 0,
+          visibility: "inherited",
+          sourceThreadId: targetId,
+          sourceItemId: inheritedItemId,
+          item: {
+            type: "assistant_message",
+            id: inheritedItemId,
+            threadId: targetId,
+            runId: null,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 0,
+            status: "completed",
+            title: null,
+            startedAt: null,
+            completedAt: null,
+            updatedAt: DateTime.makeUnsafe(0),
+            messageId: MessageId.make("message:access-inherited"),
+            text: "Inherited test item",
+            streaming: false,
+          },
+        } as const;
+        let searched = 0;
+        let readCrossThread = 0;
+        const threadsLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadShell: (id) => Effect.succeed(activeShell(id)),
+          getThreadRecords: (id, _fields, filter) => {
+            const childId = filter?.subagentChildThreadIds?.[0];
+            if (
+              lineageChanged &&
+              id === parentId &&
+              ((scenario === "lookup failure" && childId !== undefined) ||
+                (scenario === "linked launch lookup failure" &&
+                  filter?.messageRoles?.includes("user")))
+            ) {
+              return Effect.fail(new OrchestratorProjectionError({ threadId: id }));
+            }
+            const subagents: OrchestrationV2Subagent[] =
+              childId === undefined || (lineageChanged && scenario === "missing task record")
+                ? []
+                : [
+                    {
+                      id: NodeId.make(`node:access-lineage:${childId}`),
+                      threadId: id,
+                      runId: null,
+                      parentNodeId: NodeId.make(`node:access-lineage-root:${id}`),
+                      origin: "app_owned",
+                      createdBy: "agent",
+                      childThreadId: childId,
+                      providerInstanceId: codexInstanceId,
+                      providerThreadId: null,
+                      nativeTaskRef: null,
+                      driver: ProviderDriverKind.make("codex"),
+                      model: "gpt-5.4",
+                      title: "Reviewer",
+                      prompt: taskPrompt({ role: "review", task: "Test role precedence." }),
+                      assignedRole: "general",
+                      status: "running",
+                      result: null,
+                      startedAt: null,
+                      completedAt: null,
+                      updatedAt: DateTime.makeUnsafe(0),
+                    },
+                  ];
+            return Effect.succeed({ ...idleThreadProjection(activeShell(id)), subagents });
+          },
+          getProjectThreadRecords: ({ threadId }) =>
+            Effect.sync(() => {
+              if (threadId === targetId) readCrossThread += 1;
+              return idleThreadProjection(activeShell(threadId));
+            }),
+          getRunCount: () => Effect.succeed(0),
+          getTimelinePage: (id, options) => {
+            const items =
+              id === callerId &&
+              (options.itemId === undefined || options.itemId === inheritedItemId)
+                ? [inheritedItem]
+                : [];
+            return Effect.succeed({
+              items,
+              totalItems: items.length,
+              hasMore: false,
+              hasEarlier: false,
+            });
+          },
+        });
+        const deps = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          configLayer,
+          threadsLayer,
+          ServerSettings.layerTest({}),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed([readyCodexProvider()]),
+          }),
+          singleCodexAdapterLayer(),
+          Layer.mock(ProjectService.ProjectService)({
+            getById: () =>
+              Effect.succeedSome({ id: projectId, title: "Read", workspaceRoot } as Project),
+          }),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+          Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          Layer.mock(PeerForwarding.PeerForwarding)({}),
+          Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+          Layer.mock(PeerLinks.PeerLinks)({}),
+          Layer.mock(ThreadMetadataMcpService.ThreadMetadataMcpService)({}),
+          Layer.mock(ThreadSearch.ThreadSearch)({
+            searchThreads: () =>
+              Effect.sync(() => {
+                searched += 1;
+                return { matches: [] };
+              }),
+          }),
+        );
+        const layer = Layer.mergeAll(
+          OrchestratorMcpService.layer,
+          McpToolAccess.HandlersLayer.layer(ThreadHandlers.layer),
+        ).pipe(Layer.provideMerge(deps));
+        const scope = makeResumeScope(callerId, "cross-thread-authorization");
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const toolkit = yield* ThreadToolkit;
+          const search = toolkit.handle("ec_thread_search", { query: "fixture" }).pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            Effect.map((parts) => parts.at(-1)),
+          );
+
+          const allowedRead = yield* service.readThread(scope, { threadId: targetId });
+          assert.equal(allowedRead.thread.threadId, targetId);
+          // Prime the tool wrapper's role cache so the search handler must check fresh ancestry.
+          assert.equal((yield* search)?.isFailure, false);
+          const readsBeforeDenial = readCrossThread;
+          assert.isAbove(readsBeforeDenial, 0);
+          assert.equal(searched, 1);
+
+          lineageChanged = true;
+          const read = yield* service.readThread(scope, { threadId: targetId }).pipe(Effect.result);
+          const searchPart = yield* search;
+          assert.isTrue(searchPart?.isFailure);
+          assert.deepInclude(searchPart?.result, { code: "capability_denied" });
+          assert.deepEqual(
+            {
+              read: Result.isFailure(read) ? read.failure.code : "success",
+              readCrossThread,
+              searched,
+            },
+            {
+              read: "capability_denied",
+              readCrossThread: readsBeforeDenial,
+              searched: 1,
+            },
+          );
+
+          const selfRead = yield* service.readThread(scope, { threadId: callerId });
+          assert.equal(selfRead.thread.threadId, callerId);
+          assert.deepEqual(selfRead.items, []);
+          const inheritedRead = yield* service
+            .readThread(scope, { threadId: callerId, itemId: inheritedItemId })
+            .pipe(Effect.flip);
+          assert.equal(inheritedRead.code, "capability_denied");
+        }).pipe(Effect.provide(layer));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect(
-    "walks thread workspace-root lineage up to shared MAX_LINEAGE_DEPTH (48) and stops beyond 48",
+    "walks thread workspace-root lineage through hop 48 and falls back at hop 49 or on a cycle",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -23962,7 +26453,8 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                 Effect.gen(function* () {
                   if (command.type === "delegated_task.request") {
                     wsSeq += 1;
-                    yield* Ref.update(dispatchedTasks, (prev) => [...prev, command.task]);
+                    const { childMessage } = yield* currentLocalLaunch;
+                    yield* Ref.update(dispatchedTasks, (prev) => [...prev, childMessage]);
                     const taskId = NodeId.make(`node:lineage-ws-task-${wsSeq}`);
                     const created = {
                       id: taskId,
@@ -24021,8 +26513,8 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             for (const [label, callerId, expectedMarker] of [
               ["depth-8", wsChainIds[8]!, "# Bound Ancestor Root"],
               ["depth-9", wsChainIds[9]!, "# Bound Ancestor Root"],
-              ["depth-48", wsChainIds[MAX_LINEAGE_DEPTH]!, "# Bound Ancestor Root"],
-              ["depth-49", wsChainIds[MAX_LINEAGE_DEPTH + 1]!, "# Fallback Project Root"],
+              ["hop-48", wsChainIds[MAX_LINEAGE_DEPTH]!, "# Bound Ancestor Root"],
+              ["hop-49", wsChainIds[MAX_LINEAGE_DEPTH + 1]!, "# Fallback Project Root"],
               ["cycle", wsCycleA, "# Fallback Project Root"],
             ] as const) {
               yield* Ref.set(dispatchedTasks, []);
@@ -24042,7 +26534,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
   );
 
   it.effect(
-    "walks independent-reviewer lineage up to shared MAX_LINEAGE_DEPTH (48) and preserves behavior beyond 48",
+    "recognizes Reviewer ancestry through hop 48 and denies local and linked reads on depth exhaustion at hop 49",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -24066,8 +26558,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           const linkedChainIds = Array.from({ length: MAX_LINEAGE_DEPTH + 2 }, (_, idx) =>
             ThreadId.make(`thread:lineage-linked-rev-${idx}`),
           );
-          const revCycleA = ThreadId.make("thread:lineage-rev-cycle-a");
-          const revCycleB = ThreadId.make("thread:lineage-rev-cycle-b");
+          const revRecordLookups = new Set<ThreadId>();
 
           const revShells = new Map<ThreadId, OrchestrationV2ThreadShell>();
           const revSubagents = new Map<
@@ -24172,29 +26663,6 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             pushSubagent(parentId, id, "Inspect linked helper detail.");
           }
 
-          revShells.set(revCycleA, {
-            ...liveThreadShell(revCycleA),
-            projectId: revProjectId,
-            worktreePath: workspaceRoot,
-            lineage: {
-              rootThreadId: revCycleA,
-              parentThreadId: revCycleB,
-              relationshipToParent: "subagent",
-            },
-          });
-          revShells.set(revCycleB, {
-            ...liveThreadShell(revCycleB),
-            projectId: revProjectId,
-            worktreePath: workspaceRoot,
-            lineage: {
-              rootThreadId: revCycleA,
-              parentThreadId: revCycleA,
-              relationshipToParent: "subagent",
-            },
-          });
-          pushSubagent(revCycleB, revCycleA, "Neutral cycle task A");
-          pushSubagent(revCycleA, revCycleB, "Neutral cycle task B");
-
           const revDeps = Layer.mergeAll(
             NodeServices.layer,
             NodeCrypto.layer,
@@ -24202,6 +26670,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             Layer.mock(ThreadManagementService.ThreadManagementService)({
               getThreadShell: (id) => Effect.succeed(revShells.get(id) ?? null),
               getThreadRecords: (threadId) => {
+                revRecordLookups.add(threadId);
                 const shell = revShells.get(threadId)!;
                 return Effect.succeed({
                   ...idleThreadProjection(shell),
@@ -24254,8 +26723,8 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             for (const [label, callerId] of [
               ["subagent-depth-8", revChainIds[8]!],
               ["subagent-depth-9", revChainIds[9]!],
-              ["subagent-depth-48", revChainIds[MAX_LINEAGE_DEPTH]!],
-              ["linked-depth-48", linkedChainIds[MAX_LINEAGE_DEPTH]!],
+              ["subagent-hop-48", revChainIds[MAX_LINEAGE_DEPTH]!],
+              ["linked-hop-48", linkedChainIds[MAX_LINEAGE_DEPTH]!],
             ] as const) {
               const denied = yield* service
                 .readThread(makeResumeScope(callerId, `rev-${label}`), { threadId: coderSiblingId })
@@ -24264,15 +26733,20 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               assert.include(denied.message, "ec_checklist", label);
             }
 
-            for (const [label, callerId] of [
-              ["subagent-depth-49", revChainIds[MAX_LINEAGE_DEPTH + 1]!],
-              ["linked-depth-49", linkedChainIds[MAX_LINEAGE_DEPTH + 1]!],
-              ["cycle", revCycleA],
+            for (const [label, chain] of [
+              ["subagent-hop-49", revChainIds],
+              ["linked-hop-49", linkedChainIds],
             ] as const) {
-              const allowed = yield* service.readThread(makeResumeScope(callerId, `rev-${label}`), {
-                threadId: coderSiblingId,
-              });
-              assert.equal(allowed.thread.threadId, coderSiblingId, label);
+              revRecordLookups.clear();
+              const denied = yield* service
+                .readThread(makeResumeScope(chain[MAX_LINEAGE_DEPTH + 1]!, `rev-${label}`), {
+                  threadId: coderSiblingId,
+                })
+                .pipe(Effect.flip);
+              assert.equal(denied.code, "capability_denied", label);
+              assert.equal(denied.message, "Unable to verify the caller's delegated role.", label);
+              assert.isTrue(revRecordLookups.has(chain[1]!), label);
+              assert.isFalse(revRecordLookups.has(chain[0]!), label);
             }
           }).pipe(Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(revDeps))));
         }),

@@ -12,6 +12,16 @@ becomes an attachment when inserting it would exceed the message limit. On a
 hardware keyboard, use `Cmd+Shift+V` on Apple devices or `Ctrl+Shift+V` elsewhere
 to keep a large paste editable in the composer instead.
 
+## Choosing a team
+
+Use **Agent mode** in the composer to select **Single agent**, **Team 1**, or
+**Team 2**. Configure each team's orchestrator and teammates in the **Agent team** settings.
+An explicit choice takes priority over the execution mode for that message. A queued message keeps the choice you made when you sent it.
+
+When you steer a running turn with a different team, the current lead continues
+the turn. The selected roster applies to new delegations after the provider
+accepts the steer.
+
 ## Formatting
 
 The composer writes Markdown and shows it styled as you type. When your cursor

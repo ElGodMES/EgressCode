@@ -223,6 +223,7 @@ export function projectedSubagentsToRuntime(
     readonly id: string;
     readonly title: string | null;
     readonly prompt: string;
+    readonly assignedRole?: OrchestrationV2Subagent["assignedRole"];
     readonly model: string | null;
     readonly status: OrchestrationV2Subagent["status"];
     readonly progress?: string | undefined;
@@ -248,7 +249,9 @@ export function projectedSubagentsToRuntime(
       title: explicitTitle.length > 0 ? explicitTitle : promptTitle(subagent.prompt),
       role:
         workflow === undefined
-          ? (normalizeDelegatedRole(delegatedRoleFromPrompt(subagent.prompt)) ?? null)
+          ? (normalizeDelegatedRole(
+              subagent.assignedRole ?? delegatedRoleFromPrompt(subagent.prompt),
+            ) ?? null)
           : null,
       model: subagent.model,
       effort: null,

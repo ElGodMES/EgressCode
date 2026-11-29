@@ -1435,7 +1435,7 @@ it.effect.each(["self_granted", "declined"] as const)(
         }
         const repeat = yield* requestChecklistCapExtension(
           scope,
-          { ...input, reviewIncrement: 8 },
+          { ...input, reviewIncrement: 100 },
           () => Effect.succeed(true),
         );
         expect(repeat.extension).toBe("awaiting_user");
@@ -1740,7 +1740,7 @@ it.effect("binds decisions to the proposed item, amounts and state across replay
         );
       }
       expect(
-        (yield* requestChecklistCapExtension(scope, { ...input, reviewIncrement: 8 }, false).pipe(
+        (yield* requestChecklistCapExtension(scope, { ...input, reviewIncrement: 100 }, false).pipe(
           Effect.result,
         ))._tag,
       ).toBe("Failure");
@@ -1878,7 +1878,7 @@ it.effect("rejects invalid cap grants without changing the checklist or its revi
           approveChecklistCap(scope, { ...grant, expectedRevision: "stale" }),
           approveChecklistCap(scope, { ...grant, reviewIncrement: 1.5 }),
           approveChecklistCap(scope, { ...grant, fixIncrement: -1 }),
-          approveChecklistCap(scope, { ...grant, reviewIncrement: 9 }),
+          approveChecklistCap(scope, { ...grant, reviewIncrement: 101 }),
           approveChecklistCap(scope, { ...grant, reviewIncrement: -1 }),
           approveChecklistCap(scope, { ...grant, fixIncrement: 7 }),
           approveChecklistCap(scope, { ...grant, reviewIncrement: 0, fixIncrement: 0 }),

@@ -103,7 +103,7 @@ it("shows the exact requested amounts and submits the displayed decision once", 
     allowance: {
       fixes: { used: 26, limit: 26, proposedLimit: 27 },
       extensions: { used: 8, limit: 8, proposedLimit: 9 },
-      reviews: { used: 1, limit: 16, proposedLimit: 16 },
+      reviews: { used: 1, limit: 100, proposedLimit: 100 },
     },
     status: "pending" as const,
   };
@@ -134,7 +134,7 @@ it("shows the exact requested amounts and submits the displayed decision once", 
     .element(screen.getByText("Extensions at request: 8/8 used. Proposed limit: 9."))
     .toBeVisible();
   await expect
-    .element(screen.getByText("Reviews at request: 1/16 used. Proposed limit: 16."))
+    .element(screen.getByText("Reviews at request: 1/100 used. Proposed limit: 100."))
     .toBeVisible();
   await expect.element(screen.getByText(request.grant.reason)).toBeVisible();
   await screen.getByRole("button", { name: "Decline", exact: true }).click();

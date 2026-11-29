@@ -1,11 +1,15 @@
+import * as Digest from "effect/crypto/Digest";
+import { stableStringify } from "@egresscode/shared/relaySigning";
 import {
   CommandId,
-  type EnvironmentId,
+  AgentTeamSlot,
+  EnvironmentId,
   NodeId,
   OrchestratorMcpCapabilitiesInput,
   OrchestratorMcpCapabilitiesResult,
   OrchestratorMcpFailure,
   type OrchestratorMcpDelegateTaskInput,
+  SpecialistAgentRoleId,
   type OrchestratorMcpTaskCancelResult,
   type OrchestratorMcpThreadRun,
   type OrchestratorMcpThreadSendInput,
@@ -16,9 +20,14 @@ import {
   type ProjectId,
   type ProviderInstanceId,
   ProviderDriverKind,
-  type RunId,
-  type ThreadId,
+  RunId,
+  ThreadId,
 } from "@egresscode/contracts";
+import * as KeyedLock from "@egresscode/shared/KeyedLock";
+import { derive } from "@egresscode/provider-core/server/IdAllocator";
+import * as KeyValueStore from "effect/persistence/KeyValueStore";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as Schema from "effect/Schema";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -41,6 +50,12 @@ import {
   resolveRuntimeMode,
   taskPrompt,
 } from "../mcp/delegatedTaskModes.ts";
+import {
+  AuthenticatedDelegation,
+  RecordedRemoteAdmission,
+  type DelegationBinding,
+  delegationMatchesOpening,
+} from "../orchestration-v2/Orchestrator.ts";
 import { followUpOwnerRun } from "../orchestration-v2/CommandPolicy.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
@@ -50,6 +65,7 @@ import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolv
 import { forkParked } from "../serverActivation.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
+import { getToolRefusalProvenance } from "./PeerMcpClient.ts";
 
 /** How long one follow of a remote task waits on its thread there before checking again. */
 const FOLLOW_WAIT_MS = 10 * 60 * 1_000;
@@ -80,6 +96,65 @@ const RemoteCapabilitiesTool = Tool.make("orchestrator_capabilities", {
   failureMode: "return",
 });
 
+export const remoteDelegationCommandId = (namespace: string, key: string) =>
+  CommandId.make(
+    `command:mcp:${encodeURIComponent(namespace)}:remote-delegate:${encodeURIComponent(key)}`,
+  );
+
+export const DelegatedTaskBrief = Schema.Struct({
+  configuredRoleBrief: Schema.optional(Schema.String),
+  teammateId: Schema.optional(Schema.String),
+  resolvedSpecialistRole: Schema.optional(SpecialistAgentRoleId),
+});
+
+const AdmissionRegistration = Schema.Struct({
+  teamThreadId: ThreadId,
+  claimedChecklistItemId: Schema.optional(Schema.String),
+});
+export type AdmissionRollback = (
+  registration: typeof AdmissionRegistration.Type,
+) => Effect.Effect<void, OrchestratorMcpFailure>;
+
+interface AdmissionLifecycle {
+  readonly registration?: typeof AdmissionRegistration.Type | undefined;
+  readonly prepare: Effect.Effect<void, OrchestratorMcpFailure>;
+  readonly rollback: AdmissionRollback;
+  readonly materialize: (
+    brief: typeof DelegatedTaskBrief.Type,
+  ) => Effect.Effect<void, OrchestratorMcpFailure>;
+}
+
+const admissionProof = {
+  attemptId: Schema.optional(Schema.String),
+  brief: Schema.optional(DelegatedTaskBrief),
+};
+const RemoteAdmission = Schema.Struct({
+  ...admissionProof,
+  requestFingerprint: Schema.optional(Schema.String),
+  grantId: Schema.optional(Schema.String),
+  refused: Schema.optional(Schema.Literal(true)),
+  registration: Schema.optional(AdmissionRegistration),
+  threadId: ThreadId,
+  runId: RunId,
+  parentNodeId: NodeId,
+  teamSlot: Schema.optional(AgentTeamSlot),
+  environmentId: EnvironmentId,
+  publicTask: Schema.optional(Schema.String),
+  launch: ProjectToolkit.tools.ec_thread_launch.parametersSchema.mapFields((fields) => ({
+    ...fields,
+    message: Schema.String,
+  })),
+  title: Schema.optional(Schema.String),
+  completionWake: Schema.Literals(["always", "settled_only"]),
+});
+const RecordedRequest = Schema.Struct({
+  ...admissionProof,
+  recorded: Schema.Literal(true),
+  grantId: Schema.optional(Schema.String),
+  requestFingerprint: Schema.String,
+});
+const admissionJson = Schema.fromJsonString(Schema.Union([RemoteAdmission, RecordedRequest]));
+
 /**
  * `delegate_task` to a linked environment. The task's child is an ordinary
  * thread there, launched through the link; the parent here records the task
@@ -89,13 +164,24 @@ const RemoteCapabilitiesTool = Tool.make("orchestrator_capabilities", {
 export class RemoteDelegation extends Context.Service<
   RemoteDelegation,
   {
+    readonly pendingRunId: (
+      scope: ThreadScope,
+      commandId: CommandId,
+      request: OrchestratorMcpDelegateTaskInput,
+      rollback?: AdmissionRollback,
+    ) => Effect.Effect<RunId | undefined, OrchestratorMcpFailure>;
     readonly delegate: (
       scope: ThreadScope,
       input: OrchestratorMcpDelegateTaskInput & {
+        readonly resolvedSpecialistRole?: SpecialistAgentRoleId | undefined;
+        readonly configuredRoleBrief?: string | undefined;
         readonly target: NonNullable<OrchestratorMcpDelegateTaskInput["target"]> & {
           readonly environmentId: EnvironmentId;
         };
       },
+      originalRequest?: OrchestratorMcpDelegateTaskInput,
+      replayOnly?: boolean,
+      lifecycle?: AdmissionLifecycle,
     ) => Effect.Effect<{ readonly taskId: NodeId }, OrchestratorMcpFailure>;
     /**
      * A `ec_thread_send` there that started or queued a run on the thread of
@@ -161,12 +247,31 @@ const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const projects = yield* ProjectService.ProjectService;
   const repositoryIdentities = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
+  const digest = yield* Digest.Digest;
+  const requestFingerprint = (scope: ThreadScope, input: OrchestratorMcpDelegateTaskInput) =>
+    digest
+      .digestHex(
+        Digest.sha256,
+        new TextEncoder().encode(
+          stableStringify({
+            namespace: scope.requestNamespace,
+            environment: scope.environmentId,
+            thread: scope.thread,
+            clientSessionId: scope.client?.sessionId,
+            input,
+          }),
+        ),
+      )
+      .pipe(Effect.orDie);
   const random = yield* SecureRandom.SecureRandom;
   const hereId = yield* ServerEnvironment.ServerEnvironment.pipe(
     Effect.flatMap((environment) => environment.getEnvironmentId),
   );
   // Followers live as long as this service, so shutting down stops them.
   const followers = yield* Scope.Scope;
+  const admissions = yield* KeyValueStore.KeyValueStore;
+  const sql = yield* SqlClient.SqlClient;
+  const launches = yield* KeyedLock.make<CommandId>();
 
   // One follower runs per open task and holds what it read across a wait of
   // up to FOLLOW_WAIT_MS, so it reads its own task, never the parent's whole
@@ -263,8 +368,415 @@ const make = Effect.gen(function* () {
     return chosen.providerInstanceId;
   });
 
+  const admissionMismatch = () =>
+    new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: "The saved linked admission does not match this caller and request.",
+    });
+
+  const readAdmission = Effect.fn("RemoteDelegation.readAdmission")(function* (
+    commandId: CommandId,
+    fingerprint?: string,
+  ) {
+    const saved = yield* admissions.get(commandId).pipe(
+      Effect.mapError(
+        () =>
+          new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: "Unable to read the linked admission.",
+          }),
+      ),
+    );
+    if (saved === undefined) return undefined;
+    const admission = yield* Schema.decodeEffect(admissionJson)(saved).pipe(
+      Effect.mapError(
+        () =>
+          new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: "Unable to decode the linked admission.",
+          }),
+      ),
+    );
+    if (fingerprint !== undefined && admission.requestFingerprint !== fingerprint)
+      return yield* admissionMismatch();
+    return admission;
+  });
+
+  const admitLaunch = Effect.fn("RemoteDelegation.admitLaunch")(function* (
+    commandId: CommandId,
+    proposed: typeof RemoteAdmission.Type & { readonly requestFingerprint: string },
+    binding: DelegationBinding | undefined,
+    lifecycle: AdmissionLifecycle | undefined,
+  ) {
+    // The reservation and roster read share the writer transaction with steer receipts.
+    // Forwarding starts after commit. A lost response reuses the original destination and prompt.
+    return yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const existing = yield* readAdmission(commandId, proposed.requestFingerprint);
+          if (existing && "recorded" in existing)
+            return yield* new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: "The linked task was recorded. Retry to read its result.",
+            });
+          if (existing?.refused)
+            return yield* new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: "The refused linked admission still needs cleanup.",
+            });
+          if (existing) return { admitted: existing, retry: true };
+          if (
+            !(yield* delegationMatchesOpening(
+              projections,
+              commandId,
+              proposed.threadId,
+              proposed.runId,
+              binding,
+            )) ||
+            (yield* projections.hasRunInterruptRequest(proposed.threadId, proposed.runId))
+          ) {
+            return yield* new OrchestratorMcpFailure({
+              code: "parent_not_active",
+              message:
+                "The parent run or selected team changed before linked delegation. Retry with the current team.",
+            });
+          }
+          yield* admissions.set(commandId, yield* Schema.encodeEffect(admissionJson)(proposed));
+          if (lifecycle) yield* lifecycle.prepare;
+          return { admitted: proposed, retry: false };
+        }),
+      )
+      .pipe(
+        Effect.mapError((cause) =>
+          cause._tag === "OrchestratorMcpFailure"
+            ? cause
+            : new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: "Unable to reserve the linked launch.",
+              }),
+        ),
+      );
+  });
+
+  // An old lookup can finish after the same request key was corrected and reserved again.
+  const withCurrentAdmission = Effect.fn("RemoteDelegation.withCurrentAdmission")(function* (
+    commandId: CommandId,
+    admitted: typeof RemoteAdmission.Type,
+    update: (
+      current: typeof RemoteAdmission.Type,
+    ) => Effect.Effect<
+      void,
+      | OrchestratorMcpFailure
+      | KeyValueStore.KeyValueStoreError
+      | ProjectionStore.ProjectionStoreV2Error
+      | Schema.SchemaError
+    >,
+  ) {
+    if (admitted.requestFingerprint === undefined) return;
+    const fingerprint = admitted.requestFingerprint;
+    yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const current = yield* readAdmission(commandId, fingerprint);
+          if (!current || current.attemptId !== admitted.attemptId)
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: "The linked admission has changed.",
+            });
+          if (!("recorded" in current)) yield* update(current);
+        }),
+      )
+      .pipe(
+        Effect.mapError((cause) =>
+          cause._tag === "OrchestratorMcpFailure"
+            ? cause
+            : new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: "Unable to update the linked admission.",
+              }),
+        ),
+      );
+  });
+
+  const finishRefusedAdmission = (
+    commandId: CommandId,
+    admitted: typeof RemoteAdmission.Type,
+    rollback: AdmissionRollback | undefined,
+  ) =>
+    withCurrentAdmission(commandId, admitted, (current) =>
+      Effect.gen(function* () {
+        if (!current.refused) return;
+        if (current.registration) {
+          if (!rollback)
+            return yield* new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: "The refused linked admission needs team registration cleanup.",
+            });
+          yield* rollback(current.registration);
+        }
+        yield* admissions.remove(commandId);
+      }),
+    );
+
+  const pendingRunId: RemoteDelegation["Service"]["pendingRunId"] = Effect.fn(
+    "RemoteDelegation.pendingRunId",
+  )(function* (scope, commandId, request, rollback) {
+    const saved = yield* readAdmission(commandId);
+    if (!saved) return undefined;
+    if ("runId" in saved && saved.refused) {
+      if (rollback && saved.threadId === scope.thread.threadId)
+        yield* finishRefusedAdmission(commandId, saved, rollback);
+      return undefined;
+    }
+    if (saved.requestFingerprint !== (yield* requestFingerprint(scope, request)))
+      return yield* admissionMismatch();
+    return "runId" in saved ? saved.runId : undefined;
+  });
+
+  const forwardAdmitted = Effect.fn("RemoteDelegation.forwardAdmitted")(function* (
+    scope: ThreadScope,
+    commandId: CommandId,
+    admitted: typeof RemoteAdmission.Type,
+    requestTask: string,
+    isRetry: boolean,
+    lifecycle: AdmissionLifecycle | undefined,
+  ) {
+    const { projectId, clientRequestId, modelSelection } = admitted.launch;
+    if (!admitted.grantId || !projectId || !clientRequestId || !modelSelection)
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: "This admission cannot be reconciled with its original link.",
+      });
+    const operation: Effect.Effect<
+      Pick<
+        Tool.Success<typeof ProjectToolkit.tools.ec_thread_launch>,
+        "threadId" | "runId" | "modelSelection"
+      >,
+      OrchestratorMcpFailure
+    > = isRetry
+      ? forwarding
+          .call(scope, ProjectToolkit.tools.ec_thread_launch_lookup, admitted.environmentId, {
+            projectId,
+            clientRequestId,
+            runtimeMode: admitted.launch.runtimeMode,
+            interactionMode: admitted.launch.interactionMode,
+          })
+          .pipe(Effect.map((receipt) => ({ ...receipt, modelSelection })))
+      : forwarding.call(
+          scope,
+          ProjectToolkit.tools.ec_thread_launch,
+          admitted.environmentId,
+          admitted.launch,
+        );
+    const materialize = withCurrentAdmission(commandId, admitted, (current) =>
+      current.refused
+        ? Effect.fail(
+            new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: "The linked admission has changed.",
+            }),
+          )
+        : admitted.brief && lifecycle
+          ? lifecycle.materialize(admitted.brief)
+          : Effect.void,
+    );
+    const launched = yield* operation.pipe(
+      Effect.provideService(PeerLinks.ExpectedGrant, admitted.grantId),
+      Effect.tapError((error) => {
+        if (isRetry) return Effect.void;
+        const provenance = getToolRefusalProvenance(error);
+        // PeerForwarding also rejects a mode above the link's access locally, before sending.
+        const refusedBeforeAcceptance =
+          (provenance === undefined && isModeRefusal(error)) ||
+          (provenance === "confirmed" &&
+            (error.code === "model_unavailable" ||
+              isModeRefusal(error) ||
+              error.code === "invalid_request" ||
+              error.code === "capability_denied"));
+        if (!refusedBeforeAcceptance) return materialize.pipe(Effect.ignoreCause({ log: true }));
+        return withCurrentAdmission(commandId, admitted, (current) =>
+          Effect.gen(function* () {
+            const parent = yield* projections.getRun(current.threadId, current.runId);
+            if (
+              parent === undefined ||
+              !ThreadManagement.isActiveRun(parent) ||
+              (yield* projections.hasRunInterruptRequest(current.threadId, current.runId))
+            ) {
+              return;
+            }
+            // Keep the verdict committed even if file cleanup or admission deletion fails.
+            yield* admissions.set(
+              commandId,
+              yield* Schema.encodeEffect(admissionJson)({ ...current, refused: true }),
+            );
+          }),
+        ).pipe(
+          Effect.andThen(
+            finishRefusedAdmission(commandId, admitted, lifecycle?.rollback).pipe(
+              Effect.ignoreCause({ log: true }),
+            ),
+          ),
+          Effect.uninterruptible,
+        );
+      }),
+    );
+    yield* materialize;
+    const link = yield* links.get(admitted.environmentId).pipe(
+      Effect.map(Option.getOrUndefined),
+      Effect.orElseSucceed(() => undefined),
+    );
+    const remoteChild: OrchestrationV2RemoteTaskChild = {
+      environmentId: admitted.environmentId,
+      threadId: launched.threadId,
+      label: link?.label ?? admitted.environmentId,
+      title: admitted.launch.title,
+      ...(launched.runId === null ? {} : { runId: launched.runId }),
+    };
+    const recorded = yield* threads
+      .dispatch({
+        type: "delegated_task.remote.request",
+        commandId,
+        parentThreadId: scope.thread.threadId,
+        parentRunId: admitted.runId,
+        parentNodeId: admitted.parentNodeId,
+        ...(admitted.teamSlot === undefined ? {} : { teamSlot: admitted.teamSlot }),
+        // Older reservations recover public text only from the fingerprint-checked request.
+        task: admitted.publicTask ?? requestTask,
+        ...(admitted.title === undefined ? {} : { title: admitted.title }),
+        // The driver runs there; this side only labels the task with it.
+        driver: ProviderDriverKind.make("remote"),
+        modelSelection: launched.modelSelection,
+        remoteChild,
+        completionWake: admitted.completionWake,
+      })
+      .pipe(
+        Effect.provideService(RecordedRemoteAdmission, {
+          commandId,
+          threadId: admitted.threadId,
+          runId: admitted.runId,
+          parentNodeId: admitted.parentNodeId,
+        }),
+        // The cause goes to the log; the caller learns only that recording failed.
+        Effect.tapError((cause) =>
+          Effect.logWarning("remote-delegation.record-failed", {
+            parentThreadId: scope.thread.threadId,
+            cause,
+          }),
+        ),
+        Effect.mapError(
+          () =>
+            new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: "Unable to record the delegated task.",
+            }),
+        ),
+        // Compensate only a fresh launch. A lookup may find a thread already running later work.
+        Effect.tapError(() =>
+          isRetry
+            ? Effect.void
+            : stopThere(followScope(scope.thread, remoteChild), remoteChild, "stop").pipe(
+                Effect.ignoreCause({ log: true }),
+              ),
+        ),
+      );
+    const taskEvent = recorded.storedEvents.find(
+      (stored) => stored.event.type === "subagent.updated",
+    );
+    const taskId =
+      taskEvent?.event.type === "subagent.updated"
+        ? taskEvent.event.payload.id
+        : // A replayed request recorded the task the first time.
+          yield* readTask(scope.thread.threadId, derive.delegatedTaskNode({ commandId })).pipe(
+            Effect.map(({ task }) =>
+              task?.remoteChild?.environmentId === admitted.environmentId &&
+              task.remoteChild.threadId === launched.threadId
+                ? task.id
+                : undefined,
+            ),
+            Effect.orElseSucceed(() => undefined),
+          );
+    if (taskId === undefined) {
+      return yield* new OrchestratorMcpFailure({
+        code: "orchestration_error",
+        message: "The delegated task was not recorded.",
+      });
+    }
+    yield* followOne(scope.thread.threadId, taskId).pipe(Effect.forkIn(followers));
+    if (admitted.requestFingerprint !== undefined) {
+      const recordedAdmission = yield* Schema.encodeEffect(admissionJson)({
+        recorded: true,
+        attemptId: admitted.attemptId,
+        brief: admitted.brief,
+        grantId: admitted.grantId,
+        requestFingerprint: admitted.requestFingerprint,
+      }).pipe(Effect.orDie);
+      yield* withCurrentAdmission(commandId, admitted, (current) =>
+        current.refused ? Effect.void : admissions.set(commandId, recordedAdmission),
+      ).pipe(Effect.ignoreCause({ log: true }));
+    }
+    return { taskId };
+  });
+
   const delegate: RemoteDelegation["Service"]["delegate"] = Effect.fn("RemoteDelegation.delegate")(
-    function* (scope, input) {
+    function* (scope, input, originalRequest = input, replayOnly = false, lifecycle) {
+      const key = input.clientRequestId ?? (yield* random.uuidV4());
+      const commandId = remoteDelegationCommandId(scope.requestNamespace, key);
+      const plannedId = derive.delegatedTaskNode({ commandId });
+      const fingerprint = yield* requestFingerprint(scope, originalRequest);
+      const pending = yield* readAdmission(commandId, fingerprint);
+      if (replayOnly && pending === undefined)
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "The original linked admission is no longer pending.",
+        });
+      const existing = yield* readTask(scope.thread.threadId, plannedId).pipe(
+        Effect.mapError(
+          () =>
+            new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: "Unable to read the linked task.",
+            }),
+        ),
+      );
+      if (existing.task?.id === plannedId && existing.task.remoteChild) {
+        if (replayOnly) {
+          // Another retry can record the child while this caller waits for the command lock.
+          const child = existing.task.remoteChild;
+          if (!pending?.grantId)
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: "This admission cannot be reconciled with its original link.",
+            });
+          yield* forwarding
+            .readThread(scope, child.environmentId, {
+              threadId: child.threadId,
+              limit: 1,
+              runLimit: 1,
+              maxCharsPerItem: 1,
+            })
+            .pipe(Effect.provideService(PeerLinks.ExpectedGrant, pending.grantId));
+        }
+        return { taskId: existing.task.id };
+      }
+      if (pending && "runId" in pending && pending.refused)
+        return yield* new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message: "The refused linked admission still needs cleanup.",
+        });
+      if (pending && "runId" in pending)
+        return yield* forwardAdmitted(
+          scope,
+          commandId,
+          pending,
+          originalRequest.task,
+          true,
+          lifecycle,
+        );
+      if (pending)
+        return yield* new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message: "Unable to find the recorded linked task.",
+        });
       const parent = yield* threads.getThreadRecords(scope.thread.threadId, ["runs"]).pipe(
         Effect.mapError(
           () =>
@@ -289,7 +801,7 @@ const make = Effect.gen(function* () {
       }
       const parentNodeId = parentRun.rootNodeId;
       const { target } = input;
-      if (input.role === "inspector") {
+      if (input.role === "inspector" && input.resolvedSpecialistRole !== "performance-specialist") {
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",
           message: "Leaf Inspector delegation uses the parent environment.",
@@ -347,108 +859,76 @@ const make = Effect.gen(function* () {
         parent.thread.projectId,
         target.projectId,
       );
-      // One key for the launch there and the record here, so a retry finds both.
-      // Both are scoped to the provider session, as every key a caller passes is:
-      // the forwarder scopes the launch's, and the record's names it.
-      const key = input.clientRequestId ?? (yield* random.uuidV4());
       const task = taskPrompt(input);
       const title = input.title ?? parent.thread.title;
-      const launched = yield* forwarding.call(
-        scope,
-        ProjectToolkit.tools.ec_thread_launch,
-        target.environmentId,
+      const binding = yield* AuthenticatedDelegation;
+      const { admitted, retry } = yield* admitLaunch(
+        commandId,
         {
-          projectId,
-          title,
-          modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
-          ...(runtimeMode === undefined ? {} : { runtimeMode }),
-          ...(interactionMode === undefined ? {} : { interactionMode }),
-          message: task,
-          clientRequestId: `delegate:${scope.thread.threadId}:${key}`,
-          // The thread there shows it is this thread's subagent, with a way back.
-          delegatedFrom: {
-            environmentId: hereId,
-            threadId: parent.thread.id,
-            title: parent.thread.title,
+          threadId: scope.thread.threadId,
+          runId: parentRun.id,
+          requestFingerprint: fingerprint,
+          attemptId: yield* random.uuidV4(),
+          registration: lifecycle?.registration,
+          brief: {
+            configuredRoleBrief: input.configuredRoleBrief,
+            teammateId: input.teammateId,
+            resolvedSpecialistRole: input.resolvedSpecialistRole,
           },
-        },
-      );
-      const link = yield* links.get(target.environmentId).pipe(
-        Effect.map(Option.getOrUndefined),
-        Effect.orElseSucceed(() => undefined),
-      );
-      const commandId = CommandId.make(
-        `command:mcp:${encodeURIComponent(scope.requestNamespace)}:remote-delegate:${encodeURIComponent(key)}`,
-      );
-      const remoteChild: OrchestrationV2RemoteTaskChild = {
-        environmentId: target.environmentId,
-        threadId: launched.threadId,
-        label: link?.label ?? target.environmentId,
-        title,
-        ...(launched.runId === null ? {} : { runId: launched.runId }),
-      };
-      const recorded = yield* threads
-        .dispatch({
-          type: "delegated_task.remote.request",
-          commandId,
-          parentThreadId: scope.thread.threadId,
-          parentRunId: parentRun.id,
-          parentNodeId,
-          task,
-          ...(input.title === undefined ? {} : { title: input.title }),
-          // The driver runs there; this side only labels the task with it.
-          driver: ProviderDriverKind.make("remote"),
-          modelSelection: launched.modelSelection,
-          remoteChild,
-          completionWake: input.mode === "wait" ? "settled_only" : "always",
-        })
-        .pipe(
-          // The cause goes to the log; the caller learns only that recording failed.
-          Effect.tapError((cause) =>
-            Effect.logWarning("remote-delegation.record-failed", {
-              parentThreadId: scope.thread.threadId,
-              cause,
-            }),
-          ),
-          Effect.mapError(
-            () =>
-              new OrchestratorMcpFailure({
-                code: "orchestration_error",
-                message: "Unable to record the delegated task.",
-              }),
-          ),
-          // Nothing here follows a thread the task was never recorded for, so stop it there.
-          // A crash between the launch and this record still leaves it running there
-          // until a retry with the same clientRequestId records it.
-          Effect.tapError(() =>
-            stopThere(followScope(scope.thread, remoteChild), remoteChild, "stop").pipe(
-              Effect.ignoreCause({ log: true }),
+          grantId: yield* links.grantId(target.environmentId).pipe(
+            Effect.mapError(
+              (cause) =>
+                new OrchestratorMcpFailure({
+                  code: "orchestration_error",
+                  message: cause.message,
+                }),
             ),
           ),
-        );
-      const taskEvent = recorded.storedEvents.find(
-        (stored) => stored.event.type === "subagent.updated",
+          parentNodeId,
+          ...(binding?.slot === undefined ? {} : { teamSlot: binding.slot }),
+          environmentId: target.environmentId,
+          publicTask: originalRequest.task,
+          launch: {
+            projectId,
+            title,
+            modelSelection: {
+              instanceId,
+              model,
+              ...(options === undefined ? {} : { options }),
+            },
+            ...(runtimeMode === undefined ? {} : { runtimeMode }),
+            ...(interactionMode === undefined ? {} : { interactionMode }),
+            message: task,
+            clientRequestId: `delegate:${scope.thread.threadId}:${key}`,
+            // The thread there shows it is this thread's subagent, with a way back.
+            delegatedFrom: {
+              environmentId: hereId,
+              threadId: parent.thread.id,
+              title: parent.thread.title,
+            },
+          },
+          ...(input.title === undefined ? {} : { title: input.title }),
+          completionWake: input.mode === "wait" ? "settled_only" : "always",
+        },
+        binding,
+        lifecycle,
       );
-      const taskId =
-        taskEvent?.event.type === "subagent.updated"
-          ? taskEvent.event.payload.id
-          : // A replayed request recorded the task the first time.
-            yield* threads.getThreadRecords(scope.thread.threadId, ["subagents"]).pipe(
-              Effect.map(
-                ({ subagents }) =>
-                  subagents.find((task) => task.remoteChild?.threadId === launched.threadId)?.id,
-              ),
-              Effect.orElseSucceed(() => undefined),
-            );
-      if (taskId === undefined) {
-        return yield* new OrchestratorMcpFailure({
-          code: "orchestration_error",
-          message: "The delegated task was not recorded.",
-        });
-      }
-      yield* followOne(scope.thread.threadId, taskId).pipe(Effect.forkIn(followers));
-      return { taskId };
+      return yield* forwardAdmitted(
+        scope,
+        commandId,
+        admitted,
+        originalRequest.task,
+        retry,
+        lifecycle,
+      );
     },
+    (effect, scope, input) =>
+      input.clientRequestId === undefined
+        ? effect
+        : launches.withLock(
+            remoteDelegationCommandId(scope.requestNamespace, input.clientRequestId),
+            effect,
+          ),
   );
 
   const followUp: RemoteDelegation["Service"]["followUp"] = Effect.fn("RemoteDelegation.followUp")(
@@ -1107,7 +1587,7 @@ const make = Effect.gen(function* () {
       }).pipe(Effect.ignoreCause({ log: true })),
     );
 
-  return RemoteDelegation.of({ delegate, followUp, cancel, runStatus, start });
+  return RemoteDelegation.of({ pendingRunId, delegate, followUp, cancel, runStatus, start });
 });
 
 /** A defect, logged, as a failure, so a retry covers it. */
@@ -1128,4 +1608,6 @@ const isTerminal = (status: string) =>
 const terminalStatus = (status: string): "completed" | "failed" | "cancelled" | "interrupted" =>
   status === "completed" || status === "failed" || status === "interrupted" ? status : "cancelled";
 
-export const layer = Layer.effect(RemoteDelegation, make);
+export const layer = Layer.effect(RemoteDelegation, make).pipe(
+  Layer.provide(KeyValueStore.layerSql({ table: "remote_delegation_admissions" })),
+);

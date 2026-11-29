@@ -36,11 +36,13 @@ export function resolveSendToTeamControlVisibility(input: {
 }
 
 export function resolveSendToTeamBlockReason(input: {
+  readonly strictRoster?: boolean;
   readonly roleAssignments: AgentRoleAssignments | undefined;
   readonly providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry>;
 }): AgentTeamSendBlockReason | null {
   const roster = resolveTeamSelectionsFromRoleAssignments(input.roleAssignments);
   return agentTeamSendBlockReason({
+    strictRoster: input.strictRoster === true,
     selections: roster,
     roleAssignments: input.roleAssignments,
     providerInstanceEntries: input.providerInstanceEntries,

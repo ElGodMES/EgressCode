@@ -55,6 +55,7 @@ export async function editPendingThreadMessage(message: QueuedThreadMessage): Pr
       rollback = { snapshot, merged: getComposerDraftSnapshot(draftKey) };
     }
     updateComposerDraftSettings(draftKey, {
+      ...(message.teamSlot === undefined ? {} : { teamSlot: message.teamSlot }),
       ...(message.modelSelection ? { modelSelection: message.modelSelection } : {}),
       ...(message.runtimeMode ? { runtimeMode: message.runtimeMode } : {}),
       ...(message.interactionMode ? { interactionMode: message.interactionMode } : {}),

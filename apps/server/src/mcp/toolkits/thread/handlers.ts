@@ -3,7 +3,6 @@ import {
   type RuntimeRequestId,
   ThreadId,
   type OrchestrationV2ThreadProjection,
-  type OrchestrationV2ThreadShell,
   type RunId,
   OrchestratorMcpFailure,
   type OrchestrationV2Command,
@@ -15,7 +14,7 @@ import { modelSelectionCommandType } from "@egresscode/shared/model";
 import { topOfPinnedRunOrderKey } from "@egresscode/shared/pinOrderKey";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 
-import { delegatedRoleFromPrompt, isIndependentReviewerRole } from "../../delegatedTaskModes.ts";
+import { isIndependentReviewerInLineage } from "../../delegatedRoleLineage.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
@@ -33,69 +32,8 @@ import * as ServerSettings from "../../../serverSettings.ts";
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
 import { ThreadToolkit } from "./tools.ts";
 
-const MAX_REVIEWER_LINEAGE_DEPTH = 8;
 const INDEPENDENT_REVIEWER_THREAD_SEARCH_DENIED =
   "Independent Reviewer threads cannot search parent or sibling threads via ec_thread_search (zero-chat-context isolation policy). Use ec_checklist, ec_diff, and ec_verify instead.";
-
-const isCallerIndependentReviewerThread = Effect.fn(
-  "ThreadHandlers.isCallerIndependentReviewerThread",
-)(function* (
-  threads: ThreadManagement.ThreadManagementService["Service"],
-  caller: Pick<OrchestrationV2ThreadShell, "id" | "title" | "lineage" | "delegatedFrom">,
-) {
-  let current:
-    | Pick<OrchestrationV2ThreadShell, "id" | "title" | "lineage" | "delegatedFrom">
-    | undefined = caller;
-  for (let depth = 0; depth < MAX_REVIEWER_LINEAGE_DEPTH && current !== undefined; depth += 1) {
-    if (current.delegatedFrom != null) {
-      const { messages } = yield* threads
-        .getThreadRecords(current.id, ["messages"], { messageRoles: ["user"] })
-        .pipe(
-          Effect.orElseSucceed(() => ({
-            messages: [] as ReadonlyArray<{ readonly text: string }>,
-          })),
-        );
-      const openingPrompt = messages[0]?.text;
-      return isIndependentReviewerRole(
-        delegatedRoleFromPrompt(openingPrompt),
-        openingPrompt,
-        current.title,
-      );
-    }
-    const parentThreadId: ThreadId | null = current.lineage?.parentThreadId ?? null;
-    if (current.lineage?.relationshipToParent !== "subagent" || parentThreadId === null) {
-      return false;
-    }
-    const childId: ThreadId = current.id;
-    const parent: {
-      readonly thread: Pick<
-        OrchestrationV2ThreadShell,
-        "id" | "title" | "lineage" | "delegatedFrom"
-      >;
-      readonly subagents: ReadonlyArray<{
-        readonly childThreadId: ThreadId | null;
-        readonly prompt: string;
-        readonly title: string | null;
-      }>;
-    } | null = yield* threads
-      .getThreadRecords(parentThreadId, ["subagents"], { subagentChildThreadIds: [childId] })
-      .pipe(Effect.orElseSucceed(() => null));
-    if (parent === null) return false;
-    const parentTask = parent.subagents.find((task) => task.childThreadId === childId);
-    if (
-      parentTask !== undefined &&
-      isIndependentReviewerRole(
-        delegatedRoleFromPrompt(parentTask.prompt),
-        parentTask.prompt,
-        parentTask.title ?? current.title,
-      )
-    ) {
-      return true;
-    }
-    current = parent.thread;
-  }
-  return false;
-});
 
 function queueEntry(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
@@ -215,7 +153,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
     Effect.gen(function* () {
       const { caller, threads } = yield* readCaller();
       const scope = yield* McpInvocationContext.McpInvocationContext;
-      if (caller !== undefined && (yield* isCallerIndependentReviewerThread(threads, caller))) {
+      if (caller !== undefined && (yield* isIndependentReviewerInLineage(threads, caller))) {
         return yield* new OrchestratorMcpFailure({
           code: "capability_denied",
           message: INDEPENDENT_REVIEWER_THREAD_SEARCH_DENIED,

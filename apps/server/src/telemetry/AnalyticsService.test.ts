@@ -30,6 +30,7 @@ import * as AnalyticsService from "./AnalyticsService.ts";
 interface RecordedBatchRequest {
   readonly path: string;
   readonly body: {
+    readonly api_key?: string;
     readonly batch?: ReadonlyArray<{
       readonly event?: string;
       readonly properties?: {
@@ -46,6 +47,7 @@ interface RecordedBatchRequest {
 }
 
 interface RecordedBatchBody {
+  readonly api_key?: string;
   readonly batch: ReadonlyArray<{
     readonly event?: string;
     readonly properties?: {
@@ -113,20 +115,20 @@ const recordTwentyEvents = Effect.gen(function* () {
   }
 });
 
-const analyticsLayerWith = (client: HttpClient.HttpClient, policy?: ManagedPolicyDocument) =>
+const analyticsLayerWith = (
+  client: HttpClient.HttpClient,
+  policy?: ManagedPolicyDocument,
+  env: Record<string, unknown> = {
+    ECCODE_TELEMETRY_ENABLED: true,
+    ECCODE_POSTHOG_KEY: "phc_test_key",
+    ECCODE_POSTHOG_HOST: "http://localhost",
+  },
+) =>
   AnalyticsService.layer.pipe(
     Layer.provideMerge(
       ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix: "ec-telemetry-retry-" }),
     ),
-    Layer.provide(
-      ConfigProvider.layer(
-        ConfigProvider.fromUnknown({
-          ECCODE_TELEMETRY_ENABLED: true,
-          ECCODE_POSTHOG_KEY: "phc_test_key",
-          ECCODE_POSTHOG_HOST: "http://localhost",
-        }),
-      ),
-    ),
+    Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown(env))),
     Layer.provide(
       Layer.mergeAll(
         Layer.succeed(HostProcess.Platform, "win32"),
@@ -177,6 +179,27 @@ const sendFor = (
   });
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService test", (it) => {
+  it.effect.each([
+    ["neither value is set", {}],
+    ["the key is missing", { ECCODE_POSTHOG_HOST: "http://localhost" }],
+    ["the host is missing", { ECCODE_POSTHOG_KEY: "phc_test_key" }],
+    ["the key is blank", { ECCODE_POSTHOG_KEY: " ", ECCODE_POSTHOG_HOST: "http://localhost" }],
+    ["the host is blank", { ECCODE_POSTHOG_KEY: "phc_test_key", ECCODE_POSTHOG_HOST: " " }],
+  ] as const)("does not send analytics without explicit routing when %s", ([, env]) =>
+    Effect.gen(function* () {
+      const requests: Array<string> = [];
+      const client = HttpClient.make(respondWithStatus(204)).pipe(
+        HttpClient.tapRequest((request) => Effect.sync(() => requests.push(request.url))),
+      );
+      yield* Effect.gen(function* () {
+        yield* recordTwentyEvents;
+        const analytics = yield* AnalyticsService.AnalyticsService;
+        yield* analytics.flush;
+      }).pipe(Effect.provide(analyticsLayerWith(client, undefined, env)));
+      assert.equal(requests.length, 0);
+    }),
+  );
+
   it.effect("waits for desktop shell consent and honors a late telemetry opt-out", () =>
     Effect.gen(function* () {
       const env: NodeJS.ProcessEnv = { ECCODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1" };
@@ -355,6 +378,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
           Array.isArray(request.body?.batch),
       );
       assert.equal(batchRequests.length, 3);
+      assert.isTrue(batchRequests.every(({ body }) => body.api_key === "phc_test_key"));
       assert.equal(
         batchRequests.every(
           (request) => request.path.endsWith("/batch/") || request.path.endsWith("/batch"),

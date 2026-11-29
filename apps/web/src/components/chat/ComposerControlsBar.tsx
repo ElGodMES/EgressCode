@@ -23,7 +23,7 @@ import { cn } from "~/lib/utils";
 import { resolveComposerTraitsInput } from "./composerProviderState";
 import { createModelSelection } from "@egresscode/shared/model";
 import { resolveModelPickerSelectedModel } from "./ModelPickerContent";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { useApplyThreadModelPick } from "./useApplyThreadModelPick";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import {
@@ -33,9 +33,7 @@ import {
 } from "./ComposerModelEffort";
 import type { useComposerProviderModel } from "./useComposerProviderModel";
 import { resolveComposerControlsOwnership } from "./composerControlsOwnership";
-import { SendToTeamFooterToggle } from "./SendToTeamFooterToggle";
 import type { ModelPickerTeamSendHeader } from "./ProviderModelPicker";
-import type { SendToTeamComposerVisibility } from "./sendToTeamComposer.logic";
 
 /**
  * The composer footer controls: the model picker (which also holds effort, speed and
@@ -94,19 +92,9 @@ export function ComposerControlsBar(props: {
   onModelPickerOpenChange: (open: boolean) => void;
   modelPickerIconClassName: string | undefined;
   getModelDisabledReason: ChatComposerProps["getModelDisabledReason"];
-  sendToTeamVisibility: SendToTeamComposerVisibility;
   sendToTeam: boolean;
-  onSendToTeamChange: (next: boolean) => void;
   teamSendHeader: ModelPickerTeamSendHeader | undefined;
-  sendToTeamFooterToggle:
-    | {
-        readonly disabledTooltip: string | null;
-        readonly enabledTooltip: string;
-        readonly label: string;
-        readonly shortLabel: string;
-        readonly disabled: boolean;
-      }
-    | undefined;
+  teamModeControl: ReactNode;
   teamTriggerLabel: string | undefined;
   teamTriggerTooltip: string | undefined;
   teamRosterModels: ReadonlyArray<ModelSelection> | undefined;
@@ -155,11 +143,8 @@ export function ComposerControlsBar(props: {
     onModelPickerOpenChange,
     modelPickerIconClassName,
     getModelDisabledReason,
-    sendToTeamVisibility,
     sendToTeam,
-    onSendToTeamChange,
     teamSendHeader,
-    sendToTeamFooterToggle,
     teamTriggerLabel,
     teamTriggerTooltip,
     teamRosterModels,
@@ -252,11 +237,8 @@ export function ComposerControlsBar(props: {
       ]
     : [];
   // Its own element, so typing (which rebuilds the controls around it) leaves it cached.
-  const showTeamFooterChip =
-    sendToTeamVisibility === "footer-and-picker" && sendToTeamFooterToggle !== undefined;
-  const teamFooterIconOnly = iconOnlyBlockCount > 0;
   const triggerAriaLabel = sendToTeam
-    ? (sendToTeamFooterToggle?.label ?? teamTriggerLabel)
+    ? (teamSendHeader?.sendToTeamLabel ?? teamTriggerLabel)
     : undefined;
   const composerModelPicker = (
     <ComposerModelPicker
@@ -344,36 +326,27 @@ export function ComposerControlsBar(props: {
     />
   );
   return showProviderUnavailable ? (
-    <ComposerControl
-      type="button"
-      disabled={!providerSetupInstanceId}
-      onClick={() => {
-        if (providerSetupInstanceId) {
-          onOpenProviderSetup(providerSetupInstanceId);
-        }
-      }}
-      data-chat-provider-unavailable="true"
-      className="shrink-0"
-    >
-      <CircleAlertIcon className="size-4" />
-      {providerSetupInstanceId ? "Open provider settings" : "No provider available"}
-    </ComposerControl>
+    <>
+      {props.teamModeControl}
+      <ComposerControl
+        type="button"
+        disabled={!providerSetupInstanceId}
+        onClick={() => {
+          if (providerSetupInstanceId) {
+            onOpenProviderSetup(providerSetupInstanceId);
+          }
+        }}
+        data-chat-provider-unavailable="true"
+        className="shrink-0"
+      >
+        <CircleAlertIcon className="size-4" />
+        {providerSetupInstanceId ? "Open provider settings" : "No provider available"}
+      </ComposerControl>
+    </>
   ) : (
     <>
       <div className="flex min-w-0 shrink items-center gap-0.5">
-        {showTeamFooterChip ? (
-          <SendToTeamFooterToggle
-            pressed={sendToTeam}
-            onToggle={() => onSendToTeamChange(!sendToTeam)}
-            disabled={sendToTeamFooterToggle.disabled}
-            disabledTooltip={sendToTeamFooterToggle.disabledTooltip}
-            enabledTooltip={sendToTeamFooterToggle.enabledTooltip}
-            label={sendToTeamFooterToggle.label}
-            shortLabel={sendToTeamFooterToggle.shortLabel}
-            iconOnly={teamFooterIconOnly}
-            size={controlSize}
-          />
-        ) : null}
+        {props.teamModeControl}
         {composerModelPicker}
       </div>
 

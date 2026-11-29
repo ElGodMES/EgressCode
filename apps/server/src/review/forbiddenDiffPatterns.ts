@@ -706,7 +706,7 @@ export function scanForbiddenDiffPatterns(
       if (oldPath !== null) touchedFiles.add(oldPath);
       continue;
     }
-    if (rawLine.startsWith("+++ ")) {
+    if (!inHunk && rawLine.startsWith("+++ ")) {
       const nextPath = parseGitHeaderPath(rawLine.slice(4));
       currentFile = nextPath;
       if (nextPath !== null) touchedFiles.add(nextPath);
@@ -727,7 +727,8 @@ export function scanForbiddenDiffPatterns(
 
     if (rawLine.startsWith("+")) {
       const content = rawLine.slice(1);
-      const split = splitLineCodeAndComments(content, inBlockComment, isRustFile(currentFile));
+      const rustMode = isRustFile(currentFile);
+      const split = splitLineCodeAndComments(content, inBlockComment, rustMode);
       inBlockComment = split.nextInBlockComment;
 
       const matchedRulesOnLine = new Set<ForbiddenDiffRule>();
@@ -750,6 +751,7 @@ export function scanForbiddenDiffPatterns(
       }
 
       for (const pattern of CODE_PATTERNS) {
+        if (rustMode && pattern.rule === ".skip(") continue;
         if (matchedRulesOnLine.has(pattern.rule)) continue;
         if (isRuleAllowlisted(pattern.rule, input.acceptanceCriteria)) continue;
         if (pattern.regex.test(split.codeText)) {

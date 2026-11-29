@@ -17,8 +17,10 @@ import {
   buildAgentTeamSendPlan,
   getAntigravityProviderSendBlockReason,
   isAgentTeamThread,
+  lastStartedTeamSlot,
   readTeamSendOverride,
   resolveAdaptiveExecutionSendPlan,
+  resolveComposerTeamSendPlan,
   resolveAdaptiveIdleCompactionMode,
   resolveAdaptiveTurnIdleCompaction,
   resolveAgentTeamSend,
@@ -125,6 +127,76 @@ const baseAssignments = {
   coder: coderSel,
   reviewer: reviewerSel,
 };
+
+describe("explicit composer team slot", () => {
+  it("only restores the last started run and honors an accepted Single agent steer", () => {
+    const projection = {
+      runs: [
+        { userMessageId: "first", startedAt: "now", status: "running" },
+        { userMessageId: "future", startedAt: null, status: "queued" },
+      ],
+      messages: [
+        { id: "first", teamSlot: "team2", acceptedTeamSteer: { slot: null } },
+        { id: "future", teamSlot: "team1" },
+      ],
+    } as const;
+    expect(lastStartedTeamSlot(projection)).toBeNull();
+  });
+
+  it("dispatches two explicit roles sharing a model with their own options", () => {
+    const worker = createModelSelection(claudeId, orchestratorSel.model, [
+      { id: "reasoningEffort", value: "low" },
+    ]);
+    const result = resolveComposerTeamSendPlan({
+      teamSlot: "team2",
+      messageText: "continue",
+      isExistingTeam: false,
+      providerInstanceEntries: readyEntries,
+      roles: [
+        { id: "orchestrator", label: "Lead", fallbackModelSelection: orchestratorSel },
+        { id: "coder", label: "Coder", fallbackModelSelection: worker },
+      ],
+    });
+    expect(result.teamBlockReason).toBeNull();
+    expect(result.teamPlan?.selection).toEqual(orchestratorSel);
+    expect(result.teamPlan?.leadPrompt).toContain(`options ${JSON.stringify(worker.options)}`);
+  });
+
+  it.each(["enabled", "disabled", "auto"] as const)(
+    "overrides %s delegation policy on an existing thread",
+    (teamPolicy) => {
+      const input = {
+        messageText: "continue",
+        isExistingTeam: true,
+        adaptiveSettings: { executionMode: "native" as const, capabilities: { teamPolicy } },
+        providerInstanceEntries: readyEntries,
+        roleAssignments: baseAssignments,
+        roles: [
+          { id: "orchestrator", label: "Lead", fallbackModelSelection: coderSel },
+          { id: "worker", label: "Worker", fallbackModelSelection: reviewerSel },
+        ],
+      };
+      expect(
+        resolveAdaptiveExecutionSendPlan({ ...input, teamSlot: "team2" }).teamPlan?.selection
+          .instanceId,
+      ).toBe(codexId);
+      expect(resolveAdaptiveExecutionSendPlan({ ...input, teamSlot: null }).teamPlan).toBeNull();
+      const missing = resolveAdaptiveExecutionSendPlan({ ...input, roles: [], teamSlot: "team2" });
+      expect(missing.teamPlan).toBeNull();
+      expect(missing.teamBlockReason).toBe("no-orchestrator");
+      const offline = resolveComposerTeamSendPlan({
+        ...input,
+        teamSlot: "team2",
+        composerSelection: orchestratorSel,
+        providerInstanceEntries: readyEntries.map((entry) =>
+          entry.instanceId === codexId ? { ...entry, isAvailable: false } : entry,
+        ),
+      });
+      expect(offline.teamPlan).toBeNull();
+      expect(offline.teamBlockReason).toBe("orchestrator-unavailable");
+    },
+  );
+});
 
 describe("teamSendPlan core team planning", () => {
   it("builds initial and follow-up team plans with Flash inspector fallback and specialist roles", () => {

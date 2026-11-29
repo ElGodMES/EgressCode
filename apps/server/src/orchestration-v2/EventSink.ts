@@ -1,6 +1,9 @@
 import {
   CommandId,
   type OrchestrationV2Run,
+  type OrchestrationV2ConversationMessage,
+  OrchestrationV2ConversationMessageJson,
+  type MessageId,
   OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Subagent,
@@ -38,6 +41,10 @@ import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+
+const decodeStoredMessage = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(OrchestrationV2ConversationMessageJson),
+);
 
 export class EventSinkWriteError extends Schema.TaggedError<EventSinkWriteError>()(
   "EventSinkWriteError",
@@ -404,19 +411,58 @@ const layerBase: Layer.Layer<
             : [],
         ),
       );
-      return Effect.forEach(
-        events,
-        (event): Effect.Effect<OrchestrationV2DomainEvent, unknown> =>
-          event.type === "turn-item.updated"
-            ? turnItemPositions
-                .normalize(
-                  event.payload,
-                  event.payload.runId === null ? undefined : runOrdinals.get(event.payload.runId),
-                )
-                .pipe(Effect.map((payload) => ({ ...event, payload })))
-            : Effect.succeed(event),
-        { concurrency: 1 },
-      );
+      return Effect.gen(function* () {
+        const normalized: OrchestrationV2DomainEvent[] = [];
+        const submittedMessages = new Map<MessageId, OrchestrationV2ConversationMessage>();
+        for (const event of events) {
+          if (event.type === "turn-item.updated") {
+            const payload = yield* turnItemPositions.normalize(
+              event.payload,
+              event.payload.runId === null ? undefined : runOrdinals.get(event.payload.runId),
+            );
+            normalized.push({ ...event, payload });
+            continue;
+          }
+          if (event.type !== "message.updated") {
+            normalized.push(event);
+            continue;
+          }
+          const message = event.payload;
+          if (event.driver === undefined) {
+            if (message.role === "user") submittedMessages.set(message.id, message);
+            normalized.push(event);
+            continue;
+          }
+          let submitted = submittedMessages.get(message.id);
+          if (submitted === undefined) {
+            // Message IDs are global. An incoming role or thread ID cannot establish ownership.
+            const [row] = yield* sql<{ payload_json: string }>`
+              SELECT payload_json FROM orchestration_v2_projection_messages
+              WHERE message_id = ${message.id} AND role = 'user'
+            `;
+            if (row !== undefined) submitted = yield* decodeStoredMessage(row.payload_json);
+          }
+          if (
+            submitted !== undefined &&
+            (event.threadId !== submitted.threadId ||
+              message.role !== submitted.role ||
+              message.runId !== submitted.runId ||
+              message.threadId !== submitted.threadId ||
+              message.nodeId !== submitted.nodeId)
+          )
+            continue;
+          normalized.push({
+            ...event,
+            payload: {
+              ...message,
+              teamRequestText: submitted?.teamRequestText,
+              teamSlot: submitted?.teamSlot,
+              acceptedTeamSteer: submitted?.acceptedTeamSteer,
+            },
+          });
+        }
+        return normalized;
+      });
     };
 
     // The enclosing write or commit span already traces this projection bookkeeping.

@@ -195,6 +195,39 @@ const withSavedDefaultModel = Effect.gen(function* () {
 });
 
 export const layer = McpToolAccess.toLayer(ProjectToolkit, {
+  ec_thread_launch_lookup: McpToolAccess.startsThreads(
+    (input) => input,
+    (input) =>
+      Effect.gen(function* () {
+        const { scope, threads } = yield* readCaller();
+        if (!scope.client?.linked)
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: "Launch reconciliation requires the original linked session.",
+          });
+        const commandId = yield* launchCommandId(scope.requestNamespace, input.clientRequestId);
+        const threadId = ThreadId.make(commandId);
+        const missing = new OrchestratorMcpFailure({
+          code: "thread_not_found",
+          message: "The original linked launch was not found. Its admission remains pending.",
+        });
+        const thread = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
+        if (
+          !thread ||
+          thread.deletedAt !== null ||
+          thread.projectId !== input.projectId ||
+          thread.linkOrigin?.sessionId !== scope.client.sessionId
+        )
+          return yield* missing;
+        const { runs } = yield* threads
+          .getThreadRecords(threadId, ["runs"])
+          .pipe(Effect.mapError(unavailable));
+        const run = runs.find((candidate) => candidate.userMessageId === MessageId.make(commandId));
+        if (!run) return yield* missing;
+        return { threadId, runId: run.id };
+      }),
+    "stamped",
+  ),
   ec_thread_launch: McpToolAccess.startsThreads(
     (input) => input,
     (input, { runtimeMode, interactionMode, linkOrigin }) =>

@@ -18,7 +18,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/ai";
 import * as TestClock from "effect/testing/TestClock";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -86,9 +86,19 @@ const probeThrough = Effect.fn(function* (http: HttpClient.HttpClient) {
   });
 });
 
-const probeResult = JSON.stringify({
-  result: { content: [{ type: "text", text: '{"modes":"approval-required/plan"}' }] },
-});
+function probeResponse(request: HttpClientRequest.HttpClientRequest, init?: ResponseInit) {
+  if (request.body._tag !== "Uint8Array") throw new Error("Missing probe request body");
+  const { id } = JSON.parse(new TextDecoder().decode(request.body.body)) as { id?: unknown };
+  if (typeof id !== "number") throw new Error("Missing numeric probe request ID");
+  return Response.json(
+    {
+      jsonrpc: "2.0",
+      id,
+      result: { content: [{ type: "text", text: '{"modes":"approval-required/plan"}' }] },
+    },
+    init,
+  );
+}
 
 const refusal = new OrchestratorMcpFailure({
   code: "thread_not_found",
@@ -253,28 +263,20 @@ it.effect("renews a missing peer session once and reuses its replacement", () =>
         sessionHeaders.push(request.headers["mcp-session-id"]);
         const status = statuses[index];
         if (status === undefined) throw new Error("Unexpected retry");
+        if (index === 5 || index === 6) {
+          return HttpClientResponse.fromWeb(request, probeResponse(request, { status }));
+        }
         return HttpClientResponse.fromWeb(
           request,
-          new Response(
-            index === 7
-              ? "{}"
-              : index >= 5
-                ? JSON.stringify({
-                    result: {
-                      content: [{ type: "text", text: '{"modes":"approval-required/plan"}' }],
-                    },
-                  })
-                : "",
-            {
-              status,
-              headers:
-                index === 0
-                  ? { "mcp-session-id": "old" }
-                  : index === 3
-                    ? { "mcp-session-id": "renewed" }
-                    : {},
-            },
-          ),
+          new Response(index === 7 ? "{}" : "", {
+            status,
+            headers:
+              index === 0
+                ? { "mcp-session-id": "old" }
+                : index === 3
+                  ? { "mcp-session-id": "renewed" }
+                  : {},
+          }),
         );
       }),
     );
@@ -342,6 +344,48 @@ it.effect("renews a missing peer session once and reuses its replacement", () =>
   }),
 );
 
+it.effect.each(["application/json", "text/event-stream"] as const)(
+  "reads only MCP text blocks from a mixed %s success",
+  (contentType) =>
+    Effect.gen(function* () {
+      const http = HttpClient.make((request) =>
+        Effect.sync(() => {
+          if (request.body._tag !== "Uint8Array") throw new Error("Missing fixture MCP body");
+          const rpc = JSON.parse(new TextDecoder().decode(request.body.body));
+          if (rpc.method === "initialize") {
+            return HttpClientResponse.fromWeb(
+              request,
+              new Response(null, { headers: { "mcp-session-id": "fixture-session" } }),
+            );
+          }
+          if (rpc.method === "notifications/initialized") {
+            return HttpClientResponse.fromWeb(request, new Response(null, { status: 202 }));
+          }
+          const reply = {
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              content: [
+                { type: "image", data: "AA==", mimeType: "image/png", text: "not receipt text" },
+                { type: "text", text: '{"modes":' },
+                { type: "text", text: '"approval-required/plan"}' },
+              ],
+            },
+          };
+          const json = JSON.stringify(reply);
+          const body =
+            contentType === "application/json" ? json : `event: message\ndata: ${json}\n\n`;
+          return HttpClientResponse.fromWeb(
+            request,
+            new Response(body, { headers: { "content-type": contentType } }),
+          );
+        }),
+      );
+      const probe = yield* probeThrough(http);
+      expect(yield* probe).toEqual({ modes: "approval-required/plan" });
+    }),
+);
+
 it.effect("bounds the session handshake, not a tool call that waits longer", () =>
   Effect.gen(function* () {
     const arrived = yield* Queue.unbounded<number>();
@@ -354,13 +398,14 @@ it.effect("bounds the session handshake, not a tool call that waits longer", () 
         // The first initialize, then the next initialized notification, never answer;
         // the third session's tool call answers late.
         if (index === 0 || index === 2) return yield* Effect.never;
-        if (index === 5) yield* Deferred.await(answer);
+        const headers = { "mcp-session-id": "session" };
+        if (index === 5) {
+          yield* Deferred.await(answer);
+          return HttpClientResponse.fromWeb(request, probeResponse(request, { headers }));
+        }
         return HttpClientResponse.fromWeb(
           request,
-          new Response(index === 5 ? probeResult : "", {
-            status: index === 4 ? 202 : 200,
-            headers: { "mcp-session-id": "session" },
-          }),
+          new Response("", { status: index === 4 ? 202 : 200, headers }),
         );
       }),
     );

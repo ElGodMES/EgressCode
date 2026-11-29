@@ -125,6 +125,7 @@ export type ThreadLaunchWorkspaceStrategy =
 
 export interface ThreadLaunchInitialMessage {
   readonly messageId?: MessageId;
+  readonly teamSlot?: import("@egresscode/contracts").AgentTeamSlot | null | undefined;
   readonly scheduledTaskId?: ScheduledTaskId;
   readonly senderThreadId?: ThreadId;
   readonly text: string;
@@ -1964,6 +1965,7 @@ const make = Effect.gen(function* () {
                   (yield* ids.allocate
                     .message({ threadId: candidateThreadId, ordinal: 1 })
                     .pipe(Effect.mapError(mapError(input, "dispatch-message", candidateThreadId)))),
+                teamSlot: input.initialMessage.teamSlot,
                 text: input.initialMessage.text,
                 ...(input.initialMessage.scheduledTaskId === undefined
                   ? {}

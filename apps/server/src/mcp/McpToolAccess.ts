@@ -2,6 +2,7 @@ import {
   type EnvironmentId,
   NodeId,
   type OrchestrationV2LinkOrigin,
+  type OrchestratorMcpDelegateTaskInput,
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
   type ProviderInteractionMode,
@@ -10,6 +11,7 @@ import {
 } from "@egresscode/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Ref from "effect/Ref";
@@ -42,10 +44,11 @@ import {
 } from "./McpToolExposure.ts";
 import {
   type DelegatedToolAccessRole,
+  isIndependentReviewerInLineage,
   resolveDelegatedToolAccessRoles,
 } from "./delegatedRoleLineage.ts";
 import {
-  isLeafInspectorPrompt,
+  isLeafInspectorTask,
   isReadOnlySpecialistRole,
   resolveInteractionMode,
   resolveRuntimeMode,
@@ -182,6 +185,36 @@ export const actsAsCaller = <P, A, E, R>(handle: (params: P) => Effect.Effect<A,
         Effect.andThen(writingCaller),
         Effect.flatMap(() => handle(params)),
       ),
+    undefined,
+  );
+
+export const delegatesTask = <A, E, R>(
+  handle: (
+    scope: McpInvocationContext.McpThreadInvocationScope,
+    input: OrchestratorMcpDelegateTaskInput,
+    access: "live" | "pending-linked-admission",
+  ) => Effect.Effect<A, E, R>,
+) =>
+  declare(
+    (input: OrchestratorMcpDelegateTaskInput) =>
+      Effect.gen(function* () {
+        const scope = yield* requireThreadCaller;
+        yield* refuseReadOnlyClient;
+        const context = yield* loadCaller();
+        const access = yield* assertLiveCaller(context).pipe(
+          Effect.as("live" as const),
+          Effect.catchIf(
+            (denied) =>
+              denied.code === "parent_not_active" &&
+              context.caller?.archivedAt === null &&
+              context.caller.providerInstanceId === scope.thread.providerInstanceId &&
+              input.clientRequestId !== undefined &&
+              PeerForwarding.remoteTarget(scope, input.target?.environmentId) !== undefined,
+            () => Effect.succeed("pending-linked-admission" as const),
+          ),
+        );
+        return yield* handle(scope, input, access);
+      }),
     undefined,
   );
 
@@ -608,16 +641,34 @@ function delegatedToolDenial(
   });
 }
 
+type RoleThreads = ThreadManagementService.ThreadManagementService["Service"];
+
 const MAX_CACHED_ACCESS_LINEAGES = 256;
 const accessLineageCaches = new WeakMap<
-  ThreadManagementService.ThreadManagementService["Service"],
+  RoleThreads,
   Map<string, readonly DelegatedToolAccessRole[]>
 >();
+
+function currentLineageReads(threads: RoleThreads): Pick<RoleThreads, "getThreadRecords"> {
+  type Read = RoleThreads["getThreadRecords"];
+  type Query = Parameters<Read>;
+  const reads: Array<{ query: Query; records: Effect.Success<ReturnType<Read>> }> = [];
+  return {
+    getThreadRecords: Effect.fn("McpToolAccess.readCurrentLineage")(function* (...query: Query) {
+      const observed = reads.find((read) => Equal.equals(read.query, query));
+      if (observed !== undefined) return observed.records;
+      const records = yield* threads.getThreadRecords(...query);
+      reads.push({ query, records });
+      return records;
+    }),
+  };
+}
 
 const checkDelegatedToolAccess = Effect.fn("McpToolAccess.checkDelegatedToolAccess")(function* (
   threadsAtRegistration: Option.Option<ThreadManagementService.ThreadManagementService["Service"]>,
   name: string,
   params: DelegatedToolParams,
+  linkedThreadContent = false,
 ) {
   const invocation = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
   if (Option.isNone(invocation) || invocation.value.thread === undefined) return;
@@ -635,26 +686,45 @@ const checkDelegatedToolAccess = Effect.fn("McpToolAccess.checkDelegatedToolAcce
     ThreadManagementService.ThreadManagementService,
   );
   const threads = Option.orElse(threadsAtCall, () => threadsAtRegistration);
-  if (Option.isNone(threads)) {
-    return yield* new OrchestratorMcpFailure({
+  const unverifiedRole = () =>
+    new OrchestratorMcpFailure({
       code: "capability_denied",
       message: "Unable to verify the caller's delegated role.",
     });
-  }
-  let cache = accessLineageCaches.get(threads.value);
-  if (cache === undefined) {
-    cache = new Map();
-    accessLineageCaches.set(threads.value, cache);
-  }
-  const cacheKey = `${threadId}\0${thread.providerSessionId ?? ""}`;
-  let roles = cache.get(cacheKey);
-  if (roles === undefined) {
-    roles = yield* resolveDelegatedToolAccessRoles(scope, threads.value);
-    if (cache.size >= MAX_CACHED_ACCESS_LINEAGES) {
-      const oldest = cache.keys().next();
-      if (!oldest.done) cache.delete(oldest.value);
+  if (Option.isNone(threads)) return yield* unverifiedRole();
+  let roles: readonly DelegatedToolAccessRole[];
+  if (linkedThreadContent) {
+    // The peer authenticates the link, not the origin thread. Both policies use the
+    // same lineage records read for this call, without using the session cache.
+    const current = currentLineageReads(threads.value);
+    const { thread: caller } = yield* current
+      .getThreadRecords(threadId, [])
+      .pipe(Effect.mapError(unverifiedRole));
+    if (yield* isIndependentReviewerInLineage(current, caller)) {
+      return yield* new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message: `Independent Reviewer threads cannot use ${name} in a linked environment.`,
+      });
     }
-    cache.set(cacheKey, roles);
+    roles = yield* resolveDelegatedToolAccessRoles(scope, current, caller);
+  } else {
+    let cache = accessLineageCaches.get(threads.value);
+    if (cache === undefined) {
+      cache = new Map();
+      accessLineageCaches.set(threads.value, cache);
+    }
+    const cacheKey = `${threadId}\0${thread.providerSessionId ?? ""}`;
+    const cached = cache.get(cacheKey);
+    if (cached === undefined) {
+      roles = yield* resolveDelegatedToolAccessRoles(scope, threads.value);
+      if (cache.size >= MAX_CACHED_ACCESS_LINEAGES) {
+        const oldest = cache.keys().next();
+        if (!oldest.done) cache.delete(oldest.value);
+      }
+      cache.set(cacheKey, roles);
+    } else {
+      roles = cached;
+    }
   }
   for (const role of roles) {
     const denial = delegatedToolDenial(role, name, params);
@@ -680,7 +750,7 @@ const checkDelegatedToolAccess = Effect.fn("McpToolAccess.checkDelegatedToolAcce
           task.threadId === threadId &&
           task.origin === "app_owned" &&
           task.remoteChild === undefined &&
-          isLeafInspectorPrompt(task.prompt),
+          isLeafInspectorTask(task),
       ),
     )
   )
@@ -731,9 +801,11 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
       );
     handlers[name] = ({ environmentId, ...params }: { readonly environmentId?: EnvironmentId }) =>
       Effect.gen(function* () {
-        yield* checkDelegatedToolAccess(threads, name, params);
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const target = PeerForwarding.remoteTarget(scope, environmentId);
+        const linkedThreadContent =
+          target !== undefined && (name === "ec_thread_read" || name === "ec_thread_search");
+        yield* checkDelegatedToolAccess(threads, name, params, linkedThreadContent);
         if (target === undefined) return yield* here(params);
         if (scope.linkedEnvironments === false) return yield* PeerForwarding.linkedEnvironmentsOff;
         yield* (remote as RemoteCheck<typeof params>)(params);

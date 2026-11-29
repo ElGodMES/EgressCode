@@ -7,6 +7,7 @@ import {
   DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
   DEFAULT_AGENT_ROLES,
   EXECUTION_MODES,
+  MAX_ADAPTIVE_REVIEW_ROUNDS,
   SPECIALIST_AGENT_ROLES,
   type AdaptiveExecutionSettings,
   type AgentRole,
@@ -176,8 +177,8 @@ export function AgentTeamEditor({
         triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
         triggerAriaLabel={
           fallback
-            ? gt("{role} fallback model", { role: role.label })
-            : gt("{role} model", { role: role.label })
+            ? gt("Team 2 {role} model", { role: role.label })
+            : gt("Team 1 {role} model", { role: role.label })
         }
         {...(selection ? {} : { triggerLabel: fallback ? gt("None") : gt("Unassigned") })}
         getModelDisabledReason={modelDisabledReason}
@@ -194,8 +195,8 @@ export function AgentTeamEditor({
             toastManager.add({
               type: "error",
               title: fallback
-                ? gt("{role} fallback model not saved", { role: role.label })
-                : gt("{role} model not saved", { role: role.label }),
+                ? gt("Team 2 {role} model not saved", { role: role.label })
+                : gt("Team 1 {role} model not saved", { role: role.label }),
               description: reason,
             });
             return;
@@ -223,6 +224,9 @@ export function AgentTeamEditor({
 
   return (
     <div className="mt-3 max-w-2xl space-y-3 pb-3.5" key={`${scopeKey}:${mixed}`}>
+      <p className="text-xs text-muted-foreground">
+        <T>Configure each role for Team 1 and Team 2. Select a team when sending a message.</T>
+      </p>
       {(mixed ? [] : roles).map((role, index) => {
         const assigned = assignments[role.id] ?? null;
         const fallback = role.fallbackModelSelection ?? null;
@@ -246,6 +250,9 @@ export function AgentTeamEditor({
                   }}
                 />
               </div>
+              <span className="shrink-0 text-xs text-muted-foreground">
+                <T>Team 1</T>
+              </span>
               {renderModelPicker(role, assigned, false) ?? (
                 <span className="text-sm text-muted-foreground">
                   <T>No providers available</T>
@@ -254,7 +261,7 @@ export function AgentTeamEditor({
               {entries.length > 0 || fallback !== null ? (
                 <div className="flex min-w-0 flex-wrap items-center gap-1">
                   <span className="shrink-0 pl-0.5 text-xs text-muted-foreground">
-                    <T>Fallback</T>
+                    <T>Team 2</T>
                   </span>
                   {renderModelPicker(role, fallback, true)}
                   {fallback !== null ? (
@@ -262,7 +269,7 @@ export function AgentTeamEditor({
                       variant="ghost-muted"
                       size="icon-xs"
                       disabled={readOnly}
-                      aria-label={gt("Clear {role} fallback model", { role: role.label })}
+                      aria-label={gt("Clear Team 2 {role} model", { role: role.label })}
                       onClick={() => setFallback(role.id, null)}
                     >
                       <XIcon />
@@ -276,6 +283,7 @@ export function AgentTeamEditor({
                     variant="ghost"
                     size="xs"
                     disabled={readOnly}
+                    aria-label={gt("Clear Team 1 {role} model", { role: role.label })}
                     onClick={() => setAssignment(role.id, null)}
                   >
                     <T>Clear</T>
@@ -607,7 +615,7 @@ export function AgentTeamSettings({
         mixed={mixed}
         {...searchableSetting("adaptive-capability-policies")}
         description={gt(
-          "Control whether scratchpad, checklist, and team delegation activate automatically, stay enabled, or stay disabled.",
+          "Control whether scratchpad and checklist activate automatically, stay enabled, or stay disabled.",
         )}
       >
         <div className="mt-2.5 flex max-w-2xl flex-wrap items-end gap-3 pb-3">
@@ -615,7 +623,6 @@ export function AgentTeamSettings({
             [
               { key: "scratchpadPolicy", label: gt("Scratchpad") },
               { key: "checklistPolicy", label: gt("Checklist") },
-              { key: "teamPolicy", label: gt("Team delegation") },
             ] as const
           ).map(({ key, label }) => {
             const policy = adaptive.capabilities[key];
@@ -708,7 +715,7 @@ export function AgentTeamSettings({
               id={`${scopeKey}-max-review-rounds`}
               type="number"
               min={0}
-              max={10}
+              max={MAX_ADAPTIVE_REVIEW_ROUNDS}
               step={1}
               size="compact"
               disabled={effectiveReadOnly}
@@ -717,7 +724,8 @@ export function AgentTeamSettings({
               onBlur={(event) => {
                 const parsed = Number.parseInt(event.target.value, 10);
                 if (!Number.isFinite(parsed)) return;
-                const clamped = Math.max(0, Math.min(10, parsed));
+                const clamped = Math.max(0, Math.min(MAX_ADAPTIVE_REVIEW_ROUNDS, parsed));
+                event.target.value = String(clamped);
                 if (clamped !== adaptive.orchestrationPolicy.maxReviewRounds) {
                   updateAdaptive({
                     ...adaptive,

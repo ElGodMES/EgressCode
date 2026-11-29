@@ -1,0 +1,9 @@
+[package]
+name = "workspace-publisher-proof"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "ec-workspace-publisher"
+path = "src/main.rs"

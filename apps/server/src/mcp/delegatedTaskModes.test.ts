@@ -800,6 +800,8 @@ it("preserves leading role-header inference safety across updated Planner, Coder
   );
   expect(delegatedRoleFromPrompt(reviewerPrompt)).toBe("review");
   expect(reviewerPrompt).toContain("zero chat/scratchpad context");
+  expect(reviewerPrompt).toContain("Report recurring pitfalls to the parent");
+  expect(reviewerPrompt).not.toContain("ec_lesson_add");
   expect(reviewerPrompt).toContain(
     "`ec_diff` (paths, cursor: string), `ec_verify`, `ec_verify_diff`",
   );
@@ -1136,6 +1138,44 @@ describe("specialist agent roles and read-only guardrails", () => {
       ),
     ).toBe(coder);
 
+    const planner = configuredRoles.find((role) => role.id === "planner")!;
+    const inspector = configuredRoles.find((role) => role.id === "inspector")!;
+    const perf = { id: "performance-specialist", label: "Performance Inspector" };
+    expect(
+      findDelegatedRole(
+        [{ id: "Planner", label: "Custom Planner", prompt: "Private Planner brief" }, planner],
+        "planner",
+      ),
+    ).toBe(planner);
+    expect(
+      findDelegatedRole(
+        [{ id: "Coder", label: "Custom Coder", prompt: "Private Coder brief" }, coder],
+        "implementation",
+      ),
+    ).toBe(coder);
+    expect(
+      findDelegatedRole(
+        [
+          { id: "Inspector", label: "Custom Inspector", prompt: "Private Inspector brief" },
+          inspector,
+        ],
+        "inspector",
+      ),
+    ).toBe(inspector);
+    expect(
+      findDelegatedRole(
+        [
+          {
+            id: "Performance-Specialist",
+            label: "Custom Performance",
+            prompt: "Private Perf brief",
+          },
+          perf,
+        ],
+        "performance-specialist",
+      ),
+    ).toBe(perf);
+
     // Body prose mentioning a specialist role must never hijack an unspecified or general role.
     expect(
       resolveSpecialistRoleId(
@@ -1149,6 +1189,21 @@ describe("specialist agent roles and read-only guardrails", () => {
         "Coordinate the release.\n\nTeam Architect: optional note in body.",
       ),
     ).toBeUndefined();
+  });
+
+  it("never infers a custom role brief for Performance Inspector", () => {
+    for (const role of [
+      { id: "Performance-Specialist", label: "Custom" },
+      { id: "custom", label: "Performance Specialist" },
+    ]) {
+      const prompt = taskPrompt(
+        { task: "Performance Inspector: inspect allocations." },
+        {
+          roles: [{ ...role, prompt: "Custom private brief" }],
+        },
+      );
+      expect(prompt).not.toContain("Custom private brief");
+    }
   });
 
   it.each(["Performance Inspector", "performance-inspector", "performance-specialist"])(
@@ -1270,7 +1325,7 @@ describe("specialist agent roles and read-only guardrails", () => {
     );
 
     const perfPrompt = taskPrompt({
-      teammateId: "performance-inspector",
+      teammateId: "performance-specialist",
       role: "inspector",
       task: "Implement something.",
     });
@@ -1311,6 +1366,31 @@ describe("specialist agent roles and read-only guardrails", () => {
       expect(prompt).toContain(`<role_brief>\n${plannerBrief}\n</role_brief>`);
       expect(prompt).not.toContain("Act as the performance-specialist");
       expect(prompt).not.toContain("Performance private brief.");
+    }
+  });
+
+  it("keeps the Performance Inspector wrapper when explicit Performance Inspector identity pairs with role planner", () => {
+    for (const request of [
+      {
+        role: "planner" as const,
+        resolvedSpecialistRole: "performance-specialist" as const,
+        task: "Plan the allocation fix.",
+      },
+      {
+        role: "planner" as const,
+        teammateId: "performance-specialist",
+        task: "Plan the allocation fix.",
+      },
+    ]) {
+      const prompt = taskPrompt(request, {
+        roles: DEFAULT_AGENT_ROLES,
+      });
+      expect(prompt).toContain("Act as the performance-specialist sub-agent");
+      expect(prompt).toContain("Read-only specialist role.");
+      expect(prompt).not.toContain(PLANNER_PROMPT_MARKER);
+      expect(prompt).not.toContain("Act as the planner sub-agent");
+      expect(prompt).not.toContain("record scoped atomic ec_checklist");
+      expect(prompt).not.toContain("ec_ws_replace");
     }
   });
 });

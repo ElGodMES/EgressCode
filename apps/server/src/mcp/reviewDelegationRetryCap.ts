@@ -13,7 +13,7 @@ import {
 } from "./delegatedTaskModes.ts";
 
 export const MAX_STALLED_REVIEW_ATTEMPTS = 2;
-export const MAX_ITEM_REVIEW_PASSES = 16;
+export const MAX_ITEM_REVIEW_PASSES = 100;
 export const MAX_ITEM_IMPLEMENTATION_FIXES = 12;
 
 interface IndependentReviewVerdict {

@@ -63,10 +63,16 @@ import {
   ExecutionTelemetrySnapshot,
   LessonDistillationStatus,
   ScratchpadEntryMetadata,
+  SPECIALIST_AGENT_ROLE_IDS,
   VerificationEvidence,
 } from "./adaptiveExecution.ts";
 import { ModelSelection } from "./modelSelection.ts";
-import { AgentRoleAssignments, AgentRolesSetting, SubagentTokenBudget } from "./settings.ts";
+import {
+  AgentRoleAssignments,
+  AgentRolesSetting,
+  AgentTeamSlot,
+  SubagentTokenBudget,
+} from "./settings.ts";
 import { ThreadIssueKey, ThreadIssueLink, ThreadIssueLinkSource } from "./issue.ts";
 import {
   ThreadLinkedPullRequest,
@@ -1016,7 +1022,22 @@ export const OrchestrationV2SubagentTokenBudgetState = Schema.Struct({
 export type OrchestrationV2SubagentTokenBudgetState =
   typeof OrchestrationV2SubagentTokenBudgetState.Type;
 
+export const DelegatedAssignmentRole = Schema.Literals([
+  "planner",
+  "implementation",
+  "research",
+  "review",
+  "design",
+  "test",
+  "inspector",
+  "general",
+  ...SPECIALIST_AGENT_ROLE_IDS,
+]);
+export type DelegatedAssignmentRole = typeof DelegatedAssignmentRole.Type;
+
 export const OrchestrationV2Subagent = Schema.Struct({
+  assignedRole: Schema.optional(DelegatedAssignmentRole),
+  teamSlot: Schema.optional(AgentTeamSlot),
   id: NodeId,
   threadId: ThreadId,
   runId: Schema.NullOr(RunId),
@@ -1506,6 +1527,16 @@ export const OrchestrationV2IdleCompaction = Schema.Literals(["beforeCacheExpire
 export type OrchestrationV2IdleCompaction = typeof OrchestrationV2IdleCompaction.Type;
 
 export const OrchestrationV2ConversationMessage = Schema.Struct({
+  /** Original text before the server added the selected roster to the provider prompt. */
+  teamRequestText: Schema.optional(Schema.String),
+  teamSlot: Schema.optional(Schema.NullOr(AgentTeamSlot)),
+  acceptedTeamSteer: Schema.optional(
+    Schema.Struct({
+      slot: Schema.NullOr(AgentTeamSlot),
+      messageId: MessageId,
+      ordinal: NonNegativeInt,
+    }),
+  ),
   notification: Schema.optional(OrchestrationV2Notification),
   ...OrchestrationV2CreationFields,
   scheduledTaskId: Schema.optional(ScheduledTaskId),
@@ -3243,6 +3274,7 @@ export const OrchestrationV2Command = Schema.Union([
     initialMessage: Schema.optional(
       Schema.Struct({
         messageId: MessageId,
+        teamSlot: Schema.optional(Schema.NullOr(AgentTeamSlot)),
         text: Schema.String,
         attachments: Schema.Array(ChatAttachment),
         context: Schema.optional(OrchestrationMessageContext),
@@ -3511,6 +3543,7 @@ export const OrchestrationV2Command = Schema.Union([
     threadId: ThreadId,
     messageId: MessageId,
     text: Schema.String,
+    teamSlot: Schema.optional(Schema.NullOr(AgentTeamSlot)),
     context: Schema.optional(OrchestrationMessageContext),
     attachments: Schema.Array(ChatAttachment),
     titleSeed: Schema.optional(TrimmedNonEmptyString),
@@ -3821,6 +3854,7 @@ export const OrchestrationV2InternalCommand = Schema.Union([
    */
   Schema.Struct({
     type: Schema.Literal("delegated_task.remote.request"),
+    teamSlot: Schema.optional(AgentTeamSlot),
     commandId: CommandId,
     parentThreadId: ThreadId,
     parentRunId: RunId,
@@ -4067,6 +4101,7 @@ export const OrchestrationV2ThreadLaunchInput = Schema.Struct({
   initialMessage: Schema.optional(
     Schema.Struct({
       messageId: Schema.optional(MessageId),
+      teamSlot: Schema.optional(Schema.NullOr(AgentTeamSlot)),
       text: Schema.String,
       context: Schema.optional(OrchestrationMessageContext),
       attachments: Schema.Array(ChatAttachment),
@@ -4159,7 +4194,7 @@ const ChecklistItemIdRef = TrimmedNonEmptyString.check(
 export const OrchestrationV2ChecklistCapExtension = Schema.Struct({
   recordedAt: IsoDateTime,
   reason: TrimmedNonEmptyString,
-  reviewIncrement: NonNegativeInt.check(Schema.isLessThanOrEqualTo(8)),
+  reviewIncrement: NonNegativeInt.check(Schema.isLessThanOrEqualTo(100)),
   fixIncrement: NonNegativeInt.check(Schema.isLessThanOrEqualTo(6)),
 }).check(
   Schema.makeFilter(

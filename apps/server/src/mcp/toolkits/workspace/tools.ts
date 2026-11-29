@@ -179,13 +179,12 @@ export const WorkspaceToolkit = Toolkit.make(
   workspaceTool("ec_ws_replace", {
     title: "Replace text",
     mutation: true,
-    description: "Multi-line `old`->`new`, CRLF/LF.",
+    description: "Replace text. Empty old creates new files only.",
     parameters: {
       root: WorkspaceRoot,
       path: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000)),
       line: PositiveLine,
       old: Schema.String.check(
-        Schema.isMinLength(1),
         Schema.isMaxLength(WorkspaceFileSystem.WORKSPACE_REPLACE_MAX_OLD_CHARS, {
           message: WorkspaceFileSystem.WORKSPACE_REPLACE_OLD_MAX_LENGTH_MESSAGE,
         }),

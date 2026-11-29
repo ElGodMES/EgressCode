@@ -27,6 +27,7 @@ import * as DateTime from "effect/DateTime";
 import {
   delegatedRoleFromPrompt,
   findDelegatedRole,
+  findLegacyDelegatedRole,
   PREINJECTED_ROOT_CONTEXT_GUIDANCE,
   STANDING_CHILD_PREAMBLE,
   stripLeadingHostEnvironment,
@@ -79,6 +80,10 @@ export function usageLimitBreakerFor(scopeKey: object): UsageLimitCircuitBreaker
   return breaker;
 }
 
+// Existing thread openings retain the launch instructions used when they were created.
+const historicalStandingChildPreamble =
+  "Before editing, call ec_lesson_read for the root named in the task, or the thread workspace when none is named. Read that root's AGENTS.md. Read the `.agents/skills/<name>/SKILL.md` whose description matches the task. Follow them. After a user correction, a failed approach, or a review finding that would recur, call ec_lesson_add on that root. A clean success writes no lesson. Before a cargo build, release.js, mini-release, or stage-deploy, call ec_build_hint on that folder with the files the build reads or writes. When clear is false, report the hint links to the user and wait. Do not build.";
+
 function stripDelegatedPromptBoilerplate(message: string | null | undefined): string {
   if (!message) return "";
   let rest = message
@@ -87,9 +92,10 @@ function stripDelegatedPromptBoilerplate(message: string | null | undefined): st
     .trimStart()
     .replace(/^Act as the .+? sub-agent for this task\.(?:\r?\n|$)/i, "")
     .trimStart();
-  if (rest.startsWith(STANDING_CHILD_PREAMBLE)) {
-    rest = rest.slice(STANDING_CHILD_PREAMBLE.length).trimStart();
-  }
+  const preamble = [STANDING_CHILD_PREAMBLE, historicalStandingChildPreamble].find((prefix) =>
+    rest.startsWith(prefix),
+  );
+  if (preamble !== undefined) rest = rest.slice(preamble.length).trimStart();
   rest = stripLeadingHostEnvironment(rest);
   if (rest.startsWith(PREINJECTED_ROOT_CONTEXT_GUIDANCE)) {
     rest = rest
@@ -121,6 +127,7 @@ function findRoleByIdOrLabel(
 function inferDelegatedSubagentRoleFromHint(
   roles: ReadonlyArray<AgentRole>,
   hint: string | null | undefined,
+  findRole: typeof findDelegatedRole,
   options?: { readonly allowExactLine?: boolean },
 ): AgentRole | undefined {
   const firstLine = stripDelegatedPromptBoilerplate(hint)
@@ -130,11 +137,11 @@ function inferDelegatedSubagentRoleFromHint(
   if (!firstLine) return undefined;
   const subagentRoles = roles.filter((role) => role.id !== "orchestrator");
   const teamMatch = TEAM_ROLE_PATTERN.exec(firstLine)?.[1]?.toLowerCase();
-  const fromTeam = findDelegatedRole(subagentRoles, teamMatch);
+  const fromTeam = findRole(subagentRoles, teamMatch);
   if (fromTeam !== undefined) return fromTeam;
   const headerMatch = LEADING_ROLE_HEADER_PATTERN.exec(firstLine);
   if (headerMatch?.[1] !== undefined) {
-    const fromBracketHeader = findDelegatedRole(subagentRoles, headerMatch[1].toLowerCase());
+    const fromBracketHeader = findRole(subagentRoles, headerMatch[1].toLowerCase());
     if (fromBracketHeader !== undefined) return fromBracketHeader;
   }
   if (headerMatch?.[2] !== undefined) {
@@ -160,7 +167,7 @@ export function resolveDelegationFallbackRole(
     const matched = findDelegatedRole(roles, promptRole);
     if (matched !== undefined) return matched;
   }
-  return inferDelegatedSubagentRoleFromHint(roles, taskPrompt);
+  return inferDelegatedSubagentRoleFromHint(roles, taskPrompt, findDelegatedRole);
 }
 
 function resolveAcpFallbackModel(
@@ -267,15 +274,17 @@ export function recoveryRole(
   roles: ReadonlyArray<AgentRole>,
   assignments: AgentRoleAssignments | null | undefined,
   parentTaskPrompt?: string,
+  assignedRole?: OrchestrationV2Subagent["assignedRole"],
 ) {
   if (thread.delegatedTaskId == null) {
     return hasAgentTeamLeadPreamble(thread.firstUserPrompt ?? "")
       ? roles.find((role) => role.id === "orchestrator")
       : undefined;
   }
+  if (assignedRole !== undefined) return findDelegatedRole(roles, assignedRole);
   const explicit =
     delegatedRoleFromPrompt(thread.firstUserPrompt) ?? delegatedRoleFromPrompt(parentTaskPrompt);
-  const role = findDelegatedRole(roles, explicit);
+  const role = findLegacyDelegatedRole(roles, explicit);
   if (role !== undefined) return role;
   const subagentRoles = roles.filter((candidate) => candidate.id !== "orchestrator");
   const matches = subagentRoles.filter((candidate) => {
@@ -291,9 +300,15 @@ export function recoveryRole(
   if (matches.length === 1) return matches[0];
   const candidates = matches.length > 1 ? matches : subagentRoles;
   return (
-    inferDelegatedSubagentRoleFromHint(candidates, thread.firstUserPrompt) ??
-    inferDelegatedSubagentRoleFromHint(candidates, parentTaskPrompt) ??
-    inferDelegatedSubagentRoleFromHint(candidates, thread.title, { allowExactLine: true })
+    inferDelegatedSubagentRoleFromHint(
+      candidates,
+      thread.firstUserPrompt,
+      findLegacyDelegatedRole,
+    ) ??
+    inferDelegatedSubagentRoleFromHint(candidates, parentTaskPrompt, findLegacyDelegatedRole) ??
+    inferDelegatedSubagentRoleFromHint(candidates, thread.title, findLegacyDelegatedRole, {
+      allowExactLine: true,
+    })
   );
 }
 
@@ -318,7 +333,10 @@ export function resolveSubagentUsageLimitFallback(input: {
   readonly firstUserPrompt?: string | null | undefined;
   readonly parentTaskPrompt?: string | undefined;
   readonly parentTask:
-    | (Pick<OrchestrationV2Subagent, "id" | "origin" | "result" | "prompt"> & {
+    | (Pick<
+        OrchestrationV2Subagent,
+        "id" | "origin" | "result" | "prompt" | "teamSlot" | "assignedRole"
+      > & {
         readonly cancelledRunId?: OrchestrationV2Subagent["cancelledRunId"] | undefined;
       })
     | undefined;
@@ -346,6 +364,7 @@ export function resolveSubagentUsageLimitFallback(input: {
   }
   if (
     parentTask === undefined ||
+    parentTask.teamSlot !== undefined ||
     parentTask.origin !== "app_owned" ||
     parentTask.result !== null ||
     parentTask.cancelledRunId !== undefined
@@ -374,6 +393,7 @@ export function resolveSubagentUsageLimitFallback(input: {
     roles,
     assignments,
     input.parentTaskPrompt ?? parentTask.prompt,
+    parentTask.assignedRole,
   );
   const resolved = resolveEligibleRoleFallbackSelection({
     role,

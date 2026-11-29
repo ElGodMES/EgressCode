@@ -236,6 +236,7 @@ describe("V2 environment commands", () => {
         threadId: v2ThreadId,
         message: {
           messageId: MessageId.make("message-existing-worktree"),
+          teamSlot: "team2",
           role: "user",
           text: "Continue here",
           attachments: [],
@@ -261,6 +262,7 @@ describe("V2 environment commands", () => {
         threadId: v2ThreadId,
         title: "Continue here",
         generateTitle: true,
+        initialMessage: { teamSlot: "team2" },
         workspaceStrategy: {
           type: "existing_worktree",
           worktreePath: "/workspace/project-worktrees/feature",
@@ -288,6 +290,7 @@ describe("V2 environment commands", () => {
           message: {
             messageId: MessageId.make(`message-${mode}`),
             role: "user",
+            teamSlot: "team1",
             text: mode,
             attachments: [],
           },
@@ -299,6 +302,7 @@ describe("V2 environment commands", () => {
         expect(commands.at(-1)).toMatchObject({
           type: "message.dispatch",
           dispatchMode: { type: expectedType },
+          teamSlot: "team1",
           ...(mode === "queue" ? {} : { deliveryIntent: mode }),
         });
       }
@@ -349,6 +353,7 @@ describe("V2 environment commands", () => {
           threadId: v2ThreadId,
           message: {
             messageId: MessageId.make("message-start-empty"),
+            teamSlot: null,
             role: "user",
             text: "",
             attachments: [],
@@ -378,6 +383,7 @@ describe("V2 environment commands", () => {
           expect.objectContaining({
             type: "message.dispatch",
             commandId: "command-start-empty",
+            teamSlot: null,
             threadId: v2ThreadId,
             text: "",
             dispatchMode: { type: "start_immediately" },

@@ -27,7 +27,11 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-import { delegatedRoleFromPrompt, findDelegatedRole } from "../mcp/delegatedTaskModes.ts";
+import {
+  delegatedRoleFromPrompt,
+  findDelegatedRole,
+  findLegacyDelegatedRole,
+} from "../mcp/delegatedTaskModes.ts";
 import { readFullTeamScratchpad } from "../teamScratchpadStore.ts";
 import type { OrchestratorV2Error } from "./Orchestrator.ts";
 import * as ProjectStore from "./ProjectStore.ts";
@@ -65,9 +69,10 @@ type SourceRecords = ProjectionStore.ProjectionRecords<
   "runs" | "attempts" | "providerTurns" | "providerThreads" | "subagents" | "messages"
 >;
 
-function indexSource(records: SourceRecords) {
+function indexSource(records: SourceRecords, parentTask?: OrchestrationV2Subagent) {
   return {
     thread: records.thread,
+    parentTask,
     runs: new Map(records.runs.map((run) => [run.id, run])),
     attempts: new Map(records.attempts.map((attempt) => [attempt.id, attempt])),
     providerTurns: Map.groupBy(records.providerTurns, (turn) => turn.runAttemptId),
@@ -95,13 +100,21 @@ function resolveAgentRole(
     return null;
 
   const roles = thread.agentRoles ?? roleOwner.agentRoles ?? DEFAULT_AGENT_ROLES;
+  if (parentTask?.assignedRole !== undefined) {
+    const assigned = parentTask.assignedRole;
+    return (
+      findDelegatedRole(roles, assigned)?.label ??
+      findDelegatedRole(DEFAULT_AGENT_ROLES, assigned)?.label ??
+      (assigned === "general" ? "General" : assigned)
+    );
+  }
   const title = parentTask?.title ?? thread.title;
   const explicit =
     delegatedRoleFromPrompt(message?.text) ??
     delegatedRoleFromPrompt(parentTask?.prompt) ??
     delegatedRoleFromPrompt(title) ??
     title.trim().toLowerCase();
-  const role = findDelegatedRole(roles, explicit);
+  const role = findLegacyDelegatedRole(roles, explicit);
   if (role !== undefined) return role.label;
 
   const matches = Object.entries(roleOwner.agentRoleAssignments ?? {}).filter(([, selection]) =>
@@ -115,7 +128,6 @@ function turnMetadata(
   run: OrchestrationV2Run,
   source: ReturnType<typeof indexSource>,
   roleOwner: OrchestrationV2AppThread,
-  parentTask?: OrchestrationV2Subagent,
 ): Omit<ConversationExportTurn, "items"> {
   const attempt =
     run.activeAttemptId === null ? undefined : source.attempts.get(run.activeAttemptId);
@@ -150,7 +162,7 @@ function turnMetadata(
             ? {}
             : { idleCompaction: message.idleCompaction }),
         }),
-    agentRole: resolveAgentRole(source.thread, run, message, roleOwner, parentTask),
+    agentRole: resolveAgentRole(source.thread, run, message, roleOwner, source.parentTask),
     providerInstanceId: run.providerInstanceId,
     providerDisplayName: driver === undefined ? null : (PROVIDER_DISPLAY_NAMES[driver] ?? null),
     requestedModel: run.modelSelection.model,
@@ -266,6 +278,28 @@ const make = Effect.gen(function* () {
         : Effect.void;
     };
 
+    const assignedParentTaskFor = Effect.fn("ConversationExportService.assignedParentTaskFor")(
+      function* (thread: OrchestrationV2AppThread) {
+        const parentId = thread.lineage.parentThreadId;
+        if (
+          thread.lineage.relationshipToParent !== "subagent" ||
+          parentId === null ||
+          thread.forkedFrom?.type !== "node"
+        )
+          return undefined;
+        const taskId = thread.forkedFrom.nodeId;
+        const parent = yield* threadManagement
+          .getThreadRecords(parentId, ["subagents"], { subagentIds: [taskId] })
+          .pipe(Effect.catchIf(ProjectionStore.isThreadNotFound, () => Effect.succeed(null)));
+        return parent?.subagents.find(
+          (task) =>
+            task.id === taskId &&
+            task.childThreadId === thread.id &&
+            task.assignedRole !== undefined,
+        );
+      },
+    );
+
     const exportNode = Effect.fn("ConversationExportService.exportNode")(function* (
       projection: OrchestrationV2ThreadProjection,
       parent?: OrchestrationV2AppThread,
@@ -306,7 +340,9 @@ const make = Effect.gen(function* () {
           : (parent ??
             (parentId === null ? null : yield* projectionStore.findThread(parentId)) ??
             thread);
-      const sources = new Map([[id, indexSource(projection)]]);
+      const sources = new Map([
+        [id, indexSource(projection, parentTask ?? (yield* assignedParentTaskFor(thread)))],
+      ]);
       let current:
         | { sourceId: ThreadId; turn: ConversationExportTurn; items: ConversationExportItem[] }
         | undefined;
@@ -323,7 +359,7 @@ const make = Effect.gen(function* () {
             "subagents",
             "messages",
           ]);
-          source = indexSource(records);
+          source = indexSource(records, yield* assignedParentTaskFor(records.thread));
           sources.set(sourceId, source);
         }
         if (
@@ -336,12 +372,7 @@ const make = Effect.gen(function* () {
           const turn: ConversationExportTurn = {
             ...(run === undefined
               ? { runId: item.runId }
-              : turnMetadata(
-                  run,
-                  source,
-                  sourceId === id ? roleOwner : source.thread,
-                  sourceId === id ? parentTask : undefined,
-                )),
+              : turnMetadata(run, source, sourceId === id ? roleOwner : source.thread)),
             items,
           };
           yield* charge(turn, Number(turns.length > 0));

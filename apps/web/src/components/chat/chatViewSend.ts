@@ -393,6 +393,8 @@ export const routeAdaptiveExecutionOverrideAtom = Atom.family((_routeKey: string
 export {
   AGENT_TEAM_SEND_BLOCK_MESSAGES,
   agentTeamSendBlockReason,
+  resolveComposerTeamSendPlan,
+  lastStartedTeamSlot,
   applyTeamSendOverridePatch,
   buildAgentTeamSendPlan,
   isAgentTeamThread,

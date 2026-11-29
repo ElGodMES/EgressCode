@@ -772,6 +772,102 @@ it("filters scratchpad by author/search with Reset filters, opens snapshot in Ex
   await expect.element(screen.getByText("Contract handoff")).toBeVisible();
 });
 
+it("renders each delegate's title and assigned role after workflow member expansion", async () => {
+  using mount = sizedContainer(280);
+  const registry = AtomRegistry.make();
+  const startedAt = DateTime.makeUnsafe("2026-11-22T00:00:00.000Z");
+  const completedAt = DateTime.makeUnsafe("2026-11-22T00:01:30.000Z");
+  const inspectRun = {
+    id: NodeId.make("subagent-inspect"),
+    threadId: threadA,
+    runId: RunId.make("run-parent"),
+    parentNodeId: NodeId.make("node-parent"),
+    origin: "app_owned",
+    createdBy: "agent",
+    driver: ProviderDriverKind.make("codex"),
+    providerInstanceId: ProviderInstanceId.make("codex"),
+    providerThreadId: null,
+    childThreadId: childDoneId,
+    nativeTaskRef: null,
+    prompt: "Act as the review sub-agent for this task.\n\nCheck the sidebar.",
+    title: "Inspect sidebar",
+    assignedRole: "inspector",
+    model: "gpt-5.4",
+    status: "completed",
+    result: "Done.",
+    startedAt,
+    completedAt,
+    updatedAt: completedAt,
+  } satisfies OrchestrationV2Subagent;
+
+  state.data = scratchpadFor(threadA, []);
+  state.shells = [
+    makeChildShell({ id: childDoneId, title: "Check the sidebar", status: "completed" }),
+    makeChildShell({
+      id: ThreadId.make("legacy-child"),
+      title: "Renamed review",
+      status: "completed",
+    }),
+  ];
+  state.projection = {
+    subagents: [
+      {
+        ...inspectRun,
+        id: NodeId.make("workflow-coordinator"),
+        childThreadId: null,
+        prompt: "Run checks",
+        title: "Run checks",
+        workflow: {
+          phases: [],
+          agents: [{ index: 0, label: "Workflow member", state: "completed" }],
+        },
+      },
+      inspectRun,
+      {
+        ...inspectRun,
+        id: NodeId.make("legacy-task"),
+        childThreadId: ThreadId.make("legacy-child"),
+        assignedRole: undefined,
+        title: "Original review",
+      },
+      {
+        ...inspectRun,
+        id: NodeId.make("subagent-review"),
+        childThreadId: ThreadId.make("child-review"),
+        prompt: "Check the access changes.",
+        title: "Review access",
+        assignedRole: "review",
+      },
+    ],
+  };
+
+  await using screen = await render(
+    <RegistryContext.Provider value={registry}>
+      <ThreadDetailsScratchpadPanel
+        environmentId={environmentId}
+        threadId={threadA}
+        workspaceMutationId={null}
+        composerDraftTarget={{ environmentId, threadId: threadA }}
+      />
+    </RegistryContext.Provider>,
+    { container: mount.container },
+  );
+
+  await screen.getByRole("button", { name: "Finished runs (3)" }).click();
+  const finished = screen.getByRole("list", { name: "Finished child runs" });
+  await expect.element(finished).toBeVisible();
+  expect(
+    Array.from(finished.element().querySelectorAll("li"), (row) => ({
+      title: row.querySelector("button")?.textContent,
+      role: row.querySelector("[data-slot='badge']")?.textContent,
+    })),
+  ).toEqual([
+    { title: expect.stringContaining("Inspect sidebar"), role: "inspector" },
+    { title: expect.stringContaining("Renamed review"), role: "Reviewer" },
+    { title: expect.stringContaining("Review access"), role: "Reviewer" },
+  ]);
+});
+
 it("renders inspector and planner role badges without [[egresscode:*]] markers, dedupes mixed-case author pills, and renders Markdown scratchpad bodies", async () => {
   using mount = sizedContainer(280);
   const registry = AtomRegistry.make();

@@ -317,6 +317,7 @@ interface ActiveOpenCodeTurn {
   nextItemOrdinal: number;
   nativeUserMessageId: string | null;
   admissionMessageId: string | null;
+  readonly steerAcceptances: Map<string, ProviderAdapter.ProviderSteerAcceptance>;
   readonly priorWakePromptIds: Set<string>;
   priorWakeSettled: Deferred.Deferred<void> | null;
   interrupted: boolean;
@@ -2542,6 +2543,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             nextItemOrdinal: 1,
             nativeUserMessageId: message.id,
             admissionMessageId: null,
+            steerAcceptances: new Map(),
             priorWakePromptIds: new Set(),
             priorWakeSettled: null,
             interrupted: false,
@@ -2717,6 +2719,12 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               usage.unresolvedStepsByMessageId.delete(message.id);
             }
             return;
+          }
+          const active = state.activeTurn;
+          const accept = active?.steerAcceptances.get(message.id);
+          if (active !== null && !active.interrupted && !active.finalized && accept !== undefined) {
+            active.steerAcceptances.delete(message.id);
+            yield* accept;
           }
           const commandReceipt = commandReceipts.get(message.id);
           if (commandReceipt) yield* Deferred.succeed(commandReceipt, undefined);
@@ -3813,6 +3821,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 nextItemOrdinal: turnInput.providerTurnOrdinal * 100 + 1,
                 nativeUserMessageId: null,
                 admissionMessageId,
+                steerAcceptances: new Map(),
                 priorWakePromptIds: new Set(),
                 priorWakeSettled: null,
                 interrupted: false,
@@ -4087,6 +4096,8 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               // A retry of a steer whose earlier attempt may have reached OpenCode stays uncertain.
               if (!turn.admissionPending) turn.admissionUncertain = false;
               turn.admissionGeneration = state.nextAdmissionGeneration++;
+              const accept = steerInput.deferAcceptance?.();
+              if (accept !== undefined) turn.steerAcceptances.set(admissionMessageId, accept);
               turn.admissionMessageId = admissionMessageId;
               turn.admissionPending = true;
               turn.admissionAccepted = false;
@@ -4122,6 +4133,8 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 steerInput.message.text,
               ).pipe(
                 Effect.tapError((error) => {
+                  if (isOpenCodePromptRejected(error))
+                    turn.steerAcceptances.delete(admissionMessageId);
                   if (!promptAdmissionIsCurrent(state, turn, generation)) return Effect.void;
                   if (isOpenCodePromptRejected(error) && !turn.admissionUncertain) {
                     return reconcilePromptAdmission(state, turn);

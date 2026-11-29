@@ -31,6 +31,7 @@ import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import { STANDING_CHILD_PREAMBLE } from "../mcp/delegatedTaskModes.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -135,6 +136,10 @@ const failedThread = (
     ...overrides,
   };
 };
+
+// Persisted launch text from before the standing child preamble changed.
+const historicalReviewOpening =
+  "Before editing, call ec_lesson_read for the root named in the task, or the thread workspace when none is named. Read that root's AGENTS.md. Read the `.agents/skills/<name>/SKILL.md` whose description matches the task. Follow them. After a user correction, a failed approach, or a review finding that would recur, call ec_lesson_add on that root. A clean success writes no lesson. Before a cargo build, release.js, mini-release, or stage-deploy, call ec_build_hint on that folder with the files the build reads or writes. When clear is false, report the hint links to the user and wait. Do not build.\n\nBrief: [review]\nCheck the changes.";
 
 const sampleAlternate: OrchestrationV2UsageLimitAlternate = {
   selection: {
@@ -526,6 +531,78 @@ describe("resolveSubagentUsageLimitFallback", () => {
       nowMs,
     };
 
+    const reviewerSelection = { ...fallbackSelection, model: "review-fallback" };
+    const complianceSelection = { ...fallbackSelection, model: "compliance-fallback" };
+    const assignedInput = {
+      ...baseInput,
+      firstUserPrompt: "Act as the review sub-agent for this task.",
+      childThread: {
+        ...baseInput.childThread,
+        agentRoles: [
+          { id: "general", label: "General", fallbackModelSelection: fallbackSelection },
+          { id: "reviewer", label: "Reviewer", fallbackModelSelection: reviewerSelection },
+          { id: "review", label: "Compliance Review", fallbackModelSelection: complianceSelection },
+        ],
+      },
+      parentTask: {
+        ...baseInput.parentTask,
+        assignedRole: "general" as const,
+        prompt: "Act as the review sub-agent for this task.",
+      },
+    };
+    assert.deepEqual(
+      resolveSubagentUsageLimitFallback(assignedInput)?.selection,
+      fallbackSelection,
+    );
+    assert.isNull(
+      resolveSubagentUsageLimitFallback({
+        ...assignedInput,
+        childThread: {
+          ...assignedInput.childThread,
+          agentRoles: assignedInput.childThread.agentRoles.slice(1),
+        },
+      }),
+    );
+    assert.deepEqual(
+      resolveSubagentUsageLimitFallback({
+        ...assignedInput,
+        firstUserPrompt: "Check the changes.",
+        parentTask: {
+          ...assignedInput.parentTask,
+          prompt: "Check the changes.",
+          assignedRole: "review",
+        },
+      })?.selection,
+      reviewerSelection,
+    );
+    const historical = resolveSubagentUsageLimitFallback({
+      ...assignedInput,
+      firstUserPrompt: "Continue.",
+      parentTask: { ...baseInput.parentTask, prompt: assignedInput.firstUserPrompt },
+    });
+    assert.equal(historical?.role.id, "review");
+    assert.deepEqual(historical?.selection, complianceSelection);
+    const historicalInput = {
+      ...assignedInput,
+      childThread: {
+        ...assignedInput.childThread,
+        title: "Check the changes",
+        agentRoleAssignments: { review: primarySelection, reviewer: primarySelection },
+      },
+      firstUserPrompt: historicalReviewOpening,
+      parentTask: baseInput.parentTask,
+    };
+    assert.deepEqual(
+      resolveSubagentUsageLimitFallback(historicalInput)?.selection,
+      complianceSelection,
+    );
+    assert.deepEqual(
+      resolveSubagentUsageLimitFallback({
+        ...historicalInput,
+        parentTask: { ...historicalInput.parentTask, assignedRole: "review" },
+      })?.selection,
+      reviewerSelection,
+    );
     const eligible = resolveSubagentUsageLimitFallback(baseInput);
     assert.equal(eligible?.role.id, "coder");
     assert.deepEqual(eligible?.selection, fallbackSelection);
@@ -896,17 +973,86 @@ describe("UsageLimitRecoveryWorker choice sweep", () => {
     skills: [],
   };
 
-  it.effect(
-    "offers the team lead fallback without a reset and parks when the offer is recorded",
-    () =>
+  it.effect.each([
+    {
+      assignedRole: "general",
+      customReview: true,
+      expectedModel: "general-fallback",
+      readError: false,
+    },
+    {
+      assignedRole: "review",
+      customReview: true,
+      expectedModel: "claude-configured-fallback",
+      readError: false,
+    },
+    {
+      assignedRole: undefined,
+      customReview: true,
+      expectedModel: "compliance-fallback",
+      readError: false,
+    },
+    {
+      assignedRole: undefined,
+      customReview: false,
+      expectedModel: "claude-configured-fallback",
+      readError: false,
+    },
+    {
+      assignedRole: "review",
+      customReview: true,
+      expectedModel: "claude-configured-fallback",
+      readError: true,
+    },
+  ] as const)(
+    "offers $expectedModel for $assignedRole with custom review $customReview and first parent read error $readError, then parks",
+    ({ assignedRole, customReview, expectedModel, readError }) =>
       Effect.gen(function* () {
         yield* TestClock.setTime(nowMs);
-        const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+        type Offer = Extract<
+          OrchestrationV2ServerCommand,
+          { type: "thread.usage-limit-choice.offer" }
+        >;
+        const dispatched = yield* Ref.make<ReadonlyArray<Offer>>([]);
         const sweeps = yield* Ref.make(0);
         const fallbackModelSelection = {
           instanceId: alternateProvider.instanceId,
           model: "claude-configured-fallback",
         };
+        const parentId = ThreadId.make("parent");
+        const taskId = NodeId.make("assigned-general");
+        const generalSelection = { ...fallbackModelSelection, model: "general-fallback" };
+        const limitedSelection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
+        const delegated = failedThread(5 * 60_000, -HOUR_MS, {
+          id: ThreadId.make("assigned-child"),
+          usageLimitResetAt: null,
+          delegatedTaskId: taskId,
+          parentThreadId: parentId,
+          firstUserPrompt: historicalReviewOpening,
+          title: "Check the changes",
+          agentRoleAssignments: {
+            general: limitedSelection,
+            reviewer: limitedSelection,
+            review: limitedSelection,
+          },
+          agentRoles: [
+            { id: "general", label: "General", fallbackModelSelection: generalSelection },
+            { id: "reviewer", label: "Reviewer", fallbackModelSelection },
+            ...(customReview
+              ? [
+                  {
+                    id: "review",
+                    label: "Compliance Review",
+                    fallbackModelSelection: {
+                      ...fallbackModelSelection,
+                      model: "compliance-fallback",
+                    },
+                  },
+                ]
+              : []),
+          ],
+        });
+        const parent = idleThreadProjection(liveThreadShell(parentId));
         const candidate = failedThread(5 * 60_000, -HOUR_MS, {
           usageLimitResetAt: null,
           firstUserPrompt: "You are leading an agent team.",
@@ -919,18 +1065,60 @@ describe("UsageLimitRecoveryWorker choice sweep", () => {
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
                 getLimitRecoveryCandidates: () =>
                   Ref.updateAndGet(sweeps, (count) => count + 1).pipe(
-                    Effect.map((count) => (count === 1 ? [candidate] : [])),
+                    Effect.map((count) => {
+                      if (count === 1) return [delegated, candidate];
+                      return readError && count === 2 ? [delegated] : [];
+                    }),
                   ),
+                getThreadRecords: () =>
+                  Effect.gen(function* () {
+                    if (readError && (yield* Ref.get(sweeps)) === 1) {
+                      return yield* new ProjectionStore.ProjectionStoreReadError({
+                        threadId: parentId,
+                        cause: new Error("Invalid persisted subagent record"),
+                      });
+                    }
+                    return {
+                      ...parent,
+                      subagents: [
+                        {
+                          id: taskId,
+                          threadId: parentId,
+                          childThreadId: delegated.id,
+                          assignedRole,
+                          prompt: "Brief: [general]\nCheck the changes.",
+                          title: null,
+                          result: null,
+                          model: null,
+                          status: "running",
+                          origin: "app_owned",
+                          createdBy: "agent",
+                          driver: alternateProvider.driver,
+                          providerInstanceId: delegated.modelSelection.instanceId,
+                          providerThreadId: null,
+                          nativeTaskRef: null,
+                          parentNodeId: taskId,
+                          runId: null,
+                          updatedAt: delegated.updatedAt,
+                          startedAt: null,
+                          completedAt: null,
+                        },
+                      ],
+                    };
+                  }),
                 getLimitRecoveryWakeAt: () => Effect.succeed(null),
               }),
               Layer.mock(ThreadManagement.ThreadManagementService)({
-                dispatch: (command) =>
-                  Ref.update(dispatched, (list) => [...list, command]).pipe(
+                dispatch: (command) => {
+                  assert(command.type === "thread.usage-limit-choice.offer");
+                  return Ref.update(dispatched, (list) => [...list, command]).pipe(
                     Effect.as({ sequence: 1, replayed: false } as never),
-                  ),
+                  );
+                },
               }),
               Layer.mock(Orchestrator.OrchestratorV2)({
                 streamDomainEvents: Stream.never,
+                failoverSubagentUsageLimit: () => Effect.succeed(null),
               }),
               Layer.mock(ProviderRegistry.ProviderRegistry)({
                 getProviders: Effect.succeed([alternateProvider]),
@@ -947,16 +1135,26 @@ describe("UsageLimitRecoveryWorker choice sweep", () => {
           ),
         );
         yield* Effect.gen(function* () {
-          yield* TestClock.adjust("5 seconds");
+          yield* TestClock.adjust("0 seconds");
+          const firstSweep = yield* Ref.get(dispatched);
+          assert.deepEqual(
+            firstSweep.map((command) => command.threadId),
+            readError ? [candidate.id] : [delegated.id, candidate.id],
+          );
           yield* TestClock.adjust("30 seconds");
           const sent = yield* Ref.get(dispatched);
-          assert.equal(sent.length, 1);
-          const offer = sent[0];
+          assert.equal(sent.length, 2);
+          const delegatedOffer = sent.find((command) => command.threadId === delegated.id);
+          assert(delegatedOffer?.type === "thread.usage-limit-choice.offer");
+          assert.deepEqual(delegatedOffer.alternates[0]?.selection, {
+            ...fallbackModelSelection,
+            model: expectedModel,
+          });
+          const offer = sent.find((command) => command.threadId === candidate.id);
           assert(offer?.type === "thread.usage-limit-choice.offer");
           assert.isNull(offer.resetAt);
           assert.deepEqual(offer.alternates[0]?.selection, fallbackModelSelection);
-          // One sweep acted, the next observed empty candidates and parked the DueHint.
-          assert.equal(yield* Ref.get(sweeps), 2);
+          assert.equal(yield* Ref.get(sweeps), readError ? 3 : 2);
         }).pipe(Effect.provide(layer));
       }),
   );

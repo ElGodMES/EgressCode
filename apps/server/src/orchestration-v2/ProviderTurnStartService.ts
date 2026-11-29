@@ -102,6 +102,13 @@ import {
   CLAUDE_PROVIDER,
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
 } from "./Adapters/ClaudeAdapterV2.ts";
+import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
+import {
+  CHECKOUT_MISMATCH,
+  hasPreparedCheckoutBinding,
+  makePreparedCheckoutVerifier,
+} from "./preparedCheckout.ts";
 import { withTurnStartReservation, withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -592,6 +599,7 @@ export const layer: Layer.Layer<
   | EventSink.EventSinkV2
   | ContextHandoffService.ContextHandoffServiceV2
   | IdAllocator.IdAllocatorV2
+  | ChildProcessSpawner.ChildProcessSpawner
   | FileSystem.FileSystem
   | Path.Path
   | ServerConfig.ServerConfig
@@ -611,6 +619,7 @@ export const layer: Layer.Layer<
     const turnAnalytics = yield* ProviderUsageAnalytics.ProviderTurnAnalytics;
     const contextHandoffService = yield* ContextHandoffService.ContextHandoffServiceV2;
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
+    const preparedCheckoutMatches = yield* makePreparedCheckoutVerifier;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const serverConfig = yield* ServerConfig.ServerConfig;
@@ -1205,13 +1214,16 @@ export const layer: Layer.Layer<
         const configuredOrchestratorPrompt = effectiveRoles.find(
           (role) => role.id === "orchestrator",
         )?.prompt;
-        const teamRequest = initialAgentTeamRequest(providerMessage.text, {
-          hasLaunchAssignments: projection.thread.agentRoleAssignments?.orchestrator !== undefined,
-          customOrchestratorPrompt:
-            configuredOrchestratorPrompt !== defaultOrchestratorPrompt
-              ? configuredOrchestratorPrompt
-              : undefined,
-        });
+        const teamRequest =
+          providerMessage.teamRequestText ??
+          initialAgentTeamRequest(providerMessage.text, {
+            hasLaunchAssignments:
+              projection.thread.agentRoleAssignments?.orchestrator !== undefined,
+            customOrchestratorPrompt:
+              configuredOrchestratorPrompt !== defaultOrchestratorPrompt
+                ? configuredOrchestratorPrompt
+                : undefined,
+          });
         const effectiveTurnOneSettings =
           teamRequest !== undefined && adaptiveSettings.executionMode === "auto"
             ? { ...adaptiveSettings, executionMode: "team" as const }
@@ -1473,7 +1485,7 @@ export const layer: Layer.Layer<
         readonly attempt: OrchestrationV2RunAttempt;
         readonly turnItems: ReadonlyArray<OrchestrationV2TurnItem>;
         readonly signal: string;
-        readonly status: "completed" | "failed";
+        readonly status: "completed" | "failed" | "queued";
         readonly now: DateTime.Utc;
         readonly startedAt?: DateTime.Utc;
         readonly providerInstanceId: OrchestrationV2Run["providerInstanceId"];
@@ -1503,7 +1515,7 @@ export const layer: Layer.Layer<
               0,
               ...turnItems.filter((item) => item.runId === runId).map((item) => item.ordinal),
             ) + 1,
-          status,
+          status: status === "queued" ? "failed" : status,
           startedAt: now,
           completedAt: now,
           updatedAt: now,
@@ -1511,15 +1523,27 @@ export const layer: Layer.Layer<
         };
         const eventPayloads = [
           { type: "turn-item.updated", payload: item },
-          { type: "run.updated", payload: { ...run, status, ...started, completedAt: now } },
-          {
-            type: "run-attempt.updated",
-            payload: { ...attempt, status, ...started, completedAt: now },
-          },
-          {
-            type: "node.updated",
-            payload: { ...rootNode, status, ...started, completedAt: now },
-          },
+          ...(status === "queued"
+            ? [
+                {
+                  type: "run.updated" as const,
+                  payload: { ...run, status, queuePosition: 1, queueHeld: true },
+                },
+              ]
+            : [
+                {
+                  type: "run.updated" as const,
+                  payload: { ...run, status, ...started, completedAt: now },
+                },
+                {
+                  type: "run-attempt.updated" as const,
+                  payload: { ...attempt, status, ...started, completedAt: now },
+                },
+                {
+                  type: "node.updated" as const,
+                  payload: { ...rootNode, status, ...started, completedAt: now },
+                },
+              ]),
           ...(input.providerThreadUpdate === undefined
             ? []
             : [
@@ -1550,7 +1574,7 @@ export const layer: Layer.Layer<
           events,
         });
         // A steering restart that cannot start still ends a run whose earlier turns counted.
-        if (written.committed) {
+        if (written.committed && status !== "queued") {
           yield* turnAnalytics.runSettled({
             runId,
             status,
@@ -1568,6 +1592,7 @@ export const layer: Layer.Layer<
         readonly willRetry?: boolean;
       },
       captureStartingRun: (run: OrchestrationV2Run) => void,
+      lease: { readonly worktree: string; readonly canonical: string } | null,
     ) {
       const { runId } = input;
       const projection = yield* projectionStore.getTurnStartContext(input.threadId, runId);
@@ -1664,6 +1689,35 @@ export const layer: Layer.Layer<
           runId,
           cause: `Run ${runId} is missing its execution projection state.`,
         });
+      }
+      if (
+        hasPreparedCheckoutBinding(run) &&
+        (lease === null ||
+          lease.worktree !== run.preparedWorktreeRoot ||
+          !(yield* preparedCheckoutMatches(run, projection.thread, lease.canonical)))
+      ) {
+        yield* settleRunBeforeStart({
+          run,
+          rootNode,
+          attempt,
+          turnItems: projection.turnItems,
+          signal: "prepared-checkout-mismatch",
+          status: "queued",
+          now: yield* DateTime.now,
+          providerInstanceId: run.providerInstanceId,
+          itemProviderThreadId: providerThread.id,
+          item: {
+            type: "error",
+            title: "Queued provider could not start",
+            failure: makeProviderFailure({
+              message: CHECKOUT_MISMATCH,
+              code: "queued_start_failed",
+              class: "validation_error",
+              retryable: true,
+            }),
+          },
+        });
+        return;
       }
       if (
         carriedSideChatHandoffs.length > 0 &&
@@ -3539,56 +3593,68 @@ export const layer: Layer.Layer<
         !needsDelegatedPreambleReconcile
           ? session
           : makeDeliverySession(session, startWithHandoffs);
-      return runExecution.startRootRun({
-        commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
-        appThread: projection.thread,
-        providerSessionId,
-        session: deliverySession,
-        run: runningRun,
-        rootNode: runningRootNode,
-        checkpointScope,
-        providerThread: runningProviderThread,
-        attempt: runningAttempt,
-        attemptId: attempt.id,
-        baseline,
-        loadInheritedBackgroundTurnItems: runControls.loadInheritedBackgroundTurnItems,
-        relatedThreadIds: routableSubagents.flatMap((subagent) =>
-          subagent.childThreadId === null ? [] : [subagent.childThreadId],
-        ),
-        relatedProviderThreadIds: routableSubagents.flatMap((subagent) =>
-          subagent.providerThreadId === null ? [] : [subagent.providerThreadId],
-        ),
-        providerTurnOrdinal:
-          Math.max(
-            0,
-            ...projection.providerTurns
-              .filter((turn) => turn.providerThreadId === providerThread.id)
-              .map((turn) => turn.ordinal),
-          ) + 1,
-        resume: manualResume && unsentResumeMessage === undefined,
-        nativeThreadHasTurns,
-        shouldStartProviderTurn: runControls.shouldStartProviderTurn,
-        shouldFinalizeRun: runControls.shouldFinalizeRun,
-        hasUnpairedRunInterruptRequest: runControls.hasUnpairedRunInterruptRequest,
-        loadRunInterruptReason: runControls.loadRunInterruptReason,
-        hasWorkspaceMoved: runControls.hasWorkspaceMoved,
-        loadUnsettledWork: runControls.loadUnsettledWork,
-        message: {
-          messageId: message.id,
-          text: userText,
-          attachments: providerMessage.attachments,
-          createdBy: message.createdBy,
-          creationSource: message.creationSource,
-          ...(message.scheduledTaskId === undefined
-            ? {}
-            : { scheduledTaskId: message.scheduledTaskId }),
-          ...(message.senderThreadId === undefined
-            ? {}
-            : { senderThreadId: message.senderThreadId }),
-        },
-        modelSelection: run.modelSelection,
-        runtimePolicy: resolvedRuntimePolicy,
-      });
+      const providerTurn = runExecution
+        .startRootRun({
+          commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
+          appThread: projection.thread,
+          providerSessionId,
+          session: deliverySession,
+          run: runningRun,
+          rootNode: runningRootNode,
+          checkpointScope,
+          providerThread: runningProviderThread,
+          attempt: runningAttempt,
+          attemptId: attempt.id,
+          baseline,
+          loadInheritedBackgroundTurnItems: runControls.loadInheritedBackgroundTurnItems,
+          relatedThreadIds: routableSubagents.flatMap((subagent) =>
+            subagent.childThreadId === null ? [] : [subagent.childThreadId],
+          ),
+          relatedProviderThreadIds: routableSubagents.flatMap((subagent) =>
+            subagent.providerThreadId === null ? [] : [subagent.providerThreadId],
+          ),
+          providerTurnOrdinal:
+            Math.max(
+              0,
+              ...projection.providerTurns
+                .filter((turn) => turn.providerThreadId === providerThread.id)
+                .map((turn) => turn.ordinal),
+            ) + 1,
+          resume: manualResume && unsentResumeMessage === undefined,
+          nativeThreadHasTurns,
+          shouldStartProviderTurn: runControls.shouldStartProviderTurn,
+          shouldFinalizeRun: runControls.shouldFinalizeRun,
+          hasUnpairedRunInterruptRequest: runControls.hasUnpairedRunInterruptRequest,
+          loadRunInterruptReason: runControls.loadRunInterruptReason,
+          hasWorkspaceMoved: runControls.hasWorkspaceMoved,
+          loadUnsettledWork: runControls.loadUnsettledWork,
+          message: {
+            messageId: message.id,
+            text: userText,
+            attachments: providerMessage.attachments,
+            createdBy: message.createdBy,
+            creationSource: message.creationSource,
+            ...(message.scheduledTaskId === undefined
+              ? {}
+              : { scheduledTaskId: message.scheduledTaskId }),
+            ...(message.senderThreadId === undefined
+              ? {}
+              : { senderThreadId: message.senderThreadId }),
+          },
+          modelSelection: run.modelSelection,
+          runtimePolicy: resolvedRuntimePolicy,
+        })
+        .pipe(
+          // Execution owns finalization after the running write, including start failures.
+          Effect.catchCauseIf(
+            (cause) => !Cause.hasInterruptsOnly(cause),
+            (cause) => Effect.logWarning("Run execution failed after starting", { runId }, cause),
+          ),
+        );
+      // startRootRun awaits adapter acceptance and detaches the event consumer.
+      // A prepared checkout must stay leased until the adapter has received its prompt.
+      if (hasPreparedCheckoutBinding(run)) return yield* providerTurn;
+      return providerTurn;
     });
 
     return ProviderTurnStartServiceV2.of({
@@ -3599,42 +3665,37 @@ export const layer: Layer.Layer<
             startingRun = run;
           };
           return yield* Effect.gen(function* () {
-            // Storage cleanup removes worktrees under the same lease. Only startup
-            // holds it; the provider turn runs after it is released.
             const { thread } = yield* projectionStore.getThreadRecords(input.threadId, []);
+            const worktree = thread.worktreePath;
             const cwd =
-              thread.worktreePath ??
+              worktree ??
               (yield* projects
                 .getById(thread.projectId, { includeDeleted: true })
                 .pipe(Effect.map((project) => Option.getOrUndefined(project)?.workspaceRoot)));
             const providerTurn = yield* cwd === undefined
-              ? start(input, captureStartingRun)
+              ? start(input, captureStartingRun, null)
               : withTurnStartReservation(
                   fileSystem,
                   path,
                   path.resolve(cwd),
-                  thread.worktreePath === null
-                    ? start(input, captureStartingRun)
-                    : withWorkspaceLease(
-                        path.resolve(thread.worktreePath),
-                        start(input, captureStartingRun),
+                  worktree === null
+                    ? start(input, captureStartingRun, null)
+                    : fileSystem.realPath(worktree).pipe(
+                        Effect.matchEffect({
+                          onFailure: () =>
+                            withWorkspaceLease(
+                              path.resolve(worktree),
+                              start(input, captureStartingRun, null),
+                            ),
+                          onSuccess: (canonical) =>
+                            withWorkspaceLease(
+                              canonical,
+                              start(input, captureStartingRun, { worktree, canonical }),
+                            ),
+                        }),
                       ),
                 );
-            if (providerTurn !== undefined) {
-              // Run execution owns finalization after the running write. A later
-              // failure must not settle a replacement attempt committed by steering.
-              yield* providerTurn.pipe(
-                Effect.catchCauseIf(
-                  (cause) => !Cause.hasInterruptsOnly(cause),
-                  (cause) =>
-                    Effect.logWarning(
-                      "Run execution failed after starting",
-                      { runId: input.runId },
-                      cause,
-                    ),
-                ),
-              );
-            }
+            if (providerTurn !== undefined) yield* providerTurn;
           }).pipe(
             Effect.provideService(FileSystem.FileSystem, fileSystem),
             Effect.provideService(Path.Path, path),
@@ -3712,4 +3773,4 @@ export const layer: Layer.Layer<
       ),
     });
   }),
-);
+).pipe(Layer.provide(VcsProcess.layer));

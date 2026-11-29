@@ -1,8 +1,10 @@
 import { projectComposerContextForProvider } from "@egresscode/shared/composerContextReferences";
 import {
+  EventId,
   MessageId,
   type ModelSelection,
   type NodeId,
+  type OrchestrationV2Run,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
@@ -10,14 +12,16 @@ import {
   ThreadId,
   withMessageSenderNote,
 } from "@egresscode/contracts";
-import type * as DateTime from "effect/DateTime";
+import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
+import { derive } from "@egresscode/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
@@ -121,6 +125,7 @@ export const layer: Layer.Layer<
 > = Layer.effect(
   ProviderTurnControlServiceV2,
   Effect.gen(function* () {
+    const receiptScope = yield* Effect.scope;
     const eventSink = yield* EventSink.EventSinkV2;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
@@ -215,6 +220,99 @@ export const layer: Layer.Layer<
         });
       }
       return { context, providerThread: interruptProviderThread, providerTurn, session };
+    });
+
+    const acceptTeamSteer = Effect.fn("ProviderTurnControlService.acceptTeamSteer")(
+      function* (
+        input: Parameters<ProviderTurnControlServiceV2Shape["steer"]>[0],
+        target: OrchestrationV2Run,
+      ) {
+        const current = yield* projections.getProviderControlContext(input.threadId, input);
+        const { run, message, providerThread, providerTurn } = current;
+        if (
+          run?.id !== target.id ||
+          run.status !== "running" ||
+          target.activeAttemptId === null ||
+          run.activeAttemptId !== target.activeAttemptId ||
+          run.providerThreadId !== input.providerThreadId ||
+          providerTurn?.runAttemptId !== target.activeAttemptId ||
+          providerTurn.providerThreadId !== input.providerThreadId ||
+          providerThread?.providerSessionId !== input.providerSessionId ||
+          message?.runId !== run.id ||
+          message.teamSlot === undefined
+        ) {
+          return;
+        }
+
+        const item = yield* projections.getTurnItem({
+          threadId: input.threadId,
+          itemId: derive.userTurnItem({ messageId: message.id }),
+        });
+        if (
+          item?.type !== "user_message" ||
+          item.status === "cancelled" ||
+          item.runId !== run.id ||
+          item.providerTurnId !== input.providerTurnId
+        ) {
+          return;
+        }
+        const messages = yield* projections.getMessagesById(input.threadId, [run.userMessageId]);
+        const opening = messages.get(run.userMessageId);
+        if (
+          opening?.runId !== run.id ||
+          (opening.acceptedTeamSteer?.ordinal ?? -1) >= item.ordinal
+        ) {
+          return;
+        }
+        const now = yield* DateTime.now;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(
+                `event:team-steer:${encodeURIComponent(run.id)}:${encodeURIComponent(message.id)}`,
+              ),
+              type: "message.updated",
+              threadId: input.threadId,
+              runId: run.id,
+              occurredAt: now,
+              payload: {
+                ...opening,
+                acceptedTeamSteer: {
+                  slot: message.teamSlot,
+                  messageId: message.id,
+                  ordinal: item.ordinal,
+                },
+                updatedAt: now,
+              },
+            },
+          ],
+        });
+      },
+      (effect) => eventSink.withProviderBatch(effect),
+    );
+
+    const makeSteerReceipt = Effect.fn("ProviderTurnControlService.makeSteerReceipt")(function* (
+      input: Parameters<ProviderTurnControlServiceV2Shape["steer"]>[0],
+      run: OrchestrationV2Run,
+    ) {
+      const write = acceptTeamSteer(input, run);
+      // A disconnect may interrupt the receipt observer while the database is recovering.
+      const startWrite = yield* Effect.cached(
+        write.pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("Retrying accepted steer persistence.", cause).pipe(
+              Effect.andThen(
+                write.pipe(
+                  Effect.tapError(() => Effect.sleep("1 second")),
+                  Effect.eventually,
+                ),
+              ),
+            ),
+          ),
+          Effect.forkIn(receiptScope),
+        ),
+      );
+      return Effect.flatMap(startWrite, Fiber.join);
     });
 
     const awaitSettled = Effect.fn("ProviderTurnControlService.awaitSettled")(function* (
@@ -452,67 +550,78 @@ export const layer: Layer.Layer<
             mcpAppModelContext,
             input.threadId,
           );
-          yield* loaded.session.value
-            .steerTurn({
-              threadId: input.threadId,
-              runId: run.id,
-              providerThread: loaded.providerThread,
-              providerTurnId: loaded.providerTurn.id,
-              ...(input.modelSelection === undefined
+          const recordAcceptance =
+            message.teamSlot === undefined ? undefined : yield* makeSteerReceipt(input, run);
+          let awaitingAcknowledgement = false;
+          const steerInput: ProviderAdapter.ProviderAdapterV2SteerInput = {
+            ...(recordAcceptance === undefined
+              ? {}
+              : {
+                  deferAcceptance: () => {
+                    awaitingAcknowledgement = true;
+                    return recordAcceptance;
+                  },
+                }),
+            threadId: input.threadId,
+            runId: run.id,
+            providerThread: loaded.providerThread,
+            providerTurnId: loaded.providerTurn.id,
+            // A team steer selects future delegations. Its model pick belongs to a queued follow-up.
+            ...(message.teamSlot != null || input.modelSelection === undefined
+              ? {}
+              : { modelSelection: input.modelSelection }),
+            ...(appContext.length === 0 ? {} : { appContext }),
+            message: {
+              messageId: message.id,
+              text: withMessageSenderNote(
+                message,
+                projectComposerContextForProvider({
+                  text: message.text,
+                  records: message.context?.records ?? [],
+                }),
+              ),
+              attachments: message.attachments,
+              createdBy: message.createdBy,
+              creationSource: message.creationSource,
+              ...(message.scheduledTaskId === undefined
                 ? {}
-                : { modelSelection: input.modelSelection }),
-              ...(appContext.length === 0 ? {} : { appContext }),
-              message: {
-                messageId: message.id,
-                text: withMessageSenderNote(
-                  message,
-                  projectComposerContextForProvider({
-                    text: message.text,
-                    records: message.context?.records ?? [],
-                  }),
-                ),
-                attachments: message.attachments,
-                createdBy: message.createdBy,
-                creationSource: message.creationSource,
-                ...(message.scheduledTaskId === undefined
-                  ? {}
-                  : { scheduledTaskId: message.scheduledTaskId }),
-                ...(message.senderThreadId === undefined
-                  ? {}
-                  : { senderThreadId: message.senderThreadId }),
-              },
-            })
-            .pipe(
-              Effect.catchTags({
-                ProviderAdapterSteerDeclinedError: (cause) =>
-                  Effect.fail(
-                    new ProviderTurnControlError({
-                      threadId: input.threadId,
-                      operation: "steer",
-                      providerTurnId: input.providerTurnId,
-                      steerDeclined: true,
-                      cause,
-                    }),
-                  ),
-              }),
-              Effect.catch((cause) =>
-                Effect.gen(function* () {
-                  if (isProviderTurnControlError(cause)) return yield* cause;
-                  const current = yield* projections.getProviderControlContext(
-                    input.threadId,
-                    input,
-                  );
-                  const status = current.providerTurn?.status;
-                  return yield* new ProviderTurnControlError({
+                : { scheduledTaskId: message.scheduledTaskId }),
+              ...(message.senderThreadId === undefined
+                ? {}
+                : { senderThreadId: message.senderThreadId }),
+            },
+          };
+          yield* loaded.session.value.steerTurn(steerInput).pipe(
+            Effect.catchTags({
+              ProviderAdapterSteerDeclinedError: (cause) =>
+                Effect.fail(
+                  new ProviderTurnControlError({
                     threadId: input.threadId,
                     operation: "steer",
                     providerTurnId: input.providerTurnId,
-                    turnCompleted: status === "completed",
+                    steerDeclined: true,
                     cause,
-                  });
-                }),
-              ),
-            );
+                  }),
+                ),
+            }),
+            Effect.catch((cause) =>
+              Effect.gen(function* () {
+                if (isProviderTurnControlError(cause)) return yield* cause;
+                const current = yield* projections.getProviderControlContext(input.threadId, input);
+                const status = current.providerTurn?.status;
+                return yield* new ProviderTurnControlError({
+                  threadId: input.threadId,
+                  operation: "steer",
+                  providerTurnId: input.providerTurnId,
+                  turnCompleted: status === "completed",
+                  cause,
+                });
+              }),
+            ),
+          );
+          if (recordAcceptance !== undefined && !awaitingAcknowledgement) {
+            yield* recordAcceptance;
+          }
         },
         (effect, input) =>
           effect.pipe(

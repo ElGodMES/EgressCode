@@ -40,7 +40,7 @@ import * as Stream from "effect/Stream";
 import * as Exit from "effect/Exit";
 import { TestClock } from "effect/testing";
 
-import type * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
+import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
 import { buildRuntimeInstructions } from "@egresscode/provider-core/server/runtimeInstructions";
 import { htmlRenderFromToolItem } from "@egresscode/shared/toolOutput";
@@ -3288,7 +3288,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       event.type === "turn_item.updated" ? [`${event.turnItem.type}:${event.turnItem.status}`] : [],
     );
 
-  it.effect.each(["delivered", "pending"] as const)(
+  it.effect.each(["delivered", "pending", "failed receipt write"] as const)(
     "reconciles a %s steer after reconnect without losing its execution",
     (delivery) =>
       Effect.gen(function* () {
@@ -3297,8 +3297,9 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           {},
           "succeeded",
           {},
-          delivery === "delivered" ? steerId : undefined,
+          delivery === "pending" ? undefined : steerId,
         );
+        const prompts: unknown[] = [];
         const { runtime, thread } = yield* resumed(
           [
             out("session.prompt", { sessionID: SESSION, id: PROMPT_ID, text: "<any>" }),
@@ -3320,7 +3321,10 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
               payload: { text: "steered" },
               delivery: "steer",
             }),
-            ...reconnect.slice(0, 2),
+            ...(delivery === "failed receipt write"
+              ? [event("session.inbox.delivered", { sessionID: SESSION, inboxID: steerId })]
+              : []),
+            ...reconnect.slice(delivery === "failed receipt write" ? 1 : 0, 2),
             ...(delivery === "pending"
               ? [out("rpc.call", "<any>"), reply("rpc.call", { output: { unreadable: true } })]
               : []),
@@ -3340,7 +3344,10 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
                 ]
               : [event("session.execution.interrupted", { sessionID: SESSION, reason: "user" })]),
           ],
-          delivery === "pending" ? { version: "2.2.5" } : undefined,
+          {
+            ...(delivery === "pending" ? { version: "2.2.5" } : {}),
+            onPrompt: (prompt) => prompts.push(prompt),
+          },
         );
         const events = yield* runtime.events.pipe(
           Stream.takeUntil((e) => e.type === "turn.terminal"),
@@ -3348,7 +3355,18 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           Effect.forkScoped,
         );
         yield* runtime.startTurn(turnInput(thread));
+        let attempts = 0;
+        let accepts = 0;
         yield* runtime.steerTurn({
+          deferAcceptance: () =>
+            Effect.gen(function* () {
+              if (++attempts === 1 && delivery === "failed receipt write")
+                return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                  driver: thread.driver,
+                  detail: "Receipt store unavailable",
+                });
+              accepts++;
+            }),
           providerThread: thread,
           providerTurnId: yield* providerTurnId,
           threadId,
@@ -3360,6 +3378,10 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           },
         });
         const collected = yield* Fiber.join(events);
+        assert.equal(attempts, delivery === "failed receipt write" ? 2 : 1);
+        assert.equal(accepts, 1);
+        assert.lengthOf(prompts, 2);
+        assert.deepInclude(prompts[1], { id: steerId, delivery: "steer" });
         assert.deepInclude(collected.at(-1), { type: "turn.terminal", status: "completed" });
         if (delivery === "pending")
           assert.isTrue(
@@ -3370,6 +3392,239 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
                 e.turnItem.text === "Steer processed",
             ),
           );
+      }),
+  );
+
+  it.effect.each(["delivery", "history", "cancelled", "ended"] as const)(
+    "resolves an ambiguous steer submission by %s without resending it",
+    (resolution) =>
+      Effect.gen(function* () {
+        const gate = makeProviderReplayGate(["resolve"]);
+        const inboxID = `msg_ec_steer_${SESSION}:message:opencode2-adapter:steer`;
+        const receipt = { sessionID: SESSION, inboxID };
+        const delivered = event("session.inbox.delivered", receipt);
+        const completed = event("session.execution.succeeded", { sessionID: SESSION });
+        const resolutionEvents = {
+          history: reconnected({}, "succeeded", {}, inboxID),
+          ended: [
+            completed,
+            out("session.inbox.cancel", receipt),
+            reply("session.inbox.cancel", null),
+          ],
+          cancelled: [event("session.inbox.cancelled", receipt), delivered, completed],
+          delivery: [delivered, delivered, completed],
+        };
+        const { runtime, thread } = yield* resumed(
+          [
+            out("session.prompt", { sessionID: SESSION, id: PROMPT_ID, text: "<any>" }),
+            promptAccepted,
+            out("session.prompt", {
+              sessionID: SESSION,
+              id: inboxID,
+              text: "steered",
+              delivery: "steer",
+            }),
+            reply("session.prompt", {
+              status: 502,
+              body: { _tag: "UnknownError", message: "lost submit response" },
+            }),
+            event("session.inbox.delivered", { ...receipt, inboxID: "msg_unrelated" }, "resolve"),
+            ...resolutionEvents[resolution],
+            out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+            promptAccepted,
+            event("session.execution.started", { sessionID: SESSION }),
+            delivered,
+            completed,
+          ],
+          { replayGate: gate },
+        );
+        const first = yield* terminals(runtime, 1);
+        yield* runtime.startTurn(turnInput(thread));
+        let accepts = 0;
+        const steer = {
+          deferAcceptance: () =>
+            Effect.sync(() => {
+              accepts++;
+            }),
+          threadId,
+          runId: turnInput(thread).runId,
+          providerThread: thread,
+          providerTurnId: yield* providerTurnId,
+          message: {
+            ...turnInput(thread).message,
+            messageId: MessageId.make("message:opencode2-adapter:steer"),
+            text: "steered",
+          },
+        };
+        yield* runtime.steerTurn(steer);
+        yield* runtime.steerTurn(steer);
+        assert.equal(accepts, 0);
+        gate.release("resolve");
+        assert.equal((yield* Fiber.join(first))[0]?.status, "completed");
+        const expectedAccepts = Number(resolution === "delivery" || resolution === "history");
+        assert.equal(accepts, expectedAccepts);
+        const next = yield* terminals(runtime, 1);
+        yield* runtime.startTurn(secondTurn(thread));
+        assert.equal((yield* Fiber.join(next))[0]?.status, "completed");
+        assert.equal(accepts, expectedAccepts);
+      }),
+  );
+
+  it.effect.each([
+    "deleted session",
+    "interrupted without delivery",
+    "interrupted with delivery",
+  ] as const)("settles a steer submission after %s", (outcome) =>
+    Effect.gen(function* () {
+      const missing = outcome === "deleted session";
+      const gate = makeProviderReplayGate(["resolve"]);
+      const inboxID = `msg_ec_steer_${SESSION}:message:opencode2-adapter:steer`;
+      const receipt = { sessionID: SESSION, inboxID };
+      let prompts = 0;
+      const { runtime, thread } = yield* resumed(
+        [
+          out("session.prompt", { sessionID: SESSION, id: PROMPT_ID, text: "<any>" }),
+          promptAccepted,
+          out("session.prompt", {
+            sessionID: SESSION,
+            id: inboxID,
+            text: "steered",
+            delivery: "steer",
+          }),
+          reply(
+            "session.prompt",
+            missing
+              ? {
+                  status: 404,
+                  body: {
+                    _tag: "SessionNotFoundError",
+                    sessionID: SESSION,
+                    message: "Session not found",
+                  },
+                }
+              : "<hang>",
+          ),
+          event("session.inbox.delivered", { ...receipt, inboxID: "msg_unrelated" }, "resolve"),
+          ...(outcome === "interrupted without delivery"
+            ? []
+            : [event("session.inbox.delivered", receipt)]),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+          event("session.model.selected", {
+            sessionID: SESSION,
+            model: { providerID: "opencode", id: "big-pickle", variant: "thinking" },
+          }),
+        ],
+        { replayGate: gate, onPrompt: () => prompts++ },
+      );
+      const events = yield* runtime.events.pipe(
+        Stream.takeUntil(
+          (e) =>
+            e.type === "provider_thread.updated" &&
+            e.providerThread.nativeMetadata?.modelSelection?.options?.[0]?.value === "thinking",
+        ),
+        Stream.filter((e) => e.type === "turn.terminal"),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      yield* runtime.startTurn(turnInput(thread));
+      let accepts = 0;
+      const steer = {
+        deferAcceptance: () =>
+          Effect.sync(() => {
+            accepts++;
+          }),
+        threadId,
+        runId: turnInput(thread).runId,
+        providerThread: thread,
+        providerTurnId: yield* providerTurnId,
+        message: {
+          ...turnInput(thread).message,
+          messageId: MessageId.make("message:opencode2-adapter:steer"),
+          text: "steered",
+        },
+      };
+      const request = yield* runtime.steerTurn(steer).pipe(Effect.forkScoped);
+      assert.isTrue(yield* Effect.promise(() => gate.waitForReached("resolve")));
+      if (missing) {
+        const failure = yield* Fiber.join(request).pipe(Effect.flip);
+        assert.equal(failure._tag, "ProviderAdapterSteerRunError");
+        assert.deepInclude(failure.cause, { _tag: "SessionNotFoundError" });
+      } else {
+        yield* Fiber.interrupt(request);
+        yield* runtime.steerTurn(steer);
+      }
+      assert.equal(accepts, 0);
+      gate.release("resolve");
+      assert.deepEqual(
+        (yield* Fiber.join(events)).map((e) => e.status),
+        ["completed"],
+      );
+      assert.equal(accepts, Number(outcome === "interrupted with delivery"));
+      assert.equal(prompts, 2);
+    }),
+  );
+
+  it.effect(
+    "settles a steer submission after success was held during the interrupted request",
+    () =>
+      Effect.gen(function* () {
+        const gate = makeProviderReplayGate(["afterInterrupt"]);
+        const steerPrompt = {
+          sessionID: SESSION,
+          id: `msg_ec_steer_${SESSION}:message:opencode2-adapter:steer`,
+          text: "steered",
+          delivery: "steer",
+        };
+        const model = { providerID: "opencode", id: "big-pickle" };
+        const prompts: unknown[] = [];
+        const { runtime, thread } = yield* resumed(
+          [
+            out("session.prompt", { sessionID: SESSION, id: PROMPT_ID, text: "<any>" }),
+            promptAccepted,
+            out("session.prompt", steerPrompt),
+            reply("session.prompt", "<hang>"),
+            event("session.execution.succeeded", { sessionID: SESSION }),
+            event("session.model.selected", {
+              sessionID: SESSION,
+              model: { ...model, variant: "thinking" },
+            }),
+            event(
+              "session.model.selected",
+              { sessionID: SESSION, model: { ...model, variant: "none" } },
+              "afterInterrupt",
+            ),
+          ],
+          { replayGate: gate, onPrompt: (prompt) => prompts.push(prompt) },
+        );
+        const watch = yield* watchNested(runtime);
+        yield* runtime.startTurn(turnInput(thread));
+        let accepts = 0;
+        const request = yield* runtime
+          .steerTurn({
+            deferAcceptance: () =>
+              Effect.sync(() => {
+                accepts++;
+              }),
+            threadId,
+            runId: turnInput(thread).runId,
+            providerThread: thread,
+            providerTurnId: yield* providerTurnId,
+            message: {
+              ...turnInput(thread).message,
+              messageId: MessageId.make("message:opencode2-adapter:steer"),
+              text: steerPrompt.text,
+            },
+          })
+          .pipe(Effect.forkScoped);
+        yield* watch.until(() => watch.rootVariant === "thinking");
+        assert.isEmpty(watch.terminals);
+        yield* Fiber.interrupt(request);
+        gate.release("afterInterrupt");
+        yield* watch.until(() => watch.rootVariant === "none");
+        assert.deepEqual(watch.terminals, ["completed"]);
+        assert.equal(accepts, 0);
+        assert.lengthOf(prompts, 2);
+        assert.deepInclude(prompts[1], steerPrompt);
       }),
   );
 
@@ -6591,7 +6846,12 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         Effect.forkScoped,
       );
       yield* runtime.startTurn(turnInput(thread));
+      let accepts = 0;
       yield* runtime.steerTurn({
+        deferAcceptance: () =>
+          Effect.sync(() => {
+            accepts++;
+          }),
         threadId,
         runId: RunId.make("run:opencode2-adapter"),
         providerThread: thread,
@@ -6617,6 +6877,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         attemptId: RunAttemptId.make("attempt:opencode2-adapter:3"),
       });
       yield* Deferred.await(thirdEnded);
+      assert.equal(accepts, 0);
     }),
   );
 

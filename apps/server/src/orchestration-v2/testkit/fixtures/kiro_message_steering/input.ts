@@ -9,7 +9,7 @@ export function kiroMessageSteeringInput(): OrchestratorFixtureInput {
     runtimeMode: "full-access",
     steps: [
       { type: "message", text: KIRO_MESSAGE_STEERING_PROMPT },
-      { type: "steer", text: MESSAGE_STEERING_STEER_PROMPT, targetRunIndex: 1 },
+      { type: "steer", teamSlot: "team2", text: MESSAGE_STEERING_STEER_PROMPT, targetRunIndex: 1 },
     ],
   };
 }

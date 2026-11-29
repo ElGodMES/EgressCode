@@ -1301,6 +1301,8 @@ it.effect(
         );
       });
 
+      const baseTree = "1".repeat(40);
+      const rawDiff = `:100644 100644 ${"2".repeat(40)} ${"0".repeat(40)} M\0logo.svg\0`;
       const diffText = [
         "diff --git a/logo.svg b/logo.svg",
         "--- a/logo.svg",
@@ -1338,14 +1340,23 @@ it.effect(
                 worktreeRoot: workspaceRoot,
                 files: ["logo.svg"],
               }),
-            execute: (gitInput) =>
-              Effect.succeed({
-                exitCode: ChildProcessSpawner.ExitCode(0),
-                stdout: gitInput.args[0] === "diff" ? diffText : "",
-                stderr: "",
+            execute: ({ args }) => {
+              let stdout: string | undefined;
+              if (args[0] === "rev-parse" && args.at(-1) === "HEAD^{tree}") {
+                stdout = `${baseTree}\n`;
+              } else if (args.includes("--raw") && args.includes(baseTree)) {
+                stdout = args.includes("--patch") ? `${rawDiff}\0${diffText}\n` : rawDiff;
+              } else if (args[0] === "ls-files" && args.includes("--others")) {
+                stdout = "";
+              }
+              return Effect.succeed({
+                exitCode: ChildProcessSpawner.ExitCode(stdout === undefined ? 1 : 0),
+                stdout: stdout ?? "",
+                stderr: stdout === undefined ? "Unexpected Git command in verifier fixture" : "",
                 stdoutTruncated: false,
                 stderrTruncated: false,
-              }),
+              });
+            },
           }),
         ),
         Layer.provide(Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, mockSpawner)),

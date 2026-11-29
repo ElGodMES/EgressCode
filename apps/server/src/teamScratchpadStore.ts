@@ -1917,7 +1917,7 @@ export const requestChecklistCapExtension = Effect.fn(
       });
       if (Option.isNone(grant))
         return yield* invalidCapRequest(
-          "'extend_cap' requires a non-blank reason and integer increments (reviews 0 to 8, fixes 0 to 6, at least one positive).",
+          "'extend_cap' requires a non-blank reason and integer increments (reviews 0 to 100, fixes 0 to 6, at least one positive).",
         );
       const meta = new Map(sidecar.meta);
       const entry = meta.get(id);

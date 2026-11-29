@@ -31,6 +31,12 @@ import * as KnownWorkspaces from "./KnownWorkspaces.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import { makeReadFileSlice } from "./WorkspaceFileSlicePreview.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
+import {
+  openWorkspacePublisher,
+  WorkspacePublisherBinary,
+  WorkspacePublisherError,
+} from "./WorkspacePublisher.ts";
+import type * as Scope from "effect/Scope";
 import { fileHeaderMimeType } from "./fileHeaderMimeType.ts";
 import { toHostDrivePath } from "./hostDrivePath.ts";
 
@@ -194,6 +200,18 @@ export class WorkspaceFileSystem extends Context.Service<
       | WorkspaceFileSystemError
       | WorkspacePaths.WorkspacePathOutsideRootError
       | KnownWorkspaces.UnknownWorkspaceError
+    >;
+    readonly prepareMissing: (input: {
+      readonly cwd: string;
+      readonly authority: NodeFSP.FileHandle;
+      readonly registeredWorktree?: boolean;
+      readonly relativePath: string;
+      readonly newText: string;
+      readonly line?: number | undefined;
+    }) => Effect.Effect<
+      { readonly publish: Effect.Effect<WorkspaceReplaceTextResult, WorkspacePublisherError> },
+      WorkspacePublisherError | KnownWorkspaces.UnknownWorkspaceError,
+      Scope.Scope
     >;
     /** Replaces a unique literal match (single- or multi-line) with EOL preservation. */
     readonly replaceText: (input: {
@@ -361,6 +379,7 @@ export const make = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   // One permit from the first read through the write. A waiter signals before it
   // parks, so a test can see contention without polling.
+  const publisherBinary = yield* WorkspacePublisherBinary;
   const mutationGate = yield* WorkspaceFileMutationGate;
   const mutationQueue = yield* WorkspaceFileMutationQueue;
   const mutationLock = yield* Ref.make<{
@@ -871,6 +890,69 @@ export const make = Effect.gen(function* () {
     return { relativePath: target.relativePath };
   }, withMutation);
 
+  const prepareMissing: WorkspaceFileSystem["Service"]["prepareMissing"] = Effect.fn(
+    "WorkspaceFileSystem.prepareMissing",
+  )(function* (input) {
+    yield* knownWorkspaces.assertContains(input.cwd);
+    const components = input.relativePath.split("/");
+    if (components.some((part) => !part || part === "." || part === ".." || /[\\:\0]/.test(part))) {
+      return yield* new WorkspacePublisherError({
+        detail: "Expected a plain workspace-relative file path.",
+      });
+    }
+    if (input.line !== undefined && input.line !== 1) {
+      return yield* new WorkspacePublisherError({
+        detail: "A missing file can only start at line 1.",
+      });
+    }
+    if (input.newText.length > WORKSPACE_REPLACE_MAX_NEW_CHARS) {
+      return yield* new WorkspacePublisherError({
+        detail: WORKSPACE_REPLACE_NEW_MAX_LENGTH_MESSAGE,
+      });
+    }
+    const contents = Buffer.from(input.newText);
+    if (contents.includes(0) || contents.toString("utf8") !== input.newText) {
+      return yield* new WorkspacePublisherError({
+        detail: "Missing-file contents must be valid Unicode text without NUL bytes.",
+      });
+    }
+    const publisher = yield* openWorkspacePublisher(
+      input.cwd,
+      input.authority,
+      input.registeredWorktree === true,
+      publisherBinary,
+    );
+    const lines =
+      input.newText === ""
+        ? []
+        : normalizeLineEndings(input.newText).replace(/\n$/, "").split("\n");
+    const result = {
+      relativePath: input.relativePath,
+      line: 1,
+      endLine: Math.max(1, lines.length),
+      removedLines: 0,
+      addedLines: lines.length,
+      before: "",
+      after: lines
+        .map((line) =>
+          line.length > REPLACE_MULTILINE_LINE_MAX_CHARS
+            ? line.slice(0, REPLACE_MULTILINE_LINE_MAX_CHARS) + "..."
+            : line,
+        )
+        .join("\n"),
+      changed: true,
+    };
+    return {
+      publish: withMutation(
+        mutationGate.pipe(
+          Effect.andThen(publisher.publishMissing(components, contents)),
+          Effect.tap(() => workspaceEntries.refresh(input.cwd, input.authority)),
+          Effect.as(result),
+        ),
+      ),
+    };
+  });
+
   const replaceText: WorkspaceFileSystem["Service"]["replaceText"] = Effect.fn(
     "WorkspaceFileSystem.replaceText",
   )(function* (input) {
@@ -1268,6 +1350,7 @@ export const make = Effect.gen(function* () {
     readFile,
     readFileSlice,
     writeFile,
+    prepareMissing,
     replaceText,
   });
 });

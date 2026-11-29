@@ -1160,14 +1160,19 @@ const make = Effect.gen(function* () {
     const defaultBranches = new Map<string, string | null>();
     // Threads may store one checkout through different symlinked spellings; compare real paths.
     // Keys are only compared, never opened, so they take pathKey's Windows case folding.
-    const canonicalPaths = new Map<string, string>();
     const canonical = Effect.fnUntraced(function* (target: string) {
       const resolved = path.resolve(target);
-      const cached = canonicalPaths.get(resolved);
-      if (cached !== undefined) return cached;
       const realPath = yield* fs.realPath(resolved).pipe(Effect.orElseSucceed(() => resolved));
-      const key = pathKey(realPath);
-      canonicalPaths.set(resolved, key);
+      return pathKey(realPath);
+    });
+    // Freeze only the initial grouping. A thread's symlinked parent can move before deletion.
+    const snapshotPaths = new Map<string, string>();
+    const snapshotKey = Effect.fnUntraced(function* (target: string) {
+      const resolved = path.resolve(target);
+      const cached = snapshotPaths.get(resolved);
+      if (cached !== undefined) return cached;
+      const key = yield* canonical(resolved);
+      snapshotPaths.set(resolved, key);
       return key;
     });
     // A cwd in a deleted folder cannot be resolved, so stored spellings are compared too.
@@ -1196,11 +1201,11 @@ const make = Effect.gen(function* () {
     });
     const liveThreads = snapshot.threads.filter((thread) => thread.worktreePath !== null);
     const liveKeys = yield* Effect.forEach(liveThreads, (thread) =>
-      canonical(thread.worktreePath!),
+      snapshotKey(thread.worktreePath!),
     );
     const groups = Map.groupBy(liveThreads, (_thread, index) => liveKeys[index]!);
     const deletedKeys = yield* Effect.forEach(deletedThreads, (thread) =>
-      canonical(thread.worktreePath!),
+      snapshotKey(thread.worktreePath!),
     );
     const deletedByPath = Map.groupBy(deletedThreads, (_thread, index) => deletedKeys[index]!);
     const candidates = [
@@ -1224,7 +1229,7 @@ const make = Effect.gen(function* () {
       const settings = resolveWorktreeCleanup(serverSettings, thread.projectId);
       if (!worktreeCleanupEnabled(settings)) continue;
       const worktreePath = path.resolve(thread.worktreePath!);
-      const worktreeKey = yield* canonical(worktreePath);
+      const worktreeKey = yield* snapshotKey(worktreePath);
       const worktreePaths = [worktreePath, worktreeKey];
       const group = groups.get(worktreeKey) ?? [];
       // No project threads have no branch; their folders sit directly in the scratch root.
@@ -1442,6 +1447,22 @@ const make = Effect.gen(function* () {
             )
           );
         });
+        const withDeletionLease = Effect.fnUntraced(function* <E, R>(
+          remove: (physicalPath: string) => Effect.Effect<void, E, R>,
+        ) {
+          // Workspace leases use realPath's exact spelling, including case on Windows.
+          const physicalPath = yield* fs.realPath(worktreePath);
+          if (pathKey(physicalPath) !== worktreeKey)
+            return keep("worktree path changed since check");
+          yield* withWorkspaceLease(
+            physicalPath,
+            Effect.gen(function* () {
+              if ((yield* fs.realPath(worktreePath)) !== physicalPath)
+                return keep("worktree path changed since check");
+              yield* remove(physicalPath);
+            }),
+          );
+        });
         if (scratch) {
           const threadIds = group.map((member) => member.id);
           const blocked =
@@ -1450,11 +1471,10 @@ const make = Effect.gen(function* () {
           if (blocked !== null) return keep(blocked);
           const inspection = yield* measureWorktree(worktreePath, "plain-folder");
           if (inspection.reason !== null) return keep(inspection.reason);
-          return yield* withWorkspaceLease(
-            worktreePath,
-            Effect.gen(function* () {
+          return yield* withDeletionLease(
+            Effect.fnUntraced(function* (physicalPath) {
               // Walked again under the lease: a repository deleted with the folder is gone for good.
-              const finalInspection = yield* measureWorktree(worktreePath, "plain-folder");
+              const finalInspection = yield* measureWorktree(physicalPath, "plain-folder");
               if (finalInspection.reason !== null) return keep(finalInspection.reason);
               // The walk takes time, so the cheap checks run last, right before removal.
               const blockedWhileMeasuring =
@@ -1462,7 +1482,7 @@ const make = Effect.gen(function* () {
                 (yield* blockedSinceCheck());
               if (blockedWhileMeasuring !== null) return keep(blockedWhileMeasuring);
               if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
-              yield* fs.remove(worktreePath, { recursive: true });
+              yield* fs.remove(physicalPath, { recursive: true });
               entries.push({
                 ...entry,
                 outcome: "removed",
@@ -1601,37 +1621,36 @@ const make = Effect.gen(function* () {
         const inspection = yield* measureWorktree(worktreePath, true);
         if (inspection.reason !== null) return keep(inspection.reason);
         const bytes = inspection.bytes;
-        yield* withWorkspaceLease(
-          worktreePath,
-          Effect.gen(function* () {
+        yield* withDeletionLease(
+          Effect.fnUntraced(function* (physicalPath) {
             const pathReason = yield* worktreePathReason(worktreePath);
             if (pathReason !== null) return keep(pathReason);
             const blockedWhileMeasuring = yield* blockedSinceCheck();
             if (blockedWhileMeasuring !== null) return keep(blockedWhileMeasuring);
-            if (yield* branchChanged(worktreePath, thread.branch))
+            if (yield* branchChanged(physicalPath, thread.branch))
               return keep("repository or branch changed since check");
             if (
-              (yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" })).commitSha !==
+              (yield* git.resolveCommit({ cwd: physicalPath, revision: "HEAD" })).commitSha !==
               head.commitSha
             )
               return keep("commit changed since check");
-            const finalChanges = yield* localChangesReason(worktreePath, settings);
+            const finalChanges = yield* localChangesReason(physicalPath, settings);
             if (finalChanges !== null) return keep(finalChanges);
             if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
-            const submodules = yield* submoduleRemoval(worktreePath, settings);
+            const submodules = yield* submoduleRemoval(physicalPath, settings);
             if (submodules.reason !== null) return keep(submodules.reason);
             if (submodules.force) {
-              const changes = yield* localChangesReason(worktreePath, settings);
+              const changes = yield* localChangesReason(physicalPath, settings);
               if (changes !== null) return keep(changes);
             }
-            const repository = yield* worktreeRepository(worktreePath);
+            const repository = yield* worktreeRepository(physicalPath);
             // Forced removal already discards local files; do not widen its final-check window.
             if (settings.worktreeKeepWhen === "tracked-changes" && !submodules.force)
-              yield* cleanupGit(worktreePath, ["clean", "-ffdx"], "git clean");
+              yield* cleanupGit(physicalPath, ["clean", "-ffdx"], "git clean");
             yield* removeLinkedWorktree({
               operation: "StorageCleanup.cleanupGit",
               cwd: repository,
-              worktreePath,
+              worktreePath: physicalPath,
               // Git requires force for submodules; recursive checks above cannot make removal atomic.
               force: submodules.force,
               execute: git.execute,

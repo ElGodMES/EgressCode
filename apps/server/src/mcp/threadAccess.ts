@@ -11,6 +11,7 @@ import {
   type ProviderInteractionMode,
   type RuntimeMode,
   ThreadId,
+  type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
 } from "@egresscode/contracts";
 import {
@@ -26,6 +27,7 @@ import type { OrchestratorV2Error } from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import {
   delegatedRoleFromPrompt,
+  delegatedRoleEvidence,
   isIndependentReviewerRole,
   isLeafInspectorPrompt,
   resolveInteractionMode,
@@ -286,6 +288,7 @@ export const assertVerificationAccess = Effect.fn("mcp.assertVerificationAccess"
             >;
             readonly subagents: ReadonlyArray<{
               readonly childThreadId: ThreadId | null;
+              readonly assignedRole?: OrchestrationV2Subagent["assignedRole"];
               readonly prompt: string;
             }>;
           }
@@ -295,11 +298,14 @@ export const assertVerificationAccess = Effect.fn("mcp.assertVerificationAccess"
       if (parentRecord === undefined) break;
       const matchedTask = parentRecord.subagents.find((task) => task.childThreadId === currentId);
       if (matchedTask !== undefined) {
-        const delegatedRole = delegatedRoleFromPrompt(matchedTask.prompt);
-        if (delegatedRole === "inspector" || isLeafInspectorPrompt(matchedTask.prompt)) {
+        const evidence = delegatedRoleEvidence(matchedTask, current.title);
+        if (
+          evidence.role === "inspector" ||
+          (evidence.prompt !== undefined && isLeafInspectorPrompt(evidence.prompt))
+        ) {
           return yield* new OrchestratorMcpFailure({ code: "capability_denied", message });
         }
-        if (isIndependentReviewerRole(delegatedRole, matchedTask.prompt, current.title)) {
+        if (isIndependentReviewerRole(evidence.role, evidence.prompt, evidence.title)) {
           isIndependentReviewer = true;
         }
       }

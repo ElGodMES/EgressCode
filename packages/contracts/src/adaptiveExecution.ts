@@ -43,11 +43,13 @@ export const DEFAULT_CAPABILITY_ACTIVATION_POLICY: CapabilityActivationPolicy = 
 export const ReservationConflictMode = Schema.Literals(["warn", "enforce"]);
 export type ReservationConflictMode = typeof ReservationConflictMode.Type;
 
+export const MAX_ADAPTIVE_REVIEW_ROUNDS = 100;
+
 export const AdaptiveOrchestrationPolicy = Schema.Struct({
   maxParallelAgents: PositiveInt.check(Schema.isLessThanOrEqualTo(16)).pipe(
     Schema.withDecodingDefault(Effect.succeed(4)),
   ),
-  maxReviewRounds: NonNegativeInt.check(Schema.isLessThanOrEqualTo(10)).pipe(
+  maxReviewRounds: NonNegativeInt.check(Schema.isLessThanOrEqualTo(MAX_ADAPTIVE_REVIEW_ROUNDS)).pipe(
     Schema.withDecodingDefault(Effect.succeed(2)),
   ),
   escalationRiskThreshold: UnitInterval.pipe(Schema.withDecodingDefault(Effect.succeed(0.7))),

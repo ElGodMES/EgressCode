@@ -5,6 +5,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   EnvironmentId,
   type OrchestrationV2Run,
+  type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
   type SourceControlCloneRepositoryInput,
   ProjectId,
@@ -39,7 +40,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as RemoteDelegation from "./RemoteDelegation.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
-import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
+import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerLinkRequests from "./PeerLinkRequests.ts";
@@ -93,12 +94,23 @@ const boxThreads = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) => {
     threadId === boxThread ? linked : Effect.succeed(threadId === usersThread ? users : null);
   const projectionOf = (threadId: ThreadId) =>
     shellOf(threadId).pipe(
-      Effect.map((thread) => ({ thread, runs: [run("running")], runtimeRequests: [] }) as never),
+      Effect.map(
+        (thread) =>
+          ({
+            thread,
+            runs: threadId === boxThread ? [run("running")] : [],
+            runtimeRequests: [],
+            providerTurns: [],
+          }) as never,
+      ),
     );
   return Layer.mock(ThreadManagement.ThreadManagementService)({
     getThreadShell: shellOf,
     getProjectThreadRecords: (input) => projectionOf(input.threadId),
     getThreadRecords: (threadId) => projectionOf(threadId),
+    getRunCount: () => Effect.succeed(0),
+    getTimelinePage: () =>
+      Effect.succeed({ totalItems: 0, items: [], hasMore: false, hasEarlier: false }),
     listProjectThreads: () => linked.pipe(Effect.map((shell) => [shell] as never)),
     getShellSnapshot: () => linked.pipe(Effect.map((shell) => ({ threads: [shell] }) as never)),
     sendToThread: (input) =>
@@ -229,7 +241,24 @@ const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) =>
       Layer.provide(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
       Layer.provide(NodeCrypto.layer),
       Layer.provide(boxThreads(seen, linkSession)),
-      Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+      Layer.provide(
+        Layer.mock(ThreadSearch.ThreadSearch)({
+          searchThreads: ({ query }) =>
+            Effect.succeed({
+              matches:
+                query === usersThread
+                  ? [
+                      {
+                        threadId: usersThread,
+                        projectId: boxProject,
+                        title: usersThread,
+                        source: "title",
+                      },
+                    ]
+                  : [],
+            }),
+        }),
+      ),
       Layer.provide(boxLaunches(seen)),
       Layer.provide(
         Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/projects" }),
@@ -276,6 +305,31 @@ const mcpClient = McpSchema.McpServerClient.of({
  */
 const makeLaptop = Effect.gen(function* () {
   const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
+  const lineageRecords = yield* Ref.make(
+    new Map<
+      ThreadId,
+      {
+        readonly thread: OrchestrationV2ThreadShell;
+        readonly subagents: readonly OrchestrationV2Subagent[];
+      }
+    >(),
+  );
+  const shellOf = (threadId: ThreadId) =>
+    Ref.get(lineageRecords).pipe(
+      Effect.map((records) => {
+        const override = records.get(threadId)?.thread;
+        if (override !== undefined) return override;
+        if (threadId === ThreadId.make("thread:laptop-from-desk")) {
+          return {
+            ...liveThreadShell(threadId),
+            linkOrigin: { sessionId: "session:desk", label: "Egress Code · Desk" },
+          };
+        }
+        return liveThreadShell(threadId, {
+          interactionMode: threadId === ThreadId.make("thread:laptop-plan") ? "plan" : "default",
+        });
+      }),
+    );
   const layerHere = Layer.mergeAll(
     McpHttpServer.layerOrchestratorToolkit,
     McpHttpServer.layerProjectRegistration,
@@ -301,38 +355,16 @@ const makeLaptop = Effect.gen(function* () {
     Layer.provide(NodeCrypto.layer),
     Layer.provideMerge(
       Layer.mock(ThreadManagement.ThreadManagementService)({
-        getThreadShell: (threadId) =>
-          Effect.succeed(
-            threadId === ThreadId.make("thread:laptop-from-desk")
-              ? {
-                  ...liveThreadShell(threadId, { runtimeMode: "full-access" }),
-                  // Work another environment's link started on this laptop.
-                  linkOrigin: { sessionId: "session:desk", label: "Egress Code · Desk" },
-                }
-              : liveThreadShell(
-                  threadId,
-                  threadId === ThreadId.make("thread:laptop-plan")
-                    ? { runtimeMode: "full-access", interactionMode: "plan" }
-                    : { runtimeMode: "full-access" },
-                ),
-          ),
+        getThreadShell: shellOf,
         getThreadRecords: (threadId) =>
-          Effect.succeed({
-            thread:
-              threadId === ThreadId.make("thread:laptop-from-desk")
-                ? {
-                    ...liveThreadShell(threadId, { runtimeMode: "full-access" }),
-                    linkOrigin: { sessionId: "session:desk", label: "Egress Code · Desk" },
-                  }
-                : liveThreadShell(
-                    threadId,
-                    threadId === ThreadId.make("thread:laptop-plan")
-                      ? { runtimeMode: "full-access", interactionMode: "plan" }
-                      : { runtimeMode: "full-access" },
-                  ),
-            subagents: [],
-            messages: [],
-          } as never),
+          Effect.gen(function* () {
+            const shell = yield* shellOf(threadId);
+            const records = yield* Ref.get(lineageRecords);
+            return {
+              ...idleThreadProjection(shell),
+              subagents: records.get(threadId)?.subagents ?? [],
+            };
+          }),
         getProjectThreadRecords: ({ threadId }) =>
           Effect.succeed({
             thread: liveThreadShell(threadId, { runtimeMode: "full-access" }),
@@ -389,7 +421,7 @@ const makeLaptop = Effect.gen(function* () {
         ),
         Effect.provideService(McpSchema.McpServerClient, mcpClient),
       );
-  return { links: Context.get(linking, PeerLinks.PeerLinks), call };
+  return { links: Context.get(linking, PeerLinks.PeerLinks), call, lineageRecords };
 });
 
 const failureOf = (result: McpSchema.CallToolResult) => {
@@ -666,6 +698,126 @@ it.effect("runs any tool that takes a linked environment there", () =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.effect.each(["reviewer", "indeterminate", "inspector"] as const)(
+  "checks current origin lineage before linked thread reads or searches (%s)",
+  (role) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const seen = yield* Ref.make<Seen>(nothingSeen);
+        const linkSession = yield* Ref.make("");
+        const b = yield* serveBox(seen, linkSession);
+        const a = yield* makeLaptop;
+        yield* linkTo(a.links, b, "read-only");
+        const [session] = yield* b.linkedSessions;
+        yield* Ref.set(linkSession, session!.sessionId);
+        yield* Ref.set(b.bearers, []);
+
+        // A local call warms the session's role cache before the linked calls.
+        expect(
+          (yield* a.call(usersThread, "ec_thread_configure", {})).structuredContent,
+        ).toMatchObject({ threadId: usersThread });
+
+        // Thread IDs are local to an environment. The same ID on the box is not a self-read.
+        const read = a.call(usersThread, "ec_thread_read", {
+          environmentId: box.environmentId,
+          threadId: usersThread,
+        });
+        const search = a.call(usersThread, "ec_thread_search", {
+          environmentId: box.environmentId,
+          query: usersThread,
+        });
+        expect((yield* read).structuredContent).toMatchObject({
+          thread: { threadId: usersThread, projectId: boxProject },
+        });
+        expect((yield* search).structuredContent).toMatchObject({
+          currentThreadId: null,
+          matches: [{ threadId: usersThread, projectId: boxProject }],
+        });
+        expect(yield* Ref.get(b.bearers)).not.toHaveLength(0);
+
+        // Keep the caller's session, but replace its authoritative lineage.
+        const parent = ThreadId.make("thread:laptop-parent");
+        const root = ThreadId.make("thread:laptop-root");
+        const childShell = (id: ThreadId, parentThreadId: ThreadId) => ({
+          ...liveThreadShell(id),
+          lineage: {
+            rootThreadId: root,
+            parentThreadId,
+            relationshipToParent: "subagent" as const,
+          },
+        });
+        yield* Ref.set(
+          a.lineageRecords,
+          new Map([
+            [usersThread, { thread: childShell(usersThread, parent), subagents: [] }],
+            [
+              parent,
+              {
+                thread: childShell(parent, root),
+                subagents: [
+                  {
+                    childThreadId: usersThread,
+                    assignedRole: "implementation",
+                  } as OrchestrationV2Subagent,
+                ],
+              },
+            ],
+            [
+              root,
+              {
+                thread: liveThreadShell(root),
+                subagents:
+                  role === "indeterminate"
+                    ? []
+                    : [{ childThreadId: parent, assignedRole: role } as OrchestrationV2Subagent],
+              },
+            ],
+          ]),
+        );
+
+        yield* Ref.set(b.bearers, []);
+        const denialMessage = {
+          reviewer: "Independent Reviewer",
+          indeterminate: "Unable to verify",
+          inspector: "delegated inspector role",
+        }[role];
+        const denial = {
+          code: "capability_denied",
+          message: expect.stringContaining(denialMessage),
+        };
+        expect({
+          read: failureOf(yield* read),
+          search: failureOf(yield* search),
+          bearerCount: (yield* Ref.get(b.bearers)).length,
+        }).toMatchObject({ read: denial, search: denial, bearerCount: 0 });
+
+        // The same delegated caller can use both tools once its lineage allows it.
+        yield* Ref.update(a.lineageRecords, (records) =>
+          new Map(records).set(root, {
+            thread: liveThreadShell(root),
+            subagents: [
+              { childThreadId: parent, assignedRole: "implementation" } as OrchestrationV2Subagent,
+            ],
+          }),
+        );
+        expect((yield* read).isError).toBe(false);
+        expect((yield* search).isError).toBe(false);
+        expect(yield* Ref.get(b.bearers)).toHaveLength(2);
+
+        // With origin access allowed, the destination still enforces its grant.
+        yield* Ref.set(b.bearers, []);
+        yield* b.auth.revokeSession(session!.sessionId);
+        const callAfterRevocation = role === "reviewer" ? read : search;
+        const revoked = yield* callAfterRevocation;
+        expect(failureOf(revoked)).toMatchObject({
+          code: "capability_denied",
+          message: expect.stringContaining("revoked there"),
+        });
+        expect(yield* Ref.get(b.bearers)).not.toHaveLength(0);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.effect("refuses what a linked environment cannot take before anything leaves", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -692,6 +844,7 @@ it.effect("refuses what a linked environment cannot take before anything leaves"
         ["ec_project_list", { environmentId: box.environmentId }],
         ["ec_thread_list", { environmentId: box.environmentId, projectId: boxProject }],
         ["ec_thread_read", { environmentId: box.environmentId, threadId: boxThread }],
+        ["ec_thread_search", { environmentId: box.environmentId, query: usersThread }],
         ["ec_thread_wait", { environmentId: box.environmentId, threadId: boxThread }],
         [
           "ec_thread_send",
@@ -721,6 +874,7 @@ it.effect("refuses what a linked environment cannot take before anything leaves"
       // box would see the laptop, not the desk, so its fence could not hold.
       for (const [name, args] of [
         ["ec_thread_read", { environmentId: box.environmentId, threadId: boxThread }],
+        ["ec_thread_search", { environmentId: box.environmentId, query: usersThread }],
         [
           "ec_thread_send",
           { environmentId: box.environmentId, threadId: boxThread, message: "From the desk." },

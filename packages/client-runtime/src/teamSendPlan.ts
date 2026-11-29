@@ -15,6 +15,7 @@ import {
   type AdaptiveOrchestrationPolicy,
   type AgentRole,
   type AgentRoleAssignments,
+  type AgentTeamSlot,
   type CapabilityActivationPolicy,
   type ExecutionMode,
   type IdleCompactionMode,
@@ -38,6 +39,7 @@ import {
   type UsageSaverSettings,
 } from "@egresscode/contracts";
 import {
+  resolveAgentTeamAssignments,
   formatAgentTeamLeadPrompt,
   isAgentTeamThread,
   resolveTeamSelectionsFromRoleAssignments,
@@ -295,6 +297,7 @@ export function resolveDefaultInspectorSelection(
 }
 
 export interface TeamSendOverride {
+  readonly teamSlot?: AgentTeamSlot | null;
   readonly sendToTeam: boolean;
   readonly sendWithoutTeam: boolean;
 }
@@ -304,11 +307,46 @@ export const DEFAULT_TEAM_SEND_OVERRIDE: TeamSendOverride = {
   sendWithoutTeam: false,
 };
 
+export function lastStartedTeamSlot(
+  projection:
+    | {
+        readonly runs: ReadonlyArray<{
+          readonly userMessageId: string;
+          readonly startedAt: unknown;
+          readonly status: string;
+        }>;
+        readonly messages: ReadonlyArray<{
+          readonly id: string;
+          readonly teamSlot?: AgentTeamSlot | null | undefined;
+          readonly acceptedTeamSteer?: { readonly slot: AgentTeamSlot | null } | undefined;
+        }>;
+      }
+    | null
+    | undefined,
+): AgentTeamSlot | null | undefined {
+  const run = projection?.runs.findLast(
+    (run) => run.startedAt !== null && run.status !== "rolled_back" && run.status !== "queued",
+  );
+  if (!run) return undefined;
+  const opening = projection?.messages.find((message) => message.id === run.userMessageId);
+  return opening?.acceptedTeamSteer ? opening.acceptedTeamSteer.slot : opening?.teamSlot;
+}
+
 export function readTeamSendOverride(
   overridesByRouteKey: Readonly<Record<string, TeamSendOverride>> | undefined,
   routeKey: string,
+  previousSlot?: AgentTeamSlot | null,
 ): TeamSendOverride {
-  return overridesByRouteKey?.[routeKey] ?? DEFAULT_TEAM_SEND_OVERRIDE;
+  return (
+    overridesByRouteKey?.[routeKey] ??
+    (previousSlot === undefined
+      ? DEFAULT_TEAM_SEND_OVERRIDE
+      : {
+          teamSlot: previousSlot,
+          sendToTeam: previousSlot !== null,
+          sendWithoutTeam: previousSlot === null,
+        })
+  );
 }
 
 export function applyTeamSendOverridePatch(
@@ -317,17 +355,20 @@ export function applyTeamSendOverridePatch(
   patch: Partial<TeamSendOverride>,
 ): Readonly<Record<string, TeamSendOverride>> {
   const previous = readTeamSendOverride(overridesByRouteKey, routeKey);
+  const slot = patch.teamSlot === undefined ? previous.teamSlot : patch.teamSlot;
   const next: TeamSendOverride = {
+    ...(slot === undefined ? {} : { teamSlot: slot }),
     sendToTeam: patch.sendToTeam ?? previous.sendToTeam,
     sendWithoutTeam: patch.sendWithoutTeam ?? previous.sendWithoutTeam,
   };
   if (
+    next.teamSlot === previous.teamSlot &&
     next.sendToTeam === previous.sendToTeam &&
     next.sendWithoutTeam === previous.sendWithoutTeam
   ) {
     return overridesByRouteKey;
   }
-  if (!next.sendToTeam && !next.sendWithoutTeam) {
+  if (next.teamSlot === undefined && !next.sendToTeam && !next.sendWithoutTeam) {
     if (!(routeKey in overridesByRouteKey)) {
       return overridesByRouteKey;
     }
@@ -379,6 +420,8 @@ export function resolveAvailableAgentRoles(
 }
 
 export function resolveRouteTeamPendingHandoffSelection(input: {
+  readonly previousSlot?: AgentTeamSlot | null | undefined;
+  readonly roles?: readonly AgentRole[];
   readonly overridesByRouteKey: Readonly<Record<string, TeamSendOverride>> | undefined;
   readonly routeKey: string;
   readonly selectedModelSelection: ModelSelection | null | undefined;
@@ -387,13 +430,28 @@ export function resolveRouteTeamPendingHandoffSelection(input: {
   readonly roleAssignments: AgentRoleAssignments | undefined;
   readonly providerInstanceEntries: ReadonlyArray<TeamSendProviderEntry>;
 }): ModelSelection | null {
-  const override = readTeamSendOverride(input.overridesByRouteKey, input.routeKey);
+  const override = readTeamSendOverride(
+    input.overridesByRouteKey,
+    input.routeKey,
+    input.previousSlot,
+  );
+  const assignments =
+    override.teamSlot == null
+      ? input.roleAssignments
+      : resolveAgentTeamAssignments(override.teamSlot, input.roles ?? [], input.roleAssignments);
+  const selections = resolveTeamSelectionsFromRoleAssignments(assignments);
   const canOptInTeamSend =
-    (override.sendToTeam &&
-      resolveTeamSelectionsFromRoleAssignments(input.roleAssignments).length >= 2) ||
-    ((input.multipleModelSelections?.length ?? 0) >= 2 &&
-      input.roleAssignments?.orchestrator !== undefined);
-  const orchestratorSelection = input.roleAssignments?.orchestrator;
+    override.teamSlot != null
+      ? agentTeamSendBlockReason({
+          strictRoster: true,
+          selections,
+          roleAssignments: assignments,
+          providerInstanceEntries: input.providerInstanceEntries,
+        }) === null
+      : (override.sendToTeam && selections.length >= 2) ||
+        ((input.multipleModelSelections?.length ?? 0) >= 2 &&
+          assignments?.orchestrator !== undefined);
+  const orchestratorSelection = assignments?.orchestrator;
   const orchestratorProviderEntry = orchestratorSelection
     ? input.providerInstanceEntries.find(
         (entry) => entry.instanceId === orchestratorSelection.instanceId,
@@ -407,7 +465,7 @@ export function resolveRouteTeamPendingHandoffSelection(input: {
     isExistingTeam: input.isExistingTeam,
     sendToTeam: canOptInTeamSend,
     sendWithoutTeam: override.sendWithoutTeam,
-    roleAssignments: input.roleAssignments,
+    roleAssignments: assignments,
     orchestratorAvailable,
   });
 }
@@ -420,6 +478,7 @@ export function buildAgentTeamSendPlan(input: {
   readonly roles?:
     | ReadonlyArray<{ readonly id: string; readonly label: string; readonly prompt?: string }>
     | undefined;
+  readonly strictRoster?: boolean;
   readonly isFollowUp?: boolean;
   /** The model in the composer, used when the assigned lead is unavailable. */
   readonly composerSelection?: ModelSelection | null | undefined;
@@ -447,6 +506,7 @@ export function buildAgentTeamSendPlan(input: {
   };
   const effectiveRoleAssignments = new Map(input.roleAssignments);
   if (
+    !input.strictRoster &&
     !effectiveRoleAssignments.has("inspector") &&
     normalizedRoles.some((role) => role.id === "inspector")
   ) {
@@ -492,10 +552,12 @@ export function buildAgentTeamSendPlan(input: {
 export type AgentTeamSendBlockReason =
   | "no-orchestrator"
   | "too-few-models"
+  | "teammates-unavailable"
   | "orchestrator-unavailable";
 
 export const AGENT_TEAM_SEND_BLOCK_MESSAGES: Record<AgentTeamSendBlockReason, string> = {
   "no-orchestrator": "Assign an Orchestrator role to send to the team.",
+  "teammates-unavailable": "No teammates available.",
   "too-few-models": "A team needs at least 2 models.",
   "orchestrator-unavailable": "Orchestrator model unavailable.",
 };
@@ -505,13 +567,14 @@ export const AGENT_TEAM_SEND_BLOCK_MESSAGES: Record<AgentTeamSendBlockReason, st
  * makes before it returns null. Null when nothing blocks it.
  */
 export function agentTeamSendBlockReason(input: {
+  readonly strictRoster?: boolean;
   readonly selections: ReadonlyArray<ModelSelection>;
   readonly roleAssignments: AgentRoleAssignments | undefined;
   readonly providerInstanceEntries: ReadonlyArray<TeamSendProviderEntry>;
 }): AgentTeamSendBlockReason | null {
   const orchestratorAssignment = input.roleAssignments?.orchestrator;
   if (!orchestratorAssignment) return "no-orchestrator";
-  if (input.selections.length < 2) return "too-few-models";
+  if (!input.strictRoster && input.selections.length < 2) return "too-few-models";
   const leadBase =
     input.selections.find(
       (selection) =>
@@ -529,6 +592,18 @@ export function agentTeamSendBlockReason(input: {
   ) {
     return "orchestrator-unavailable";
   }
+  if (
+    input.strictRoster &&
+    !Object.entries(input.roleAssignments ?? {}).some(
+      ([role, selection]) =>
+        role !== "orchestrator" &&
+        providerCanLead(
+          input.providerInstanceEntries.find((entry) => entry.instanceId === selection.instanceId),
+          selection.model,
+        ),
+    )
+  )
+    return "teammates-unavailable";
   return null;
 }
 
@@ -1059,6 +1134,8 @@ function deriveRecommendedSpecialistRoles(
 }
 
 export interface AdaptiveSendPlanInput {
+  readonly teamSlot?: AgentTeamSlot | null | undefined;
+  readonly isTeammateAvailable?: (selection: ModelSelection) => boolean;
   readonly adaptiveSettings?: AdaptiveExecutionSettingsPatch | null | undefined;
   readonly routeOverride?: AdaptiveExecutionSettingsPatch | null | undefined;
   readonly configuredIdleCompaction?: IdleCompactionMode | undefined;
@@ -1071,9 +1148,7 @@ export interface AdaptiveSendPlanInput {
   readonly sendWithoutTeam?: boolean | undefined;
   readonly multipleModelSelections?: ReadonlyArray<ModelSelection> | null | undefined;
   readonly roleAssignments?: AgentRoleAssignments | undefined;
-  readonly roles?:
-    | ReadonlyArray<{ readonly id: string; readonly label: string; readonly prompt?: string }>
-    | undefined;
+  readonly roles?: ReadonlyArray<AgentRole> | undefined;
   readonly providerInstanceEntries: ReadonlyArray<TeamSendProviderEntry>;
   readonly composerSelection?: ModelSelection | null | undefined;
   readonly signals?: Partial<TaskSignalProfile> | undefined;
@@ -1129,27 +1204,44 @@ export function resolveAdaptiveExecutionSendPlan(
     overrides: input.signals,
   });
 
-  const roleSelections = resolveTeamSelectionsFromRoleAssignments(input.roleAssignments);
+  const selectedAssignments =
+    input.teamSlot == null
+      ? input.roleAssignments
+      : resolveAgentTeamAssignments(input.teamSlot, input.roles ?? [], input.roleAssignments);
+  const { isTeammateAvailable } = input;
+  const roleAssignments =
+    input.teamSlot != null && isTeammateAvailable
+      ? Object.fromEntries(
+          Object.entries(selectedAssignments ?? {}).filter(
+            ([role, selection]) => role === "orchestrator" || isTeammateAvailable(selection),
+          ),
+        )
+      : selectedAssignments;
+  const roleSelections = resolveTeamSelectionsFromRoleAssignments(roleAssignments);
   const candidateTeamSelections =
-    roleSelections.length > 0 ? roleSelections : (input.multipleModelSelections ?? []);
+    input.teamSlot != null || roleSelections.length > 0
+      ? roleSelections
+      : (input.multipleModelSelections ?? []);
   const teamBlockReason = agentTeamSendBlockReason({
     selections: candidateTeamSelections,
-    roleAssignments: input.roleAssignments,
+    strictRoster: input.teamSlot != null,
+    roleAssignments: roleAssignments,
     providerInstanceEntries: input.providerInstanceEntries,
   });
   const teamReady = teamBlockReason === null;
 
-  const requestedMode: ExecutionMode = input.sendWithoutTeam
-    ? "native"
-    : input.sendToTeam && !input.isExistingTeam
-      ? "team"
-      : effectiveSettings.executionMode;
+  const requestedMode: ExecutionMode =
+    input.teamSlot === null || input.sendWithoutTeam
+      ? "native"
+      : input.teamSlot != null || (input.sendToTeam && !input.isExistingTeam)
+        ? "team"
+        : effectiveSettings.executionMode;
 
   const scratchpadEnabled = capabilities.scratchpadPolicy === "enabled";
   const checklistEnabled = capabilities.checklistPolicy === "enabled";
   const scratchpadDisabled = capabilities.scratchpadPolicy === "disabled";
   const checklistDisabled = capabilities.checklistPolicy === "disabled";
-  const teamDisabled = capabilities.teamPolicy === "disabled";
+  const teamDisabled = input.teamSlot === undefined && capabilities.teamPolicy === "disabled";
   const teamForced = capabilities.teamPolicy === "enabled";
 
   const reasonCodes: string[] = [];
@@ -1289,18 +1381,19 @@ export function resolveAdaptiveExecutionSendPlan(
   }
 
   const teamPlan =
-    enableTeam && candidateTeamSelections.length > 0
+    enableTeam && candidateTeamSelections.length > 0 && (input.teamSlot == null || teamReady)
       ? buildAgentTeamSendPlan({
           selections: candidateTeamSelections,
           providerInstanceEntries: input.providerInstanceEntries,
           messageText: input.messageText,
           roleAssignments:
-            input.roleAssignments && Object.keys(input.roleAssignments).length > 0
-              ? new Map(Object.entries(input.roleAssignments))
+            roleAssignments && Object.keys(roleAssignments).length > 0
+              ? new Map(Object.entries(roleAssignments))
               : undefined,
           roles: input.roles,
           isFollowUp: input.isExistingTeam,
-          composerSelection: input.composerSelection,
+          strictRoster: input.teamSlot != null,
+          composerSelection: input.teamSlot != null ? null : input.composerSelection,
         })
       : null;
 
@@ -1308,7 +1401,7 @@ export function resolveAdaptiveExecutionSendPlan(
   const recommendedRoles = deriveRecommendedSpecialistRoles(
     signals,
     resolvedMode,
-    input.roleAssignments,
+    roleAssignments,
     usageSaverProfile.requireIndependentVerification,
   );
 
@@ -1321,6 +1414,7 @@ export function resolveAdaptiveExecutionSendPlan(
   });
 
   const isDefaultRestingState =
+    input.teamSlot === undefined &&
     effectiveSettings.executionMode === "auto" &&
     usageSaver.mode === "balanced" &&
     capabilities.scratchpadPolicy === "auto" &&
@@ -1349,6 +1443,34 @@ export function resolveAdaptiveExecutionSendPlan(
     teamSelections: candidateTeamSelections,
     signals,
     isDefaultRestingState,
+  };
+}
+
+/** Resolves the actual send, including older clients' multi-model and existing-team intent. */
+export function resolveComposerTeamSendPlan(input: AdaptiveSendPlanInput): AdaptiveSendPlanPreview {
+  const preview = resolveAdaptiveExecutionSendPlan(input);
+  if (input.teamSlot !== undefined) return preview;
+  const settings = resolveEffectiveAdaptiveExecutionSettings(
+    input.adaptiveSettings,
+    input.routeOverride,
+  );
+  const disabled =
+    settings.capabilities.teamPolicy === "disabled" ||
+    preview.requestedMode === "native" ||
+    preview.requestedMode === "augmented" ||
+    (preview.requestedMode === "manual" && settings.capabilities.teamPolicy !== "enabled");
+  if (disabled) return { ...preview, teamPlan: null, teamBlockReason: null };
+  const legacy = resolveAgentTeamSend({
+    ...input,
+    sendToTeam: input.sendToTeam ?? preview.requestedMode === "team",
+    sendWithoutTeam: input.sendWithoutTeam ?? false,
+    roleAssignments: input.roleAssignments,
+    multipleModelSelections: input.multipleModelSelections ?? null,
+  });
+  return {
+    ...preview,
+    teamPlan: legacy.kind === "team" ? legacy.plan : preview.teamPlan,
+    teamBlockReason: legacy.kind === "blocked" ? legacy.reason : null,
   };
 }
 

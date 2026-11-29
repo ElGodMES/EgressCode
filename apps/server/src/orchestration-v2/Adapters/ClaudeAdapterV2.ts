@@ -5306,6 +5306,7 @@ interface ActiveClaudeTurnContext {
       readonly messageId: MessageId;
       readonly text: string;
       readonly liveQuery: ClaudeLiveQueryContext;
+      readonly accept?: ProviderAdapter.ProviderSteerAcceptance;
       readonly pdfReservation: Effect.Success<ReturnType<typeof reserveClaudePdfBudget>>;
     }
   >;
@@ -9463,6 +9464,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             context.pendingSteers.delete(uuid);
             // Claude now answers this steer, and that answer's result ends the turn.
             absorbHeldResult(context);
+            if (steer.accept !== undefined) {
+              yield* steer.accept.pipe(
+                Effect.mapError((cause) => queryRunnerError(cause, "acceptSteer")),
+              );
+            }
             yield* emitSteerStatus(context, steer.messageId, "completed");
           }
           // Claude removed the steer before reading it. Its item stays pending, so the orchestrator
@@ -14142,6 +14148,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             const messageId = turnInput.message.messageId;
             currentTurn.steerUuids.add(steerUuid);
             currentTurn.pendingSteers.set(steerUuid, {
+              ...(turnInput.deferAcceptance === undefined
+                ? {}
+                : { accept: turnInput.deferAcceptance() }),
               messageId,
               text: turnInput.message.text,
               liveQuery: existing,

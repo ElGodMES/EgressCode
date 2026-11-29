@@ -410,6 +410,7 @@ import {
   draftFanoutSelectionsAtom,
   draftSendState,
   isAgentTeamThread,
+  lastStartedTeamSlot,
   readTeamSendOverride,
   resolveRouteTeamPendingHandoffSelection,
   type TeamSendOverride,
@@ -2586,7 +2587,12 @@ export default function ChatView(props: ChatViewProps) {
       );
     },
   );
-  const teamSendOverride = readTeamSendOverride(teamSendOverridesByThreadKey, routeThreadKey);
+  const previousSlot = lastStartedTeamSlot(serverProjection);
+  const teamSendOverride = readTeamSendOverride(
+    teamSendOverridesByThreadKey,
+    routeThreadKey,
+    previousSlot,
+  );
   const teamSelectionsForThread = useAtomValue(teamThreadSelectionsAtom(routeThreadKey));
   const isExistingTeamThread =
     isServerThread &&
@@ -2598,6 +2604,8 @@ export default function ChatView(props: ChatViewProps) {
     (composerModelSelectionApplies ? composerSelectedModelSelection : null) ??
     activeThread?.modelSelection;
   const pendingHandoffSelection = resolveRouteTeamPendingHandoffSelection({
+    previousSlot,
+    roles: effectiveAgentRoles,
     overridesByRouteKey: teamSendOverridesByThreadKey,
     routeKey: routeThreadKey,
     selectedModelSelection: basePendingHandoffSelection,

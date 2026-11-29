@@ -32,6 +32,10 @@ export function assertKiroMessageSteeringOutput(
   assertBaseProjection({ result, transcript, runCount: 1, runStatuses: ["completed"] });
   const projection = projectionFor(result, transcript.scenario);
   assertSemanticProjectionIntegrity(projection);
+  const opening = projection.messages.find(
+    (message) => message.id === projection.runs[0]?.userMessageId,
+  );
+  assert.equal(opening?.acceptedTeamSteer?.slot, "team2");
   assertUserMessagesInclude(projection, [
     KIRO_MESSAGE_STEERING_PROMPT,
     MESSAGE_STEERING_STEER_PROMPT,

@@ -1,4 +1,8 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Windows junctions can be created without symlink privileges.
+import * as NodeFSP from "node:fs/promises";
+import { vi } from "vite-plus/test";
+import * as WorkspaceLease from "./workspace/workspaceLease.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -11,7 +15,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
-import type * as Path from "effect/Path";
+import * as Path from "effect/Path";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { SCAN_CACHE_FILE_NAME } from "./usage/usageScanCache.ts";
@@ -2737,8 +2741,9 @@ describe("storage cleanup reports and local file policies", () => {
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW_MS);
         const fixture = yield* cleanupFixture();
-        const scratchRoot = `${fixture.config.baseDir}/scratch`;
-        const folder = `${scratchRoot}/quiet-otter`;
+        const path = yield* Path.Path;
+        const scratchRoot = path.join(fixture.config.baseDir, "scratch");
+        const folder = path.join(scratchRoot, "quiet-otter");
         yield* fixture.fs.makeDirectory(folder, { recursive: true });
         yield* fixture.fs.writeFileString(`${folder}/notes.md`, "scratch\n");
         fixture.setProjectRoots([scratchRoot]);
@@ -2793,15 +2798,16 @@ describe("storage cleanup reports and local file policies", () => {
         Effect.gen(function* () {
           yield* TestClock.setTime(NOW_MS);
           const fixture = yield* cleanupFixture();
-          const scratchRoot = `${fixture.config.baseDir}/scratch`;
-          const folder = `${scratchRoot}/quiet-otter`;
+          const path = yield* Path.Path;
+          const scratchRoot = path.join(fixture.config.baseDir, "scratch");
+          const folder = path.join(scratchRoot, "quiet-otter");
           yield* fixture.fs.makeDirectory(
             repository === undefined ? folder : `${folder}/${repository}`,
             { recursive: true },
           );
           yield* fixture.fs.writeFileString(`${folder}/notes.md`, "scratch\n");
           // No thread owns this one, so it is listed and never removed.
-          const leftover = `${scratchRoot}/leftover`;
+          const leftover = path.join(scratchRoot, "leftover");
           yield* fixture.fs.makeDirectory(leftover);
           yield* fixture.fs.utimes(leftover, 1, 1);
           fixture.setProjectRoots([scratchRoot]);
@@ -3040,6 +3046,137 @@ describe("storage cleanup reports and local file policies", () => {
         });
         expect(fixture.gitInspections()).toBe(0);
         expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+      }),
+    ),
+  );
+  it.live.each(["startup", "cleanup"] as const)(
+    "serializes an aliased checkout when %s acquires its lease first",
+    (first) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fixture = yield* cleanupFixture();
+          const parent = `${yield* fixture.fs.makeTempDirectoryScoped()}/alias`;
+          yield* Effect.promise(() =>
+            NodeFSP.symlink(fixture.config.worktreesDir, parent, "junction"),
+          );
+          const stored = `${parent}/feature`;
+          const owner = shell({ branch: "feature", worktreePath: stored });
+          fixture.setThreads([owner]);
+          const canonical = yield* fixture.fs.realPath(stored);
+          const requested = yield* Deferred.make<string>();
+          const entered = yield* Deferred.make<void>();
+          const resume = yield* Deferred.make<void>();
+          const acquire = WorkspaceLease.withWorkspaceLease;
+          using spy = vi.spyOn(WorkspaceLease, "withWorkspaceLease");
+          spy.mockImplementation(<A, E, R>(key: string, effect: Effect.Effect<A, E, R>) => {
+            Deferred.doneUnsafe(requested, Effect.succeed(key));
+            return acquire(
+              key,
+              Deferred.succeed(entered, undefined).pipe(
+                Effect.andThen(Deferred.await(resume)),
+                Effect.andThen(effect),
+              ),
+            );
+          });
+          if (first === "startup") {
+            const cleanup = yield* acquire(
+              canonical,
+              Effect.gen(function* () {
+                const sweep = yield* fixture.service.runNow.pipe(Effect.forkScoped);
+                const key = yield* Effect.raceFirst(
+                  Deferred.await(requested),
+                  Fiber.join(sweep).pipe(
+                    Effect.flatMap((report) =>
+                      Effect.die(new Error(JSON.stringify(report.entries))),
+                    ),
+                  ),
+                );
+                expect(key).toBe(canonical);
+                expect(yield* Deferred.isDone(entered)).toBe(false);
+                fixture.setThreads([{ ...owner, status: "running" }]);
+                yield* Deferred.succeed(resume, undefined);
+                return sweep;
+              }),
+            );
+            expect((yield* Fiber.join(cleanup)).entries[0]).toMatchObject({
+              outcome: "kept",
+              reason: "Thread activity or shared worktree changed since check",
+            });
+            expect(yield* fixture.fs.exists(canonical)).toBe(true);
+          } else {
+            const cleanup = yield* fixture.service.runNow.pipe(Effect.forkChild);
+            yield* Effect.raceFirst(
+              Deferred.await(entered),
+              Fiber.join(cleanup).pipe(
+                Effect.flatMap((report) => Effect.die(new Error(JSON.stringify(report.entries)))),
+              ),
+            );
+            const opened = yield* Deferred.make<void>();
+            const startup = yield* acquire(
+              canonical,
+              Deferred.succeed(opened, undefined).pipe(
+                Effect.andThen(fixture.fs.exists(canonical)),
+              ),
+            ).pipe(Effect.forkChild({ startImmediately: true }));
+            expect(yield* Deferred.isDone(opened)).toBe(false);
+            yield* Deferred.succeed(resume, undefined);
+            expect((yield* Fiber.join(cleanup)).entries[0]?.outcome).toBe("removed");
+            expect(yield* Fiber.join(startup)).toBe(false);
+          }
+        }),
+      ),
+  );
+  it.live("keeps a checkout when another thread's junction is retargeted while cleanup waits", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { fs, config, service, setThreads, worktree } = yield* cleanupFixture();
+        const temporary = yield* fs.makeTempDirectoryScoped();
+        const other = `${temporary}/other`;
+        const junction = `${temporary}/alias`;
+        yield* fs.makeDirectory(`${other}/feature`, { recursive: true });
+        yield* Effect.promise(() => NodeFSP.symlink(other, junction, "junction"));
+        const secondCheckout = `${junction}/feature`;
+        const owner = shell({ branch: "feature", worktreePath: worktree });
+        setThreads([
+          owner,
+          shell({
+            id: ThreadId.make("thread-2"),
+            branch: "feature",
+            worktreePath: secondCheckout,
+            status: "running",
+          }),
+        ]);
+        const physical = yield* fs.realPath(worktree);
+        expect(yield* fs.realPath(secondCheckout)).not.toBe(physical);
+        const requested = yield* Deferred.make<string>();
+        const acquire = WorkspaceLease.withWorkspaceLease;
+        using spy = vi.spyOn(WorkspaceLease, "withWorkspaceLease");
+        spy.mockImplementation(<A, E, R>(key: string, effect: Effect.Effect<A, E, R>) =>
+          Deferred.succeed(requested, key).pipe(Effect.andThen(acquire(key, effect))),
+        );
+        const cleanup = yield* acquire(
+          physical,
+          Effect.gen(function* () {
+            const sweep = yield* service.runNow.pipe(Effect.forkScoped);
+            const key = yield* Effect.raceFirst(
+              Deferred.await(requested),
+              Fiber.join(sweep).pipe(
+                Effect.flatMap((report) => Effect.die(new Error(JSON.stringify(report.entries)))),
+              ),
+            );
+            expect(key).toBe(physical);
+            yield* Effect.promise(() => NodeFSP.unlink(junction));
+            yield* Effect.promise(() => NodeFSP.symlink(config.worktreesDir, junction, "junction"));
+            expect(yield* fs.realPath(secondCheckout)).toBe(physical);
+            return sweep;
+          }),
+        );
+        const report = yield* Fiber.join(cleanup);
+        expect(report.entries.find((entry) => entry.threadId === owner.id)).toMatchObject({
+          outcome: "kept",
+          reason: "Thread activity or shared worktree changed since check",
+        });
+        expect(yield* fs.readFileString(`${secondCheckout}/tracked.txt`)).toBe("original\n");
       }),
     ),
   );

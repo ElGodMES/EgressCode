@@ -10,6 +10,67 @@ import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { awaitCliNotarization, signMacArchiveContents } from "./build-cli-archive.ts";
+import {
+  checkWindowsPackageArchitecture,
+  CliArchiveSmokeError,
+  windowsExecutableArchitecture,
+} from "./smoke-cli-archive.ts";
+
+function peImage(machine: number) {
+  const image = Buffer.alloc(0x186);
+  image.write("MZ");
+  image.writeUInt32LE(0x180, 0x3c);
+  image.write("PE\0\0", 0x180);
+  image.writeUInt16LE(machine, 0x184);
+  return image;
+}
+
+it.layer(NodeServices.layer)("Windows archive architecture", (it) => {
+  it.effect.each([
+    [0x8664, "x64"],
+    [0xaa64, "arm64"],
+  ] as const)("reads COFF machine %i as %s", ([machine, arch]) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const file = yield* fs.makeTempFileScoped();
+      const image = peImage(machine);
+      yield* fs.writeFile(file, image);
+      assert.equal(yield* windowsExecutableArchitecture(file), arch);
+      yield* fs.writeFile(file, image.subarray(0, 0x184));
+      const error = yield* Effect.flip(windowsExecutableArchitecture(file));
+      assert.instanceOf(error, CliArchiveSmokeError);
+      assert.equal(error.step, "reading Windows executable architecture");
+    }),
+  );
+
+  it.effect.each([
+    ["arm64", "x64", "x64", "product"],
+    ["arm64", "arm64", "x64", "helper"],
+    ["x64", "arm64", "x64", "product"],
+    ["x64", "x64", "x64", undefined],
+    ["arm64", "arm64", "arm64", undefined],
+  ] as const)(
+    "checks the %s target against product %s and helper %s",
+    ([target, product, helper, wrong]) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const exe = yield* fs.makeTempFileScoped();
+        const publisher = yield* fs.makeTempFileScoped();
+        const machines = { x64: 0x8664, arm64: 0xaa64 };
+        yield* fs.writeFile(exe, peImage(machines[product]));
+        yield* fs.writeFile(publisher, peImage(machines[helper]));
+        const check = checkWindowsPackageArchitecture(exe, publisher, target);
+        if (wrong === undefined) {
+          yield* check;
+        } else {
+          const error = yield* Effect.flip(check);
+          assert.instanceOf(error, CliArchiveSmokeError);
+          assert.include(error.detail, wrong === "product" ? exe : publisher);
+          assert.include(error.detail, `expected ${target}`);
+        }
+      }),
+  );
+});
 
 const signedEnv = {
   ECCODE_CLI_MAC_SIGN_IDENTITY: "Developer ID Application: Test (TEAM)",

@@ -188,6 +188,7 @@ it("wraps cleanly at 300px, sanitizes fallback options, isolates primary/fallbac
     coder: createModelSelection(claudeInstanceId, "claude-sonnet-4-6", [
       { id: "effort", value: "high" },
     ]),
+    orchestrator: createModelSelection(codexInstanceId, "gpt-5.4"),
   };
 
   await using _screen = await render(
@@ -199,7 +200,7 @@ it("wraps cleanly at 300px, sanitizes fallback options, isolates primary/fallbac
   );
 
   // Orchestrator fallback defaults to "None", while Coder shows its assigned fallback and reset action.
-  const orchestratorFallback = page.getByRole("button", { name: /^Orchestrator fallback model\b/ });
+  const orchestratorFallback = page.getByRole("button", { name: /^Team 2 Orchestrator model\b/ });
   await expect.element(orchestratorFallback).toHaveTextContent("None");
   await expect.element(page.getByRole("button", { name: "agent team" })).toBeVisible();
 
@@ -212,7 +213,7 @@ it("wraps cleanly at 300px, sanitizes fallback options, isolates primary/fallbac
   expect(headerRow!.scrollWidth).toBeLessThanOrEqual(headerRow!.clientWidth + 1);
 
   // Switching Coder's fallback from Claude (effort) to Codex (reasoningEffort) sanitizes stale options.
-  await page.getByRole("button", { name: /^Coder fallback model\b/ }).click();
+  await page.getByRole("button", { name: /^Team 2 Coder model\b/ }).click();
   await userEvent.keyboard("GPT-5.4");
   await page.getByRole("option", { name: /GPT-5\.4/ }).click();
   const switchedPatch = state.onPatch.mock.calls.at(-1)?.[0] as
@@ -222,22 +223,30 @@ it("wraps cleanly at 300px, sanitizes fallback options, isolates primary/fallbac
   expect(switchedCoder?.fallbackModelSelection).toEqual(
     createModelSelection(codexInstanceId, "gpt-5.4"),
   );
+  await expect
+    .element(page.getByRole("button", { name: /^Team 1 Coder model\b/ }))
+    .toHaveTextContent("Sonnet 4.6High");
 
   // Clearing primary model keeps Coder's fallback intact.
-  await page.getByRole("button", { name: "Clear", exact: true }).click();
+  await page.getByRole("button", { name: "Clear Team 1 Coder model", exact: true }).click();
+  expect(state.onPatch.mock.calls.at(-1)?.[0].agentRoleAssignments?.coder).toBeUndefined();
+  expect(state.onPatch.mock.calls.at(-1)?.[0].agentRoleAssignments?.orchestrator).toEqual(
+    initialAssignments.orchestrator,
+  );
+  await expect.element(page.getByRole("button", { name: /^Team 2 Coder model\b/ })).toHaveTextContent("GPT-5.4");
   await expect
-    .element(page.getByRole("button", { name: /^Coder model\b/ }))
+    .element(page.getByRole("button", { name: /^Team 1 Coder model\b/ }))
     .toHaveTextContent("Unassigned");
   await expect
-    .element(page.getByRole("button", { name: "Clear Coder fallback model" }))
+    .element(page.getByRole("button", { name: "Clear Team 2 Coder model" }))
     .toBeVisible();
 
-  // Clearing Coder's fallback sets fallbackModelSelection to null ("None") and clears dirty state.
-  await page.getByRole("button", { name: "Clear Coder fallback model" }).click();
+  // Clearing Coder's fallback leaves the other primary assignment intact.
+  await page.getByRole("button", { name: "Clear Team 2 Coder model" }).click();
   await expect
-    .element(page.getByRole("button", { name: /^Coder fallback model\b/ }))
+    .element(page.getByRole("button", { name: /^Team 2 Coder model\b/ }))
     .toHaveTextContent("None");
-  await expect.element(page.getByRole("button", { name: "agent team" })).not.toBeInTheDocument();
+  await expect.element(page.getByRole("button", { name: "Clear Team 1 Orchestrator model" })).toBeVisible();
 
   // Setting a fallback on Orchestrator marks team settings dirty again, and team Reset restores defaults.
   await orchestratorFallback.click();
@@ -251,6 +260,38 @@ it("wraps cleanly at 300px, sanitizes fallback options, isolates primary/fallbac
     agentRoles: [...DEFAULT_AGENT_ROLES],
     agentRoleAssignments: {},
   });
+});
+
+it("clamps the review rounds input on blur when the saved value is already 100", async () => {
+  state.onPatch.mockReset();
+  const settings: UnifiedSettings = {
+    ...DEFAULT_UNIFIED_SETTINGS,
+    adaptiveExecution: {
+      ...DEFAULT_UNIFIED_SETTINGS.adaptiveExecution,
+      orchestrationPolicy: {
+        ...DEFAULT_UNIFIED_SETTINGS.adaptiveExecution.orchestrationPolicy,
+        maxReviewRounds: 100,
+      },
+    },
+  };
+
+  await using _screen = await render(
+    <AgentTeamSettings
+      entries={entries}
+      providers={providers}
+      settings={settings}
+      environmentId={null}
+      scopeKey="test-adaptive-scope"
+      mixed={false}
+      modelDisabledReason={() => null}
+    />,
+  );
+
+  const input = page.getByRole("spinbutton", { name: "Max review rounds" });
+  await input.fill("101");
+  await userEvent.tab();
+  await expect.element(input).toHaveValue(100);
+  expect(state.onPatch).not.toHaveBeenCalled();
 });
 
 it("commits role renames on blur and preserves usageSaver when resetting adaptive strategy", async () => {

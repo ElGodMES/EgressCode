@@ -2662,11 +2662,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
         const activeTurn = yield* Ref.make<ActiveAcpTurn | null>(null);
         // Keyed by the agent's steer id; an injection can arrive before its send returns.
-        const steerInjections = new Map<string, Deferred.Deferred<void>>();
+        interface SteerInjection {
+          readonly arrived: Deferred.Deferred<void>;
+          accept?: ProviderAdapter.ProviderSteerAcceptance;
+        }
+        const steerInjections = new Map<string, SteerInjection>();
         const steerInjection = (steerId: string) => {
           const existing = steerInjections.get(steerId);
           if (existing !== undefined) return existing;
-          const created = Deferred.makeUnsafe<void>();
+          const created: SteerInjection = { arrived: Deferred.makeUnsafe<void>() };
           steerInjections.set(steerId, created);
           return created;
         };
@@ -7573,7 +7577,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               }
               const injectedSteerId = flavor.steering?.injectedSteerId?.(rawNotification);
               if (injectedSteerId !== undefined) {
-                yield* Deferred.succeed(steerInjection(injectedSteerId), undefined);
+                const injection = steerInjection(injectedSteerId);
+                yield* Deferred.succeed(injection.arrived, undefined);
+                if (injection.accept !== undefined) {
+                  steerInjections.delete(injectedSteerId);
+                  yield* injection.accept;
+                }
               }
               yield* markPromptStarted(rawNotification);
               const embedded = embeddedTerminalIdsFromSessionUpdate(rawNotification);
@@ -11081,6 +11090,18 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             : {}),
           steerTurn: Effect.fn("AcpAdapterV2.steerTurn")(
             function* (turnInput) {
+              // A provider that only acknowledges queue admission cannot confirm an in-turn roster change.
+              if (
+                turnInput.deferAcceptance !== undefined &&
+                (steersWithPrompt ||
+                  (flavor.steering !== undefined && flavor.steering.injectedSteerId === undefined))
+              ) {
+                return yield* new ProviderAdapter.ProviderAdapterSteerDeclinedError({
+                  driver,
+                  providerThreadId: turnInput.providerThread.id,
+                  providerTurnId: turnInput.providerTurnId,
+                });
+              }
               if (steersWithPrompt) return yield* steerWithPrompt(turnInput);
               const steering = flavor.steering;
               // A text-only steer leaves attachments to the orchestrator's restart.
@@ -11125,7 +11146,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 yield* imageAttachmentBlocks(turnInput.message.attachments),
               );
               if (steerId === undefined) return;
-              const injected = steerInjection(steerId);
+              const injection = steerInjection(steerId);
+              const injected = injection.arrived;
+              const accept = turnInput.deferAcceptance?.();
+              if (accept !== undefined) {
+                if (Deferred.isDoneUnsafe(injected)) yield* accept;
+                else injection.accept = accept;
+              }
               // The agent reads a steer at its next step. One that lands after the last
               // step is dropped, and the turn settles right after; the orchestrator then
               // sends it as a follow-up. The bound keeps Stop from queueing behind a tool.
@@ -11133,7 +11160,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 Deferred.await(injected).pipe(Effect.as("injected" as const)),
                 Deferred.await(context.promptWireSettled).pipe(Effect.as("settled" as const)),
               ).pipe(Effect.timeoutOption(STEER_DELIVERY_BOUND));
-              steerInjections.delete(steerId);
+              if (Option.isSome(outcome) || accept === undefined) steerInjections.delete(steerId);
               if (Option.contains(outcome, "settled") && !(yield* Deferred.isDone(injected))) {
                 return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                   driver,

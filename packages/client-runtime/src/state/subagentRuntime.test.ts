@@ -166,6 +166,19 @@ describe("projectedSubagentsToRuntime workflow expansion", () => {
     expect(untitled?.title).toBe(`${"a".repeat(76)}...`);
   });
 
+  it("projects assigned roles independently of public task prose", () => {
+    const runtime = projectedSubagentsToRuntime([
+      subagent({ assignedRole: "review", prompt: "Check the changes." }),
+      subagent({ assignedRole: "general", prompt: "Act as the review sub-agent for this task." }),
+      subagent({ assignedRole: "security-reviewer", prompt: "Check access." }),
+    ]);
+    expect(runtime.map((entry) => entry.role)).toEqual([
+      "reviewer",
+      "general",
+      "security-reviewer",
+    ]);
+  });
+
   it("infers delegated roles and strips leading [[egresscode:*]] markers from projected titles", () => {
     const runtime = projectedSubagentsToRuntime([
       subagent({

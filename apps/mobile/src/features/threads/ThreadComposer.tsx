@@ -1,3 +1,14 @@
+import {
+  lastStartedTeamSlot,
+  agentTeamSendBlockReason,
+  toTeamSendProviderEntry,
+} from "@egresscode/client-runtime/team-send-plan";
+import {
+  resolveAgentTeamAssignments,
+  resolveTeamSelectionsFromRoleAssignments,
+} from "@egresscode/shared/agentTeamSend";
+import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
+import { useQuietThreadStructure } from "../../state/use-thread-detail";
 import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
 import type { ComposerTextPaste } from "../../native/EcComposerEditor.types";
@@ -45,6 +56,7 @@ import { scopedThreadKey } from "../../lib/scopedEntities";
 import {
   getComposerDraftSnapshot,
   setComposerDraftText,
+  updateComposerDraftSettings,
   composerContextImportsAtom,
   countComposerDraftAttachmentsAfterSelection,
   useComposerDraft,
@@ -300,9 +312,48 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   const readResetGeneration = useComposerDraftResetGeneration(composerDraftKey);
   const {
     text: draftMessage,
+    teamSlot: draftTeamSlot,
     attachments: draftAttachments,
     context: draftContext,
   } = useComposerDraft(composerDraftKey);
+  const projection = useQuietThreadStructure(
+    props.isDraft
+      ? null
+      : { environmentId: props.environmentId, threadId: props.selectedThread.id },
+  )?.projection;
+  const teamSlot = draftTeamSlot === undefined ? lastStartedTeamSlot(projection) : draftTeamSlot;
+  const settings = props.serverConfig?.settings
+    ? resolveProjectSettings(props.serverConfig.settings, props.selectedThread.projectId).settings
+    : undefined;
+  const roles = projection?.thread.agentRoles ?? settings?.agentRoles ?? [];
+  const assignments = projection?.thread.agentRoleAssignments ?? settings?.agentRoleAssignments;
+  const providerInstanceEntries = props.serverConfig?.providers.map(toTeamSendProviderEntry) ?? [];
+  const teamChoices = (["team1", "team2"] as const).map((slot) => {
+    const roster = resolveAgentTeamAssignments(slot, roles, assignments);
+    const reason = agentTeamSendBlockReason({
+      strictRoster: true,
+      roleAssignments: roster,
+      selections: resolveTeamSelectionsFromRoleAssignments(roster),
+      providerInstanceEntries,
+    });
+    const title = slot === "team1" ? gt("Team 1") : gt("Team 2");
+    return {
+      id: slot,
+      title,
+      ...(reason === null
+        ? {}
+        : {
+            subtitle:
+              reason === "orchestrator-unavailable"
+                ? gt("Orchestrator unavailable")
+                : reason === "teammates-unavailable"
+                  ? gt("No teammates available")
+                  : gt("Assign an orchestrator and a teammate in Settings"),
+            attributes: { disabled: true },
+          }),
+      state: teamSlot === slot ? ("on" as const) : ("off" as const),
+    };
+  });
   const queuedEdit = props.queuedEdit ?? null;
   const hasContent =
     draftMessage.trim().length > 0 ||
@@ -342,7 +393,9 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     props.connectionState === "connected" &&
     isModelSelectionUnavailable(
       props.serverConfig,
-      currentModelSelection,
+      teamSlot == null
+        ? currentModelSelection
+        : resolveAgentTeamAssignments(teamSlot, roles, assignments).orchestrator,
       props.selectedThread.projectId,
     );
   const selectedProviderStatus = (() => {
@@ -1027,6 +1080,33 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   entering={compactEditor.toolbarControlsEntering}
                 >
                   {compactControl}
+                  {queuedEdit === null && !isSubmissionLocked ? (
+                    <Menu
+                      accessibilityLabel={gt("Agent mode")}
+                      actions={[
+                        {
+                          id: "single",
+                          title: gt("Single agent"),
+                          state: teamSlot === null ? "on" : "off",
+                        },
+                        ...teamChoices,
+                      ]}
+                      onPressAction={({ nativeEvent: { event } }) => {
+                        if (event === "single" || event === "team1" || event === "team2") {
+                          updateComposerDraftSettings(composerDraftKey, {
+                            teamSlot: event === "single" ? null : event,
+                          });
+                        }
+                      }}
+                    >
+                      <View className="self-start rounded-full bg-surface px-3 py-1">
+                        <Text className="text-xs text-foreground">
+                          {teamChoices.find((choice) => choice.id === teamSlot)?.title ??
+                            (teamSlot === null ? gt("Single agent") : gt("Execution mode"))}
+                        </Text>
+                      </View>
+                    </Menu>
+                  ) : null}
                   {modelControl}
                 </Animated.View>
                 <ComposerDictationStartAction

@@ -3973,8 +3973,13 @@ describe("OpenCodeAdapterV2", () => {
       const snapshot = yield* runtime.readThreadSnapshot({ providerThread });
       assert.equal(snapshot.providerTurns.at(-1)?.status, "running");
       const activeTurn = snapshot.providerTurns.at(-1)!;
+      let accepted = false;
       const steer = yield* runtime
         .steerTurn({
+          deferAcceptance: () =>
+            Effect.sync(() => {
+              accepted = true;
+            }),
           threadId,
           runId,
           providerThread,
@@ -3992,6 +3997,7 @@ describe("OpenCodeAdapterV2", () => {
       assert.notEqual(promptInputs[1]?.messageID, promptInputs[0]?.messageID);
       steerPrompt.resolve();
       yield* Fiber.join(steer);
+      assert.isFalse(accepted);
       yield* Effect.promise(() =>
         nativeEvents.push({
           type: "session.status",
@@ -4033,6 +4039,7 @@ describe("OpenCodeAdapterV2", () => {
         }),
       );
       yield* Effect.promise(() => steerStatusCalled.promise);
+      assert.isTrue(accepted);
       const pendingSteer = yield* runtime
         .steerTurn({
           threadId,

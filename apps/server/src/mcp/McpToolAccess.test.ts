@@ -629,8 +629,8 @@ const LinkedProbeToolkit = Toolkit.make(
     }),
   }).annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("ec_lesson_add", probe),
-  Tool.make("ec_thread_read", probe),
-  Tool.make("ec_thread_search", probe),
+  Tool.make("ec_thread_read", linkedProbe),
+  Tool.make("ec_thread_search", linkedProbe),
   Tool.make("pull_request_read", probe),
   Tool.make("ci_logs", probe),
   Tool.make("ec_preview_list", probe),
@@ -853,6 +853,15 @@ it.effect.each([
   ["ec_ws_replace", reviewerThreadId, { environmentId: box }, "capability_denied"],
   ["ec_lesson_add", reviewerThreadId, {}, "here"],
   ["ec_thread_read", reviewerThreadId, {}, "here"],
+  ["ec_thread_read", reviewerThreadId, { environmentId: box }, "capability_denied"],
+  ["ec_thread_search", reviewerThreadId, { environmentId: box }, "capability_denied"],
+  ["ec_thread_read", coderThreadId, { environmentId: box }, "ec_thread_read in environment-box"],
+  [
+    "ec_thread_search",
+    coderThreadId,
+    { environmentId: box },
+    "ec_thread_search in environment-box",
+  ],
   ["pull_request_read", reviewerThreadId, {}, "here"],
   ["ci_logs", reviewerThreadId, {}, "here"],
   ["ec_preview_list", reviewerThreadId, {}, "here"],
@@ -1577,6 +1586,7 @@ it.effect(
         expect(textOf(reviewerSiblingThreadRead)).toContain("ec_thread_read");
 
         const reviewerSelfThreadRead = yield* callRaw("ec_thread_read", reviewerThreadId, {
+          environmentId: here,
           threadId: reviewerThreadId,
         });
         expect(reviewerSelfThreadRead.isError).not.toBe(true);

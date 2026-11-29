@@ -166,7 +166,7 @@ export const ScratchpadToolkit = Toolkit.make(
       reason: Schema.optional(ChecklistMetadataText),
       checklistItemId: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
       additionalReviewRounds: Schema.optional(
-        Schema.Int.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(8)),
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(100)),
       ),
       additionalFixRounds: Schema.optional(
         Schema.Int.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(6)),

@@ -186,6 +186,19 @@ const ThreadLaunchTool = Tool.make("ec_thread_launch", {
 
 export const ProjectToolkit = Toolkit.make(
   ThreadLaunchTool,
+  Tool.make("ec_thread_launch_lookup", {
+    ...shared,
+    description:
+      "Look up a linked delegation's accepted initial run by its original launch request key.",
+    parameters: Schema.Struct({
+      projectId: ProjectId,
+      clientRequestId: OrchestratorMcpClientRequestId,
+      runtimeMode: Schema.optional(RuntimeMode),
+      interactionMode: Schema.optional(ProviderInteractionMode),
+    }),
+    success: Schema.Struct({ threadId: ThreadId, runId: RunId }),
+    dependencies: [...shared.dependencies, Digest.Digest],
+  }).annotate(Tool.Readonly, true),
   ProjectListTool,
   ProjectReadTool,
   ProjectCreateTool,

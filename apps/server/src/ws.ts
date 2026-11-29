@@ -2260,6 +2260,7 @@ export const layerWsRpc = (
                                   ...(input.initialMessage.messageId === undefined
                                     ? {}
                                     : { messageId: input.initialMessage.messageId }),
+                                  teamSlot: input.initialMessage.teamSlot,
                                   text: input.initialMessage.text,
                                   attachments: input.initialMessage.attachments,
                                   ...(input.initialMessage.context === undefined
@@ -3679,6 +3680,7 @@ export const layer = Layer.unwrap(
     const peerLinks = yield* PeerLinks.PeerLinks;
     const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
     const sql = yield* SqlClient.SqlClient;
+    const orchestratorMcp = yield* OrchestratorMcpService.OrchestratorMcpService;
     return HttpRouter.add(
       "GET",
       "/ws",
@@ -3763,6 +3765,9 @@ export const layer = Layer.unwrap(
               Layer.provide(DefectReporter.layer),
               Layer.provide(AcpRegistrySessions.layer),
               Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
+              Layer.provide(
+                Layer.succeed(OrchestratorMcpService.OrchestratorMcpService, orchestratorMcp),
+              ),
               Layer.provide(ProviderMaintenanceRunner.layer),
               Layer.provide(Layer.succeed(NpmRelease.NpmRelease, npmRelease)),
               Layer.provide(Layer.succeed(ServerSelfUpdate.ServerSelfUpdate, serverSelfUpdate)),

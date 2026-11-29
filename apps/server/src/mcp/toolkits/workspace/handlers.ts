@@ -33,6 +33,8 @@ import {
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
 import * as WorkspaceEntries from "../../../workspace/WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "../../../workspace/WorkspaceFileSystem.ts";
+import { openWorkspaceAuthority } from "../../../workspace/WorkspacePublisher.ts";
+import * as HostProcess from "@egresscode/shared/HostProcess";
 import { acpCallerInlineCapBytes } from "../../acpCallers.ts";
 import {
   delegatedReceiptPatchFile,
@@ -785,6 +787,8 @@ const rootLabelFor = (absolutePath: string, allowedRoots: ReadonlyArray<string>)
 export interface WorkspaceRootsContext {
   readonly defaultRoot: string;
   readonly defaultRootSpelling: string;
+  readonly projectRoot: string;
+  readonly configuredPublisherRoots: ReadonlyArray<string>;
   readonly defaultLessonRootBinding?: NonNullable<OrchestrationV2Run["lessonRootBinding"]>;
   readonly allowedRoots: ReadonlyArray<string>;
   readonly writableRoots: ReadonlyArray<string>;
@@ -955,6 +959,8 @@ export const resolveWorkspaceRootsContext = Effect.fn(
   return {
     defaultRoot,
     defaultRootSpelling: bindingRoot,
+    projectRoot: project.value.workspaceRoot,
+    configuredPublisherRoots: [project.value.workspaceRoot, ...additionalWorkspaceRoots],
     ...(binding.defaultLessonRootBinding && {
       defaultLessonRootBinding: binding.defaultLessonRootBinding,
     }),
@@ -1025,21 +1031,108 @@ export const resolveSelectedWorkspaceRoot = Effect.fn(
   return yield* matchAllowedRootFromContext(context, root);
 });
 
+const isRegisteredPublisherWorktree = Effect.fn("WorkspaceHandlers.isRegisteredPublisherWorktree")(
+  function* (projectRoot: string, selected: string) {
+    // Verify a thread worktree using its owning project's registry, never the selected root's gitfile.
+    const path = yield* Path.Path;
+    const gitDirectory = yield* Effect.promise(() =>
+      NodeFS.promises.lstat(path.join(projectRoot, ".git")).then(
+        (metadata) => (metadata.isDirectory() ? ".git" : undefined),
+        (error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? "." : undefined),
+      ),
+    );
+    if (gitDirectory === undefined) {
+      return false;
+    }
+    const vcs = yield* VcsProcess.VcsProcess;
+    const listing = yield* vcs
+      .run({
+        operation: "WorkspaceHandlers.authorizePublisherWorktree",
+        command: "git",
+        args: ["--git-dir=.", "worktree", "list", "--porcelain", "-z"],
+        cwd: path.join(projectRoot, gitDirectory),
+      })
+      .pipe(Effect.option);
+    return (
+      Option.isSome(listing) &&
+      listing.value.exitCode === 0 &&
+      !listing.value.stdoutTruncated &&
+      !listing.value.stdoutInvalidUtf8 &&
+      listing.value.stdout
+        .split("\0\0")
+        .slice(1)
+        .some((record) => {
+          const [first, ...fields] = record.split("\0");
+          return (
+            first?.startsWith("worktree ") &&
+            first.slice("worktree ".length).replaceAll("\\", "/") ===
+              selected.replaceAll("\\", "/") &&
+            !fields.some((field) => field === "bare" || field.startsWith("prunable"))
+          );
+        })
+    );
+  },
+);
+
 const resolveSelectedWritableWorkspaceRoot = Effect.fn(
   "WorkspaceHandlers.resolveSelectedWritableWorkspaceRoot",
-)(function* (root: string | undefined) {
+)(function* (root: string | undefined, creating: boolean) {
   const context = yield* resolveWorkspaceRootsContext();
   const selected =
     root === undefined || root.trim().length === 0
       ? context.defaultRoot
-      : yield* matchAllowedRootFromContext(context, root);
+      : creating
+        ? context.allowedRoots.find(
+            (candidate) => candidate.replaceAll("\\", "/") === root.replaceAll("\\", "/"),
+          )
+        : yield* matchAllowedRootFromContext(context, root);
+  if (selected === undefined)
+    return yield* invalidRequest("Select an exact configured workspace root for creation.");
   if (!context.writableRoots.includes(selected)) {
     return yield* new OrchestratorMcpFailure({
       code: "capability_denied",
       message: `Workspace root '${selected}' is read-only for this worktree-isolated thread. Writes are confined to '${context.defaultRoot}'.`,
     });
   }
-  return selected;
+  if (!creating) return { root: selected, registeredWorktree: false };
+  const configured = context.configuredPublisherRoots.find(
+    (candidate) => candidate.replaceAll("\\", "/") === selected.replaceAll("\\", "/"),
+  );
+  const selectedRoot = configured ?? selected;
+  const registeredWorktree =
+    selectedRoot !== context.projectRoot &&
+    (yield* isRegisteredPublisherWorktree(context.projectRoot, selectedRoot));
+  if (configured === undefined && !registeredWorktree) {
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message:
+        "Missing-file creation requires an exact configured workspace or registered worktree.",
+    });
+  }
+  return { root: selectedRoot, registeredWorktree };
+});
+
+const acquireSelectedWorkspaceAuthority = Effect.fn(
+  "WorkspaceHandlers.acquireSelectedWorkspaceAuthority",
+)(function* (requestedRoot: string | undefined, selected: string) {
+  if ((yield* HostProcess.Platform) !== "win32") {
+    return yield* invalidRequest(
+      "Missing-file creation requires a Windows server on fixed local NTFS.",
+    );
+  }
+  const authority = yield* openWorkspaceAuthority(selected).pipe(
+    Effect.mapError((error) => invalidRequest(error.message)),
+  );
+  // The first selection limits what we can open. Authorize again while holding that object,
+  // including the owning Git registry for a linked worktree, before the helper verifies its ID.
+  const verified = yield* resolveSelectedWritableWorkspaceRoot(requestedRoot, true);
+  if (verified.root !== selected) {
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: "The selected writable workspace changed during authorization.",
+    });
+  }
+  return { authority, registeredWorktree: verified.registeredWorktree };
 });
 
 /**
@@ -4157,11 +4250,48 @@ const handlers = {
   ec_ws_replace: McpToolAccess.actsAsCaller(
     (input: Tool.Parameters<typeof WorkspaceToolkit.tools.ec_ws_replace>) =>
       Effect.gen(function* () {
-        const root = yield* resolveSelectedWritableWorkspaceRoot(input.root);
-        const targetScope = yield* resolveInsideWorkspace(root, input.path);
+        const creating = input.old === "";
+        const { root } = yield* resolveSelectedWritableWorkspaceRoot(input.root, creating);
+        const authority = creating
+          ? yield* acquireSelectedWorkspaceAuthority(input.root, root)
+          : undefined;
+        const path = yield* Path.Path;
+        const relative = input.path.replaceAll("\\", "/");
+        const rootPrefix = root.replaceAll("\\", "/").replace(/\/$/, "") + "/";
+        const targetScope = creating
+          ? {
+              root,
+              relative:
+                path.isAbsolute(input.path) && relative.startsWith(rootPrefix)
+                  ? relative.slice(rootPrefix.length)
+                  : relative,
+            }
+          : yield* resolveInsideWorkspace(root, input.path);
         if (targetScope.relative.length === 0) {
           return yield* invalidRequest(`Path '${input.path}' is not a file in the workspace.`);
         }
+        const files = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const pending =
+          authority !== undefined
+            ? yield* files
+                .prepareMissing({
+                  cwd: root,
+                  ...authority,
+                  relativePath: targetScope.relative,
+                  newText: input.new,
+                  line: input.line,
+                })
+                .pipe(
+                  Effect.mapError((error) =>
+                    error._tag === "UnknownWorkspaceError" || error.authorizationDenied
+                      ? new OrchestratorMcpFailure({
+                          code: "capability_denied",
+                          message: error.message,
+                        })
+                      : invalidRequest(error.message),
+                  ),
+                )
+            : undefined;
         let overlaps: ReadonlyArray<TeamReservationOverlap> = [];
         const invocation = yield* McpInvocationContext.McpInvocationContext;
         const callerId = invocation.thread?.threadId;
@@ -4191,40 +4321,42 @@ const handlers = {
             message: `File '${targetScope.relative}' is reserved in 'block' mode by ${ownerDisplay} (reservation '${blocking.reservation.id}'). Coordinate with the owner or wait until the reservation is released.`,
           });
         }
-        const files = yield* WorkspaceFileSystem.WorkspaceFileSystem;
-        const result = yield* files
-          .replaceText({
-            cwd: targetScope.root,
-            relativePath: targetScope.relative,
-            line: input.line,
-            oldText: input.old,
-            newText: input.new,
-          })
-          .pipe(
-            Effect.mapError((error) => {
-              if (error._tag === "WorkspaceFileSystemOperationError") {
-                return ioFailure(error.message);
-              }
-              if (error._tag === "UnknownWorkspaceError") {
-                return new OrchestratorMcpFailure({
-                  code: "capability_denied",
-                  message: error.message,
-                });
-              }
-              if (
-                error._tag === "WorkspaceFileReplaceError" &&
-                (error.failure === "match-missing" || error.failure === "file-changed")
-              ) {
-                const retryHint =
-                  input.line !== undefined
-                    ? `Re-read line ${input.line} with ec_ws_read before retrying.`
-                    : "Re-read target lines with ec_ws_read and supply `line` or more context before retrying.";
-                const separator = error.message.includes("\n") ? "\n" : " ";
-                return invalidRequest(`${error.message}${separator}${retryHint}`);
-              }
-              return invalidRequest(error.message);
-            }),
-          );
+        const result =
+          pending !== undefined
+            ? yield* pending.publish.pipe(Effect.mapError((error) => invalidRequest(error.message)))
+            : yield* files
+                .replaceText({
+                  cwd: targetScope.root,
+                  relativePath: targetScope.relative,
+                  line: input.line,
+                  oldText: input.old,
+                  newText: input.new,
+                })
+                .pipe(
+                  Effect.mapError((error) => {
+                    if (error._tag === "WorkspaceFileSystemOperationError") {
+                      return ioFailure(error.message);
+                    }
+                    if (error._tag === "UnknownWorkspaceError") {
+                      return new OrchestratorMcpFailure({
+                        code: "capability_denied",
+                        message: error.message,
+                      });
+                    }
+                    if (
+                      error._tag === "WorkspaceFileReplaceError" &&
+                      (error.failure === "match-missing" || error.failure === "file-changed")
+                    ) {
+                      const retryHint =
+                        input.line !== undefined
+                          ? `Re-read line ${input.line} with ec_ws_read before retrying.`
+                          : "Re-read target lines with ec_ws_read and supply `line` or more context before retrying.";
+                      const separator = error.message.includes("\n") ? "\n" : " ";
+                      return invalidRequest(`${error.message}${separator}${retryHint}`);
+                    }
+                    return invalidRequest(error.message);
+                  }),
+                );
         const formatted = formatReplaceResult({
           path: result.relativePath,
           line: result.line,
@@ -4243,7 +4375,7 @@ const handlers = {
           return `WARN reservation '${reservation.id}' (mode=warn) on ${result.relativePath}: owned by ${ownerDisplay}`;
         });
         return `${formatted}\n${warnings.join("\n")}`;
-      }),
+      }).pipe(Effect.scoped),
   ),
   ec_ws_recent: McpToolAccess.readsAsCaller(
     (input: Tool.Parameters<typeof WorkspaceToolkit.tools.ec_ws_recent>) =>

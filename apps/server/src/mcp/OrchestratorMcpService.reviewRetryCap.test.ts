@@ -45,7 +45,10 @@ import {
   recordTeamCompletionReceipt,
   teamScratchpadScope,
 } from "../teamScratchpadStore.ts";
-import { OrchestratorProjectionError } from "../orchestration-v2/Orchestrator.ts";
+import {
+  AuthenticatedDelegation,
+  OrchestratorProjectionError,
+} from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -57,7 +60,6 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
-import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
@@ -121,6 +123,7 @@ interface ChildMockState {
 }
 
 function makeHarness(options?: {
+  readonly legacySubagents?: boolean;
   readonly onDispatch?: (
     command: Extract<OrchestrationV2ServerCommand, { type: "delegated_task.request" }>,
     attemptIndex: number,
@@ -312,6 +315,9 @@ function makeHarness(options?: {
             childThreadId,
             nativeTaskRef: null,
             prompt: req.task,
+            ...(options?.legacySubagents
+              ? {}
+              : { assignedRole: (yield* AuthenticatedDelegation)?.localLaunch?.assignedRole }),
             title: req.title ?? null,
             model: req.modelSelection.model,
             modelSelection: req.modelSelection,
@@ -586,10 +592,10 @@ describe("OrchestratorMcpService review delegation retry cap", () => {
   );
 
   it.effect(
-    "does not treat unanchored prose mentioning Reviewer as a review delegation and resets counter on a new user turn",
+    "classifies historical reviews without assigned roles, ignores unanchored prose, and resets the counter on a new user turn",
     () =>
       Effect.gen(function* () {
-        const harness = makeHarness();
+        const harness = makeHarness({ legacySubagents: true });
         yield* Effect.gen(function* () {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
 
@@ -815,10 +821,6 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
     readonly remoteDelegate?: RemoteDelegation.RemoteDelegation["Service"]["delegate"];
     readonly failChildRead?: (kind: "controls" | "report") => boolean;
     readonly captureParserChanges?: boolean;
-    readonly projectCheckout?: {
-      root: string;
-      execute: GitVcsDriver.GitVcsDriver["Service"]["execute"];
-    };
     readonly preparedHead?: () => string;
     readonly missingCommit?: () => boolean;
     readonly deletedChild?: () => ThreadId | undefined;
@@ -826,11 +828,9 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
   }) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const workspaceRoot =
-        options?.projectCheckout?.root ??
-        (yield* fs.makeTempDirectoryScoped({ prefix: "ec-split-rev-" }));
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-split-rev-" });
       const path = yield* Path.Path;
-      if (!options?.projectCheckout) yield* fs.makeDirectory(path.join(workspaceRoot, ".git"));
+      yield* fs.makeDirectory(path.join(workspaceRoot, ".git"));
       const parentWorktreePath =
         options?.parentWorktreePath === undefined ? workspaceRoot : options.parentWorktreePath;
       const configLayer = Layer.succeedContext(
@@ -1090,7 +1090,6 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             }),
           execute: (req) =>
             Effect.gen(function* () {
-              if (options?.projectCheckout) return yield* options.projectCheckout.execute(req);
               gitExecCalls.push({
                 operation: req.operation,
                 cwd: req.cwd,
@@ -1135,9 +1134,10 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             }),
         }),
         Layer.mock(SecretRequests.SecretRequests)({}),
-        Layer.mock(RemoteDelegation.RemoteDelegation)(
-          options?.remoteDelegate === undefined ? {} : { delegate: options.remoteDelegate },
-        ),
+        Layer.mock(RemoteDelegation.RemoteDelegation)({
+          pendingRunId: () => Effect.undefined,
+          ...(options?.remoteDelegate === undefined ? {} : { delegate: options.remoteDelegate }),
+        }),
         Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
       );
 
@@ -1476,10 +1476,8 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
               [],
             );
             assert.deepEqual(probes, []);
-            assert.notMatch(
-              (yield* readTeamDelegatedTaskContext(team, review.taskId))?.reviewDiffFingerprint ??
-                "",
-              /^review-v5:/,
+            assert.isUndefined(
+              (yield* readTeamDelegatedTaskContext(team, review.taskId))?.reviewDiffFingerprint,
             );
           }).pipe(Effect.provide(harness.serviceLayer));
         }),
@@ -1513,7 +1511,8 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
         let deletedChild: ThreadId | undefined;
         let preparedHead = "1".repeat(40);
         let missingCommit = false;
-        let prompt = "";
+        let publicTask: string | undefined;
+        let childMessage: string | undefined;
         const legacyCapReceipt = scenario === "advancing with legacy cap receipt";
         const advances = scenario === "advancing" || legacyCapReceipt;
         const harness = yield* makeSplitHarness({
@@ -1522,8 +1521,9 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           preparedHead: () => preparedHead,
           missingCommit: () => missingCommit,
           onDispatch: (command) =>
-            Effect.sync(() => {
-              prompt = command.task;
+            Effect.gen(function* () {
+              publicTask = command.task;
+              childMessage = (yield* AuthenticatedDelegation)?.localLaunch?.childMessage;
             }),
         });
         const team = yield* Effect.gen(function* () {
@@ -1642,8 +1642,9 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
                 harness.assertLocalReviewGit();
               }
               if (last && scenario === "inline receipt") {
-                assert.include(prompt, "+patch-b");
-                assert.include(prompt, "ec_diff with receiptId:");
+                assert.equal(publicTask, "Review parser");
+                assert.include(childMessage, "+patch-b");
+                assert.include(childMessage, "ec_diff with receiptId:");
                 assert.isFalse(
                   harness.getGitExecCalls().some((call) => call.args.includes("diff")),
                 );
@@ -1653,7 +1654,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
                 scenario === "missing commit at handoff" ||
                 (last && scenario === "inline receipt")
               )
-                assert.match(ctx.reviewDiffFingerprint ?? "", /^review-patch:/);
+                assert.isUndefined(ctx.reviewDiffFingerprint);
               else assert.match(ctx.reviewDiffFingerprint ?? "", /^review-v5:/);
               if (scenario === "non-independent verdict")
                 yield* recordTeamDelegatedTaskContext(team, { ...ctx, ownerRole: "audit" });
@@ -1666,13 +1667,11 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             harness.settleTask(
               round.taskId,
               "completed",
-              !reviewed
-                ? "PASS"
-                : scenario === "same error"
-                  ? "FAIL\n- Lost token"
-                  : last
-                    ? "PASS"
-                    : "FAIL\n- Lost token",
+              scenario === "same error"
+                ? "FAIL\n- Lost token"
+                : last
+                  ? "PASS"
+                  : "FAIL\n- Lost token",
               scenario === "tied reviews" && reviewed
                 ? { completedAt: DateTime.makeUnsafe(DateTime.toEpochMillis(baseTime) + 99_000) }
                 : undefined,
@@ -1709,7 +1708,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           const input = {
             ...(advances ? {} : { expectedRevision: (yield* readTeamChecklist(team)).revision }),
             checklistItemId: "parser",
-            reviewIncrement: 8,
+            reviewIncrement: 100,
             fixIncrement: 0,
             reason: "Complete review",
           };
@@ -1731,7 +1730,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           assert.equal(result.extension, advances ? "granted" : "awaiting_user");
           assert.deepEqual(
             result.items[0]?.capExtensions?.map((grant) => grant.reviewIncrement) ?? [],
-            advances ? [8] : [],
+            advances ? [100] : [],
           );
           if (scenario === "reversed" || missingCommit || scenario === "inline receipt") {
             const request = result.items[0]!.capRequest!;
@@ -1744,7 +1743,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             const approved = yield* readTeamChecklist(team);
             assert.deepEqual(
               approved.items[0]?.capExtensions?.map((grant) => grant.reviewIncrement),
-              [8],
+              [100],
             );
           }
           return team;
@@ -1779,7 +1778,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             }
             const input = {
               checklistItemId: "parser",
-              reviewIncrement: 8,
+              reviewIncrement: 100,
               fixIncrement: 0,
               reason: "Complete review",
             };
@@ -1806,7 +1805,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
   it.effect("applies one approved slot at the cap and preserves replay under contention", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const harness = yield* makeSplitHarness({ captureParserChanges: true });
+        const harness = yield* makeSplitHarness();
         yield* Effect.gen(function* () {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
           const scratchpadScope = yield* teamScratchpadScope(parentThreadId);
@@ -1815,10 +1814,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             items: [{ id: "item-review-cap", text: "Iterative fixes", status: "in_progress" }],
           });
 
-          const fs = yield* FileSystem.FileSystem;
-          const file = (yield* Path.Path).join(harness.workspaceRoot, "parser.ts");
-          for (let pass = 1; pass <= 16; pass += 1) {
-            yield* fs.writeFileString(file, "version " + pass);
+          for (let pass = 1; pass <= 100; pass += 1) {
             const rev = yield* service.delegateTask(scope, {
               role: "review",
               checklistItemId: "item-review-cap",
@@ -1838,13 +1834,13 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
               mode: "async",
               clientRequestId,
             });
-          const firstBlocked = yield* requestReview("review-cap-17").pipe(Effect.flip);
+          const firstBlocked = yield* requestReview("review-cap-101").pipe(Effect.flip);
           assert.equal(firstBlocked.code, "invalid_request");
           assert.deepEqual(firstBlocked.cap, {
             kind: "review",
             checklistItemId: "item-review-cap",
-            count: 16,
-            limit: 16,
+            count: 100,
+            limit: 100,
           });
           assert.include(firstBlocked.message, "concrete progress without repeating errors");
           assert.include(firstBlocked.message, "may self-extend once");
@@ -1904,7 +1900,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           );
 
           const admissions = yield* Effect.forEach(
-            ["review-cap-17", "review-cap-racing"],
+            ["review-cap-101", "review-cap-racing"],
             (id) =>
               requestReview(id).pipe(
                 Effect.match({
@@ -1921,14 +1917,14 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           assert.deepEqual(rejected[0]?.error.cap, {
             kind: "review",
             checklistItemId: "item-review-cap",
-            count: 17,
-            limit: 17,
+            count: 101,
+            limit: 101,
           });
           assert.include(rejected[0]?.error.message, "Obtain explicit user authorization");
           assert.notInclude(rejected[0]?.error.message, "self-extend");
           const replay = yield* requestReview(admitted[0]!.id);
           assert.equal(replay.taskId, admitted[0]!.task.taskId);
-          assert.equal(harness.getDispatchCount(), 17);
+          assert.equal(harness.getDispatchCount(), 101);
         }).pipe(Effect.provide(harness.serviceLayer));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -1937,7 +1933,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
   it.effect("gives terminal guidance when eight cap extensions are exhausted", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const harness = yield* makeSplitHarness({ captureParserChanges: true });
+        const harness = yield* makeSplitHarness();
         yield* Effect.gen(function* () {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
           const scratchpadScope = yield* teamScratchpadScope(parentThreadId);
@@ -1962,27 +1958,24 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
               mode: "async",
               clientRequestId: `terminal-review-cap-${pass}`,
             });
-          const fs = yield* FileSystem.FileSystem;
-          const file = (yield* Path.Path).join(harness.workspaceRoot, "parser.ts");
-          for (let pass = 1; pass <= 16; pass++) {
-            yield* fs.writeFileString(file, "version " + pass);
+          for (let pass = 1; pass <= 100; pass++) {
             const review = yield* requestReview(pass);
             harness.settleTask(review.taskId, "completed", `Verdict: FAIL\n- Issue ${pass}`);
           }
 
           harness.advanceParentTurn();
-          const blocked = yield* requestReview(17).pipe(Effect.flip);
+          const blocked = yield* requestReview(101).pipe(Effect.flip);
           assert.equal(blocked.code, "invalid_request");
           assert.deepEqual(blocked.cap, {
             kind: "review",
             checklistItemId,
-            count: 16,
-            limit: 16,
+            count: 100,
+            limit: 100,
           });
           assert.include(blocked.message, "has reached the maximum of 8 cap extensions");
           assert.include(blocked.message, "Split or revise the checklist item");
           assert.notInclude(blocked.message, "extend_cap");
-          assert.equal(harness.getDispatchCount(), 16);
+          assert.equal(harness.getDispatchCount(), 100);
         }).pipe(Effect.provide(harness.serviceLayer));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -2058,7 +2051,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             assert.equal(first.extension, "awaiting_user");
             assert.deepEqual(request.allowance, {
               extensions: { used: 8, limit: 8, proposedLimit: 9 },
-              reviews: { used: 1, limit: 16, proposedLimit: 16 },
+              reviews: { used: 1, limit: 100, proposedLimit: 100 },
               fixes: { used: 26, limit: 26, proposedLimit: 27 },
             });
             assert.deepEqual(yield* service.requestChecklistCapExtension(scope, input), first);
@@ -2156,7 +2149,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             assert.notEqual(next.items[0]?.capRequest?.requestId, request.requestId);
             assert.deepEqual(next.items[0]?.capRequest?.allowance, {
               extensions: { used: 9, limit: 9, proposedLimit: 10 },
-              reviews: { used: 1, limit: 16, proposedLimit: 16 },
+              reviews: { used: 1, limit: 100, proposedLimit: 100 },
               fixes: { used: 27, limit: 27, proposedLimit: 28 },
             });
             assert.lengthOf(next.items[0]!.capExtensions!, 9);
@@ -2406,7 +2399,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           assert.deepEqual(blockedCap, { kind: "fix", checklistItemId, count: 12, limit: 12 });
           assert.equal(harness.getDispatchCount(), 14);
 
-          for (const id of Array.from({ length: 15 }, (_, i) => `followup-review-${i + 1}`)) {
+          for (const id of Array.from({ length: 99 }, (_, i) => `followup-review-${i + 1}`)) {
             const review = yield* delegate("review", id);
             harness.settleTask(review.taskId, "completed", "Verdict: PASS");
           }
@@ -2414,13 +2407,13 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           assert.deepEqual(reviewCap.cap, {
             kind: "review",
             checklistItemId,
-            count: 16,
-            limit: 16,
+            count: 100,
+            limit: 100,
           });
           const ordinary = yield* delegate("implementation", "ordinary-after-genuine-pass");
           const context = yield* readTeamDelegatedTaskContext(scratchpadScope, ordinary.taskId);
           assert.isNull(context?.fixForReviewTaskId);
-          assert.equal(harness.getDispatchCount(), 30);
+          assert.equal(harness.getDispatchCount(), 114);
         }).pipe(Effect.provide(Layer.fresh(harness.serviceLayer)));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -2492,7 +2485,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           assert.deepEqual(blockedCap, { kind: "fix", checklistItemId, count: 12, limit: 12 });
           assert.equal(harness.getDispatchCount(), 14);
 
-          for (const id of Array.from({ length: 14 }, (_, i) => `followup-review-${i + 1}`)) {
+          for (const id of Array.from({ length: 98 }, (_, i) => `followup-review-${i + 1}`)) {
             const review = yield* delegate("review", id);
             harness.settleTask(review.taskId, "completed", "Verdict: PASS");
           }
@@ -2500,13 +2493,13 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           assert.deepEqual(reviewCap.cap, {
             kind: "review",
             checklistItemId,
-            count: 16,
-            limit: 16,
+            count: 100,
+            limit: 100,
           });
           const ordinary = yield* delegate("implementation", "ordinary-after-genuine-pass");
           const context = yield* readTeamDelegatedTaskContext(scratchpadScope, ordinary.taskId);
           assert.isNull(context?.fixForReviewTaskId);
-          assert.equal(harness.getDispatchCount(), 29);
+          assert.equal(harness.getDispatchCount(), 113);
         }).pipe(Effect.provide(Layer.fresh(harness.serviceLayer)));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -3226,185 +3219,11 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
       ).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect.each(["direct", "handoff", "isolated handoff"] as const)(
-    "blocks unchanged local and linked review retries until the checkout changes (%s)",
-    (route) =>
-      Effect.scoped(
-        Effect.gen(function* () {
-          let remoteDispatches = 0;
-          const harness = yield* makeSplitHarness({
-            captureParserChanges: true,
-            remoteDelegate: () => {
-              remoteDispatches++;
-              return Effect.fail(
-                new OrchestratorMcpFailure({
-                  code: "orchestration_error",
-                  message: "Unexpected remote launch",
-                }),
-              );
-            },
-          });
-          yield* Effect.gen(function* () {
-            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-            const team = yield* teamScratchpadScope(parentThreadId);
-            yield* mutateTeamChecklist(team, {
-              action: "set",
-              items: [{ id: "parser", text: "Fix parser" }],
-            });
-            const coder = yield* service.delegateTask(scope, {
-              role: "implementation",
-              checklistItemId: "parser",
-              task: "Fix parser",
-              mode: "async",
-            });
-            const fs = yield* FileSystem.FileSystem;
-            const path = yield* Path.Path;
-            let reviewedRoot = harness.workspaceRoot;
-            if (route === "isolated handoff") {
-              reviewedRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-reviewed-worktree-" });
-              yield* fs.makeDirectory(path.join(reviewedRoot, ".git"));
-              const git = yield* GitVcsDriver.GitVcsDriver;
-              const context = (yield* readTeamDelegatedTaskContext(team, coder.taskId))!;
-              yield* recordTeamDelegatedTaskContext(team, {
-                ...context,
-                receiptGitBaseline: yield* captureDelegatedTaskGitBaseline(
-                  git.execute,
-                  reviewedRoot,
-                ),
-              });
-            }
-            harness.settleTask(coder.taskId, "completed", "Implemented.", {
-              worktreePath: reviewedRoot,
-            });
-            const file = path.join(reviewedRoot, "parser.ts");
-            yield* fs.writeFileString(file, "first version");
-            const review = (clientRequestId: string, linked = false) =>
-              service.delegateTask(scope, {
-                role: "review",
-                ...(route !== "direct"
-                  ? { handoffTaskIds: [coder.taskId] }
-                  : { checklistItemId: "parser" }),
-                ...(linked
-                  ? { target: { environmentId: EnvironmentId.make("environment:linked") } }
-                  : {}),
-                task: "Review the parser",
-                mode: "async",
-                clientRequestId,
-              });
-            for (const id of ["first", "second"]) {
-              const result = yield* review(id);
-              harness.settleTask(result.taskId, "completed", "FAIL\n- Defect " + id);
-            }
-            const local = yield* review("local").pipe(Effect.flip);
-            assert.match(local.message, /retry cap reached/i);
-            const remote = yield* review("remote", true).pipe(Effect.flip);
-            assert.match(remote.message, /retry cap reached/i);
-            assert.equal(remoteDispatches, 0);
-            yield* fs.writeFileString(file, "second version");
-            const next = yield* review("changed");
-            assert.isString(next.taskId);
-            assert.equal(harness.getDispatchCount(), 4);
-          }).pipe(Effect.provide(harness.serviceLayer));
-        }),
-      ).pipe(Effect.provide(NodeServices.layer)),
-  );
-
-  it.live("scopes local and linked review retries to the selected project subdirectory", () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const { execute } = yield* GitVcsDriver.GitVcsDriver;
-        const repo = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-subdir-" });
-        const root = path.join(repo, "packages", "app");
-        yield* fs.makeDirectory(root, { recursive: true });
-        const git = (...args: string[]) =>
-          execute({ operation: "ReviewRetryTest.git", cwd: repo, args });
-        yield* git("init");
-        yield* fs.writeFileString(path.join(root, "tracked.ts"), "initial");
-        yield* git("add", ".");
-        const commit = (message: string) =>
-          git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", message);
-        yield* commit("initial");
-
-        let remoteDispatches = 0;
-        const harness = yield* makeSplitHarness({
-          projectCheckout: { root, execute },
-          parentWorktreePath: null,
-          remoteDelegate: () => {
-            remoteDispatches++;
-            return Effect.fail(
-              new OrchestratorMcpFailure({
-                code: "orchestration_error",
-                message: "Unexpected remote launch",
-              }),
-            );
-          },
-        });
-        yield* Effect.gen(function* () {
-          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-          const team = yield* teamScratchpadScope(parentThreadId);
-          yield* mutateTeamChecklist(team, {
-            action: "set",
-            items: [{ id: "parser", text: "Fix parser" }],
-          });
-          const review = (id: string, linked = false) =>
-            service.delegateTask(scope, {
-              role: "review",
-              checklistItemId: "parser",
-              task: "Review parser",
-              mode: "async",
-              clientRequestId: id,
-              ...(linked
-                ? { target: { environmentId: EnvironmentId.make("environment:linked") } }
-                : {}),
-            });
-          for (const id of ["first", "second"]) {
-            const task = yield* review(id);
-            harness.settleTask(task.taskId, "completed", "FAIL\n- Defect " + id);
-          }
-          const expectBlocked = (attempt: string) =>
-            Effect.gen(function* () {
-              for (const linked of [false, true]) {
-                const rejected = yield* review(attempt + linked, linked).pipe(Effect.flip);
-                assert.match(rejected.message, /retry cap reached/i);
-              }
-              assert.equal(remoteDispatches, 0);
-              assert.equal(harness.getDispatchCount(), 2);
-            });
-          yield* expectBlocked("unchanged");
-          yield* fs.writeFileString(path.join(repo, "outside.ts"), "unrelated");
-          yield* expectBlocked("outside");
-          yield* git("add", "outside.ts");
-          yield* commit("outside only");
-          yield* expectBlocked("outside-commit");
-          yield* fs.writeFileString(path.join(root, "new.ts"), "relevant");
-          const linkedLaunch = yield* review("changed-linked", true).pipe(Effect.flip);
-          assert.match(linkedLaunch.message, /Unexpected remote launch/);
-          assert.equal(remoteDispatches, 1);
-          assert.isString((yield* review("changed")).taskId);
-          assert.equal(harness.getDispatchCount(), 3);
-        }).pipe(Effect.provide(harness.serviceLayer));
-      }),
-    ).pipe(
-      Effect.provide(
-        GitVcsDriver.layer.pipe(
-          Layer.provide(
-            ServerConfig.layerTest(process.cwd(), { prefix: "ec-review-subdir-config-" }),
-          ),
-          Layer.provide(VcsProcess.layer),
-        ),
-      ),
-      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-    ),
-  );
-
-  it.effect("enforces the handoff-only 16-pass ceiling locally and on linked environments", () =>
+  it.effect("enforces the handoff-only 100-pass ceiling locally and on linked environments", () =>
     Effect.scoped(
       Effect.gen(function* () {
         let remoteDispatches = 0;
         const harness = yield* makeSplitHarness({
-          captureParserChanges: true,
           remoteDelegate: () =>
             Effect.gen(function* () {
               remoteDispatches += 1;
@@ -3422,7 +3241,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             items: [
               {
                 id: "item-handoff-review-cap",
-                text: "Handoff-only 16-pass ceiling check",
+                text: "Handoff-only 100-pass ceiling check",
                 status: "pending",
               },
             ],
@@ -3431,16 +3250,13 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           const coderAtCap = yield* service.delegateTask(scope, {
             role: "implementation",
             checklistItemId: "item-handoff-review-cap",
-            task: "Implement 16-pass item",
+            task: "Implement 100-pass item",
             mode: "async",
             clientRequestId: "ho-coder-cap",
           });
           harness.settleTask(coderAtCap.taskId, "completed", "Done.");
 
-          const fs = yield* FileSystem.FileSystem;
-          const file = (yield* Path.Path).join(harness.workspaceRoot, "parser.ts");
-          for (let pass = 1; pass <= 16; pass += 1) {
-            yield* fs.writeFileString(file, "version " + pass);
+          for (let pass = 1; pass <= 100; pass += 1) {
             const rev = yield* service.delegateTask(scope, {
               role: "review",
               handoffTaskIds: [coderAtCap.taskId],
@@ -3455,13 +3271,13 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             .delegateTask(scope, {
               role: "review",
               handoffTaskIds: [coderAtCap.taskId],
-              task: "Review pass 17",
+              task: "Review pass 101",
               mode: "async",
-              clientRequestId: "ho-rev-cap-17",
+              clientRequestId: "ho-rev-cap-101",
             })
             .pipe(Effect.flip);
           assert.equal(capBlocked.code, "invalid_request");
-          assert.include(capBlocked.message, "limit: 16");
+          assert.include(capBlocked.message, "limit: 100");
           assert.match(capBlocked.message, /escalate/i);
 
           harness.advanceParentTurn();
@@ -3478,8 +3294,8 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           assert.deepEqual(linkedBlocked.cap, {
             kind: "review",
             checklistItemId: "item-handoff-review-cap",
-            count: 16,
-            limit: 16,
+            count: 100,
+            limit: 100,
           });
           assert.equal(remoteDispatches, 0);
           assert.equal(harness.getDispatchCount(), MAX_ITEM_REVIEW_PASSES + 1);

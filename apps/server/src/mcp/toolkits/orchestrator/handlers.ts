@@ -1,4 +1,5 @@
 import {
+  type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
   OrchestratorMcpFailure,
   type ThreadId,
@@ -11,7 +12,11 @@ import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
 import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
-import { delegatedRoleFromPrompt, isIndependentReviewerRole } from "../../delegatedTaskModes.ts";
+import {
+  delegatedRoleFromPrompt,
+  isIndependentReviewerTask,
+  isIndependentReviewerRole,
+} from "../../delegatedTaskModes.ts";
 import { readCaller } from "../../threadAccess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -62,6 +67,7 @@ const isCallerIndependentReviewerThread = Effect.fn(
       >;
       readonly subagents: ReadonlyArray<{
         readonly childThreadId: ThreadId | null;
+        readonly assignedRole?: OrchestrationV2Subagent["assignedRole"];
         readonly prompt: string;
         readonly title: string | null;
       }>;
@@ -72,11 +78,7 @@ const isCallerIndependentReviewerThread = Effect.fn(
     const parentTask = parent.subagents.find((task) => task.childThreadId === childId);
     if (
       parentTask !== undefined &&
-      isIndependentReviewerRole(
-        delegatedRoleFromPrompt(parentTask.prompt),
-        parentTask.prompt,
-        parentTask.title ?? current.title,
-      )
+      isIndependentReviewerTask(parentTask, parentTask.title ?? current.title)
     ) {
       return true;
     }
@@ -93,12 +95,10 @@ const handlers = {
       return yield* service.capabilities(scope, input);
     }),
   ),
-  delegate_task: McpToolAccess.actsAsCaller((input) =>
-    Effect.gen(function* () {
-      const scope = yield* McpInvocationContext.McpInvocationContext;
-      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.delegateTask(scope, input);
-    }),
+  delegate_task: McpToolAccess.delegatesTask((scope, input, access) =>
+    OrchestratorMcpService.OrchestratorMcpService.use((service) =>
+      service.delegateTask(scope, input, access),
+    ),
   ),
   task_status: McpToolAccess.actsAsCaller(({ taskId }) =>
     Effect.gen(function* () {

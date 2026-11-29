@@ -170,6 +170,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
                   message: {
                     messageId: newMessageId(),
                     role: "user",
+                    teamSlot: null,
                     attachments,
                     ...withMessageContext({
                       text: target.text,

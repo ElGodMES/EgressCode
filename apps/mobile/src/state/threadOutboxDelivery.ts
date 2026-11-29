@@ -17,10 +17,8 @@ import { managedRuntimeModeDenial } from "@egresscode/client-runtime/contract-la
 import {
   AGENT_TEAM_SEND_BLOCK_MESSAGES,
   isAgentTeamThread,
-  resolveAdaptiveExecutionSendPlan,
+  resolveComposerTeamSendPlan,
   resolveAdaptiveTurnIdleCompaction,
-  resolveAgentTeamSend,
-  resolveEffectiveAdaptiveExecutionSettings,
   toTeamSendProviderEntry,
 } from "@egresscode/client-runtime/team-send-plan";
 import {
@@ -161,6 +159,7 @@ function readLoadedThreadProjection(
  * for Mobile outbox turns with Web parity while respecting explicit server/project overrides.
  */
 export function resolveOutboxTurnDispatchPlan(input: {
+  readonly teamSlot?: import("@egresscode/contracts").AgentTeamSlot | null | undefined;
   readonly serverConfig: ServerConfig;
   readonly projectId: ProjectId | null;
   readonly threadProjection: OrchestrationV2ThreadProjection | null;
@@ -192,8 +191,10 @@ export function resolveOutboxTurnDispatchPlan(input: {
       }
     : undefined;
 
-  const effectiveAdaptiveSettings = resolveEffectiveAdaptiveExecutionSettings(adaptiveSettings);
-  const adaptivePlan = resolveAdaptiveExecutionSendPlan({
+  const adaptivePlan = resolveComposerTeamSendPlan({
+    teamSlot: input.teamSlot,
+    isTeammateAvailable: (selection) =>
+      !isModelSelectionUnavailable(serverConfig, selection, projectId),
     adaptiveSettings,
     configuredIdleCompaction,
     messageText,
@@ -206,52 +207,30 @@ export function resolveOutboxTurnDispatchPlan(input: {
   });
   const turnIdleCompaction = resolveAdaptiveTurnIdleCompaction(adaptivePlan.idleCompactionMode);
 
-  if (SLASH_CONTROL_COMMAND_REGEX.test(messageText.trim())) {
-    return {
-      kind: "ready",
-      modelSelection: composerSelection,
-      messageText,
-      turnIdleCompaction,
-    };
-  }
-
-  const teamDisabledByPolicy =
-    effectiveAdaptiveSettings.capabilities.teamPolicy === "disabled" ||
-    adaptivePlan.requestedMode === "native" ||
-    adaptivePlan.requestedMode === "augmented" ||
-    (adaptivePlan.requestedMode === "manual" &&
-      effectiveAdaptiveSettings.capabilities.teamPolicy !== "enabled");
-  const explicitTeamRequested =
-    !teamDisabledByPolicy &&
-    adaptivePlan.requestedMode === "team" &&
-    adaptivePlan.resolvedMode === "team";
-  const teamResolution = resolveAgentTeamSend({
-    sendToTeam: explicitTeamRequested,
-    sendWithoutTeam: teamDisabledByPolicy,
-    isExistingTeam,
-    multipleModelSelections: null,
-    roleAssignments,
-    roles,
-    providerInstanceEntries,
-    messageText,
-    composerSelection,
-  });
-  if (teamResolution.kind === "blocked") {
+  const rawControl = SLASH_CONTROL_COMMAND_REGEX.test(messageText.trim());
+  const bypassTeam = rawControl && input.teamSlot == null;
+  if (!bypassTeam && adaptivePlan.teamBlockReason) {
     return {
       kind: "blocked",
-      reasonMessage: AGENT_TEAM_SEND_BLOCK_MESSAGES[teamResolution.reason],
+      reasonMessage: AGENT_TEAM_SEND_BLOCK_MESSAGES[adaptivePlan.teamBlockReason],
     };
   }
-
-  const activeTeamPlan = teamDisabledByPolicy
-    ? null
-    : (adaptivePlan.teamPlan ?? (teamResolution.kind === "team" ? teamResolution.plan : null));
+  const activeTeamPlan = bypassTeam ? null : adaptivePlan.teamPlan;
   const effectiveModelSelection = activeTeamPlan?.selection ?? composerSelection;
-  const effectiveMessageText = activeTeamPlan
-    ? messageText.length > 0
-      ? `${activeTeamPlan.leadPrompt}\n\n${messageText}`
-      : activeTeamPlan.leadPrompt
-    : messageText;
+  if (isModelSelectionUnavailable(serverConfig, effectiveModelSelection, projectId)) {
+    const { title, detail } = describeUnavailableModelSelection(
+      serverConfig,
+      effectiveModelSelection,
+      projectId,
+    );
+    return { kind: "blocked", reasonMessage: `${title}. ${detail}` };
+  }
+  const effectiveMessageText =
+    activeTeamPlan && input.teamSlot == null && !rawControl
+      ? messageText.length > 0
+        ? `${activeTeamPlan.leadPrompt}\n\n${messageText}`
+        : activeTeamPlan.leadPrompt
+      : messageText;
 
   return {
     kind: "ready",
@@ -579,6 +558,7 @@ export const recoverEditedCreationAfterDelivery = Effect.fn("ThreadOutbox.recove
         { restore: true },
       );
       updateComposerDraftSettings(draftKey, {
+        ...(kept.teamSlot !== undefined ? { teamSlot: kept.teamSlot } : {}),
         ...(kept.modelSelection !== undefined ? { modelSelection: kept.modelSelection } : {}),
         ...(kept.runtimeMode !== undefined ? { runtimeMode: kept.runtimeMode } : {}),
         ...(kept.interactionMode !== undefined ? { interactionMode: kept.interactionMode } : {}),
@@ -688,6 +668,7 @@ export const restoreRejectedQueuedMessage = Effect.fn("ThreadOutbox.restoreRejec
       );
       if (editing()) return yield* withdraw(getComposerDraftSnapshot(draftKey));
       updateComposerDraftSettings(draftKey, {
+        ...(queuedMessage.teamSlot === undefined ? {} : { teamSlot: queuedMessage.teamSlot }),
         ...(queuedMessage.modelSelection ? { modelSelection: queuedMessage.modelSelection } : {}),
         ...(queuedMessage.runtimeMode ? { runtimeMode: queuedMessage.runtimeMode } : {}),
         ...(queuedMessage.interactionMode
@@ -1019,7 +1000,10 @@ export function createThreadOutboxDelivery(): {
     );
     if (!serverConfig) return yield* retryDelivery;
     const settings = resolveQueuedThreadSettings(queuedMessage, thread, serverConfig.providers);
-    if (isModelSelectionUnavailable(serverConfig, settings.modelSelection, thread.projectId)) {
+    if (
+      queuedMessage.teamSlot == null &&
+      isModelSelectionUnavailable(serverConfig, settings.modelSelection, thread.projectId)
+    ) {
       const { title, detail } = describeUnavailableModelSelection(
         serverConfig,
         settings.modelSelection,
@@ -1102,7 +1086,10 @@ export function createThreadOutboxDelivery(): {
       serverEnvironment.configValueAtom(queuedMessage.environmentId),
     );
     if (!currentConfig) return yield* retryDelivery;
-    if (isModelSelectionUnavailable(currentConfig, settings.modelSelection, thread.projectId)) {
+    if (
+      queuedMessage.teamSlot == null &&
+      isModelSelectionUnavailable(currentConfig, settings.modelSelection, thread.projectId)
+    ) {
       const { title, detail } = describeUnavailableModelSelection(
         currentConfig,
         settings.modelSelection,
@@ -1124,6 +1111,7 @@ export function createThreadOutboxDelivery(): {
       ),
     );
     const dispatchPlan = resolveOutboxTurnDispatchPlan({
+      teamSlot: queuedMessage.teamSlot,
       serverConfig: currentConfig,
       projectId: thread.projectId,
       threadProjection: readLoadedThreadProjection(
@@ -1135,17 +1123,6 @@ export function createThreadOutboxDelivery(): {
     });
     if (dispatchPlan.kind === "blocked") {
       return yield* restoreQueuedMessage(persistedMessage, dispatchPlan.reasonMessage);
-    }
-    if (
-      dispatchPlan.modelSelection !== sendSettings.modelSelection &&
-      isModelSelectionUnavailable(currentConfig, dispatchPlan.modelSelection, thread.projectId)
-    ) {
-      const { title, detail } = describeUnavailableModelSelection(
-        currentConfig,
-        dispatchPlan.modelSelection,
-        thread.projectId,
-      );
-      return yield* restoreQueuedMessage(persistedMessage, `${title}. ${detail}`);
     }
     if (queuedMessage.compactBeforeSend === true && dispatchPlan.turnIdleCompaction !== undefined) {
       if (!hasAccess()) return;
@@ -1188,12 +1165,17 @@ export function createThreadOutboxDelivery(): {
         threadId: queuedMessage.threadId,
         message: {
           messageId: queuedMessage.messageId,
+          ...(queuedMessage.teamSlot === undefined ? {} : { teamSlot: queuedMessage.teamSlot }),
           role: "user",
           ...serializedMessage,
           text: dispatchPlan.messageText,
           attachments: prepared.attachments,
         },
-        modelSelection: dispatchPlan.modelSelection,
+        ...(queuedMessage.teamSlot != null &&
+        (queuedMessage.dispatchMode === "auto" || queuedMessage.dispatchMode === "steer") &&
+        thread.runtime?.activeRunId
+          ? {}
+          : { modelSelection: dispatchPlan.modelSelection }),
         titleSeed: deriveThreadTitleSeed(
           { text: queuedMessage.text, attachments: queuedMessage.attachments },
           m,
@@ -1249,7 +1231,10 @@ export function createThreadOutboxDelivery(): {
       },
       serverConfig.providers,
     );
-    if (isModelSelectionUnavailable(serverConfig, settings.modelSelection, creation.projectId)) {
+    if (
+      queuedMessage.teamSlot == null &&
+      isModelSelectionUnavailable(serverConfig, settings.modelSelection, creation.projectId)
+    ) {
       const { title, detail } = describeUnavailableModelSelection(
         serverConfig,
         settings.modelSelection,
@@ -1295,7 +1280,10 @@ export function createThreadOutboxDelivery(): {
       serverEnvironment.configValueAtom(queuedMessage.environmentId),
     );
     if (!currentConfig) return yield* retryDelivery;
-    if (isModelSelectionUnavailable(currentConfig, settings.modelSelection, creation.projectId)) {
+    if (
+      queuedMessage.teamSlot == null &&
+      isModelSelectionUnavailable(currentConfig, settings.modelSelection, creation.projectId)
+    ) {
       const { title, detail } = describeUnavailableModelSelection(
         currentConfig,
         settings.modelSelection,
@@ -1317,6 +1305,7 @@ export function createThreadOutboxDelivery(): {
       ),
     );
     const dispatchPlan = resolveOutboxTurnDispatchPlan({
+      teamSlot: queuedMessage.teamSlot,
       serverConfig: currentConfig,
       projectId: creation.projectId,
       threadProjection: null,
@@ -1325,17 +1314,6 @@ export function createThreadOutboxDelivery(): {
     });
     if (dispatchPlan.kind === "blocked") {
       return yield* restoreQueuedMessage(persistedMessage, dispatchPlan.reasonMessage);
-    }
-    if (
-      dispatchPlan.modelSelection !== sendSettings.modelSelection &&
-      isModelSelectionUnavailable(currentConfig, dispatchPlan.modelSelection, creation.projectId)
-    ) {
-      const { title, detail } = describeUnavailableModelSelection(
-        currentConfig,
-        dispatchPlan.modelSelection,
-        creation.projectId,
-      );
-      return yield* restoreQueuedMessage(persistedMessage, `${title}. ${detail}`);
     }
     if (!hasAccess()) return;
     let workspace = creation;
@@ -1390,6 +1368,7 @@ export function createThreadOutboxDelivery(): {
         messageId: queuedMessage.messageId,
         createdAt: queuedMessage.createdAt,
         titleText: queuedMessage.text,
+        teamSlot: queuedMessage.teamSlot,
         ...serializedCreationMessage,
         text: dispatchPlan.messageText,
         uploadedAttachments: prepared.attachments,

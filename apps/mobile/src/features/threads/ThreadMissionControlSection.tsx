@@ -95,11 +95,10 @@ function ChecklistCapDecision({
         },
       });
       setDecisionFailed(result._tag === "Failure");
-    } catch {
-      setDecisionFailed(true);
+    } finally {
+      if (request.threadId !== threadId) refresh();
+      setBusy(false);
     }
-    if (request.threadId !== threadId) refresh();
-    setBusy(false);
   }
   const amounts = gt("Additional reviews: {reviews}. Additional fixes: {fixes}.", {
     reviews: String(request.grant.reviewIncrement),

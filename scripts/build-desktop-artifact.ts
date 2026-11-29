@@ -751,6 +751,7 @@ const WindowsPackagedPayloadValidationReason = Schema.Literals([
   "sidecar-invalid",
   "unpacked-native-missing",
   "resource-monitor-missing",
+  "workspace-publisher-missing",
   "wsl-runtime-missing",
   "wsl-runtime-invalid",
   "file-limit-exceeded",
@@ -773,6 +774,9 @@ export class WindowsPackagedPayloadValidationError extends Schema.TaggedError<Wi
     }
     if (this.reason === "unpacked-native-missing") {
       return `Windows server sidecar is missing ${String(this.missingFiles?.length ?? 0)} unpacked native files.`;
+    }
+    if (this.reason === "workspace-publisher-missing") {
+      return "Windows packaged payload is missing the workspace publisher executable.";
     }
     if (this.reason === "resource-monitor-missing") {
       return "Windows packaged payload is missing the resource monitor executable.";
@@ -998,6 +1002,8 @@ export const DESKTOP_FILE_EXCLUSIONS = [
   "!apps/desktop/resources/browser-secret/**/*",
   "!apps/desktop/prod-resources/browser-secret",
   "!apps/desktop/prod-resources/browser-secret/**/*",
+  "!apps/desktop/resources/workspace-publisher/**/*",
+  "!apps/desktop/prod-resources/workspace-publisher/**/*",
   "!apps/desktop/prod-resources/windows-server",
   "!apps/desktop/prod-resources/windows-server/**/*",
   "!apps/desktop/prod-resources/wsl-runtime.tar.gz",
@@ -2026,31 +2032,24 @@ function windowsVswherePrerequisiteScript(arch: typeof BuildArch.Type): string {
 export const preflightWindowsDesktopBuild = Effect.fn("preflightWindowsDesktopBuild")(
   function* (input: { readonly arch: typeof BuildArch.Type; readonly bundlesWslRuntime: boolean }) {
     const rustTarget = resolveResourceMonitorRustTargets("win", input.arch)[0]!;
-    const reuseResourceMonitor = yield* Config.Boolean(
-      "ECCODE_DESKTOP_REUSE_RESOURCE_MONITOR",
-    ).pipe(Config.withDefault(false));
     const python = yield* resolvePythonForNodeGyp();
     const checks = yield* Effect.all(
       {
-        rust: reuseResourceMonitor
-          ? Effect.succeed(true)
-          : Effect.all([
-              desktopBuildProbeSucceeds(ChildProcess.make("cargo", ["--version"]), "cargo"),
-              rustTargetIsInstalled(rustTarget),
-            ]).pipe(Effect.map(([cargo, target]) => cargo && target)),
+        rust: Effect.all([
+          desktopBuildProbeSucceeds(ChildProcess.make("cargo", ["--version"]), "cargo"),
+          rustTargetIsInstalled(rustTarget),
+        ]).pipe(Effect.map(([cargo, target]) => cargo && target)),
         python: Effect.succeed(python !== undefined),
-        msvc: reuseResourceMonitor
-          ? Effect.succeed(true)
-          : desktopBuildProbeSucceeds(
-              ChildProcess.make("powershell.exe", [
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                windowsVswherePrerequisiteScript(input.arch),
-              ]),
-              "Visual Studio Build Tools",
-            ),
+        msvc: desktopBuildProbeSucceeds(
+          ChildProcess.make("powershell.exe", [
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            windowsVswherePrerequisiteScript(input.arch),
+          ]),
+          "Visual Studio Build Tools",
+        ),
         tar: input.bundlesWslRuntime
           ? desktopBuildProbeSucceeds(ChildProcess.make("tar.exe", ["--version"]), "tar")
           : Effect.succeed(true),
@@ -2357,6 +2356,45 @@ export const stageLinuxCaptureHelper = Effect.fn("stageLinuxCaptureHelper")(func
       path.join(destination, "protocols"),
     );
   }
+});
+
+const publisherExecutable = "ec-workspace-publisher.exe";
+
+export const stageWorkspacePublisher = Effect.fn("stageWorkspacePublisher")(function* (input: {
+  readonly repoRoot: string;
+  readonly stageResourcesDir: string;
+  readonly arch: typeof BuildArch.Type;
+  readonly verbose: boolean;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const crate = path.join(input.repoRoot, "native/workspace-publisher");
+  const targetDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-workspace-publisher-target-" });
+  const target = resolveResourceMonitorRustTargets("win", input.arch)[0]!;
+  const crossBuild = (yield* HostProcess.Platform) !== "win32";
+  yield* runCommand(
+    ChildProcess.make("cargo", [
+      ...(crossBuild ? ["xwin"] : []),
+      "build",
+      "--locked",
+      "--release",
+      "--bin",
+      "ec-workspace-publisher",
+      "--manifest-path",
+      path.join(crate, "Cargo.toml"),
+      "--target",
+      target,
+      "--target-dir",
+      targetDir,
+    ]),
+    { label: `Build workspace publisher (${target})`, verbose: input.verbose },
+  );
+  const destination = path.join(input.stageResourcesDir, "workspace-publisher");
+  yield* fs.makeDirectory(destination, { recursive: true });
+  yield* fs.copyFile(
+    path.join(targetDir, target, "release", publisherExecutable),
+    path.join(destination, publisherExecutable),
+  );
 });
 
 export const stageResourceMonitor = Effect.fn("stageResourceMonitor")(function* (input: {
@@ -2816,7 +2854,12 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       ...DESKTOP_EXTRA_RESOURCES,
       ...(platform === "linux" ? LINUX_CAPTURE_EXTRA_RESOURCES : []),
       ...(platform === "linux" ? LINUX_BROWSER_SECRET_EXTRA_RESOURCES : []),
-      ...(platform === "win" ? WINDOWS_SERVER_EXTRA_RESOURCES : []),
+      ...(platform === "win"
+        ? [
+            ...WINDOWS_SERVER_EXTRA_RESOURCES,
+            { from: "apps/desktop/prod-resources/workspace-publisher", to: "workspace-publisher" },
+          ]
+        : []),
       ...(platform === "win" && wslRuntimeBundled ? WSL_RUNTIME_EXTRA_RESOURCES : []),
     ],
   };
@@ -3437,6 +3480,13 @@ export const validateWindowsPackagedPayload = Effect.fn(
     });
   }
 
+  if (!(yield* isFile(path.join(resourcesDir, "workspace-publisher", publisherExecutable)))) {
+    return yield* new WindowsPackagedPayloadValidationError({
+      reason: "workspace-publisher-missing",
+      packagedAppDir,
+      missingFiles: [`workspace-publisher/${publisherExecutable}`],
+    });
+  }
   const resourceMonitorPath = path.join(
     resourcesDir,
     "resource-monitor",
@@ -3832,6 +3882,14 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   }
   if (options.platform !== "win") {
     yield* fs.copy(distDirs.serverDist, path.join(stageAppDir, "apps/server/dist"));
+  }
+  if (options.platform === "win") {
+    yield* stageWorkspacePublisher({
+      repoRoot,
+      stageResourcesDir,
+      arch: options.arch,
+      verbose: options.verbose,
+    });
   }
   yield* stageResourceMonitor({
     repoRoot,

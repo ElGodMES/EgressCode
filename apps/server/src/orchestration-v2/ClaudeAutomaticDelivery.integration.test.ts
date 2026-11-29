@@ -1035,6 +1035,8 @@ it.effect("offers a continuation for a later wake after a queued continuation is
 // A steer Claude never read runs as the next turn, between the messages sent before and after
 // it, even when they share a millisecond and the later one picks another model.
 it.effect.each([
+  "Claude starts it",
+  "Claude reads a newer steer first",
   "Claude cancels it twice",
   "the Claude process exits",
   "the server restarts",
@@ -1160,6 +1162,7 @@ it.effect.each([
           | { readonly type: "start_immediately" | "queue_after_active" }
           | { readonly type: "steer_active"; readonly targetRunId: RunId },
         model?: string,
+        teamSlot?: "team1" | "team2" | null,
       ) =>
         orchestrator.dispatch({
           type: "message.dispatch",
@@ -1169,17 +1172,24 @@ it.effect.each([
           text: `Message ${id}`,
           attachments: [],
           ...(model === undefined ? {} : { modelSelection: { ...modelSelection, model } }),
+          ...(teamSlot === undefined ? {} : { teamSlot }),
           dispatchMode,
           createdBy: "user",
           creationSource: "web",
         });
-      yield* send("first", { type: "start_immediately" });
+      yield* send("first", { type: "start_immediately" }, undefined, "team1");
       yield* worker.drain();
       yield* Fiber.join(running);
       const parent = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
       yield* send("before", { type: "queue_after_active" });
       const unread = yield* pending();
-      yield* send("steer", { type: "steer_active", targetRunId: parent.id });
+      const teamSlot =
+        outcome === "the server restarts"
+          ? null
+          : outcome === "the Claude process exits"
+            ? undefined
+            : "team2";
+      yield* send("steer", { type: "steer_active", targetRunId: parent.id }, undefined, teamSlot);
       yield* worker.drain();
       yield* Fiber.join(unread);
       yield* send("after", { type: "queue_after_active" }, "claude-opus-4-1");
@@ -1187,6 +1197,70 @@ it.effect.each([
         offers.map((offer) => offer.priority),
         [undefined, "next"],
       );
+
+      const opening = (run: typeof parent) =>
+        orchestrator
+          .getThreadProjection(threadId)
+          .pipe(
+            Effect.map((projection) =>
+              projection.messages.find(
+                (row) => row.id === run.userMessageId && row.runId === run.id,
+              ),
+            ),
+          );
+      const assertRecoveredSlot = Effect.fnUntraced(function* (run: typeof parent) {
+        const recovered = yield* opening(run);
+        assert.equal(recovered?.id, steerId);
+        assert.strictEqual(recovered?.teamSlot, teamSlot);
+        const messages = yield* orchestrator
+          .streamStoredEventsFrom({ threadId, eventType: "message.updated" })
+          .pipe(
+            Stream.map((stored) => stored.event),
+            Stream.filter((event) => event.type === "message.updated"),
+            Stream.map((event) => event.payload),
+            Stream.filter((message) => message.runId === run.id && message.id === steerId),
+            Stream.take(1),
+            Stream.runCollect,
+          );
+        assert.equal(messages[0]?.id, steerId);
+        assert.strictEqual(messages[0]?.teamSlot, teamSlot);
+      });
+      if (outcome === "Claude starts it" || outcome === "Claude reads a newer steer first") {
+        const confirm = Effect.fnUntraced(function* (offer: SDKUserMessage, messageId: MessageId) {
+          const read = yield* watch(
+            (event) =>
+              event.type === "turn-item.updated" &&
+              event.payload.type === "user_message" &&
+              event.payload.messageId === messageId &&
+              event.payload.status === "completed",
+          );
+          yield* Queue.offer(
+            sdkMessages,
+            frame({
+              type: "command_lifecycle",
+              command_uuid: offer.uuid,
+              state: "started",
+              uuid: `read-${messageId}`,
+              session_id: sessionId,
+            }),
+          );
+          yield* Fiber.join(read);
+        });
+        assert.isUndefined((yield* opening(parent))?.acceptedTeamSteer);
+        if (outcome === "Claude reads a newer steer first") {
+          yield* send("single", { type: "steer_active", targetRunId: parent.id }, undefined, null);
+          yield* worker.drain();
+          assert.isUndefined((yield* opening(parent))?.acceptedTeamSteer);
+          yield* confirm(offers[2]!, MessageId.make("single"));
+          assert.isNull((yield* opening(parent))?.acceptedTeamSteer?.slot);
+        }
+        yield* confirm(offers[1]!, steerId);
+        assert.strictEqual(
+          (yield* opening(parent))?.acceptedTeamSteer?.slot,
+          outcome === "Claude starts it" ? "team2" : null,
+        );
+        return;
+      }
 
       if (outcome === "Claude cancels it twice") {
         const ended = yield* settled(parent.id, "waiting");
@@ -1208,6 +1282,8 @@ it.effect.each([
           [steerId, MessageId.make("after")],
         );
         assert.deepEqual(behind[0]?.modelSelection, modelSelection);
+        yield* assertRecoveredSlot(behind[0]!);
+        assert.isUndefined((yield* opening(parent))?.acceptedTeamSteer);
         assert.include(offeredText(offers[2]), "Message before");
         // Promoted into that run, Claude drops it again; it is queued again, then reaches Claude.
         const before = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
@@ -1250,6 +1326,7 @@ it.effect.each([
           [steerId, true],
           [MessageId.make("after"), true],
         ]);
+        yield* assertRecoveredSlot((yield* queued).find((run) => run.userMessageId === steerId)!);
         assert.equal(offers.length, 2);
         return;
       }
@@ -1278,6 +1355,7 @@ it.effect.each([
             ?.status,
           "cancelled",
         );
+        assert.isUndefined((yield* opening(parent))?.acceptedTeamSteer);
         assert.isTrue(
           after.turnItems.some(
             (item) => item.type === "system_notice" && item.message?.includes("Message steer"),
@@ -1314,6 +1392,8 @@ it.effect.each([
         [steerId, true],
         [MessageId.make("after"), true],
       ]);
+      const recovered = (yield* queued).find((run) => run.userMessageId === steerId)!;
+      yield* assertRecoveredSlot(recovered);
       assert.equal(offers.length, 2);
     }).pipe(
       Effect.provide(

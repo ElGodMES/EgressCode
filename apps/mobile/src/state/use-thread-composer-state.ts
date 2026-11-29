@@ -14,6 +14,8 @@ import {
   resolvePendingHandoff,
 } from "@egresscode/client-runtime/handoff";
 import { isAgentTeamThread } from "@egresscode/shared/agentTeamSend";
+import { lastStartedTeamSlot } from "@egresscode/client-runtime/team-send-plan";
+import { resolveAgentTeamAssignments } from "@egresscode/shared/agentTeamSend";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import {
   announcedRun,
@@ -364,12 +366,16 @@ export function useThreadComposerState(input: {
     threadProjection?.thread.agentRoles != null ||
     threadProjection?.thread.agentRoleAssignments != null ||
     isAgentTeamThread(selectedThreadMessages);
-  const effectiveRoleAssignments =
-    threadProjection?.thread.agentRoleAssignments ??
-    (serverConfig?.settings
-      ? resolveProjectSettings(serverConfig.settings, selectedThread?.projectId ?? null).settings
-          .agentRoleAssignments
-      : undefined);
+  const projectSettings = serverConfig?.settings
+    ? resolveProjectSettings(serverConfig.settings, selectedThread?.projectId ?? null).settings
+    : undefined;
+  const previousSlot = lastStartedTeamSlot(threadProjection);
+  const selectedSlot = selectedDraft.teamSlot === undefined ? previousSlot : selectedDraft.teamSlot;
+  const effectiveRoleAssignments = resolveAgentTeamAssignments(
+    selectedSlot ?? "team1",
+    threadProjection?.thread.agentRoles ?? projectSettings?.agentRoles ?? [],
+    threadProjection?.thread.agentRoleAssignments ?? projectSettings?.agentRoleAssignments,
+  );
   const orchestratorSelection = effectiveRoleAssignments?.orchestrator;
   const orchestratorProvider = orchestratorSelection
     ? serverConfig?.providers.find(
@@ -389,8 +395,8 @@ export function useThreadComposerState(input: {
   const effectiveNextTurnSelection = resolveEffectiveNextTurnModelSelection({
     selectedModelSelection: modelSelection,
     isExistingTeam,
-    sendToTeam: false,
-    sendWithoutTeam: false,
+    sendToTeam: selectedSlot != null,
+    sendWithoutTeam: selectedSlot === null,
     roleAssignments: effectiveRoleAssignments,
     orchestratorAvailable,
   });
@@ -711,12 +717,13 @@ export function useThreadComposerState(input: {
       return null;
     }
     const modelSelection = draft.modelSelection ?? thread.modelSelection;
+    const teamSlot = draft.teamSlot === undefined ? previousSlot : draft.teamSlot;
     const nextTurnModelSelection =
       resolveEffectiveNextTurnModelSelection({
         selectedModelSelection: modelSelection ?? null,
         isExistingTeam,
-        sendToTeam: false,
-        sendWithoutTeam: false,
+        sendToTeam: selectedSlot != null,
+        sendWithoutTeam: selectedSlot === null,
         roleAssignments: effectiveRoleAssignments,
         orchestratorAvailable,
       }) ?? modelSelection;
@@ -907,6 +914,7 @@ export function useThreadComposerState(input: {
       if (appAtomRegistry.get(composerContextImportsAtom)[threadKey]) return null;
       const current = getComposerDraftSnapshot(threadKey);
       if (
+        current.teamSlot !== draft.teamSlot ||
         current.text !== draft.text ||
         JSON.stringify(current.context) !== JSON.stringify(draft.context) ||
         JSON.stringify(current.modelSelection) !== JSON.stringify(draft.modelSelection) ||
@@ -927,7 +935,8 @@ export function useThreadComposerState(input: {
     // An approval redirect must steer the waiting turn instead of queueing behind it.
     const activeTurnDefault = beforeDispatch !== undefined ? "steer" : followUpBehavior;
     const followUpAction = resolveComposerDispatchMode({
-      running: activeThreadBusy && canSteerActiveTurn,
+      running: activeThreadBusy,
+      canSteer: canSteerActiveTurn,
       alternateModifier: followUpOverride !== undefined && followUpOverride !== activeTurnDefault,
       activeTurnDefault,
     });
@@ -964,6 +973,7 @@ export function useThreadComposerState(input: {
       text,
       attachments,
       context: draft.context,
+      ...(teamSlot === undefined ? {} : { teamSlot }),
       modelSelection,
       runtimeMode: draft.runtimeMode ?? thread.runtimeMode,
       interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,

@@ -113,7 +113,7 @@ function replayValueMatches(expected: unknown, actual: unknown): boolean {
   return Object.is(expected, actual);
 }
 
-const ADAPTER_REQUEST_ID = /^ec-(?:prompt-)?\d+$/u;
+const ADAPTER_REQUEST_ID = /^ec-(?:(?:prompt|compact)-)?\d+$/u;
 
 function adapterRequestId(frame: unknown): string | undefined {
   const id = isRecord(frame) ? frame.id : undefined;
@@ -126,7 +126,7 @@ function withRequestId(expected: unknown, actual: unknown): unknown {
   return isRecord(expected) &&
     actualId !== undefined &&
     (adapterRequestId(expected) !== undefined ||
-      (expected.type === "prompt" && expected.id === undefined))
+      ((expected.type === "prompt" || expected.type === "compact") && expected.id === undefined))
     ? { ...expected, id: actualId }
     : expected;
 }
@@ -178,6 +178,7 @@ interface PiReplayProcess {
   readonly ordinal: number;
   readonly stdout: Queue.Queue<Uint8Array, Cause.Done>;
   readonly ids: Map<string, string>;
+  legacyCompactId?: string;
   open: boolean;
 }
 
@@ -287,6 +288,14 @@ class PiReplayController {
       const actualId = adapterRequestId(actual);
       if (recordedId !== undefined && actualId !== undefined) {
         process.ids.set(recordedId, actualId);
+      } else if (
+        isRecord(entry.frame) &&
+        entry.frame.type === "compact" &&
+        actualId !== undefined
+      ) {
+        // The historical recording runs one unnumbered compact at a time.
+        if (process.legacyCompactId !== undefined) return false;
+        process.legacyCompactId = actualId;
       }
       this.consumed.add(index);
       while (this.consumed.has(this.cursor)) this.cursor += 1;
@@ -314,7 +323,16 @@ class PiReplayController {
       if (!process.open) continue;
       const frame = entry.frame;
       const recordedId = isRecord(frame) ? frame.id : undefined;
-      const reboundId = typeof recordedId === "string" ? process.ids.get(recordedId) : undefined;
+      let reboundId = typeof recordedId === "string" ? process.ids.get(recordedId) : undefined;
+      if (
+        recordedId === undefined &&
+        isRecord(frame) &&
+        frame.type === "response" &&
+        frame.command === "compact"
+      ) {
+        reboundId = process.legacyCompactId;
+        delete process.legacyCompactId;
+      }
       const rebound =
         isRecord(frame) && reboundId !== undefined ? { ...frame, id: reboundId } : frame;
       Queue.offerUnsafe(process.stdout, new TextEncoder().encode(`${encodeJsonLine(rebound)}\n`));

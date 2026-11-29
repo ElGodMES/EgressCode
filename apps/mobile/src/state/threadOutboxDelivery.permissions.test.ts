@@ -1,6 +1,8 @@
 import {
   AuthOrchestrationOperateScope,
   CommandId,
+  DEFAULT_UNIFIED_SETTINGS,
+  type ServerConfig,
   EnvironmentId,
   MessageId,
   ProjectId,
@@ -27,7 +29,7 @@ const state = vi.hoisted(() => ({
   interaction: vi.fn(),
   prepare: vi.fn(),
   checkout: vi.fn(),
-  modelUnavailable: vi.fn(() => false),
+  modelUnavailable: vi.fn<typeof import("../lib/modelOptions").isModelSelectionUnavailable>(),
   familyMount: vi.fn(() => () => {}),
   threadShells: null as unknown as Atom.Writable<ReadonlyArray<unknown>>,
   manager: null as unknown as ReturnType<
@@ -160,11 +162,14 @@ vi.mock("./use-composer-drafts", async () => {
     setFreshSessionPending: vi.fn(),
     undoComposerDraftMerge: vi.fn(),
     updateComposerDraftSettings: vi.fn(),
-    waitForComposerDraftsLoaded: vi.fn(),
+    waitForComposerDraftsLoaded: vi.fn(async () => {}),
   };
 });
 
 import { appAtomRegistry } from "./atom-registry";
+import { scopedThreadKey } from "../lib/scopedEntities";
+import { threadComposerErrorsAtom } from "./thread-composer-error";
+import { serverEnvironment } from "./server";
 import { environmentSession } from "./session";
 import { dispatchingQueuedMessageIdsAtom, editingQueuedMessageIdsAtom } from "./use-thread-outbox";
 
@@ -395,6 +400,32 @@ describe("queued task operation access", () => {
     expect(state.start).toHaveBeenCalledOnce();
     expect(remaining()).toEqual([]);
   });
+
+  it.each(["auto", "steer"] as const)(
+    "keeps the Single Agent picker selection for active %s delivery",
+    async (dispatchMode) => {
+      const modelSelection = {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "picked-model",
+        options: [{ id: "reasoningEffort", value: "high" }],
+      };
+      appAtomRegistry.set(state.threadShells, [
+        { ...state.thread, runtime: { activeRunId: "running" } },
+      ]);
+      setOperateGrant("secondary", true);
+      await state.manager.enqueue(
+        message({ text: "active follow-up", teamSlot: null, modelSelection, dispatchMode }),
+      );
+      await runDrain();
+      expect(state.start.mock.calls.map(([request]) => request.input)).toMatchObject([
+        {
+          dispatchMode,
+          message: { teamSlot: null, text: "active follow-up" },
+          modelSelection,
+        },
+      ]);
+    },
+  );
 
   it("stops the remaining settings and turn commands when an earlier update loses access", async () => {
     setOperateGrant("secondary", true);
@@ -752,6 +783,91 @@ describe("queued delivery timing", () => {
     await allDelivered;
     expect(state.start).toHaveBeenCalledTimes(2);
   });
+
+  it.each([
+    { text: "/compact", active: false, disableWorker: false, extraWorker: false },
+    { text: "/clear", active: true, disableWorker: false, extraWorker: false },
+    { text: "/compact", active: false, disableWorker: true, extraWorker: false },
+    { text: "/clear", active: true, disableWorker: true, extraWorker: false },
+    { text: "Continue", active: false, disableWorker: true, extraWorker: false },
+    { text: "/compact", active: false, disableWorker: true, extraWorker: true },
+  ])(
+    "checks queued Team 2 $text on reconnect (active: $active, disabled worker: $disableWorker, extra worker: $extraWorker)",
+    async ({ text, active, disableWorker, extraWorker }) => {
+      const env = EnvironmentId.make("secondary");
+      const environments = workspaceConnections.environmentsAtom as unknown as Atom.Writable<
+        ReadonlyArray<{ environmentId: string; connectionState: string }>
+      >;
+      const connected = appAtomRegistry.get(environments);
+      const configAtom = serverEnvironment.configValueAtom(env) as Atom.Writable<ServerConfig>;
+      state.cleanups.push(appAtomRegistry.mount(configAtom));
+      const original = appAtomRegistry.get(configAtom);
+      const lead = { instanceId: ProviderInstanceId.make("codex"), model: "team-lead" };
+      const worker = { instanceId: ProviderInstanceId.make("worker"), model: "worker-model" };
+      const provider = { ...original.providers[0]!, enabled: true, status: "ready" as const };
+      const { isModelSelectionUnavailable } =
+        await vi.importActual<typeof import("../lib/modelOptions")>("../lib/modelOptions");
+      state.modelUnavailable.mockImplementation(isModelSelectionUnavailable);
+      appAtomRegistry.set(configAtom, {
+        ...original,
+        providers: [provider, { ...provider, instanceId: worker.instanceId }],
+        settings: {
+          ...DEFAULT_UNIFIED_SETTINGS,
+          providerInstances: {
+            [lead.instanceId]: { driver: provider.driver, enabled: true },
+            [worker.instanceId]: { driver: provider.driver, enabled: true },
+          },
+          projectSettingsOverrides: {
+            project: { providerInstances: { [worker.instanceId]: { enabled: !disableWorker } } },
+          },
+          agentRoles: [
+            { id: "orchestrator", label: "Lead", fallbackModelSelection: lead },
+            { id: "coder", label: "Coder", fallbackModelSelection: worker },
+            ...(extraWorker
+              ? [{ id: "reviewer", label: "Reviewer", fallbackModelSelection: lead }]
+              : []),
+          ],
+        },
+      });
+      state.cleanups.push(() => {
+        appAtomRegistry.set(configAtom, original);
+        appAtomRegistry.set(environments, connected);
+      });
+      appAtomRegistry.set(environments, [{ environmentId: env, connectionState: "disconnected" }]);
+      appAtomRegistry.set(state.threadShells, [
+        {
+          ...state.thread,
+          projectId: ProjectId.make("project"),
+          runtime: active ? { activeRunId: "running" } : null,
+        },
+      ]);
+      setOperateGrant(env, true);
+      await state.manager.enqueue(message({ text, teamSlot: "team2", dispatchMode: "auto" }));
+      startDelivery();
+      expect(state.start).not.toHaveBeenCalled();
+      await deliveryAfter(() => appAtomRegistry.set(environments, connected));
+      if (disableWorker && !extraWorker) {
+        expect(state.start).not.toHaveBeenCalled();
+        expect(state.draftText).toContain(text);
+        expect(
+          appAtomRegistry.get(threadComposerErrorsAtom)[
+            scopedThreadKey(env, ThreadId.make("thread"))
+          ]?.message,
+        ).toBe("No teammates available.");
+        return;
+      }
+      expect(state.start.mock.calls.map(([request]) => request.input)).toMatchObject([
+        {
+          message: { text, teamSlot: "team2" },
+        },
+      ]);
+      expect(state.start.mock.calls[0]?.[0].input.modelSelection).toEqual(
+        active ? undefined : lead,
+      );
+      expect(state.modelUnavailable).toHaveBeenCalledWith(expect.anything(), lead, "project");
+      expect(remaining()).toEqual([]);
+    },
+  );
 
   it("sends at once when its environment reconnects instead of waiting out the backoff", async () => {
     setOperateGrant("secondary", true);

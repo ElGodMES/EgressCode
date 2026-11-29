@@ -139,13 +139,12 @@ import {
   draftSendState,
   type AdaptiveExecutionSettingsPatch,
   type MultipleModelTarget,
+  lastStartedTeamSlot,
   readTeamSendOverride,
-  resolveAdaptiveExecutionSendPlan,
+  resolveComposerTeamSendPlan,
   resolveAdaptiveTurnIdleCompaction,
-  resolveEffectiveAdaptiveExecutionSettings,
   resolveMultipleModelTargets,
   prepareTurnAttachments,
-  resolveAgentTeamSend,
   restoreComposerDraft,
   routeAdaptiveExecutionOverrideAtom,
   type TeamSendOverride,
@@ -747,21 +746,22 @@ export function useComposerSend(input: ComposerSendInput) {
       onAdvanceActivePendingUserInput();
       return;
     }
-    if (!sendCtx?.providerAvailable) {
+    if (!sendCtx) {
       notifyDirectAnnotationAttached();
       return;
     }
     // With an Orchestrator role assigned, a multi-model send becomes one
     // orchestrated team: the orchestrator's model gets the roster and
     // delegates via `delegate_task`, instead of independent fan-out threads.
-    const teamThread =
+    const teamProjection =
       !isLocalDraftThread && activeThread !== undefined
         ? appAtomRegistry.get(
             environmentThreadDetails.quietThreadAtom(
               scopeThreadRef(activeThread.environmentId, activeThread.id),
             ),
-          )?.projection.thread
+          )?.projection
         : undefined;
+    const teamThread = teamProjection?.thread;
     const isExistingTeam =
       !isLocalDraftThread &&
       activeThread !== undefined &&
@@ -777,6 +777,7 @@ export function useComposerSend(input: ComposerSendInput) {
     const routeTeamSendOverride = readTeamSendOverride(
       teamSendOverridesByThreadKeyRef?.current,
       routeThreadKey,
+      lastStartedTeamSlot(teamProjection),
     );
     const environmentServerSettings =
       readEnvironmentPresentation(environmentId)?.serverConfig?.settings;
@@ -805,14 +806,10 @@ export function useComposerSend(input: ComposerSendInput) {
       adaptiveExecutionOverridesByThreadKeyRef?.current[routeThreadKey] ??
       appAtomRegistry.get(routeAdaptiveExecutionOverrideAtom(routeThreadKey)) ??
       null;
-    const effectiveAdaptiveSettings = resolveEffectiveAdaptiveExecutionSettings(
-      { ...baseAdaptiveExecution, usageSaver: effectiveUsageSaver },
-      routeAdaptiveOverride,
-    );
     const effectiveConfiguredIdleCompaction =
       configuredIdleCompactionInput ??
       (effectiveServerSettings ? globalIdleCompaction(effectiveServerSettings) : undefined);
-    const adaptiveSendPlan = resolveAdaptiveExecutionSendPlan({
+    const adaptiveSendPlan = resolveComposerTeamSendPlan({
       adaptiveSettings: {
         ...baseAdaptiveExecution,
         usageSaver: effectiveUsageSaver,
@@ -824,6 +821,7 @@ export function useComposerSend(input: ComposerSendInput) {
       hasExistingScratchpadState,
       hasExistingChecklistState,
       workspaceRootCount: 1 + (effectiveServerSettings?.additionalWorkspaceRoots.length ?? 0),
+      teamSlot: sendCtx.multipleModelSelections !== null ? null : routeTeamSendOverride.teamSlot,
       sendToTeam: routeTeamSendOverride.sendToTeam,
       sendWithoutTeam: routeTeamSendOverride.sendWithoutTeam,
       multipleModelSelections: sendCtx.multipleModelSelections,
@@ -832,41 +830,22 @@ export function useComposerSend(input: ComposerSendInput) {
       providerInstanceEntries,
       composerSelection: sendCtx.selectedModelSelection,
     });
-    const teamDisabledByPolicy =
-      effectiveAdaptiveSettings.capabilities.teamPolicy === "disabled" ||
-      (!routeTeamSendOverride.sendToTeam &&
-        (effectiveAdaptiveSettings.executionMode === "native" ||
-          effectiveAdaptiveSettings.executionMode === "augmented" ||
-          (effectiveAdaptiveSettings.executionMode === "manual" &&
-            effectiveAdaptiveSettings.capabilities.teamPolicy !== "enabled")));
-    const teamSendResolution = teamDisabledByPolicy
-      ? { kind: "none" as const }
-      : resolveAgentTeamSend({
-          overridesByRouteKey: teamSendOverridesByThreadKeyRef?.current,
-          routeKey: routeThreadKey,
-          isExistingTeam,
-          multipleModelSelections: sendCtx.multipleModelSelections,
-          roleAssignments: teamThread?.agentRoleAssignments ?? agentRoleAssignments,
-          roles: teamThread?.agentRoles ?? agentRoles,
-          providerInstanceEntries,
-          messageText: sendCtx.prompt,
-          composerSelection: sendCtx.selectedModelSelection,
-        });
-    if (teamSendResolution.kind === "blocked") {
+    const blockReason = adaptiveSendPlan.teamBlockReason;
+    if (blockReason && !queuedRunEdit.isEditing) {
       toastManager.add(
         stackedThreadToast({
           type: "warning",
           title: "Team send unavailable",
-          description: AGENT_TEAM_SEND_BLOCK_MESSAGES[teamSendResolution.reason],
+          description: AGENT_TEAM_SEND_BLOCK_MESSAGES[blockReason],
         }),
       );
       return;
     }
-    const agentTeamPlan = teamDisabledByPolicy
-      ? null
-      : teamSendResolution.kind === "team"
-        ? teamSendResolution.plan
-        : adaptiveSendPlan.teamPlan;
+    const agentTeamPlan = adaptiveSendPlan.teamPlan;
+    if (!sendCtx.providerAvailable && (!agentTeamPlan || routeTeamSendOverride.teamSlot == null)) {
+      notifyDirectAnnotationAttached();
+      return;
+    }
     const multipleModelSelections = agentTeamPlan ? null : sendCtx.multipleModelSelections;
     const approvalFeedbackTarget = pendingApprovalsRef.current.find(
       (approval) =>
@@ -1103,9 +1082,10 @@ export function useComposerSend(input: ComposerSendInput) {
       environmentContexts: composerEnvironmentContextsSnapshot,
       messageText: rawMessageTextForSend,
     } = sendSnapshot;
-    const messageTextForSend = agentTeamPlan
-      ? `${agentTeamPlan.leadPrompt}\n\n${rawMessageTextForSend || ATTACHMENT_ONLY_BOOTSTRAP_PROMPT}`
-      : rawMessageTextForSend;
+    const messageTextForSend =
+      agentTeamPlan && routeTeamSendOverride.teamSlot == null
+        ? `${agentTeamPlan.leadPrompt}\n\n${rawMessageTextForSend || ATTACHMENT_ONLY_BOOTSTRAP_PROMPT}`
+        : rawMessageTextForSend;
     const {
       missingWorktreeBaseBranch,
       baseBranchForWorktree,
@@ -1422,7 +1402,11 @@ export function useComposerSend(input: ComposerSendInput) {
         return;
       }
     }
-    if (agentTeamPlan && routeTeamSendOverride.sendToTeam) {
+    if (
+      agentTeamPlan &&
+      routeTeamSendOverride.teamSlot === undefined &&
+      routeTeamSendOverride.sendToTeam
+    ) {
       updateTeamSendOverride?.(routeThreadKey, { sendToTeam: false });
     }
     if (sendQueuesBehindSetup) {
@@ -1646,6 +1630,9 @@ export function useComposerSend(input: ComposerSendInput) {
           threadId: threadIdForSend,
           message: {
             messageId: messageIdForSend,
+            ...(routeTeamSendOverride.teamSlot === undefined
+              ? {}
+              : { teamSlot: routeTeamSendOverride.teamSlot }),
             role: "user",
             attachments: turnAttachmentsResult.value,
             ...withMessageContext({
@@ -1655,7 +1642,11 @@ export function useComposerSend(input: ComposerSendInput) {
               ),
             }),
           },
-          modelSelection: selectedModelSelectionForSend,
+          ...(routeTeamSendOverride.teamSlot != null &&
+          phase === "running" &&
+          (turnDispatchMode === "steer" || turnDispatchMode === "auto")
+            ? {}
+            : { modelSelection: selectedModelSelectionForSend }),
           titleSeed: title,
           runtimeMode,
           interactionMode: DEFAULT_INTERACTION_MODE,

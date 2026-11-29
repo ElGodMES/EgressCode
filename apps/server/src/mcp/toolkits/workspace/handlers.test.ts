@@ -1,7 +1,9 @@
 // @effect-diagnostics nodeBuiltinImport:off - spying on NodeFS.promises.readdir and creating test symlinks
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as PlatformNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it, vi } from "@effect/vitest";
 import {
@@ -19,6 +21,7 @@ import {
   TrimmedNonEmptyString,
   VcsProcessSpawnError,
 } from "@egresscode/contracts";
+import * as HostProcess from "@egresscode/shared/HostProcess";
 import { MAX_LINEAGE_DEPTH } from "@egresscode/shared/scratchpad";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -40,6 +43,8 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ServerConfig from "../../../config.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
+import * as ProjectStore from "../../../orchestration-v2/ProjectStore.ts";
+import * as SqlitePersistence from "../../../persistence/Sqlite.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import {
@@ -56,6 +61,7 @@ import * as KnownWorkspaces from "../../../workspace/KnownWorkspaces.ts";
 import * as WorkspaceEntries from "../../../workspace/WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "../../../workspace/WorkspaceFileSystem.ts";
 import * as WorkspacePaths from "../../../workspace/WorkspacePaths.ts";
+import { WorkspacePublisherBinary } from "../../../workspace/WorkspacePublisher.ts";
 import { ACP_INLINE_CAP_BYTES, ACP_REGISTRY_INLINE_CAP_BYTES } from "../../acpCallers.ts";
 import { advertisedJsonSchema } from "../../advertisedJsonSchema.ts";
 import {
@@ -84,6 +90,8 @@ import {
 } from "./limits.ts";
 import { WorkspaceToolkit } from "./tools.ts";
 
+const testPublisherBinary = process.env.EC_TEST_WORKSPACE_PUBLISHER;
+const testPublisherSha256 = process.env.EC_TEST_WORKSPACE_PUBLISHER_SHA256;
 const environmentId = EnvironmentId.make("environment:workspace");
 const parentThreadId = ThreadId.make("thread:ws-parent");
 const childThreadId = ThreadId.make("thread:ws-child");
@@ -110,6 +118,8 @@ const makeLayer = (input: {
   readonly delegatedRole?: "inspector" | "planner";
   readonly clientAccess?: McpInvocationContext.McpClientCaller["access"];
   readonly workspaceRoot: string;
+  readonly publisherIntegration?: boolean;
+  readonly publisherBinary?: string;
   readonly shells?: Readonly<Record<string, OrchestrationV2ThreadShell>>;
   readonly vcsRun?: VcsProcess.VcsProcess["Service"]["run"];
   readonly serverSettings?: ServerSettingsModel;
@@ -168,25 +178,55 @@ const makeLayer = (input: {
   const layerServerConfig =
     input.configLayer ??
     ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix: "ec-ws-mcp-test-" });
-  const layerWorkspaceEntries = Layer.mock(WorkspaceEntries.WorkspaceEntries)({
-    searchContents:
-      input.workspaceSearchContents ??
-      ((searchInput) =>
-        Effect.fail(
-          new WorkspaceEntries.WorkspaceEntriesReadDirectoryError({
-            cwd: searchInput.cwd,
-            partialPath: "",
-            parentPath: searchInput.cwd,
-            cause: "No indexed search backend in test",
+  const layerWorkspaceEntries = input.publisherIntegration
+    ? WorkspaceEntries.layer.pipe(
+        Layer.provide(WorkspacePaths.layer),
+        Layer.provide(layerServerConfig),
+      )
+    : Layer.mock(WorkspaceEntries.WorkspaceEntries)({
+        searchContents:
+          input.workspaceSearchContents ??
+          ((searchInput) =>
+            Effect.fail(
+              new WorkspaceEntries.WorkspaceEntriesReadDirectoryError({
+                cwd: searchInput.cwd,
+                partialPath: "",
+                parentPath: searchInput.cwd,
+                cause: "No indexed search backend in test",
+              }),
+            )),
+      });
+  const layerKnownWorkspaces = input.publisherIntegration
+    ? KnownWorkspaces.layer.pipe(
+        Layer.provide(layerServerConfig),
+        Layer.provide(SqlitePersistence.layerMemory),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
+        Layer.provide(
+          Layer.mock(ProjectStore.ProjectStoreV2)({
+            listShells: () =>
+              Effect.succeed([
+                {
+                  id: projectId,
+                  title: "Publisher fixture",
+                  workspaceRoot: input.workspaceRoot,
+                  defaultModelSelection: null,
+                  scripts: [],
+                  createdAt: "2026-01-01T00:00:00.000Z",
+                  updatedAt: "2026-01-01T00:00:00.000Z",
+                },
+              ]),
           }),
-        )),
-  });
+        ),
+      )
+    : Layer.mock(KnownWorkspaces.KnownWorkspaces)({ assertContains: () => Effect.void });
   const layerWorkspaceFileSystem = WorkspaceFileSystem.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
         WorkspacePaths.layer,
+        Layer.succeed(WorkspacePublisherBinary, input.publisherBinary ?? testPublisherBinary ?? ""),
         layerWorkspaceEntries,
-        Layer.mock(KnownWorkspaces.KnownWorkspaces)({ assertContains: () => Effect.void }),
+        layerKnownWorkspaces,
         layerServerConfig,
         input.mutationGate === undefined
           ? Layer.empty
@@ -4025,6 +4065,363 @@ it.effect(
     ).pipe(Effect.provide(NodeServices.layer)),
 );
 
+const windowsIntegration = it.live.runIf(HostProcess.Platform.defaultValue() === "win32");
+const requireLocalPublisher = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  if (!testPublisherBinary || !NodePath.isAbsolute(testPublisherBinary)) {
+    throw new Error(
+      "Run native/workspace-publisher/verify.ps1 to supply the locked Cargo artifact.",
+    );
+  }
+  expect(testPublisherSha256).toMatch(/^[a-f0-9]{64}$/i);
+  const actual = NodeCrypto.hash("sha256", yield* fs.readFile(testPublisherBinary));
+  expect(actual).toBe(testPublisherSha256?.toLowerCase());
+  yield* Effect.logInfo(`Handler fixture publisher ${testPublisherBinary} SHA-256 ${actual}`);
+});
+
+windowsIntegration(
+  "denies a mismatched retained directory before entering the mutation queue",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* requireLocalPublisher;
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped();
+        const other = yield* fs.makeTempDirectoryScoped();
+        const reservedDirectory = NodePath.join(root, "src", "auth");
+        yield* fs.makeDirectory(reservedDirectory, { recursive: true });
+        const configDir = yield* fs.makeTempDirectoryScoped();
+        const configLayer = ServerConfig.ServerConfig.layerTest(process.cwd(), configDir);
+        const scope = yield* teamScratchpadScope(parentThreadId).pipe(Effect.provide(configLayer));
+        yield* reserveTeamFiles(scope, {
+          ownerThreadId: childThreadId,
+          ownerLabel: "Fixture owner",
+          root,
+          files: ["src/auth"],
+          mode: "block",
+          ttlMinutes: 10,
+        }).pipe(Effect.provide(configLayer));
+        const open = NodeFS.promises.open;
+        const spy = vi
+          .spyOn(NodeFS.promises, "open")
+          .mockImplementation((path, ...args) => open(path === root ? other : path, ...args));
+        yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()));
+        const result = yield* call("ec_ws_replace", {
+          path: "src/auth/missing.ts",
+          old: "",
+          new: "contents",
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              workspaceRoot: root,
+              publisherIntegration: true,
+              configLayer,
+              mutationGate: Effect.die("mismatched directory reached mutation"),
+              mutationQueue: Effect.die("mismatched directory reached queue"),
+            }),
+          ),
+        );
+        expect(result).toMatchObject({
+          code: "capability_denied",
+          message: expect.stringContaining("directory identity or access changed"),
+        });
+        spy.mockRestore();
+        const reserved = yield* call("ec_ws_replace", {
+          path: "src/auth/missing.ts",
+          old: "",
+          new: "contents",
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              workspaceRoot: root,
+              publisherIntegration: true,
+              configLayer,
+            }),
+          ),
+        );
+        expect(reserved).toMatchObject({
+          code: "capability_denied",
+          message: expect.stringContaining("reserved"),
+        });
+        expect(yield* fs.readDirectory(reservedDirectory)).toEqual([]);
+        expect(yield* fs.readDirectory(other)).toEqual([]);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+windowsIntegration(
+  "rechecks the thread's exact writable root while the selected directory is held",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* requireLocalPublisher;
+        const fs = yield* FileSystem.FileSystem;
+        const project = yield* fs.makeTempDirectoryScoped();
+        const additional = NodePath.join(project, "additional");
+        yield* fs.makeDirectory(additional);
+        let listed = true;
+        const open = NodeFS.promises.open;
+        const spy = vi.spyOn(NodeFS.promises, "open").mockImplementation(async (path, ...args) => {
+          const handle = await open(path, ...args);
+          if (path === additional) listed = false;
+          return handle;
+        });
+        yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()));
+        const result = yield* call("ec_ws_replace", {
+          root: additional,
+          path: "missing",
+          old: "",
+          new: "contents",
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              workspaceRoot: project,
+              publisherIntegration: true,
+              getSettings: Effect.sync(() => ({
+                ...DEFAULT_SERVER_SETTINGS,
+                additionalWorkspaceRoots: listed ? [additional] : [],
+              })),
+            }),
+          ),
+        );
+        expect(listed).toBe(false);
+        expect(result).toMatchObject({
+          message: expect.stringContaining("exact configured workspace root"),
+        });
+        expect(yield* fs.readDirectory(additional)).toEqual([]);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("reports an unsupported installation separately from required helper cases", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const result = yield* call("ec_ws_replace", {
+        path: "missing",
+        old: "",
+        new: "contents",
+      }).pipe(
+        Effect.provide(
+          makeLayer({
+            callerId: parentThreadId,
+            workspaceRoot: root,
+            publisherIntegration: true,
+            publisherBinary: NodePath.join(root, "uninstalled-helper.exe"),
+          }),
+        ),
+      );
+      expect(result).toMatchObject({
+        message: expect.stringContaining(
+          (yield* HostProcess.Platform) === "win32"
+            ? "publisher unavailable"
+            : "requires a Windows server",
+        ),
+      });
+      expect(yield* fs.readDirectory(root)).toEqual([]);
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+windowsIntegration("opens an independently registered linked worktree beneath a bare project", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      yield* requireLocalPublisher;
+      const fs = yield* FileSystem.FileSystem;
+      const { run } = yield* VcsProcess.VcsProcess;
+      const parent = yield* fs.makeTempDirectoryScoped();
+      const project = NodePath.join(parent, "repo");
+      const worktree = NodePath.join(project, "linked");
+      yield* run({
+        operation: "fixture.init",
+        command: "git",
+        args: ["init", "--bare", project],
+        cwd: parent,
+      });
+      yield* run({
+        operation: "fixture.link",
+        command: "git",
+        args: ["--git-dir=.", "worktree", "add", "--orphan", "-b", "linked", worktree],
+        cwd: project,
+      });
+      const response = yield* call("ec_ws_replace", {
+        path: "created",
+        old: "",
+        new: "linked",
+      }).pipe(
+        Effect.provide(
+          makeLayer({
+            callerId: parentThreadId,
+            workspaceRoot: project,
+            publisherIntegration: true,
+            vcsRun: run,
+            shells: {
+              [parentThreadId]: {
+                ...liveThreadShell(parentThreadId),
+                projectId,
+                worktreePath: worktree,
+              },
+            },
+          }),
+        ),
+      );
+      expect(response).toEqual(expect.stringContaining("OK created"));
+      yield* Effect.logInfo(String(response));
+      expect(yield* fs.readFileString(NodePath.join(worktree, "created"))).toBe("linked");
+
+      for (const workspaceRoot of [parent, worktree]) {
+        const denied = yield* call("ec_ws_replace", {
+          root: worktree,
+          path: "unregistered",
+          old: "",
+          new: "fixture",
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              workspaceRoot,
+              publisherIntegration: true,
+              serverSettings: { ...DEFAULT_SERVER_SETTINGS, additionalWorkspaceRoots: [worktree] },
+              vcsRun: run,
+            }),
+          ),
+        );
+        expect(denied).toMatchObject({ message: expect.stringContaining("directory protections") });
+        expect(yield* fs.exists(NodePath.join(worktree, "unregistered"))).toBe(false);
+      }
+    }),
+  ).pipe(Effect.provide(VcsProcess.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
+);
+
+windowsIntegration(
+  "empty old preserves existing files and admits exactly one concurrent creator",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* requireLocalPublisher;
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped();
+        const layer = makeLayer({
+          callerId: parentThreadId,
+          workspaceRoot: root,
+          publisherIntegration: true,
+        });
+        yield* Effect.gen(function* () {
+          const entries = yield* WorkspaceEntries.WorkspaceEntries;
+          const indexed = () => entries.search({ cwd: root, query: "winner", limit: 10 });
+          expect((yield* indexed()).entries).toHaveLength(0);
+          const create = (path: string, content: string) =>
+            call("ec_ws_replace", { path, old: "", new: content });
+          yield* fs.writeFileString(NodePath.join(root, "existing"), "sentinel");
+          const initial = yield* create("empty", "");
+          expect(initial).toEqual(expect.stringContaining("OK empty"));
+          yield* fs.makeDirectory(NodePath.join(root, "folder"));
+          expect(yield* create("folder", "x")).toMatchObject({
+            message: expect.stringContaining("Inspect the target before editing"),
+          });
+          expect(yield* create("empty", "change")).toMatchObject({
+            message: expect.stringContaining("already exists and is empty"),
+          });
+          expect(yield* create("existing", "")).toMatchObject({
+            message:
+              "Target file already exists and is non-empty; provide a non-empty 'old' block to edit existing content.",
+          });
+          expect(yield* fs.readFileString(NodePath.join(root, "empty"))).toBe("");
+          expect(yield* fs.readFileString(NodePath.join(root, "existing"))).toBe("sentinel");
+          expect(yield* create("absent/file", "x")).toMatchObject({
+            message: expect.stringContaining("Parent directory"),
+          });
+          expect(yield* create("../escape", "x")).toMatchObject({ code: "invalid_request" });
+          expect(yield* create(".git/config", "x")).toMatchObject({ code: "invalid_request" });
+          const responses = yield* Effect.all([create("winner", "one"), create("winner", "two")], {
+            concurrency: 2,
+          });
+          expect(responses.filter((r) => typeof r === "string")).toHaveLength(1);
+          expect((yield* indexed()).entries.map((entry) => entry.path)).toEqual(["winner"]);
+          expect(yield* fs.readFileString(NodePath.join(root, "winner"))).toBe(
+            typeof responses[0] === "string" ? "one" : "two",
+          );
+          expect((yield* fs.readDirectory(root)).sort()).toEqual([
+            "empty",
+            "existing",
+            "folder",
+            "winner",
+          ]);
+        }).pipe(Effect.provide(layer));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+windowsIntegration("empty old publishes in the directory accepted before a workspace move", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      yield* requireLocalPublisher;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const parent = yield* fs.makeTempDirectoryScoped();
+      const root = path.join(parent, "workspace");
+      const moved = path.join(parent, "moved");
+      yield* fs.makeDirectory(path.join(root, "nested"), { recursive: true });
+      const activeEntries = yield* Deferred.make<WorkspaceEntries.WorkspaceEntries["Service"]>();
+      const relocate = Effect.gen(function* () {
+        yield* fs.rename(root, moved);
+        yield* fs.makeDirectory(root);
+        yield* fs.writeFileString(path.join(root, "sentinel"), "replacement");
+        const entries = yield* Deferred.await(activeEntries);
+        const before = yield* entries.search({ cwd: moved, query: "", limit: 20, kind: "file" });
+        expect(before.entries).toEqual([]);
+      }).pipe(Effect.orDie);
+      const response = yield* Effect.gen(function* () {
+        const entries = yield* WorkspaceEntries.WorkspaceEntries;
+        yield* Deferred.succeed(activeEntries, entries);
+        const lookup = (cwd: string) =>
+          entries
+            .search({ cwd, query: "", limit: 20, kind: "file" })
+            .pipe(Effect.map((result) => result.entries.map((entry) => entry.path)));
+        expect(yield* lookup(root)).toEqual([]);
+        const result = yield* call("ec_ws_replace", {
+          path: "nested/new.txt",
+          old: "",
+          new: "first\r\n",
+        });
+        if (typeof result === "string") {
+          expect(yield* lookup(root)).toEqual(["sentinel"]);
+          expect(yield* lookup(moved)).toEqual(["nested/new.txt"]);
+        }
+        return result;
+      }).pipe(
+        Effect.provide(
+          makeLayer({
+            callerId: parentThreadId,
+            workspaceRoot: root,
+            publisherIntegration: true,
+            mutationGate: relocate,
+          }),
+        ),
+      );
+      expect(response, JSON.stringify(response)).toEqual(
+        expect.stringContaining("OK nested/new.txt"),
+      );
+      expect(yield* fs.readFileString(path.join(moved, "nested/new.txt"))).toBe("first\r\n");
+      expect(yield* fs.readDirectory(root)).toEqual(["sentinel"]);
+      expect(yield* fs.readFileString(path.join(root, "sentinel"))).toBe("replacement");
+      const alias = path.join(parent, "redirect");
+      yield* Effect.promise(() => NodeFS.promises.symlink(moved, alias, "junction"));
+      const redirected = yield* call("ec_ws_replace", {
+        path: "via-alias",
+        old: "",
+        new: "x",
+      }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: alias })));
+      expect(redirected).toMatchObject({ code: "invalid_request" });
+      expect(yield* fs.exists(path.join(moved, "via-alias"))).toBe(false);
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect(
   "WorkspaceToolkit advertised JSON schema stays within the 8472-byte baseline budget",
   () =>
@@ -4050,7 +4447,7 @@ it.effect(
       expect(search).not.toHaveProperty("pattern");
       const replace = entries.find((entry) => entry.name === "ec_ws_replace")!.inputSchema
         .properties as Record<string, unknown>;
-      expect(replace.old).toEqual({ type: "string", minLength: 1, maxLength: 8000 });
+      expect(replace.old).toEqual({ type: "string", maxLength: 8000 });
       expect(replace.new).toEqual({ type: "string", maxLength: 16000 });
       expect(Object.keys(replace).sort()).toEqual(["line", "new", "old", "path", "root"]);
     }),
@@ -4989,7 +5386,9 @@ it.live(
         }).pipe(
           Effect.provide(
             GitVcsDriver.layer.pipe(
-              Layer.provide(Layer.mergeAll(configLayer, VcsProcess.layer, NodeCrypto.layer)),
+              Layer.provide(
+                Layer.mergeAll(configLayer, VcsProcess.layer, PlatformNodeCrypto.layer),
+              ),
             ),
           ),
         );
@@ -6331,6 +6730,16 @@ it.effect(
           expect(
             expectText(yield* call("ec_ws_read", { root: realSibling, path: "sibling.txt" })),
           ).toContain("sibling line");
+
+          expect(
+            yield* call("ec_ws_replace", { root: realSibling, path: "new", old: "", new: "x" }),
+          ).toMatchObject({ code: "capability_denied" });
+          // A gitfile in a thread-supplied directory cannot establish a registered worktree.
+          yield* fs.writeFileString(path.join(realChild, ".git"), "gitdir: ../main/.git");
+          expect(yield* call("ec_ws_replace", { path: "new", old: "", new: "x" })).toMatchObject({
+            code: "capability_denied",
+          });
+          expect(yield* fs.exists(path.join(realChild, "new"))).toBe(false);
 
           // Writing to main checkout or sibling worktree is blocked.
           const mainWrite = yield* call("ec_ws_replace", {

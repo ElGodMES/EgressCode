@@ -51,6 +51,7 @@ import {
   type TeamScratchpadScope,
 } from "../teamScratchpadStore.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { isNonRepositoryGitStderr } from "../vcs/GitVcsDriverCore.ts";
 import * as KnownWorkspaces from "../workspace/KnownWorkspaces.ts";
 import { scanForbiddenDiffPatterns, type ForbiddenDiffViolation } from "./forbiddenDiffPatterns.ts";
 import {
@@ -90,8 +91,12 @@ const STRIPPED_ENV_NAME =
 
 const TYPESCRIPT_SOURCE_FILE = /\.[cm]?tsx?$/;
 const CARGO_RELEVANT_FILE = /(?:^|\/)(?:Cargo\.(?:toml|lock)|[^/]+\.rs)$/;
-const FULL_HEX_SHA_RE = /^[0-9a-f]{40}$/i;
-const MAX_SYNTHETIC_UNTRACKED_BYTES = 512 * 1024;
+// Git separates patch records with LF. Unicode line separators can be part of a path.
+const BINARY_PATCH_NOTICE_RE = /(?:^|\n)Binary files [^\n]+ differ\r?(?=\n|$)/;
+const TEXT_PATCH_HUNK_RE = /(?:^|\n)@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/;
+const BINARY_ASSET_PATH_RE =
+  /\.(?:avif|bin|bmp|dll|exe|gif|gz|ico|jpe?g|mp[34]|ogg|otf|pdf|png|so|ttf|wasm|wav|web[mp]|woff2?|zip)$/i;
+const FULL_HEX_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 const GITDIR_LINE_RE = /^gitdir:\s*(.+)$/im;
 const WORKTREE_GITDIR_RE = /(?:^|\/)worktrees(?:\/|$)/i;
 const WINDOWS_POWERSHELL_UTF8_PREFIX = `${WINDOWS_POWERSHELL_UTF8_PREAMBLE.replace(/;*\s*$/u, "")}; `;
@@ -430,7 +435,16 @@ interface SpawnedStepOutput {
   readonly outputTruncated: boolean;
 }
 
-function toForbiddenDiffDiagnostic(violation: ForbiddenDiffViolation): ReviewDiagnosticItem {
+type VerificationDiffFinding =
+  | ForbiddenDiffViolation
+  | {
+      readonly file: string;
+      readonly line?: never;
+      readonly rule: "diff_evidence_incomplete";
+      readonly message: string;
+    };
+
+function toForbiddenDiffDiagnostic(violation: VerificationDiffFinding): ReviewDiagnosticItem {
   return {
     id: TrimmedNonEmptyString.make(
       `lint-${fnv1a64(`forbidden|${violation.file}|${violation.line ?? ""}|${violation.rule}|${violation.message}`)}`,
@@ -444,7 +458,7 @@ function toForbiddenDiffDiagnostic(violation: ForbiddenDiffViolation): ReviewDia
   };
 }
 
-function toForbiddenDiffScopedFailure(violation: ForbiddenDiffViolation): ScopedVerifyFailure {
+function toForbiddenDiffScopedFailure(violation: VerificationDiffFinding): ScopedVerifyFailure {
   return {
     file: violation.file,
     ...(violation.line !== undefined ? { line: violation.line } : {}),
@@ -464,20 +478,53 @@ function circuitBreakerDiagnostic(file: string, summary: string): ReviewDiagnost
   };
 }
 
-function extractDiffHeaderPaths(diffText: string): Set<string> {
-  const paths = new Set<string>();
-  for (const line of diffText.split(/\r?\n/)) {
-    if (line.startsWith("+++ b/")) {
-      paths.add(line.slice("+++ b/".length).trim().replace(/\\/g, "/"));
-    } else if (line.startsWith("+++ ")) {
-      const raw = line.slice(4).trim();
-      if (raw !== "/dev/null") {
-        paths.add(raw.replace(/^"|"$/g, "").replace(/^b\//, "").replace(/\\/g, "/"));
-      }
-    }
-  }
-  return paths;
+function readNullTerminatedFields(stdout: string) {
+  return stdout === "" ? [] : stdout.endsWith("\0") ? stdout.slice(0, -1).split("\0") : undefined;
 }
+
+function parseRawDiffInventory(stdout: string) {
+  const fields = readNullTerminatedFields(stdout);
+  if (fields === undefined) return undefined;
+  const changes: Array<{ record: string; files: ReadonlyArray<string> }> = [];
+  for (let index = 0; index < fields.length;) {
+    const start = index;
+    const header = fields[index++];
+    const status = /^:[0-7]{6} [0-7]{6} [0-9a-f]+ [0-9a-f]+ ([ACDMRTUXB])\d*$/.exec(
+      header ?? "",
+    )?.[1];
+    const from = fields[index++];
+    if (status === undefined || !from) return undefined;
+    const files = [from];
+    if (status === "R" || status === "C") {
+      const to = fields[index++];
+      if (!to) return undefined;
+      files.push(to);
+    }
+    changes.push({ record: fields.slice(start, index).join("\0"), files });
+  }
+  return changes;
+}
+
+function splitRawDiffPatch(stdout: string) {
+  if (stdout === "") return { inventory: "", patch: "" };
+  // Git ends the NUL-terminated raw records with one extra NUL before the patch.
+  const separator = stdout.indexOf("\0\0");
+  if (separator < 0 || separator + 2 === stdout.length) return undefined;
+  return { inventory: stdout.slice(0, separator + 1), patch: stdout.slice(separator + 2) };
+}
+
+type ResolvedDiffBase =
+  | { readonly tree: string; readonly error?: never }
+  | {
+      readonly tree?: never;
+      readonly error: string;
+    };
+
+const fingerprintPatch = Effect.fn("ReviewVerificationService.fingerprintPatch")((patch: string) =>
+  Effect.promise(() =>
+    globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(patch)),
+  ).pipe(Effect.map((digest) => Buffer.from(digest).toString("hex"))),
+);
 
 function deriveDiffRootErrorSignature(
   diagnostics: ReadonlyArray<ReviewDiagnosticItem>,
@@ -960,73 +1007,535 @@ export const make = Effect.gen(function* () {
       Effect.catchDefect(() => Effect.succeed(null)),
     );
 
-  const readUnifiedDiffForScan = Effect.fn("ReviewVerificationService.readUnifiedDiffForScan")(
+  const readDiffEvidenceGit = Effect.fn("ReviewVerificationService.readDiffEvidenceGit")(function* (
+    cwd: string,
+    args: ReadonlyArray<string>,
+    options?: { readonly maxOutputBytes?: number; readonly expectedExitCode?: number },
+  ) {
+    const result = yield* runOptionalGit({
+      operation: "ReviewVerificationService.readDiffEvidenceGit",
+      cwd,
+      args,
+      env: { LC_ALL: "C" },
+      allowNonZeroExit: true,
+      ...(options?.maxOutputBytes !== undefined ? { maxOutputBytes: options.maxOutputBytes } : {}),
+    });
+    if (result === null) return { error: "Git read failed or exceeded its output limit." };
+    if (result.stdoutTruncated) return { error: "Git output was truncated." };
+    if (Number(result.exitCode) !== (options?.expectedExitCode ?? 0)) {
+      return {
+        error: result.stderr.trim().slice(-MAX_LOG_TAIL_CHARS) || `Git exited ${result.exitCode}.`,
+      };
+    }
+    return { stdout: result.stdout };
+  });
+
+  const resolveDiffBase = Effect.fn("ReviewVerificationService.resolveDiffBase")(function* (
+    cwd: string,
+    explicitRef: string | undefined,
+  ): Effect.fn.Return<ResolvedDiffBase> {
+    const ref = explicitRef ?? "HEAD";
+    const resolved = yield* readDiffEvidenceGit(cwd, [
+      "rev-parse",
+      "--verify",
+      "--end-of-options",
+      `${ref}^{tree}`,
+    ]);
+    const tree = resolved.stdout?.trim();
+    if (tree !== undefined && FULL_HEX_SHA_RE.test(tree)) return { tree };
+
+    if (explicitRef === undefined) {
+      const symbolicHead = yield* readDiffEvidenceGit(cwd, ["symbolic-ref", "--quiet", "HEAD"]);
+      const branchRef = symbolicHead.stdout?.trim();
+      if (branchRef?.startsWith("refs/heads/")) {
+        const branchMissing = yield* readDiffEvidenceGit(
+          cwd,
+          ["show-ref", "--verify", "--quiet", "--", branchRef],
+          { expectedExitCode: 1 },
+        );
+        if (branchMissing.stdout === "") {
+          const platform = yield* HostProcess.Platform;
+          const empty = yield* readDiffEvidenceGit(cwd, [
+            "hash-object",
+            "-t",
+            "tree",
+            platform === "win32" ? "NUL" : "/dev/null",
+          ]);
+          const emptyTree = empty.stdout?.trim();
+          if (emptyTree !== undefined && FULL_HEX_SHA_RE.test(emptyTree))
+            return { tree: emptyTree };
+        }
+      }
+    }
+    return { error: `Could not resolve comparison base "${ref}". ${resolved.error ?? ""}`.trim() };
+  });
+
+  const readScopedDiffRoot = Effect.fn("ReviewVerificationService.readScopedDiffRoot")(function* (
+    cwd: string,
+  ) {
+    const result = yield* readDiffEvidenceGit(cwd, ["rev-parse", "--show-toplevel"]);
+    if (result.stdout !== undefined) return result.stdout.replace(/\n$/, "") || null;
+    if (
+      isNonRepositoryGitStderr(result.error) ||
+      result.error.includes("must be run in a work tree") ||
+      !(yield* fileSystem.exists(cwd).pipe(Effect.orElseSucceed(() => true)))
+    ) {
+      return null;
+    }
+    return yield* new ReviewVerificationError({
+      operation: "ReviewVerificationService.readScopedDiffRoot",
+      detail: result.error,
+    });
+  });
+
+  const loadDiffWorkspace = Effect.fn("ReviewVerificationService.loadDiffWorkspace")(function* (
+    cwd: string,
+    requestedBase: string | undefined,
+    linkedItem: LinkedChecklistItemSnapshot | undefined,
+    hasExplicitPaths = false,
+  ) {
+    const base =
+      linkedItem === undefined
+        ? undefined
+        : yield* resolveDiffBase(cwd, linkedItem.baseSha?.trim() ?? requestedBase);
+    const comparisonRef = base?.tree ?? requestedBase;
+    const changed =
+      base?.error !== undefined
+        ? { files: [], worktreeRoot: null }
+        : linkedItem === undefined && hasExplicitPaths
+          ? { files: [], worktreeRoot: yield* readScopedDiffRoot(cwd) }
+          : yield* git
+              .listReviewChangedPaths({
+                cwd,
+                ...(comparisonRef !== undefined ? { baseRef: comparisonRef } : {}),
+              })
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ReviewVerificationError({
+                      operation: "ReviewVerificationService.listChangedPaths",
+                      detail: cause.detail,
+                      cause,
+                    }),
+                ),
+              );
+    const root =
+      changed.worktreeRoot === null ? null : yield* canonicalizePath(changed.worktreeRoot);
+    const worktreeState =
+      root === null
+        ? "missing"
+        : (yield* isAllowedWorkspacePath(root))
+          ? "available"
+          : "outside_workspace";
+    return {
+      base,
+      effectiveRoot: worktreeState === "available" && root !== null ? root : cwd,
+      worktreeState,
+      planningFiles: worktreeState === "outside_workspace" ? [] : changed.files,
+    } as const;
+  });
+
+  const scanDiffEvidence = Effect.fn("ReviewVerificationService.scanDiffEvidence")(
     function* (params: {
       readonly effectiveRoot: string;
-      readonly baseRef: string | undefined;
-      readonly changedFiles: ReadonlyArray<string>;
+      readonly worktreeState: "available" | "missing" | "outside_workspace";
+      readonly baseRef?: string;
+      readonly base?: ResolvedDiffBase | undefined;
       readonly scopedPaths?: ReadonlyArray<string> | undefined;
+      readonly linkedItem?: LinkedChecklistItemSnapshot | undefined;
     }) {
-      const pathspec =
-        params.scopedPaths !== undefined && params.scopedPaths.length > 0
-          ? ["--", ...params.scopedPaths]
-          : [];
-      const primaryRef = params.baseRef ?? "HEAD";
-      let result = yield* runOptionalGit({
-        operation: "ReviewVerificationService.readUnifiedDiff",
-        cwd: params.effectiveRoot,
-        args: ["diff", "--no-color", "--no-ext-diff", primaryRef, ...pathspec],
-        allowNonZeroExit: true,
-      });
-      if (result !== null && Number(result.exitCode) !== 0 && params.baseRef === undefined) {
-        result = yield* runOptionalGit({
-          operation: "ReviewVerificationService.readUnifiedDiffFallback",
-          cwd: params.effectiveRoot,
-          args: ["diff", "--no-color", "--no-ext-diff", ...pathspec],
-          allowNonZeroExit: true,
+      const { effectiveRoot, linkedItem, scopedPaths } = params;
+      const pathspec = (files: ReadonlyArray<string>) =>
+        files.map((file) => `:(top,literal)${file}`);
+      const paths = linkedItem === undefined ? (scopedPaths ?? []) : [];
+      // Only inventories collected with the patches can establish which paths are out of scope.
+      let trackedFiles: ReadonlyArray<string> = [];
+      let untrackedFiles: ReadonlyArray<string> = [];
+      const violations: Array<VerificationDiffFinding> = [];
+      const rechecks: Array<Effect.Effect<void>> = [];
+      const unreadablePatchError = "Git patch contains NUL bytes.";
+      const platform = yield* HostProcess.Platform;
+      const incomplete = (detail: string, file = ".") => {
+        violations.push({
+          file,
+          rule: "diff_evidence_incomplete",
+          message: `Incomplete Git diff evidence: ${detail}`,
         });
+      };
+      const scanPatch = (diffText: string) => {
+        for (const violation of scanForbiddenDiffPatterns({
+          diffText,
+          ...(linkedItem?.acceptanceCriteria !== undefined
+            ? { acceptanceCriteria: linkedItem.acceptanceCriteria }
+            : {}),
+        })) {
+          violations.push(violation);
+        }
+      };
+
+      const readGit = (
+        args: ReadonlyArray<string>,
+        options?: { readonly maxOutputBytes?: number; readonly expectedExitCode?: number },
+      ) => readDiffEvidenceGit(effectiveRoot, args, options);
+      if (params.base?.error !== undefined) {
+        incomplete(params.base.error);
+      } else if (params.worktreeState === "outside_workspace") {
+        incomplete("The Git worktree is outside the authorized workspace.");
+      } else if (params.worktreeState === "missing") {
+        if (linkedItem !== undefined) incomplete("The checkout's Git worktree is unavailable.");
+      } else {
+        const base = params.base ?? (yield* resolveDiffBase(effectiveRoot, params.baseRef));
+        const baseSha = base.tree;
+        if (baseSha === undefined) {
+          incomplete(base.error);
+        } else {
+          const diffArgs = [
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "diff.suppressBlankEmpty=false",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-relative",
+            "--no-abbrev",
+            "--full-index",
+            "--submodule=short",
+            "--ignore-submodules=none",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--find-renames",
+            "--raw",
+            "-z",
+          ];
+          const readTrackedPatch = Effect.fn("ReviewVerificationService.readTrackedPatch")(
+            function* (files: ReadonlyArray<string>, maxOutputBytes?: number) {
+              const args = [...diffArgs, "--patch", baseSha, "--", ...pathspec(files)];
+              const result = yield* readGit(
+                args,
+                maxOutputBytes !== undefined ? { maxOutputBytes } : undefined,
+              );
+              if (result.stdout === undefined) return { ok: false as const, error: result.error };
+              const parsed = splitRawDiffPatch(result.stdout);
+              const changes =
+                parsed === undefined ? undefined : parseRawDiffInventory(parsed.inventory);
+              if (parsed === undefined || changes === undefined) {
+                return {
+                  ok: false as const,
+                  error: "Git did not return a complete raw inventory and patch.",
+                };
+              }
+              const onlyBinaryAssets = changes.every((change) =>
+                change.files.every((file) => BINARY_ASSET_PATH_RE.test(file)),
+              );
+              // Inspect the patch, not the NUL-delimited inventory. A mixed aggregate
+              // falls back to per-file reads to attribute unreadable content.
+              if (!onlyBinaryAssets && parsed.patch.includes("\0")) {
+                return { ok: false as const, error: unreadablePatchError };
+              }
+              if (onlyBinaryAssets || !BINARY_PATCH_NOTICE_RE.test(parsed.patch)) {
+                return { ok: true as const, ...parsed, changes };
+              }
+              // A binary notice can come from attributes, not just from the file's bytes.
+              // Retry one change at a time so unrelated binary assets keep their normal patch form.
+              if (changes.length !== 1) {
+                return {
+                  ok: false as const,
+                  error: "Git returned binary notices in the tracked patch.",
+                };
+              }
+              const textResult = yield* readGit(
+                [...diffArgs, "--patch", "--text", baseSha, "--", ...pathspec(files)],
+                { maxOutputBytes: maxOutputBytes ?? MAX_STEP_OUTPUT_BYTES },
+              );
+              const textPatch =
+                textResult.stdout === undefined ? undefined : splitRawDiffPatch(textResult.stdout);
+              if (
+                textPatch === undefined ||
+                textPatch.inventory !== parsed.inventory ||
+                !TEXT_PATCH_HUNK_RE.test(textPatch.patch) ||
+                BINARY_PATCH_NOTICE_RE.test(textPatch.patch)
+              ) {
+                return {
+                  ok: false as const,
+                  error:
+                    `Could not recover a complete text patch. ${textResult.error ?? ""}`.trim(),
+                };
+              }
+              if (textPatch.patch.includes("\0")) {
+                return { ok: false as const, error: unreadablePatchError };
+              }
+              return { ok: true as const, ...textPatch, changes };
+            },
+          );
+          const collectTrackedFiles = (
+            changes: NonNullable<ReturnType<typeof parseRawDiffInventory>>,
+          ) => changes.flatMap(({ files }) => files);
+          const reconcile = (
+            before: NonNullable<ReturnType<typeof parseRawDiffInventory>>,
+            after: NonNullable<ReturnType<typeof parseRawDiffInventory>>,
+          ) => {
+            const beforeRecords = new Set(before.map(({ record }) => record));
+            const afterRecords = new Set(after.map(({ record }) => record));
+            const mismatch =
+              after.find(({ record }) => !beforeRecords.has(record)) ??
+              before.find(({ record }) => !afterRecords.has(record));
+            if (mismatch !== undefined) {
+              incomplete(
+                "The tracked inventory changed while Git patches were being read.",
+                mismatch.files.at(-1),
+              );
+            }
+            return mismatch === undefined;
+          };
+
+          const recheckTrackedPatch = Effect.fn("ReviewVerificationService.recheckTrackedPatch")(
+            function* (
+              files: ReadonlyArray<string>,
+              changes: NonNullable<ReturnType<typeof parseRawDiffInventory>>,
+              fingerprint: string,
+              maxOutputBytes?: number,
+            ) {
+              const file =
+                files.at(-1) ?? (changes.length === 1 ? changes[0]?.files.at(-1) : undefined);
+              const current = yield* readTrackedPatch(files, maxOutputBytes);
+              if (!current.ok) {
+                incomplete(`Could not recheck tracked patch. ${current.error}`, file);
+                return;
+              }
+              if (
+                reconcile(changes, current.changes) &&
+                (yield* fingerprintPatch(current.patch)) !== fingerprint
+              ) {
+                incomplete("Tracked content changed while Git patches were being read.", file);
+              }
+              return current.changes;
+            },
+          );
+          const aggregate = yield* readTrackedPatch(paths);
+          if (aggregate.ok) {
+            trackedFiles = collectTrackedFiles(aggregate.changes);
+            scanPatch(aggregate.patch);
+            if (linkedItem !== undefined) {
+              // Raw entries alone have zero destination IDs for unstaged changes.
+              const fingerprint = yield* fingerprintPatch(aggregate.patch);
+              rechecks.push(
+                Effect.gen(function* () {
+                  const current = yield* recheckTrackedPatch(paths, aggregate.changes, fingerprint);
+                  if (current !== undefined) trackedFiles = collectTrackedFiles(current);
+                }),
+              );
+            }
+          } else {
+            const inventoryArgs = [...diffArgs, baseSha, "--", ...pathspec(paths)];
+            const inventory = yield* readGit(inventoryArgs);
+            const changes =
+              inventory.stdout === undefined ? undefined : parseRawDiffInventory(inventory.stdout);
+            if (changes === undefined) {
+              incomplete(`Could not list changed tracked paths. ${inventory.error ?? ""}`.trim());
+            } else if (changes.length === 0) {
+              incomplete(`Could not read tracked patch. ${aggregate.error}`);
+            } else {
+              trackedFiles = collectTrackedFiles(changes);
+              for (const change of changes) {
+                const patch = yield* readTrackedPatch(change.files, MAX_STEP_OUTPUT_BYTES);
+                if (!patch.ok || patch.patch === "") {
+                  incomplete(
+                    `Could not read tracked patch. ${patch.ok ? "The changed path returned an empty patch." : patch.error}`,
+                    change.files.at(-1),
+                  );
+                } else {
+                  reconcile([change], patch.changes);
+                  scanPatch(patch.patch);
+                  if (linkedItem !== undefined) {
+                    rechecks.push(
+                      recheckTrackedPatch(
+                        change.files,
+                        patch.changes,
+                        yield* fingerprintPatch(patch.patch),
+                        MAX_STEP_OUTPUT_BYTES,
+                      ).pipe(Effect.asVoid),
+                    );
+                  }
+                }
+              }
+              rechecks.push(
+                Effect.gen(function* () {
+                  const finalInventory = yield* readGit(inventoryArgs);
+                  if (finalInventory.stdout === inventory.stdout) return;
+                  const finalChanges =
+                    finalInventory.stdout === undefined
+                      ? undefined
+                      : parseRawDiffInventory(finalInventory.stdout);
+                  if (finalChanges === undefined) {
+                    incomplete(
+                      `Could not recheck changed tracked paths. ${finalInventory.error ?? ""}`.trim(),
+                    );
+                  } else {
+                    trackedFiles = collectTrackedFiles(finalChanges);
+                    reconcile(changes, finalChanges);
+                  }
+                }),
+              );
+            }
+          }
+        }
+
+        const readUntrackedPaths = () =>
+          readGit(["ls-files", "--others", "--exclude-standard", "-z", "--", ...pathspec(paths)]);
+        const untracked = yield* readUntrackedPaths();
+        const files =
+          untracked.stdout !== undefined ? readNullTerminatedFields(untracked.stdout) : undefined;
+        if (files === undefined) {
+          incomplete(`Could not list untracked paths. ${untracked.error ?? ""}`.trim());
+        } else {
+          untrackedFiles =
+            paths.length === 0
+              ? files
+              : files.filter((file) => GitVcsDriver.matchesScopedReviewPath(file, paths));
+          for (const file of untrackedFiles) {
+            if (file.endsWith("/")) {
+              incomplete("Could not read untracked directory as a file.", file);
+              continue;
+            }
+            if (baseSha === undefined) continue;
+            const baseEntry = yield* readGit([
+              "--literal-pathspecs",
+              "ls-tree",
+              "--full-tree",
+              "--name-only",
+              "-z",
+              baseSha,
+              "--",
+              file,
+            ]);
+            if (baseEntry.stdout === undefined) {
+              incomplete(
+                `Could not check untracked path against the comparison base. ${baseEntry.error}`,
+                file,
+              );
+              continue;
+            }
+            if (baseEntry.stdout !== "") {
+              incomplete(
+                "Git lists this path as untracked, but it exists in the comparison base.",
+                file,
+              );
+              continue;
+            }
+            const readUntrackedPatch = (asText: boolean) =>
+              readGit(
+                [
+                  "-c",
+                  "core.quotePath=false",
+                  "diff",
+                  "--no-index",
+                  ...(asText ? ["--text"] : []),
+                  "--no-color",
+                  "--no-ext-diff",
+                  "--no-textconv",
+                  "--full-index",
+                  "--src-prefix=a/",
+                  "--dst-prefix=b/",
+                  "--",
+                  "/dev/null",
+                  `./${file}`,
+                ],
+                { maxOutputBytes: MAX_STEP_OUTPUT_BYTES, expectedExitCode: 1 },
+              );
+            const readUntrackedEvidence = Effect.fn(
+              "ReviewVerificationService.readUntrackedEvidence",
+            )(function* () {
+              const patch = yield* readUntrackedPatch(false);
+              if (patch.stdout === undefined || BINARY_ASSET_PATH_RE.test(file)) return patch;
+              if (patch.stdout.includes("\0")) {
+                return { stdout: undefined, error: unreadablePatchError };
+              }
+              if (!BINARY_PATCH_NOTICE_RE.test(patch.stdout)) return patch;
+
+              const textPatch = yield* readUntrackedPatch(true);
+              if (textPatch.stdout?.includes("\0")) {
+                return { stdout: undefined, error: unreadablePatchError };
+              }
+              return textPatch.stdout !== undefined &&
+                TEXT_PATCH_HUNK_RE.test(textPatch.stdout) &&
+                !BINARY_PATCH_NOTICE_RE.test(textPatch.stdout)
+                ? textPatch
+                : {
+                    error:
+                      `Could not recover a complete text patch. ${textPatch.error ?? ""}`.trim(),
+                  };
+            });
+            const patch = yield* readUntrackedEvidence();
+            if (!patch.stdout) {
+              incomplete(
+                `Could not read untracked patch. ${patch.error ?? "Git returned an empty patch."}`,
+                file,
+              );
+            } else {
+              scanPatch(patch.stdout);
+              if (linkedItem !== undefined) {
+                const fingerprint = yield* fingerprintPatch(patch.stdout);
+                rechecks.push(
+                  Effect.gen(function* () {
+                    const current = yield* readUntrackedEvidence();
+                    if (!current.stdout) {
+                      incomplete(
+                        `Could not recheck untracked patch. ${current.error ?? "Git returned an empty patch."}`,
+                        file,
+                      );
+                    } else if ((yield* fingerprintPatch(current.stdout)) !== fingerprint) {
+                      incomplete(
+                        "Untracked content changed while Git patches were being read.",
+                        file,
+                      );
+                    }
+                  }),
+                );
+              }
+            }
+          }
+        }
+        for (const recheck of rechecks) yield* recheck;
+        if (linkedItem !== undefined && files !== undefined) {
+          const current = yield* readUntrackedPaths();
+          if (current.stdout !== untracked.stdout) {
+            const finalFiles =
+              current.stdout === undefined ? undefined : readNullTerminatedFields(current.stdout);
+            if (finalFiles === undefined) {
+              incomplete(`Could not recheck untracked paths. ${current.error ?? ""}`.trim());
+            } else {
+              const before = new Set(files);
+              const after = new Set(finalFiles);
+              const mismatch =
+                finalFiles.find((file) => !before.has(file)) ??
+                files.find((file) => !after.has(file));
+              untrackedFiles = finalFiles;
+              incomplete(
+                "The untracked inventory changed while Git patches were being read.",
+                mismatch,
+              );
+            }
+          }
+        }
       }
 
-      const chunks: Array<string> = [];
-      const rawDiff = result !== null && Number(result.exitCode) === 0 ? result.stdout : "";
-      if (rawDiff.length > 0) {
-        chunks.push(rawDiff);
-      }
-
-      const covered = extractDiffHeaderPaths(rawDiff);
-      const candidatesForUntracked =
-        params.scopedPaths !== undefined && params.scopedPaths.length > 0
-          ? params.changedFiles.filter((file) =>
-              params.scopedPaths!.includes(file.replace(/\\/g, "/")),
-            )
-          : params.changedFiles;
-
-      for (const relFile of candidatesForUntracked) {
-        const normalizedRel = relFile.replace(/\\/g, "/");
-        if (covered.has(normalizedRel)) continue;
-        const absFile = path.resolve(params.effectiveRoot, ...normalizedRel.split("/"));
-        if (!KnownWorkspaces.isWithinRoot(path, absFile, params.effectiveRoot)) continue;
-        const stat = yield* fileSystem.stat(absFile).pipe(Effect.orElseSucceed(() => null));
-        if (stat === null || stat.type !== "File") continue;
-        if (Number(stat.size) > MAX_SYNTHETIC_UNTRACKED_BYTES) continue;
-        const text = yield* fileSystem
-          .readFileString(absFile)
-          .pipe(Effect.orElseSucceed(() => null));
-        if (text === null || text.includes("\0")) continue;
-        const fileLines = text.split(/\r?\n/);
-        const addedBody = fileLines.map((line) => `+${line}`).join("\n");
-        chunks.push(
-          [
-            `diff --git a/${normalizedRel} b/${normalizedRel}`,
-            "--- /dev/null",
-            `+++ b/${normalizedRel}`,
-            `@@ -0,0 +1,${fileLines.length} @@`,
-            addedBody,
-          ].join("\n"),
-        );
-      }
-
-      return chunks.join("\n");
+      return [
+        ...violations,
+        ...scanForbiddenDiffPatterns({
+          diffText: "",
+          changedFiles: [
+            ...trackedFiles,
+            ...untrackedFiles.map((file) => file.replace(/\/+$/, "")),
+          ],
+          root: effectiveRoot,
+          platform,
+          ...(linkedItem?.files !== undefined ? { allowedFiles: linkedItem.files } : {}),
+          ...(linkedItem?.exemptFiles !== undefined ? { exemptFiles: linkedItem.exemptFiles } : {}),
+          ...(linkedItem !== undefined ? { checklistItemId: linkedItem.id } : {}),
+        }),
+      ];
     },
   );
 
@@ -1344,40 +1853,29 @@ export const make = Effect.gen(function* () {
     };
 
     const runWorkflow = Effect.gen(function* () {
-      const changed = yield* git
-        .listReviewChangedPaths({
-          cwd: candidateCwd,
-          ...(input.baseRef !== undefined ? { baseRef: input.baseRef } : {}),
-        })
-        .pipe(
-          Effect.mapError(
-            (cause) =>
-              new ReviewVerificationError({
-                operation: "ReviewVerificationService.listChangedPaths",
-                detail: cause.detail,
-                cause,
-              }),
-          ),
-        );
-
-      let effectiveRoot = candidateCwd;
-      if (changed.worktreeRoot !== null) {
-        const canonicalWorktree = yield* canonicalizePath(changed.worktreeRoot);
-        if (yield* isAllowedWorkspacePath(canonicalWorktree)) {
-          effectiveRoot = canonicalWorktree;
-        }
-      }
-
+      const protocolContext = yield* resolveChecklistProtocolContext(
+        options,
+        input.threadId,
+        input.checklistItemId,
+      );
+      const linkedItem = protocolContext.linkedItem;
       const explicitPaths =
         normalizedPaths !== undefined && normalizedPaths.length > 0 ? normalizedPaths : undefined;
       const hasExplicitPaths = explicitPaths !== undefined;
+      const diffWorkspace = yield* loadDiffWorkspace(
+        candidateCwd,
+        input.baseRef,
+        linkedItem,
+        hasExplicitPaths,
+      );
+      const { effectiveRoot } = diffWorkspace;
       const targetFiles =
         explicitPaths !== undefined
           ? explicitPaths.flatMap((entry) => {
               const rel = toWorkspaceRelativePosixPath(effectiveRoot, entry);
               return rel === undefined || rel === "" ? [] : [rel];
             })
-          : changed.files;
+          : diffWorkspace.planningFiles;
       const useScopedDiagnostics = input.scopedOnly ?? hasExplicitPaths;
       const scopedFiles = useScopedDiagnostics ? targetFiles : undefined;
       const fallbackFile = targetFiles[0] ?? "";
@@ -1744,38 +2242,11 @@ export const make = Effect.gen(function* () {
         currentSource = null;
       }
 
-      const protocolContext = yield* resolveChecklistProtocolContext(
-        options,
-        input.threadId,
-        input.checklistItemId,
-      );
-      const linkedItem = protocolContext.linkedItem;
-      const diffBaseRef =
-        input.baseRef ??
-        (linkedItem?.baseSha !== undefined && FULL_HEX_SHA_RE.test(linkedItem.baseSha.trim())
-          ? linkedItem.baseSha.trim()
-          : undefined);
-      const diffText = yield* readUnifiedDiffForScan({
-        effectiveRoot,
-        baseRef: diffBaseRef,
-        changedFiles: changed.files,
+      const forbiddenViolations = yield* scanDiffEvidence({
+        ...diffWorkspace,
+        ...(input.baseRef !== undefined ? { baseRef: input.baseRef } : {}),
         scopedPaths: linkedItem === undefined ? explicitPaths : undefined,
-      });
-      const forbiddenViolations = scanForbiddenDiffPatterns({
-        diffText,
-        changedFiles: changed.files,
-        root: effectiveRoot,
-        platform: yield* HostProcess.Platform,
-        ...(linkedItem?.files !== undefined && linkedItem.files.length > 0
-          ? { allowedFiles: linkedItem.files }
-          : {}),
-        ...(linkedItem?.exemptFiles !== undefined && linkedItem.exemptFiles.length > 0
-          ? { exemptFiles: linkedItem.exemptFiles }
-          : {}),
-        ...(linkedItem?.acceptanceCriteria !== undefined
-          ? { acceptanceCriteria: linkedItem.acceptanceCriteria }
-          : {}),
-        ...(linkedItem?.id !== undefined ? { checklistItemId: linkedItem.id } : {}),
+        linkedItem,
       });
       if (forbiddenViolations.length > 0) {
         appendDiagnostics(forbiddenViolations.map(toForbiddenDiffDiagnostic), false);
@@ -2070,6 +2541,11 @@ export const make = Effect.gen(function* () {
     const startMs = yield* Clock.currentTimeMillis;
 
     const protocolContext = yield* resolveChecklistProtocolContext(options, undefined, undefined);
+    const linkedItem = protocolContext.linkedItem;
+    const diffWorkspace =
+      linkedItem === undefined
+        ? undefined
+        : yield* loadDiffWorkspace(candidateCwd, undefined, linkedItem);
     const evidenceKind: VerificationEvidence["kind"] =
       input.mode === "test"
         ? "test"
@@ -2095,58 +2571,11 @@ export const make = Effect.gen(function* () {
         let exitCode = params.exitCode;
         let counts = params.counts;
         const allFailures: Array<ScopedVerifyFailure> = [...params.allFailures];
-        let effectiveRoot = candidateCwd;
+        const effectiveRoot = diffWorkspace?.effectiveRoot ?? candidateCwd;
         let forbiddenViolationsCount = 0;
 
-        const linkedItem = protocolContext.linkedItem;
-        if (linkedItem !== undefined) {
-          const diffBaseRef =
-            linkedItem.baseSha !== undefined && FULL_HEX_SHA_RE.test(linkedItem.baseSha.trim())
-              ? linkedItem.baseSha.trim()
-              : undefined;
-          const changed = yield* git
-            .listReviewChangedPaths({
-              cwd: candidateCwd,
-              ...(diffBaseRef !== undefined ? { baseRef: diffBaseRef } : {}),
-            })
-            .pipe(
-              Effect.orElseSucceed(() => ({
-                worktreeRoot: null,
-                files: [] as ReadonlyArray<string>,
-              })),
-              Effect.catchDefect(() =>
-                Effect.succeed({ worktreeRoot: null, files: [] as ReadonlyArray<string> }),
-              ),
-            );
-          if (changed.worktreeRoot !== null) {
-            const canonicalWorktree = yield* canonicalizePath(changed.worktreeRoot).pipe(
-              Effect.orElseSucceed(() => candidateCwd),
-            );
-            if (yield* isAllowedWorkspacePath(canonicalWorktree)) {
-              effectiveRoot = canonicalWorktree;
-            }
-          }
-          const diffText = yield* readUnifiedDiffForScan({
-            effectiveRoot,
-            baseRef: diffBaseRef,
-            changedFiles: changed.files,
-          });
-          const forbiddenViolations = scanForbiddenDiffPatterns({
-            diffText,
-            changedFiles: changed.files,
-            root: effectiveRoot,
-            platform: yield* HostProcess.Platform,
-            ...(linkedItem.files !== undefined && linkedItem.files.length > 0
-              ? { allowedFiles: linkedItem.files }
-              : {}),
-            ...(linkedItem.exemptFiles !== undefined && linkedItem.exemptFiles.length > 0
-              ? { exemptFiles: linkedItem.exemptFiles }
-              : {}),
-            ...(linkedItem.acceptanceCriteria !== undefined
-              ? { acceptanceCriteria: linkedItem.acceptanceCriteria }
-              : {}),
-            checklistItemId: linkedItem.id,
-          });
+        if (diffWorkspace !== undefined) {
+          const forbiddenViolations = yield* scanDiffEvidence({ ...diffWorkspace, linkedItem });
           forbiddenViolationsCount = forbiddenViolations.length;
           if (forbiddenViolations.length > 0) {
             for (const violation of forbiddenViolations) {

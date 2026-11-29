@@ -9,6 +9,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import { constant } from "effect/Function";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Random from "effect/Random";
@@ -65,12 +66,8 @@ function retryDelayMs(failures: number, random: number): number {
 }
 
 const TelemetryEnvConfig = Config.all({
-  posthogKey: Config.String("ECCODE_POSTHOG_KEY").pipe(
-    Config.withDefault("phc_XOWci4oZP4VvLiEyrFqkFjP4CZn55mjYYBMREK5Wd6m"),
-  ),
-  posthogHost: Config.String("ECCODE_POSTHOG_HOST").pipe(
-    Config.withDefault("https://github.com/ElGodMES/EgressCode"),
-  ),
+  posthogKey: Config.String("ECCODE_POSTHOG_KEY").pipe(Config.option),
+  posthogHost: Config.String("ECCODE_POSTHOG_HOST").pipe(Config.option),
   enabled: Config.Boolean("ECCODE_TELEMETRY_ENABLED").pipe(Config.withDefault(true)),
   flushBatchSize: Config.Number("ECCODE_TELEMETRY_FLUSH_BATCH_SIZE").pipe(Config.withDefault(20)),
   maxBufferedEvents: Config.Number("ECCODE_TELEMETRY_MAX_BUFFERED_EVENTS").pipe(
@@ -120,6 +117,17 @@ function serverOsFromNodePlatform(platform: string): ClientOs {
 /** @public */
 export const make = Effect.gen(function* () {
   const telemetryConfig = yield* TelemetryEnvConfig;
+  const posthogKey = Option.getOrUndefined(telemetryConfig.posthogKey)?.trim();
+  const posthogHost = Option.getOrUndefined(telemetryConfig.posthogHost)?.trim();
+  if (!posthogKey || !posthogHost) {
+    const skipRecording = constant(Effect.void);
+    return AnalyticsService.of({
+      record: skipRecording,
+      flush: Effect.void,
+      recordOwners: skipRecording,
+    });
+  }
+
   const hostEnvironment = yield* HostProcess.Environment;
   const awaitingShellConsent = hostEnvironment.ECCODE_DESKTOP_SHELL_DISCOVERY_PENDING === "1";
   // A managed policy can switch analytics off over the environment, never on.
@@ -202,7 +210,7 @@ export const make = Effect.gen(function* () {
     if (!(yield* telemetryEnabled) || !distinctId) return;
 
     const payload = {
-      api_key: telemetryConfig.posthogKey,
+      api_key: posthogKey,
       batch: events.map((event) => ({
         uuid: event.uuid,
         event: event.event,
@@ -227,7 +235,7 @@ export const make = Effect.gen(function* () {
       })),
     };
 
-    yield* HttpClientRequest.post(`${telemetryConfig.posthogHost}/batch/`).pipe(
+    yield* HttpClientRequest.post(`${posthogHost}/batch/`).pipe(
       HttpClientRequest.bodyJson(payload),
       Effect.flatMap(httpClient.execute),
       Effect.flatMap(HttpClientResponse.filterStatusOk),

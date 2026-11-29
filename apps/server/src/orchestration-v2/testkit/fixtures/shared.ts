@@ -224,6 +224,7 @@ export type OrchestratorFixtureInputStep =
     }
   | {
       readonly type: "steer";
+      readonly teamSlot?: Extract<OrchestrationV2Command, { type: "message.dispatch" }>["teamSlot"];
       readonly text: string;
       readonly attachments?: ReadonlyArray<ChatAttachment>;
       readonly targetRunIndex: number;
@@ -454,6 +455,7 @@ function createThreadCommand(input: {
 }
 
 function dispatchMessageCommand(input: {
+  readonly teamSlot?: Extract<OrchestrationV2Command, { type: "message.dispatch" }>["teamSlot"];
   readonly commandId: CommandId;
   readonly ids: FixtureIds;
   readonly modelSelection: ModelSelection;
@@ -481,6 +483,7 @@ function dispatchMessageCommand(input: {
     threadId: input.ids.threadId,
     messageId: input.messageId,
     text: input.text,
+    ...(input.teamSlot === undefined ? {} : { teamSlot: input.teamSlot }),
     attachments: [...(input.attachments ?? [])],
     modelSelection: input.modelSelection,
     dispatchMode: input.dispatchMode ?? { type: "start_immediately" },
@@ -766,6 +769,7 @@ export function materializeFixtureInput(input: {
                 ordinal: messageIndex,
               }),
               text: step.text,
+              teamSlot: step.teamSlot,
               ...(step.attachments === undefined ? {} : { attachments: step.attachments }),
               dispatchMode: {
                 type: "steer_active",

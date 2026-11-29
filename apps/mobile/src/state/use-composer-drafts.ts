@@ -1,3 +1,4 @@
+import { AgentTeamSlot } from "@egresscode/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { msg } from "gt-react-native";
 import { m } from "../i18n/messages";
@@ -441,6 +442,7 @@ export class ComposerDraftPersistenceError extends Schema.TaggedError<ComposerDr
 const isComposerDraftPersistenceError = Schema.is(ComposerDraftPersistenceError);
 
 export interface ComposerDraft {
+  readonly teamSlot?: AgentTeamSlot | null;
   readonly text: string;
   readonly context?: OrchestrationMessageContext;
   readonly attachments: ReadonlyArray<DraftComposerAttachment>;
@@ -483,6 +485,7 @@ export interface ComposerDraftWorkspaceSelection {
 
 export type ComposerDraftSettingsUpdate = Pick<
   ComposerDraft,
+  | "teamSlot"
   | "modelSelection"
   | "runtimeMode"
   | "interactionMode"
@@ -517,6 +520,7 @@ const ComposerDraftSchema = Schema.Struct({
   context: Schema.optional(PersistedComposerContextSchema),
   attachments: Schema.Array(DraftComposerAttachmentSchema),
   importedShareIds: Schema.optional(Schema.Array(Schema.String)),
+  teamSlot: Schema.optional(Schema.NullOr(AgentTeamSlot)),
   modelSelection: Schema.optional(ModelSelectionSchema),
   runtimeMode: Schema.optional(RuntimeModeSchema),
   interactionMode: Schema.optional(ProviderInteractionModeSchema),
@@ -697,6 +701,7 @@ function isEmptyDraft(draft: ComposerDraft): boolean {
   return (
     draft.text.length === 0 &&
     draft.attachments.length === 0 &&
+    draft.teamSlot === undefined &&
     draft.modelSelection === undefined &&
     draft.runtimeMode === undefined &&
     draft.interactionMode === undefined &&
@@ -1248,6 +1253,7 @@ export async function removeDeliveredCloudQueuedMessage(
       !archived ||
       archived.commandId !== message.commandId ||
       archived.threadId !== message.threadId ||
+      archived.teamSlot !== message.teamSlot ||
       archived.text !== message.text ||
       !sameDraftAttachmentIds(archived.attachments, message.attachments)
     )
@@ -1272,6 +1278,7 @@ export async function removeDeliveredCloudQueuedMessage(
     if (
       editor &&
       (editor.text !== message.text ||
+        (editor.teamSlot !== undefined && editor.teamSlot !== message.teamSlot) ||
         !sameDraftAttachmentIds(editor.attachments, message.attachments) ||
         (editor.modelSelection !== undefined &&
           JSON.stringify(editor.modelSelection) !== JSON.stringify(message.modelSelection)) ||
@@ -1879,6 +1886,7 @@ export function sameComposerDraftState(a: ComposerDraft, b: ComposerDraft): bool
     a.attachments === b.attachments &&
     a.context === b.context &&
     a.importedShareIds === b.importedShareIds &&
+    a.teamSlot === b.teamSlot &&
     a.modelSelection === b.modelSelection &&
     a.runtimeMode === b.runtimeMode &&
     a.interactionMode === b.interactionMode &&
@@ -1909,6 +1917,7 @@ export function undoComposerDraftMergeState(
   );
   const undoSetting = <
     K extends
+      | "teamSlot"
       | "modelSelection"
       | "runtimeMode"
       | "interactionMode"
@@ -1930,6 +1939,7 @@ export function undoComposerDraftMergeState(
     attachments: existing.attachments.filter(
       (attachment) => !insertedAttachmentIds.has(attachment.id),
     ),
+    teamSlot: undoSetting("teamSlot"),
     modelSelection: undoSetting("modelSelection"),
     runtimeMode: undoSetting("runtimeMode"),
     interactionMode: undoSetting("interactionMode"),
@@ -2186,13 +2196,14 @@ export const composerDraftUploadSourcesAtom = Atom.make((get): ComposerDraftUplo
 
 type ComposerDraftSettings = Pick<
   ComposerDraft,
-  "modelSelection" | "runtimeMode" | "interactionMode" | "freshContext"
+  "teamSlot" | "modelSelection" | "runtimeMode" | "interactionMode" | "freshContext"
 >;
 const EMPTY_DRAFT_SETTINGS: ComposerDraftSettings = {};
 const composerDraftSettingsAtom = Atom.family((draftKey: string) =>
   Atom.make((get): ComposerDraftSettings => {
     const draft = get(composerDraftAtom(draftKey));
     return {
+      teamSlot: draft.teamSlot,
       modelSelection: draft.modelSelection,
       runtimeMode: draft.runtimeMode,
       interactionMode: draft.interactionMode,
@@ -2201,6 +2212,7 @@ const composerDraftSettingsAtom = Atom.family((draftKey: string) =>
   }).pipe(
     Atom.withEquality(
       (a: ComposerDraftSettings, b: ComposerDraftSettings) =>
+        a.teamSlot === b.teamSlot &&
         a.modelSelection === b.modelSelection &&
         a.runtimeMode === b.runtimeMode &&
         a.interactionMode === b.interactionMode &&

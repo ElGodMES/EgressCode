@@ -2908,7 +2908,7 @@ it.effect.each(["read-only", "bot", "operator"] as const)(
       assert.equal(beforeApproval.checklist[0]?.capRequest?.status, "pending");
       assert.deepEqual(beforeApproval.checklist[0]?.capRequest?.allowance, {
         extensions: { used: 8, limit: 8, proposedLimit: 9 },
-        reviews: { used: 1, limit: 16, proposedLimit: 16 },
+        reviews: { used: 1, limit: 100, proposedLimit: 100 },
         fixes: { used: 26, limit: 26, proposedLimit: 27 },
       });
       assert.deepEqual(

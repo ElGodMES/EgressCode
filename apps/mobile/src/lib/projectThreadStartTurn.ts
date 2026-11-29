@@ -26,6 +26,7 @@ export interface ProjectThreadStartTurnSpec {
   readonly messageId: string;
   readonly createdAt: string;
   readonly text: string;
+  readonly teamSlot?: import("@egresscode/contracts").AgentTeamSlot | null | undefined;
   readonly titleText?: string;
   readonly context?: OrchestrationMessageContext;
   readonly uploadedAttachments: ReadonlyArray<UploadedMobileAttachment | ChatAttachment>;
@@ -52,6 +53,7 @@ export function buildProjectThreadStartTurnInput(spec: ProjectThreadStartTurnSpe
     message: {
       messageId: MessageId.make(spec.messageId),
       role: "user" as const,
+      ...(spec.teamSlot === undefined ? {} : { teamSlot: spec.teamSlot }),
       text: spec.text,
       ...(spec.context ? { context: spec.context } : {}),
       attachments: spec.uploadedAttachments,

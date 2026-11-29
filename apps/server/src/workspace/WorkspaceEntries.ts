@@ -113,7 +113,7 @@ export class WorkspaceEntries extends Context.Service<
     readonly searchContents: (
       input: ProjectSearchContentsInput,
     ) => Effect.Effect<ProjectSearchContentsResult, WorkspaceEntriesError>;
-    readonly refresh: (cwd: string) => Effect.Effect<void>;
+    readonly refresh: (cwd: string, publishedRoot?: NodeFSP.FileHandle) => Effect.Effect<void>;
   }
 >()("ec/workspace/WorkspaceEntries") {}
 
@@ -180,7 +180,27 @@ export const make = Effect.gen(function* () {
   };
 
   const refresh: WorkspaceEntries["Service"]["refresh"] = Effect.fn("WorkspaceEntries.refresh")(
-    function* (cwd) {
+    function* (cwd, publishedRoot) {
+      if (publishedRoot !== undefined) {
+        const keys = Array.from(yield* RcMap.keys(workspaceSearchIndexes.rcMap));
+        if (keys.length === 0) return;
+        const named = yield* Effect.promise(() =>
+          Promise.all([publishedRoot.stat({ bigint: true }), NodeFSP.lstat(cwd, { bigint: true })])
+            .then(([held, current]) => held.dev === current.dev && held.ino === current.ino)
+            .catch(() => false),
+        );
+        const originalKeys = WorkspaceSearchIndex.WORKSPACE_SEARCH_INDEX_VARIANTS.map((variant) =>
+          WorkspaceSearchIndex.workspaceSearchIndexKey(path.resolve(cwd), variant),
+        );
+        // After relocation an index may already be open under the directory's new name.
+        // Drop cached bindings lazily without resolving or rescanning any other workspace.
+        for (const key of keys) {
+          if (named && !originalKeys.includes(key)) continue;
+          lastSearchedAt.delete(key);
+          yield* workspaceSearchIndexes.invalidate(key);
+        }
+        return;
+      }
       const normalizedCwd = yield* normalizeWorkspaceRoot(cwd).pipe(
         Effect.orElseSucceed(() => cwd),
       );

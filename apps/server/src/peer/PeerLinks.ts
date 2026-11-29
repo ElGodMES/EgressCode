@@ -81,6 +81,11 @@ export interface ResolvedPeerLink {
   readonly token: string;
 }
 
+/** Bind a deferred peer operation to the pairing that admitted it. */
+export const ExpectedGrant = Context.Reference<string | undefined>("ec/peer/ExpectedGrant", {
+  defaultValue: () => undefined,
+});
+
 export const LINKED_ENVIRONMENTS_OFF =
   "Linked environments is off on this machine. Turn it on in Settings → Labs.";
 
@@ -101,6 +106,8 @@ export class PeerLinks extends Context.Service<
     readonly get: (
       environmentId: EnvironmentId,
     ) => Effect.Effect<Option.Option<PeerLink>, PeerLinkError>;
+    /** Random, non-secret identifier allocated once per successful pairing. */
+    readonly grantId: (environmentId: EnvironmentId) => Effect.Effect<string, PeerLinkError>;
     /** Forgets the link here. The peer still lists the session until it is revoked there. */
     readonly unlink: (environmentId: EnvironmentId) => Effect.Effect<boolean, PeerLinkError>;
     /** An address that answers as the linked peer, with its token, ready to call. */
@@ -633,25 +640,36 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const resolve: PeerLinks["Service"]["resolve"] = Effect.fn("PeerLinks.resolve")(
-    function* (environmentId) {
-      const notLinked = new PeerLinkError({
+  const pairedRow = Effect.fn("PeerLinks.pairedRow")(function* (environmentId: EnvironmentId) {
+    const row = yield* readRow(environmentId);
+    if (Option.isNone(row))
+      return yield* new PeerLinkError({
         reason: "unknown_link",
         message: `This environment is not linked to ${environmentId}. ec_environment_links lists the linked ones.`,
       });
-      const row = yield* readRow(environmentId);
-      if (Option.isNone(row)) return yield* notLinked;
-      const link = yield* toLink(row.value);
+    return row.value;
+  });
+
+  const resolve: PeerLinks["Service"]["resolve"] = Effect.fn("PeerLinks.resolve")(
+    function* (environmentId) {
+      const row = yield* pairedRow(environmentId);
+      const expected = yield* ExpectedGrant;
+      if (expected !== undefined && row.secret_name !== expected)
+        return yield* new PeerLinkError({
+          reason: "incompatible",
+          message: "This admission belongs to the original link. The environment was paired again.",
+        });
+      const link = yield* toLink(row);
       if (DateTime.isLessThanOrEqualTo(link.expiresAt, yield* DateTime.now)) {
         return yield* new PeerLinkError({
           reason: "expired",
           message: `The link to ${link.label} expired. Link it again with a new pairing code from ${link.label}.`,
         });
       }
-      const stored = yield* secrets.get(row.value.secret_name).pipe(Effect.catch(failStorage));
+      const stored = yield* secrets.get(row.secret_name).pipe(Effect.catch(failStorage));
       if (Option.isNone(stored)) {
         // An unlink between the two reads removes the row before its secret.
-        if (Option.isNone(yield* readRow(environmentId))) return yield* notLinked;
+        yield* pairedRow(environmentId);
         return yield* new PeerLinkError({
           reason: "unknown_link",
           message: `The link to ${link.label} lost its credential. Link it again.`,
@@ -719,6 +737,9 @@ const make = Effect.gen(function* () {
     get,
     unlink,
     resolve,
+    grantId: Effect.fn("PeerLinks.grantId")((environmentId) =>
+      pairedRow(environmentId).pipe(Effect.map((row) => row.secret_name)),
+    ),
     recordOutcome,
   });
 });

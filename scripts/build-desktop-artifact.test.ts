@@ -162,6 +162,11 @@ const makeWindowsPayloadFixture = Effect.fn("test.makeWindowsPayloadFixture")(fu
   const packagedAppDir = path.join(stageDistDir, "win-unpacked");
   const resourcesDir = path.join(packagedAppDir, "resources");
   yield* fs.makeDirectory(path.join(resourcesDir, "resource-monitor"), { recursive: true });
+  yield* fs.makeDirectory(path.join(resourcesDir, "workspace-publisher"));
+  yield* fs.writeFileString(
+    path.join(resourcesDir, "workspace-publisher/ec-workspace-publisher.exe"),
+    "publisher",
+  );
   yield* fs.copyFile(generatedAsarPath, path.join(resourcesDir, WINDOWS_SERVER_ASAR_RESOURCE));
   if (input.copyUnpackedNatives) {
     yield* fs.copy(
@@ -870,46 +875,60 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     ),
   );
 
-  it.effect("does not require MSVC when reusing a prebuilt Windows resource monitor", () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-windows-preflight-" });
-        const pythonPath = path.join(tempDir, "python.exe");
-        yield* fs.writeFileString(pythonPath, "python");
-        const commands: string[] = [];
-        const spawner = Layer.succeed(
-          ChildProcessSpawner.ChildProcessSpawner,
-          ChildProcessSpawner.make((command) => {
-            const childProcess = command as unknown as { readonly command: string };
-            commands.push(childProcess.command);
-            return Effect.succeed(mockProcess(childProcess.command === "powershell.exe" ? 1 : 0));
-          }),
-        );
+  it.effect.each(["cargo", "rustc", "powershell.exe", undefined] as const)(
+    "checks publisher prerequisites with a cached monitor and missing %s",
+    (missingCommand) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-windows-preflight-" });
+          const pythonPath = path.join(tempDir, "python.exe");
+          yield* fs.writeFileString(pythonPath, "python");
+          yield* fs.writeFileString(path.join(tempDir, "libstd-fixture.rlib"), "");
+          const spawner = Layer.succeed(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make((command) => {
+              const child = command as unknown as { readonly command: string };
+              return Effect.succeed(
+                mockProcess(
+                  child.command === missingCommand ? 1 : 0,
+                  child.command === "rustc" ? tempDir : "",
+                ),
+              );
+            }),
+          );
 
-        yield* preflightWindowsDesktopBuild({
-          arch: "x64",
-          bundlesWslRuntime: true,
-        }).pipe(
-          Effect.provide(
-            Layer.merge(
-              spawner,
-              ConfigProvider.layer(
-                ConfigProvider.fromEnv({
-                  env: {
-                    npm_config_python: pythonPath,
-                    ECCODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true",
-                  },
-                }),
+          const preflight = preflightWindowsDesktopBuild({
+            arch: "x64",
+            bundlesWslRuntime: true,
+          }).pipe(
+            Effect.provide(
+              Layer.merge(
+                spawner,
+                ConfigProvider.layer(
+                  ConfigProvider.fromEnv({
+                    env: {
+                      npm_config_python: pythonPath,
+                      ECCODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true",
+                    },
+                  }),
+                ),
               ),
             ),
-          ),
-        );
+          );
 
-        assert.notInclude(commands, "powershell.exe");
-      }),
-    ),
+          if (missingCommand === undefined) {
+            yield* preflight;
+          } else {
+            const error = yield* Effect.flip(preflight);
+            assert.instanceOf(error, WindowsDesktopBuildPrerequisitesMissingError);
+            assert.deepStrictEqual(error.missing, [
+              missingCommand === "powershell.exe" ? "msvc" : "rust",
+            ]);
+          }
+        }),
+      ),
   );
 
   it.effect("rejects a PATH-discovered Python executable that is not Python 3", () =>
@@ -920,6 +939,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-python2-preflight-" });
         const pythonPath = path.join(tempDir, "python");
         yield* fs.writeFileString(pythonPath, "python2");
+        yield* fs.writeFileString(path.join(tempDir, "libstd-fixture.rlib"), "");
         const spawner = Layer.succeed(
           ChildProcessSpawner.ChildProcessSpawner,
           ChildProcessSpawner.make((command) => {
@@ -927,6 +947,9 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
               readonly command: string;
               readonly args: ReadonlyArray<string>;
             };
+            if (childProcess.command === "rustc") {
+              return Effect.succeed(mockProcess(0, tempDir));
+            }
             if (childProcess.command === "python") {
               return Effect.succeed(mockProcess(0, `${pythonPath}\n`));
             }
@@ -1350,6 +1373,20 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
 
         yield* fs.remove(nativePath, { recursive: true });
         yield* fs.writeFileString(nativePath, "native-binary");
+        const publisherPath = path.join(
+          fixture.packagedAppDir,
+          "resources/workspace-publisher/ec-workspace-publisher.exe",
+        );
+        yield* fs.remove(publisherPath);
+        const publisherError = yield* validateWindowsPackagedPayload({
+          stageDistDir: fixture.stageDistDir,
+          appExecutableName: fixture.appExecutableName,
+          targetArch: "x64",
+          appVersion: WINDOWS_PAYLOAD_FIXTURE_VERSION,
+        }).pipe(Effect.flip);
+        assert.instanceOf(publisherError, WindowsPackagedPayloadValidationError);
+        assert.equal(publisherError.reason, "workspace-publisher-missing");
+        yield* fs.writeFileString(publisherPath, "publisher");
         const resourceMonitorPath = path.join(
           fixture.packagedAppDir,
           "resources/resource-monitor/ec-resource-monitor.exe",

@@ -9,12 +9,16 @@ import {
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as PeerLinks from "./PeerLinks.ts";
@@ -52,19 +56,52 @@ export class PeerMcpClient extends Context.Service<
   }
 >()("ec/peer/PeerMcpClient") {}
 
+// Keep refusal provenance internal without changing the public failure schema.
+const toolRefusalProvenance = new WeakMap<OrchestratorMcpFailure, "confirmed" | "ambiguous">();
+export const getToolRefusalProvenance = (error: OrchestratorMcpFailure) =>
+  toolRefusalProvenance.get(error);
+
+const McpObject = Schema.Record(Schema.String, Schema.Unknown);
+const optionalToolResultFields = {
+  structuredContent: Schema.optional(McpObject),
+  _meta: Schema.optional(McpObject),
+};
+
 const ToolCallResponse = Schema.Struct({
+  jsonrpc: Schema.optional(Schema.Unknown),
+  id: Schema.optional(Schema.Unknown),
   result: Schema.optional(
-    Schema.Struct({
-      content: Schema.Array(
-        Schema.Struct({ type: Schema.String, text: Schema.optional(Schema.String) }),
-      ),
-      structuredContent: Schema.optional(Schema.Unknown),
-      isError: Schema.optional(Schema.Boolean),
-    }),
+    Schema.Union([
+      Schema.Struct({
+        content: Schema.Array(McpSchema.ContentBlock),
+        ...optionalToolResultFields,
+        isError: Schema.optional(Schema.Literal(false)),
+      }),
+      // Legacy errors may still be displayed. Definitive refusals are decoded separately.
+      Schema.Struct({
+        content: Schema.Array(
+          Schema.Struct({ type: Schema.String, text: Schema.optional(Schema.String) }),
+        ),
+        isError: Schema.Literal(true),
+      }),
+    ]),
   ),
   error: Schema.optional(Schema.Struct({ code: Schema.Number, message: Schema.String })),
 });
 const decodeToolCallResponse = Schema.decodeUnknownEffect(Schema.fromJsonString(ToolCallResponse));
+const decodeConfirmedRefusal = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      jsonrpc: Schema.Literal("2.0"),
+      id: Schema.Number,
+      result: Schema.Struct({
+        content: Schema.Tuple([McpSchema.TextContent]),
+        ...optionalToolResultFields,
+        isError: Schema.Literal(true),
+      }),
+    }),
+  ),
+);
 const decodeFailure = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({ code: OrchestratorMcpFailure.fields.code, message: Schema.String }),
@@ -105,24 +142,70 @@ const responseJson = (contentType: string | undefined, text: string) =>
         .join("")
     : text;
 
+const unexpectedResponse = () =>
+  new OrchestratorMcpFailure({
+    code: "orchestration_error",
+    message: "The linked environment answered in an unexpected shape.",
+  });
+
+// Only a complete frame can prove an outcome. Permissive decoding still supplies useful errors.
+const confirmedResponseJson = (contentType: string | undefined, text: string) => {
+  const mediaType = contentType?.split(";", 1)[0]?.trim().toLowerCase();
+  if (mediaType === "application/json") return text;
+  if (mediaType !== "text/event-stream") return undefined;
+  const frames = text.replaceAll(/\r\n?/g, "\n").split("\n\n");
+  const tail = frames.pop();
+  if (tail?.split("\n").some((line) => line !== "" && !line.startsWith(":"))) {
+    return undefined;
+  }
+  let message: string | undefined;
+  for (const frame of frames) {
+    let event = "";
+    const data: string[] = [];
+    for (const line of frame.split("\n")) {
+      const colon = line.indexOf(":");
+      const field = colon === -1 ? line : line.slice(0, colon);
+      const value = colon === -1 ? "" : line.slice(colon + 1).replace(/^ /, "");
+      if (field === "event") event = value;
+      if (field === "data") data.push(value);
+    }
+    if (data.length === 0) continue;
+    if (message !== undefined || (event !== "" && event !== "message")) return undefined;
+    message = data.join("\n");
+  }
+  return message;
+};
+
 const make = Effect.gen(function* () {
   const links = yield* PeerLinks.PeerLinks;
   const httpClient = yield* HttpClient.HttpClient;
   // One MCP session per peer and address, reused across calls. The peer keeps
   // sessions in memory, so a restart there answers 404 and we start a new one.
   const sessions = yield* Ref.make<ReadonlyMap<string, string>>(new Map());
+  const lastToolCallId = yield* Ref.make(0);
 
   const post = (url: string, token: string, body: unknown, headers: Record<string, string>) =>
-    httpClient.execute(
-      HttpClientRequest.post(`${url}/mcp`).pipe(
-        HttpClientRequest.setHeaders({
-          accept: "application/json, text/event-stream",
-          authorization: `Bearer ${token}`,
-          ...headers,
-        }),
-        HttpClientRequest.setBody(HttpBody.text(JSON.stringify(body), "application/json")),
-      ),
-    );
+    httpClient
+      .execute(
+        HttpClientRequest.post(`${url}/mcp`).pipe(
+          HttpClientRequest.setHeaders({
+            accept: "application/json, text/event-stream",
+            authorization: `Bearer ${token}`,
+            ...headers,
+          }),
+          HttpClientRequest.setBody(HttpBody.text(JSON.stringify(body), "application/json")),
+        ),
+      )
+      .pipe(
+        // Credentials and tool arguments belong only to the resolved peer origin.
+        Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
+        Effect.filterOrFail(
+          (response) =>
+            (response.status < 300 || response.status >= 400) &&
+            !Option.exists(HttpClientResponse.toWeb(response), (web) => web.redirected),
+          unexpectedResponse,
+        ),
+      );
 
   const openSession = Effect.fn("PeerMcpClient.openSession")(
     function* (url: string, token: string, limitHeader: Record<string, string>) {
@@ -187,13 +270,14 @@ const make = Effect.gen(function* () {
                 .join("/"),
             };
       const sessionKey = `${input.environmentId} ${resolved.url}`;
-      const callOnce = (sessionId: string) =>
-        post(
+      const callOnce = Effect.fn("PeerMcpClient.callOnce")(function* (sessionId: string) {
+        const requestId = yield* Ref.updateAndGet(lastToolCallId, (id) => id + 1);
+        const response = yield* post(
           resolved.url,
           resolved.token,
           {
             jsonrpc: "2.0",
-            id: 1,
+            id: requestId,
             method: "tools/call",
             params: { name: input.tool, arguments: input.arguments },
           },
@@ -204,18 +288,22 @@ const make = Effect.gen(function* () {
             "mcp-protocol-version": PROTOCOL_VERSION,
           },
         );
+        return { requestId, response };
+      });
       const existing = (yield* Ref.get(sessions)).get(sessionKey);
       const sessionId = existing ?? (yield* openSession(resolved.url, resolved.token, limitHeader));
       // The initialized session outlives a tool request, including a long wait or cancellation.
       if (existing === undefined) {
         yield* Ref.update(sessions, (current) => new Map(current).set(sessionKey, sessionId));
       }
-      let response = yield* callOnce(sessionId);
-      if (response.status === 404) {
+      let reply = yield* callOnce(sessionId);
+      const renewedSession = reply.response.status === 404;
+      if (renewedSession) {
         const renewed = yield* openSession(resolved.url, resolved.token, limitHeader);
         yield* Ref.update(sessions, (current) => new Map(current).set(sessionKey, renewed));
-        response = yield* callOnce(renewed);
+        reply = yield* callOnce(renewed);
       }
+      const { requestId, response } = reply;
       if (response.status === 401) {
         return yield* new OrchestratorMcpFailure({
           code: "capability_denied",
@@ -230,17 +318,11 @@ const make = Effect.gen(function* () {
           message: `The linked environment answered HTTP ${response.status}.`,
         });
       }
-      const body = yield* decodeToolCallResponse(
-        responseJson(response.headers["content-type"], yield* response.text),
-      ).pipe(
-        Effect.mapError(
-          () =>
-            new OrchestratorMcpFailure({
-              code: "orchestration_error",
-              message: "The linked environment answered in an unexpected shape.",
-            }),
-        ),
-      );
+      const contentType = response.headers["content-type"];
+      const raw = yield* response.text;
+      const supportedJson = confirmedResponseJson(contentType, raw);
+      const json = supportedJson ?? responseJson(contentType, raw);
+      const body = yield* decodeToolCallResponse(json).pipe(Effect.mapError(unexpectedResponse));
       if (body.error !== undefined) {
         return Result.fail(
           new OrchestratorMcpFailure({ code: "invalid_request", message: body.error.message }),
@@ -252,22 +334,37 @@ const make = Effect.gen(function* () {
           message: "The linked environment returned no result.",
         });
       }
-      const text = body.result.content.map((part) => part.text ?? "").join("");
       if (body.result.isError === true) {
+        const text = body.result.content.map((part) => part.text ?? "").join("");
         // A refusal keeps the peer's own code, so the agent sees why it was refused.
         const refused = decodeFailure(text);
-        return Result.fail(
-          refused._tag === "Some"
-            ? new OrchestratorMcpFailure({
-                code: refused.value.code,
-                message: refused.value.message,
-              })
-            : new OrchestratorMcpFailure({
-                code: "orchestration_error",
-                message: text || "The linked environment refused the call.",
-              }),
-        );
+        if (Option.isNone(refused)) {
+          return Result.fail(
+            new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: text || "The linked environment refused the call.",
+            }),
+          );
+        }
+        const failure = new OrchestratorMcpFailure(refused.value);
+        const webResponse = HttpClientResponse.toWeb(response);
+        const refusalReply = decodeConfirmedRefusal(supportedJson);
+        // A refusal after renewal says nothing about whether the first request reached the tool.
+        const confirmed =
+          !renewedSession &&
+          Option.isSome(webResponse) &&
+          failure.message.trim() !== "" &&
+          Option.isSome(refusalReply) &&
+          refusalReply.value.id === requestId;
+        toolRefusalProvenance.set(failure, confirmed ? "confirmed" : "ambiguous");
+        return Result.fail(failure);
       }
+      if (supportedJson === undefined || body.jsonrpc !== "2.0" || body.id !== requestId) {
+        return yield* unexpectedResponse();
+      }
+      const text = body.result.content
+        .map((part) => (part.type === "text" ? part.text : ""))
+        .join("");
       const success = Schema.fromJsonString(input.success);
       return yield* Schema.decodeEffect(success)(text).pipe(
         Effect.map(Result.succeed),

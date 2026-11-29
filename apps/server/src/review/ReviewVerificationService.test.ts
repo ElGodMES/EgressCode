@@ -123,6 +123,12 @@ function makeStaticHandle(options: {
   });
 }
 
+function mockRawGitDiff(args: ReadonlyArray<string>, files: ReadonlyArray<string>, patch: string) {
+  if (!args.includes("--raw")) return "";
+  const raw = files.map((file) => `:100644 100644 0000 0000 M\0${file}\0`).join("");
+  return args.includes("--patch") ? `${raw}\0${patch}` : raw;
+}
+
 function makeTestLayer(input: {
   readonly workspaceRoot: string;
   readonly baseDir: string;
@@ -131,6 +137,10 @@ function makeTestLayer(input: {
   readonly worktreeRoot?: string | null;
   readonly hostEnv?: NodeJS.ProcessEnv;
   readonly gitExecute?: GitVcsDriver.GitVcsDriver["Service"]["execute"];
+  readonly reviewGit?: Pick<
+    GitVcsDriver.GitVcsDriver["Service"],
+    "execute" | "listReviewChangedPaths"
+  >;
 }) {
   return ReviewVerificationService.layer.pipe(
     Layer.provide(Layer.succeed(HostProcess.Environment, input.hostEnv ?? { PATH: "/usr/bin" })),
@@ -154,14 +164,36 @@ function makeTestLayer(input: {
     ),
     Layer.provide(
       Layer.mock(GitVcsDriver.GitVcsDriver)({
-        ...(input.gitExecute !== undefined ? { execute: input.gitExecute } : {}),
+        execute: (gitInput) => {
+          if (input.reviewGit !== undefined) return input.reviewGit.execute(gitInput);
+          const stdout =
+            gitInput.args[0] !== "rev-parse"
+              ? undefined
+              : gitInput.args.includes("--show-toplevel")
+                ? input.worktreeRoot === null
+                  ? undefined
+                  : `${input.worktreeRoot ?? input.workspaceRoot}\n`
+                : "a".repeat(40);
+          if (stdout === undefined && input.gitExecute !== undefined) {
+            return input.gitExecute(gitInput);
+          }
+          return Effect.succeed({
+            exitCode: ChildProcessSpawner.ExitCode(0),
+            stdout: stdout ?? "",
+            stderr: "",
+            stdoutTruncated: false,
+            stderrTruncated: false,
+          });
+        },
         listWorktreePaths: () => Effect.succeed([input.workspaceRoot]),
-        listReviewChangedPaths: () =>
-          Effect.succeed({
-            worktreeRoot:
-              input.worktreeRoot === undefined ? input.workspaceRoot : input.worktreeRoot,
-            files: input.changedFiles ?? [],
-          }),
+        listReviewChangedPaths:
+          input.reviewGit?.listReviewChangedPaths ??
+          (() =>
+            Effect.succeed({
+              worktreeRoot:
+                input.worktreeRoot === undefined ? input.workspaceRoot : input.worktreeRoot,
+              files: input.changedFiles ?? [],
+            })),
       }),
     ),
     Layer.provide(Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, input.spawner)),
@@ -1895,7 +1927,11 @@ describe("ReviewVerificationService", () => {
           gitExecute: (gitInput) =>
             Effect.succeed({
               exitCode: ChildProcessSpawner.ExitCode(0),
-              stdout: gitInput.args[0] === "diff" ? diffText : "",
+              stdout: mockRawGitDiff(
+                gitInput.args,
+                ["apps/app/src/inScope.ts", "apps/app/src/outOfScope.ts"],
+                diffText,
+              ),
               stderr: "",
               stdoutTruncated: false,
               stderrTruncated: false,
@@ -1956,6 +1992,932 @@ describe("ReviewVerificationService", () => {
         assert.isTrue(
           scopedResult.failures.some(
             (f) => f.file === "apps/app/src/outOfScope.ts" && f.code === "out_of_scope_file",
+          ),
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.live.each(["markers", "per-file failure", "scope only"] as const)(
+    "linked verification gets complete same-base oversized diff evidence (%s)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-oversized-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-oversized-base-" });
+        const git = yield* GitVcsDriver.GitVcsDriver.pipe(
+          Effect.provide(
+            GitVcsDriver.layer.pipe(
+              Layer.provide(ServerConfig.layerTest(workspaceRoot, baseDir)),
+              Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            ),
+          ),
+        );
+        const runGit = (args: ReadonlyArray<string>) =>
+          git.execute({ operation: "oversized diff fixture", cwd: workspaceRoot, args });
+
+        const payload = (char: string) => (char.repeat(980) + "\n").repeat(580);
+        const largeFile = "large.txt";
+        const otherLargeFile = "other-large.txt";
+        const rustFile = "source.rs";
+        const jsFile = "actual.test.js";
+        const untrackedFile = "untracked.ts";
+        const unrelatedFile = "unrelated.txt";
+
+        const rustBase = "#[allow(dead_code)]\nfn old() {}\n\n\n\n\nfn changed() {}\n";
+        const write = (file: string, content: string) =>
+          fs.writeFileString(path.join(workspaceRoot, file), content);
+
+        yield* runGit(["init"]);
+        yield* runGit(["config", "core.autocrlf", "false"]);
+        yield* runGit(["config", "user.email", "test@example.com"]);
+        yield* runGit(["config", "user.name", "Test User"]);
+        yield* write(largeFile, "// @ts-ignore pre-existing\n" + payload("a"));
+        yield* write(otherLargeFile, payload("b"));
+        yield* write(rustFile, rustBase);
+        yield* write(jsFile, "let value = 0;\n");
+        yield* write(unrelatedFile, "before\n");
+        yield* runGit(["add", "--all"]);
+        yield* runGit(["-c", "commit.gpgsign=false", "commit", "-m", "baseline"]);
+        const baseSha = (yield* runGit(["rev-parse", "HEAD"])).stdout.trim();
+
+        if (scenario === "markers") {
+          yield* write(
+            rustFile,
+            rustBase +
+              "fn iterator() { let _ = (0..3).skip(1); }\n#[allow(unused_variables)]\nfn new() {}\n",
+          );
+          yield* write(jsFile, 'let value = 0;\n++ value;\ntest.skip("not run", () => {});\n');
+          yield* write(untrackedFile, "export const value = 1;\n// TODO: untracked marker\n");
+          yield* runGit(["add", "--", rustFile]);
+          yield* runGit(["-c", "commit.gpgsign=false", "commit", "-m", "rust changes after base"]);
+        }
+        yield* write(
+          largeFile,
+          "// @ts-ignore pre-existing\n" +
+            payload("c") +
+            (scenario === "markers" ? "// TODO: marker at end of large tracked file\n" : ""),
+        );
+        yield* write(otherLargeFile, payload("d"));
+        if (scenario === "scope only") yield* write(unrelatedFile, "after\n");
+
+        assert.isAbove(Number((yield* fs.stat(path.join(workspaceRoot, largeFile))).size), 524_288);
+        const aggregate = yield* git.execute({
+          operation: "measure oversized diff fixture",
+          cwd: workspaceRoot,
+          args: ["diff", "--no-color", baseSha, "--"],
+          maxOutputBytes: 4_000_000,
+        });
+        assert.isAbove(Buffer.byteLength(aggregate.stdout), 1_000_000);
+
+        const layer = makeTestLayer({
+          workspaceRoot,
+          baseDir,
+          spawner: ChildProcessSpawner.make(() =>
+            Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: "[]" })),
+          ),
+          reviewGit: {
+            listReviewChangedPaths: git.listReviewChangedPaths,
+            execute: (input) =>
+              scenario === "per-file failure" && input.args.includes(`:(top,literal)${largeFile}`)
+                ? Effect.succeed({
+                    exitCode: ChildProcessSpawner.ExitCode(1),
+                    stdout: "",
+                    stderr: "forced per-file read failure",
+                    stdoutTruncated: false,
+                    stderrTruncated: false,
+                  })
+                : git.execute(input),
+          },
+        });
+
+        const [diffResult, scopedResult] = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          const options = {
+            checklistItem: {
+              id: "oversized-diff",
+              baseSha,
+              files: [largeFile, otherLargeFile, rustFile, jsFile, untrackedFile],
+            },
+          };
+          const cwd = TrimmedNonEmptyString.make(workspaceRoot);
+          const files = [TrimmedNonEmptyString.make(rustFile)];
+          const diffResult = yield* service.verifyDiff(
+            {
+              cwd,
+              runId: TrimmedNonEmptyString.make("run-oversized-diff"),
+              ...(scenario === "markers" ? { baseRef: TrimmedNonEmptyString.make("HEAD") } : {}),
+              paths: files,
+              scopedOnly: true,
+            },
+            options,
+          );
+          const scopedResult = yield* service.verify(
+            {
+              cwd,
+              mode: ScopedVerifyMode.make("lint"),
+              files,
+            },
+            options,
+          );
+          return [diffResult, scopedResult] as const;
+        }).pipe(Effect.provide(layer));
+
+        const expected =
+          scenario === "markers"
+            ? [
+                [jsFile, 3, ".skip("],
+                [largeFile, 582, "// TODO"],
+                [rustFile, 9, "#[allow("],
+                [untrackedFile, 2, "// TODO"],
+              ]
+            : scenario === "per-file failure"
+              ? [[largeFile, undefined, "diff_evidence_incomplete"]]
+              : [[unrelatedFile, undefined, "out_of_scope_file"]];
+        const findings = (
+          items: ReadonlyArray<{
+            readonly file?: string;
+            readonly line?: number;
+            readonly code?: string;
+          }>,
+        ) => items.map(({ file, line, code }) => [file, line, code]).sort();
+
+        assert.deepStrictEqual(findings(diffResult.diagnostics), expected);
+        assert.deepStrictEqual(findings(scopedResult.failures), expected);
+        if (scenario === "per-file failure") {
+          assert.include(diffResult.diagnostics[0]?.message ?? "", "forced per-file read failure");
+          assert.include(scopedResult.failures[0]?.message ?? "", "forced per-file read failure");
+        }
+        assert.strictEqual(diffResult.status, "failed");
+        assert.strictEqual(scopedResult.passed, false);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.live.each([
+    "removed by the command",
+    "created by the command",
+    "removed during Git collection",
+  ] as const)("linked verification scopes unrelated changes %s", (scenario) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-final-scope-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-final-scope-base-" });
+      const git = yield* GitVcsDriver.GitVcsDriver.pipe(
+        Effect.provide(
+          GitVcsDriver.layer.pipe(
+            Layer.provide(ServerConfig.layerTest(workspaceRoot, baseDir)),
+            Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          ),
+        ),
+      );
+      const runGit = (args: ReadonlyArray<string>) =>
+        git.execute({ operation: "final scope fixture", cwd: workspaceRoot, args });
+      const target = "source.rs";
+      const tracked = "unrelated.txt";
+      const scratch = "unrelated-scratch.txt";
+      const write = (file: string, content: string) =>
+        fs.writeFileString(path.join(workspaceRoot, file), content);
+      const addUnrelated = Effect.gen(function* () {
+        yield* write(tracked, "changed\n");
+        yield* write(scratch, "temporary test output\n");
+      });
+      const removeUnrelated = Effect.gen(function* () {
+        yield* write(tracked, "original\n");
+        yield* fs.remove(path.join(workspaceRoot, scratch));
+      });
+
+      yield* runGit(["init"]);
+      yield* runGit(["config", "core.autocrlf", "false"]);
+      yield* runGit(["config", "user.email", "test@example.com"]);
+      yield* runGit(["config", "user.name", "Test User"]);
+      yield* write(target, "fn existing() {}\n");
+      yield* write(tracked, "original\n");
+      yield* runGit(["add", "--", target, tracked]);
+      yield* runGit(["-c", "commit.gpgsign=false", "commit", "-m", "baseline"]);
+      const baseSha = (yield* runGit(["rev-parse", "HEAD"])).stdout.trim();
+      yield* write(target, "fn existing() {}\nfn added() {}\n");
+
+      const verifyCmd = "echo final-scope-fixture";
+      const layer = makeTestLayer({
+        workspaceRoot,
+        baseDir,
+        spawner: ChildProcessSpawner.make((command) =>
+          Effect.gen(function* () {
+            if (ChildProcess.isStandardCommand(command)) {
+              const { args } = inspectChildCommand(command);
+              if (args[0] === "test" || args.some((arg) => arg.includes(verifyCmd))) {
+                if (scenario === "removed by the command") yield* removeUnrelated;
+                if (scenario === "created by the command") yield* addUnrelated;
+              }
+            }
+            return makeStaticHandle({ exitCode: 0, stdout: "[]" });
+          }),
+        ),
+        reviewGit: {
+          listReviewChangedPaths: git.listReviewChangedPaths,
+          execute: (input) =>
+            git
+              .execute(input)
+              .pipe(
+                Effect.tap(({ stdout }) =>
+                  scenario === "removed during Git collection" &&
+                  input.args[0] === "ls-files" &&
+                  input.args.includes("--others") &&
+                  stdout.includes(scratch)
+                    ? removeUnrelated.pipe(Effect.orDie)
+                    : Effect.void,
+                ),
+              ),
+        },
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* ReviewVerificationService.ReviewVerificationService;
+        const options = { checklistItem: { id: "final-scope", baseSha, files: [target] } };
+        const cwd = TrimmedNonEmptyString.make(workspaceRoot);
+        const files = [TrimmedNonEmptyString.make(target)];
+        const startWithUnrelated = scenario !== "created by the command";
+
+        if (startWithUnrelated) yield* addUnrelated;
+        const diffResult = yield* service.verifyDiff(
+          {
+            cwd,
+            runId: TrimmedNonEmptyString.make("run-final-scope"),
+            paths: files,
+            verifyCmd: TrimmedNonEmptyString.make(verifyCmd),
+          },
+          options,
+        );
+
+        if (startWithUnrelated) yield* addUnrelated;
+        else yield* removeUnrelated;
+        const scopedResult = yield* service.verify(
+          { cwd, mode: ScopedVerifyMode.make("test"), files },
+          options,
+        );
+
+        for (const findings of [diffResult.diagnostics, scopedResult.failures]) {
+          const scope = findings.filter(({ code }) => code === "out_of_scope_file");
+          assert.deepStrictEqual(
+            scope.map(({ file }) => file).sort(),
+            scenario === "created by the command" ? [scratch, tracked] : [],
+          );
+          if (scenario === "removed during Git collection") {
+            for (const kind of ["tracked", "untracked"]) {
+              assert.isTrue(
+                findings.some(
+                  ({ code, message }) =>
+                    code === "diff_evidence_incomplete" &&
+                    message.includes(`The ${kind} inventory changed`),
+                ),
+              );
+            }
+          } else {
+            assert.lengthOf(findings, scope.length);
+          }
+        }
+        const passed = scenario === "removed by the command";
+        assert.strictEqual(diffResult.status, passed ? "passed" : "failed");
+        assert.strictEqual(scopedResult.passed, passed);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.live.each([
+    "late tracked edit",
+    "already dirty tracked file",
+    "already dirty fallback file",
+    "late untracked edit",
+    "retained base file",
+    "metadata-only rename",
+    "source marked binary",
+    "source marked binary with unreadable text",
+    "clean source marked binary",
+    "binary asset",
+    "ignored submodule",
+    "named base",
+    "base-less item with caller base",
+    "abbreviated base",
+    "unresolved base",
+    "diverged base",
+  ] as const)("linked verification reconciles Git evidence (%s)", (scenario) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-evidence-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-evidence-base-" });
+      const git = yield* GitVcsDriver.GitVcsDriver.pipe(
+        Effect.provide(
+          GitVcsDriver.layer.pipe(
+            Layer.provide(ServerConfig.layerTest(workspaceRoot, baseDir)),
+            Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          ),
+        ),
+      );
+      const runGit = (args: ReadonlyArray<string>) =>
+        git.execute({ operation: "linked diff evidence fixture", cwd: workspaceRoot, args });
+      const file = "tracked source.rs";
+      const renamedFile = "renamed source.rs";
+      const untrackedFile = "untracked source.rs";
+      const unrelatedFile = "shared change.txt";
+      const asset = "image.png";
+      const submodule = "unrelated-module";
+      const baseContent = "#[allow(dead_code)]\nfn existing() {}\n";
+      const untrackedContent = "fn added() {}\n";
+      const cleanEdit = baseContent + untrackedContent;
+      const forbiddenEdit = baseContent + "#[allow(unused_variables)]\nfn added() {}\n";
+      const write = (content: string, target = file) =>
+        fs.writeFileString(path.join(workspaceRoot, target), content);
+      yield* runGit(["init"]);
+      yield* runGit(["config", "core.autocrlf", "false"]);
+      yield* runGit(["config", "user.email", "test@example.com"]);
+      yield* runGit(["config", "user.name", "Test User"]);
+      yield* write(baseContent);
+      yield* write("original\n", unrelatedFile);
+      yield* runGit(["add", "--", file, unrelatedFile]);
+      const runSubmoduleGit = (args: ReadonlyArray<string>) =>
+        git.execute({
+          operation: "linked submodule fixture",
+          cwd: path.join(workspaceRoot, submodule),
+          args,
+        });
+      const commitSubmodule = (message: string) =>
+        runSubmoduleGit(["-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", message]);
+      if (scenario === "ignored submodule") {
+        yield* fs.makeDirectory(path.join(workspaceRoot, submodule));
+        yield* runSubmoduleGit(["init"]);
+        yield* runSubmoduleGit(["config", "user.email", "test@example.com"]);
+        yield* runSubmoduleGit(["config", "user.name", "Test User"]);
+        yield* commitSubmodule("first");
+        const oid = (yield* runSubmoduleGit(["rev-parse", "HEAD"])).stdout.trim();
+        yield* write(
+          `[submodule "${submodule}"]\n\tpath = ${submodule}\n\turl = ./${submodule}\n\tignore = all\n`,
+          ".gitmodules",
+        );
+        yield* runGit(["add", "--", ".gitmodules"]);
+        yield* runGit(["update-index", "--add", "--cacheinfo", `160000,${oid},${submodule}`]);
+      }
+      yield* runGit(["-c", "commit.gpgsign=false", "commit", "-m", "baseline"]);
+      const initialSha = (yield* runGit(["rev-parse", "HEAD"])).stdout.trim();
+      if (scenario === "ignored submodule") {
+        yield* commitSubmodule("second");
+        yield* write(cleanEdit);
+        const diffPaths = ["--name-only", "HEAD", "--", submodule];
+        assert.strictEqual((yield* runGit(["diff", ...diffPaths])).stdout, "");
+        assert.strictEqual(
+          (yield* runGit(["diff", "--ignore-submodules=none", ...diffPaths])).stdout.trim(),
+          submodule,
+        );
+      }
+      const namedRef = "refs/heads/checklist-base";
+      const usesCallerBase = scenario === "base-less item with caller base";
+      let baseSha = initialSha;
+      if (scenario === "diverged base") {
+        yield* runGit(["switch", "-c", "checklist-base"]);
+        yield* write("same on both tips\n", unrelatedFile);
+        yield* runGit(["add", "--", unrelatedFile]);
+        yield* runGit(["-c", "commit.gpgsign=false", "commit", "-m", "recorded base"]);
+        baseSha = (yield* runGit(["rev-parse", "HEAD"])).stdout.trim();
+        yield* runGit(["switch", "-c", "candidate", initialSha]);
+        yield* write("same on both tips\n", unrelatedFile);
+      }
+      if (scenario === "named base" || usesCallerBase) {
+        yield* runGit(["update-ref", namedRef, initialSha]);
+        if (!usesCallerBase) baseSha = namedRef;
+      }
+      if (scenario === "abbreviated base") baseSha = initialSha.slice(0, 12);
+      if (scenario === "unresolved base") baseSha = "refs/heads/missing-checklist-base";
+      const hasCommittedMarker =
+        scenario === "named base" ||
+        scenario === "abbreviated base" ||
+        scenario === "diverged base" ||
+        usesCallerBase;
+      if (hasCommittedMarker) {
+        yield* write(forbiddenEdit);
+        yield* runGit(["add", "--", file, unrelatedFile]);
+        yield* runGit(["-c", "commit.gpgsign=false", "commit", "-m", "candidate"]);
+      }
+      const editTracked =
+        scenario === "late tracked edit" ||
+        scenario === "already dirty tracked file" ||
+        scenario === "already dirty fallback file";
+      if (editTracked && scenario !== "late tracked edit") yield* write(cleanEdit);
+      if (scenario === "late untracked edit") yield* write(untrackedContent, untrackedFile);
+      if (scenario === "retained base file") yield* runGit(["rm", "--cached", "--", file]);
+      if (scenario === "metadata-only rename") yield* runGit(["mv", "--", file, renamedFile]);
+      if (
+        scenario === "source marked binary" ||
+        scenario === "source marked binary with unreadable text" ||
+        scenario === "clean source marked binary"
+      ) {
+        yield* write("*.rs -diff\n", ".git/info/attributes");
+        const overLimitAddition = `// ${"x".repeat(1_024)}\n`.repeat(4_096);
+        yield* write(
+          scenario === "clean source marked binary"
+            ? cleanEdit
+            : scenario === "source marked binary with unreadable text"
+              ? forbiddenEdit + overLimitAddition
+              : forbiddenEdit,
+        );
+        assert.match((yield* runGit(["diff", "HEAD", "--", file])).stdout, /^Binary files /m);
+      }
+      if (scenario === "binary asset") {
+        yield* write("\0original\n", asset);
+        yield* runGit(["add", "--", asset]);
+        yield* runGit(["-c", "commit.gpgsign=false", "commit", "-m", "binary asset"]);
+        baseSha = (yield* runGit(["rev-parse", "HEAD"])).stdout.trim();
+        yield* write("\0modified\n#[allow(dead_code)]\n", asset);
+        yield* write(cleanEdit);
+        assert.match((yield* runGit(["diff", "HEAD", "--", asset])).stdout, /^Binary files /m);
+      }
+      const layer = makeTestLayer({
+        workspaceRoot,
+        baseDir,
+        spawner: ChildProcessSpawner.make(() =>
+          Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: "[]" })),
+        ),
+        reviewGit: {
+          listReviewChangedPaths: (input) =>
+            git
+              .listReviewChangedPaths(input)
+              .pipe(
+                Effect.tap(() =>
+                  usesCallerBase
+                    ? runGit(["update-ref", namedRef, "HEAD"]).pipe(Effect.orDie)
+                    : Effect.void,
+                ),
+              ),
+          execute: (input) =>
+            git.execute(input).pipe(
+              Effect.map((result) =>
+                scenario === "already dirty fallback file" &&
+                input.args.includes("--patch") &&
+                !input.args.includes(`:(top,literal)${file}`)
+                  ? { ...result, stdoutTruncated: true }
+                  : result,
+              ),
+              Effect.tap((result) =>
+                editTracked && input.args.includes("--patch") && !result.stdoutTruncated
+                  ? write(forbiddenEdit).pipe(Effect.orDie)
+                  : scenario === "late untracked edit" && input.args.includes("--no-index")
+                    ? write(forbiddenEdit, untrackedFile).pipe(Effect.orDie)
+                    : Effect.void,
+              ),
+            ),
+        },
+      });
+
+      const [diffResult, scopedResult] = yield* Effect.gen(function* () {
+        const service = yield* ReviewVerificationService.ReviewVerificationService;
+        const options = {
+          checklistItem: {
+            id: "linked-evidence",
+            ...(usesCallerBase ? {} : { baseSha }),
+            files: [file, renamedFile, untrackedFile, asset],
+          },
+        };
+        const cwd = TrimmedNonEmptyString.make(workspaceRoot);
+        const files = [
+          TrimmedNonEmptyString.make(scenario === "metadata-only rename" ? renamedFile : file),
+        ];
+        const diffResult = yield* service.verifyDiff(
+          {
+            cwd,
+            runId: TrimmedNonEmptyString.make("run-linked-evidence"),
+            baseRef: TrimmedNonEmptyString.make(usesCallerBase ? namedRef : "HEAD"),
+          },
+          options,
+        );
+        if (editTracked) yield* write(scenario === "late tracked edit" ? baseContent : cleanEdit);
+        if (scenario === "late untracked edit") yield* write(untrackedContent, untrackedFile);
+        const scopedResult = yield* service.verify(
+          { cwd, mode: ScopedVerifyMode.make("lint"), files },
+          options,
+        );
+        return [diffResult, scopedResult] as const;
+      }).pipe(Effect.provide(layer));
+
+      const passed =
+        scenario === "metadata-only rename" ||
+        scenario === "clean source marked binary" ||
+        scenario === "binary asset";
+      const expected = passed
+        ? []
+        : hasCommittedMarker || scenario === "source marked binary"
+          ? [[file, "#[allow("]]
+          : scenario === "ignored submodule"
+            ? [[submodule, "out_of_scope_file"]]
+            : [
+                [
+                  scenario === "unresolved base"
+                    ? "."
+                    : scenario === "late untracked edit"
+                      ? untrackedFile
+                      : file,
+                  "diff_evidence_incomplete",
+                ],
+              ];
+      assert.deepStrictEqual(
+        [
+          diffResult.diagnostics.map(({ file, code }) => [file, code]),
+          scopedResult.failures.map(({ file, code }) => [file, code]),
+        ],
+        [expected, usesCallerBase ? [] : expected],
+      );
+      assert.strictEqual(diffResult.status, passed ? "passed" : "failed");
+      assert.strictEqual(scopedResult.passed, passed || usesCallerBase);
+      if (scenario === "source marked binary") {
+        assert.strictEqual(diffResult.diagnostics[0]?.line, 3);
+        assert.strictEqual(scopedResult.failures[0]?.line, 3);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.live.each([
+    { location: "tracked", gitPatch: "binary", filename: "ordinary" },
+    { location: "tracked", gitPatch: "text", filename: "ordinary" },
+    { location: "untracked", gitPatch: "binary", filename: "ordinary" },
+    { location: "untracked", gitPatch: "text", filename: "ordinary" },
+    { location: "tracked", gitPatch: "binary", filename: "Unicode separators" },
+    { location: "untracked", gitPatch: "binary", filename: "Unicode separators" },
+  ] as const)(
+    "rejects NUL bytes in linked $location source patches reported as $gitPatch ($filename)",
+    ({ location, gitPatch, filename }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-nul-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-nul-base-" });
+        const git = yield* GitVcsDriver.GitVcsDriver.pipe(
+          Effect.provide(
+            GitVcsDriver.layer.pipe(
+              Layer.provide(ServerConfig.layerTest(workspaceRoot, baseDir)),
+              Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            ),
+          ),
+        );
+        const runGit = (args: ReadonlyArray<string>, allowNonZeroExit = false) =>
+          git.execute({
+            operation: "NUL source diff fixture",
+            cwd: workspaceRoot,
+            args,
+            allowNonZeroExit,
+          });
+        const file =
+          filename === "Unicode separators"
+            ? "encoded\u2028source\u2029file.ts"
+            : "encoded source.ts";
+        const adjacent = "readable source.ts";
+        const files = [file, adjacent].map((name) => TrimmedNonEmptyString.make(name));
+        const cwd = TrimmedNonEmptyString.make(workspaceRoot);
+        const clean = "export const added = true;\n";
+        const write = (name: string, content: string) =>
+          fs.writeFileString(path.join(workspaceRoot, name), content);
+        yield* runGit(["init"]);
+        yield* runGit(["config", "core.autocrlf", "false"]);
+        yield* runGit(["config", "core.quotePath", "false"]);
+        yield* runGit(["config", "user.email", "test@example.com"]);
+        yield* runGit(["config", "user.name", "Test User"]);
+        yield* write(adjacent, "export const adjacent = false;\n");
+        if (location === "tracked") yield* write(file, "export const initial = true;\n");
+        yield* runGit(["add", "--", "."]);
+        yield* runGit(["-c", "commit.gpgsign=false", "commit", "-m", "baseline"]);
+        const baseSha = (yield* runGit(["rev-parse", "HEAD"])).stdout.trim();
+        yield* write(adjacent, "export const adjacent = true;\n");
+        yield* write(file, clean);
+
+        yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          const options = { checklistItem: { id: "linked-nul", baseSha, files } };
+          const verifyBoth = Effect.fn("verifyBoth")(function* (runId: string) {
+            const diff = yield* service.verifyDiff(
+              { cwd, runId: TrimmedNonEmptyString.make(runId) },
+              options,
+            );
+            const scoped = yield* service.verify(
+              { cwd, mode: ScopedVerifyMode.make("lint"), files },
+              options,
+            );
+            return [
+              { passed: diff.status === "passed", findings: diff.diagnostics },
+              { passed: scoped.passed, findings: scoped.failures },
+            ].map(({ passed, findings }) => ({
+              passed,
+              findings: findings.map(({ file, line, code }) => ({ file, line, code })),
+            }));
+          });
+
+          assert.deepStrictEqual(yield* verifyBoth("run-readable"), [
+            { passed: true, findings: [] },
+            { passed: true, findings: [] },
+          ]);
+
+          // Git's binary detection only samples the start of the file.
+          const prefix = gitPatch === "text" ? "// " + "x".repeat(9_000) + "\n" : "";
+          yield* fs.writeFile(
+            path.join(workspaceRoot, file),
+            Buffer.concat([
+              Buffer.from(prefix),
+              Buffer.from("\uFEFF// @ts-ignore\n" + clean, "utf16le"),
+            ]),
+          );
+          const gitArgs =
+            location === "tracked"
+              ? ["diff", "HEAD", "--", file]
+              : ["diff", "--no-index", "--", "/dev/null", "./" + file];
+          const { stdout } = yield* runGit(gitArgs, location === "untracked");
+          if (gitPatch === "binary") {
+            const notice = stdout.split("\n").find((line) => line.startsWith("Binary files "));
+            assert.include(notice ?? "", file);
+          } else {
+            assert.match(stdout, /^@@ /m);
+            assert.include(stdout, "\0");
+          }
+
+          const failure = {
+            passed: false,
+            findings: [{ file, line: undefined, code: "diff_evidence_incomplete" }],
+          };
+          assert.deepStrictEqual(yield* verifyBoth("run-unreadable"), [failure, failure]);
+        }).pipe(
+          Effect.provide(
+            makeTestLayer({
+              workspaceRoot,
+              baseDir,
+              spawner: ChildProcessSpawner.make(() =>
+                Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: "[]" })),
+              ),
+              reviewGit: git,
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("keeps unrelated untracked inventory out of path-scoped diff verification", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-pathspec-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-pathspec-base-" });
+      const git = yield* GitVcsDriver.GitVcsDriver.pipe(
+        Effect.provide(
+          GitVcsDriver.layer.pipe(
+            Layer.provide(ServerConfig.layerTest(workspaceRoot, baseDir)),
+            Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          ),
+        ),
+      );
+      const runGit = (args: ReadonlyArray<string>) =>
+        git.execute({ operation: "scoped inventory fixture", cwd: workspaceRoot, args });
+      const write = (file: string, contents: string) =>
+        fs.writeFileString(path.join(workspaceRoot, file), contents);
+      const literalFile = "literal[ab].ts";
+      const cleanFile = "clean[ab].ts";
+      const marker = "// TODO: follow up\n";
+      yield* runGit(["init"]);
+      yield* fs.makeDirectory(path.join(workspaceRoot, "src", "nested"), { recursive: true });
+      yield* fs.makeDirectory(path.join(workspaceRoot, "src-other"));
+      yield* write(cleanFile, "export const clean = true;\n");
+      yield* write("cleana.ts", marker);
+      yield* write(literalFile, marker);
+      yield* write("literala.ts", marker);
+      yield* write("src/tracked.ts", marker);
+      yield* write("src/nested/untracked.ts", marker);
+      yield* write("src-other/untracked.ts", marker);
+      yield* runGit(["add", "--", "src/tracked.ts"]);
+      for (const index of Array.from({ length: 16 }, (_, index) => index)) {
+        yield* write(`unrelated-${index}-inventory.ts`, "");
+      }
+
+      // Use a reduced output budget to exercise Git's real overflow without thousands of files.
+      const maxOutputBytes = 128;
+      const inventory = yield* runGit(["ls-files", "--others", "--exclude-standard", "-z", "--"]);
+      assert.isAbove(Buffer.byteLength(inventory.stdout), maxOutputBytes);
+
+      yield* Effect.gen(function* () {
+        const service = yield* ReviewVerificationService.ReviewVerificationService;
+        const verifyDiff = (scope: string, label: string, linked = false) =>
+          service.verifyDiff(
+            {
+              runId: TrimmedNonEmptyString.make(`run-pathspec-${label}`),
+              cwd: TrimmedNonEmptyString.make(workspaceRoot),
+              paths: [TrimmedNonEmptyString.make(scope)],
+            },
+            linked ? { checklistItem: { id: "scoped-inventory", files: [scope] } } : undefined,
+          );
+
+        const clean = yield* verifyDiff(cleanFile, "clean");
+        assert.deepStrictEqual(clean.diagnostics, []);
+        assert.strictEqual(clean.status, "passed");
+
+        const literal = yield* verifyDiff(literalFile, "literal");
+        assert.deepStrictEqual(
+          literal.diagnostics.map(({ file, line }) => [file, line]),
+          [[literalFile, 1]],
+        );
+
+        const directory = yield* verifyDiff("src", "directory");
+        assert.deepStrictEqual(directory.diagnostics.map(({ file, line }) => [file, line]).sort(), [
+          ["src/nested/untracked.ts", 1],
+          ["src/tracked.ts", 1],
+        ]);
+
+        const linked = yield* verifyDiff(cleanFile, "linked", true);
+        assert.strictEqual(linked.status, "failed");
+        assert.isTrue(
+          linked.diagnostics.some(
+            ({ code, message }) =>
+              code === "diff_evidence_incomplete" &&
+              message.includes("Could not list untracked paths"),
+          ),
+        );
+      }).pipe(
+        Effect.provide(
+          makeTestLayer({
+            workspaceRoot,
+            baseDir,
+            spawner: ChildProcessSpawner.make(() =>
+              Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: "[]" })),
+            ),
+            reviewGit: {
+              listReviewChangedPaths: git.listReviewChangedPaths,
+              execute: (input) =>
+                git.execute(input.args.includes("ls-files") ? { ...input, maxOutputBytes } : input),
+            },
+          }),
+        ),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("fails unlinked diff verification when the Git root is outside the workspace", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const repoRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-parent-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-parent-base-" });
+      const workspaceRoot = path.join(repoRoot, "packages", "app");
+      yield* fs.makeDirectory(workspaceRoot, { recursive: true });
+      const git = yield* GitVcsDriver.GitVcsDriver.pipe(
+        Effect.provide(
+          GitVcsDriver.layer.pipe(
+            Layer.provide(ServerConfig.layerTest(workspaceRoot, baseDir)),
+            Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          ),
+        ),
+      );
+      const runGit = (args: ReadonlyArray<string>) =>
+        git.execute({ operation: "nested workspace fixture", cwd: repoRoot, args });
+      const file = path.join(workspaceRoot, "example.ts");
+      const nonGitDir = path.join(workspaceRoot, "non-git");
+      yield* fs.makeDirectory(nonGitDir);
+      yield* fs.writeFileString(file, "export const value = 1;\n");
+
+      yield* Effect.gen(function* () {
+        const service = yield* ReviewVerificationService.ReviewVerificationService;
+        const verifyDiff = (cwd: string, label: string) =>
+          service.verifyDiff({
+            runId: TrimmedNonEmptyString.make(`run-nested-${label}`),
+            cwd: TrimmedNonEmptyString.make(cwd),
+            paths: [TrimmedNonEmptyString.make("example.ts")],
+          });
+
+        const nonGit = yield* verifyDiff(nonGitDir, "non-git");
+        assert.strictEqual(nonGit.status, "passed");
+        assert.deepStrictEqual(nonGit.diagnostics, []);
+
+        yield* runGit(["init"]);
+        yield* runGit(["add", "--", "packages/app/example.ts"]);
+        yield* runGit([
+          "-c",
+          "user.email=test@example.com",
+          "-c",
+          "user.name=Test User",
+          "-c",
+          "commit.gpgsign=false",
+          "commit",
+          "-m",
+          "baseline",
+        ]);
+        yield* fs.writeFileString(file, "export const value = 1;\n// TODO: follow up\n");
+
+        const changed = yield* git.listReviewChangedPaths({ cwd: workspaceRoot, baseRef: "HEAD" });
+        assert.strictEqual(changed.worktreeRoot, yield* fs.realPath(repoRoot));
+        assert.deepStrictEqual(changed.files, ["packages/app/example.ts"]);
+
+        const nested = yield* verifyDiff(workspaceRoot, "git");
+        assert.deepStrictEqual(
+          nested.diagnostics.map(({ file, code }) => [file, code]),
+          [[".", "diff_evidence_incomplete"]],
+        );
+        assert.match(nested.diagnostics[0]?.message ?? "", /outside the authorized workspace/);
+        assert.strictEqual(nested.status, "failed");
+      }).pipe(
+        Effect.provide(
+          makeTestLayer({
+            workspaceRoot,
+            baseDir,
+            spawner: ChildProcessSpawner.make(() =>
+              Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: "[]" })),
+            ),
+            reviewGit: git,
+          }),
+        ),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.live.each(["unlinked diff", "linked diff", "linked scoped"] as const)(
+    "verifies staged sources on an unborn HEAD only for an implicit base (%s)",
+    (entryPoint) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-unborn-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-unborn-base-" });
+        const git = yield* GitVcsDriver.GitVcsDriver.pipe(
+          Effect.provide(
+            GitVcsDriver.layer.pipe(
+              Layer.provide(ServerConfig.layerTest(workspaceRoot, baseDir)),
+              Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            ),
+          ),
+        );
+        const runGit = (args: ReadonlyArray<string>) =>
+          git.execute({ operation: "unborn diff evidence fixture", cwd: workspaceRoot, args });
+        yield* runGit(["init"]);
+        const file = "source.rs";
+        const cwd = TrimmedNonEmptyString.make(workspaceRoot);
+        const cwdFile = TrimmedNonEmptyString.make(file);
+        yield* fs.writeFileString(path.join(workspaceRoot, file), "fn existing() {}\n");
+        yield* runGit(["add", "--", file]);
+
+        yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          const checklistItem = { id: "unborn-evidence", files: [file] };
+          const verifyStaged = (label: string, baseRef?: typeof TrimmedNonEmptyString.Type) =>
+            entryPoint === "linked scoped"
+              ? service
+                  .verify(
+                    { cwd, mode: ScopedVerifyMode.make("lint"), files: [cwdFile] },
+                    {
+                      checklistItem: {
+                        ...checklistItem,
+                        ...(baseRef === undefined ? {} : { baseSha: baseRef }),
+                      },
+                    },
+                  )
+                  .pipe(Effect.map(({ passed, failures }) => ({ passed, findings: failures })))
+              : service
+                  .verifyDiff(
+                    {
+                      cwd,
+                      runId: TrimmedNonEmptyString.make(`run-unborn-${label}`),
+                      ...(baseRef === undefined ? {} : { baseRef }),
+                    },
+                    entryPoint === "linked diff" ? { checklistItem } : undefined,
+                  )
+                  .pipe(
+                    Effect.map(({ status, diagnostics }) => ({
+                      passed: status === "passed",
+                      findings: diagnostics,
+                    })),
+                  );
+
+          const clean = yield* verifyStaged("clean");
+          assert.deepStrictEqual(clean.findings, []);
+          assert.strictEqual(clean.passed, true);
+
+          const explicitHead = yield* verifyStaged("explicit", TrimmedNonEmptyString.make("HEAD"));
+          assert.deepStrictEqual(
+            explicitHead.findings.map(({ code }) => code),
+            ["diff_evidence_incomplete"],
+          );
+          assert.strictEqual(explicitHead.passed, false);
+
+          yield* fs.writeFileString(
+            path.join(workspaceRoot, file),
+            "fn existing() {}\n#[allow(dead_code)]\nfn added() {}\n",
+          );
+          yield* runGit(["add", "--", file]);
+          const forbidden = yield* verifyStaged("forbidden");
+          assert.deepStrictEqual(
+            forbidden.findings.map(({ file, line, code }) => [file, line, code]),
+            [[file, 2, "#[allow("]],
+          );
+          assert.strictEqual(forbidden.passed, false);
+        }).pipe(
+          Effect.provide(
+            makeTestLayer({
+              workspaceRoot,
+              baseDir,
+              spawner: ChildProcessSpawner.make(() =>
+                Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: "[]" })),
+              ),
+              reviewGit: git,
+            }),
           ),
         );
       }).pipe(Effect.provide(NodeServices.layer)),
@@ -3485,7 +4447,7 @@ describe("ReviewVerificationService", () => {
           gitExecute: (gitInput) =>
             Effect.succeed({
               exitCode: ChildProcessSpawner.ExitCode(0),
-              stdout: gitInput.args[0] === "diff" ? diffText : "",
+              stdout: mockRawGitDiff(gitInput.args, ["apps/app/src/inScope.ts"], diffText),
               stderr: "",
               stdoutTruncated: false,
               stderrTruncated: false,
@@ -3740,24 +4702,31 @@ describe("ReviewVerificationService", () => {
           "+export const cur2 = 2;",
         ].join("\n");
 
-        const passLayer = makeTestLayer({
-          workspaceRoot,
-          baseDir,
-          spawner,
-          changedFiles: [
-            "apps/app/src/current.ts",
-            "apps/app/src/doneUndef.ts",
-            ".agents/lessons.md",
-          ],
-          gitExecute: (gitInput) =>
-            Effect.succeed({
-              exitCode: ChildProcessSpawner.ExitCode(0),
-              stdout: gitInput.args[0] === "diff" ? cleanDiff : "",
-              stderr: "",
-              stdoutTruncated: false,
-              stderrTruncated: false,
-            }),
-        });
+        const makeScopeTestLayer = (changedFiles: ReadonlyArray<string>) => {
+          const patch = changedFiles
+            .map((file) => cleanDiff.replaceAll("apps/app/src/current.ts", file))
+            .join("\n");
+          return makeTestLayer({
+            workspaceRoot,
+            baseDir,
+            spawner,
+            changedFiles,
+            gitExecute: (gitInput) =>
+              Effect.succeed({
+                exitCode: ChildProcessSpawner.ExitCode(0),
+                stdout: mockRawGitDiff(gitInput.args, changedFiles, patch),
+                stderr: "",
+                stdoutTruncated: false,
+                stderrTruncated: false,
+              }),
+          });
+        };
+
+        const passLayer = makeScopeTestLayer([
+          "apps/app/src/current.ts",
+          "apps/app/src/doneUndef.ts",
+          ".agents/lessons.md",
+        ]);
 
         const passDiffResult = yield* Effect.gen(function* () {
           const service = yield* ReviewVerificationService.ReviewVerificationService;
@@ -3788,27 +4757,14 @@ describe("ReviewVerificationService", () => {
         assert.strictEqual(passScopedResult.passed, true);
         assert.isFalse(passScopedResult.failures.some((f) => f.code === "out_of_scope_file"));
 
-        const failLayer = makeTestLayer({
-          workspaceRoot,
-          baseDir,
-          spawner,
-          changedFiles: [
-            "apps/app/src/current.ts",
-            "apps/app/src/doneUndef.ts",
-            "apps/app/src/pendingUndef.ts",
-            "apps/app/src/doneOtherRoot.ts",
-            "apps/app/src/unrelated.ts",
-            ".agents/lessons.md",
-          ],
-          gitExecute: (gitInput) =>
-            Effect.succeed({
-              exitCode: ChildProcessSpawner.ExitCode(0),
-              stdout: gitInput.args[0] === "diff" ? cleanDiff : "",
-              stderr: "",
-              stdoutTruncated: false,
-              stderrTruncated: false,
-            }),
-        });
+        const failLayer = makeScopeTestLayer([
+          "apps/app/src/current.ts",
+          "apps/app/src/doneUndef.ts",
+          "apps/app/src/pendingUndef.ts",
+          "apps/app/src/doneOtherRoot.ts",
+          "apps/app/src/unrelated.ts",
+          ".agents/lessons.md",
+        ]);
 
         const failDiffResult = yield* Effect.gen(function* () {
           const service = yield* ReviewVerificationService.ReviewVerificationService;
@@ -3859,25 +4815,12 @@ describe("ReviewVerificationService", () => {
           ],
         );
 
-        const winRootLayer = makeTestLayer({
-          workspaceRoot,
-          baseDir,
-          spawner,
-          changedFiles: [
-            "apps/app/src/current.ts",
-            "apps/app/src/doneWinRoot.ts",
-            "apps/app/src/doneUndef.ts",
-            "apps/app/src/doneWinOther.ts",
-          ],
-          gitExecute: (gitInput) =>
-            Effect.succeed({
-              exitCode: ChildProcessSpawner.ExitCode(0),
-              stdout: gitInput.args[0] === "diff" ? cleanDiff : "",
-              stderr: "",
-              stdoutTruncated: false,
-              stderrTruncated: false,
-            }),
-        });
+        const winRootLayer = makeScopeTestLayer([
+          "apps/app/src/current.ts",
+          "apps/app/src/doneWinRoot.ts",
+          "apps/app/src/doneUndef.ts",
+          "apps/app/src/doneWinOther.ts",
+        ]);
 
         const winRootDiffResult = yield* Effect.gen(function* () {
           const service = yield* ReviewVerificationService.ReviewVerificationService;

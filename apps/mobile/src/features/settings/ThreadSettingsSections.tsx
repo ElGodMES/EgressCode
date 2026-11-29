@@ -326,11 +326,6 @@ export function AdaptiveExecutionSettingsSection(props: AdaptiveExecutionSetting
       label: gt("Checklist"),
       description: gt("Structured subtask DAG with verification tracking."),
     },
-    {
-      key: "teamPolicy",
-      label: gt("Agent team"),
-      description: gt("Orchestrator delegation to specialist subagents."),
-    },
   ];
 
   const reservationChoices: readonly {

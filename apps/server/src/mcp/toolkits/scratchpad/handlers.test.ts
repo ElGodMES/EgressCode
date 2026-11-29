@@ -3524,7 +3524,7 @@ it.effect("extends only the named checklist item's cap and keeps its verificatio
         fixIncrement: 6,
       });
       yield* approve(first.items[0]!.capRequest!.requestId);
-      const result = yield* request({ additionalReviewRounds: 8, additionalFixRounds: 6 });
+      const result = yield* request({ additionalReviewRounds: 100, additionalFixRounds: 6 });
       expect(result.extension).toBe("awaiting_user");
       expect(result.items[0]?.capExtensions).toHaveLength(1);
       const pending = (yield* read)!.items[0]!.capRequest!;
@@ -3536,7 +3536,7 @@ it.effect("extends only the named checklist item's cap and keeps its verificatio
       expect(stored[0]?.capExtensions?.[1]).toEqual({
         recordedAt: isoAtOffsetMs(0),
         reason: extendCapInput.reason,
-        reviewIncrement: 8,
+        reviewIncrement: 100,
         fixIncrement: 6,
       });
       expect(stored[0]?.verificationRetryCount).toBe(1);
@@ -3594,7 +3594,7 @@ it.effect("rejects stale or malformed checklist cap grants without mutation", ()
           expect(failure.code).toBe("invalid_request");
         }
         for (const invalid of [
-          { additionalReviewRounds: 9 },
+          { additionalReviewRounds: 101 },
           { additionalReviewRounds: -1 },
           { additionalReviewRounds: 1.5 },
           { additionalFixRounds: 7 },

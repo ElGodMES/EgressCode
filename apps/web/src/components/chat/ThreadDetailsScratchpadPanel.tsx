@@ -4,7 +4,6 @@ import { projectedSubagentsToRuntime } from "@egresscode/client-runtime/state/su
 import type {
   CompletionReceiptSummary,
   EnvironmentId,
-  NodeId,
   OrchestrationV2Subagent,
   ThreadId,
 } from "@egresscode/contracts";
@@ -62,14 +61,18 @@ function buildMissionControlChildRuns({
   readonly receipts: ReadonlyArray<CompletionReceiptSummary>;
 }): ReadonlyArray<MissionControlChildRun> {
   const runtimeSubagents = projectedSubagentsToRuntime(subagents);
+  const runtimeById = new Map(
+    runtimeSubagents
+      .filter((runtime) => runtime.parentAgentId === null)
+      .map((runtime) => [runtime.id, runtime]),
+  );
   const subagentByChildThreadId = new Map<
-    string,
+    ThreadId,
     { readonly runtime: (typeof runtimeSubagents)[number]; readonly raw: OrchestrationV2Subagent }
   >();
-  for (let index = 0; index < subagents.length; index += 1) {
-    const raw = subagents[index];
-    const runtime = runtimeSubagents[index];
-    if (raw?.childThreadId && runtime && !subagentByChildThreadId.has(raw.childThreadId)) {
+  for (const raw of subagents) {
+    const runtime = runtimeById.get(raw.id);
+    if (raw.childThreadId && runtime && !subagentByChildThreadId.has(raw.childThreadId)) {
       subagentByChildThreadId.set(raw.childThreadId, { runtime, raw });
     }
   }
@@ -91,6 +94,11 @@ function buildMissionControlChildRuns({
   for (const shell of childShells) {
     seenThreadIds.add(shell.id);
     const matchedSubagent = subagentByChildThreadId.get(shell.id);
+    const runtimeTitle = matchedSubagent?.runtime.title;
+    const title =
+      matchedSubagent?.raw.assignedRole !== undefined
+        ? runtimeTitle || shell.title
+        : shell.title || runtimeTitle;
     const role = matchedSubagent?.runtime.role ?? receiptRoleByChildThreadId.get(shell.id) ?? null;
     const status = shellRunStatus(shell);
     const startedAt =
@@ -105,7 +113,7 @@ function buildMissionControlChildRuns({
       environmentId: shell.environmentId,
       threadId: shell.id,
       subagentId: matchedSubagent?.raw.id ?? null,
-      title: shell.title || matchedSubagent?.runtime.title || shell.id,
+      title: title || shell.id,
       role,
       status,
       startedAt,
@@ -113,18 +121,15 @@ function buildMissionControlChildRuns({
     });
   }
 
-  for (let index = 0; index < subagents.length; index += 1) {
-    const raw = subagents[index];
-    const runtime = runtimeSubagents[index];
-    if (!raw?.childThreadId || !runtime || seenThreadIds.has(raw.childThreadId)) continue;
-    seenThreadIds.add(raw.childThreadId);
+  for (const [childThreadId, { raw, runtime }] of subagentByChildThreadId) {
+    if (seenThreadIds.has(childThreadId)) continue;
     runs.push({
       id: raw.id,
       environmentId,
-      threadId: raw.childThreadId,
-      subagentId: raw.id as NodeId,
-      title: runtime.title || raw.childThreadId,
-      role: runtime.role ?? receiptRoleByChildThreadId.get(raw.childThreadId) ?? null,
+      threadId: childThreadId,
+      subagentId: raw.id,
+      title: runtime.title || childThreadId,
+      role: runtime.role ?? receiptRoleByChildThreadId.get(childThreadId) ?? null,
       status: runtime.status,
       startedAt: runtime.startedAt,
       completedAt: runtime.completedAt,

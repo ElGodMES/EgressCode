@@ -356,87 +356,189 @@ it.effect("rejects accumulated export items whose escaped JSON exceeds 64 MiB", 
   }).pipe(Effect.provide(exportLayer([root])));
 });
 
-it.effect("resolves explicit delegated roles before model matches and skips ordinary runs", () => {
-  const childId = ThreadId.make("role-child");
-  const selection = { instanceId: ProviderInstanceId.make("codex"), model: "shared-model" };
-  const roles = [
-    { id: "coder", label: "Coder" },
-    { id: "reviewer", label: "Reviewer" },
-  ];
-  const withRun = (id: ThreadId, text: string) => {
-    const run = decodeRun({
-      id: `${id}-run`,
-      threadId: id,
-      ordinal: 1,
+it.effect.each([
+  {
+    assignedRole: undefined,
+    prompt: "Act as the review sub-agent for this task.",
+    expected: "Reviewer",
+    customReview: false,
+  },
+  {
+    assignedRole: undefined,
+    prompt: "Act as the review sub-agent for this task.",
+    expected: "Compliance Review",
+    customReview: true,
+  },
+  {
+    assignedRole: "review",
+    prompt: "Check the changes.",
+    expected: "Reviewer",
+    customReview: true,
+  },
+  {
+    assignedRole: "general",
+    prompt: "Act as the review sub-agent for this task.",
+    expected: "General",
+    customReview: true,
+  },
+] as const)(
+  "exports $expected for assignment $assignedRole through follow-up turns",
+  ({ assignedRole, prompt, expected, customReview }) => {
+    const childId = ThreadId.make("role-child");
+    const forkId = ThreadId.make("role-child-fork");
+    const selection = { instanceId: ProviderInstanceId.make("codex"), model: "shared-model" };
+    const roles = [
+      { id: "coder", label: "Coder" },
+      { id: "reviewer", label: "Reviewer" },
+      ...(customReview ? [{ id: "review", label: "Compliance Review" }] : []),
+    ];
+    const withRun = (id: ThreadId, text: string, ordinal = 1) => {
+      const run = decodeRun({
+        id: `${id}-run-${ordinal}`,
+        threadId: id,
+        ordinal,
+        providerInstanceId: "codex",
+        modelSelection: selection,
+        userMessageId: `${id}-message-${ordinal}`,
+        providerThreadId: null,
+        rootNodeId: null,
+        activeAttemptId: null,
+        status: "completed",
+        requestedAt: at,
+        startedAt: at,
+        completedAt: finished,
+        checkpointId: null,
+        contextHandoffId: null,
+      });
+      const message = decodeMessage({
+        id: run.userMessageId,
+        threadId: id,
+        runId: run.id,
+        nodeId: null,
+        role: "user",
+        text,
+        attachments: [],
+        streaming: false,
+        createdBy: "user",
+        creationSource: "web",
+        createdAt: at,
+        updatedAt: at,
+      });
+      return projection(id, {
+        runs: [run],
+        messages: [message],
+        visibleTurnItems: [
+          itemRow(id, ordinal, {
+            type: "reasoning",
+            runId: run.id,
+            text: "Work",
+            streaming: false,
+          }),
+        ],
+      });
+    };
+    const root = withRun(
+      rootId,
+      "Act as the review sub-agent for this task.\n\nAn ordinary prompt.",
+    );
+    const child = withRun(childId, prompt);
+    const followUp = withRun(childId, "Continue.", 2);
+    const task = decodeSubagent({
+      id: "role-task",
+      threadId: rootId,
+      runId: null,
+      parentNodeId: "parent",
+      origin: "app_owned",
+      createdBy: "agent",
+      driver: "codex",
       providerInstanceId: "codex",
-      modelSelection: selection,
-      userMessageId: `${id}-message`,
       providerThreadId: null,
-      rootNodeId: null,
-      activeAttemptId: null,
+      childThreadId: childId,
+      nativeTaskRef: null,
+      prompt,
+      title: prompt,
+      model: null,
       status: "completed",
-      requestedAt: at,
+      result: null,
       startedAt: at,
       completedAt: finished,
-      checkpointId: null,
-      contextHandoffId: null,
+      updatedAt: finished,
+      assignedRole,
     });
-    const message = decodeMessage({
-      id: run.userMessageId,
-      threadId: id,
-      runId: run.id,
-      nodeId: null,
-      role: "user",
-      text,
-      attachments: [],
-      streaming: false,
-      createdBy: "user",
-      creationSource: "web",
-      createdAt: at,
-      updatedAt: at,
-    });
-    return projection(id, {
-      runs: [run],
-      messages: [message],
-      visibleTurnItems: [
-        itemRow(id, 0, { type: "reasoning", runId: run.id, text: "Work", streaming: false }),
-      ],
-    });
-  };
-  const root = withRun(rootId, "Act as the review sub-agent for this task.\n\nAn ordinary prompt.");
-  const child = withRun(childId, "Act as the review sub-agent for this task.\n\nReview the diff.");
-  return Effect.gen(function* () {
-    const service = yield* ConversationExport.ConversationExportService;
-    const ordinary = yield* service.exportThread(rootId);
-    const delegated = yield* service.exportThread(childId);
-    expect([ordinary.thread.turns[0]?.agentRole, delegated.thread.turns[0]?.agentRole]).toEqual([
-      null,
-      "Reviewer",
-    ]);
-  }).pipe(
-    Effect.provide(
-      exportLayer([
-        {
-          ...root,
-          thread: { ...root.thread, agentRoles: roles, agentRoleAssignments: { coder: selection } },
+    return Effect.gen(function* () {
+      const service = yield* ConversationExport.ConversationExportService;
+      const ordinary = yield* service.exportThread(rootId);
+      const delegated = yield* service.exportThread(childId);
+      expect(ordinary.thread.turns[0]?.agentRole).toBeNull();
+      const nested = ordinary.thread.turns.at(-1)?.items.at(-1);
+      expect(nested).toMatchObject({
+        childExport: {
+          status: "exported",
+          thread: { turns: [{ agentRole: expected }, { agentRole: expected }] },
         },
-        {
-          ...child,
-          thread: {
-            ...child.thread,
-            agentRoles: roles,
-            agentRoleAssignments: { coder: selection, reviewer: selection },
-            lineage: {
-              rootThreadId: rootId,
-              parentThreadId: rootId,
-              relationshipToParent: "subagent",
+      });
+      const followUpRole = assignedRole === undefined ? null : expected;
+      expect(delegated.thread.turns.map((turn) => turn.agentRole)).toEqual([
+        expected,
+        followUpRole,
+      ]);
+      const fork = yield* service.exportThread(forkId);
+      expect(fork.thread.turns.map((turn) => turn.agentRole)).toEqual([expected, followUpRole]);
+    }).pipe(
+      Effect.provide(
+        exportLayer([
+          {
+            ...root,
+            subagents: [task],
+            visibleTurnItems: [
+              ...root.visibleTurnItems,
+              itemRow(rootId, 2, {
+                type: "subagent",
+                subagentId: task.id,
+                childThreadId: childId,
+                driver: task.driver,
+                origin: task.origin,
+                providerInstanceId: task.providerInstanceId,
+                prompt: task.prompt,
+                result: task.result,
+              }),
+            ],
+            thread: {
+              ...root.thread,
+              agentRoles: roles,
+              agentRoleAssignments: { coder: selection },
             },
           },
-        },
-      ]),
-    ),
-  );
-});
+          projection(forkId, {
+            visibleTurnItems: [...child.visibleTurnItems, ...followUp.visibleTurnItems].map(
+              (row) => ({
+                ...row,
+                visibility: "inherited",
+              }),
+            ),
+          }),
+          {
+            ...child,
+            runs: [...child.runs, ...followUp.runs],
+            messages: [...child.messages, ...followUp.messages],
+            visibleTurnItems: [...child.visibleTurnItems, ...followUp.visibleTurnItems],
+            thread: {
+              ...child.thread,
+              forkedFrom: { type: "node", nodeId: task.id },
+              agentRoles: roles,
+              agentRoleAssignments: { coder: selection, reviewer: selection },
+              lineage: {
+                rootThreadId: rootId,
+                parentThreadId: rootId,
+                relationshipToParent: "subagent",
+              },
+            },
+          },
+        ]),
+      ),
+    );
+  },
+);
 
 it.effect(
   "joins inherited subagents and walks local children with cycle, missing, deleted, and remote statuses",

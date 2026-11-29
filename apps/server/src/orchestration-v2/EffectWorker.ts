@@ -396,7 +396,8 @@ export const layerExecutor: Layer.Layer<
                                 effect.request.steerFollowUpAfterRunOrdinal,
                             }
                           : {}),
-                        text: message.text,
+                        text: message.teamRequestText ?? message.text,
+                        ...(message.teamSlot === undefined ? {} : { teamSlot: message.teamSlot }),
                         ...(message.context ? { context: message.context } : {}),
                         attachments: message.attachments,
                         ...(error.steerDeclined && effect.request.modelSelection !== undefined

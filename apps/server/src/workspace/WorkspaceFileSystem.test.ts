@@ -19,6 +19,7 @@ import * as KnownWorkspaces from "./KnownWorkspaces.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "./WorkspaceFileSystem.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
+import { openWorkspaceAuthority } from "./WorkspacePublisher.ts";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import { symlinksSupported } from "@egresscode/shared/testing/symlinks";
 import { vi } from "vite-plus/test";
@@ -106,6 +107,34 @@ const makeWslHost = Effect.gen(function* () {
 });
 
 it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (it) => {
+  it.effect("refuses invalid missing-file requests before opening a publisher", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const files = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const cwd = yield* makeTempDir;
+        const authority = yield* openWorkspaceAuthority(cwd);
+        const valid = { cwd, authority, relativePath: "target", newText: "" };
+        for (const change of [
+          { relativePath: "../target" },
+          { line: 2 },
+          { newText: "\0" },
+          { newText: "\ud800" },
+          { newText: "z".repeat(16_001) },
+        ]) {
+          const error = yield* Effect.flip(files.prepareMissing({ ...valid, ...change }));
+          expect(error._tag).toBe("WorkspacePublisherError");
+          expect(error.message).not.toContain("publisher unavailable");
+        }
+        expect(
+          (yield* Effect.flip(files.prepareMissing({ ...valid, cwd: UNKNOWN_WORKSPACE_PREFIX })))
+            ._tag,
+        ).toBe("UnknownWorkspaceError");
+        const fs = yield* FileSystem.FileSystem;
+        expect(yield* fs.readDirectory(cwd)).toEqual([]);
+      }),
+    ),
+  );
+
   describe("getMetadata", () => {
     it.effect(
       "reports actual kinds for extensionless files, dotfiles, and dotted directories",

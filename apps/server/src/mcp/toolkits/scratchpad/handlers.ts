@@ -1,5 +1,6 @@
 import {
   isDelegatedAppThread,
+  type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
   OrchestratorMcpFailure,
   type ThreadId,
@@ -26,8 +27,9 @@ import {
 import { acpCallerInlineCapBytes } from "../../acpCallers.ts";
 import {
   delegatedRoleFromPrompt,
+  isIndependentReviewerTask,
   isIndependentReviewerRole,
-  isLeafInspectorPrompt,
+  isLeafInspectorTask,
 } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -100,6 +102,7 @@ export const isCallerIndependentReviewer = Effect.fn(
           readonly subagents: ReadonlyArray<{
             readonly origin: string;
             readonly childThreadId: ThreadId | null;
+            readonly assignedRole?: OrchestrationV2Subagent["assignedRole"];
             readonly prompt: string;
           }>;
         }
@@ -110,14 +113,7 @@ export const isCallerIndependentReviewer = Effect.fn(
     const matchedTask = parentRecord.subagents.find(
       (task) => task.origin === "app_owned" && task.childThreadId === currentId,
     );
-    if (
-      matchedTask !== undefined &&
-      isIndependentReviewerRole(
-        delegatedRoleFromPrompt(matchedTask.prompt),
-        matchedTask.prompt,
-        current.title,
-      )
-    ) {
+    if (matchedTask !== undefined && isIndependentReviewerTask(matchedTask, current.title)) {
       return true;
     }
     current = parentRecord.thread;
@@ -172,7 +168,7 @@ export const isCallerLeafInspector = Effect.fn("ScratchpadHandlers.isCallerLeafI
           (task) =>
             task.origin === "app_owned" &&
             task.childThreadId === childId &&
-            isLeafInspectorPrompt(task.prompt),
+            isLeafInspectorTask(task),
         )
       ) {
         return true;

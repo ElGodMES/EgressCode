@@ -581,7 +581,11 @@ export function resumeTurnInput(
   };
 }
 
+export type ProviderSteerAcceptance = Effect.Effect<void, ProviderAdapterProtocolError>;
+
 export interface ProviderAdapterV2SteerInput {
+  /** Claim before queueing, then run the returned effect only on native confirmation of this message. */
+  readonly deferAcceptance?: () => ProviderSteerAcceptance;
   readonly threadId: ThreadId;
   readonly runId: RunId;
   readonly providerThread: OrchestrationV2ProviderThread;
