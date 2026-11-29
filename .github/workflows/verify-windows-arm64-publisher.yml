@@ -207,17 +207,74 @@ jobs:
           test "$RUNNER_ARCH" = ARM64
           test "$(node -p 'process.platform + "-" + process.arch')" = win32-arm64
           echo "Testing $GITHUB_SHA on $RUNNER_ARCH"
+          node -e '
+            const { TEMP, TMP, TMPDIR, RUNNER_TEMP, GITHUB_OUTPUT } = process.env;
+            const originalTemp = require("node:os").tmpdir();
+            console.log(JSON.stringify({ originalTemp, TEMP, TMP, TMPDIR, RUNNER_TEMP }));
+            require("node:fs").appendFileSync(GITHUB_OUTPUT, "original-temp=" + originalTemp + "\n");
+          '
           tar -C verify -xf verify/desktop.tar
 
-      - name: Smoke-test desktop workspace publication
+      - name: Prepare the local NTFS smoke fixture
+        id: fixture
+        shell: powershell
+        env:
+          ORIGINAL_TEMP: ${{ steps.prepare.outputs.original-temp }}
         run: |
-          node verify/smoke-cli-archive.mjs desktop-workspace --expect-arch arm64 \
-            --executable "$(cygpath -w "$PWD/verify/win-arm64-unpacked/EgressCode.exe")"
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          function Get-PathDetails([string] $Path) {
+            $canonical = node -p 'require(''node:fs'').realpathSync.native(process.argv[1])' -- $Path
+            if ($LASTEXITCODE -ne 0) { throw "Cannot resolve $Path" }
+            $volume = Get-Volume -FilePath $canonical -ErrorAction SilentlyContinue
+            $directoryMask = [IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint
+            $components = @(for ($item = Get-Item -LiteralPath $Path -Force; $item; $item = $item.Parent) {
+              @{
+                path = $item.FullName
+                nameLength = $item.Name.Length
+                attributes = $item.Attributes.ToString()
+                plainDirectory = ($item.Attributes -band $directoryMask) -eq [IO.FileAttributes]::Directory
+              }
+            })
+            @{
+              path = $Path
+              pathLength = $Path.Length
+              canonical = $canonical
+              driveType = $volume.DriveType
+              fileSystem = $volume.FileSystem
+              volumeGuidPath = $volume.Path
+              components = $components
+            }
+          }
+
+          try {
+            Write-Host ("Original smoke temp: " + (Get-PathDetails $env:ORIGINAL_TEMP | ConvertTo-Json -Compress -Depth 4))
+          } catch {
+            Write-Warning "Cannot inspect original smoke temp '$env:ORIGINAL_TEMP': $_"
+          }
+
+          $name = "ec-" + [guid]::NewGuid().ToString("N").Substring(0, 12)
+          $base = Join-Path "$env:SystemDrive\" $name
+          New-Item -ItemType Directory -Path $base | Out-Null
+          $fixture = Get-PathDetails $base
+          Write-Host ("Pinned smoke temp: " + ($fixture | ConvertTo-Json -Compress -Depth 4))
+          if ($fixture.canonical -cne $base -or $fixture.driveType -ne "Fixed" -or
+              $fixture.fileSystem -cne "NTFS" -or $fixture.volumeGuidPath -notmatch '^\\\\\?\\Volume\{[0-9a-f-]{36}\}\\$' -or
+              ($fixture.components | Where-Object { -not $_.plainDirectory })) {
+            throw "Smoke temp is not a canonical plain directory on a fixed local NTFS volume: $base"
+          }
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "TEMP=$base`nTMP=$base`n")
+
+      - name: Smoke-test desktop workspace publication
+        shell: powershell
+        run: |
+          $executable = Join-Path $PWD 'verify/win-arm64-unpacked/EgressCode.exe'
+          node verify/smoke-cli-archive.mjs desktop-workspace --expect-arch arm64 --executable $executable
 
       - name: Smoke-test CLI archive
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.fixture.outcome == 'success' }}
+        shell: powershell
         env:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
-          node verify/smoke-cli-archive.mjs --expect-arch arm64 --expect-version "$VERSION" \
-            --archive "$(cygpath -w "$PWD/verify/ec-$VERSION-win32-arm64.zip")"
+          $archive = Join-Path $PWD "verify/ec-$env:VERSION-win32-arm64.zip"
+          node verify/smoke-cli-archive.mjs --expect-arch arm64 --expect-version $env:VERSION --archive $archive

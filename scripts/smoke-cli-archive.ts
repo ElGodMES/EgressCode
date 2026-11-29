@@ -161,6 +161,14 @@ const smokeWindowsPublisher = Effect.fn("smokeWindowsPublisher")(function* (
     new CliArchiveSmokeError({ step: "checking packaged workspace publisher", detail });
   yield* fs.makeDirectory(state, { recursive: true });
   yield* fs.makeDirectory(cwd);
+  yield* Effect.log(
+    yield* encodeJson({
+      phase: "workspace-publisher-fixture",
+      executable,
+      cwd,
+      canonicalCwd: yield* fs.realPath(cwd),
+    }),
+  );
   const peer = path.join(scratch, "peer.mjs");
   const receipt = path.join(scratch, "receipt.json");
   yield* fs.writeFileString(peer, publisherPeer);
