@@ -917,6 +917,7 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerHttp.layerStaticAndDevRoute,
     Ws.layer.pipe(
       Layer.provide(OrchestratorMcpService.layer),
+      Layer.provide(ProjectionStoreV2.layer),
       Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
     ),
     speechStreamRouteLayer,
