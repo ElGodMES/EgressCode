@@ -303,9 +303,8 @@ describe("scratchpad", () => {
     });
     const defaultBounded = readScratchpadNotes(huge.content);
     expect(defaultBounded.truncated).toBe(true);
-    expect(utf8ByteLength(defaultBounded.notes)).toBe(327_680);
-    expect(DEFAULT_SCRATCHPAD_READ_MAX_BYTES).toBe(327_680);
-    expect(MAX_LINEAGE_DEPTH).toBe(16);
+    expect(utf8ByteLength(defaultBounded.notes)).toBe(983_040);
+    expect(MAX_LINEAGE_DEPTH).toBe(48);
   });
 
   it("round-trips delegation claim tokens and preserves claim only while in_progress", () => {

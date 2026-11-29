@@ -5,7 +5,6 @@ import {
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ExecutionModeTransition,
-  MAX_VERIFICATION_EVIDENCE_PER_ITEM,
   NodeId,
   OrchestratorMcpFailure,
   type OrchestrationV2Subagent,
@@ -3767,26 +3766,25 @@ it("validates aligned ec_checklist and ec_scratchpad MCP schema limits", () => {
       recordedAt: "2026-11-24T08:30:00.000Z",
     }));
 
-  expect(MAX_VERIFICATION_EVIDENCE_PER_ITEM).toBe(100);
   expect(
     decodeChecklistParams({
       action: "update_item",
       id: "evidence-item",
-      verificationEvidence: makeEvidence(51),
+      verificationEvidence: makeEvidence(101),
     }).verificationEvidence,
-  ).toHaveLength(51);
+  ).toHaveLength(101);
   expect(
     decodeChecklistParams({
       action: "update_item",
       id: "evidence-item",
-      verificationEvidence: makeEvidence(MAX_VERIFICATION_EVIDENCE_PER_ITEM),
+      verificationEvidence: makeEvidence(300),
     }).verificationEvidence,
-  ).toHaveLength(100);
+  ).toHaveLength(300);
   expect(() =>
     decodeChecklistParams({
       action: "update_item",
       id: "evidence-item",
-      verificationEvidence: makeEvidence(MAX_VERIFICATION_EVIDENCE_PER_ITEM + 1),
+      verificationEvidence: makeEvidence(301),
     }),
   ).toThrow();
 
@@ -3796,12 +3794,12 @@ it("validates aligned ec_checklist and ec_scratchpad MCP schema limits", () => {
       action: "read",
       limit: MAX_THREAD_SCRATCHPAD_WS_LIMIT,
       tail: MAX_THREAD_SCRATCHPAD_WS_LIMIT,
-      maxBytes: DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
+      maxBytes: 983_040,
     }),
   ).toMatchObject({
     limit: 400,
     tail: 400,
-    maxBytes: 327_680,
+    maxBytes: 983_040,
   });
   expect(() =>
     decodeScratchpadParams({ action: "read", limit: MAX_THREAD_SCRATCHPAD_WS_LIMIT + 1 }),
@@ -3812,7 +3810,7 @@ it("validates aligned ec_checklist and ec_scratchpad MCP schema limits", () => {
   expect(() =>
     decodeScratchpadParams({
       action: "read",
-      maxBytes: DEFAULT_SCRATCHPAD_READ_MAX_BYTES + 1,
+      maxBytes: 983_041,
     }),
   ).toThrow();
   expect(
@@ -3889,7 +3887,7 @@ it.effect(
             }),
           );
 
-          for (const count of [51, MAX_VERIFICATION_EVIDENCE_PER_ITEM]) {
+          for (const count of [101, 300]) {
             const updated = yield* lastResult(
               toolkit.handle("ec_checklist", {
                 action: "update_item",
@@ -3914,23 +3912,41 @@ it.effect(
             mutateTeamChecklist(scope, {
               action: "update_item",
               id: "evidence-item",
-              verificationEvidence: makeEvidence(MAX_VERIFICATION_EVIDENCE_PER_ITEM + 1),
+              text: "This change must not persist",
+              verificationEvidence: makeEvidence(301),
             }),
           );
           expect(persistenceOverflow.code).toBe("invalid_request");
-          expect(persistenceOverflow.message).toMatch(/at most 100/i);
+          expect(persistenceOverflow.message).toMatch(/at most 300/i);
 
           const persistedAfterOverflow = yield* readTeamScratchpad(teamThreadId);
           const survivedItem = persistedAfterOverflow.checklist.find(
             (item) => item.id === "evidence-item",
           );
-          expect(survivedItem?.verificationEvidence).toHaveLength(
-            MAX_VERIFICATION_EVIDENCE_PER_ITEM,
+          expect(survivedItem?.text).toBe("Track many verification runs");
+          expect(survivedItem?.verificationEvidence?.map(({ summary }) => summary)).toEqual(
+            makeEvidence(300).map(({ summary }) => summary),
           );
-          expect(survivedItem?.verificationEvidence?.[0]?.summary).toBe("Verification check #1");
+
+          const extraEvidence = makeEvidence(25).map((row) => ({
+            ...row,
+            summary: `New ${row.summary}`,
+          }));
+          yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "update_item",
+              id: "evidence-item",
+              verificationEvidence: extraEvidence,
+            }),
+          );
+          const afterMerge = yield* readTeamScratchpad(teamThreadId);
           expect(
-            survivedItem?.verificationEvidence?.[MAX_VERIFICATION_EVIDENCE_PER_ITEM - 1]?.summary,
-          ).toBe("Verification check #100");
+            afterMerge.checklist
+              .find((item) => item.id === "evidence-item")
+              ?.verificationEvidence?.map(({ summary }) => summary),
+          ).toEqual(
+            [...makeEvidence(300).slice(25), ...extraEvidence].map(({ summary }) => summary),
+          );
 
           let manyEntriesRaw = "";
           const baseMs = PINNED_TIME;
@@ -4027,18 +4043,25 @@ it.effect(
           expect(wsRemainder.notes.startsWith("### [Coder]\nWS-START-")).toBe(true);
           expect(wsRemainder.truncated).toBe(false);
 
-          // Exercise explicit 327,680-byte MCP read.
+          const wsDefaultPage = yield* readTeamScratchpad(teamThreadId);
+          expect(Buffer.byteLength(wsDefaultPage.notes, "utf8")).toBe(327_680);
+
+          const unicodeNote = appendScratchpadNote("", {
+            author: "Coder",
+            note: `MCP-START-${"界".repeat(400_000)}-MCP-END`,
+            timestamp: DateTime.formatIso(DateTime.makeUnsafe(baseMs + 900_000)),
+          }).content;
+          yield* fs.writeFileString(scope.scratchpadPath, unicodeNote);
           const explicitMaxRead = yield* lastResult(
-            toolkit.handle("ec_scratchpad", {
-              action: "read",
-              maxBytes: DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
-            }),
+            toolkit.handle("ec_scratchpad", { action: "read", maxBytes: 983_040 }),
           );
+          const defaultRead = yield* lastResult(
+            toolkit.handle("ec_scratchpad", { action: "read" }),
+          );
+          expect(defaultRead).toEqual(explicitMaxRead);
           expect(explicitMaxRead?.truncated).toBe(true);
-          expect(Buffer.byteLength(explicitMaxRead?.notes ?? "", "utf8")).toBe(
-            DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
-          );
-          expect(explicitMaxRead?.notes?.endsWith("-WS-END")).toBe(true);
+          expect(Buffer.byteLength(explicitMaxRead?.notes ?? "", "utf8")).toBe(983_040 - 1);
+          expect(explicitMaxRead?.notes).toMatch(/^界+-MCP-END$/u);
 
           // Exercise 100 files accepted on ec_scratchpad and multibyte overflow preserving prior bytes.
           yield* lastResult(

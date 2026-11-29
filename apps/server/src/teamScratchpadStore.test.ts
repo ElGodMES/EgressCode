@@ -67,6 +67,7 @@ import {
   recordTeamDelegatedTaskContext,
   releaseTeamReservation,
   reserveTeamFiles,
+  resolveTeamThreadIdFromLookup,
   sealTeamWorktreeReceipt,
   settleTeamDelegatedTask,
   teamScratchpadScope,
@@ -82,6 +83,76 @@ const teamThreadId = ThreadId.make("thread:team-root");
 const ownerA = ThreadId.make("thread:coder-a");
 const ownerB = ThreadId.make("thread:coder-b");
 const projectId = ProjectId.make("project:team-store");
+
+it.effect("uses the last live team root within 48 local or linked parent hops", () =>
+  Effect.gen(function* () {
+    const ids = Array.from({ length: 50 }, (_, index) => ThreadId.make(`team-hop-${index}`));
+    const caller = ids[0]!;
+    const lastReachable = ids[48]!;
+    const beyondLimit = ids[49]!;
+    const chain = new Map<ThreadId, ReturnType<typeof liveThreadShell>>(
+      ids.map((id, index) => {
+        const parentThreadId = ids[index + 1];
+        const shell = liveThreadShell(id);
+        if (parentThreadId === undefined) return [id, shell];
+        return [
+          id,
+          index % 2 === 0
+            ? {
+                ...shell,
+                lineage: {
+                  ...shell.lineage,
+                  parentThreadId,
+                  relationshipToParent: "subagent" as const,
+                },
+              }
+            : {
+                ...shell,
+                delegatedFrom: {
+                  threadId: parentThreadId,
+                  environmentId,
+                  title: "Linked parent",
+                },
+              },
+        ] as const;
+      }),
+    );
+    const visited: ThreadId[] = [];
+    const lookup = (id: ThreadId) =>
+      Effect.sync(() => {
+        visited.push(id);
+        return chain.get(id) ?? null;
+      });
+
+    chain.set(lastReachable, liveThreadShell(lastReachable));
+    expect(yield* resolveTeamThreadIdFromLookup(caller, lookup)).toBe(lastReachable);
+    chain.set(lastReachable, {
+      ...liveThreadShell(lastReachable),
+      lineage: {
+        rootThreadId: beyondLimit,
+        relationshipToParent: "subagent",
+        parentThreadId: beyondLimit,
+      },
+    });
+    expect(yield* resolveTeamThreadIdFromLookup(caller, lookup)).toBe(lastReachable);
+    expect(visited).not.toContain(beyondLimit);
+
+    const shell = chain.get(lastReachable)!;
+    chain.delete(lastReachable);
+    expect(yield* resolveTeamThreadIdFromLookup(caller, lookup)).toBe(ids[47]);
+    chain.set(lastReachable, { ...shell, deletedAt: DateTime.makeUnsafe(0) });
+    expect(yield* resolveTeamThreadIdFromLookup(caller, lookup)).toBe(ids[47]);
+
+    const firstParent = ids[1]!;
+    chain.set(firstParent, {
+      ...liveThreadShell(firstParent),
+      delegatedFrom: { threadId: caller, environmentId, title: "Cycle back to caller" },
+    });
+    visited.length = 0;
+    expect(yield* resolveTeamThreadIdFromLookup(caller, lookup)).toBe(caller);
+    expect(visited).toHaveLength(49);
+  }),
+);
 
 it.effect(
   "canonicalizes Windows, UNC, and POSIX roots across checklist items, reservations, and completion receipts",

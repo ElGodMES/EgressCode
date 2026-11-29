@@ -4,7 +4,6 @@ import * as Schema from "effect/Schema";
 
 import {
   EnvironmentId,
-  MAX_VERIFICATION_EVIDENCE_PER_ITEM,
   NodeId,
   RunAttemptId,
   ScheduledTaskId,
@@ -123,8 +122,7 @@ it("round-trips legacy and typed scratchpad items through the wire schema", () =
   expect(() => decode({ ...typed, baseSha: "a".repeat(129) })).toThrow();
 });
 
-it("enforces MAX_VERIFICATION_EVIDENCE_PER_ITEM=100 while decoding legacy items without evidence", () => {
-  expect(MAX_VERIFICATION_EVIDENCE_PER_ITEM).toBe(100);
+it("accepts 101 and 300 evidence rows, rejects 301, and decodes legacy items", () => {
   const decode = Schema.decodeUnknownSync(OrchestrationV2ThreadScratchpadItem);
   const encode = Schema.encodeSync(OrchestrationV2ThreadScratchpadItem);
   const makeEvidence = (count: number) =>
@@ -147,7 +145,7 @@ it("enforces MAX_VERIFICATION_EVIDENCE_PER_ITEM=100 while decoding legacy items 
     status: "completed",
   });
 
-  for (const count of [51, MAX_VERIFICATION_EVIDENCE_PER_ITEM]) {
+  for (const count of [101, 300]) {
     const evidence = makeEvidence(count);
     const decoded = decode({
       id: `evidence-${count}`,
@@ -161,10 +159,10 @@ it("enforces MAX_VERIFICATION_EVIDENCE_PER_ITEM=100 while decoding legacy items 
 
   expect(() =>
     decode({
-      id: "evidence-101",
-      text: "Item with 101 evidence rows",
+      id: "evidence-301",
+      text: "Item with 301 evidence rows",
       status: "completed",
-      verificationEvidence: makeEvidence(MAX_VERIFICATION_EVIDENCE_PER_ITEM + 1),
+      verificationEvidence: makeEvidence(301),
     }),
   ).toThrow();
 });

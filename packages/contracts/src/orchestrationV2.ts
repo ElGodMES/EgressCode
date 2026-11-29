@@ -4202,7 +4202,7 @@ export const DecideChecklistCapExtensionInput = Schema.Struct({
 });
 export type DecideChecklistCapExtensionInput = typeof DecideChecklistCapExtensionInput.Type;
 
-export const MAX_VERIFICATION_EVIDENCE_PER_ITEM = 100;
+export const MAX_VERIFICATION_EVIDENCE_PER_ITEM = 300;
 
 export const OrchestrationV2ThreadScratchpadItem = Schema.Struct({
   id: Schema.String,

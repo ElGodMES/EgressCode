@@ -1,14 +1,14 @@
 export const SCRATCHPAD_FILE_NAME = "scratchpad.md";
 
 export const DEFAULT_SCRATCHPAD_READ_LIMIT = 100;
-export const DEFAULT_SCRATCHPAD_READ_MAX_BYTES = 327_680;
+export const DEFAULT_SCRATCHPAD_READ_MAX_BYTES = 983_040;
 
 export const MAX_TEAM_SCRATCHPAD_FILE_BYTES = 10_485_760;
 export const DEFAULT_THREAD_SCRATCHPAD_WS_MAX_BYTES = 327_680;
 export const MAX_THREAD_SCRATCHPAD_WS_MAX_BYTES = 1_310_720;
 export const DEFAULT_THREAD_SCRATCHPAD_WS_LIMIT = 100;
 export const MAX_THREAD_SCRATCHPAD_WS_LIMIT = 400;
-export const MAX_LINEAGE_DEPTH = 16;
+export const MAX_LINEAGE_DEPTH = 48;
 
 export type ChecklistItemStatus = "pending" | "in_progress" | "completed";
 

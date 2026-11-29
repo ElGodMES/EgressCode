@@ -23848,11 +23848,11 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
   );
 
   it.effect(
-    "walks thread workspace-root lineage up to shared MAX_LINEAGE_DEPTH (16) and stops beyond 16",
+    "walks thread workspace-root lineage up to shared MAX_LINEAGE_DEPTH (48) and stops beyond 48",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
-          assert.equal(MAX_LINEAGE_DEPTH, 16);
+          assert.equal(MAX_LINEAGE_DEPTH, 48);
           const fs = yield* FileSystem.FileSystem;
           const path = yield* Path.Path;
           const boundWorktree = yield* fs.makeTempDirectoryScoped({
@@ -24021,8 +24021,8 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             for (const [label, callerId, expectedMarker] of [
               ["depth-8", wsChainIds[8]!, "# Bound Ancestor Root"],
               ["depth-9", wsChainIds[9]!, "# Bound Ancestor Root"],
-              ["depth-16", wsChainIds[MAX_LINEAGE_DEPTH]!, "# Bound Ancestor Root"],
-              ["depth-17", wsChainIds[MAX_LINEAGE_DEPTH + 1]!, "# Fallback Project Root"],
+              ["depth-48", wsChainIds[MAX_LINEAGE_DEPTH]!, "# Bound Ancestor Root"],
+              ["depth-49", wsChainIds[MAX_LINEAGE_DEPTH + 1]!, "# Fallback Project Root"],
               ["cycle", wsCycleA, "# Fallback Project Root"],
             ] as const) {
               yield* Ref.set(dispatchedTasks, []);
@@ -24042,11 +24042,11 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
   );
 
   it.effect(
-    "walks independent-reviewer lineage up to shared MAX_LINEAGE_DEPTH (16) and preserves behavior beyond 16",
+    "walks independent-reviewer lineage up to shared MAX_LINEAGE_DEPTH (48) and preserves behavior beyond 48",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
-          assert.equal(MAX_LINEAGE_DEPTH, 16);
+          assert.equal(MAX_LINEAGE_DEPTH, 48);
           const fs = yield* FileSystem.FileSystem;
           const workspaceRoot = yield* fs.makeTempDirectoryScoped({
             prefix: "ec-lineage-rev-root-",
@@ -24254,8 +24254,8 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             for (const [label, callerId] of [
               ["subagent-depth-8", revChainIds[8]!],
               ["subagent-depth-9", revChainIds[9]!],
-              ["subagent-depth-16", revChainIds[MAX_LINEAGE_DEPTH]!],
-              ["linked-depth-16", linkedChainIds[MAX_LINEAGE_DEPTH]!],
+              ["subagent-depth-48", revChainIds[MAX_LINEAGE_DEPTH]!],
+              ["linked-depth-48", linkedChainIds[MAX_LINEAGE_DEPTH]!],
             ] as const) {
               const denied = yield* service
                 .readThread(makeResumeScope(callerId, `rev-${label}`), { threadId: coderSiblingId })
@@ -24265,8 +24265,8 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             }
 
             for (const [label, callerId] of [
-              ["subagent-depth-17", revChainIds[MAX_LINEAGE_DEPTH + 1]!],
-              ["linked-depth-17", linkedChainIds[MAX_LINEAGE_DEPTH + 1]!],
+              ["subagent-depth-49", revChainIds[MAX_LINEAGE_DEPTH + 1]!],
+              ["linked-depth-49", linkedChainIds[MAX_LINEAGE_DEPTH + 1]!],
               ["cycle", revCycleA],
             ] as const) {
               const allowed = yield* service.readThread(makeResumeScope(callerId, `rev-${label}`), {

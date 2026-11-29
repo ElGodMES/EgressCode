@@ -93,7 +93,9 @@ import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import { PreviewToolkit } from "./toolkits/preview/tools.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
+import * as ScratchpadHandlers from "./toolkits/scratchpad/handlers.ts";
 import { ScratchpadToolkit } from "./toolkits/scratchpad/tools.ts";
+import { teamScratchpadScope } from "../teamScratchpadStore.ts";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
 import { WorkspaceToolkit } from "./toolkits/workspace/tools.ts";
 
@@ -4064,7 +4066,7 @@ it.effect(
         );
         yield* fs.writeFileString(
           path.join(workspaceMain, "huge.txt"),
-          `${Array.from({ length: 2_200 }, (_, i) => `r${i + 1}`).join("\n")}\n`,
+          `${Array.from({ length: 4_500 }, (_, i) => `r${i + 1}`).join("\n")}\n`,
         );
         yield* fs.writeFileString(
           path.join(workspaceMain, "mod.ts"),
@@ -4144,8 +4146,22 @@ it.effect(
 
         const traced = recordSpans();
         const serverConfigLayer = ServerConfig.layerTest(canonicalMain, baseDir);
+        const scratchpadScope = yield* teamScratchpadScope(mainThread).pipe(
+          Effect.provide(serverConfigLayer),
+        );
+        yield* fs.makeDirectory(scratchpadScope.dir, { recursive: true });
+        const scratchpadTail = `${"n".repeat(983_036)}-end`;
+        yield* fs.writeFileString(
+          scratchpadScope.scratchpadPath,
+          `# Scratchpad\n\n## Notes\n\n### [Coder]\n${"x".repeat(4096)}${scratchpadTail}\n`,
+        );
         const serverLayer = McpHttpServer.layerMcpTransport(
-          McpHttpServer.layerWorkspaceToolkit,
+          Layer.merge(
+            McpHttpServer.layerWorkspaceToolkit,
+            McpHttpServer.toolkitRegistration(ScratchpadToolkit, ScratchpadHandlers.layer).pipe(
+              Layer.provide(Layer.mock(OrchestratorMcpService.OrchestratorMcpService)({})),
+            ),
+          ),
         ).pipe(
           Layer.provide(
             Layer.mock(ThreadManagementService.ThreadManagementService)({
@@ -4241,6 +4257,7 @@ it.effect(
                         readonly error?: { readonly code: number; readonly message: string };
                         readonly result?: {
                           readonly isError?: boolean;
+                          readonly structuredContent?: unknown;
                           readonly content?: ReadonlyArray<{
                             readonly type: string;
                             readonly text?: string;
@@ -4306,7 +4323,7 @@ it.effect(
         expect(atMaxRes.error).toBeUndefined();
         expect(atMaxRes.result?.isError).toBe(false);
         expect(atMaxRes.result?.content?.[0]?.text).toContain(
-          `huge.txt L10-${10 + MAX_READ_LINES - 1}/2200`,
+          `huge.txt L10-${10 + MAX_READ_LINES - 1}/4500`,
         );
         const atMaxAttrs = Object.fromEntries(
           traced.spans.slice(spansBeforeAtMax).find((span) => span.name === "mcp.tool.ec_ws_read")
@@ -4325,7 +4342,7 @@ it.effect(
         expect(clampedRes.error).toBeUndefined();
         expect(clampedRes.result?.isError).toBe(false);
         expect(clampedRes.result?.content?.[0]?.text).toContain(
-          `huge.txt L100-${100 + MAX_READ_LINES - 1}/2200`,
+          `huge.txt L100-${100 + MAX_READ_LINES - 1}/4500`,
         );
         const clampedAttrs = Object.fromEntries(
           traced.spans.slice(spansBeforeClamped).find((span) => span.name === "mcp.tool.ec_ws_read")
@@ -4343,7 +4360,7 @@ it.effect(
           const ok1500 = yield* callMain("ec_ws_read", args);
           expect(ok1500.error).toBeUndefined();
           expect(ok1500.result?.isError).toBe(false);
-          expect(ok1500.result?.content?.[0]?.text).toContain(`huge.txt L1-${MAX_READ_LINES}/2200`);
+          expect(ok1500.result?.content?.[0]?.text).toContain(`huge.txt L1-${MAX_READ_LINES}/4500`);
         }
 
         for (const invalidArgs of [
@@ -4367,8 +4384,7 @@ it.effect(
           expect(rejectedText).toContain(`<= ${MAX_READ_LINES}`);
         }
 
-        // Batched reads[] up to MAX_BATCH_READ_SLICES (12) share MAX_BATCH_READ_LINES (1500);
-        // 13 slices fails validation.
+        // Twelve short slices fit the combined line budget.
         const sliceLen = Math.floor(MAX_BATCH_READ_LINES / MAX_BATCH_READ_SLICES);
         const batchOk = yield* callMain("ec_ws_read", {
           reads: Array.from({ length: MAX_BATCH_READ_SLICES }, (_, index) => {
@@ -4383,7 +4399,34 @@ it.effect(
         });
         expect(batchOk.error).toBeUndefined();
         expect(batchOk.result?.isError).toBe(false);
-        expect(batchOk.result?.content?.[0]?.text).toContain(`huge.txt L1-${sliceLen}/2200`);
+        const batchText = batchOk.result?.content?.[0]?.text ?? "";
+        expect(batchText).toContain(`huge.txt L1-${sliceLen}/4500`);
+        expect(batchText).toContain(`huge.txt L${4500 - sliceLen + 1}-4500/4500`);
+        const rows = batchText.split("\n").filter((line) => /^\d+\| /.test(line));
+        expect(rows).toEqual(Array.from({ length: 4500 }, (_, i) => `${i + 1}| r${i + 1}`));
+
+        const decodeScratchpadRead = Schema.decodeUnknownEffect(
+          Schema.Struct({ notes: Schema.String, truncated: Schema.Boolean }),
+        );
+        for (const args of [{ action: "read" }, { action: "read", maxBytes: 983_040 }]) {
+          const read = yield* callMain("ec_scratchpad", args);
+          expect(read.error).toBeUndefined();
+          expect(read.result?.isError).toBe(false);
+          const page = yield* decodeScratchpadRead(read.result?.structuredContent);
+          expect(page.truncated).toBe(true);
+          expect(Buffer.byteLength(page.notes, "utf8")).toBe(983_040);
+          expect(page.notes).toBe(scratchpadTail);
+        }
+        const oversizedRead = yield* callMain("ec_scratchpad", {
+          action: "read",
+          maxBytes: 983_041,
+        });
+        const oversizedMessage =
+          oversizedRead.error?.message ?? oversizedRead.result?.content?.[0]?.text;
+        expect(oversizedRead.error !== undefined || oversizedRead.result?.isError === true).toBe(
+          true,
+        );
+        expect(oversizedMessage).toContain("983040");
 
         const batchTooMany = yield* callMain("ec_ws_read", {
           reads: Array.from({ length: MAX_BATCH_READ_SLICES + 1 }, () => ({

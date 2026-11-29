@@ -8,6 +8,7 @@ import {
   ProviderInstanceId,
 } from "./providerInstance.ts";
 import {
+  AgentRolesSetting,
   ClientSettingsSchema,
   ClientSettingsPatch,
   ClientServerSettingsPatch,
@@ -753,6 +754,21 @@ describe("ServerSettings agentRoles across versions", () => {
           'Team Inspector (read-only). Use eccode workspace tools (ec_ws_map, compact ec_ws_search with limit: 20, context_lines: 1, <=5, cursor as string, and [kind name Lstart-Lend] spans, ec_ws_symbols, batched ec_ws_read with <=6 slices/call, max_lines <= 200 / default 120, 600-line batch cap, { path, symbol, context_lines? }, and force: true to re-read, ec_ws_recent) for bounded exploration; if ec_ws_* tools are absent from your session surface, substitute native read-only search/read tools without wasting turns probing schemas. Trust <preinjected_workspace_context>; you may call ec_scratchpad and ec_checklist with action: "read" only. Never mutate team state, edit files, or start builds. Never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_* instead, and never run POSIX wc/grep). Server read budget: soft wrap-up warning at 18 calls / 2,000 lines; hard block past 25 calls / 3,000 lines. Return a synthesized evidence brief: up to 5 ranked findings (each with absolute path:line, one-line verbatim quote, trigger, and impact) plus unresolved questions and explicit coverage limits.',
       },
     ];
+    const decodeAgentRoles = Schema.decodeUnknownSync(AgentRolesSetting);
+    for (const older of previousReadLimitDefaults) {
+      const prompt = older.prompt.replace(
+        "<=6 slices/call, max_lines <= 200 / default 120, 600-line batch cap",
+        "<=12 slices/call, max_lines <= 1500 / default 500, 1500-line batch cap",
+      );
+      const customPrompt = `${prompt} Preserve this custom instruction.`;
+      const [migrated] = decodeAgentRoles([{ ...older, prompt }]);
+      const [preserved] = decodeAgentRoles([{ ...older, prompt: customPrompt }]);
+      expect(migrated?.prompt, older.id).toBe(
+        DEFAULT_AGENT_ROLES.find((role) => role.id === older.id)?.prompt,
+      );
+      expect(preserved?.prompt, older.id).toBe(customPrompt);
+    }
+
     const migratedReadLimits = normalizeAgentRoles(previousReadLimitDefaults);
     for (const previous of previousReadLimitDefaults) {
       expect(migratedReadLimits.find((role) => role.id === previous.id)?.prompt).toBe(

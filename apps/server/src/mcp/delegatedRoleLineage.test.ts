@@ -420,7 +420,7 @@ it.effect("resolveCallerDelegatedRole resolves a linked ancestor at depth MAX_LI
   }),
 );
 
-it.effect("resolveCallerDelegatedRole fails closed beyond MAX_LINEAGE_DEPTH (depth 17)", () =>
+it.effect("resolveCallerDelegatedRole fails closed beyond MAX_LINEAGE_DEPTH (hop 49)", () =>
   Effect.gen(function* () {
     const chain = buildLineageChain(MAX_LINEAGE_DEPTH + 1, {
       rootChildPrompt: taskPrompt({ role: "planner", task: "Plan" }),

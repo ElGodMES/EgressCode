@@ -78,7 +78,6 @@ import * as WorkspaceHandlers from "./handlers.ts";
 import {
   DEFAULT_DIFF_MAX_LINES,
   DEFAULT_READ_LINES,
-  MAX_BATCH_READ_LINES,
   MAX_BATCH_READ_SLICES,
   MAX_DIFF_MAX_LINES,
   MAX_READ_LINES,
@@ -6664,7 +6663,7 @@ it.effect(
 );
 
 it.effect(
-  "ec_ws_read enforces 500-line default, 1500-line slice cap, 12-slice batch limit, and 1500-line batch ceiling",
+  "ec_ws_read enforces 500-line default, 1500-line slice cap, 12-slice batch limit, and 4500-line batch ceiling",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -6725,6 +6724,23 @@ it.effect(
           expect(fullBatchOneLines).toHaveLength(MAX_READ_LINES + 1);
           expect(fullBatchOneLines.at(-1)).toBe(`${MAX_READ_LINES}| f1.txt:l${MAX_READ_LINES}`);
 
+          const fullBatch = expectText(
+            yield* call("ec_ws_read", {
+              reads: fileNames.slice(0, 3).map((path) => ({
+                path,
+                max_lines: MAX_READ_LINES,
+                force: true,
+              })),
+            }),
+          ).split("\n\n");
+          expect(fullBatch).toHaveLength(3);
+          for (const [index, block] of fullBatch.entries()) {
+            const lines = block.split("\n");
+            expect(lines).toHaveLength(1501);
+            expect(lines.at(-1)).toBe(`1500| f${index + 1}.txt:l1500`);
+            expect(lines[0]).not.toContain("batch_line_cap");
+          }
+
           // end_line > 1500 lines from start_line clamps to 1500 lines.
           const endClamped = expectText(
             yield* call("ec_ws_read", { path: "f2.txt", start_line: 10, end_line: 1600 }),
@@ -6750,10 +6766,8 @@ it.effect(
           });
           expect(AiError.isAiError(overSlices)).toBe(true);
 
-          // Combined 1500-line ceiling water-fills across 12 slices
-          // [300, 300, 200, 200, 150, 150, 100, 100, 80, 80, 50, 50] ->
-          // smaller slices lock in full (760 lines) and the 4 largest split 740 -> 185 each.
-          const requestedBySlice = [300, 300, 200, 200, 150, 150, 100, 100, 80, 80, 50, 50];
+          // The eight smaller slices use 2280 lines. The four largest share the remaining 2220.
+          const requestedBySlice = [900, 900, 600, 600, 450, 450, 300, 300, 240, 240, 150, 150];
           const cappedBatch = expectText(
             yield* call("ec_ws_read", {
               reads: requestedBySlice.map((maxLines, index) => ({
@@ -6770,15 +6784,15 @@ it.effect(
             (sum, block) => sum + (block.split("\n").length - 1),
             0,
           );
-          expect(totalEmittedLines).toBe(MAX_BATCH_READ_LINES);
+          expect(totalEmittedLines).toBe(4500);
           for (let index = 0; index < 4; index += 1) {
             const blockLines = blocks[index]!.split("\n");
             expect(blockLines[0]).toMatch(
               new RegExp(
-                `^f${index + 1}\\.txt L1-185\\/1600 \\(text, \\d+B, truncated, batch_line_cap, next_start_line=186\\)$`,
+                `^f${index + 1}\\.txt L1-555\\/1600 \\(text, \\d+B, truncated, batch_line_cap, next_start_line=556\\)$`,
               ),
             );
-            expect(blockLines).toHaveLength(186);
+            expect(blockLines).toHaveLength(556);
           }
           for (let index = 4; index < MAX_BATCH_READ_SLICES; index += 1) {
             const expectedCount = requestedBySlice[index]!;
@@ -6791,12 +6805,11 @@ it.effect(
             expect(blockLines).toHaveLength(expectedCount + 1);
             expect(blocks[index]).not.toContain("batch_line_cap");
           }
-          // Truncated continuation f3.txt L186+ was NOT falsely marked as read in run state.
           const followUp = expectText(
-            yield* call("ec_ws_read", { path: "f3.txt", start_line: 186, max_lines: 5 }),
+            yield* call("ec_ws_read", { path: "f4.txt", start_line: 556, max_lines: 5 }),
           );
           expect(followUp).not.toContain("already read earlier");
-          expect(followUp).toContain("186| f3.txt:l186");
+          expect(followUp).toContain("556| f4.txt:l556");
         }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -7699,11 +7712,11 @@ it.live(
 );
 
 it.effect(
-  "workspace lineage walk reaches depth MAX_LINEAGE_DEPTH (16), stops beyond 16, and handles cycles",
+  "workspace lineage walk resolves the worktree at hop 48 and falls back at hop 49 or on a cycle",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        expect(MAX_LINEAGE_DEPTH).toBe(16);
+        expect(MAX_LINEAGE_DEPTH).toBe(48);
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const rootDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-lineage-root-" });
@@ -7780,7 +7793,6 @@ it.effect(
           },
         };
 
-        // Depth 16 leaf resolves the root ancestor's worktree binding.
         yield* Effect.gen(function* () {
           const fromRoot = expectText(yield* call("ec_ws_read", { path: "wt-root.txt" }));
           expect(fromRoot).toBe("wt-root.txt L1-1/1 (text, 14B)\n1| root worktree");
@@ -7796,7 +7808,6 @@ it.effect(
           ),
         );
 
-        // Depth 17 leaf stops after 16 hops, falling back to depth-1 project and rejecting rootWorktree.
         yield* Effect.gen(function* () {
           const fromMid = expectText(yield* call("ec_ws_read", { path: "mid-only.txt" }));
           expect(fromMid).toBe("mid-only.txt L1-1/1 (text, 12B)\n1| mid project");
