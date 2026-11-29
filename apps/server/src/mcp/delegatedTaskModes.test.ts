@@ -27,6 +27,7 @@ import {
   loadPreinjectedRootContext,
 } from "./delegatedRootContext.ts";
 import {
+  candidateReviewerVerdictGuidance,
   delegatedRoleFromPrompt,
   filterReadOnlyDelegatedReceiptFiles,
   findDelegatedRole,
@@ -116,6 +117,70 @@ it.each(["general", "implementation", "planner", "inspector"] as const)(
     }
   },
 );
+
+describe("candidate-only reviewer verdict guidance", () => {
+  const target = "a".repeat(64);
+  const workspace =
+    '<preinjected_workspace_context root="/repo">rules</preinjected_workspace_context>';
+  const guidance = candidateReviewerVerdictGuidance(target);
+  const reviewerLaunches = [
+    { label: "fallback", input: { role: "review" as const }, options: {} },
+    {
+      label: "configured roles",
+      input: { role: "review" as const },
+      options: { roles: DEFAULT_AGENT_ROLES },
+    },
+    {
+      label: "configured brief",
+      input: { role: "review" as const, configuredRoleBrief: "Configured reviewer brief." },
+      options: {},
+    },
+  ];
+
+  it.each(
+    reviewerLaunches.flatMap((launch) =>
+      [undefined, workspace].map((preinjectedRootContext) => ({
+        ...launch,
+        preinjectedRootContext,
+        form: preinjectedRootContext === undefined ? "plain" : "preinjected",
+      })),
+    ),
+  )(
+    "names the exact selected receipt for $label reviewers in the $form launch form",
+    ({ input, options, preinjectedRootContext }) => {
+      const task = "Review the selected candidate.";
+      const baseOptions = { ...options, preinjectedRootContext };
+      const ordinary = taskPrompt({ ...input, task }, baseOptions);
+      const prompt = taskPrompt(
+        { ...input, task },
+        { ...baseOptions, candidateTargetReceiptId: target },
+      );
+      expect(guidance).toContain(`PASS\nCandidate receipt: ${target}`);
+      expect(guidance).toContain(`FAIL\nCandidate receipt: ${target}`);
+      expect(guidance).toContain(`candidate: { "receiptId": "${target}" }`);
+      expect(prompt).toContain(`${guidance}\n\n`);
+      expect(prompt.split(guidance)).toHaveLength(2);
+      expect(prompt.replace(`${guidance}\n\n`, "")).toBe(ordinary);
+      expect(ordinary).not.toContain("Candidate receipt:");
+    },
+  );
+
+  it("leaves non-reviewer and receipt-less launches unchanged", () => {
+    const task = "Implement the change.";
+    for (const preinjectedRootContext of [undefined, workspace]) {
+      const options = { preinjectedRootContext };
+      expect(
+        taskPrompt(
+          { role: "implementation", task },
+          { ...options, candidateTargetReceiptId: target },
+        ),
+      ).toBe(taskPrompt({ role: "implementation", task }, options));
+      expect(
+        taskPrompt({ role: "review", task }, { ...options, candidateTargetReceiptId: "  " }),
+      ).toBe(taskPrompt({ role: "review", task }, options));
+    }
+  });
+});
 
 it("infers a fallback role from the new task after skipping the sibling report", () => {
   const firstUserPrompt = taskPrompt(

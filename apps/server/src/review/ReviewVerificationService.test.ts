@@ -4865,3 +4865,121 @@ describe("ReviewVerificationService", () => {
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
+
+describe("ReviewVerificationService candidate dispatch", () => {
+  it.effect(
+    "routes candidate requests to an injected backend first and otherwise to the default linked backend",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "ec-candidate-dispatch-ws-",
+        });
+        const baseDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "ec-candidate-dispatch-base-",
+        });
+        const spawns: Array<RecordedSpawn> = [];
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (ChildProcess.isStandardCommand(command)) spawns.push(inspectChildCommand(command));
+          return Effect.succeed(makeStaticHandle({ exitCode: 0 }));
+        });
+        const testLayer = makeTestLayer({ workspaceRoot, baseDir, spawner });
+        const scope = yield* teamScratchpadScope(ThreadId.make("candidate-dispatch-owner")).pipe(
+          Effect.provide(ServerConfig.layerTest(workspaceRoot, baseDir)),
+        );
+        const checklistItemId = TrimmedNonEmptyString.make("candidate-dispatch-item");
+        const binding: ReviewVerificationService.CandidateBinding = {
+          teamScope: scope,
+          checklistItemId,
+          callerThreadId: scope.teamThreadId,
+          authority: "select-and-replay",
+          root: workspaceRoot,
+          sourceDirectoryId: "1:1",
+          baseCommit: "a".repeat(40),
+          command: "vp test run demo.test.ts",
+          policyHash: "b".repeat(64),
+        };
+        const receipt = {
+          id: "e".repeat(64),
+          inputId: "f".repeat(64),
+          checklistItemId,
+          baseCommit: binding.baseCommit,
+          commit: "c".repeat(40),
+          tree: "0".repeat(40),
+          profileDigest: "d".repeat(64),
+          checks: { verify_cmd: { stdout: "1".repeat(64) } },
+        };
+        const input = {
+          runId: TrimmedNonEmptyString.make("candidate-dispatch-run"),
+          cwd: TrimmedNonEmptyString.make(workspaceRoot),
+          threadId: binding.callerThreadId,
+          checklistItemId,
+          candidate: { commit: receipt.commit, profileDigest: receipt.profileDigest },
+        };
+        const evidenceInput = {
+          checklistItemId,
+          receiptId: receipt.id,
+          artifactDigest: receipt.checks.verify_cmd.stdout,
+        };
+        const injectedCalls: Array<string> = [];
+        const injected = ReviewVerificationService.CandidateVerificationBackend.of({
+          verify: (_binding, _selector, runId) =>
+            Effect.sync(() => {
+              injectedCalls.push("verify");
+              return {
+                runId,
+                cwd: input.cwd,
+                status: "passed" as const,
+                startedAt: "2026-11-29T00:00:00.000Z",
+                completedAt: "2026-11-29T00:00:01.000Z",
+                checks: [],
+                diagnostics: [],
+                truncated: false,
+                candidateReceipt: receipt,
+              };
+            }),
+          readReceipt: () =>
+            Effect.sync(() => {
+              injectedCalls.push("readReceipt");
+              return { teamThreadId: scope.teamThreadId, policyHash: binding.policyHash, receipt };
+            }),
+          readArtifactPage: (_binding, page) =>
+            Effect.sync(() => {
+              injectedCalls.push("readArtifactPage");
+              return { bytesBase64: "YQ==", nextOffset: null, sha256: page.artifactDigest };
+            }),
+        });
+
+        const outcome = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          const withInjected = Effect.provideService(
+            ReviewVerificationService.CandidateVerificationBackend,
+            injected,
+          );
+          return {
+            unbound: yield* service.verifyDiff(input).pipe(Effect.flip),
+            defaultSelection: yield* service
+              .verifyDiff(input, { candidateBinding: binding })
+              .pipe(Effect.flip),
+            defaultEvidence: yield* service
+              .readCandidateEvidence(evidenceInput, binding)
+              .pipe(Effect.flip),
+            injectedSelection: yield* service
+              .verifyDiff(input, { candidateBinding: binding })
+              .pipe(withInjected),
+            injectedEvidence: yield* service
+              .readCandidateEvidence(evidenceInput, binding)
+              .pipe(withInjected),
+          };
+        }).pipe(Effect.provide(testLayer));
+
+        assert.strictEqual(outcome.unbound.operation, "CandidateVerification.denied");
+        assert.strictEqual(outcome.defaultSelection.operation, "CandidateVerification.denied");
+        assert.strictEqual(outcome.defaultEvidence.operation, "CandidateVerification.denied");
+        assert.deepStrictEqual(outcome.injectedSelection.candidateReceipt, receipt);
+        assert.strictEqual(outcome.injectedEvidence.sha256, evidenceInput.artifactDigest);
+        assert.deepStrictEqual(injectedCalls, ["verify", "readReceipt", "readArtifactPage"]);
+        assert.deepStrictEqual(spawns, []);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+});

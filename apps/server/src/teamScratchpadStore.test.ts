@@ -78,6 +78,83 @@ import {
 
 vi.mock("node:fs/promises", { spy: true });
 
+it.effect("adopts only owner-authorized historical source evidence in place", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const store = yield* Effect.promise(() => import("./teamScratchpadStore.ts"));
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const scope = yield* teamScratchpadScope(teamThreadId).pipe(
+        Effect.provide(ServerConfig.ServerConfig.layerTest(root, root)),
+      );
+      const baseSha = "a".repeat(40);
+      const { id } = (yield* mutateTeamChecklist(scope, {
+        action: "add",
+        items: [
+          { text: "Historical item", root, baseSha, files: ["README.md"], verifyCmd: "check" },
+        ],
+      })).items[0]!;
+      const prior = yield* readTeamChecklist(scope, { candidateItemId: id });
+      const source = (yield* store.readChecklistSourceDirectory(root))!;
+      const evidence = {
+        source: { itemRoot: root, ...source },
+        baseCommit: baseSha,
+        command: "check",
+        files: ["README.md"],
+        acceptanceCriteria: "",
+        evidenceDigest: "a".repeat(64),
+        evidenceReference: "archived operator-verified authorization",
+      };
+      expect(prior.candidateSource).toBeUndefined();
+      const verified = () => Effect.succeed(true);
+      expect(
+        yield* Effect.flip(
+          store.adoptHistoricalChecklistCandidateSource(scope, id, ownerA, evidence, verified),
+        ),
+      ).toBeDefined();
+      expect(
+        yield* Effect.flip(
+          store.adoptHistoricalChecklistCandidateSource(scope, id, teamThreadId, evidence, () =>
+            Effect.succeed(false),
+          ),
+        ),
+      ).toBeDefined();
+      expect(
+        yield* Effect.flip(
+          store.adoptHistoricalChecklistCandidateSource(
+            scope,
+            id,
+            teamThreadId,
+            { ...evidence, files: ["other.md"] },
+            verified,
+          ),
+        ),
+      ).toBeDefined();
+      yield* store.adoptHistoricalChecklistCandidateSource(
+        scope,
+        id,
+        teamThreadId,
+        evidence,
+        verified,
+      );
+      yield* store.adoptHistoricalChecklistCandidateSource(
+        scope,
+        id,
+        teamThreadId,
+        evidence,
+        verified,
+      );
+      const adopted = yield* readTeamChecklist(scope, { candidateItemId: id, strict: true });
+      expect(adopted.items).toEqual(prior.items);
+      expect(adopted.candidateSource).toEqual(evidence.source);
+      expect(adopted.candidateSourceAdoption).toMatchObject({
+        actorThreadId: teamThreadId,
+        evidenceDigest: evidence.evidenceDigest,
+      });
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
 const decodeCompletionReceiptSummary = Schema.decodeSync(CompletionReceiptSummary);
 
 const environmentId = EnvironmentId.make("environment:team-store");

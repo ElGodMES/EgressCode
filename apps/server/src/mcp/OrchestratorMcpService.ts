@@ -206,6 +206,7 @@ import {
   findDelegatedRole,
   interactionModeRank,
   DEFAULT_MAX_ACTIVE_LEAF_INSPECTORS_PER_THREAD,
+  candidateReviewerVerdictGuidance,
   formatHandoffContext,
   isIndependentReviewerRole,
   isLeafInspectorTask,
@@ -298,6 +299,7 @@ import {
   normalizeRootErrorSignature,
   reachedChecklistCapExtensionLimit,
   readFullTeamScratchpad,
+  readTeamCandidateIndex,
   readTeamChecklist,
   readTeamCompletionReceiptPatch,
   readTeamDelegatedTaskBudgetHistory,
@@ -9205,6 +9207,20 @@ const make = Effect.gen(function* () {
         input.handoffTaskIds === undefined || input.handoffTaskIds.length === 0
           ? undefined
           : ([...new Set(input.handoffTaskIds)] as ReadonlyArray<NodeId>);
+      // Guidance only: settlement independently re-reads the selected receipt.
+      const selectedCandidateReceiptId = (
+        store: Effect.Success<ReturnType<typeof resolveTeamScopeOption>>,
+        checklistItemId: string | undefined,
+        ownerRole: string | undefined,
+      ) =>
+        Option.isNone(store) ||
+        checklistItemId === undefined ||
+        !isIndependentReviewerRole(ownerRole)
+          ? Effect.undefined
+          : store.value.provide(readTeamCandidateIndex(store.value.scope, checklistItemId)).pipe(
+              Effect.map((index) => index?.selectedReceiptId ?? undefined),
+              Effect.orElseSucceed(() => undefined),
+            );
       const validateChecklistItem = Effect.fn(
         "OrchestratorMcpService.validateDelegatedChecklistItem",
       )(function* (
@@ -10174,6 +10190,18 @@ const make = Effect.gen(function* () {
               (remoteRoleId !== undefined && input.role !== undefined && remoteRoleId === input.role
                 ? remoteRoleId
                 : undefined);
+            const remoteCandidateReceiptId = yield* selectedCandidateReceiptId(
+              store,
+              requestedChecklistItemId,
+              requestedOwnerRole,
+            );
+            const remoteTaskSections = [
+              ...(remoteCandidateReceiptId === undefined
+                ? []
+                : [candidateReviewerVerdictGuidance(remoteCandidateReceiptId)]),
+              ...(handoffContext === undefined ? [] : [formatHandoffContext(handoffContext)]),
+              input.task,
+            ];
             // RemoteDelegation builds the child prompt locally before forwarding the launch.
             const remoteInput = {
               ...input,
@@ -10181,10 +10209,7 @@ const make = Effect.gen(function* () {
               ...readOnlySpecialistModes,
               ...(remoteTokenBudget === undefined ? {} : { tokenBudget: remoteTokenBudget }),
               ...(input.clientRequestId === undefined ? { clientRequestId: remoteKey } : {}),
-              task:
-                handoffContext === undefined
-                  ? input.task
-                  : `${formatHandoffContext(handoffContext)}\n\n${input.task}`,
+              task: remoteTaskSections.join("\n\n"),
               target,
               configuredRoleBrief: remoteRoleBrief,
               resolvedSpecialistRole:
@@ -11394,6 +11419,11 @@ const make = Effect.gen(function* () {
               (priorResumeRole === "inspector" || priorResumeRole === "planner")
                 ? priorResumeRole
                 : undefined;
+            const candidateTargetReceiptId = yield* selectedCandidateReceiptId(
+              store,
+              effectiveChecklistItemId,
+              effectiveOwnerRole,
+            );
             const localLaunch = localTaskLaunch(
               {
                 ...promptDelegateInput,
@@ -11408,6 +11438,7 @@ const make = Effect.gen(function* () {
                 handoffContext: boundedHandoffContext,
                 roles: effectiveRoles,
                 configuredRoleBrief: taskBrief.configuredRoleBrief,
+                candidateTargetReceiptId,
               },
             );
             const evidence = handoff?.evidence;

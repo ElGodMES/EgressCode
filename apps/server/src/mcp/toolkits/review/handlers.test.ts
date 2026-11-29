@@ -37,6 +37,7 @@ import * as ProjectStore from "../../../orchestration-v2/ProjectStore.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../../../persistence/Sqlite.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
+import { candidatePolicyHash } from "../../../review/candidateReceiptStore.ts";
 import * as ReviewVerificationService from "../../../review/ReviewVerificationService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import {
@@ -1163,6 +1164,8 @@ it.effect(
         readonly input: ReviewVerifyDiffInput;
         readonly options: ReviewVerificationService.VerificationProtocolOptions | undefined;
       }> = [];
+      const candidateDispatches: Array<ReviewVerificationService.CandidateBinding | undefined> = [];
+      const evidenceDispatches: Array<ReviewVerificationService.CandidateBinding> = [];
 
       const layer = Layer.mergeAll(
         McpToolAccess.HandlersLayer.layer(ReviewHandlers.layer),
@@ -1188,8 +1191,15 @@ it.effect(
         configLayer.pipe(Layer.provideMerge(NodeServices.layer)),
         NodeCrypto.layer,
         Layer.mock(ReviewVerificationService.ReviewVerificationService)({
-          verifyDiff: (input, options) =>
-            Effect.sync(() => {
+          verifyDiff: (input, options) => {
+            if (input.candidate !== undefined) {
+              candidateDispatches.push(options?.candidateBinding);
+              return ReviewVerificationService.verifyCandidateDiff(
+                input,
+                options?.candidateBinding,
+              );
+            }
+            return Effect.sync(() => {
               seen.push({ input, options });
               return {
                 runId: input.runId,
@@ -1201,7 +1211,12 @@ it.effect(
                 diagnostics: [],
                 truncated: false,
               };
-            }),
+            });
+          },
+          readCandidateEvidence: (input, binding) => {
+            evidenceDispatches.push(binding);
+            return ReviewVerificationService.readCandidateEvidence(input, binding);
+          },
         }),
       );
 
@@ -1396,6 +1411,26 @@ it.effect(
       yield* retargetCheckout(original);
       expect(yield* selectCandidate()).toMatchObject({ success: { result: { candidateReceipt } } });
       expect(verificationCalls).toMatchObject([{ root: originalCanonicalRoot }]);
+      expect(candidateDispatches.at(-1)).toEqual(verificationCalls.at(-1));
+      const parity = yield* readTeamChecklist(seededScope, {
+        candidateItemId: pinnedItem.id,
+        strict: true,
+      });
+      const parityItem = parity.items.find((entry) => entry.id === pinnedItem.id);
+      expect(storedPolicyHash).toBe(
+        candidatePolicyHash({
+          teamThreadId: orchestratorThreadId,
+          checklistItemId: pinnedItem.id,
+          configuredRoot: parityItem?.root ?? "",
+          root: parity.candidateSource?.root ?? "",
+          sourceDirectoryId: parity.candidateSource?.directoryId ?? "",
+          baseCommit: parityItem?.baseSha ?? "",
+          command: parityItem?.verifyCmd ?? "",
+          text: parityItem?.text ?? "",
+          acceptanceCriteria: parityItem?.acceptanceCriteria,
+          files: parityItem?.files,
+        }),
+      );
       const substitute = yield* runCandidate(reviewerThreadId, {
         checklistItemId: siblingItem,
         candidate: replay,
@@ -1437,6 +1472,11 @@ it.effect(
 
       expect(yield* readEvidence(reviewerThreadId, artifactDigest)).toMatchObject({
         success: { result: { bytesBase64: "YQ==", nextOffset: null, sha256: artifactDigest } },
+      });
+      expect(evidenceDispatches.at(-1)).toMatchObject({
+        callerThreadId: reviewerThreadId,
+        authority: "replay",
+        policyHash: storedPolicyHash,
       });
       const lookupStart = receiptLookups.length;
       expect(yield* readEvidence(reviewerThreadId, "0".repeat(64))).toMatchObject(denied);
@@ -1508,7 +1548,15 @@ it.effect(
       const itemAfter = checklistAfter.items.find((entry) => entry.id === pinnedItem.id);
       expect(itemAfter?.verificationRetryCount ?? 0).toBe(0);
 
-      const policyChanges = [{ verifyCmd: "vp test run other.test.ts" }, { root: alternateRoot }];
+      const policyChanges: ReadonlyArray<{
+        readonly verifyCmd?: string;
+        readonly root?: string;
+        readonly text?: string;
+      }> = [
+        { verifyCmd: "vp test run other.test.ts" },
+        { root: alternateRoot },
+        { text: "Reworded pinned checklist item" },
+      ];
       const outcomes = yield* Effect.forEach(policyChanges, (change) =>
         Effect.gen(function* () {
           const { revision } = yield* readTeamChecklist(seededScope);
@@ -1528,8 +1576,12 @@ it.effect(
           const evidenceOutcome = yield* readEvidence(reviewerThreadId, artifactDigest);
           const lookups = receiptLookups.slice(receiptLookupStart);
           if (change.root === undefined) {
-            const expectedBinding = { root: originalCanonicalRoot, command: change.verifyCmd };
+            const expectedBinding = {
+              root: originalCanonicalRoot,
+              command: change.verifyCmd ?? pinnedItem.verifyCmd,
+            };
             expect(lookups).toMatchObject([expectedBinding, expectedBinding]);
+            expect(lookups.every(({ policyHash }) => policyHash !== storedPolicyHash)).toBe(true);
           } else {
             expect(lookups).toHaveLength(0);
           }
@@ -1537,7 +1589,7 @@ it.effect(
         }),
       );
       const expected = { replayOutcome: denied, evidenceOutcome: denied };
-      expect(outcomes).toMatchObject([expected, expected]);
+      expect(outcomes).toMatchObject([expected, expected, expected]);
 
       const { revision } = yield* readTeamChecklist(seededScope);
       yield* mutateTeamChecklist(seededScope, {
@@ -1857,5 +1909,178 @@ it.effect(
         expect(value.counts.skipped).toBe(1);
         expect(value.failures).toEqual([]);
       }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_candidate_evidence routes exclusively through ReviewVerificationService.readCandidateEvidence",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-cand-ev-base-" });
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-cand-ev-ws-" });
+      const canonicalRoot = yield* fs.realPath(workspaceRoot);
+      const configLayer = ServerConfig.layerTest(workspaceRoot, baseDir);
+      const baseSha = "1".repeat(40);
+      const verifyCmd = "vp test run apps/server/src/demo.test.ts";
+      const receiptId = "b".repeat(64);
+      const artifactDigest = "c".repeat(64);
+      const deniedDigest = "d".repeat(64);
+      const corruptDigest = "e".repeat(64);
+
+      const { itemId, policyHash } = yield* Effect.gen(function* () {
+        const scope = yield* teamScratchpadScope(orchestratorThreadId);
+        const { items } = yield* mutateTeamChecklist(scope, {
+          action: "set",
+          items: [
+            {
+              text: "Read evidence through ReviewVerificationService",
+              status: "in_progress",
+              owner: "Coder",
+              root: workspaceRoot,
+              baseSha,
+              verifyCmd,
+              files: ["apps/server/src/demo.ts"],
+            },
+          ],
+          authorizedCandidateRoots: new Map([[workspaceRoot, canonicalRoot]]),
+        });
+        const id = TrimmedNonEmptyString.make(items[0]!.id);
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: NodeId.make("task-reviewer-evidence"),
+          childThreadId: reviewerThreadId,
+          checklistItemId: id,
+          ownerRole: "review",
+          baseSha,
+        });
+        const saved = yield* readTeamChecklist(scope, { strict: true, candidateItemId: id });
+        const item = saved.items.find((entry) => entry.id === id)!;
+        return {
+          itemId: id,
+          policyHash: candidatePolicyHash({
+            teamThreadId: orchestratorThreadId,
+            checklistItemId: id,
+            configuredRoot: item.root!,
+            root: saved.candidateSource!.root,
+            sourceDirectoryId: saved.candidateSource!.directoryId,
+            baseCommit: baseSha,
+            command: verifyCmd,
+            text: item.text,
+            acceptanceCriteria: item.acceptanceCriteria,
+            files: item.files,
+          }),
+        };
+      }).pipe(Effect.provide(configLayer.pipe(Layer.provideMerge(NodeServices.layer))));
+
+      const seenCalls: Array<{
+        readonly input: {
+          readonly checklistItemId: string;
+          readonly receiptId: string;
+          readonly artifactDigest: string;
+          readonly offset?: number;
+        };
+        readonly binding: ReviewVerificationService.CandidateBinding;
+      }> = [];
+
+      const layer = Layer.mergeAll(
+        McpToolAccess.HandlersLayer.layer(ReviewHandlers.layer),
+        mockThreadManagement,
+        Layer.mock(ProjectService.ProjectService)({
+          getById: (id) =>
+            id === projectId
+              ? Effect.succeedSome({
+                  id: projectId,
+                  title: "Verify Project",
+                  workspaceRoot,
+                  defaultModelSelection: null,
+                  scripts: [],
+                  createdAt: "2026-10-23T00:00:00.000Z",
+                  updatedAt: "2026-10-23T00:00:00.000Z",
+                  deletedAt: null,
+                })
+              : Effect.succeedNone,
+        }),
+        mockSettings,
+        configLayer.pipe(Layer.provideMerge(NodeServices.layer)),
+        NodeCrypto.layer,
+        Layer.mock(ReviewVerificationService.ReviewVerificationService)({
+          readCandidateEvidence: (input, binding) => {
+            seenCalls.push({ input, binding });
+            if (input.artifactDigest === deniedDigest) {
+              return Effect.fail(
+                new ReviewVerificationError({
+                  operation: "CandidateVerification.denied",
+                  detail: "Receipt denied by service.",
+                }),
+              );
+            }
+            if (input.artifactDigest === corruptDigest) {
+              return Effect.fail(
+                new ReviewVerificationError({
+                  operation: "CandidateVerification.readEvidence",
+                  detail: "Evidence page corrupt.",
+                }),
+              );
+            }
+            return Effect.succeed({
+              bytesBase64: "b2s=",
+              nextOffset: null,
+              sha256: input.artifactDigest,
+            });
+          },
+        }),
+      );
+
+      const callEvidence = (digest: string, offset?: number) =>
+        Effect.gen(function* () {
+          const built = yield* ReviewToolkit;
+          return yield* built
+            .handle("ec_candidate_evidence", {
+              checklistItemId: itemId,
+              receiptId,
+              artifactDigest: digest,
+              ...(offset === undefined ? {} : { offset }),
+            })
+            .pipe(
+              Stream.unwrap,
+              Stream.run(Sink.last()),
+              Effect.flatMap(Effect.fromOption),
+              Effect.result,
+            );
+        }).pipe(
+          Effect.provide(layer),
+          Effect.provideService(
+            McpInvocationContext.McpInvocationContext,
+            scopeFor(reviewerThreadId),
+          ),
+        );
+
+      const ok = yield* callEvidence(artifactDigest, 128);
+      expect(ok).toMatchObject({
+        success: { result: { bytesBase64: "b2s=", nextOffset: null, sha256: artifactDigest } },
+      });
+      expect(seenCalls).toHaveLength(1);
+      expect(seenCalls[0]).toMatchObject({
+        input: { checklistItemId: itemId, receiptId, artifactDigest, offset: 128 },
+        binding: {
+          checklistItemId: itemId,
+          callerThreadId: reviewerThreadId,
+          authority: "replay",
+          root: canonicalRoot,
+          baseCommit: baseSha,
+          command: verifyCmd,
+          policyHash,
+        },
+      });
+
+      const denied = yield* callEvidence(deniedDigest);
+      expect(denied).toMatchObject({
+        failure: { code: "capability_denied", message: "Receipt denied by service." },
+      });
+      const corrupt = yield* callEvidence(corruptDigest);
+      expect(corrupt).toMatchObject({
+        failure: { code: "orchestration_error", message: "Evidence page corrupt." },
+      });
+      expect(seenCalls).toHaveLength(3);
     }).pipe(Effect.provide(NodeServices.layer)),
 );

@@ -57,6 +57,18 @@ export function isReservedChecklistCapCommandId(commandId: CommandId): boolean {
   return commandId.startsWith(commandPrefix) || commandId.startsWith(legacyCommandPrefix);
 }
 
+const refusalPrefix = (messageId: MessageId) =>
+  `Checklist cap continuation ${messageId} was refused: `;
+
+export function checklistCapRefusalError(messageId: MessageId, error: string) {
+  return `${refusalPrefix(messageId)}${error}`;
+}
+
+// A rejected receipt has no events, so only this marker proves the refusal was the continuation's.
+export function isChecklistCapRefusal(error: string | null, messageId: MessageId): boolean {
+  return error?.startsWith(refusalPrefix(messageId)) === true;
+}
+
 export function isReservedChecklistCapMessageId(messageId: MessageId | undefined): boolean {
   return (
     messageId !== undefined &&

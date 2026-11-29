@@ -68,6 +68,7 @@ export const ReviewToolkit = Toolkit.make(
       McpInvocationContext.McpInvocationContext,
       ThreadManagementService.ThreadManagementService,
       ProjectService.ProjectService,
+      ReviewVerificationService.ReviewVerificationService,
       ServerSettings.ServerSettingsService,
       FileSystem.FileSystem,
       Path.Path,

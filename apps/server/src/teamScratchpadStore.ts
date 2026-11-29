@@ -30,7 +30,7 @@ import {
   OrchestratorMcpFailure,
   type ThreadId,
   TrimmedNonEmptyString,
-  VerificationEvidence,
+  VerificationEvidence as ContractVerificationEvidence,
 } from "@egresscode/contracts";
 import { isWindowsRenameLock } from "@egresscode/shared/atomicWrite";
 import * as HostProcess from "@egresscode/shared/HostProcess";
@@ -95,9 +95,21 @@ import {
   readConfinedRegularFileUtf8,
 } from "./mcp/delegatedTaskReceiptGitState.ts";
 import { sanitizeWinPath } from "./mcp/McpArgumentSanitizer.ts";
+import { isIndependentReviewerRole } from "./mcp/delegatedTaskModes.ts";
 import { parseReviewVerdict } from "./mcp/reviewDelegationRetryCap.ts";
 import { unavailable } from "./mcp/threadAccess.ts";
 import * as ThreadManagementService from "./orchestration-v2/ThreadManagementService.ts";
+import {
+  candidateReplayChecksPassed,
+  candidatePolicyHash,
+  candidateStoreFailure,
+  prepareCandidateAttempt,
+  readIndexedCandidateReceipt,
+  sameCandidateInput,
+  sealCandidateObjects,
+  type CandidateAttempt,
+  type CandidateItemBinding,
+} from "./review/candidateReceiptStore.ts";
 import { toWorkspaceRelativePosixPath } from "./review/verificationDiagnostics.ts";
 
 export const TEAM_SCRATCHPAD_ROOT_DIR = "scratchpads";
@@ -325,23 +337,22 @@ const assertTeamPathNotSymlink = Effect.fn("TeamScratchpadStore.assertTeamPathNo
   },
 );
 
-const assertConfinedTeamFile = Effect.fn("TeamScratchpadStore.assertConfinedTeamFile")(function* (
-  scopeDir: string,
-  filePath: string,
-) {
-  const path = yield* Path.Path;
-  const resolvedDir = path.resolve(scopeDir);
-  const resolvedFile = path.resolve(filePath);
-  const rel = path.relative(resolvedDir, resolvedFile);
-  if (rel.length === 0 || rel.startsWith("..") || path.isAbsolute(rel)) {
-    return yield* new OrchestratorMcpFailure({
-      code: "orchestration_error",
-      message: `Team scratchpad path '${filePath}' escapes its team scope.`,
-    });
-  }
-  yield* assertTeamPathNotSymlink(resolvedDir);
-  yield* assertTeamPathNotSymlink(resolvedFile);
-});
+export const assertConfinedTeamFile = Effect.fn("TeamScratchpadStore.assertConfinedTeamFile")(
+  function* (scopeDir: string, filePath: string) {
+    const path = yield* Path.Path;
+    const resolvedDir = path.resolve(scopeDir);
+    const resolvedFile = path.resolve(filePath);
+    const rel = path.relative(resolvedDir, resolvedFile);
+    if (rel.length === 0 || rel.startsWith("..") || path.isAbsolute(rel)) {
+      return yield* new OrchestratorMcpFailure({
+        code: "orchestration_error",
+        message: `Team scratchpad path '${filePath}' escapes its team scope.`,
+      });
+    }
+    yield* assertTeamPathNotSymlink(resolvedDir);
+    yield* assertTeamPathNotSymlink(resolvedFile);
+  },
+);
 
 const releaseFileMutation = Effect.fn("TeamScratchpadStore.releaseFileMutation")(function* (
   key: string,
@@ -602,6 +613,56 @@ const ChecklistCandidateSource = Schema.Struct({
   directoryId: Schema.String,
 });
 const decodeChecklistCandidateSource = Schema.decodeUnknownOption(ChecklistCandidateSource);
+const CandidateStoreDigest = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/u));
+const VerificationEvidence = Schema.Struct({
+  ...ContractVerificationEvidence.fields,
+  candidateReceiptId: Schema.optionalKey(CandidateStoreDigest),
+});
+type VerificationEvidence = typeof VerificationEvidence.Type;
+const CandidateSourceAdoption = Schema.Struct({
+  actorThreadId: Schema.String,
+  evidenceDigest: CandidateStoreDigest,
+  evidenceReference: TrimmedNonEmptyString.check(Schema.isMaxLength(1_000)),
+  recordedAt: Schema.String,
+});
+const CandidateReviewReceipts = {
+  targetReceiptId: Schema.optionalKey(CandidateStoreDigest),
+  replayReceiptId: Schema.optionalKey(CandidateStoreDigest),
+};
+const CANDIDATE_REVIEW_FORMAT_VERSION = 1;
+const CandidateReviewBinding = Schema.Struct({
+  settlementKey: Schema.String,
+  formatVersion: Schema.optionalKey(Schema.Literal(CANDIDATE_REVIEW_FORMAT_VERSION)),
+  verdict: Schema.Literals(["pending", "pass", "fail", "rejected", "unknown", "conflicting"]),
+  approvalRevoked: Schema.optionalKey(Schema.Literal(true)),
+  // Kept only to round-trip bindings captured before exact reports.
+  namesTarget: Schema.optionalKey(Schema.Boolean),
+  ...CandidateReviewReceipts,
+});
+const CandidateReviewOutcome = Schema.Struct({
+  settlementKey: Schema.String,
+  taskId: Schema.String,
+  outcome: Schema.Literals(["pass", "fail", "cancelled", "rejected"]),
+  ...CandidateReviewReceipts,
+});
+const CandidateIndex = Schema.Struct({
+  selectedReceiptId: Schema.NullOr(CandidateStoreDigest),
+  attempts: Schema.Array(
+    Schema.Struct({
+      attemptId: Schema.String,
+      receiptId: CandidateStoreDigest,
+      reviewerTaskId: Schema.optionalKey(Schema.String),
+      targetReceiptId: Schema.optionalKey(CandidateStoreDigest),
+      approvalRevoked: Schema.optionalKey(Schema.Literal(true)),
+    }),
+  ),
+  priorEvidence: Schema.Array(VerificationEvidence),
+  reviewOutcomes: Schema.Array(CandidateReviewOutcome),
+  reviewBindings: Schema.optionalKey(Schema.Array(CandidateReviewBinding)),
+});
+type CandidateIndex = typeof CandidateIndex.Type;
+const decodeCandidateIndex = Schema.decodeUnknownOption(CandidateIndex);
+const decodeCandidateSourceAdoption = Schema.decodeUnknownOption(CandidateSourceAdoption);
 
 interface ChecklistReassignmentRecord {
   readonly previousOwner?: string | undefined;
@@ -645,6 +706,8 @@ interface ChecklistItemSidecarMeta {
   readonly verificationEvidence?: ReadonlyArray<VerificationEvidence> | undefined;
   readonly reassignmentHistory?: ReadonlyArray<ChecklistReassignmentRecord> | undefined;
   readonly candidateSource?: typeof ChecklistCandidateSource.Type;
+  readonly candidateSourceAdoption?: typeof CandidateSourceAdoption.Type;
+  readonly candidateIndex?: CandidateIndex;
   readonly capRequest?: ChecklistCapRequest;
   readonly capExtensions?: ReadonlyArray<OrchestrationV2ChecklistCapExtension>;
   readonly verificationRetryCount?: number | undefined;
@@ -727,6 +790,23 @@ function didRevisePlannerSpec(previous: TeamScratchpadChecklistItem, next: Check
   return JSON.stringify(previous.files ?? []) !== JSON.stringify(next.files ?? []);
 }
 
+function didChangeCandidatePolicy(
+  previous: TeamScratchpadChecklistItem,
+  next: TeamScratchpadChecklistItem,
+): boolean {
+  const previousFiles = previous.files ?? [];
+  const nextFiles = next.files ?? [];
+  return (
+    previous.text !== next.text ||
+    previous.root !== next.root ||
+    previous.baseSha !== next.baseSha ||
+    previous.verifyCmd !== next.verifyCmd ||
+    (previous.acceptanceCriteria ?? "") !== (next.acceptanceCriteria ?? "") ||
+    previousFiles.length !== nextFiles.length ||
+    previousFiles.some((file, index) => file !== nextFiles[index])
+  );
+}
+
 function hasValidLessonDistillationWaiver(
   item: TeamScratchpadChecklistItem,
   reason?: string | undefined,
@@ -797,6 +877,25 @@ function decodeChecklistMetaJson(
     if (strict && Array.isArray(value)) throw new Error("Invalid checklist metadata item.");
     const record = value as Record<string, unknown>;
     const candidateSource = decodeChecklistCandidateSource(record.candidateSource);
+    const candidateSourceAdoption = decodeCandidateSourceAdoption(record.candidateSourceAdoption);
+    const candidateIndex = decodeCandidateIndex(record.candidateIndex);
+    if (
+      strict &&
+      ((record.candidateIndex !== undefined && Option.isNone(candidateIndex)) ||
+        (record.candidateSourceAdoption !== undefined && Option.isNone(candidateSourceAdoption)))
+    ) {
+      throw new Error(`Invalid candidate authority metadata for checklist item ${id}.`);
+    }
+    if (strict && Option.isSome(candidateIndex)) {
+      const { attempts, selectedReceiptId } = candidateIndex.value;
+      if (
+        new Set(attempts.map(({ attemptId }) => attemptId)).size !== attempts.length ||
+        new Set(attempts.map(({ receiptId }) => receiptId)).size !== attempts.length ||
+        (selectedReceiptId !== null &&
+          !attempts.some(({ receiptId }) => receiptId === selectedReceiptId))
+      )
+        throw new Error(`Invalid candidate attempt index for checklist item ${id}.`);
+    }
     if (strict && record.candidateSource !== undefined && Option.isNone(candidateSource)) {
       throw new Error(`Invalid candidate source metadata for checklist item ${id}.`);
     }
@@ -917,6 +1016,10 @@ function decodeChecklistMetaJson(
     }
     const entry: ChecklistItemSidecarMeta = {
       ...(Option.isSome(candidateSource) ? { candidateSource: candidateSource.value } : {}),
+      ...(Option.isSome(candidateSourceAdoption)
+        ? { candidateSourceAdoption: candidateSourceAdoption.value }
+        : {}),
+      ...(Option.isSome(candidateIndex) ? { candidateIndex: candidateIndex.value } : {}),
       ...(status !== undefined ? { status } : {}),
       ...(Option.isSome(receipts) ? { capDecisionReceipts: receipts.value } : {}),
       ...(Option.isSome(request) ? { capRequest: request.value } : {}),
@@ -949,6 +1052,10 @@ function encodeChecklistMetaJson(meta: ReadonlyMap<string, ChecklistItemSidecarM
   for (const [id, entry] of meta) {
     const cleaned: ChecklistItemSidecarMeta = {
       ...(entry.candidateSource !== undefined ? { candidateSource: entry.candidateSource } : {}),
+      ...(entry.candidateSourceAdoption !== undefined
+        ? { candidateSourceAdoption: entry.candidateSourceAdoption }
+        : {}),
+      ...(entry.candidateIndex !== undefined ? { candidateIndex: entry.candidateIndex } : {}),
       ...(entry.status !== undefined ? { status: entry.status } : {}),
       ...(entry.capDecisionReceipts !== undefined
         ? { capDecisionReceipts: entry.capDecisionReceipts }
@@ -1002,12 +1109,24 @@ function encodeChecklistMetaJson(meta: ReadonlyMap<string, ChecklistItemSidecarM
   return count === 0 ? "" : `${JSON.stringify({ version: 1, items }, null, 2)}\n`;
 }
 
+function clearTrippedChecklistClaim(item: ChecklistItem): ChecklistItem {
+  if (item.status === "pending" && item.claim === undefined) return item;
+  const { claim: _released, ...unclaimed } = item;
+  return { ...unclaimed, status: "pending" };
+}
+
 const mergeChecklistWithSidecar = (
   items: ReadonlyArray<ChecklistItem>,
   sidecar: ReadonlyMap<string, ChecklistItemSidecarMeta>,
+  state: "persisted" | "proposed" = "persisted",
 ): ReadonlyArray<TeamScratchpadChecklistItem> =>
-  items.map(({ owner, status, ...item }) => {
-    const meta = sidecar.get(item.id);
+  items.map((entry) => {
+    const meta = sidecar.get(entry.id);
+    // The sidecar commits the claim release before its Markdown projection is written.
+    const { owner, status, ...item } =
+      state === "persisted" && meta?.circuitBreakerTripped === true
+        ? clearTrippedChecklistClaim(entry)
+        : entry;
     const capExtensionLimit = approvedChecklistCapExtensionLimit(meta);
     const capRequest = meta?.capRequest;
     const continuation =
@@ -1200,13 +1319,16 @@ export const readTeamChecklist = Effect.fn("TeamScratchpadStore.readTeamChecklis
   const sidecar = yield* readChecklistSidecar(scope, options);
   const parsed = parseScratchpad(current.raw);
   const merged = mergeChecklistWithSidecar(parsed.checklist, sidecar.meta);
-  const candidateSource =
-    options?.candidateItemId === undefined
-      ? undefined
-      : sidecar.meta.get(options.candidateItemId)?.candidateSource;
+  const candidateMeta =
+    options?.candidateItemId === undefined ? undefined : sidecar.meta.get(options.candidateItemId);
+  const { candidateSource, candidateSourceAdoption, candidateIndex } = candidateMeta ?? {};
   return {
     ...buildChecklistResult(scope.checklistPath, current.raw, merged, sidecar.raw),
     ...(candidateSource !== undefined ? { candidateSource } : {}),
+    ...(candidateSourceAdoption !== undefined ? { candidateSourceAdoption } : {}),
+    ...(options?.candidateItemId === undefined
+      ? {}
+      : { candidateReceiptRequired: candidateIndex?.selectedReceiptId != null }),
   };
 });
 
@@ -1332,6 +1454,33 @@ interface SidecarPatchInput {
   readonly reason?: string | undefined;
 }
 
+function evidenceIdentity(entry: VerificationEvidence): string {
+  return JSON.stringify(
+    Object.entries(entry)
+      .filter(([, value]) => value !== undefined)
+      .sort(([a], [b]) => a.localeCompare(b)),
+  );
+}
+
+// Candidate evidence is host-owned; callers may only echo entries that are already persisted.
+function hasForgedCandidateEvidence(
+  previous: ChecklistItemSidecarMeta | undefined,
+  incoming: ReadonlyArray<VerificationEvidence> | undefined,
+): boolean {
+  const supplied = (incoming ?? []).filter((entry) => entry.candidateReceiptId !== undefined);
+  if (supplied.length === 0) return false;
+  const persisted = new Set(
+    [
+      ...(previous?.verificationEvidence ?? []),
+      ...(previous?.candidateIndex?.priorEvidence ?? []),
+    ].map(evidenceIdentity),
+  );
+  return supplied.some((entry) => !persisted.has(evidenceIdentity(entry)));
+}
+
+const FORGED_CANDIDATE_EVIDENCE_MESSAGE =
+  "Checklist verificationEvidence cannot supply candidateReceiptId; candidate evidence is recorded by the host.";
+
 function mergeVerificationEvidence(
   existing: ReadonlyArray<VerificationEvidence> | undefined,
   incoming: ReadonlyArray<VerificationEvidence> | undefined,
@@ -1339,20 +1488,66 @@ function mergeVerificationEvidence(
   if (incoming === undefined || incoming.length === 0) return existing;
   const combined: Array<VerificationEvidence> = [...(existing ?? [])];
   for (const item of incoming) {
-    const duplicate = combined.some(
-      (candidate) =>
+    const duplicate = combined.some((candidate) => {
+      if (item.candidateReceiptId !== undefined || candidate.candidateReceiptId !== undefined) {
+        return (
+          candidate.kind === item.kind && candidate.candidateReceiptId === item.candidateReceiptId
+        );
+      }
+      return (
         (item.receiptId !== undefined && candidate.receiptId === item.receiptId) ||
         (candidate.kind === item.kind &&
           candidate.passed === item.passed &&
           candidate.summary === item.summary &&
           candidate.command === item.command &&
-          candidate.recordedAt === item.recordedAt),
-    );
+          candidate.recordedAt === item.recordedAt)
+      );
+    });
     if (!duplicate) {
       combined.push(item);
     }
   }
   return combined.slice(-MAX_VERIFICATION_EVIDENCE_PER_ITEM);
+}
+
+function archiveChecklistEvidence(
+  index: CandidateIndex | undefined,
+  ...batches: ReadonlyArray<ReadonlyArray<VerificationEvidence> | undefined>
+): CandidateIndex | undefined {
+  const priorEvidence = [...(index?.priorEvidence ?? [])];
+  const candidateReceipts = new Set(index?.attempts.map(({ receiptId }) => receiptId));
+  const identity = (entry: VerificationEvidence) => {
+    const legacyCandidateReceiptId =
+      entry.kind === "diff_verified" &&
+      entry.receiptId !== undefined &&
+      candidateReceipts.has(entry.receiptId) &&
+      /^Candidate verification (?:passed|failed|cancelled)\.$/u.test(entry.summary)
+        ? entry.receiptId
+        : undefined;
+    const candidateReceiptId = entry.candidateReceiptId ?? legacyCandidateReceiptId;
+    return candidateReceiptId === undefined
+      ? JSON.stringify([
+          entry.kind,
+          entry.passed,
+          entry.summary,
+          entry.recordedAt,
+          entry.command,
+          entry.receiptId,
+          entry.verifierRole,
+        ])
+      : JSON.stringify([entry.kind, candidateReceiptId]);
+  };
+  const seen = new Set(priorEvidence.map(identity));
+  for (const batch of batches) {
+    for (const entry of batch ?? []) {
+      const key = identity(entry);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      priorEvidence.push(entry);
+    }
+  }
+  if (priorEvidence.length === (index?.priorEvidence.length ?? 0)) return index;
+  return { ...(index ?? emptyCandidateIndex()), priorEvidence };
 }
 
 function buildSidecarMetaFromPatch(
@@ -1423,6 +1618,7 @@ function buildSidecarMetaFromPatch(
     }
   }
 
+  let candidateIndex = previous?.candidateIndex;
   let verificationEvidence = previous?.verificationEvidence;
   if (patch.verificationEvidence !== undefined) {
     if (patch.verificationEvidence.length > MAX_VERIFICATION_EVIDENCE_PER_ITEM) {
@@ -1440,7 +1636,8 @@ function buildSidecarMetaFromPatch(
       }
       decoded.push(option.value);
     }
-    verificationEvidence = mergeVerificationEvidence(previous?.verificationEvidence, decoded);
+    candidateIndex = archiveChecklistEvidence(candidateIndex, verificationEvidence, decoded);
+    verificationEvidence = mergeVerificationEvidence(verificationEvidence, decoded);
   }
 
   let lessonDistillationStatus = previous?.lessonDistillationStatus;
@@ -1502,6 +1699,7 @@ function buildSidecarMetaFromPatch(
   }
 
   const next: ChecklistItemSidecarMeta = {
+    ...(candidateIndex !== undefined ? { candidateIndex } : {}),
     ...(status !== undefined ? { status } : {}),
     ...(parentId !== undefined ? { parentId } : {}),
     ...(discoveredFromId !== undefined ? { discoveredFromId } : {}),
@@ -1572,6 +1770,9 @@ function validateExtendedChecklistDagAndGates(input: {
   readonly requireEvidence: boolean;
   readonly explicitEvidenceItemIds: ReadonlySet<string>;
   readonly verifiedReceiptStatusById: ReadonlyMap<string, CompletionReceiptSummary["status"]>;
+  readonly verifiedCandidateReview?:
+    | { readonly itemId: string; readonly candidateReceiptId: string }
+    | undefined;
   readonly reason?: string | undefined;
 }): string | null {
   const {
@@ -1683,6 +1884,14 @@ function validateExtendedChecklistDagAndGates(input: {
             return (
               entry.receiptId !== undefined &&
               verifiedReceiptStatusById.get(entry.receiptId) === "passed"
+            );
+          }
+          if (entry.candidateReceiptId !== undefined) {
+            return (
+              entry.passed &&
+              entry.kind === "independent_review" &&
+              input.verifiedCandidateReview?.itemId === item.id &&
+              input.verifiedCandidateReview.candidateReceiptId === entry.candidateReceiptId
             );
           }
           if (entry.receiptId !== undefined) {
@@ -1842,12 +2051,20 @@ const linkMatchingCompletionReceipts = Effect.fn(
       ({ receipt }) => receipt.checklistItemId === completedId,
     );
     if (!reconciled && matching.length === 0) continue;
-    const mergedEvidence = mergeVerificationEvidence(
+    const incoming = matching.map(({ receipt }) => receiptToVerificationEvidence(receipt, nowIso));
+    const candidateIndex = archiveChecklistEvidence(
+      prevMeta?.candidateIndex,
+      prevMeta?.verificationEvidence,
       existing,
-      matching.map(({ receipt }) => receiptToVerificationEvidence(receipt, nowIso)),
+      incoming,
     );
+    const mergedEvidence = mergeVerificationEvidence(existing, incoming);
     if (mergedEvidence !== undefined && mergedEvidence.length > 0) {
-      nextSidecar.set(completedId, { ...prevMeta, verificationEvidence: mergedEvidence });
+      nextSidecar.set(completedId, {
+        ...prevMeta,
+        ...(candidateIndex !== undefined ? { candidateIndex } : {}),
+        verificationEvidence: mergedEvidence,
+      });
       linkedAny = true;
     }
   }
@@ -2318,12 +2535,225 @@ export const replaceChecklistCapContinuationDelivery = (
   request: CapContinuationIdentity,
 ) => updateChecklistCapContinuation(scope, request, "replace_delivery");
 
+interface CandidateSettlement {
+  readonly context: TeamDelegatedTaskContext;
+  readonly settlementKey: string;
+  readonly completedSettlementKey: string;
+  readonly terminalStatus: NonNullable<ReturnType<typeof delegatedTaskTerminalStatus>>;
+  readonly receiptAllowsPass: boolean;
+}
+
+function candidateReviewReceipts(index: CandidateIndex, taskId: NodeId) {
+  const replay = index.attempts.findLast(({ reviewerTaskId }) => reviewerTaskId === taskId);
+  const targetReceiptId =
+    replay === undefined ? (index.selectedReceiptId ?? undefined) : replay.targetReceiptId;
+  return {
+    ...(targetReceiptId === undefined ? {} : { targetReceiptId }),
+    ...(replay === undefined ? {} : { replayReceiptId: replay.receiptId }),
+  };
+}
+
+function revokeCandidateReviewApproval(index: CandidateIndex): CandidateIndex {
+  return {
+    ...index,
+    attempts: index.attempts.map((attempt) =>
+      attempt.reviewerTaskId === undefined ? attempt : { ...attempt, approvalRevoked: true },
+    ),
+    ...(index.reviewBindings === undefined
+      ? {}
+      : {
+          reviewBindings: index.reviewBindings.map((binding) =>
+            binding.verdict === "pending" || binding.verdict === "pass"
+              ? { ...binding, approvalRevoked: true }
+              : binding,
+          ),
+        }),
+  };
+}
+
+const captureCandidateReviewBinding = Effect.fn(
+  "TeamScratchpadStore.captureCandidateReviewBinding",
+)(function* (
+  scope: TeamScratchpadScope,
+  itemId: string,
+  taskId: NodeId,
+  settlementKey: string,
+  summary: string | null | undefined,
+) {
+  return yield* withTeamFileMutation(scope.dir, scope.checklistPath, (current) =>
+    Effect.gen(function* () {
+      const sidecar = yield* readChecklistSidecar(scope, { strict: true });
+      const meta = sidecar.meta.get(itemId);
+      const index = meta?.candidateIndex ?? emptyCandidateIndex();
+      const itemPresent = parseScratchpad(current.raw).checklist.some(({ id }) => id === itemId);
+      // Pin the replay before either the report or receipt finalization can be retried.
+      const bindings = index.reviewBindings ?? [];
+      const prior = bindings.find((binding) => binding.settlementKey === settlementKey);
+      if (prior === undefined && index.selectedReceiptId === null) return { result: undefined };
+
+      const approvalRevoked =
+        !itemPresent ||
+        prior?.approvalRevoked === true ||
+        index.attempts.some(
+          ({ reviewerTaskId, approvalRevoked }) => reviewerTaskId === taskId && approvalRevoked,
+        );
+      // A pending binding persists before its replay so removal can revoke it.
+      const lateReplay =
+        prior?.verdict === "pending" && prior.replayReceiptId === undefined && !approvalRevoked
+          ? candidateReviewReceipts(index, taskId)
+          : undefined;
+      const receipts =
+        lateReplay?.replayReceiptId !== undefined
+          ? lateReplay
+          : (prior ?? candidateReviewReceipts(index, taskId));
+      if (receipts.targetReceiptId === undefined) return { result: undefined };
+      const report = summary?.replaceAll("\r\n", "\n");
+      const decision = report?.endsWith("\n") ? report.slice(0, -1) : report;
+      const receiptLine = `Candidate receipt: ${receipts.targetReceiptId}`;
+      const retainVerdict = prior !== undefined && prior.verdict !== "pending";
+      if (
+        prior !== undefined &&
+        (retainVerdict || decision === undefined) &&
+        approvalRevoked === (prior.approvalRevoked === true)
+      )
+        return { result: prior };
+
+      let verdict: typeof CandidateReviewBinding.Type.verdict = "rejected";
+      if (retainVerdict) verdict = prior.verdict;
+      else if (decision === undefined) verdict = "pending";
+      else if (receipts.targetReceiptId !== undefined) {
+        if (decision === `FAIL\n${receiptLine}`) verdict = "fail";
+        if (!approvalRevoked && decision === `PASS\n${receiptLine}`) verdict = "pass";
+      }
+      const binding = {
+        ...receipts,
+        settlementKey,
+        ...(retainVerdict ? {} : { formatVersion: CANDIDATE_REVIEW_FORMAT_VERSION }),
+        verdict,
+        ...(approvalRevoked ? { approvalRevoked } : {}),
+      } satisfies typeof CandidateReviewBinding.Type;
+      const nextMeta = new Map(sidecar.meta);
+      nextMeta.set(itemId, {
+        ...meta,
+        candidateIndex: {
+          ...index,
+          reviewBindings:
+            prior === undefined
+              ? [...bindings, binding]
+              : bindings.map((entry) => (entry === prior ? binding : entry)),
+        },
+      });
+      expireChangedCapRequests(current.raw, nextMeta);
+      yield* publishTeamFile(scope.dir, sidecar.metaPath, encodeChecklistMetaJson(nextMeta));
+      return { result: binding };
+    }),
+  );
+});
+
+const candidateSettlementOutcome = Effect.fn("TeamScratchpadStore.candidateSettlementOutcome")(
+  function* (
+    scope: TeamScratchpadScope,
+    item: TeamScratchpadChecklistItem | undefined,
+    meta: ChecklistItemSidecarMeta,
+    settlement: CandidateSettlement,
+  ) {
+    const index = meta.candidateIndex!;
+    const task = settlement.context;
+    const reviewKey = { settlementKey: settlement.settlementKey, taskId: task.taskId };
+    const binding = index.reviewBindings?.find(
+      ({ settlementKey }) => settlementKey === settlement.completedSettlementKey,
+    );
+    const { targetReceiptId, replayReceiptId } =
+      binding ??
+      (settlement.terminalStatus === "completed"
+        ? {}
+        : candidateReviewReceipts(index, task.taskId));
+    const review = {
+      ...reviewKey,
+      ...(targetReceiptId === undefined ? {} : { targetReceiptId }),
+      ...(replayReceiptId === undefined ? {} : { replayReceiptId }),
+    };
+    if (settlement.terminalStatus !== "completed") {
+      return {
+        ...review,
+        outcome: settlement.terminalStatus === "failed" ? "fail" : "cancelled",
+      } as const;
+    }
+    if (binding?.verdict === "fail") return { ...review, outcome: "fail" } as const;
+    if (item === undefined || binding?.approvalRevoked === true) {
+      return { ...review, outcome: "rejected" } as const;
+    }
+    const liveTask = (yield* readTeamDelegatedTaskBudgetHistory(scope)).find(
+      ({ taskId }) => taskId === task.taskId,
+    );
+    if (
+      binding?.verdict !== "pass" ||
+      binding.formatVersion !== CANDIDATE_REVIEW_FORMAT_VERSION ||
+      !settlement.receiptAllowsPass ||
+      targetReceiptId === undefined ||
+      index.selectedReceiptId !== targetReceiptId ||
+      replayReceiptId === undefined ||
+      !index.attempts.some(
+        (attempt) =>
+          attempt.receiptId === replayReceiptId &&
+          attempt.targetReceiptId === targetReceiptId &&
+          attempt.reviewerTaskId === task.taskId,
+      ) ||
+      !isIndependentReviewerRole(liveTask?.ownerRole) ||
+      liveTask?.registrationState === "intent" ||
+      liveTask?.childThreadId == null ||
+      liveTask.childThreadId !== task.childThreadId ||
+      liveTask.childThreadId === scope.teamThreadId ||
+      liveTask.checklistItemId !== item.id ||
+      (liveTask.baseSha !== null && liveTask.baseSha !== item.baseSha) ||
+      item.circuitBreakerTripped === true ||
+      isLessonDistillationPending(item) ||
+      item.status === "blocked" ||
+      item.status === "failed"
+    )
+      return { ...review, outcome: "rejected" } as const;
+
+    const replayRecord = yield* Effect.result(
+      readIndexedCandidateReceipt(scope, item.id, replayReceiptId),
+    );
+    const target = yield* Effect.result(
+      readIndexedCandidateReceipt(scope, item.id, targetReceiptId),
+    );
+    if (Result.isFailure(target) || Result.isFailure(replayRecord)) {
+      return { ...review, outcome: "rejected" } as const;
+    }
+    const a = target.success.manifest;
+    const b = replayRecord.success.manifest;
+    const policy = yield* Effect.result(
+      validateCurrentCandidatePolicy(scope, item, meta.candidateSource, a),
+    );
+    const passed =
+      Result.isSuccess(policy) &&
+      a.targetReceiptId === undefined &&
+      b.targetReceiptId === targetReceiptId &&
+      b.reviewerTaskId === task.taskId &&
+      b.callerThreadId === liveTask.childThreadId &&
+      b.callerThreadId !== a.callerThreadId &&
+      sameCandidateInput(a, b) &&
+      candidateReplayChecksPassed(a, b);
+    return passed
+      ? ({
+          ...review,
+          outcome: "pass",
+          targetReceiptId,
+          replayReceiptId,
+        } as const)
+      : ({ ...review, outcome: "rejected" } as const);
+  },
+);
+
 export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChecklist")(function* (
   scope: TeamScratchpadScope,
   rawInput: TeamChecklistMutationInput,
   shouldUpdate?: (item: TeamScratchpadChecklistItem) => boolean,
+  candidateSettlement?: CandidateSettlement,
 ) {
-  const input: TeamChecklistMutationInput = {
+  const normalizedInput: TeamChecklistMutationInput = {
     ...rawInput,
     ...(rawInput.root !== undefined ? { root: canonicalizeOptionalTeamRoot(rawInput.root) } : {}),
     ...(rawInput.items !== undefined
@@ -2338,10 +2768,19 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
   };
   return yield* withTeamFileMutation(scope.dir, scope.checklistPath, (current) =>
     Effect.gen(function* () {
-      const existing = parseScratchpad(current.raw);
+      const parsed = parseScratchpad(current.raw);
       const sidecar = yield* readChecklistSidecar(scope, { strict: true });
+      const existing: ReturnType<typeof parseScratchpad> = {
+        ...parsed,
+        checklist: parsed.checklist.map((item) =>
+          sidecar.meta.get(item.id)?.circuitBreakerTripped === true
+            ? clearTrippedChecklistClaim(item)
+            : item,
+        ),
+      };
       const previousMerged = mergeChecklistWithSidecar(existing.checklist, sidecar.meta);
       const currentRevision = checklistRevision(current.raw, sidecar.raw);
+      let input = normalizedInput;
 
       if (shouldUpdate !== undefined) {
         const item = previousMerged.find((candidate) => candidate.id === input.id);
@@ -2367,10 +2806,119 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
       if (revisionError !== null) {
         return yield* revisionError;
       }
+      const ownId =
+        input.action === "add" || input.action === "add_item" ? undefined : input.id?.trim();
+      if (
+        hasForgedCandidateEvidence(
+          ownId === undefined ? undefined : sidecar.meta.get(ownId),
+          input.verificationEvidence,
+        ) ||
+        (input.items ?? []).some((item) =>
+          hasForgedCandidateEvidence(
+            item.id === undefined ? undefined : sidecar.meta.get(item.id.trim()),
+            item.verificationEvidence,
+          ),
+        )
+      ) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: FORGED_CANDIDATE_EVIDENCE_MESSAGE,
+        });
+      }
 
       let nextChecklist: ReadonlyArray<ChecklistItem> = existing.checklist;
       const nextSidecar = new Map<string, ChecklistItemSidecarMeta>(sidecar.meta);
       const explicitEvidenceItemIds = new Set<string>();
+      let acceptedCandidateReview: typeof CandidateReviewOutcome.Type | undefined;
+      if (candidateSettlement !== undefined && input.id !== undefined) {
+        const id = input.id;
+        const item = previousMerged.find((entry) => entry.id === id);
+        const meta = nextSidecar.get(id);
+        const index = meta?.candidateIndex;
+        if (meta === undefined || index?.selectedReceiptId == null) {
+          return {
+            result: buildChecklistResult(
+              scope.checklistPath,
+              current.raw,
+              previousMerged,
+              sidecar.raw,
+            ),
+          };
+        }
+        const priorOutcome = index.reviewOutcomes.find(
+          ({ settlementKey }) => settlementKey === candidateSettlement.settlementKey,
+        );
+        // A recorded pass may still need to publish the checklist update. Negative outcomes are final.
+        const outcome =
+          priorOutcome !== undefined && priorOutcome.outcome !== "pass"
+            ? undefined
+            : yield* candidateSettlementOutcome(scope, item, meta, candidateSettlement);
+        if (
+          outcome !== undefined &&
+          priorOutcome === undefined &&
+          (item !== undefined || outcome.targetReceiptId !== undefined)
+        ) {
+          nextSidecar.set(id, {
+            ...meta,
+            candidateIndex: { ...index, reviewOutcomes: [...index.reviewOutcomes, outcome] },
+          });
+        } else if (
+          outcome !== undefined &&
+          outcome.outcome !== "pass" &&
+          priorOutcome?.outcome === "pass" &&
+          item?.status !== "completed"
+        ) {
+          // The interrupted pass never reached checklist.md; withdraw it instead of keeping stale approval.
+          const stale = (entry: VerificationEvidence) =>
+            entry.kind === "independent_review" &&
+            priorOutcome.replayReceiptId !== undefined &&
+            entry.candidateReceiptId === priorOutcome.replayReceiptId;
+          const verificationEvidence = meta.verificationEvidence?.filter((entry) => !stale(entry));
+          nextSidecar.set(id, {
+            ...meta,
+            verificationEvidence,
+            candidateIndex: {
+              ...index,
+              priorEvidence: index.priorEvidence.filter((entry) => !stale(entry)),
+              reviewOutcomes: index.reviewOutcomes.map((entry) =>
+                entry === priorOutcome ? outcome : entry,
+              ),
+            },
+          });
+        }
+        if (outcome?.outcome !== "pass") {
+          expireChangedCapRequests(current.raw, nextSidecar);
+          const raw = encodeChecklistMetaJson(nextSidecar);
+          if (raw !== sidecar.raw) {
+            yield* publishTeamFile(scope.dir, sidecar.metaPath, raw);
+          }
+          return {
+            result: buildChecklistResult(scope.checklistPath, current.raw, previousMerged, raw),
+          };
+        }
+        acceptedCandidateReview = outcome;
+        const reviewEvidence: VerificationEvidence | undefined =
+          priorOutcome === undefined
+            ? {
+                kind: "independent_review",
+                passed: true,
+                summary: `Independent candidate review ${outcome.taskId} passed.`,
+                candidateReceiptId: outcome.replayReceiptId,
+                verifierRole: "reviewer",
+                recordedAt: DateTime.formatIso(yield* DateTime.now),
+              }
+            : index.priorEvidence.find(
+                (entry) =>
+                  entry.kind === "independent_review" &&
+                  entry.candidateReceiptId === outcome.replayReceiptId,
+              );
+        input = {
+          ...input,
+          status: "completed",
+          claim: null,
+          verificationEvidence: reviewEvidence === undefined ? undefined : [reviewEvidence],
+        };
+      }
       const allocatedIds = new Set<string>();
       const reservedIds = new Set([
         ...sidecar.meta.keys(),
@@ -2414,7 +2962,7 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
         }
         const added = addChecklistItem(existing.checklist, {
           ...input,
-          id: undefined,
+          id: allocateId(),
           text: input.text,
           status: mdStatus,
           claim: input.claim ?? undefined,
@@ -2557,8 +3105,14 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
           const previous = sidecar.meta.get(id);
           if (previous === undefined) continue;
           const submitted = nextSidecar.get(id);
+          const candidateIndex = archiveChecklistEvidence(
+            previous.candidateIndex,
+            previous.verificationEvidence,
+            submitted?.candidateIndex?.priorEvidence,
+          );
           nextSidecar.set(id, {
             ...submitted,
+            ...(candidateIndex !== undefined ? { candidateIndex } : {}),
             ...(previous.capDecisionReceipts !== undefined
               ? { capDecisionReceipts: previous.capDecisionReceipts }
               : {}),
@@ -2656,25 +3210,55 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
       }
 
       const survivingIds = new Set(nextChecklist.map((item) => item.id));
-      // Keep authority keyed by ID even while an item is absent.
-      for (const [
-        id,
-        { candidateSource, capExtensions, capRequest, capDecisionReceipts },
-      ] of sidecar.meta) {
+      const prevById = new Map(previousMerged.map((item) => [item.id, item]));
+      // Keep authority, evidence, and retry gates keyed by ID even while an item is absent.
+      for (const [id, meta] of sidecar.meta) {
         if (survivingIds.has(id)) continue;
-        if (candidateSource || capExtensions || capRequest || capDecisionReceipts) {
-          nextSidecar.set(id, {
-            ...(candidateSource && { candidateSource }),
-            ...(capExtensions && { capExtensions }),
-            ...(capRequest && { capRequest }),
-            ...(capDecisionReceipts && { capDecisionReceipts }),
-          });
+        const candidateIndex = archiveChecklistEvidence(
+          meta.candidateIndex,
+          meta.verificationEvidence,
+        );
+        const {
+          candidateSource,
+          candidateSourceAdoption,
+          capExtensions,
+          capRequest,
+          capDecisionReceipts,
+        } = meta;
+        const retained = {
+          ...(candidateSource === undefined ? {} : { candidateSource }),
+          ...(candidateSourceAdoption === undefined ? {} : { candidateSourceAdoption }),
+          ...(candidateIndex === undefined
+            ? {}
+            : {
+                candidateIndex: prevById.has(id)
+                  ? revokeCandidateReviewApproval(candidateIndex)
+                  : candidateIndex,
+              }),
+          verificationRetryCount: meta.verificationRetryCount,
+          consecutiveSameRootErrorCount: meta.consecutiveSameRootErrorCount,
+          lastRootErrorSignature: meta.lastRootErrorSignature,
+          circuitBreakerTripped: meta.circuitBreakerTripped,
+          circuitBreakerSummary: meta.circuitBreakerSummary,
+          lessonDistillationStatus: meta.lessonDistillationStatus,
+          lessonDistillationWaiverReason: meta.lessonDistillationWaiverReason,
+          distilledLessonId: meta.distilledLessonId,
+          ...(capExtensions === undefined ? {} : { capExtensions }),
+          ...(capRequest === undefined ? {} : { capRequest }),
+          ...(capDecisionReceipts === undefined ? {} : { capDecisionReceipts }),
+        };
+        if (Object.values(retained).some((value) => value !== undefined)) {
+          nextSidecar.set(id, retained);
         } else {
           nextSidecar.delete(id);
         }
       }
-
-      const prevById = new Map(previousMerged.map((item) => [item.id, item]));
+      for (const { id } of nextChecklist) {
+        const meta = nextSidecar.get(id);
+        if (!prevById.has(id) && meta?.circuitBreakerTripped === true) {
+          nextSidecar.set(id, { ...meta, status: "blocked" });
+        }
+      }
       if (input.action === "set" || input.action === "update_item" || input.action === "update") {
         for (const item of nextChecklist) {
           const prev = prevById.get(item.id);
@@ -2707,7 +3291,20 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
         }
       }
 
-      let mergedNext = mergeChecklistWithSidecar(nextChecklist, nextSidecar);
+      let mergedNext = mergeChecklistWithSidecar(nextChecklist, nextSidecar, "proposed");
+      for (const item of mergedNext) {
+        const previous = prevById.get(item.id);
+        if (
+          previous?.status === "completed" &&
+          item.status === "completed" &&
+          sidecar.meta.get(item.id)?.candidateIndex?.selectedReceiptId != null &&
+          didChangeCandidatePolicy(previous, item)
+        ) {
+          return yield* candidateStoreFailure(
+            `Checklist item '${item.id}' must reopen before its verified candidate policy can change.`,
+          );
+        }
+      }
       const newlyCompletedIds = mergedNext
         .filter((item) => {
           if (item.status !== "completed") return false;
@@ -2715,13 +3312,24 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
           return prev === undefined || prev.status !== "completed";
         })
         .map((item) => item.id);
+      for (const id of newlyCompletedIds) {
+        if (
+          sidecar.meta.get(id)?.candidateIndex?.selectedReceiptId != null &&
+          (acceptedCandidateReview === undefined ||
+            candidateSettlement?.context.checklistItemId !== id)
+        ) {
+          return yield* candidateStoreFailure(
+            `Checklist item '${id}' requires independent replay of the selected candidate receipt.`,
+          );
+        }
+      }
       const { linkedAny, verifiedReceiptStatusById } = yield* linkMatchingCompletionReceipts(
         scope,
         newlyCompletedIds,
         nextSidecar,
       );
       if (linkedAny) {
-        mergedNext = mergeChecklistWithSidecar(nextChecklist, nextSidecar);
+        mergedNext = mergeChecklistWithSidecar(nextChecklist, nextSidecar, "proposed");
       }
 
       const validationError = validateChecklistItems(nextChecklist);
@@ -2736,6 +3344,10 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
           input.requireVerificationEvidence === true || input.enforceEvidenceGate === true,
         explicitEvidenceItemIds,
         verifiedReceiptStatusById,
+        verifiedCandidateReview:
+          acceptedCandidateReview?.replayReceiptId !== undefined && input.id !== undefined
+            ? { itemId: input.id, candidateReceiptId: acceptedCandidateReview.replayReceiptId }
+            : undefined,
         reason: input.reason,
       });
       if (extendedValidationError !== null) {
@@ -2761,8 +3373,20 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
             if (source?.root === authorizedRoot) candidateSource = { itemRoot: root, ...source };
           }
         }
-        if (candidateSource !== undefined) {
-          nextSidecar.set(id, { ...nextSidecar.get(id), candidateSource });
+        const { candidateSourceAdoption } = sidecar.meta.get(id) ?? {};
+        const candidateIndex =
+          nextSidecar.get(id)?.candidateIndex ?? sidecar.meta.get(id)?.candidateIndex;
+        if (
+          candidateSource !== undefined ||
+          candidateSourceAdoption !== undefined ||
+          candidateIndex !== undefined
+        ) {
+          nextSidecar.set(id, {
+            ...nextSidecar.get(id),
+            ...(candidateSource === undefined ? {} : { candidateSource }),
+            ...(candidateSourceAdoption === undefined ? {} : { candidateSourceAdoption }),
+            ...(candidateIndex === undefined ? {} : { candidateIndex }),
+          });
         }
       }
 
@@ -2781,6 +3405,244 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
   );
 });
 
+const emptyCandidateIndex = (): CandidateIndex => ({
+  selectedReceiptId: null,
+  attempts: [],
+  priorEvidence: [],
+  reviewOutcomes: [],
+});
+
+export const readTeamCandidateIndex = Effect.fn("TeamScratchpadStore.readTeamCandidateIndex")(
+  function* (scope: TeamScratchpadScope, itemId: string) {
+    return (yield* readChecklistSidecar(scope, { strict: true })).meta.get(itemId)?.candidateIndex;
+  },
+);
+
+interface HistoricalCandidateSourceEvidence {
+  readonly source: typeof ChecklistCandidateSource.Type;
+  readonly baseCommit: string;
+  readonly command: string;
+  readonly files: ReadonlyArray<string>;
+  readonly acceptanceCriteria: string;
+  readonly evidenceDigest: string;
+  readonly evidenceReference: string;
+}
+
+export const adoptHistoricalChecklistCandidateSource = Effect.fn(
+  "TeamScratchpadStore.adoptHistoricalChecklistCandidateSource",
+)(function* (
+  scope: TeamScratchpadScope,
+  itemId: string,
+  authenticatedOwner: ThreadId,
+  evidence: HistoricalCandidateSourceEvidence,
+  verifyOriginalEvidence: (
+    scope: TeamScratchpadScope,
+    itemId: string,
+    evidence: HistoricalCandidateSourceEvidence,
+  ) => Effect.Effect<boolean, OrchestratorMcpFailure>,
+) {
+  if (authenticatedOwner !== scope.teamThreadId) {
+    return yield* candidateStoreFailure("Historical source adoption requires the team owner.");
+  }
+  const trusted = yield* verifyOriginalEvidence(scope, itemId, evidence);
+  if (!trusted) return yield* candidateStoreFailure("Historical source evidence was not verified.");
+  yield* withTeamFileMutation(scope.dir, scope.checklistPath, (current) =>
+    Effect.gen(function* () {
+      const sidecar = yield* readChecklistSidecar(scope, { strict: true });
+      const item = parseScratchpad(current.raw).checklist.find(({ id }) => id === itemId);
+      const previous = sidecar.meta.get(itemId);
+      const audit = decodeCandidateSourceAdoption({
+        actorThreadId: authenticatedOwner,
+        evidenceDigest: evidence.evidenceDigest,
+        evidenceReference: evidence.evidenceReference,
+        recordedAt: DateTime.formatIso(yield* DateTime.now),
+      });
+      if (
+        item === undefined ||
+        item.root !== evidence.source.itemRoot ||
+        item.baseSha !== evidence.baseCommit ||
+        item.verifyCmd !== evidence.command ||
+        (item.files?.length ?? 0) !== evidence.files.length ||
+        evidence.files.some((file, index) => item.files?.[index] !== file) ||
+        (item.acceptanceCriteria ?? "") !== evidence.acceptanceCriteria ||
+        Option.isNone(audit)
+      )
+        return yield* candidateStoreFailure(
+          "Historical source evidence does not match the original item.",
+        );
+      const live = yield* readChecklistSourceDirectory(evidence.source.itemRoot);
+      if (live?.root !== evidence.source.root || live.directoryId !== evidence.source.directoryId) {
+        return yield* candidateStoreFailure(
+          "Historical source proof does not match the current directory.",
+        );
+      }
+      if (previous?.candidateSource !== undefined) {
+        if (
+          previous.candidateSource.itemRoot === evidence.source.itemRoot &&
+          previous.candidateSource.root === evidence.source.root &&
+          previous.candidateSource.directoryId === evidence.source.directoryId &&
+          previous.candidateSourceAdoption?.evidenceDigest === evidence.evidenceDigest &&
+          previous.candidateSourceAdoption.evidenceReference === evidence.evidenceReference &&
+          previous.candidateSourceAdoption.actorThreadId === authenticatedOwner
+        )
+          return { result: undefined };
+        return yield* candidateStoreFailure(
+          "The checklist item already has candidate source proof.",
+        );
+      }
+      const meta = new Map(sidecar.meta);
+      meta.set(itemId, {
+        ...previous,
+        candidateSource: evidence.source,
+        candidateSourceAdoption: audit.value,
+      });
+      expireChangedCapRequests(current.raw, meta);
+      yield* publishTeamFile(scope.dir, sidecar.metaPath, encodeChecklistMetaJson(meta));
+      return { result: undefined };
+    }),
+  );
+});
+
+const validateCurrentCandidatePolicy = Effect.fn(
+  "TeamScratchpadStore.validateCurrentCandidatePolicy",
+)(function* (
+  scope: TeamScratchpadScope,
+  item: TeamScratchpadChecklistItem,
+  source: typeof ChecklistCandidateSource.Type | undefined,
+  binding: Pick<
+    CandidateItemBinding,
+    "root" | "sourceDirectoryId" | "baseCommit" | "command" | "policyHash"
+  >,
+) {
+  if (
+    item.root === undefined ||
+    source === undefined ||
+    item.root !== source.itemRoot ||
+    source.root !== binding.root ||
+    source.directoryId !== binding.sourceDirectoryId ||
+    item.baseSha !== binding.baseCommit ||
+    item.verifyCmd !== binding.command
+  )
+    return yield* candidateStoreFailure("Candidate binding no longer matches the checklist item.");
+  const live = yield* readChecklistSourceDirectory(item.root);
+  if (live?.root !== source.root || live.directoryId !== source.directoryId) {
+    return yield* candidateStoreFailure("Candidate source identity has changed.");
+  }
+  const policyHash = candidatePolicyHash({
+    teamThreadId: scope.teamThreadId,
+    checklistItemId: item.id,
+    configuredRoot: item.root,
+    root: source.root,
+    sourceDirectoryId: source.directoryId,
+    baseCommit: binding.baseCommit,
+    command: binding.command,
+    text: item.text,
+    acceptanceCriteria: item.acceptanceCriteria,
+    files: item.files,
+  });
+  if (policyHash !== binding.policyHash) {
+    return yield* candidateStoreFailure("Candidate policy no longer matches the checklist item.");
+  }
+});
+
+const prepareLinkedCandidateAttempt = Effect.fn(
+  "TeamScratchpadStore.prepareLinkedCandidateAttempt",
+)(function* (
+  scope: TeamScratchpadScope,
+  item: TeamScratchpadChecklistItem,
+  previous: ChecklistItemSidecarMeta | undefined,
+  binding: CandidateItemBinding,
+  attempt: CandidateAttempt,
+) {
+  yield* validateCurrentCandidatePolicy(scope, item, previous?.candidateSource, binding);
+  const index = previous?.candidateIndex ?? emptyCandidateIndex();
+  const isOwner =
+    binding.callerThreadId === scope.teamThreadId && binding.authority === "select-and-replay";
+  const duplicate = index.attempts.find(({ attemptId }) => attemptId === attempt.attemptId);
+  const reviewer = isOwner
+    ? undefined
+    : (yield* readTeamDelegatedTaskBudgetHistory(scope)).find(
+        (task) =>
+          task.childThreadId === binding.callerThreadId &&
+          task.checklistItemId === item.id &&
+          task.registrationState !== "intent" &&
+          isIndependentReviewerRole(task.ownerRole) &&
+          (task.baseSha === null || task.baseSha === item.baseSha) &&
+          (duplicate === undefined
+            ? task.checklistSettledKey === undefined
+            : task.taskId === duplicate.reviewerTaskId),
+      );
+  if (
+    !isOwner &&
+    (binding.authority !== "replay" ||
+      attempt.targetReceiptId === undefined ||
+      reviewer === undefined)
+  )
+    return yield* candidateStoreFailure(
+      "Candidate replay requires an assigned independent reviewer.",
+    );
+
+  const prepared = yield* prepareCandidateAttempt(scope, binding, attempt, reviewer?.taskId);
+  if (duplicate !== undefined) {
+    if (duplicate.receiptId !== prepared.record.receipt.id) {
+      return yield* candidateStoreFailure(
+        "Candidate attempt ID was already used with different evidence.",
+      );
+    }
+    const record = yield* readIndexedCandidateReceipt(scope, item.id, duplicate.receiptId);
+    return { index, record, duplicate: true } as const;
+  }
+  if (index.selectedReceiptId !== attempt.expectedSelectedReceiptId) {
+    return yield* candidateStoreFailure(
+      "Selected candidate changed while this attempt was running.",
+    );
+  }
+  if (attempt.targetReceiptId === undefined) {
+    if (item.status === "completed") {
+      return yield* candidateStoreFailure(
+        "Completed items must be reopened before selecting a candidate.",
+      );
+    }
+  } else {
+    if (
+      reviewer?.checklistSettledKey !== undefined ||
+      !index.attempts.some(({ receiptId }) => receiptId === attempt.targetReceiptId)
+    ) {
+      return yield* candidateStoreFailure("Replay target or reviewer task is not available.");
+    }
+    const target = yield* readIndexedCandidateReceipt(scope, item.id, attempt.targetReceiptId);
+    if (
+      target.manifest.targetReceiptId !== undefined ||
+      !sameCandidateInput(target.manifest, prepared.record.manifest)
+    )
+      return yield* candidateStoreFailure(
+        "Replay does not match the selected receipt's immutable input.",
+      );
+  }
+  yield* sealCandidateObjects(scope, prepared.objects);
+  const receiptId = prepared.record.receipt.id;
+  return {
+    index: {
+      ...index,
+      selectedReceiptId:
+        attempt.targetReceiptId === undefined ? receiptId : index.selectedReceiptId,
+      attempts: [
+        ...index.attempts,
+        {
+          attemptId: attempt.attemptId,
+          receiptId,
+          ...(reviewer === undefined ? {} : { reviewerTaskId: reviewer.taskId }),
+          ...(attempt.targetReceiptId === undefined
+            ? {}
+            : { targetReceiptId: attempt.targetReceiptId }),
+        },
+      ],
+    },
+    record: prepared.record,
+    duplicate: false,
+  } as const;
+});
+
 interface RecordChecklistVerificationAttemptInput {
   readonly id: string;
   readonly passed: boolean;
@@ -2795,13 +3657,16 @@ interface RecordChecklistVerificationAttemptResult {
   readonly circuitBreakerJustTripped: boolean;
 }
 
-export const recordChecklistVerificationAttempt = Effect.fn(
+type LinkedCandidateRecord = Effect.Success<ReturnType<typeof readIndexedCandidateReceipt>>;
+
+const recordChecklistVerificationAttemptWithCandidate = Effect.fn(
   "TeamScratchpadStore.recordChecklistVerificationAttempt",
 )(function* (
   scope: TeamScratchpadScope,
   input: RecordChecklistVerificationAttemptInput,
+  candidate?: { readonly binding: CandidateItemBinding; readonly attempt: CandidateAttempt },
 ): Effect.fn.Return<
-  RecordChecklistVerificationAttemptResult,
+  RecordChecklistVerificationAttemptResult & { readonly candidateRecord?: LinkedCandidateRecord },
   OrchestratorMcpFailure,
   FileSystem.FileSystem | Path.Path
 > {
@@ -2827,15 +3692,100 @@ export const recordChecklistVerificationAttempt = Effect.fn(
       }
 
       const prevMeta = sidecar.meta.get(targetId);
-      let verificationEvidence = prevMeta?.verificationEvidence;
-      if (input.evidence !== undefined) {
-        const decodedEvidence = decodeVerificationEvidenceOption(input.evidence);
-        if (Option.isNone(decodedEvidence)) {
+      const linked =
+        candidate === undefined
+          ? undefined
+          : yield* prepareLinkedCandidateAttempt(
+              scope,
+              existingRich,
+              prevMeta,
+              candidate.binding,
+              candidate.attempt,
+            );
+      if (linked?.duplicate === true) {
+        const recovered =
+          prevMeta?.circuitBreakerTripped === true
+            ? clearTrippedChecklistClaim(existingItem)
+            : existingItem;
+        const checklist =
+          recovered === existingItem
+            ? existing.checklist
+            : existing.checklist.map((item) => (item.id === targetId ? recovered : item));
+        const content =
+          recovered === existingItem
+            ? current.raw
+            : serializeScratchpad({ checklist, notes: existing.rawNotes });
+        if (recovered !== existingItem && !verifyChecklistRoundTrip(content, checklist)) {
           return yield* new OrchestratorMcpFailure({
-            code: "invalid_request",
-            message: "Invalid verificationEvidence entry on verification attempt.",
+            code: "orchestration_error",
+            message: "Checklist serialization round-trip verification failed; aborted write.",
           });
         }
+        return {
+          nextContent: content !== current.raw ? content : undefined,
+          result: {
+            revision: checklistRevision(content, sidecar.raw),
+            item: existingRich,
+            circuitBreakerTripped: existingRich.circuitBreakerTripped === true,
+            circuitBreakerJustTripped: false,
+            candidateRecord: linked.record,
+          },
+        };
+      }
+      let verificationEvidence = prevMeta?.verificationEvidence;
+      let index = linked?.index ?? prevMeta?.candidateIndex ?? emptyCandidateIndex();
+      const nowIso = DateTime.formatIso(yield* DateTime.now);
+      const suppliedEvidence: VerificationEvidence | undefined =
+        linked === undefined
+          ? input.evidence
+          : {
+              kind: "diff_verified",
+              passed: input.passed,
+              summary: `Candidate verification ${linked.record.manifest.status}.`,
+              candidateReceiptId: linked.record.receipt.id,
+              recordedAt: nowIso,
+            };
+      const decodedEvidence =
+        suppliedEvidence === undefined
+          ? undefined
+          : decodeVerificationEvidenceOption(suppliedEvidence);
+      if (decodedEvidence !== undefined && Option.isNone(decodedEvidence)) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "Invalid verificationEvidence entry on verification attempt.",
+        });
+      }
+      if (linked === undefined && decodedEvidence?.value.candidateReceiptId !== undefined) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: FORGED_CANDIDATE_EVIDENCE_MESSAGE,
+        });
+      }
+      index =
+        archiveChecklistEvidence(
+          index,
+          verificationEvidence,
+          linked !== undefined && decodedEvidence !== undefined
+            ? [decodedEvidence.value]
+            : undefined,
+        ) ?? index;
+      if (linked === undefined) {
+        index = {
+          ...index,
+          priorEvidence: [
+            ...index.priorEvidence,
+            decodedEvidence?.value ?? {
+              kind: "diff_verified",
+              passed: input.passed,
+              summary:
+                input.rootErrorSignature?.slice(0, 1_000).trim() ||
+                `Live verification ${input.passed ? "passed" : "failed"}.`,
+              recordedAt: nowIso,
+            },
+          ],
+        };
+      }
+      if (decodedEvidence !== undefined) {
         verificationEvidence = mergeVerificationEvidence(verificationEvidence, [
           decodedEvidence.value,
         ]);
@@ -2893,25 +3843,21 @@ export const recordChecklistVerificationAttempt = Effect.fn(
         }
       }
 
-      let nextChecklist = existing.checklist;
-      if (nextTripped && (existingItem.status !== "pending" || existingItem.claim !== undefined)) {
-        const patched = patchChecklistItem(existing.checklist, {
-          id: targetId,
-          status: "pending",
-          claim: null,
-        });
-        if (!patched.ok) {
-          return yield* new OrchestratorMcpFailure({
-            code: "orchestration_error",
-            message: patched.error,
-          });
-        }
-        nextChecklist = patched.items;
-      }
+      const updatedChecklistItem = nextTripped
+        ? clearTrippedChecklistClaim(existingItem)
+        : existingItem;
+      const nextChecklist =
+        updatedChecklistItem === existingItem
+          ? existing.checklist
+          : existing.checklist.map((item) => (item.id === targetId ? updatedChecklistItem : item));
 
       const nextSidecar = new Map<string, ChecklistItemSidecarMeta>(sidecar.meta);
       const nextStatus = nextTripped ? ("blocked" as const) : prevMeta?.status;
       const nextMeta: ChecklistItemSidecarMeta = {
+        candidateIndex: index,
+        ...(prevMeta?.candidateSourceAdoption !== undefined
+          ? { candidateSourceAdoption: prevMeta.candidateSourceAdoption }
+          : {}),
         ...(prevMeta?.candidateSource !== undefined
           ? { candidateSource: prevMeta.candidateSource }
           : {}),
@@ -2982,10 +3928,35 @@ export const recordChecklistVerificationAttempt = Effect.fn(
           item: updatedItem,
           circuitBreakerTripped: nextTripped,
           circuitBreakerJustTripped,
+          ...(linked === undefined ? {} : { candidateRecord: linked.record }),
         },
       };
     }),
   );
+});
+
+export const recordChecklistVerificationAttempt = Effect.fn(
+  "TeamScratchpadStore.recordVerification",
+)(function* (scope: TeamScratchpadScope, input: RecordChecklistVerificationAttemptInput) {
+  return yield* recordChecklistVerificationAttemptWithCandidate(scope, input);
+});
+
+export const persistTeamCandidateAttempt = Effect.fn(
+  "TeamScratchpadStore.persistTeamCandidateAttempt",
+)(function* (scope: TeamScratchpadScope, binding: CandidateItemBinding, attempt: CandidateAttempt) {
+  const result = yield* recordChecklistVerificationAttemptWithCandidate(
+    scope,
+    {
+      id: binding.checklistItemId,
+      passed: attempt.status === "passed",
+      rootErrorSignature: attempt.rootErrorSignature,
+    },
+    { binding, attempt },
+  );
+  if (result.candidateRecord === undefined) {
+    return yield* candidateStoreFailure("Candidate receipt was not persisted.");
+  }
+  return result.candidateRecord;
 });
 
 interface ReassignChecklistItemInput {
@@ -3374,7 +4345,7 @@ function truncateScratchpadRawLogs(raw: string): string {
   return didTruncate ? output.join("\n") : raw;
 }
 
-function sha256Hex(value: string | Uint8Array): string {
+export function sha256Hex(value: string | Uint8Array): string {
   return NodeCrypto.createHash("sha256").update(value).digest("hex");
 }
 
@@ -6928,7 +7899,20 @@ export const settleTeamDelegatedTask = Effect.fn("TeamScratchpadStore.settleTeam
         const pendingReceiptKey = `${settlementKey}:pending_receipt`;
         const completed = terminalStatus === "completed";
         if (checklistItemId !== undefined && context.checklistSettledKey !== settlementKey) {
-          const checklistBefore = yield* readTeamChecklist(scope);
+          const binding =
+            completed && isIndependentReviewerRole(ownerRole)
+              ? yield* captureCandidateReviewBinding(
+                  scope,
+                  checklistItemId,
+                  taskId,
+                  settlementKey,
+                  verbatimSummary,
+                )
+              : undefined;
+          const checklistBefore = yield* readTeamChecklist(scope, {
+            strict: true,
+            candidateItemId: checklistItemId,
+          });
           const currentItem = checklistBefore.items.find((item) => item.id === checklistItemId);
           const blockedByDistillation =
             completed && currentItem !== undefined && isLessonDistillationPending(currentItem);
@@ -6968,9 +7952,41 @@ export const settleTeamDelegatedTask = Effect.fn("TeamScratchpadStore.settleTeam
                 !requiresPersistedReceipt &&
                 (context.childThreadId === null || receiptFinalized === "not_applicable")));
           let nextChecklistSettledKey: string | undefined = settlementKey;
-          if (currentItem !== undefined && currentItem.circuitBreakerTripped !== true) {
+          if (checklistBefore.candidateReceiptRequired && isIndependentReviewerRole(ownerRole)) {
+            if (
+              completed &&
+              (binding?.verdict === "pending" ||
+                binding === undefined ||
+                (!receiptReady &&
+                  binding?.verdict === "pass" &&
+                  binding.approvalRevoked !== true &&
+                  binding.formatVersion === CANDIDATE_REVIEW_FORMAT_VERSION))
+            ) {
+              nextChecklistSettledKey = undefined;
+            } else {
+              yield* mutateTeamChecklist(
+                scope,
+                { action: "update_item", id: checklistItemId },
+                undefined,
+                {
+                  context,
+                  settlementKey,
+                  completedSettlementKey: `${taskId}:${terminalRunId ?? "none"}:completed`,
+                  terminalStatus,
+                  receiptAllowsPass:
+                    currentItem !== undefined &&
+                    binding?.verdict === "pass" &&
+                    binding.approvalRevoked !== true &&
+                    receiptReady &&
+                    (persistedReceipt === undefined || persistedReceipt.status === "passed"),
+                },
+              );
+            }
+          } else if (currentItem !== undefined && currentItem.circuitBreakerTripped !== true) {
             if (isReviewOwnerRole(ownerRole)) {
-              if (completed && (!verbatimSummary?.trim() || !receiptReady)) {
+              if (checklistBefore.candidateReceiptRequired) {
+                // Only the assigned reviewer branch can advance a selected candidate to completion.
+              } else if (completed && (!verbatimSummary?.trim() || !receiptReady)) {
                 nextChecklistSettledKey = undefined;
               } else {
                 const verdict = parseReviewVerdict(verbatimSummary);
@@ -7064,6 +8080,8 @@ export const settleTeamDelegatedTask = Effect.fn("TeamScratchpadStore.settleTeam
                   nextChecklistSettledKey = pendingReceiptKey;
                 }
               }
+            } else if (completed && checklistBefore.candidateReceiptRequired) {
+              // Only the assigned reviewer branch can advance a selected candidate to completion.
             } else if (completed && !receiptReady) {
               nextChecklistSettledKey = undefined;
             } else {

@@ -148,7 +148,9 @@ import {
   resolveMessageDispatchIntent,
 } from "./CommandPolicy.ts";
 import {
+  checklistCapRefusalError,
   hasChecklistCapContinuation,
+  isChecklistCapRefusal,
   isReservedChecklistCapCommandId,
   isReservedChecklistCapMessageId,
   legacyChecklistCapContinuation,
@@ -17714,11 +17716,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     } satisfies OrchestratorV2DispatchResult;
   });
 
-  const checklistCapReceiptCollision = (command: OrchestrationV2ServerCommand) =>
+  const checklistCapReceiptCollision = (
+    command: OrchestrationV2ServerCommand,
+    cause = "An unrelated receipt already uses the checklist cap continuation ID.",
+  ) =>
     new OrchestratorDispatchError({
       commandId: command.commandId,
       commandType: command.type,
-      cause: "An unrelated receipt already uses the checklist cap continuation ID.",
+      cause,
       checklistCapReceiptCollision: true,
     });
 
@@ -17806,9 +17811,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         if (
           existing.status === "rejected" &&
           existing.threadId === command.threadId &&
-          existing.commandType === command.type
+          existing.commandType === command.type &&
+          isChecklistCapRefusal(existing.error, command.messageId)
         ) {
-          // A rejected receipt has no events to establish that it belongs to another command.
           return yield* replayCommandReceipt(command, existing);
         }
         return yield* checklistCapReceiptCollision(command);
@@ -17819,6 +17824,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           .pipe(mapDispatchError(command));
         if (Option.isSome(projectReceipt)) {
           return yield* checklistCapReceiptCollision(command);
+        }
+        // The message projection upserts by ID, so an older owner would be overwritten.
+        const messageTaken = yield* projectionStore
+          .isMessageIdTaken(command.threadId, command.messageId)
+          .pipe(
+            Effect.mapError(
+              (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+            ),
+          );
+        if (messageTaken) {
+          return yield* checklistCapReceiptCollision(
+            command,
+            "An unrelated message already uses the checklist cap continuation message ID.",
+          );
         }
       }
     }
@@ -17908,13 +17927,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             return yield* cause;
           }
           const rejectedAt = yield* DateTime.now;
+          const error = cause instanceof Error ? cause.message : String(cause);
           const receipt = yield* eventSink
             .commitRejectedCommand({
               commandId: command.commandId,
               threadId: commandThreadId(command),
               commandType: command.type,
               rejectedAt,
-              error: cause instanceof Error ? cause.message : String(cause),
+              error:
+                capContinuation && command.type === "message.dispatch"
+                  ? checklistCapRefusalError(command.messageId, error)
+                  : error,
             })
             .pipe(
               Effect.mapError(
@@ -18070,6 +18093,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       !committed.committed &&
       (committed.receipt.threadId !== command.threadId ||
         committed.receipt.commandType !== command.type ||
+        (committed.receipt.status === "rejected" &&
+          !isChecklistCapRefusal(committed.receipt.error, command.messageId)) ||
         (committed.receipt.status === "accepted" &&
           !hasChecklistCapContinuation(committed.storedEvents, command)))
     ) {

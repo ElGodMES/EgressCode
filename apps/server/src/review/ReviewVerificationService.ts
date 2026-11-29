@@ -1,6 +1,7 @@
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -11,6 +12,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
@@ -44,22 +46,49 @@ import {
   WINDOWS_POWERSHELL_UTF8_PREAMBLE,
   normalizeUtf8ProcessOutput,
   resolveSpawnCommand,
+  SpawnExecutableResolution,
   withUtf8ProcessEnv,
 } from "@egresscode/shared/shell";
 
 import * as ServerConfig from "../config.ts";
 import { isIndependentReviewerRole } from "../mcp/delegatedTaskModes.ts";
 import {
+  assertConfinedTeamFile,
   findTeamDelegatedTaskContextByChildThread,
   normalizeRootErrorSignature,
+  persistTeamCandidateAttempt,
+  readChecklistSourceDirectory,
+  readTeamCandidateIndex,
   readTeamChecklist,
   recordChecklistVerificationAttempt,
+  sha256Hex,
   teamScratchpadScope,
+  type TeamScratchpadChecklistItem,
   type TeamScratchpadScope,
 } from "../teamScratchpadStore.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { isNonRepositoryGitStderr } from "../vcs/GitVcsDriverCore.ts";
 import * as KnownWorkspaces from "../workspace/KnownWorkspaces.ts";
+import {
+  candidatePolicyHash,
+  readCandidateArtifact,
+  readCandidateReceipt,
+  sealCandidateObjects,
+} from "./candidateReceiptStore.ts";
+import {
+  CandidateGuestAdapter,
+  withCandidateRunner,
+  type CandidateGuest,
+  type CandidateRunnerMedia,
+} from "./candidateRunner.ts";
+import {
+  CandidateSnapshotStore,
+  prepareCandidateSnapshot,
+  restoreCandidateSnapshot,
+  type CandidateSnapshotProfile,
+  type SealedSnapshot,
+  type SnapshotSelectionBinding,
+} from "./candidateSnapshot.ts";
 import { scanForbiddenDiffPatterns, type ForbiddenDiffViolation } from "./forbiddenDiffPatterns.ts";
 import {
   DEFAULT_SCOPED_VERIFY_MAX_BYTES,
@@ -701,15 +730,19 @@ const candidateDenied = () =>
     detail: "The caller is not authorized for this candidate, checklist item, or artifact.",
   });
 
-const candidateBackend = Effect.fn("CandidateVerification.requireBackend")(function* () {
+const candidateUnavailable = () =>
+  new ReviewVerificationError({
+    operation: "CandidateVerification.unavailable",
+    detail: "Immutable candidate verification is unavailable. Live verification was not run.",
+  });
+
+const candidateBackend = Effect.fn("CandidateVerification.requireBackend")(function* (
+  fallback?: CandidateVerificationBackend["Service"],
+) {
   const backend = yield* Effect.serviceOption(CandidateVerificationBackend);
-  if (Option.isNone(backend)) {
-    return yield* new ReviewVerificationError({
-      operation: "CandidateVerification.unavailable",
-      detail: "Immutable candidate verification is unavailable. Live verification was not run.",
-    });
-  }
-  return backend.value;
+  if (Option.isSome(backend)) return backend.value;
+  if (fallback !== undefined) return fallback;
+  return yield* candidateUnavailable();
 });
 
 const readBoundCandidateReceipt = Effect.fn("CandidateVerification.readBoundReceipt")(function* (
@@ -734,6 +767,7 @@ const readBoundCandidateReceipt = Effect.fn("CandidateVerification.readBoundRece
 export const verifyCandidateDiff = Effect.fn("CandidateVerification.verifyDiff")(function* (
   input: ReviewVerifyDiffInput,
   binding?: CandidateBinding,
+  fallback?: CandidateVerificationBackend["Service"],
 ) {
   const selector = input.candidate;
   if (
@@ -750,7 +784,7 @@ export const verifyCandidateDiff = Effect.fn("CandidateVerification.verifyDiff")
   ) {
     return yield* candidateDenied();
   }
-  const backend = yield* candidateBackend();
+  const backend = yield* candidateBackend(fallback);
   const previous =
     selector.receiptId === undefined
       ? undefined
@@ -777,9 +811,10 @@ export const verifyCandidateDiff = Effect.fn("CandidateVerification.verifyDiff")
 export const readCandidateEvidence = Effect.fn("CandidateVerification.readEvidence")(function* (
   input: CandidateEvidenceInput,
   binding: CandidateBinding,
+  fallback?: CandidateVerificationBackend["Service"],
 ) {
   if (input.checklistItemId !== binding.checklistItemId) return yield* candidateDenied();
-  const backend = yield* candidateBackend();
+  const backend = yield* candidateBackend(fallback);
   const receipt = yield* readBoundCandidateReceipt(backend, binding, input.receiptId);
   if (
     !Object.values(receipt.checks).some((artifacts) =>
@@ -804,6 +839,1109 @@ export const readCandidateEvidence = Effect.fn("CandidateVerification.readEviden
   return page;
 });
 
+const CANDIDATE_SCOPE_STAGE = "diff_scope";
+const CANDIDATE_IMPLICIT_STAGES = ["typecheck", "lint", "test", "cargo"] as const;
+const CANDIDATE_RESULT_SOURCES: ReadonlySet<string> = new Set([
+  ...CANDIDATE_IMPLICIT_STAGES,
+  "verify_cmd",
+]);
+const isReviewVerificationError = Schema.is(ReviewVerificationError);
+const MAX_CANDIDATE_EVIDENCE_BYTES = 64 * 1024 * 1024;
+const MAX_CANDIDATE_MEDIA_MANIFEST_BYTES = 32 * 1024 * 1024;
+const CANDIDATE_SHA256_RE = /^[0-9a-f]{64}$/;
+const CANDIDATE_MEDIA_VERSION = "ec-candidate-media/v1";
+
+/** Operator-approved execution profile resolved from host configuration, never from a request. */
+export interface CandidateExecutionProfile {
+  readonly snapshot: CandidateSnapshotProfile;
+  readonly runnerManifest: Uint8Array;
+  readonly baseGuestRoot: string;
+  readonly dependencyGuestRoot: string;
+  readonly verifier: CandidateRunnerMedia;
+  readonly toolchain: CandidateRunnerMedia;
+  readonly maxEvidenceBytes?: number;
+}
+
+export type CandidateSelectionSource = Pick<
+  SnapshotSelectionBinding,
+  "gitDirectory" | "commonDirectory" | "candidateProvenance"
+>;
+
+// Trusted composition installs this with CandidateGuestAdapter. Without both, candidate mode fails closed.
+export class CandidateExecutionHost extends Context.Service<
+  CandidateExecutionHost,
+  {
+    readonly resolveProfile: (
+      binding: CandidateBinding,
+      profileDigest: Sha256Digest,
+    ) => Effect.Effect<CandidateExecutionProfile | undefined, ReviewVerificationError>;
+    readonly resolveSelection: (
+      binding: CandidateBinding,
+      commit: FullGitCommitOid,
+    ) => Effect.Effect<CandidateSelectionSource | undefined, ReviewVerificationError>;
+  }
+>()("ec/review/ReviewVerificationService/CandidateExecutionHost") {}
+
+const candidateError = (operation: string, detail: string, cause?: unknown) =>
+  new ReviewVerificationError({
+    operation,
+    detail,
+    ...(cause === undefined ? {} : { cause }),
+  });
+
+const CandidateMediaManifest = Schema.Struct({
+  version: Schema.Literal(CANDIDATE_MEDIA_VERSION),
+  kind: Schema.Literals(["base", "candidate", "dependencies"]),
+  guestRoot: Schema.String,
+  files: Schema.Array(
+    Schema.Struct({
+      guestPath: Schema.String,
+      mode: Schema.Literals(["100644", "100755"]),
+      digest: Schema.String,
+      size: Schema.Number,
+    }),
+  ),
+});
+type CandidateMediaManifest = typeof CandidateMediaManifest.Type;
+const decodeCandidateMediaManifest = Schema.decodeUnknownOption(
+  Schema.fromJsonString(CandidateMediaManifest),
+);
+const encodeCandidateMediaManifest = Schema.encodeEffect(
+  Schema.fromJsonString(CandidateMediaManifest),
+);
+
+const RunnerManifestStages = Schema.fromJsonString(
+  Schema.Struct({
+    stages: Schema.Record(
+      Schema.String,
+      Schema.Struct({ launch: Schema.Struct({ kind: Schema.Literals(["exec", "read"]) }) }),
+    ),
+  }),
+);
+const decodeRunnerManifestStages = Schema.decodeUnknownOption(RunnerManifestStages);
+
+const readSealedCandidateBytes = Effect.fn("CandidateVerification.readSealedBytes")(function* (
+  digest: string,
+  maxBytes: number,
+) {
+  if (!CANDIDATE_SHA256_RE.test(digest)) {
+    return yield* candidateError("CandidateVerification.evidence", "Invalid sealed object digest.");
+  }
+  const store = yield* CandidateSnapshotStore;
+  const collected = yield* store.get(digest).pipe(
+    Stream.runFoldEffect(
+      () => ({ chunks: [] as Array<Uint8Array>, size: 0 }),
+      (acc, chunk) =>
+        chunk.byteLength > maxBytes - acc.size
+          ? Effect.fail(
+              candidateError(
+                "CandidateVerification.evidence",
+                "A sealed candidate object exceeds its read limit.",
+              ),
+            )
+          : Effect.sync(() => {
+              acc.chunks.push(chunk);
+              acc.size += chunk.byteLength;
+              return acc;
+            }),
+    ),
+  );
+  const bytes = Buffer.concat(collected.chunks, collected.size);
+  if (sha256Hex(bytes) !== digest) {
+    return yield* candidateError(
+      "CandidateVerification.evidence",
+      "A sealed candidate object does not match its digest.",
+    );
+  }
+  return bytes;
+});
+
+/** Resolves a guest media descriptor to the sealed file list an adapter must stage read-only. */
+export const readCandidateMediaFiles = Effect.fn("CandidateVerification.readMediaFiles")(function* (
+  digest: string,
+) {
+  const bytes = yield* readSealedCandidateBytes(digest, MAX_CANDIDATE_MEDIA_MANIFEST_BYTES);
+  const decoded = decodeCandidateMediaManifest(new TextDecoder().decode(bytes));
+  if (Option.isNone(decoded)) {
+    return yield* candidateError("CandidateVerification.media", "Invalid sealed media manifest.");
+  }
+  return decoded.value;
+});
+
+const sealCandidateMedia = Effect.fn("CandidateVerification.sealMedia")(function* (
+  kind: CandidateMediaManifest["kind"],
+  guestRoot: string,
+  files: ReadonlyArray<CandidateMediaManifest["files"][number]>,
+) {
+  const manifest: CandidateMediaManifest = {
+    version: CANDIDATE_MEDIA_VERSION,
+    kind,
+    guestRoot,
+    files: files
+      .map(({ guestPath, mode, digest, size }) => ({ guestPath, mode, digest, size }))
+      .toSorted((a, b) => (a.guestPath < b.guestPath ? -1 : a.guestPath > b.guestPath ? 1 : 0)),
+  };
+  const json = yield* encodeCandidateMediaManifest(manifest).pipe(
+    Effect.mapError((cause) =>
+      candidateError("CandidateVerification.media", "Invalid guest media manifest.", cause),
+    ),
+  );
+  const bytes = new TextEncoder().encode(json);
+  const digest = sha256Hex(bytes);
+  const store = yield* CandidateSnapshotStore;
+  yield* store.put(digest, bytes);
+  const sizeBytes = manifest.files.reduce((sum, file) => sum + file.size, bytes.byteLength);
+  return { kind, digest, sizeBytes, guestRoot } satisfies CandidateRunnerMedia;
+});
+
+export const teamCandidateSnapshotStore = (
+  scope: TeamScratchpadScope,
+  fileSystem: FileSystem.FileSystem,
+  path: Path.Path,
+) =>
+  CandidateSnapshotStore.of({
+    put: Effect.fn("CandidateSnapshotStore.put")((digest: string, bytes: Uint8Array) =>
+      sealCandidateObjects(scope, new Map([[digest, bytes]])).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+        Effect.mapError((cause) =>
+          candidateError(
+            "CandidateVerification.store",
+            "A candidate object could not be sealed.",
+            cause,
+          ),
+        ),
+      ),
+    ),
+    get: (digest) =>
+      Stream.unwrap(
+        Effect.gen(function* () {
+          if (!CANDIDATE_SHA256_RE.test(digest)) {
+            return yield* candidateError(
+              "CandidateVerification.store",
+              "Invalid candidate object digest.",
+            );
+          }
+          const file = path.join(scope.dir, `candidate-object-${digest}`);
+          yield* assertConfinedTeamFile(scope.dir, file).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+            Effect.mapError((cause) =>
+              candidateError(
+                "CandidateVerification.store",
+                "Candidate object path is not confined.",
+                cause,
+              ),
+            ),
+          );
+          return fileSystem
+            .stream(file, { chunkSize: 64 * 1024 })
+            .pipe(
+              Stream.mapError((cause) =>
+                candidateError(
+                  "CandidateVerification.store",
+                  "A candidate object is missing or unreadable.",
+                  cause,
+                ),
+              ),
+            );
+        }),
+      ),
+  });
+
+const authorizeCandidateBinding = Effect.fn("CandidateVerification.authorize")(function* (
+  binding: CandidateBinding,
+) {
+  const scope = binding.teamScope;
+  const checklist = yield* readTeamChecklist(scope, {
+    strict: true,
+    candidateItemId: binding.checklistItemId,
+  }).pipe(Effect.mapError(() => candidateDenied()));
+  const item = checklist.items.find(({ id }) => id === binding.checklistItemId);
+  const source = checklist.candidateSource;
+  if (
+    item?.root === undefined ||
+    source === undefined ||
+    source.itemRoot !== item.root ||
+    source.root !== binding.root ||
+    source.directoryId !== binding.sourceDirectoryId ||
+    item.baseSha !== binding.baseCommit ||
+    item.verifyCmd !== binding.command
+  ) {
+    return yield* candidateDenied();
+  }
+  const live = yield* readChecklistSourceDirectory(item.root).pipe(
+    Effect.mapError(() => candidateDenied()),
+  );
+  const policyHash = candidatePolicyHash({
+    teamThreadId: scope.teamThreadId,
+    checklistItemId: item.id,
+    configuredRoot: item.root,
+    root: source.root,
+    sourceDirectoryId: source.directoryId,
+    baseCommit: binding.baseCommit,
+    command: binding.command,
+    text: item.text,
+    acceptanceCriteria: item.acceptanceCriteria,
+    files: item.files,
+  });
+  if (
+    live?.root !== source.root ||
+    live.directoryId !== source.directoryId ||
+    policyHash !== binding.policyHash
+  ) {
+    return yield* candidateDenied();
+  }
+  if (binding.authority === "select-and-replay") {
+    if (binding.callerThreadId !== scope.teamThreadId) return yield* candidateDenied();
+  } else {
+    const task = yield* findTeamDelegatedTaskContextByChildThread(
+      scope,
+      binding.callerThreadId,
+    ).pipe(Effect.mapError(() => candidateDenied()));
+    if (
+      task === undefined ||
+      task.checklistItemId !== item.id ||
+      task.registrationState === "intent" ||
+      !isIndependentReviewerRole(task.ownerRole)
+    ) {
+      return yield* candidateDenied();
+    }
+  }
+  const platform = yield* HostProcess.Platform;
+  const itemRoot = normalizeChecklistItemRoot(item.root, platform);
+  const exemptFiles = [
+    ...new Set(
+      checklist.items
+        .filter(
+          (sibling) =>
+            sibling.id !== item.id &&
+            sibling.status === "completed" &&
+            normalizeChecklistItemRoot(sibling.root, platform) === itemRoot,
+        )
+        .flatMap((sibling) => sibling.files ?? [])
+        .filter((file) => file.trim().length > 0),
+    ),
+  ];
+  return { item, exemptFiles };
+});
+
+const sealedGitDiff = Effect.fn("CandidateVerification.sealedGitDiff")(function* (
+  snapshot: SealedSnapshot,
+  maxBytes: number,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const platform = yield* HostProcess.Platform;
+  const environment = yield* HostProcess.Environment;
+  const resolve = yield* SpawnExecutableResolution;
+  const path = yield* Path.Path;
+  const executable = resolve("git", platform, environment);
+  const failure = (detail: string) => candidateError("CandidateVerification.diff", detail);
+  if (executable === undefined || !path.isAbsolute(executable)) {
+    return yield* failure("Could not resolve an absolute Git executable.");
+  }
+  const directory = yield* fs.makeTempDirectoryScoped({ prefix: "ec-sealed-diff-" });
+  const env = {
+    ...Object.fromEntries(
+      Object.entries(environment).filter(([key]) =>
+        /^(?:PATH|SYSTEMROOT|WINDIR|TEMP|TMP|TMPDIR)$/i.test(key),
+      ),
+    ),
+    GIT_CONFIG_GLOBAL: platform === "win32" ? "NUL" : "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_ATTR_NOSYSTEM: "1",
+    GIT_DIR: directory,
+    LC_ALL: "C",
+  };
+  const git = Effect.fn("CandidateVerification.diffGit")(function* (
+    args: string[],
+    input?: Uint8Array[],
+  ) {
+    const handle = yield* spawner.spawn(
+      ChildProcess.make(executable, args, {
+        cwd: directory,
+        env,
+        extendEnv: false,
+        stderr: "ignore",
+        ...(input === undefined ? {} : { stdin: Stream.fromIterable(input) }),
+      }),
+    );
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    const [, exitCode] = yield* Effect.all(
+      [
+        Stream.runForEach(handle.stdout, (chunk) => {
+          size += chunk.byteLength;
+          if (size > maxBytes)
+            return Effect.fail(failure("Git diff exceeds the configured evidence cap."));
+          chunks.push(chunk);
+          return Effect.void;
+        }),
+        handle.exitCode,
+      ],
+      { concurrency: 2 },
+    );
+    if (exitCode !== 0) return yield* failure(`Git ${args[0]} exited with code ${exitCode}.`);
+    return Buffer.concat(chunks, size);
+  }, Effect.scoped);
+
+  const objectFormat = snapshot.baseTree.length === 64 ? "sha256" : "sha1";
+  yield* git(["init", "--bare", "--quiet", "--template=", `--object-format=${objectFormat}`, "."]);
+  const changed = new Set(snapshot.changedPaths);
+  const input: Uint8Array[] = [];
+  const marks = new Map<string, number>();
+  let remaining = maxBytes;
+  // Length-delimited blob records keep candidate bytes out of the fast-import command stream.
+  for (const [ref, files] of [
+    ["base", snapshot.baseFiles],
+    ["candidate", snapshot.candidateFiles],
+  ] as const) {
+    const entries: string[] = [];
+    for (const file of files) {
+      if (!changed.has(file.path)) continue;
+      let mark = marks.get(file.digest);
+      if (mark === undefined) {
+        const bytes = yield* readSealedCandidateBytes(file.digest, remaining);
+        remaining -= bytes.byteLength;
+        mark = marks.size + 1;
+        marks.set(file.digest, mark);
+        input.push(
+          Buffer.from(`blob\nmark :${mark}\ndata ${bytes.byteLength}\n`),
+          bytes,
+          Buffer.from("\n"),
+        );
+      }
+      // Snapshot path validation excludes quotes, backslashes and control characters.
+      entries.push(`M ${file.mode} :${mark} "${file.path}"\n`);
+    }
+    input.push(
+      Buffer.from(
+        `commit refs/heads/${ref}\ncommitter Verifier <verify@localhost> 1 +0000\ndata 0\n\n${entries.join("")}\n`,
+      ),
+    );
+  }
+  input.push(Buffer.from("done\n"));
+  yield* git(["fast-import", "--quiet", "--done"], input);
+  const output = yield* git([
+    "-c",
+    "core.quotePath=false",
+    "diff-tree",
+    "-r",
+    "--no-commit-id",
+    "--raw",
+    "-z",
+    "-p",
+    "--find-renames",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--text",
+    "--unified=3",
+    "--full-index",
+    "refs/heads/base",
+    "refs/heads/candidate",
+    "--",
+  ]);
+  if (output.length === 0 && changed.size === 0)
+    return { patch: output, renames: new Map<string, string>() };
+  const boundary = output.indexOf("\0\0");
+  const records = parseRawDiffInventory(output.toString("utf8", 0, boundary + 1));
+  if (boundary < 0 || boundary + 2 === output.length || records === undefined) {
+    return yield* failure("Git did not return a complete raw inventory and patch.");
+  }
+  const renames = new Map<string, string>();
+  for (const { files } of records) {
+    for (const file of files) {
+      if (!changed.delete(file)) return yield* failure("Git returned an unexpected changed path.");
+    }
+    if (files.length === 2) renames.set(files[1]!, files[0]!);
+  }
+  if (changed.size > 0) return yield* failure("Git omitted sealed paths from its diff.");
+  return { patch: output.subarray(boundary + 2), renames };
+}, Effect.scoped);
+
+const scanCandidateDiff = Effect.fn("CandidateVerification.scanDiff")(function* (
+  snapshot: SealedSnapshot,
+  item: TeamScratchpadChecklistItem,
+  exemptFiles: ReadonlyArray<string>,
+  root: string,
+  maxBytes: number,
+) {
+  const platform = yield* HostProcess.Platform;
+  const diff = yield* sealedGitDiff(snapshot, maxBytes).pipe(Effect.result);
+  const findings: Array<VerificationDiffFinding> = [];
+  if (Result.isFailure(diff)) {
+    findings.push({
+      file: ".",
+      rule: "diff_evidence_incomplete",
+      message: `Incomplete Git diff evidence: ${isReviewVerificationError(diff.failure) ? diff.failure.detail : diff.failure.message}`,
+    });
+  }
+  const patch = Result.isSuccess(diff) ? diff.success.patch : undefined;
+  const renames = Result.isSuccess(diff) ? diff.success.renames : new Map<string, string>();
+  const movedFrom = new Set(renames.values());
+  const before = new Map(snapshot.baseFiles.map((file) => [file.path, file]));
+  const after = new Map(snapshot.candidateFiles.map((file) => [file.path, file]));
+  const inventory = snapshot.changedPaths
+    .filter((file) => !movedFrom.has(file))
+    .map((file) => {
+      const previousPath = renames.get(file);
+      const base = before.get(previousPath ?? file);
+      const candidate = after.get(file);
+      return {
+        path: file,
+        ...(previousPath === undefined ? {} : { previousPath }),
+        change:
+          previousPath !== undefined
+            ? "renamed"
+            : base === undefined
+              ? "added"
+              : candidate === undefined
+                ? "deleted"
+                : base.oid === candidate.oid
+                  ? "mode"
+                  : "modified",
+        baseMode: base?.mode ?? null,
+        mode: candidate?.mode ?? null,
+        baseDigest: base?.digest ?? null,
+        digest: candidate?.digest ?? null,
+        size: candidate?.size ?? null,
+      };
+    });
+  findings.push(
+    ...scanForbiddenDiffPatterns({
+      diffText: patch?.toString("utf8") ?? "",
+      ...(item.acceptanceCriteria !== undefined
+        ? { acceptanceCriteria: item.acceptanceCriteria }
+        : {}),
+    }),
+    ...scanForbiddenDiffPatterns({
+      diffText: "",
+      changedFiles: snapshot.changedPaths,
+      root,
+      platform,
+      ...(item.files !== undefined ? { allowedFiles: item.files } : {}),
+      ...(exemptFiles.length > 0 ? { exemptFiles } : {}),
+      checklistItemId: item.id,
+    }),
+  );
+  return { findings, inventory, patch };
+});
+
+type CandidateCheckStatus = "passed" | "failed" | "skipped" | "cancelled";
+
+function makeCandidateEvidence(maxBytes: number) {
+  const checks: Record<string, Record<string, string>> = {};
+  const checkStatuses: Record<string, CandidateCheckStatus> = {};
+  const artifacts = new Map<string, Uint8Array>();
+  let size = 0;
+  const store = (
+    stage: string,
+    status: CandidateCheckStatus,
+    entries: ReadonlyArray<readonly [string, Uint8Array]>,
+    enforceCap: boolean,
+  ) => {
+    const digests = entries.map(([name, bytes]) => [name, sha256Hex(bytes), bytes] as const);
+    const fresh = new Map(
+      digests
+        .filter(([, digest]) => !artifacts.has(digest))
+        .map(([, digest, bytes]) => [digest, bytes]),
+    );
+    const added = [...fresh.values()].reduce((sum, bytes) => sum + bytes.byteLength, 0);
+    if (enforceCap && size + added > maxBytes) return false;
+    size += added;
+    for (const [digest, bytes] of fresh) artifacts.set(digest, bytes);
+    checks[stage] = Object.fromEntries(digests.map(([name, digest]) => [name, digest]));
+    checkStatuses[stage] = status;
+    return true;
+  };
+  return {
+    checks,
+    checkStatuses,
+    artifacts,
+    record: (
+      stage: string,
+      status: CandidateCheckStatus,
+      entries: ReadonlyArray<readonly [string, Uint8Array]>,
+    ) => store(stage, status, entries, true),
+    recordError: (stage: string, status: CandidateCheckStatus, detail: string) =>
+      store(stage, status, [["error", encodeCandidateJson({ stageId: stage, detail })]], false),
+  };
+}
+
+function encodeCandidateJson(value: unknown): Uint8Array {
+  return new TextEncoder().encode(JSON.stringify(value));
+}
+
+function planCandidateStages(
+  stages: Readonly<Record<string, { readonly launch: { readonly kind: "exec" | "read" } }>>,
+  changedPaths: ReadonlyArray<string>,
+) {
+  const touchesTypeScript = changedPaths.some((file) => TYPESCRIPT_SOURCE_FILE.test(file));
+  const touchesCargo = changedPaths.some((file) => CARGO_RELEVANT_FILE.test(file));
+  const ids = Object.keys(stages).toSorted();
+  const implicit: ReadonlyArray<string> = CANDIDATE_IMPLICIT_STAGES;
+  return [
+    ...ids
+      .filter((id) => stages[id]!.launch.kind === "read")
+      .map((id) => ({ id, kind: "read" as const, skipReason: undefined })),
+    ...CANDIDATE_IMPLICIT_STAGES.filter(
+      (id) => Object.hasOwn(stages, id) && stages[id]!.launch.kind === "exec",
+    ).map((id) => ({
+      id,
+      kind: "exec" as const,
+      skipReason:
+        id === "cargo"
+          ? touchesCargo
+            ? undefined
+            : "No Cargo manifest, lockfile, or Rust source changed in the candidate."
+          : touchesTypeScript
+            ? undefined
+            : "No TypeScript source changed in the candidate.",
+    })),
+    ...ids
+      .filter(
+        (id) => stages[id]!.launch.kind === "exec" && id !== "verify_cmd" && !implicit.includes(id),
+      )
+      .map((id) => ({ id, kind: "exec" as const, skipReason: undefined })),
+    { id: "verify_cmd", kind: "exec" as const, skipReason: undefined },
+  ];
+}
+
+function parseCandidateStageDiagnostics(stageId: string, output: Uint8Array, guestRoot: string) {
+  const input = { output, workspaceRoot: guestRoot };
+  switch (stageId) {
+    case "typecheck":
+      return parseTypeScriptVerifyDiagnostics(input);
+    case "lint":
+      return parseOxlintVerifyDiagnostics(input);
+    case "test":
+      return parseVitestVerifyDiagnostics(input);
+    case "cargo":
+      return parseCargoVerifyDiagnostics(input);
+    default:
+      return undefined;
+  }
+}
+
+function candidateStageSource(stageId: string): ReviewDiagnosticSource {
+  return CANDIDATE_RESULT_SOURCES.has(stageId) ? (stageId as ReviewDiagnosticSource) : "verify_cmd";
+}
+
+function candidateStageDiagnostic(stageId: string, message: string): ReviewDiagnosticItem {
+  const source = candidateStageSource(stageId);
+  return {
+    id: TrimmedNonEmptyString.make(`${source}-${fnv1a64(`candidate|${stageId}|${message}`)}`),
+    source,
+    severity: "error",
+    file: "",
+    message,
+  };
+}
+
+const runCandidateGate = Effect.fn("CandidateVerification.runGate")(function* (params: {
+  readonly binding: CandidateBinding;
+  readonly item: TeamScratchpadChecklistItem;
+  readonly exemptFiles: ReadonlyArray<string>;
+  readonly snapshot: SealedSnapshot;
+  readonly profile: CandidateExecutionProfile;
+  readonly runnerManifestDigest: string;
+}) {
+  const { binding, item, snapshot, profile } = params;
+  const stages = decodeRunnerManifestStages(new TextDecoder().decode(profile.runnerManifest));
+  if (Option.isNone(stages) || Object.hasOwn(stages.value.stages, CANDIDATE_SCOPE_STAGE)) {
+    return yield* candidateError(
+      "CandidateVerification.profile",
+      "The runner manifest does not declare a supported stage plan.",
+    );
+  }
+  const maxEvidenceBytes = profile.maxEvidenceBytes ?? MAX_CANDIDATE_EVIDENCE_BYTES;
+  const evidence = makeCandidateEvidence(maxEvidenceBytes);
+  const results: Array<ReviewVerifyCheckResult> = [];
+  const diagnostics: Array<ReviewDiagnosticItem> = [];
+  let truncated = false;
+  const pushDiagnostics = (items: ReadonlyArray<ReviewDiagnosticItem>) => {
+    for (const entry of items) {
+      if (diagnostics.length < MAX_VERIFY_DIAGNOSTICS) diagnostics.push(entry);
+      else truncated = true;
+    }
+  };
+
+  const scopeStartedMs = yield* Clock.currentTimeMillis;
+  const scan = yield* scanCandidateDiff(
+    snapshot,
+    item,
+    params.exemptFiles,
+    binding.root,
+    maxEvidenceBytes,
+  );
+  const scopeStatus = scan.findings.length === 0 ? "passed" : "failed";
+  const scopeReport = encodeCandidateJson({
+    stageId: CANDIDATE_SCOPE_STAGE,
+    status: scopeStatus,
+    rootMapping: { hostRoot: binding.root, guestRoot: snapshot.guestRoot },
+    baseCommit: snapshot.baseCommit,
+    baseTree: snapshot.baseTree,
+    candidateCommit: snapshot.candidateCommit,
+    candidateTree: snapshot.candidateTree,
+    allowedFiles: item.files ?? [],
+    exemptFiles: params.exemptFiles,
+    inventory: scan.inventory,
+    findings: scan.findings,
+  });
+  let aborted: string | undefined;
+  const scopeArtifacts: Array<readonly [string, Uint8Array]> = [["report", scopeReport]];
+  if (scan.patch !== undefined) scopeArtifacts.push(["patch", scan.patch]);
+  if (!evidence.record(CANDIDATE_SCOPE_STAGE, scopeStatus, scopeArtifacts)) {
+    aborted = "Candidate evidence exceeds the configured byte cap.";
+    evidence.recordError(CANDIDATE_SCOPE_STAGE, "failed", aborted);
+  }
+  const scopeDurationMs = (yield* Clock.currentTimeMillis) - scopeStartedMs;
+  pushDiagnostics(scan.findings.map(toForbiddenDiffDiagnostic));
+
+  const candidateMedia = yield* sealCandidateMedia(
+    "candidate",
+    snapshot.guestRoot,
+    snapshot.candidateFiles,
+  );
+  const baseMedia = yield* sealCandidateMedia(
+    "base",
+    profile.baseGuestRoot,
+    snapshot.baseFiles.map((file) => ({
+      ...file,
+      guestPath: file.guestPath.startsWith(`${snapshot.guestRoot}\\`)
+        ? profile.baseGuestRoot + file.guestPath.slice(snapshot.guestRoot.length)
+        : file.guestPath,
+    })),
+  );
+  const dependencyMedia =
+    snapshot.externalFiles.length === 0
+      ? []
+      : [
+          yield* sealCandidateMedia(
+            "dependencies",
+            profile.dependencyGuestRoot,
+            snapshot.externalFiles,
+          ),
+        ];
+  const media = [
+    baseMedia,
+    candidateMedia,
+    profile.verifier,
+    profile.toolchain,
+    ...dependencyMedia,
+  ];
+  const plan = planCandidateStages(stages.value.stages, snapshot.changedPaths);
+
+  const runStages = Effect.fn("CandidateVerification.runStages")(function* (guest: CandidateGuest) {
+    for (const stage of plan) {
+      const source = candidateStageSource(stage.id);
+      const reportsResult = CANDIDATE_RESULT_SOURCES.has(stage.id);
+      if (aborted !== undefined) {
+        evidence.recordError(stage.id, "cancelled", `Not run after an earlier failure: ${aborted}`);
+        if (reportsResult) {
+          results.push({
+            source,
+            status: "cancelled",
+            exitCode: null,
+            durationMs: 0,
+            errorCount: 0,
+            warningCount: 0,
+          });
+        }
+        continue;
+      }
+      if (stage.skipReason !== undefined) {
+        evidence.record(stage.id, "skipped", [
+          ["skip", encodeCandidateJson({ stageId: stage.id, reason: stage.skipReason })],
+        ]);
+        if (reportsResult) {
+          results.push({
+            source,
+            status: "skipped",
+            exitCode: null,
+            durationMs: 0,
+            errorCount: 0,
+            warningCount: 0,
+          });
+        }
+        continue;
+      }
+      const startedMs = yield* Clock.currentTimeMillis;
+      const outcome = yield* (
+        stage.kind === "read" ? guest.read(stage.id) : guest.exec(stage.id)
+      ).pipe(Effect.result);
+      const durationMs = (yield* Clock.currentTimeMillis) - startedMs;
+      if (Result.isFailure(outcome)) {
+        aborted = `${stage.id}: ${outcome.failure.detail}`;
+        evidence.recordError(stage.id, "failed", outcome.failure.detail);
+        pushDiagnostics([candidateStageDiagnostic(stage.id, aborted)]);
+        if (reportsResult) {
+          results.push({
+            source,
+            status: "failed",
+            exitCode: null,
+            durationMs,
+            errorCount: 1,
+            warningCount: 0,
+            logTail: aborted.slice(-MAX_LOG_TAIL_CHARS),
+          });
+        }
+        continue;
+      }
+      const report = outcome.success;
+      const output = Buffer.concat([report.stdout.bytes, report.stderr.bytes]);
+      const parsed = parseCandidateStageDiagnostics(stage.id, output, snapshot.guestRoot);
+      const errorCount = parsed?.errorCount ?? (report.exitCode === 0 ? 0 : 1);
+      const status: CandidateCheckStatus =
+        report.exitCode === 0 && (parsed?.errorCount ?? 0) === 0 ? "passed" : "failed";
+      const stageDiagnostics = parsed?.diagnostics.map(toReviewDiagnosticItem) ?? [];
+      const { stdout, stderr, ...observed } = report;
+      const provenance = encodeCandidateJson({
+        ...observed,
+        stdoutDigest: stdout.digest,
+        stderrDigest: stderr.digest,
+        rootMapping: { hostRoot: binding.root, guestRoot: snapshot.guestRoot },
+        durationMs,
+      });
+      const diagnosticsReport = encodeCandidateJson({
+        stageId: stage.id,
+        status,
+        exitCode: report.exitCode,
+        errorCount,
+        warningCount: parsed?.warningCount ?? 0,
+        totalDiagnostics: parsed?.totalDiagnostics ?? 0,
+        truncated: parsed?.truncated ?? false,
+        diagnostics: stageDiagnostics,
+      });
+      const stored = evidence.record(stage.id, status, [
+        ["stdout", stdout.bytes],
+        ["stderr", stderr.bytes],
+        ["provenance", provenance],
+        ["diagnostics", diagnosticsReport],
+      ]);
+      if (!stored) {
+        aborted = `${stage.id}: Candidate evidence exceeds the configured byte cap.`;
+        evidence.recordError(stage.id, "failed", aborted);
+        pushDiagnostics([candidateStageDiagnostic(stage.id, aborted)]);
+      } else if (status === "failed") {
+        if (parsed?.truncated === true) truncated = true;
+        pushDiagnostics(
+          stageDiagnostics.some((entry) => entry.severity === "error")
+            ? stageDiagnostics
+            : [
+                ...stageDiagnostics,
+                candidateStageDiagnostic(
+                  stage.id,
+                  `Candidate stage "${stage.id}" exited with code ${report.exitCode}.`,
+                ),
+              ],
+        );
+      } else {
+        pushDiagnostics(stageDiagnostics);
+      }
+      if (reportsResult) {
+        results.push({
+          source,
+          status: stored ? status : "failed",
+          exitCode: report.exitCode,
+          durationMs,
+          errorCount: stored ? errorCount : errorCount + 1,
+          warningCount: parsed?.warningCount ?? 0,
+          logTail: normalizeUtf8ProcessOutput(output)
+            .replace(ANSI_ESCAPE, "")
+            .slice(-MAX_LOG_TAIL_CHARS),
+        });
+      }
+    }
+  });
+
+  yield* withCandidateRunner(
+    {
+      inputId: snapshot.inputId,
+      profileDigest: snapshot.profileDigest,
+      runnerManifestDigest: params.runnerManifestDigest,
+      pinnedCommand: binding.command,
+      media,
+    },
+    { digest: snapshot.profileDigest, manifest: profile.runnerManifest },
+    runStages,
+  );
+
+  if (scan.findings.length > 0) {
+    const violationLog = scan.findings
+      .map((v) => `${v.file}${v.line !== undefined ? `:${v.line}` : ""} [${v.rule}] ${v.message}`)
+      .join("\n");
+    const lintIndex = results.findIndex((check) => check.source === "lint");
+    const lint = lintIndex >= 0 ? results[lintIndex] : undefined;
+    const merged: ReviewVerifyCheckResult = {
+      source: "lint",
+      status: "failed",
+      exitCode:
+        lint?.exitCode === undefined || lint.exitCode === null || lint.exitCode === 0
+          ? 1
+          : lint.exitCode,
+      durationMs: (lint?.durationMs ?? 0) + scopeDurationMs,
+      errorCount: (lint?.errorCount ?? 0) + scan.findings.length,
+      warningCount: lint?.warningCount ?? 0,
+      logTail: [lint?.logTail, violationLog]
+        .filter((part): part is string => part !== undefined && part.length > 0)
+        .join("\n")
+        .slice(-MAX_LOG_TAIL_CHARS),
+    };
+    if (lintIndex >= 0) results[lintIndex] = merged;
+    else results.push(merged);
+  }
+
+  const statuses = Object.values(evidence.checkStatuses);
+  const passed =
+    evidence.checkStatuses.verify_cmd === "passed" &&
+    statuses.every((status) => status === "passed" || status === "skipped");
+  const rootErrorSignature = passed
+    ? undefined
+    : (aborted !== undefined
+        ? normalizeRootErrorSignature(aborted)
+        : deriveDiffRootErrorSignature(diagnostics, results)
+      ).slice(0, 1_000);
+  return {
+    status: passed ? ("passed" as const) : ("failed" as const),
+    results,
+    diagnostics,
+    truncated,
+    checks: evidence.checks,
+    checkStatuses: evidence.checkStatuses,
+    artifacts: evidence.artifacts,
+    ...(rootErrorSignature !== undefined && rootErrorSignature.length > 0
+      ? { rootErrorSignature }
+      : {}),
+  };
+});
+
+/**
+ * Default immutable candidate backend: authorizes the binding against the original checklist
+ * item, seals or restores the candidate, runs every stage in the operator guest, and links the
+ * outcome durably before reporting it.
+ */
+export const makeCandidateVerificationBackend = Effect.gen(function* () {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const constructedHost = yield* Effect.serviceOption(CandidateExecutionHost);
+  const constructedAdapter = yield* Effect.serviceOption(CandidateGuestAdapter);
+  const provide = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    effect.pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.provide(Digest.layerWebCrypto),
+    );
+  const storeFailure = (cause: unknown) =>
+    candidateError(
+      "CandidateVerification.store",
+      typeof cause === "object" && cause !== null && "message" in cause
+        ? String(cause.message)
+        : "The candidate store could not be read.",
+      cause,
+    );
+
+  const readReceipt: CandidateVerificationBackend["Service"]["readReceipt"] = Effect.fn(
+    "CandidateVerification.defaultReadReceipt",
+  )(function* (binding, receiptId) {
+    yield* provide(authorizeCandidateBinding(binding));
+    const record = yield* provide(
+      readCandidateReceipt(binding.teamScope, binding.checklistItemId, receiptId),
+    ).pipe(Effect.mapError(storeFailure));
+    return record === undefined
+      ? undefined
+      : {
+          teamThreadId: record.teamThreadId,
+          policyHash: record.policyHash,
+          receipt: record.receipt,
+        };
+  });
+
+  const readArtifactPage: CandidateVerificationBackend["Service"]["readArtifactPage"] = Effect.fn(
+    "CandidateVerification.defaultReadArtifactPage",
+  )(function* (binding, input) {
+    yield* provide(authorizeCandidateBinding(binding));
+    const bytes = yield* provide(
+      readCandidateArtifact(
+        binding.teamScope,
+        binding.checklistItemId,
+        input.receiptId,
+        input.artifactDigest,
+      ),
+    ).pipe(Effect.mapError(storeFailure));
+    const offset = input.offset ?? 0;
+    if (offset > bytes.byteLength) {
+      return yield* candidateError(
+        "CandidateVerification.readEvidence",
+        "Evidence offset is past the end of the artifact.",
+      );
+    }
+    const page = bytes.subarray(offset, offset + CANDIDATE_EVIDENCE_PAGE_BYTES);
+    const end = offset + page.byteLength;
+    return {
+      bytesBase64: Buffer.from(page).toString("base64"),
+      nextOffset: end < bytes.byteLength ? end : null,
+      sha256: input.artifactDigest,
+    };
+  });
+
+  const verify: CandidateVerificationBackend["Service"]["verify"] = Effect.fn(
+    "CandidateVerification.defaultVerify",
+  )(function* (binding, selector, runId) {
+    const { item, exemptFiles } = yield* provide(authorizeCandidateBinding(binding));
+    const host = Option.orElse(
+      yield* Effect.serviceOption(CandidateExecutionHost),
+      () => constructedHost,
+    );
+    const adapter = Option.orElse(
+      yield* Effect.serviceOption(CandidateGuestAdapter),
+      () => constructedAdapter,
+    );
+    if (Option.isNone(host) || Option.isNone(adapter)) return yield* candidateUnavailable();
+    const startedAt = DateTime.formatIso(yield* DateTime.now);
+    const scope = binding.teamScope;
+    const store = teamCandidateSnapshotStore(scope, fileSystem, path);
+    const withStore = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      provide(effect.pipe(Effect.provideService(CandidateSnapshotStore, store)));
+    const index = yield* provide(readTeamCandidateIndex(scope, binding.checklistItemId)).pipe(
+      Effect.mapError(storeFailure),
+    );
+    const target =
+      selector.receiptId === undefined
+        ? undefined
+        : yield* provide(
+            readCandidateReceipt(scope, binding.checklistItemId, selector.receiptId),
+          ).pipe(Effect.mapError(storeFailure));
+    if (
+      selector.receiptId !== undefined &&
+      (target === undefined ||
+        target.teamThreadId !== scope.teamThreadId ||
+        target.policyHash !== binding.policyHash ||
+        target.manifest.baseCommit !== binding.baseCommit ||
+        target.manifest.targetReceiptId !== undefined)
+    ) {
+      return yield* candidateDenied();
+    }
+    const profileDigest = target?.receipt.profileDigest ?? selector.profileDigest;
+    if (profileDigest === undefined) return yield* candidateDenied();
+    const profile = yield* host.value.resolveProfile(binding, profileDigest);
+    if (
+      profile === undefined ||
+      profile.verifier.kind !== "verifier" ||
+      profile.toolchain.kind !== "toolchain" ||
+      profile.verifier.digest !== profile.snapshot.manifest.verifierDigest ||
+      profile.toolchain.digest !== profile.snapshot.manifest.toolchainDigest
+    ) {
+      return yield* candidateError(
+        "CandidateVerification.profile",
+        "The candidate execution profile is not approved for this checklist item.",
+      );
+    }
+    const snapshotBinding = {
+      root: binding.root,
+      sourceDirectoryId: binding.sourceDirectoryId,
+      baseCommit: binding.baseCommit,
+      policyHash: binding.policyHash,
+      authority: binding.authority,
+    };
+    let snapshot: SealedSnapshot;
+    if (target !== undefined) {
+      snapshot = yield* withStore(
+        restoreCandidateSnapshot(snapshotBinding, target.manifest.inputId, profile.snapshot),
+      );
+    } else {
+      const commit = selector.commit;
+      if (commit === undefined || binding.authority !== "select-and-replay") {
+        return yield* candidateDenied();
+      }
+      const source = yield* host.value.resolveSelection(binding, commit);
+      if (source === undefined) {
+        return yield* candidateError(
+          "CandidateVerification.selection",
+          "The candidate commit is not authorized by the trusted source registrar.",
+        );
+      }
+      snapshot = yield* withStore(
+        prepareCandidateSnapshot(
+          { ...snapshotBinding, ...source, authority: "select-and-replay" },
+          { commit, profileDigest },
+          profile.snapshot,
+        ),
+      );
+    }
+    const runnerManifestDigest = sha256Hex(profile.runnerManifest);
+    const verifierDigest = sha256Hex(
+      `ec-candidate-verifier/v1\n${snapshot.profileDigest}\n${runnerManifestDigest}`,
+    );
+    if (
+      snapshot.profileDigest !== profileDigest ||
+      (target !== undefined &&
+        (snapshot.inputId !== target.manifest.inputId ||
+          snapshot.candidateCommit !== target.manifest.commit ||
+          snapshot.candidateTree !== target.manifest.tree ||
+          verifierDigest !== target.manifest.verifierDigest))
+    ) {
+      return yield* candidateError(
+        "CandidateVerification.replay",
+        "The restored candidate does not match the sealed receipt input.",
+      );
+    }
+    const gate = yield* withStore(
+      runCandidateGate({ binding, item, exemptFiles, snapshot, profile, runnerManifestDigest }),
+    ).pipe(Effect.provideService(CandidateGuestAdapter, adapter.value));
+    const itemBinding = {
+      checklistItemId: binding.checklistItemId,
+      callerThreadId: binding.callerThreadId,
+      authority: binding.authority,
+      root: binding.root,
+      sourceDirectoryId: binding.sourceDirectoryId,
+      baseCommit: binding.baseCommit,
+      command: binding.command,
+      policyHash: binding.policyHash,
+    };
+    const record = yield* provide(
+      persistTeamCandidateAttempt(scope, itemBinding, {
+        attemptId: runId,
+        expectedSelectedReceiptId: index?.selectedReceiptId ?? null,
+        ...(selector.receiptId === undefined ? {} : { targetReceiptId: selector.receiptId }),
+        inputId: snapshot.inputId,
+        commit: snapshot.candidateCommit,
+        tree: snapshot.candidateTree,
+        profileDigest: snapshot.profileDigest,
+        verifierDigest,
+        status: gate.status,
+        checks: gate.checks,
+        checkStatuses: gate.checkStatuses,
+        artifacts: gate.artifacts,
+        ...(gate.rootErrorSignature === undefined
+          ? {}
+          : { rootErrorSignature: gate.rootErrorSignature }),
+      }),
+    ).pipe(
+      Effect.mapError((cause) =>
+        candidateError("CandidateVerification.persist", cause.message, cause),
+      ),
+    );
+    return {
+      runId,
+      cwd: TrimmedNonEmptyString.make(binding.root),
+      status: record.manifest.status,
+      startedAt,
+      completedAt: DateTime.formatIso(yield* DateTime.now),
+      checks: gate.results,
+      diagnostics: gate.diagnostics,
+      truncated: gate.truncated,
+      candidateReceipt: record.receipt,
+    };
+  });
+
+  return CandidateVerificationBackend.of({ verify, readReceipt, readArtifactPage });
+});
+
 interface ActiveVerificationRun {
   readonly fiber: Fiber.Fiber<ReviewVerifyDiffResult, ReviewVerificationError>;
   readonly cancelled: Ref.Ref<boolean>;
@@ -823,6 +1961,10 @@ export class ReviewVerificationService extends Context.Service<
       input: ScopedVerifyInput,
       options?: VerificationProtocolOptions,
     ) => Effect.Effect<ScopedVerifyResult, ReviewVerificationError>;
+    readonly readCandidateEvidence: (
+      input: CandidateEvidenceInput,
+      binding: CandidateBinding,
+    ) => Effect.Effect<CandidateEvidencePage, ReviewVerificationError>;
   }
 >()("ec/review/ReviewVerificationService") {}
 
@@ -834,6 +1976,7 @@ export const make = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const git = yield* GitVcsDriver.GitVcsDriver;
   const knownWorkspaces = yield* KnownWorkspaces.KnownWorkspaces;
+  const defaultCandidateBackend = yield* makeCandidateVerificationBackend;
 
   const activeRuns = new Map<string, ActiveVerificationRun>();
 
@@ -1917,7 +3060,7 @@ export const make = Effect.gen(function* () {
     "ReviewVerificationService.verifyDiff",
   )(function* (input, options) {
     if (input.candidate !== undefined) {
-      return yield* verifyCandidateDiff(input, options?.candidateBinding);
+      return yield* verifyCandidateDiff(input, options?.candidateBinding, defaultCandidateBackend);
     }
 
     const candidateCwd = yield* assertWorkspaceBoundCwd(input.cwd);
@@ -3056,6 +4199,10 @@ export const make = Effect.gen(function* () {
     verifyDiff,
     cancelVerifyDiff,
     verify,
+    readCandidateEvidence: Effect.fn("ReviewVerificationService.readCandidateEvidence")(
+      (input: CandidateEvidenceInput, binding: CandidateBinding) =>
+        readCandidateEvidence(input, binding, defaultCandidateBackend),
+    ),
   });
 });
 

@@ -480,6 +480,18 @@ export interface DelegatedTaskPromptOptions {
   readonly roles?: ReadonlyArray<AgentRole> | undefined;
   readonly configuredRoleBrief?: string | undefined;
   readonly skipRoleBriefLookup?: boolean;
+  readonly candidateTargetReceiptId?: string | undefined;
+}
+
+/** Settlement accepts only these exact two-line reports for a selected candidate. */
+export function candidateReviewerVerdictGuidance(targetReceiptId: string): string {
+  return [
+    `Candidate-only review. The team lead selected immutable candidate receipt ${targetReceiptId}. Replay exactly that receipt with ec_verify_diff (the original checklistItemId and candidate: { "receiptId": "${targetReceiptId}" }), then read its sealed outputs with ec_candidate_evidence. Do not judge the live checkout or any other receipt.`,
+    "Your final message must be exactly these two lines and nothing else. For an approval:",
+    `PASS\nCandidate receipt: ${targetReceiptId}`,
+    "For a rejection:",
+    `FAIL\nCandidate receipt: ${targetReceiptId}`,
+  ].join("\n\n");
 }
 
 export function leafInspectorLimitMessage(maxActiveLeafInspectors: number): string {
@@ -997,21 +1009,26 @@ export function localTaskLaunch(
       ? REVIEWER_FALLBACK_BRIEF
       : undefined);
   const roleBriefSection = roleBrief === undefined ? "" : `${roleBrief}\n\n`;
+  const assignedRole = effectiveSpecialist ?? roleLabel;
+  const candidateTargetReceiptId = options?.candidateTargetReceiptId?.trim();
+  const candidateGuidanceSection =
+    candidateTargetReceiptId && isIndependentReviewerRole(assignedRole)
+      ? `${candidateReviewerVerdictGuidance(candidateTargetReceiptId)}\n\n`
+      : "";
   const readOnlyGuardrailSection = isReadOnlySpecialist
     ? `${READ_ONLY_SPECIALIST_TOOL_GUARDRAIL}\n\n`
     : "";
   const toolMap = roleToolMap(effectiveSpecialist ?? roleLabel);
   const toolMapSection = toolMap === undefined ? "" : `\n\n${toolMap}`;
-  const assignedRole = effectiveSpecialist ?? roleLabel;
   if (!preinjected) {
     return {
       assignedRole,
-      childMessage: `Act as the ${promptRole} sub-agent for this task.\n\n${roleBriefSection}${readOnlyGuardrailSection}${STANDING_CHILD_PREAMBLE}${configuredBrief}${toolMapSection}${formatDelegatedPromptContext(options)}\n\n${input.task}`,
+      childMessage: `Act as the ${promptRole} sub-agent for this task.\n\n${roleBriefSection}${candidateGuidanceSection}${readOnlyGuardrailSection}${STANDING_CHILD_PREAMBLE}${configuredBrief}${toolMapSection}${formatDelegatedPromptContext(options)}\n\n${input.task}`,
     };
   }
   const head = preinjectedPromptHead(options);
   return {
     assignedRole,
-    childMessage: `Act as the ${promptRole} sub-agent for this task.\n\n${roleBriefSection}${readOnlyGuardrailSection}${toolMapSection === "" ? "" : `${toolMap}\n\n`}${head}${input.task}\n\n${PREINJECTED_STANDING_CHILD_PREAMBLE}${configuredBrief}`,
+    childMessage: `Act as the ${promptRole} sub-agent for this task.\n\n${roleBriefSection}${candidateGuidanceSection}${readOnlyGuardrailSection}${toolMapSection === "" ? "" : `${toolMap}\n\n`}${head}${input.task}\n\n${PREINJECTED_STANDING_CHILD_PREAMBLE}${configuredBrief}`,
   };
 }

@@ -5,7 +5,6 @@ import {
   type ThreadId,
   TrimmedNonEmptyString,
 } from "@egresscode/contracts";
-import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -14,6 +13,7 @@ import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../../../config.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
+import { candidatePolicyHash } from "../../../review/candidateReceiptStore.ts";
 import * as ReviewVerificationService from "../../../review/ReviewVerificationService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import {
@@ -200,25 +200,18 @@ const resolveCandidateBinding = Effect.fn("ReviewHandlers.resolveCandidateBindin
     return yield* candidateBindingDenied();
   }
 
-  const digest = yield* Digest.Digest;
-  const policyFields = [
-    "ec-candidate-checklist-policy/v3",
+  const policyHash = candidatePolicyHash({
     teamThreadId,
     checklistItemId,
-    configuredRoot,
-    pinnedSource.root,
-    pinnedSource.directoryId,
-    base.value,
-    item.verifyCmd,
-    item.acceptanceCriteria ?? "",
-    ...(item.files ?? []),
-  ];
-  const policyHash = yield* digest.digestHex(
-    Digest.sha256,
-    new TextEncoder().encode(
-      policyFields.map((field) => `${Buffer.byteLength(field, "utf8")}:${field}`).join(""),
-    ),
-  );
+    configuredRoot: item.root,
+    root: pinnedSource.root,
+    sourceDirectoryId: pinnedSource.directoryId,
+    baseCommit: base.value,
+    command: item.verifyCmd,
+    text: item.text,
+    acceptanceCriteria: item.acceptanceCriteria,
+    files: item.files,
+  });
   return {
     teamScope,
     checklistItemId,
@@ -276,16 +269,19 @@ const handlers = {
           return yield* candidateBindingDenied();
         }
         const random = yield* SecureRandom.SecureRandom;
-        return yield* ReviewVerificationService.verifyCandidateDiff(
-          {
-            runId: TrimmedNonEmptyString.make(yield* random.uuidV4()),
-            cwd: TrimmedNonEmptyString.make(binding.root),
-            threadId: thread.threadId,
-            checklistItemId: binding.checklistItemId,
-            candidate: input.candidate,
-          },
-          binding,
-        ).pipe(Effect.mapError(candidateFailure));
+        const candidateVerification = yield* ReviewVerificationService.ReviewVerificationService;
+        return yield* candidateVerification
+          .verifyDiff(
+            {
+              runId: TrimmedNonEmptyString.make(yield* random.uuidV4()),
+              cwd: TrimmedNonEmptyString.make(binding.root),
+              threadId: thread.threadId,
+              checklistItemId: binding.checklistItemId,
+              candidate: input.candidate,
+            },
+            { candidateBinding: binding },
+          )
+          .pipe(Effect.mapError(candidateFailure));
       }
 
       const target = yield* resolveWorkspaceBoundTarget(input.cwd);
@@ -360,9 +356,10 @@ const handlers = {
         "Candidate evidence requires a live authorized team thread.",
       );
       const binding = yield* resolveCandidateBinding(caller, input.checklistItemId);
-      return yield* ReviewVerificationService.readCandidateEvidence(input, binding).pipe(
-        Effect.mapError(candidateFailure),
-      );
+      const candidateVerification = yield* ReviewVerificationService.ReviewVerificationService;
+      return yield* candidateVerification
+        .readCandidateEvidence(input, binding)
+        .pipe(Effect.mapError(candidateFailure));
     }),
   ),
   ec_verify: McpToolAccess.actsAsCaller((input) =>

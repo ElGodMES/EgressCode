@@ -2391,6 +2391,10 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
     { leadStatus: "running", fault: "unrelated legacy receipt" },
     { leadStatus: "running", fault: "genuine legacy receipt" },
     { leadStatus: "running", fault: "unrelated current receipt" },
+    { leadStatus: "running", fault: "unrelated rejected receipt" },
+    { leadStatus: "running", fault: "genuine rejected receipt" },
+    { leadStatus: "running", fault: "same-thread message owner" },
+    { leadStatus: "running", fault: "cross-thread message owner" },
     { leadStatus: "running", fault: "promotion attempt" },
     { leadStatus: "running", fault: "event allocation" },
     { leadStatus: "idle", fault: "event allocation" },
@@ -2681,6 +2685,154 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
               );
               assert.deepEqual(yield* receipts.getByCommandId(fixtureCommandId), receipt);
               assert.equal(admissions, genuine ? 0 : 1);
+              return;
+            }
+            if (
+              fault === "unrelated rejected receipt" ||
+              fault === "genuine rejected receipt" ||
+              fault === "same-thread message owner" ||
+              fault === "cross-thread message owner"
+            ) {
+              const text = `Mission Control approved checklist item "${checklistItemId}" (request ${requestId}) for 1 fix round(s) and 0 review round(s). If the blocked work is still needed, retry it for this item through delegate_task. Existing blockers and dependencies still apply.`;
+              const messageOwner =
+                fault === "same-thread message owner" || fault === "cross-thread message owner";
+              const ownerThreadId =
+                fault === "cross-thread message owner"
+                  ? ThreadId.make("thread:cap-message-owner")
+                  : parentThreadId;
+              const fixtureCommandId = messageOwner
+                ? CommandId.make("fixture:cap-message-owner")
+                : commandId;
+              if (fault === "genuine rejected receipt") {
+                const refusal = yield* orchestrator
+                  .dispatch({
+                    type: "message.dispatch",
+                    commandId,
+                    messageId,
+                    threadId: parentThreadId,
+                    text,
+                    attachments: [],
+                    dispatchMode: { type: "queue_after_active" },
+                    createdBy: "agent",
+                    creationSource: "server",
+                    requireActiveThread: true,
+                    sourcePlanRef: {
+                      threadId: parentThreadId,
+                      planId: PlanId.make("missing-plan"),
+                    },
+                  })
+                  .pipe(Effect.flip);
+                assert.propertyVal(refusal, "permanentRefusal", true);
+              } else if (fault === "unrelated rejected receipt") {
+                yield* sink.commitRejectedCommand({
+                  commandId,
+                  threadId: parentThreadId,
+                  commandType: "message.dispatch",
+                  rejectedAt: baseTime,
+                  error: "Unrelated refusal",
+                });
+              } else {
+                if (ownerThreadId !== parentThreadId) {
+                  yield* orchestrator.dispatch({
+                    type: "thread.create",
+                    commandId: CommandId.make("create:cap-message-owner"),
+                    threadId: ownerThreadId,
+                    projectId,
+                    title: "Owner",
+                    modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                    runtimeMode: "approval-required",
+                    interactionMode: "default",
+                    branch: null,
+                    worktreePath: harness.workspaceRoot,
+                    createdBy: "user",
+                    creationSource: "web",
+                  });
+                }
+                const { messages } = yield* records();
+                yield* sink.commitCommand({
+                  commandId: fixtureCommandId,
+                  threadId: ownerThreadId,
+                  commandType: "message.dispatch",
+                  acceptedAt: baseTime,
+                  events: [
+                    {
+                      id: EventId.make("event:cap-message-owner"),
+                      type: "message.updated",
+                      threadId: ownerThreadId,
+                      occurredAt: baseTime,
+                      payload: {
+                        ...messages[0]!,
+                        id: messageId,
+                        threadId: ownerThreadId,
+                        text: "Original history",
+                      },
+                    },
+                  ],
+                  effects: [],
+                });
+              }
+              const receipt = yield* receipts.getByCommandId(fixtureCommandId);
+              assert.equal(
+                receipt._tag === "Some" ? receipt.value.status : undefined,
+                messageOwner ? "accepted" : "rejected",
+              );
+              const original = yield* orchestrator.getMessagesById(ownerThreadId, [messageId]);
+              assert.equal(
+                original.get(messageId)?.text,
+                messageOwner ? "Original history" : undefined,
+              );
+              if (fault === "genuine rejected receipt") {
+                for (let attempt = 0; attempt < 2; attempt++) {
+                  assert.equal((yield* Effect.flip(approve)).code, "orchestration_error");
+                  assert.equal(continuation?.commandId, commandId);
+                }
+                const [pending] = (yield* readTeamChecklist(team)).items;
+                assert.lengthOf(pending!.capExtensions!, 1);
+                assert.isTrue(pending!.capRequest!.continuationPending);
+                assert.deepEqual(yield* receipts.getByCommandId(commandId), receipt);
+                assert.isEmpty(
+                  (yield* records()).messages.filter((message) => message.text === text),
+                );
+                assert.equal(admissions, 0);
+                return;
+              }
+              yield* Effect.all([approve, approve], { concurrency: 2 });
+              const [approved] = (yield* readTeamChecklist(team)).items;
+              assert.lengthOf(approved!.capExtensions!, 1);
+              assert.isUndefined(approved!.capRequest!.continuationPending);
+              assert.isDefined(continuation);
+              assert.notEqual(continuation!.commandId, commandId);
+              assert.notEqual(continuation!.messageId, messageId);
+              const after = yield* records();
+              const delivered = after.messages.filter(
+                (message) =>
+                  message.createdBy === "agent" &&
+                  message.creationSource === "server" &&
+                  message.text === text,
+              );
+              assert.deepEqual(
+                delivered.map(({ id }) => id),
+                [continuation!.messageId],
+              );
+              assert.lengthOf(
+                after.runs.filter(
+                  ({ userMessageId, status }) =>
+                    userMessageId === continuation!.messageId && status === "queued",
+                ),
+                1,
+              );
+              const persisted = yield* receipts.getByCommandId(continuation!.commandId);
+              assert.equal(
+                persisted._tag === "Some" ? persisted.value.status : undefined,
+                "accepted",
+              );
+              assert.deepEqual(yield* receipts.getByCommandId(fixtureCommandId), receipt);
+              assert.deepEqual(
+                yield* orchestrator.getMessagesById(ownerThreadId, [messageId]),
+                original,
+              );
+              assert.equal(admissions, 1);
+              assert.isTrue((yield* orchestrator.dispatch(continuation!)).replayed);
               return;
             }
             if (fault === "promotion attempt") {
