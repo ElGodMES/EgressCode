@@ -10,6 +10,14 @@ function Send-Result($Value) {
 }
 
 $module = Join-Path $PSHOME 'Modules\Hyper-V\Hyper-V.psd1'
+if (-not [IO.File]::Exists($module)) {
+    # Current Windows client builds ship the module in a versioned subdirectory instead.
+    $moduleRoot = Join-Path $PSHOME 'Modules\Hyper-V'
+    $versioned = @(Get-ChildItem -LiteralPath $moduleRoot -Directory -ErrorAction SilentlyContinue |
+        Where-Object { [IO.File]::Exists((Join-Path $_.FullName 'Hyper-V.psd1')) } |
+        Sort-Object { [version] $_.Name } -Descending)
+    if ($versioned.Count -ne 0) { $module = Join-Path $versioned[0].FullName 'Hyper-V.psd1' }
+}
 if (-not [IO.File]::Exists($module) -or -not (Get-Service -Name vmms -ErrorAction SilentlyContinue)) {
     Send-Result @{ cleanup = $true; error = 'Hyper-V management module or VMMS service is not installed.' }
     return
