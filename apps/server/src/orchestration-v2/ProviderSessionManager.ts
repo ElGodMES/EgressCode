@@ -1,5 +1,6 @@
 import { AgentScope } from "@egresscode/shared/AgentScope";
 import * as KeyedLock from "@egresscode/shared/KeyedLock";
+import { effectiveAgentTeams } from "@egresscode/shared/agentTeamSend";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import {
   isOrchestrationV2WorkActive,
@@ -509,8 +510,20 @@ export const layerWithOptions = (
           return yield* Effect.gen(function* () {
             const settings = yield* serverSettings.value.getSettings;
             const thread = yield* projectionStore.getThread(threadId);
-            const assignments = thread.agentRoleAssignments ?? settings.agentRoleAssignments;
-            return assignments?.orchestrator !== undefined && Object.keys(assignments).length > 1;
+            const effective = resolveProjectSettings(settings, thread.projectId).settings;
+            const teams = effectiveAgentTeams({
+              agentTeams: thread.agentTeams,
+              agentRoles: thread.agentRoles,
+              agentRoleAssignments: thread.agentRoleAssignments,
+              fallbackTeams: effective.agentTeams,
+              fallbackRoles: effective.agentRoles,
+              fallbackAssignments: effective.agentRoleAssignments,
+            });
+            return teams.some(
+              (team) =>
+                team.assignments.orchestrator !== undefined &&
+                Object.keys(team.assignments).length > 1,
+            );
           }).pipe(
             Effect.catch((cause) =>
               Effect.logWarning("Could not resolve the agent-team roster.", {

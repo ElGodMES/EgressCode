@@ -1,11 +1,15 @@
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Exit from "effect/Exit";
 import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 
-import { makeAcpMcpOverAcpBridge } from "./mcpOverAcpBridge.ts";
+import {
+  MCP_BRIDGE_HEADERS_TIMEOUT_MS,
+  createLongTimeoutMcpFetch,
+  makeAcpMcpOverAcpBridge,
+} from "./mcpOverAcpBridge.ts";
 
 describe("AcpMcpOverAcpBridge", () => {
   it.effect("forwards authenticated MCP requests and closes the negotiated session", () =>
@@ -252,6 +256,50 @@ describe("AcpMcpOverAcpBridge", () => {
         })
         .pipe(Effect.flip);
       expect(failure.message).toContain("exceeds 8 MiB");
+    }),
+  );
+
+  it.effect("uses a 15-minute headersTimeout dispatcher when fetchImplementation is omitted", () =>
+    Effect.gen(function* () {
+      expect(MCP_BRIDGE_HEADERS_TIMEOUT_MS).toBe(15 * 60 * 1_000);
+      const seenDispatchers: Array<unknown> = [];
+      using _fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+        seenDispatchers.push((init as { readonly dispatcher?: unknown } | undefined)?.dispatcher);
+        if (init?.method === "DELETE") return new Response(null, { status: 204 });
+        const message = JSON.parse(String(init?.body ?? "{}")) as { id?: unknown; method?: string };
+        return Response.json(
+          {
+            jsonrpc: "2.0",
+            id: message.id,
+            result:
+              message.method === "initialize"
+                ? { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: {} }
+                : { tools: [] },
+          },
+          { headers: { "mcp-session-id": "session-over-acp" } },
+        );
+      });
+
+      const managed = createLongTimeoutMcpFetch();
+      try {
+        yield* Effect.promise(() => managed.fetchImplementation("http://127.0.0.1:1/mcp"));
+      } finally {
+        yield* Effect.promise(() => managed.close());
+      }
+
+      const bridge = yield* makeAcpMcpOverAcpBridge({
+        endpoint: "http://127.0.0.1:1/mcp",
+        authorization: "Bearer bridge-test",
+        allocateConnectionId: Effect.succeed("connection-1"),
+      });
+      const { connectionId } = yield* bridge.connect({ serverId: "eccode" });
+      yield* bridge.message({ connectionId, method: "initialize" });
+      yield* bridge.dispose;
+
+      expect(seenDispatchers.length).toBeGreaterThanOrEqual(3);
+      for (const dispatcher of seenDispatchers) {
+        expect(dispatcher).toBeDefined();
+      }
     }),
   );
 });

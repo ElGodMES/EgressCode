@@ -994,4 +994,106 @@ describe("sanitizeToolArguments", () => {
     expect(releaseById.args.path).toBeUndefined();
     expect(releaseById.coercions).not.toContain("root_inferred_from_abs_path");
   });
+
+  it("preserves nested git repositories inside a parent allowed root for ec_diff and ec_ws_recent", () => {
+    const parentContext: McpSanitizerRootContext = {
+      defaultRoot: "C:\\Github",
+      allowedRoots: ["C:\\Github"],
+      hasGitEntry: (candidatePath) => candidatePath.toLowerCase() === "c:\\github\\egresscode",
+      resolveNativeIdentity: (candidatePath) =>
+        candidatePath === "." ? "C:\\Github\\EgressCode" : undefined,
+      platform: "win32",
+    };
+
+    const nestedRootDiff = sanitizeToolArguments(
+      "ec_diff",
+      { root: "C:\\Github\\EgressCode" },
+      parentContext,
+    );
+    expect(nestedRootDiff).toEqual({
+      args: { root: "C:\\Github\\EgressCode" },
+      coercions: [],
+    });
+
+    const normalizedNestedRoot = sanitizeToolArguments(
+      "ec_diff",
+      { root: "c:/github/egresscode/", paths: ["src\\main.ts"] },
+      parentContext,
+    );
+    expect(normalizedNestedRoot).toEqual({
+      args: { root: "C:\\Github\\egresscode", paths: ["src/main.ts"] },
+      coercions: ["path_normalized", "root_casing_canonicalized"],
+    });
+
+    const nestedSubdir = sanitizeToolArguments(
+      "ec_diff",
+      { root: "C:\\Github\\EgressCode\\apps\\server", paths: ["src\\main.ts"] },
+      parentContext,
+    );
+    expect(nestedSubdir).toEqual({
+      args: { root: "C:\\Github\\EgressCode", paths: ["apps/server/src/main.ts"] },
+      coercions: ["path_normalized", "root_subpath_split"],
+    });
+
+    const nonGitSubdir = sanitizeToolArguments(
+      "ec_diff",
+      { root: "C:\\Github\\OtherDir" },
+      parentContext,
+    );
+    expect(nonGitSubdir).toEqual({
+      args: { root: "C:\\Github", paths: ["OtherDir"] },
+      coercions: ["root_subpath_split"],
+    });
+
+    const recentNested = sanitizeToolArguments(
+      "ec_ws_recent",
+      { root: "C:\\Github\\EgressCode", commits: 5 },
+      parentContext,
+    );
+    expect(recentNested).toEqual({
+      args: { root: "C:\\Github\\EgressCode", commits: 5 },
+      coercions: [],
+    });
+
+    const recentNestedSubdir = sanitizeToolArguments(
+      "ec_ws_recent",
+      { root: "C:\\Github\\EgressCode\\apps\\server", commits: 5 },
+      parentContext,
+    );
+    expect(recentNestedSubdir).toEqual({
+      args: { root: "C:\\Github\\EgressCode", commits: 5 },
+      coercions: ["root_subpath_split"],
+    });
+
+    const relativeNested = sanitizeToolArguments("ec_diff", { root: "." }, parentContext);
+    expect(relativeNested).toEqual({
+      args: { root: "C:\\Github\\EgressCode" },
+      coercions: ["root_alias_canonicalized"],
+    });
+
+    const confinedContext: McpSanitizerRootContext = {
+      defaultRoot: "C:\\Github\\EgressCode-wt",
+      allowedRoots: ["C:\\Github", "C:\\Github\\EgressCode-wt"],
+      worktreeConfinementRoot: "C:\\Github\\EgressCode-wt",
+      hasGitEntry: (candidatePath) => candidatePath.toLowerCase() === "c:\\github\\egresscode",
+      platform: "win32",
+    };
+
+    expect(
+      sanitizeToolArguments("ec_diff", { root: "C:\\Github\\EgressCode" }, confinedContext),
+    ).toEqual({
+      args: { root: "C:\\Github\\EgressCode" },
+      coercions: [],
+    });
+    expect(
+      sanitizeToolArguments(
+        "ec_ws_recent",
+        { root: "C:\\Github\\EgressCode", commits: 5 },
+        confinedContext,
+      ),
+    ).toEqual({
+      args: { root: "C:\\Github\\EgressCode", commits: 5 },
+      coercions: [],
+    });
+  });
 });

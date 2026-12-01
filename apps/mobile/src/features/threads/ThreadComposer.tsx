@@ -4,6 +4,7 @@ import {
   toTeamSendProviderEntry,
 } from "@egresscode/client-runtime/team-send-plan";
 import {
+  effectiveAgentTeams,
   resolveAgentTeamAssignments,
   resolveTeamSelectionsFromRoleAssignments,
 } from "@egresscode/shared/agentTeamSend";
@@ -321,25 +322,38 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
       ? null
       : { environmentId: props.environmentId, threadId: props.selectedThread.id },
   )?.projection;
-  const teamSlot = draftTeamSlot === undefined ? lastStartedTeamSlot(projection) : draftTeamSlot;
+  const previousTeamSlot = lastStartedTeamSlot(projection);
+  const teamSlot =
+    draftTeamSlot === undefined
+      ? props.isDraft === true
+        ? (previousTeamSlot ?? null)
+        : previousTeamSlot
+      : draftTeamSlot;
   const settings = props.serverConfig?.settings
     ? resolveProjectSettings(props.serverConfig.settings, props.selectedThread.projectId).settings
     : undefined;
   const roles = projection?.thread.agentRoles ?? settings?.agentRoles ?? [];
   const assignments = projection?.thread.agentRoleAssignments ?? settings?.agentRoleAssignments;
+  const teams = effectiveAgentTeams({
+    agentTeams: projection?.thread.agentTeams,
+    agentRoles: projection?.thread.agentRoles,
+    agentRoleAssignments: projection?.thread.agentRoleAssignments,
+    fallbackTeams: settings?.agentTeams ?? [],
+    fallbackRoles: settings?.agentRoles,
+    fallbackAssignments: settings?.agentRoleAssignments,
+  });
   const providerInstanceEntries = props.serverConfig?.providers.map(toTeamSendProviderEntry) ?? [];
-  const teamChoices = (["team1", "team2"] as const).map((slot) => {
-    const roster = resolveAgentTeamAssignments(slot, roles, assignments);
+  const teamChoices = teams.map((team) => {
+    const roster = resolveAgentTeamAssignments(team.id, roles, assignments, teams);
     const reason = agentTeamSendBlockReason({
       strictRoster: true,
       roleAssignments: roster,
       selections: resolveTeamSelectionsFromRoleAssignments(roster),
       providerInstanceEntries,
     });
-    const title = slot === "team1" ? gt("Team 1") : gt("Team 2");
     return {
-      id: slot,
-      title,
+      id: team.id,
+      title: team.label,
       ...(reason === null
         ? {}
         : {
@@ -351,7 +365,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   : gt("Assign an orchestrator and a teammate in Settings"),
             attributes: { disabled: true },
           }),
-      state: teamSlot === slot ? ("on" as const) : ("off" as const),
+      state: teamSlot === team.id ? ("on" as const) : ("off" as const),
     };
   });
   const queuedEdit = props.queuedEdit ?? null;
@@ -395,7 +409,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
       props.serverConfig,
       teamSlot == null
         ? currentModelSelection
-        : resolveAgentTeamAssignments(teamSlot, roles, assignments).orchestrator,
+        : resolveAgentTeamAssignments(teamSlot, roles, assignments, teams).orchestrator,
       props.selectedThread.projectId,
     );
   const selectedProviderStatus = (() => {
@@ -1092,7 +1106,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                         ...teamChoices,
                       ]}
                       onPressAction={({ nativeEvent: { event } }) => {
-                        if (event === "single" || event === "team1" || event === "team2") {
+                        if (event === "single" || teams.some((team) => team.id === event)) {
                           updateComposerDraftSettings(composerDraftKey, {
                             teamSlot: event === "single" ? null : event,
                           });

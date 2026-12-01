@@ -80,6 +80,7 @@ import {
   BotMessagePostRequest,
   BotMessagePostResult,
   BotProjectListResult,
+  BotTeamListResult,
   BotThreadCreateRequest,
   BotThreadCreateResult,
   BotThreadListResult,
@@ -140,6 +141,7 @@ export const EnvironmentRequestInvalidReason = Schema.Literals([
   "invalid_audio",
   "speech_unavailable",
   "speech_busy",
+  "team_unavailable",
 ]);
 export type EnvironmentRequestInvalidReason = typeof EnvironmentRequestInvalidReason.Type;
 
@@ -293,6 +295,7 @@ export class EnvironmentInternalError extends Schema.TaggedError<EnvironmentInte
 export const EnvironmentResourceNotFoundReason = Schema.Literals([
   "thread_not_found",
   "project_not_found",
+  "team_not_found",
 ]);
 export type EnvironmentResourceNotFoundReason = typeof EnvironmentResourceNotFoundReason.Type;
 
@@ -1137,6 +1140,12 @@ class EnvironmentBotAdminHttpApi extends HttpApiGroup.make("botAdmin")
   ) {}
 
 class EnvironmentBotHttpApi extends HttpApiGroup.make("bot")
+  .add(
+    HttpApiEndpoint.get("listTeams", "/bot/v1/teams", {
+      success: BotTeamListResult,
+      error: EnvironmentBotRouteErrors,
+    }),
+  )
   .add(
     HttpApiEndpoint.get("listProjects", "/bot/v1/projects", {
       success: BotProjectListResult,

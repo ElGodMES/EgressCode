@@ -36,6 +36,7 @@ import {
   type ProjectId,
   type ServerConfig,
 } from "@egresscode/contracts";
+import { effectiveAgentTeams } from "@egresscode/shared/agentTeamSend";
 import { buildTemporaryWorktreeBranchName } from "@egresscode/shared/git";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import * as Cause from "effect/Cause";
@@ -179,10 +180,19 @@ export function resolveOutboxTurnDispatchPlan(input: {
   const roleAssignments =
     threadProjection?.thread.agentRoleAssignments ?? resolvedProjectSettings?.agentRoleAssignments;
   const roles = threadProjection?.thread.agentRoles ?? resolvedProjectSettings?.agentRoles;
+  const teams = effectiveAgentTeams({
+    agentTeams: threadProjection?.thread.agentTeams,
+    agentRoles: threadProjection?.thread.agentRoles,
+    agentRoleAssignments: threadProjection?.thread.agentRoleAssignments,
+    fallbackTeams: resolvedProjectSettings?.agentTeams ?? [],
+    fallbackRoles: resolvedProjectSettings?.agentRoles,
+    fallbackAssignments: resolvedProjectSettings?.agentRoleAssignments,
+  });
   const isExistingTeam =
     threadProjection !== null &&
     (threadProjection.thread.agentRoles != null ||
       threadProjection.thread.agentRoleAssignments != null ||
+      threadProjection.thread.agentTeams != null ||
       isAgentTeamThread(threadProjection.messages));
   const adaptiveSettings = resolvedProjectSettings
     ? {
@@ -201,6 +211,7 @@ export function resolveOutboxTurnDispatchPlan(input: {
     isExistingTeam,
     multipleModelSelections: null,
     roleAssignments,
+    agentTeams: teams,
     roles,
     providerInstanceEntries,
     composerSelection,

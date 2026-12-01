@@ -113,7 +113,11 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
   const PermissionIcon = runtimeModeConfig[settings.defaultRuntimeMode].icon;
   const mixedWorkspace = useScopedSettingsMixed(["defaultThreadEnvMode"]);
   const rootsMixed = useScopedSettingsMixed(["additionalWorkspaceRoots"]);
-  const agentTeamMixed = useScopedSettingsMixed(["agentRoles", "agentRoleAssignments"]);
+  const agentTeamMixed = useScopedSettingsMixed([
+    "agentRoles",
+    "agentRoleAssignments",
+    "agentTeams",
+  ]);
   const rootsEdited = useRef(false);
   const mixedAutoPull = useScopedSettingsMixed(["defaultAutoPull"]);
   const mixedAgentCredits = useScopedSettingsMixed(["removeAgentCreditsOnMerge"]);

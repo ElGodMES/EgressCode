@@ -6036,6 +6036,37 @@ it.effect(
           ),
         );
 
+        // Genuine `Could not access` failure inside a real git repo is not misclassified as non-git.
+        yield* Effect.gen(function* () {
+          const couldNotAccessFail = yield* call("ec_diff", { baseRef: "deadbeef" });
+          expect(couldNotAccessFail).toMatchObject({ code: "orchestration_error" });
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              workspaceRoot,
+              vcsRun: (input) => {
+                if (input.args.includes("rev-parse")) {
+                  return Effect.succeed({
+                    exitCode: ChildProcessSpawner.ExitCode(0),
+                    stdout: "true\n",
+                    stderr: "",
+                    stdoutTruncated: false,
+                    stderrTruncated: false,
+                  });
+                }
+                return Effect.succeed({
+                  exitCode: ChildProcessSpawner.ExitCode(1),
+                  stdout: "",
+                  stderr: "error: Could not access 'deadbeef'",
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                });
+              },
+            }),
+          ),
+        );
+
         // Caller with no thread scope is denied.
         yield* Effect.gen(function* () {
           const denied = yield* call("ec_diff", {});
@@ -8254,4 +8285,122 @@ it.effect(
         );
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "ec_diff and ec_ws_recent support nested git repos and worktrees inside a non-git allowed root while rejecting escapes",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const vcs = yield* VcsProcess.VcsProcess;
+        const parentRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-nested-parent-" });
+        const outsideRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-nested-outside-" });
+        const nestedRepo = path.join(parentRoot, "nested-repo");
+        const nestedWorktree = path.join(parentRoot, "nested-worktree");
+        const symlinkedGitDir = path.join(parentRoot, "symlinked-git-repo");
+        const plainSubdir = path.join(parentRoot, "plain-subdir");
+        const escapeLink = path.join(parentRoot, "escape-link");
+        yield* fs.makeDirectory(path.join(nestedRepo, "src"), { recursive: true });
+        yield* fs.makeDirectory(path.join(outsideRoot, ".git"), { recursive: true });
+        yield* fs.makeDirectory(symlinkedGitDir, { recursive: true });
+        yield* fs.makeDirectory(plainSubdir, { recursive: true });
+        const createDirectoryLink = (target: string, linkPath: string) =>
+          Effect.promise(() =>
+            NodeFS.promises
+              .symlink(target, linkPath, "junction")
+              .catch(() => NodeFS.promises.symlink(target, linkPath, "dir")),
+          );
+        yield* createDirectoryLink(outsideRoot, escapeLink);
+        yield* createDirectoryLink(
+          path.join(outsideRoot, ".git"),
+          path.join(symlinkedGitDir, ".git"),
+        );
+
+        const runGit = (cwd: string, args: ReadonlyArray<string>) =>
+          vcs.run({
+            operation: "WorkspaceHandlers.diff.nestedGit",
+            command: "git",
+            args,
+            cwd,
+          });
+
+        yield* runGit(nestedRepo, ["init"]);
+        yield* runGit(nestedRepo, ["config", "user.email", "test@example.com"]);
+        yield* runGit(nestedRepo, ["config", "user.name", "Test User"]);
+        yield* fs.writeFileString(path.join(nestedRepo, "src", "a.ts"), "export const a = 1;\n");
+        yield* fs.writeFileString(path.join(nestedRepo, "src", "b.ts"), "export const b = 1;\n");
+        yield* runGit(nestedRepo, ["add", "src/a.ts", "src/b.ts"]);
+        yield* runGit(nestedRepo, ["commit", "-m", "initial"]);
+
+        yield* runGit(nestedRepo, ["worktree", "add", "-b", "wt-branch", nestedWorktree, "HEAD"]);
+        yield* runGit(nestedWorktree, ["config", "user.email", "test@example.com"]);
+        yield* runGit(nestedWorktree, ["config", "user.name", "Test User"]);
+
+        yield* fs.writeFileString(path.join(nestedRepo, "src", "a.ts"), "export const a = 2;\n");
+        yield* fs.writeFileString(
+          path.join(nestedWorktree, "src", "b.ts"),
+          "export const b = 3;\n",
+        );
+
+        yield* Effect.gen(function* () {
+          const workingDiff = expectText(yield* call("ec_diff", { root: nestedRepo }));
+          expect(workingDiff).toContain("src/a.ts");
+
+          const baseRefDiff = expectText(
+            yield* call("ec_diff", {
+              root: nestedRepo,
+              baseRef: "HEAD",
+              statOnly: true,
+              paths: ["src/a.ts"],
+            }),
+          );
+          expect(baseRefDiff).toContain("src/a.ts");
+
+          const recentRepo = expectText(yield* call("ec_ws_recent", { root: nestedRepo }));
+          expect(recentRepo).toContain("src/a.ts");
+
+          const wtDiff = expectText(yield* call("ec_diff", { root: nestedWorktree }));
+          expect(wtDiff).toContain("src/b.ts");
+
+          const recentWt = expectText(yield* call("ec_ws_recent", { root: nestedWorktree }));
+          expect(recentWt).toContain("src/b.ts");
+
+          const nonGitWithBaseRef = expectText(
+            yield* call("ec_diff", { root: parentRoot, baseRef: "HEAD" }),
+          );
+          expect(nonGitWithBaseRef).toBe("0 diff lines (not a git repository)");
+
+          const invalidNestedRef = yield* call("ec_diff", {
+            root: nestedRepo,
+            baseRef: "nonexistent-ref",
+          });
+          expect(invalidNestedRef).toMatchObject({ code: "invalid_request" });
+
+          const escapedDiff = yield* call("ec_diff", { root: escapeLink });
+          expect(escapedDiff).toMatchObject({ code: "invalid_request" });
+          const escapedRecent = yield* call("ec_ws_recent", { root: escapeLink });
+          expect(escapedRecent).toMatchObject({ code: "invalid_request" });
+
+          const symlinkedGitDiff = yield* call("ec_diff", { root: symlinkedGitDir });
+          expect(symlinkedGitDiff).toMatchObject({ code: "invalid_request" });
+          const symlinkedGitRecent = yield* call("ec_ws_recent", { root: symlinkedGitDir });
+          expect(symlinkedGitRecent).toMatchObject({ code: "invalid_request" });
+
+          const plainSubdirDiff = yield* call("ec_diff", { root: plainSubdir });
+          expect(plainSubdirDiff).toMatchObject({ code: "invalid_request" });
+          const plainSubdirRecent = yield* call("ec_ws_recent", { root: plainSubdir });
+          expect(plainSubdirRecent).toMatchObject({ code: "invalid_request" });
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              workspaceRoot: parentRoot,
+              vcsRun: (input) => vcs.run(input),
+            }),
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(VcsProcess.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
 );

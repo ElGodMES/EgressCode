@@ -17,6 +17,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import type * as EffectAcpSchema from "effect-acp/compat";
 import * as AcpErrors from "effect-acp/errors";
 
 import { collectUint8StreamText } from "@egresscode/provider-core/server/collectStreamText";
@@ -31,6 +32,7 @@ export const ANTIGRAVITY_AUTH_STDOUT_PREFIX =
 export const ANTIGRAVITY_AUTH_BROWSER_MARKER = "__EC_ANTIGRAVITY_AUTH_URL__";
 export const ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE =
   "Sign in to Antigravity in Settings before you continue.";
+export const ANTIGRAVITY_MCP_TOOL_TIMEOUT_SECONDS = 600;
 
 const maxAuthorizationUrlLength = 16_384;
 const maxBrowserHelperLineLength =
@@ -459,6 +461,178 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
   return profile;
 });
 
+function toStringRecord(entries: unknown): Record<string, string> | undefined {
+  if (!Array.isArray(entries) || entries.length === 0) return undefined;
+  const pairs: Array<[string, string]> = [];
+  for (const entry of entries) {
+    if (
+      typeof entry === "object" &&
+      entry !== null &&
+      "name" in entry &&
+      "value" in entry &&
+      typeof entry.name === "string" &&
+      typeof entry.value === "string"
+    ) {
+      pairs.push([entry.name, entry.value]);
+    }
+  }
+  return pairs.length > 0 ? Object.fromEntries(pairs) : undefined;
+}
+
+export function buildAntigravityMcpConfigJson(input: {
+  readonly mcpServers?: ReadonlyArray<EffectAcpSchema.McpServer> | undefined;
+  readonly httpMcpServers?: ReadonlyArray<EffectAcpSchema.McpServer> | undefined;
+  readonly timeoutSeconds?: number | undefined;
+}): string {
+  const timeoutSeconds = input.timeoutSeconds ?? ANTIGRAVITY_MCP_TOOL_TIMEOUT_SECONDS;
+  const mcpServers: Record<string, Record<string, unknown>> = {};
+  const addServer = (server: EffectAcpSchema.McpServer) => {
+    if (typeof server.name !== "string") return;
+    if ("command" in server && typeof server.command === "string") {
+      const env = "env" in server ? toStringRecord(server.env) : undefined;
+      const args =
+        "args" in server && Array.isArray(server.args)
+          ? server.args.filter((arg): arg is string => typeof arg === "string")
+          : [];
+      mcpServers[server.name] = {
+        command: server.command,
+        args,
+        ...(env === undefined ? {} : { env }),
+        timeoutSeconds,
+      };
+      return;
+    }
+    if ("url" in server && typeof server.url === "string") {
+      const headers = "headers" in server ? toStringRecord(server.headers) : undefined;
+      mcpServers[server.name] = {
+        url: server.url,
+        ...(headers === undefined ? {} : { headers }),
+        timeoutSeconds,
+      };
+    }
+  };
+  for (const server of input.mcpServers ?? []) {
+    addServer(server);
+  }
+  for (const server of input.httpMcpServers ?? []) {
+    addServer(server);
+  }
+  return JSON.stringify({ mcpServers }, null, 2);
+}
+
+export async function unlinkOrRemoveDirectoryLink(targetPath: string): Promise<void> {
+  try {
+    await NodeFSP.unlink(targetPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT") return;
+    if (code === "EPERM" || code === "EISDIR") {
+      try {
+        await NodeFSP.rmdir(targetPath);
+      } catch (rmdirError) {
+        if ((rmdirError as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
+          throw rmdirError;
+        }
+      }
+      return;
+    }
+    throw error;
+  }
+}
+
+export const prepareAntigravitySessionGeminiHome = Effect.fn("prepareAntigravitySessionGeminiHome")(
+  function* (input: {
+    readonly profile: AntigravityProfile;
+    readonly runtimeTempDirectory: string;
+    readonly mcpConfigJson: string;
+  }): Effect.fn.Return<
+    { readonly geminiHome: string; readonly cleanup: Effect.Effect<void> },
+    AcpErrors.AcpError | PlatformError.PlatformError,
+    FileSystem.FileSystem | Path.Path
+  > {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const geminiHome = path.join(input.runtimeTempDirectory, "gemini-home");
+    const configDir = path.join(geminiHome, "config");
+    const linkedPaths: Array<string> = [];
+    const unlinkAll = () =>
+      Effect.promise(async () => {
+        for (const linkedPath of linkedPaths) {
+          await unlinkOrRemoveDirectoryLink(linkedPath).catch(() => undefined);
+        }
+      });
+
+    yield* fs.makeDirectory(configDir, { recursive: true, mode: 0o700 });
+    const linkType = input.profile.platform === "win32" ? "junction" : "dir";
+
+    const mirrorEntries = async (sourceDir: string, destDir: string, excludedName: string) => {
+      let entries: Array<string>;
+      try {
+        entries = await NodeFSP.readdir(sourceDir);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return;
+        throw error;
+      }
+      for (const entry of entries) {
+        if (entry === excludedName) continue;
+        const sourcePath = path.join(sourceDir, entry);
+        const destPath = path.join(destDir, entry);
+        const lstat = await NodeFSP.lstat(sourcePath);
+        if (lstat.isSymbolicLink()) {
+          let targetStat;
+          try {
+            targetStat = await NodeFSP.stat(sourcePath);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") continue;
+            throw error;
+          }
+          if (targetStat.isDirectory()) {
+            const resolvedTarget = await NodeFSP.realpath(sourcePath);
+            await NodeFSP.symlink(resolvedTarget, destPath, linkType);
+            linkedPaths.push(destPath);
+          } else if (targetStat.isFile()) {
+            await NodeFSP.copyFile(sourcePath, destPath);
+          }
+        } else if (lstat.isDirectory()) {
+          await NodeFSP.symlink(sourcePath, destPath, linkType);
+          linkedPaths.push(destPath);
+        } else if (lstat.isFile()) {
+          await NodeFSP.copyFile(sourcePath, destPath);
+        }
+      }
+    };
+
+    yield* Effect.tryPromise({
+      try: async () => {
+        await mirrorEntries(input.profile.geminiHome, geminiHome, "config");
+        await mirrorEntries(
+          path.join(input.profile.geminiHome, "config"),
+          configDir,
+          "mcp_config.json",
+        );
+        await NodeFSP.writeFile(path.join(configDir, "mcp_config.json"), input.mcpConfigJson, {
+          encoding: "utf8",
+          ...(input.profile.platform === "win32" ? {} : { mode: 0o600 }),
+        });
+      },
+      catch: (cause) =>
+        new AcpErrors.AcpTransportError({
+          detail: "Could not prepare the Antigravity session MCP configuration.",
+          cause,
+        }),
+    }).pipe(Effect.onError(() => unlinkAll()));
+
+    const cleanup = Effect.promise(async () => {
+      for (const linkedPath of linkedPaths) {
+        await unlinkOrRemoveDirectoryLink(linkedPath).catch(() => undefined);
+      }
+      await NodeFSP.rm(geminiHome, { recursive: true, force: true }).catch(() => undefined);
+    });
+
+    return { geminiHome, cleanup };
+  },
+);
+
 export function buildAntigravityAcpSpawnInput(input: {
   readonly installation: {
     readonly executablePath: string;
@@ -469,7 +643,12 @@ export function buildAntigravityAcpSpawnInput(input: {
   readonly baseEnv?: NodeJS.ProcessEnv;
   readonly auth?: AntigravityAuthConfig;
   readonly runtimeTempDirectory?: string;
+  readonly geminiHomeOverride?: string | undefined;
 }): AcpSessionRuntime.AcpSpawnInput {
+  const effectiveProfile =
+    input.geminiHomeOverride === undefined
+      ? input.profile
+      : { ...input.profile, geminiHome: input.geminiHomeOverride };
   return {
     command: input.installation.executablePath,
     // The agy CLI has no harness sibling and serves ACP through its `acp` subcommand.
@@ -480,16 +659,16 @@ export function buildAntigravityAcpSpawnInput(input: {
         ? [
             "acp",
             "--gemini-dir",
-            input.profile.geminiHome,
+            effectiveProfile.geminiHome,
             "--app-data-dir",
             // The CLI joins this beneath gemini-dir, including when the value is absolute.
             "antigravity-acp",
           ]
-        : [...(input.profile.platform === "linux" ? ["--uid="] : []), "--alsologtostderr"],
+        : [...(effectiveProfile.platform === "linux" ? ["--uid="] : []), "--alsologtostderr"],
     cwd: input.cwd,
     env: {
       ...antigravityEnvironment(
-        input.profile,
+        effectiveProfile,
         input.baseEnv ?? process.env,
         input.auth ?? ANTIGRAVITY_PERSONAL_AUTH,
         input.runtimeTempDirectory,

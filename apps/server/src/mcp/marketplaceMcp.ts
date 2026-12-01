@@ -13,6 +13,7 @@ import {
   normalizeEnabledMcpMarketplaceIds,
   type McpMarketplaceResolvedCredentials,
 } from "@egresscode/shared/mcpMarketplace";
+import { resolveSelfInvocation, selfInvocationArgs } from "@egresscode/shared/nodeRuntime";
 import { isCommandAvailable, mergePathEntries, setWindowsPath } from "@egresscode/shared/shell";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -189,7 +190,6 @@ const makeMarketplaceMcp = Effect.gen(function* () {
       const { env: effectiveEnv, npxAvailable } = yield* provideFsPath(
         resolveMarketplaceEnv(input.env, platform),
       );
-      if (!npxAvailable) return [];
 
       const needsPostgres = enabledIds.includes("postgres");
       const postgres = needsPostgres
@@ -208,7 +208,7 @@ const makeMarketplaceMcp = Effect.gen(function* () {
         return true;
       });
 
-      return marketplaceStdioServers({
+      const servers = marketplaceStdioServers({
         enabledIds: resolvedEnabledIds,
         cwd: input.cwd,
         env: effectiveEnv,
@@ -216,6 +216,17 @@ const makeMarketplaceMcp = Effect.gen(function* () {
         npxAvailable,
         credentials,
       });
+      if (!servers.some((server) => server.id === "ponytail")) return servers;
+      const selfInvocation = yield* provideFsPath(resolveSelfInvocation());
+      return servers.map((server) =>
+        server.id === "ponytail"
+          ? {
+              ...server,
+              command: selfInvocation.command,
+              args: selfInvocationArgs(selfInvocation, ["__mcp-ponytail"]),
+            }
+          : server,
+      );
     }),
   });
 });
@@ -267,10 +278,11 @@ const makeMcpServersDiscovery = Effect.gen(function* () {
             ...(detail !== undefined ? { detail } : {}),
           };
         }
+        const runtimeAvailable = server.runtime === "embedded" || npxAvailable;
         return {
           id: server.id,
-          runtimeAvailable: npxAvailable,
-          configStatus: npxAvailable ? "ready" : "unavailable",
+          runtimeAvailable,
+          configStatus: runtimeAvailable ? "ready" : "unavailable",
           credentialSource: "none",
         };
       });

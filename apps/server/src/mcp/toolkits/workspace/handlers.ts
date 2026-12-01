@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - readdir with file types avoids an lstat per child
 import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 
 import {
   OrchestratorMcpFailure,
@@ -974,7 +975,16 @@ export const resolveWorkspaceRootsContext = Effect.fn(
   } satisfies WorkspaceRootsContext;
 });
 
-const matchAllowedRootFromContext = Effect.fn("WorkspaceHandlers.matchAllowedRootFromContext")(
+const hasGitEntrySync = (candidatePath: string): boolean => {
+  try {
+    const stat = NodeFS.lstatSync(NodePath.join(candidatePath, ".git"));
+    return stat.isDirectory() || stat.isFile();
+  } catch {
+    return false;
+  }
+};
+
+const validateWorkspaceRootInput = Effect.fn("WorkspaceHandlers.validateWorkspaceRootInput")(
   function* (context: WorkspaceRootsContext, root: string) {
     if (root.includes("\0")) {
       return yield* invalidRequest(`Workspace root '${root}' contains a NUL byte.`);
@@ -988,12 +998,31 @@ const matchAllowedRootFromContext = Effect.fn("WorkspaceHandlers.matchAllowedRoo
     const allowMsysDrive =
       path.sep === "\\" || context.allowedRoots.some((candidate) => isWindowsShapedRoot(candidate));
     const sanitized = sanitizePathInput(root, { allowMsysDrive });
-    if (sanitized.length === 0) return context.defaultRoot;
+    if (sanitized.length === 0) {
+      return { empty: true as const, sanitized: context.defaultRoot, allowMsysDrive };
+    }
     if (!isAbsolutePath(sanitized)) {
       return yield* invalidRequest(
         `Workspace root '${root}' must be an absolute path. Allowed roots: ${context.allowedRoots.join(", ")}.`,
       );
     }
+    return { empty: false as const, sanitized, allowMsysDrive };
+  },
+);
+
+const matchAllowedRootFromContext = Effect.fn("WorkspaceHandlers.matchAllowedRootFromContext")(
+  function* (
+    context: WorkspaceRootsContext,
+    root: string,
+    prevalidated?: {
+      readonly empty: boolean;
+      readonly sanitized: string;
+      readonly allowMsysDrive: boolean;
+    },
+  ) {
+    const validated = prevalidated ?? (yield* validateWorkspaceRootInput(context, root));
+    if (validated.empty) return context.defaultRoot;
+    const { sanitized, allowMsysDrive } = validated;
     const canonicalReal = yield* canonicalizeFilesystemPath(sanitized).pipe(
       Effect.mapError(() =>
         invalidRequest(
@@ -1022,6 +1051,33 @@ const matchAllowedRootFromContext = Effect.fn("WorkspaceHandlers.matchAllowedRoo
     return selected;
   },
 );
+
+const resolveGitWorkspaceRoot = Effect.fn("WorkspaceHandlers.resolveGitWorkspaceRoot")(function* (
+  root: string | undefined,
+) {
+  const context = yield* resolveWorkspaceRootsContext();
+  if (root === undefined || root.trim().length === 0) return context.defaultRoot;
+  const validated = yield* validateWorkspaceRootInput(context, root);
+  if (validated.empty) return context.defaultRoot;
+
+  const matchExit = yield* Effect.exit(matchAllowedRootFromContext(context, root, validated));
+  if (Exit.isSuccess(matchExit)) return matchExit.value;
+
+  const resolved = yield* resolvePathWithinAllowedRoots(context, root);
+  if (resolved === undefined) {
+    return yield* invalidRequest(
+      `Workspace root '${root}' is not allowed. Allowed roots: ${context.allowedRoots.join(", ")}.`,
+    );
+  }
+  const fileSystem = yield* FileSystem.FileSystem;
+  const stat = yield* fileSystem.stat(resolved).pipe(Effect.option);
+  if (Option.isNone(stat) || stat.value.type !== "Directory" || !hasGitEntrySync(resolved)) {
+    return yield* invalidRequest(
+      `Workspace root '${root}' is not allowed. Allowed roots: ${context.allowedRoots.join(", ")}.`,
+    );
+  }
+  return resolved;
+});
 
 export const resolveSelectedWorkspaceRoot = Effect.fn(
   "WorkspaceHandlers.resolveSelectedWorkspaceRoot",
@@ -1303,6 +1359,7 @@ export const resolveWorkspaceSanitizerContext = Effect.fn(
     allowedRoots: roots.allowedRoots,
     nativeIdentityByAllowedRoot: roots.nativeIdentityByAllowedRoot,
     resolveNativeIdentity,
+    hasGitEntry: hasGitEntrySync,
     worktreeConfinementRoot:
       options?.confineToWritable === true && roots.isWorktreeIsolated
         ? roots.defaultRoot
@@ -4380,7 +4437,7 @@ const handlers = {
   ec_ws_recent: McpToolAccess.readsAsCaller(
     (input: Tool.Parameters<typeof WorkspaceToolkit.tools.ec_ws_recent>) =>
       Effect.gen(function* () {
-        const root = yield* resolveSelectedWorkspaceRoot(input.root);
+        const root = yield* resolveGitWorkspaceRoot(input.root);
         return yield* gitLogRecent(root, input.commits ?? 20);
       }),
   ),
@@ -4394,7 +4451,7 @@ const handlers = {
         if (input.paths?.includes("")) {
           return yield* invalidRequest("Diff paths must not be empty.");
         }
-        const root = yield* resolveSelectedWorkspaceRoot(input.root);
+        const root = yield* resolveGitWorkspaceRoot(input.root);
         return yield* runWorkspaceDiff({
           rootAbsolute: root,
           paths: input.paths,

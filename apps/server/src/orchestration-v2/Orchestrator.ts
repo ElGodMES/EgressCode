@@ -91,6 +91,7 @@ import {
 } from "@egresscode/contracts";
 import * as KeyedLock from "@egresscode/shared/KeyedLock";
 import {
+  effectiveAgentTeams,
   formatAgentTeamLeadPrompt,
   resolveAgentTeamAssignments,
 } from "@egresscode/shared/agentTeamSend";
@@ -1883,10 +1884,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const settings = yield* serverSettings.getSettings.pipe(mapDispatchError(command));
     const effective = resolveProjectSettings(settings, thread.projectId, project).settings;
     const roles = thread.agentRoles ?? effective.agentRoles;
+    const teams = effectiveAgentTeams({
+      agentTeams: thread.agentTeams,
+      agentRoles: thread.agentRoles,
+      agentRoleAssignments: thread.agentRoleAssignments,
+      fallbackTeams: effective.agentTeams,
+      fallbackRoles: effective.agentRoles,
+      fallbackAssignments: effective.agentRoleAssignments,
+    });
     const assignments = resolveAgentTeamAssignments(
       slot,
       roles,
       thread.agentRoleAssignments ?? effective.agentRoleAssignments,
+      teams,
     );
     const catalog = {
       providers: providerRegistry === undefined ? [] : yield* providerRegistry.getProviders,
@@ -1897,7 +1907,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       managedPolicy,
     };
     const lead = steeringLead ?? assignments.orchestrator;
-    const team = slot === "team1" ? "Team 1" : "Team 2";
+    const team = teams.find((candidate) => candidate.id === slot)?.label ?? slot;
     const unavailable = (role: string) =>
       new OrchestratorDispatchError({
         commandId: command.commandId,
@@ -5447,6 +5457,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...(command.agentRoleAssignments === undefined
               ? {}
               : { agentRoleAssignments: command.agentRoleAssignments }),
+            ...(command.agentTeams === undefined ? {} : { agentTeams: command.agentTeams }),
             ...(command.linkedPullRequest === undefined
               ? {}
               : {

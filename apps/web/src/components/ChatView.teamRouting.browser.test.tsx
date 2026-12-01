@@ -125,6 +125,25 @@ it("fits the execution mode picker and sends draft launches and active follow-up
         },
         { id: "coder", label: "Coder", fallbackModelSelection: { instanceId, model: "gpt-5.4" } },
       ],
+      agentTeams: [
+        { id: "team1", label: "Team 1", assignments: {} },
+        {
+          id: "team2",
+          label: "Team 2",
+          assignments: {
+            orchestrator: { instanceId, model: "gpt-5.5" },
+            coder: { instanceId, model: "gpt-5.4" },
+          },
+        },
+        {
+          id: "cheap-models",
+          label: "Cheap models",
+          assignments: {
+            orchestrator: { instanceId, model: "gpt-5.4" },
+            coder: { instanceId, model: "gpt-5.5" },
+          },
+        },
+      ],
     },
   });
   __setClientSettingsForTests({
@@ -141,10 +160,9 @@ it("fits the execution mode picker and sends draft launches and active follow-up
   await router.load();
   await using screen = await render(<AppRoot router={router} />, { router: false });
   const mode = page.getByRole("combobox", { name: "Agent mode" });
+  await expect.element(mode).toHaveValue("single");
   const selectModels = async () => {
-    await userEvent.click(
-      screen.container.querySelector<HTMLElement>("[data-chat-provider-model-picker]")!,
-    );
+    screen.container.querySelector<HTMLElement>("[data-chat-provider-model-picker]")!.click();
     await page.getByRole("button", { name: "Select all", exact: true }).click();
     await userEvent.keyboard("{Escape}");
   };
@@ -171,13 +189,14 @@ it("fits the execution mode picker and sends draft launches and active follow-up
   };
   await sendToMultipleModels("team2");
   await sendToMultipleModels("single");
-  await mode.selectOptions("team2");
-  await send("third request");
+  await mode.selectOptions("cheap-models");
+  await expect.element(mode).toHaveValue("cheap-models");
+  await send("cheap team request");
   await vi.waitFor(() =>
     expect(threadLaunchRequests().slice(4)).toMatchObject([
       {
-        modelSelection: { instanceId, model: "gpt-5.5" },
-        initialMessage: { teamSlot: "team2" },
+        modelSelection: { instanceId, model: "gpt-5.4" },
+        initialMessage: { teamSlot: "cheap-models" },
       },
     ]),
   );

@@ -25,14 +25,21 @@ import * as ServerSettings from "../../serverSettings.ts";
 import * as AntigravityInstallation from "../AntigravityInstallation.ts";
 import {
   ANTIGRAVITY_AUTH_STDOUT_PREFIX,
+  buildAntigravityMcpConfigJson,
   resolveAntigravityInstanceDirectories,
 } from "../antigravityAuthSupport.ts";
+import type * as AcpSessionRuntime from "@egresscode/provider-acp/server/AcpSessionRuntime";
 import * as ProviderEventLoggers from "@egresscode/provider-core/server/ProviderEventLoggers";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
 import * as ModelManifest from "../ModelManifest.ts";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
-import { AntigravityDriver } from "./AntigravityDriver.ts";
+import {
+  AntigravityDriver,
+  resolveAntigravitySessionMcpConfig,
+  sanitizeAntigravityActivationOptions,
+  wrapAntigravityActivationRuntime,
+} from "./AntigravityDriver.ts";
 import * as ProviderHostLive from "../ProviderHostLive.ts";
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 
@@ -663,5 +670,479 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         expect(yield* fs.exists(directories.runtimeTemp)).toBe(false);
         expect(yield* fs.exists(legacyRoot)).toBe(false);
       }),
+  );
+
+  it.effect(
+    "configures per-session gemini-home with 600s mcp_config.json and empty ACP mcpServers for agy CLI",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const nodePath = yield* HostProcess.ExecutablePath;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-agy-mcp-timeout-" });
+        const instanceId = ProviderInstanceId.make(path.basename(root));
+        const mockAgentPath = yield* path.fromFileUrl(
+          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+        );
+        const requestLog = path.join(root, "requests.jsonl");
+        let observedGeminiDir: string | undefined;
+        let observedMcpConfig: unknown;
+        let observedArgs: ReadonlyArray<string> | undefined;
+
+        const installationLayer = Layer.mock(AntigravityInstallation.AntigravityInstallation)({
+          managedDirectory: root,
+          resolve: () =>
+            Effect.succeed({
+              executablePath: path.join(root, "agy.exe"),
+              harnessPath: null,
+              source: "managed",
+              version: "1.5.1",
+              managedVersionDirectory: root,
+            }),
+          acquire: () =>
+            Effect.succeed({
+              executablePath: path.join(root, "agy.exe"),
+              harnessPath: null,
+              source: "managed",
+              version: "1.5.1",
+              managedVersionDirectory: root,
+            }),
+        });
+
+        const interceptSpawner = ChildProcessSpawner.make((command) =>
+          Effect.gen(function* () {
+            if (command._tag !== "StandardCommand") {
+              return yield* Effect.die("Unexpected pipeline.");
+            }
+            if (command.args[0] === "acp") {
+              observedArgs = command.args.map(String);
+              const envEntries = Object.fromEntries(
+                Object.entries(command.options.env ?? {}).map(([k, v]) => [
+                  k,
+                  Redacted.isRedacted(v) ? Redacted.value(v) : v,
+                ]),
+              );
+              observedGeminiDir = envEntries.GEMINI_HOME;
+              if (observedGeminiDir) {
+                const configText = yield* fs.readFileString(
+                  path.join(observedGeminiDir, "config", "mcp_config.json"),
+                );
+                observedMcpConfig = JSON.parse(configText);
+              }
+              return yield* spawner.spawn({
+                ...command,
+                command: nodePath,
+                args: [mockAgentPath],
+                options: {
+                  ...command.options,
+                  env: {
+                    ...envEntries,
+                    EC_ACP_ANTIGRAVITY: "1",
+                    EC_ACP_REQUEST_LOG_PATH: requestLog,
+                  },
+                },
+              });
+            }
+            return yield* spawner.spawn(command);
+          }),
+        );
+
+        const instance = yield* AntigravityDriver.create({
+          instanceId,
+          displayName: "CLI timeout test",
+          enabled: true,
+          config: AntigravityDriver.defaultConfig(),
+          environment: [],
+        }).pipe(
+          Effect.provide(installationLayer),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, interceptSpawner),
+        );
+
+        const threadId = ThreadId.make("thread-agy-mcp-timeout");
+        const endpoint = "http://127.0.0.1:43127/mcp";
+        yield* (yield* McpProviderSessions.McpProviderSessions).set({
+          environmentId: EnvironmentId.make("env-agy-mcp-timeout"),
+          threadId,
+          providerSessionId: "mcp-session-agy-mcp-timeout",
+          providerInstanceId: instance.instanceId,
+          endpoint,
+          authorizationHeader: "Bearer agy-timeout-token",
+          browserToolsAvailable: false,
+        });
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "ec-agy-ws-" });
+            const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              cwd: workspace,
+            });
+            const modelSelection = {
+              instanceId: instance.instanceId,
+              model: ANTIGRAVITY_DEFAULT_MODEL,
+            };
+            const session = yield* instance.orchestrationAdapter.openSession({
+              threadId,
+              providerSessionId: ProviderSessionId.make("provider-session-agy-timeout"),
+              modelSelection,
+              runtimePolicy,
+            });
+            yield* session.ensureThread({
+              threadId,
+              modelSelection,
+              runtimePolicy,
+            });
+          }),
+        );
+
+        expect(observedGeminiDir).toBeDefined();
+        expect(observedArgs).toEqual([
+          "acp",
+          "--gemini-dir",
+          observedGeminiDir,
+          "--app-data-dir",
+          "antigravity-acp",
+        ]);
+        expect(observedMcpConfig).toEqual({
+          mcpServers: {
+            eccode: {
+              url: endpoint,
+              headers: { Authorization: "Bearer agy-timeout-token" },
+              timeoutSeconds: 600,
+            },
+          },
+        });
+        expect(yield* fs.exists(observedGeminiDir!)).toBe(false);
+
+        const logText = yield* fs.readFileString(requestLog);
+        const requests = yield* Effect.forEach(logText.split(/\r?\n/u).filter(Boolean), (line) =>
+          decodeRequest(line),
+        );
+        const newSessionRequest = requests.find((req) => req.method === "session/new");
+        expect(newSessionRequest?.params?.mcpServers).toEqual([]);
+      }),
+  );
+
+  it.effect(
+    "sanitizes matching loadSession/resumeSession/forkSession activations and passes mismatches through",
+    () =>
+      Effect.gen(function* () {
+        const initialStdioServer = {
+          name: "eccode",
+          command: "node",
+          args: ["mcp-bridge.mjs"],
+          env: [],
+        };
+        const initialHttpServer = {
+          type: "http" as const,
+          name: "eccode",
+          url: "http://127.0.0.1:43127/mcp",
+          headers: [{ name: "Authorization", value: "Bearer agy-timeout-token" }],
+        };
+        const initialAcpServer = {
+          type: "acp" as const,
+          name: "eccode",
+          serverId: "eccode",
+        };
+        const initialMcpConfigJson = buildAntigravityMcpConfigJson({
+          mcpServers: [initialStdioServer],
+          httpMcpServers: [initialHttpServer],
+        });
+
+        const matchingOptions = {
+          mcpServers: [initialStdioServer],
+          httpMcpServers: [initialHttpServer],
+          acpMcpServers: [initialAcpServer],
+        };
+        const matchingWithoutAcpOptions = {
+          mcpServers: [initialStdioServer],
+          httpMcpServers: [initialHttpServer],
+          acpMcpServers: [],
+        };
+        const differentTokenOptions = {
+          mcpServers: [initialStdioServer],
+          httpMcpServers: [
+            {
+              ...initialHttpServer,
+              headers: [{ name: "Authorization", value: "Bearer rotated-token" }],
+            },
+          ],
+          acpMcpServers: [initialAcpServer],
+        };
+        const extraServerOptions = {
+          mcpServers: [initialStdioServer],
+          httpMcpServers: [
+            initialHttpServer,
+            {
+              type: "http" as const,
+              name: "extra",
+              url: "http://127.0.0.1:43128/mcp",
+              headers: [],
+            },
+          ],
+          acpMcpServers: [initialAcpServer],
+        };
+        const extraAcpServerOptions = {
+          mcpServers: [initialStdioServer],
+          httpMcpServers: [initialHttpServer],
+          acpMcpServers: [
+            initialAcpServer,
+            {
+              type: "acp" as const,
+              name: "eccode-acp",
+              serverId: "eccode-acp",
+            },
+          ],
+        };
+        const changedAcpServerOptions = {
+          mcpServers: [initialStdioServer],
+          httpMcpServers: [initialHttpServer],
+          acpMcpServers: [
+            {
+              type: "acp" as const,
+              name: "eccode",
+              serverId: "eccode-v2",
+            },
+          ],
+        };
+
+        expect(resolveAntigravitySessionMcpConfig(matchingOptions)).toEqual({
+          initialMcpConfigJson,
+          initialAcpMcpServers: [initialAcpServer],
+        });
+        expect(resolveAntigravitySessionMcpConfig(extraAcpServerOptions)).toBeUndefined();
+
+        expect(
+          sanitizeAntigravityActivationOptions({
+            usesSessionGeminiHome: false,
+            initialMcpConfigJson,
+            initialAcpMcpServers: [initialAcpServer],
+            activationOptions: matchingOptions,
+          }),
+        ).toBe(matchingOptions);
+
+        const seenCalls: Array<{
+          readonly method: "loadSession" | "resumeSession" | "forkSession";
+          readonly sessionId: string;
+          readonly activationOptions: unknown;
+          readonly meta?: unknown;
+        }> = [];
+        const wrapped = wrapAntigravityActivationRuntime({
+          usesSessionGeminiHome: true,
+          initialMcpConfigJson,
+          initialAcpMcpServers: [initialAcpServer],
+          runtime: {
+            loadSession: (sessionId, activationOptions) =>
+              Effect.sync(() => {
+                seenCalls.push({ method: "loadSession", sessionId, activationOptions });
+              }) as unknown as ReturnType<
+                AcpSessionRuntime.AcpSessionRuntime["Service"]["loadSession"]
+              >,
+            resumeSession: (sessionId, activationOptions) =>
+              Effect.sync(() => {
+                seenCalls.push({ method: "resumeSession", sessionId, activationOptions });
+              }) as unknown as ReturnType<
+                AcpSessionRuntime.AcpSessionRuntime["Service"]["resumeSession"]
+              >,
+            forkSession: (sessionId, activationOptions, meta) =>
+              Effect.sync(() => {
+                seenCalls.push({ method: "forkSession", sessionId, activationOptions, meta });
+              }) as unknown as ReturnType<
+                AcpSessionRuntime.AcpSessionRuntime["Service"]["forkSession"]
+              >,
+          },
+        });
+
+        for (const [sessionId, activationOptions] of [
+          ["s-match", matchingOptions],
+          ["s-match-no-acp", matchingWithoutAcpOptions],
+          ["s-token", differentTokenOptions],
+          ["s-extra", extraServerOptions],
+          ["s-extra-acp", extraAcpServerOptions],
+          ["s-changed-acp", changedAcpServerOptions],
+        ] as const) {
+          yield* wrapped.loadSession(sessionId, activationOptions);
+          yield* wrapped.resumeSession(sessionId, activationOptions);
+          yield* wrapped.forkSession(sessionId, activationOptions, undefined);
+        }
+
+        expect(seenCalls).toHaveLength(18);
+        for (const call of seenCalls) {
+          if (call.sessionId === "s-match" || call.sessionId === "s-match-no-acp") {
+            expect(call.activationOptions).toEqual({
+              mcpServers: [],
+              httpMcpServers: [],
+              acpMcpServers: [],
+            });
+          } else if (call.sessionId === "s-token") {
+            expect(call.activationOptions).toBe(differentTokenOptions);
+          } else if (call.sessionId === "s-extra") {
+            expect(call.activationOptions).toBe(extraServerOptions);
+          } else if (call.sessionId === "s-extra-acp") {
+            expect(call.activationOptions).toBe(extraAcpServerOptions);
+          } else {
+            expect(call.activationOptions).toBe(changedAcpServerOptions);
+          }
+        }
+      }),
+  );
+
+  it.effect("skips per-session gemini-home for harness and disposable runtimes", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const nodePath = yield* HostProcess.ExecutablePath;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-agy-no-session-home-" });
+      const mockAgentPath = yield* path.fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      const observedSpawns: Array<{
+        readonly args: ReadonlyArray<string>;
+        readonly geminiHome: string | undefined;
+      }> = [];
+
+      const makeSpawner = () =>
+        ChildProcessSpawner.make((command) =>
+          Effect.gen(function* () {
+            if (command._tag !== "StandardCommand") {
+              return yield* Effect.die("Unexpected pipeline.");
+            }
+            if (command.args[0] === "-e") {
+              return yield* spawner.spawn(command);
+            }
+            const envEntries = Object.fromEntries(
+              Object.entries(command.options.env ?? {}).map(([k, v]) => [
+                k,
+                Redacted.isRedacted(v) ? Redacted.value(v) : v,
+              ]),
+            );
+            observedSpawns.push({
+              args: command.args.map(String),
+              geminiHome: envEntries.GEMINI_HOME,
+            });
+            return yield* spawner.spawn({
+              ...command,
+              command: nodePath,
+              args: [mockAgentPath],
+              options: {
+                ...command.options,
+                env: {
+                  ...envEntries,
+                  EC_ACP_ANTIGRAVITY: "1",
+                },
+              },
+            });
+          }),
+        );
+
+      const harnessRoot = path.join(root, "harness-instance");
+      const harnessInstallation = Layer.mock(AntigravityInstallation.AntigravityInstallation)({
+        managedDirectory: harnessRoot,
+        resolve: () =>
+          Effect.succeed({
+            executablePath: nodePath,
+            harnessPath: path.join(harnessRoot, "harness.mjs"),
+            source: "managed",
+            version: "1.5.1",
+            managedVersionDirectory: harnessRoot,
+          }),
+        acquire: () =>
+          Effect.succeed({
+            executablePath: nodePath,
+            harnessPath: path.join(harnessRoot, "harness.mjs"),
+            source: "managed",
+            version: "1.5.1",
+            managedVersionDirectory: harnessRoot,
+          }),
+      });
+      const harnessDriver = yield* AntigravityDriver.create({
+        instanceId: ProviderInstanceId.make("harness-instance"),
+        displayName: "Harness guard test",
+        enabled: true,
+        config: AntigravityDriver.defaultConfig(),
+        environment: [],
+      }).pipe(
+        Effect.provide(harnessInstallation),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, makeSpawner()),
+      );
+      const harnessThreadId = ThreadId.make("thread-agy-harness-guard");
+      yield* (yield* McpProviderSessions.McpProviderSessions).set({
+        environmentId: EnvironmentId.make("env-agy-harness-guard"),
+        threadId: harnessThreadId,
+        providerSessionId: "mcp-session-agy-harness-guard",
+        providerInstanceId: harnessDriver.instanceId,
+        endpoint: "http://127.0.0.1:43129/mcp",
+        authorizationHeader: "Bearer harness-token",
+        browserToolsAvailable: false,
+      });
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "ec-agy-harness-ws-" });
+          const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: workspace,
+          });
+          const modelSelection = {
+            instanceId: harnessDriver.instanceId,
+            model: ANTIGRAVITY_DEFAULT_MODEL,
+          };
+          const session = yield* harnessDriver.orchestrationAdapter.openSession({
+            threadId: harnessThreadId,
+            providerSessionId: ProviderSessionId.make("provider-session-agy-harness"),
+            modelSelection,
+            runtimePolicy,
+          });
+          yield* session.ensureThread({
+            threadId: harnessThreadId,
+            modelSelection,
+            runtimePolicy,
+          });
+        }),
+      );
+
+      const disposableRoot = path.join(root, "disposable-instance");
+      const cliInstallation = Layer.mock(AntigravityInstallation.AntigravityInstallation)({
+        managedDirectory: disposableRoot,
+        resolve: () =>
+          Effect.succeed({
+            executablePath: path.join(disposableRoot, "agy.exe"),
+            harnessPath: null,
+            source: "managed",
+            version: "1.5.1",
+            managedVersionDirectory: disposableRoot,
+          }),
+        acquire: () =>
+          Effect.succeed({
+            executablePath: path.join(disposableRoot, "agy.exe"),
+            harnessPath: null,
+            source: "managed",
+            version: "1.5.1",
+            managedVersionDirectory: disposableRoot,
+          }),
+      });
+      const cliDriver = yield* AntigravityDriver.create({
+        instanceId: ProviderInstanceId.make("disposable-instance"),
+        displayName: "Disposable guard test",
+        enabled: true,
+        config: AntigravityDriver.defaultConfig(),
+        environment: [],
+      }).pipe(
+        Effect.provide(cliInstallation),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, makeSpawner()),
+      );
+      expect(cliDriver.refreshModels).toBeDefined();
+      yield* cliDriver.refreshModels!();
+
+      expect(observedSpawns).toHaveLength(2);
+      const [harnessSpawn, disposableSpawn] = observedSpawns;
+      expect(harnessSpawn?.args).not.toContain("--gemini-dir");
+      expect(path.basename(harnessSpawn?.geminiHome ?? "")).not.toBe("gemini-home");
+      expect(disposableSpawn?.args).toContain("--gemini-dir");
+      expect(path.basename(disposableSpawn?.geminiHome ?? "")).not.toBe("gemini-home");
+    }),
   );
 });

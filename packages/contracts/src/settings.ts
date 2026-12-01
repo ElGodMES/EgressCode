@@ -1178,7 +1178,7 @@ export const WorktreeCleanup = Schema.NullOr(
 );
 export type WorktreeCleanup = typeof WorktreeCleanup.Type;
 
-export const AgentTeamSlot = Schema.Literals(["team1", "team2"]);
+export const AgentTeamSlot = TrimmedNonEmptyString.check(Schema.isMaxLength(64));
 export type AgentTeamSlot = typeof AgentTeamSlot.Type;
 
 /** A named agent-team role; `prompt` is prepended to that role's fan-out message. */
@@ -1446,6 +1446,48 @@ export const AgentRolesSetting = AgentRolesWire.pipe(
 /** roleId -> which provider/model plays it. Absent roles are not assigned. */
 export const AgentRoleAssignments = Schema.Record(Schema.String, ModelSelection);
 export type AgentRoleAssignments = typeof AgentRoleAssignments.Type;
+
+/** A named roster over the shared agent-role list. */
+export const AgentTeam = Schema.Struct({
+  id: AgentTeamSlot,
+  label: TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
+  assignments: AgentRoleAssignments.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+});
+export type AgentTeam = typeof AgentTeam.Type;
+
+function normalizeAgentTeams(teams: ReadonlyArray<AgentTeam>): ReadonlyArray<AgentTeam> {
+  const seen = new Set<string>();
+  return teams.filter((team) => {
+    if (seen.has(team.id)) return false;
+    seen.add(team.id);
+    return true;
+  });
+}
+
+const AgentTeamsWire = Schema.Array(AgentTeam);
+
+export const AgentTeamsSetting = AgentTeamsWire.pipe(
+  Schema.decodeTo(
+    Schema.toType(AgentTeamsWire),
+    SchemaTransformation.transform<ReadonlyArray<AgentTeam>, ReadonlyArray<AgentTeam>>({
+      decode: (teams) => normalizeAgentTeams(teams),
+      encode: (teams) => teams,
+    }),
+  ),
+);
+
+export const DEFAULT_AGENT_TEAMS: ReadonlyArray<AgentTeam> = [
+  { id: "team1", label: "Team 1", assignments: {} },
+  { id: "team2", label: "Team 2", assignments: {} },
+];
+
+export function legacyTeam2Assignments(roles: ReadonlyArray<AgentRole>): AgentRoleAssignments {
+  const assignments: Record<string, ModelSelection> = Object.create(null);
+  for (const role of roles) {
+    if (role.fallbackModelSelection) assignments[role.id] = role.fallbackModelSelection;
+  }
+  return assignments;
+}
 
 export const SubagentTokenBudgetRoleKey = Schema.Literals([
   "inspector",
@@ -1761,6 +1803,9 @@ export const ServerSettings = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_AGENT_ROLES)),
   ),
   agentRoleAssignments: AgentRoleAssignments.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+  agentTeams: AgentTeamsSetting.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_AGENT_TEAMS)),
+  ),
 
   projectSettingsOverrides: Schema.Record(
     ProjectId,
@@ -2225,6 +2270,7 @@ export const ServerSettingsPatch = Schema.Struct({
   additionalWorkspaceRoots: Schema.optionalKey(Schema.Array(WorkspaceRootInput)),
   agentRoles: Schema.optionalKey(AgentRolesSetting),
   agentRoleAssignments: Schema.optionalKey(AgentRoleAssignments),
+  agentTeams: Schema.optionalKey(AgentTeamsSetting),
   fallbackModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   /** Replaces each project's override set; null removes it. Omitted providerInstances retains its stored value. */
   projectSettingsOverrides: Schema.optionalKey(

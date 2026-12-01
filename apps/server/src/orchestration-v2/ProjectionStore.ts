@@ -216,6 +216,7 @@ export type ProjectionLimitRecoveryCandidate = Pick<
   readonly delegatedTaskId?: OrchestrationV2Run["delegatedTaskId"];
   readonly agentRoles?: OrchestrationV2AppThread["agentRoles"];
   readonly agentRoleAssignments?: OrchestrationV2AppThread["agentRoleAssignments"];
+  readonly agentTeams?: OrchestrationV2AppThread["agentTeams"];
   readonly parentThreadId?: ThreadId | null;
   readonly title?: string;
 };
@@ -5107,6 +5108,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 : undefined),
             agentRoles: thread.agentRoles ?? null,
             agentRoleAssignments: thread.agentRoleAssignments ?? null,
+            agentTeams: thread.agentTeams ?? null,
             parentThreadId: thread.lineage?.parentThreadId ?? null,
             title: thread.title,
             status: "failed",

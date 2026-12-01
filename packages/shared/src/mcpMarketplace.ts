@@ -1,17 +1,21 @@
 import type { McpMarketplaceServerId } from "@egresscode/contracts";
 
+export type McpMarketplaceServerRuntime = "npx" | "embedded";
+
 export interface McpMarketplaceServer {
   readonly id: McpMarketplaceServerId;
   readonly name: string;
   readonly description: string;
   readonly command: string;
   readonly args: readonly string[];
+  readonly runtime: McpMarketplaceServerRuntime;
 }
 
 export interface MarketplaceStdioServer {
   readonly id: McpMarketplaceServerId;
   readonly command: string;
   readonly args: readonly string[];
+  readonly runtime: McpMarketplaceServerRuntime;
   readonly env?: Readonly<Record<string, string>>;
 }
 
@@ -42,6 +46,7 @@ export const MCP_MARKETPLACE_SERVERS: readonly McpMarketplaceServer[] = [
     description: "Read and write files in the thread folder.",
     command: "npx",
     args: ["-y", "@modelcontextprotocol/server-filesystem"],
+    runtime: "npx",
   },
   {
     id: "memory",
@@ -49,6 +54,7 @@ export const MCP_MARKETPLACE_SERVERS: readonly McpMarketplaceServer[] = [
     description: "A knowledge graph the agent can keep across turns.",
     command: "npx",
     args: ["-y", "@modelcontextprotocol/server-memory"],
+    runtime: "npx",
   },
   {
     id: "postgres",
@@ -57,6 +63,40 @@ export const MCP_MARKETPLACE_SERVERS: readonly McpMarketplaceServer[] = [
       "Read-only Postgres query access via @bytebase/dbhub. Uses DATABASE_URL as the connection string.",
     command: "npx",
     args: ["-y", "@bytebase/dbhub", "--transport", "stdio", "--readonly"],
+    runtime: "npx",
+  },
+  {
+    id: "ponytail",
+    name: "Ponytail",
+    description: "Embedded lazy senior dev instructions as a prompt and read-only tool.",
+    command: "ec",
+    args: ["__mcp-ponytail"],
+    runtime: "embedded",
+  },
+  {
+    id: "superpowers",
+    name: "Superpowers",
+    description: "Disciplined engineering skills and workflows through Superpowers MCP.",
+    command: "npx",
+    args: ["-y", "superpowers-mcp@6.5.1"],
+    runtime: "npx",
+  },
+  {
+    id: "playwright",
+    name: "Playwright",
+    description: "Browser automation through accessibility snapshots with Playwright MCP.",
+    command: "npx",
+    args: ["-y", "@playwright/mcp@0.0.86"],
+    runtime: "npx",
+  },
+  {
+    id: "deepwiki",
+    name: "DeepWiki",
+    description:
+      "Ask questions and read documentation for public repositories indexed on DeepWiki.",
+    command: "npx",
+    args: ["-y", "mcp-remote@0.17.2", "https://mcp.deepwiki.com/mcp"],
+    runtime: "npx",
   },
 ];
 
@@ -204,9 +244,9 @@ function buildSpawnEnv(
 }
 
 /**
- * Stdio servers a turn should start. Unknown ids are ignored. Returns `[]` when `npxAvailable` is
- * false, skips `filesystem` without a directory, and skips `postgres` when no credential is
- * available from settings or environment.
+ * Stdio servers a turn should start. Unknown ids are ignored. When `npxAvailable` is false,
+ * npx-backed entries are skipped while embedded entries remain available. Also skips `filesystem`
+ * without a directory and `postgres` without a credential from settings or environment.
  */
 export function marketplaceStdioServers(input: {
   readonly enabledIds: readonly string[];
@@ -216,7 +256,6 @@ export function marketplaceStdioServers(input: {
   readonly npxAvailable?: boolean | undefined;
   readonly credentials?: McpMarketplaceResolvedCredentials | undefined;
 }): readonly MarketplaceStdioServer[] {
-  if (input.npxAvailable === false) return [];
   // Pure/browser-safe default; Effect callers inject `yield* HostProcess.Platform`.
   const platform: NodeJS.Platform = input.platform ?? "linux";
   const env: MarketplaceEnv = input.env ?? {};
@@ -225,6 +264,7 @@ export function marketplaceStdioServers(input: {
   for (const id of normalizeEnabledMcpMarketplaceIds(input.enabledIds)) {
     const server = MCP_MARKETPLACE_SERVER_BY_ID.get(id);
     if (server === undefined) continue;
+    if (server.runtime === "npx" && input.npxAvailable === false) continue;
     const command = resolveMarketplaceCommand(server.command, platform);
     if (id === "filesystem") {
       if (directory.length === 0) continue;
@@ -232,6 +272,7 @@ export function marketplaceStdioServers(input: {
         id,
         command,
         args: [...server.args, directory],
+        runtime: server.runtime,
       });
       continue;
     }
@@ -242,11 +283,26 @@ export function marketplaceStdioServers(input: {
         id,
         command,
         args: [...server.args],
+        runtime: server.runtime,
         env: buildSpawnEnv(env, platform, { DSN: url, DATABASE_URL: url }),
       });
       continue;
     }
-    servers.push({ id, command, args: [...server.args] });
+    if (id === "ponytail") {
+      const defaultMode = readTrimmedEnv(env, "PONYTAIL_DEFAULT_MODE", platform);
+      servers.push({
+        id,
+        command,
+        args: [...server.args],
+        runtime: server.runtime,
+        env: buildSpawnEnv(env, platform, {
+          ELECTRON_RUN_AS_NODE: "1",
+          ...(defaultMode === undefined ? {} : { PONYTAIL_DEFAULT_MODE: defaultMode }),
+        }),
+      });
+      continue;
+    }
+    servers.push({ id, command, args: [...server.args], runtime: server.runtime });
   }
   return servers;
 }
@@ -260,13 +316,21 @@ function serverCommandForHelper(
     : server.command;
 }
 
+function availableForHelper(
+  servers: readonly MarketplaceStdioServer[],
+  options: MarketplaceHelperOptions | undefined,
+): readonly MarketplaceStdioServer[] {
+  return options?.npxAvailable === false
+    ? servers.filter((server) => server.runtime === "embedded")
+    : servers;
+}
+
 export function claudeMarketplaceMcpServers(
   servers: readonly MarketplaceStdioServer[],
   options?: MarketplaceHelperOptions,
 ) {
-  if (options?.npxAvailable === false) return {};
   return Object.fromEntries(
-    servers.map((server) => [
+    availableForHelper(servers, options).map((server) => [
       server.id,
       {
         type: "stdio" as const,
@@ -282,9 +346,8 @@ export function cursorMarketplaceMcpServers(
   servers: readonly MarketplaceStdioServer[],
   options?: MarketplaceHelperOptions,
 ) {
-  if (options?.npxAvailable === false) return {};
   return Object.fromEntries(
-    servers.map((server) => [
+    availableForHelper(servers, options).map((server) => [
       server.id,
       {
         command: serverCommandForHelper(server, options),
@@ -299,9 +362,8 @@ export function codexMarketplaceConfig(
   servers: readonly MarketplaceStdioServer[],
   options?: MarketplaceHelperOptions,
 ) {
-  if (options?.npxAvailable === false) return {};
   return Object.fromEntries(
-    servers.map((server) => [
+    availableForHelper(servers, options).map((server) => [
       `mcp_servers.${server.id}`,
       {
         command: serverCommandForHelper(server, options),
@@ -316,8 +378,7 @@ export function acpMarketplaceMcpServers(
   servers: readonly MarketplaceStdioServer[],
   options?: MarketplaceHelperOptions,
 ) {
-  if (options?.npxAvailable === false) return [];
-  return servers.map((server) => ({
+  return availableForHelper(servers, options).map((server) => ({
     type: "stdio" as const,
     name: server.id,
     command: serverCommandForHelper(server, options),
@@ -334,8 +395,7 @@ export function openCodeMarketplaceMcpServers(
   servers: readonly MarketplaceStdioServer[],
   options?: MarketplaceHelperOptions,
 ): readonly OpenCodeMarketplaceMcpServer[] {
-  if (options?.npxAvailable === false) return [];
-  return servers.map((server) => ({
+  return availableForHelper(servers, options).map((server) => ({
     name: server.id,
     config: {
       type: "local" as const,

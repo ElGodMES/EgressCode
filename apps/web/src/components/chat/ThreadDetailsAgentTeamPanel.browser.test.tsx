@@ -135,6 +135,7 @@ it("inherits environment defaults until overridden and resets thread overrides b
       threadId,
       agentRoles: null,
       agentRoleAssignments: null,
+      agentTeams: null,
     },
   });
 });

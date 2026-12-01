@@ -10,6 +10,7 @@ import {
   ModelSelection,
   AgentRole,
   AgentRoleAssignments,
+  AgentTeamsSetting,
   RuntimeMode,
   ProviderInteractionMode,
   RuntimeRequestId,
@@ -157,14 +158,16 @@ const threadConfiguration = Schema.Struct({
   /** The thread's agent-team override; null inherits the environment's defaults. */
   agentRoles: Schema.NullOr(Schema.Array(AgentRole)),
   agentRoleAssignments: Schema.NullOr(AgentRoleAssignments),
+  agentTeams: Schema.NullOr(AgentTeamsSetting),
   /** The effective team after the override: override, else the environment's defaults. */
   effectiveAgentRoles: Schema.NullOr(Schema.Array(AgentRole)),
   effectiveAgentRoleAssignments: Schema.NullOr(AgentRoleAssignments),
+  effectiveAgentTeams: Schema.NullOr(AgentTeamsSetting),
 });
 const ThreadConfigureTool = Tool.make("ec_thread_configure", {
   ...commandTool,
   description:
-    "Read a thread's provider, model, modes, and agent team, or set them. Omit `threadId` for this thread. `modelSelection` sets provider, model, and options; values from `orchestrator_capabilities`. `agentRoles`/`agentRoleAssignments` set the thread's agent-team override; null clears it back to the environment defaults. Permission modes stay.",
+    "Read a thread's provider, model, modes, and agent team, or set them. Omit `threadId` for this thread. `modelSelection` sets provider, model, and options; values from `orchestrator_capabilities`. `agentTeams` sets the thread's named team rosters; `agentRoles`/`agentRoleAssignments` remain the legacy two-team override. Null clears them back to the environment defaults. Permission modes stay.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     threadId: Schema.optional(ThreadId),
@@ -173,6 +176,7 @@ const ThreadConfigureTool = Tool.make("ec_thread_configure", {
       Schema.NullOr(Schema.Array(AgentRole.mapFields(Struct.omit(["fallbackModelSelection"])))),
     ),
     agentRoleAssignments: Schema.optional(Schema.NullOr(AgentRoleAssignments)),
+    agentTeams: Schema.optional(Schema.NullOr(AgentTeamsSetting)),
   }),
   success: Schema.Union([threadConfiguration, OrchestrationV2DispatchCommandResult]),
 }).annotate(Tool.Destructive, true);

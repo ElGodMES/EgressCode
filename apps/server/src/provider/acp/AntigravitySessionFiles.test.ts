@@ -1,9 +1,11 @@
 // @effect-diagnostics nodeBuiltinImport:off -- fixtures write a native session database.
+import * as NodeFSP from "node:fs/promises";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import * as HostProcess from "@egresscode/shared/HostProcess";
 import { symlinksSupported } from "@egresscode/shared/testing/symlinks";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -274,6 +276,37 @@ it.layer(NodeServices.layer)("retireAntigravityRuntimeTempDirs", (it) => {
         ).pipe(Effect.provideService(FileSystem.FileSystem, fs));
         yield* removeRetired;
         expect(removed).toEqual(["/state/antigravity-tmp/abc123"]);
+      }),
+  );
+
+  it.effect(
+    "unlinks junctions and symlinks in retired run dirs without deleting target contents",
+    () =>
+      Effect.gen(function* () {
+        const platform = yield* HostProcess.Platform;
+        if (platform !== "win32" && !symlinksSupported) return;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const parent = yield* fs.makeTempDirectoryScoped();
+        const runtimeTemp = path.join(parent, "abc123");
+        const orphanHome = path.join(runtimeTemp, "run-orphan", "gemini-home");
+        const siblingTarget = path.join(parent, "shared-skills");
+        yield* fs.makeDirectory(orphanHome, { recursive: true });
+        yield* fs.makeDirectory(siblingTarget, { recursive: true });
+        yield* fs.writeFileString(path.join(siblingTarget, "SKILL.md"), "preserved");
+        yield* Effect.promise(() =>
+          NodeFSP.symlink(
+            siblingTarget,
+            path.join(orphanHome, "skills"),
+            platform === "win32" ? "junction" : "dir",
+          ),
+        );
+
+        const removeRetired = yield* retireAntigravityRuntimeTempDirs(runtimeTemp);
+        yield* removeRetired;
+
+        expect(yield* fs.exists(runtimeTemp)).toBe(false);
+        expect(yield* fs.readFileString(path.join(siblingTarget, "SKILL.md"))).toBe("preserved");
       }),
   );
 });

@@ -1,4 +1,6 @@
-// @effect-diagnostics globalJsonInEffect:off
+// @effect-diagnostics globalJsonInEffect:off nodeBuiltinImport:off
+import * as NodeModule from "node:module";
+
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -12,6 +14,44 @@ const MAX_CONNECTIONS = 16;
 const MAX_MESSAGE_BYTES = 8 * 1024 * 1024;
 // Runtime teardown waits on disconnect, so an endpoint that never answers must not hold it.
 const DISCONNECT_TIMEOUT = "5 seconds";
+export const MCP_BRIDGE_HEADERS_TIMEOUT_MS = 15 * 60 * 1_000;
+
+interface UndiciAgent {
+  close(): Promise<void>;
+}
+
+interface UndiciModule {
+  readonly Agent?: new (options: {
+    readonly allowH2?: boolean;
+    readonly headersTimeout?: number;
+    readonly bodyTimeout?: number;
+  }) => UndiciAgent;
+}
+
+export function createLongTimeoutMcpFetch(): {
+  readonly fetchImplementation: (url: string, init?: RequestInit) => Promise<Response>;
+  readonly close: () => Promise<void>;
+} {
+  try {
+    const undici = NodeModule.createRequire(import.meta.url)("undici") as UndiciModule;
+    if (typeof undici.Agent !== "function") {
+      return { fetchImplementation: fetch, close: () => Promise.resolve() };
+    }
+    const agent = new undici.Agent({
+      allowH2: false,
+      headersTimeout: MCP_BRIDGE_HEADERS_TIMEOUT_MS,
+      bodyTimeout: 0,
+    });
+    return {
+      fetchImplementation: (url, init) =>
+        // @effect-diagnostics-next-line globalFetch:off
+        fetch(url, { ...init, dispatcher: agent } as RequestInit),
+      close: () => agent.close().catch(() => undefined),
+    };
+  } catch {
+    return { fetchImplementation: fetch, close: () => Promise.resolve() };
+  }
+}
 
 interface JsonRpcEnvelope {
   readonly id?: unknown;
@@ -92,7 +132,9 @@ export interface AcpMcpOverAcpBridge {
 export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(function* (
   options: AcpMcpOverAcpBridgeOptions,
 ): Effect.fn.Return<AcpMcpOverAcpBridge> {
-  const fetchImplementation = options.fetchImplementation ?? fetch;
+  const customFetch = options.fetchImplementation;
+  const managedFetch = customFetch === undefined ? createLongTimeoutMcpFetch() : undefined;
+  const fetchImplementation = customFetch ?? managedFetch!.fetchImplementation;
   const connections = yield* Effect.sync(() => new Map<string, Connection>());
   let callsStopped = yield* Deferred.make<void>();
 
@@ -284,6 +326,10 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
         [...connections.keys()],
         (connectionId) => disconnect({ connectionId }).pipe(Effect.ignore),
         { concurrency: "unbounded", discard: true },
+      ).pipe(
+        Effect.ensuring(
+          managedFetch === undefined ? Effect.void : Effect.promise(() => managedFetch.close()),
+        ),
       ),
     ),
   };

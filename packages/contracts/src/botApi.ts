@@ -125,6 +125,104 @@ export const BotThreadChecklistItem = Schema.Struct({
 });
 export type BotThreadChecklistItem = typeof BotThreadChecklistItem.Type;
 
+export const BotUsageQuotaWindow = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  kind: Schema.Literals(["session", "weekly", "monthly", "other"]),
+  label: TrimmedNonEmptyString,
+  instanceId: TrimmedNonEmptyString,
+  provider: TrimmedNonEmptyString,
+  usedPercent: Schema.Number,
+  remainingPercent: Schema.Number,
+  resetsAt: Schema.NullOr(TrimmedNonEmptyString),
+  windowDurationMins: Schema.optional(Schema.NullOr(Schema.Number)),
+});
+export type BotUsageQuotaWindow = typeof BotUsageQuotaWindow.Type;
+
+export const BotUsageTotals = Schema.Struct({
+  window: Schema.Literal("today_et"),
+  sinceDay: TrimmedNonEmptyString,
+  untilDay: TrimmedNonEmptyString,
+  calls: Schema.Number,
+  inputTokens: Schema.Number,
+  outputTokens: Schema.Number,
+  totalTokens: Schema.Number,
+  costUsd: Schema.Number,
+});
+export type BotUsageTotals = typeof BotUsageTotals.Type;
+
+export const BotTeamRoleEntry = Schema.Struct({
+  roleId: TrimmedNonEmptyString,
+  roleLabel: TrimmedNonEmptyString,
+  instanceId: TrimmedNonEmptyString,
+  driver: TrimmedNonEmptyString,
+  model: TrimmedNonEmptyString,
+  available: Schema.Boolean,
+});
+export type BotTeamRoleEntry = typeof BotTeamRoleEntry.Type;
+
+export const BotTeamUsage = Schema.Struct({
+  tracked: Schema.Boolean,
+  totals: Schema.NullOr(BotUsageTotals),
+  quota: Schema.Struct({
+    checkedAt: Schema.NullOr(TrimmedNonEmptyString),
+    windows: Schema.Array(BotUsageQuotaWindow),
+    unavailableReason: Schema.NullOr(TrimmedNonEmptyString),
+  }),
+});
+export type BotTeamUsage = typeof BotTeamUsage.Type;
+
+export const BotTeamEntry = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  label: TrimmedNonEmptyString,
+  isDefault: Schema.Boolean,
+  available: Schema.Boolean,
+  orchestrator: Schema.NullOr(
+    Schema.Struct({
+      instanceId: TrimmedNonEmptyString,
+      driver: TrimmedNonEmptyString,
+      displayName: TrimmedNonEmptyString,
+      model: TrimmedNonEmptyString,
+      available: Schema.Boolean,
+    }),
+  ),
+  roles: Schema.Array(BotTeamRoleEntry),
+  usage: BotTeamUsage,
+});
+export type BotTeamEntry = typeof BotTeamEntry.Type;
+
+export const BotModelEntry = Schema.Struct({
+  instanceId: TrimmedNonEmptyString,
+  driver: TrimmedNonEmptyString,
+  displayName: TrimmedNonEmptyString,
+  model: TrimmedNonEmptyString,
+  name: Schema.String,
+  isDefault: Schema.Boolean,
+  available: Schema.Boolean,
+  usage: BotTeamUsage,
+});
+export type BotModelEntry = typeof BotModelEntry.Type;
+
+export const BotTeamListResult = Schema.Struct({
+  defaultTeamId: Schema.NullOr(TrimmedNonEmptyString),
+  defaultTeamLabel: Schema.NullOr(TrimmedNonEmptyString),
+  teams: Schema.Array(BotTeamEntry),
+  models: Schema.Array(BotModelEntry),
+});
+export type BotTeamListResult = typeof BotTeamListResult.Type;
+
+export const BotThreadTeamInfo = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  label: TrimmedNonEmptyString,
+  isDefault: Schema.Boolean,
+  orchestrator: Schema.NullOr(
+    Schema.Struct({
+      instanceId: TrimmedNonEmptyString,
+      model: TrimmedNonEmptyString,
+    }),
+  ),
+});
+export type BotThreadTeamInfo = typeof BotThreadTeamInfo.Type;
+
 export const BotThreadChecklist = Schema.Struct({
   items: Schema.Array(BotThreadChecklistItem),
 });
@@ -135,6 +233,7 @@ export const BotThreadReadResult = Schema.Struct({
   title: Schema.String,
   status: TrimmedNonEmptyString,
   updatedAt: TrimmedNonEmptyString,
+  team: Schema.optional(Schema.NullOr(BotThreadTeamInfo)),
   messages: Schema.Array(BotThreadMessage),
   subagents: Schema.Array(BotThreadSubagent),
   checklist: BotThreadChecklist,
@@ -208,11 +307,13 @@ export const BotThreadCreateRequest = Schema.Struct({
   message: TrimmedNonEmptyString,
   commandId: Schema.optional(TrimmedNonEmptyString),
   sendWithoutTeam: Schema.optional(Schema.Boolean),
+  team: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
 });
 export type BotThreadCreateRequest = typeof BotThreadCreateRequest.Type;
 
 export const BotThreadCreateResult = Schema.Struct({
   threadId: TrimmedNonEmptyString,
+  team: Schema.optional(Schema.NullOr(BotThreadTeamInfo)),
 });
 export type BotThreadCreateResult = typeof BotThreadCreateResult.Type;
 

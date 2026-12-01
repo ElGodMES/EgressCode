@@ -21,6 +21,7 @@ export interface McpSanitizerRootContext {
   readonly allowedRoots: ReadonlyArray<string>;
   readonly nativeIdentityByAllowedRoot?: ReadonlyMap<string, string> | undefined;
   readonly resolveNativeIdentity?: ((candidatePath: string) => string | undefined) | undefined;
+  readonly hasGitEntry?: ((candidatePath: string) => boolean) | undefined;
   readonly worktreeConfinementRoot?: string | undefined;
   readonly isAllowedSpillReadPath?: ((sanitizedPath: string) => boolean) | undefined;
   readonly platform?: NodeJS.Platform | undefined;
@@ -517,6 +518,44 @@ const combineCanonicalRootAndSubpath = (
   return canonicalRoot.endsWith("/")
     ? `${canonicalRoot}${relativeSubpath}`
     : `${canonicalRoot}/${relativeSubpath}`;
+};
+
+const resolveNestedGitRepoRoot = (
+  match: MatchedAllowedRoot,
+  context: McpSanitizerRootContext | undefined,
+): { readonly effectiveRoot: string; readonly remainingSubpath: string } | undefined => {
+  if (match.relativeSubpath.length === 0 || context?.hasGitEntry === undefined) {
+    return undefined;
+  }
+  const segments = match.relativeSubpath.split("/");
+  for (let len = segments.length; len >= 1; len -= 1) {
+    const candidateRoot = combineCanonicalRootAndSubpath(
+      match.canonicalRoot,
+      segments.slice(0, len).join("/"),
+      match.isWindowsRoot,
+    );
+    if (context.hasGitEntry(candidateRoot)) {
+      return {
+        effectiveRoot: candidateRoot,
+        remainingSubpath: segments.slice(len).join("/"),
+      };
+    }
+  }
+  return undefined;
+};
+
+const resolveEffectiveRootMatch = (
+  match: MatchedAllowedRoot,
+  context: McpSanitizerRootContext | undefined,
+): { readonly effectiveRoot: string; readonly effectiveMatch: MatchedAllowedRoot } => {
+  const nested = resolveNestedGitRepoRoot(match, context);
+  if (nested === undefined) {
+    return { effectiveRoot: match.canonicalRoot, effectiveMatch: match };
+  }
+  return {
+    effectiveRoot: nested.effectiveRoot,
+    effectiveMatch: { ...match, relativeSubpath: nested.remainingSubpath },
+  };
 };
 
 export const matchPathAgainstAllowedRoots = (
@@ -1297,16 +1336,11 @@ export const sanitizeToolArguments = <T = unknown>(
       const rawRoot = next.root;
       const outcome = matchCandidateAgainstRoots(rawRoot, effectiveRoots, context, mode);
       if (outcome.match !== undefined) {
-        recordRootMatchCoercions(
-          rawRoot,
-          outcome.match.canonicalRoot,
-          outcome.match,
-          coercions,
-          mode,
-        );
-        if (outcome.match.canonicalRoot !== rawRoot) {
+        const { effectiveRoot, effectiveMatch } = resolveEffectiveRootMatch(outcome.match, context);
+        recordRootMatchCoercions(rawRoot, effectiveRoot, effectiveMatch, coercions, mode);
+        if (effectiveRoot !== rawRoot) {
           ensureCopy();
-          next.root = outcome.match.canonicalRoot;
+          next.root = effectiveRoot;
         }
       } else {
         const sanitized = sanitizeHostPathField(rawRoot, mode, outcome.escaped, coercions);
@@ -1324,15 +1358,15 @@ export const sanitizeToolArguments = <T = unknown>(
       const rawRoot = next.root;
       const outcome = matchCandidateAgainstRoots(rawRoot, effectiveRoots, context, mode);
       if (outcome.match !== undefined) {
-        const m = outcome.match;
-        recordRootMatchCoercions(rawRoot, m.canonicalRoot, m, coercions, mode);
-        if (m.canonicalRoot !== rawRoot) {
+        const { effectiveRoot, effectiveMatch } = resolveEffectiveRootMatch(outcome.match, context);
+        recordRootMatchCoercions(rawRoot, effectiveRoot, effectiveMatch, coercions, mode);
+        if (effectiveRoot !== rawRoot) {
           ensureCopy();
-          next.root = m.canonicalRoot;
+          next.root = effectiveRoot;
         }
-        if (m.relativeSubpath.length > 0) {
-          subpath = m.relativeSubpath;
-          caseInsensitive = m.isWindowsRoot;
+        if (effectiveMatch.relativeSubpath.length > 0) {
+          subpath = effectiveMatch.relativeSubpath;
+          caseInsensitive = effectiveMatch.isWindowsRoot;
         }
       } else {
         const sanitized = sanitizeHostPathField(rawRoot, mode, outcome.escaped, coercions);

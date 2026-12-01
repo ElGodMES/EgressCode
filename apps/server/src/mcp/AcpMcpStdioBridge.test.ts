@@ -8,6 +8,8 @@ import * as Fiber from "effect/Fiber";
 import { vi } from "vite-plus/test";
 
 import {
+  MCP_BRIDGE_HEADERS_TIMEOUT_MS,
+  createLongTimeoutMcpFetch,
   loadAcpMcpCallArguments,
   mcpToolSession,
   runAcpMcpCliFastPath,
@@ -468,5 +470,134 @@ describe("AcpMcpStdioBridge", () => {
       yield* Fiber.interrupt(fiber);
       expect(signal?.aborted).toBe(true);
     }),
+  );
+
+  it.effect("uses a 15-minute headersTimeout dispatcher when fetchImplementation is omitted", () =>
+    Effect.gen(function* () {
+      expect(MCP_BRIDGE_HEADERS_TIMEOUT_MS).toBe(15 * 60 * 1_000);
+      const seenDispatchers: Array<unknown> = [];
+      using _fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+        seenDispatchers.push((init as { readonly dispatcher?: unknown } | undefined)?.dispatcher);
+        if (init?.method === "DELETE") return new Response(null, { status: 204 });
+        const message = JSON.parse(String(init?.body ?? "{}")) as { id?: unknown; method?: string };
+        if (message.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        return Response.json(
+          {
+            jsonrpc: "2.0",
+            id: message.id,
+            result: message.method === "initialize" ? { protocolVersion: "2025-06-18" } : {},
+          },
+          { headers: { "mcp-session-id": "session-timeout" } },
+        );
+      });
+
+      const managed = createLongTimeoutMcpFetch();
+      try {
+        yield* Effect.promise(() => managed.fetchImplementation("http://127.0.0.1:1/mcp"));
+      } finally {
+        yield* Effect.promise(() => managed.close());
+      }
+
+      yield* mcpToolSession({
+        endpoint: "http://127.0.0.1:1/mcp",
+        authorization: "Bearer bridge-test",
+        clientName: "eccode-acp-cli",
+      }).pipe(
+        Effect.flatMap((session) => session.call("ec_ws_map", {})),
+        Effect.scoped,
+      );
+
+      expect(seenDispatchers.length).toBeGreaterThanOrEqual(4);
+      for (const dispatcher of seenDispatchers) {
+        expect(dispatcher).toBeDefined();
+      }
+    }),
+  );
+
+  it.effect(
+    "allocates undici dispatchers lazily per execution in mcpToolSession and runAcpMcpStdioBridge",
+    () =>
+      Effect.gen(function* () {
+        const seenDispatchers: Array<{ readonly closed?: boolean } | undefined> = [];
+        const observedClosedDuringFetch: Array<boolean | undefined> = [];
+        using _fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+          const dispatcher = (
+            init as { readonly dispatcher?: { readonly closed?: boolean } } | undefined
+          )?.dispatcher;
+          seenDispatchers.push(dispatcher);
+          observedClosedDuringFetch.push(dispatcher?.closed);
+          if (init?.method === "DELETE") return new Response(null, { status: 204 });
+          const message = JSON.parse(String(init?.body ?? "{}")) as {
+            id?: unknown;
+            method?: string;
+          };
+          if (message.method === "notifications/initialized") {
+            return new Response(null, { status: 202 });
+          }
+          return Response.json(
+            {
+              jsonrpc: "2.0",
+              id: message.id,
+              result: message.method === "initialize" ? { protocolVersion: "2025-06-18" } : {},
+            },
+            { headers: { "mcp-session-id": "session-lazy" } },
+          );
+        });
+
+        const sessionEffect = mcpToolSession({
+          endpoint: "http://127.0.0.1:1/mcp",
+          authorization: "Bearer bridge-test",
+          clientName: "eccode-acp-cli",
+        }).pipe(
+          Effect.flatMap((session) => session.call("ec_ws_map", {})),
+          Effect.scoped,
+        );
+
+        const replayableInput = {
+          async *[Symbol.asyncIterator]() {
+            yield `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })}\n`;
+          },
+        } as unknown as NodeJS.ReadableStream;
+        const bridgeEffect = runAcpMcpStdioBridge({
+          endpoint: "http://127.0.0.1:1/mcp",
+          authorization: "Bearer bridge-test",
+          input: replayableInput,
+          output: { write: () => undefined },
+        });
+
+        // Constructing both Effects must not open or hit fetch eagerly.
+        expect(seenDispatchers).toHaveLength(0);
+
+        yield* sessionEffect;
+        const firstSessionDispatcher = seenDispatchers[0];
+        expect(firstSessionDispatcher).toBeDefined();
+        expect(firstSessionDispatcher?.closed).toBe(true);
+
+        const beforeSecondSession = seenDispatchers.length;
+        yield* sessionEffect;
+        const secondSessionDispatcher = seenDispatchers[beforeSecondSession];
+        expect(secondSessionDispatcher).toBeDefined();
+        expect(secondSessionDispatcher).not.toBe(firstSessionDispatcher);
+        expect(secondSessionDispatcher?.closed).toBe(true);
+
+        const beforeFirstBridge = seenDispatchers.length;
+        yield* bridgeEffect;
+        const firstBridgeDispatcher = seenDispatchers[beforeFirstBridge];
+        expect(firstBridgeDispatcher).toBeDefined();
+        expect(firstBridgeDispatcher?.closed).toBe(true);
+
+        const beforeSecondBridge = seenDispatchers.length;
+        yield* bridgeEffect;
+        const secondBridgeDispatcher = seenDispatchers[beforeSecondBridge];
+        expect(secondBridgeDispatcher).toBeDefined();
+        expect(secondBridgeDispatcher).not.toBe(firstBridgeDispatcher);
+        expect(secondBridgeDispatcher?.closed).toBe(true);
+
+        for (const closed of observedClosedDuringFetch) {
+          expect(closed).toBe(false);
+        }
+      }),
   );
 });

@@ -1,5 +1,8 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
-import { mcpServerSummary } from "@egresscode/client-runtime/state/mcp-servers";
+import {
+  mcpServerDescription,
+  mcpServerStatus,
+} from "@egresscode/client-runtime/state/mcp-servers";
 import { squashAtomCommandFailure } from "@egresscode/client-runtime/state/runtime";
 import {
   isSecretReference,
@@ -56,6 +59,10 @@ const SERVER_SYMBOLS: Readonly<Record<McpMarketplaceServerId, AppSymbolName>> = 
   filesystem: "folder",
   memory: "brain",
   postgres: "internaldrive",
+  ponytail: "bolt",
+  superpowers: "star",
+  playwright: "play",
+  deepwiki: "globe",
 };
 
 const saveFailure = (result: Parameters<typeof squashAtomCommandFailure>[0]) => {
@@ -85,25 +92,26 @@ export function mcpServerReady(
   );
 }
 
-/** Row summary reflecting host runtime availability, credential readiness, and install hints. */
-export function mcpServerRowSummary(
-  server: Pick<McpMarketplaceServer, "id" | "description">,
+/** Row status reflecting host runtime availability, credential readiness, and install hints. */
+export function mcpServerRowStatus(
+  server: Pick<McpMarketplaceServer, "id" | "runtime">,
   discoveryItem: McpServerDiscoveryItem | undefined,
   discovery: Pick<McpServersDiscoveryResult, "npxAvailable" | "installHint"> | null,
   isEnabled: boolean,
   resolve: MessageResolver = m,
-): string {
-  const summary = mcpServerSummary(server, discoveryItem, isEnabled, resolve);
+): string | null {
+  const status = mcpServerStatus(server, discoveryItem, isEnabled, resolve);
   const installHint = discovery?.installHint?.trim();
   if (
+    server.runtime === "npx" &&
     discovery !== null &&
     !discovery.npxAvailable &&
     installHint &&
-    !summary.includes(installHint)
+    !(status?.includes(installHint) ?? false)
   ) {
-    return discoveryItem === undefined ? installHint : `${summary} ${installHint}`;
+    return status === null ? installHint : `${status} ${installHint}`;
   }
-  return summary;
+  return status;
 }
 
 function McpServerIcon(props: { readonly serverId: McpMarketplaceServerId }) {
@@ -341,14 +349,13 @@ function EnvironmentMcpServers(props: {
             key={server.id}
             icon={<McpServerIcon serverId={server.id} />}
             label={server.name}
-            description={mcpServerRowSummary(
-              server,
+            description={mcpServerDescription(server, messages)}
+            status={mcpServerRowStatus(server, discoveryItem, discovery.data, isEnabled, messages)}
+            ready={mcpServerReady(
               discoveryItem,
-              discovery.data,
               isEnabled,
-              messages,
+              server.runtime === "embedded" || npxAvailable,
             )}
-            ready={mcpServerReady(discoveryItem, isEnabled, npxAvailable)}
             separated={index > 0}
             {...(configurableServerId !== null
               ? {

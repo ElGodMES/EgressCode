@@ -12,9 +12,11 @@ import {
   buildAgentTeamLeadPrompt,
   formatAgentTeamLeadPrompt,
   hasAgentTeamLeadPreamble,
+  effectiveAgentTeams,
   implicitAgentTeamTeammateId,
   initialAgentTeamRequest,
   isAgentTeamThread,
+  moveAgentTeam,
   resolveAgentTeamAssignments,
   resolveTeamSelectionsFromRoleAssignments,
   sanitizeModelSelectionOptions,
@@ -69,6 +71,55 @@ describe("resolveAgentTeamAssignments", () => {
     expect(resolveAgentTeamAssignments("team2", [], assignments)).toEqual({});
   });
 
+  it("resolves named team rosters instead of the legacy fallback slots", () => {
+    const instanceId = ProviderInstanceId.make("codex");
+    const lead = { instanceId, model: "lead" };
+    const cheapLead = { instanceId, model: "cheap-lead" };
+    const cheapCoder = { instanceId, model: "cheap-coder" };
+    const teams = [
+      {
+        id: "cheap-models",
+        label: "Cheap models",
+        assignments: { orchestrator: cheapLead, coder: cheapCoder },
+      },
+    ];
+
+    expect(resolveAgentTeamAssignments("cheap-models", [], undefined, teams)).toEqual({
+      orchestrator: cheapLead,
+      coder: cheapCoder,
+    });
+    // A canonical team list means team1 no longer implicitly reads the legacy primary map.
+    expect(resolveAgentTeamAssignments("team1", [], { orchestrator: lead }, teams)).toEqual({});
+    expect(
+      effectiveAgentTeams({
+        agentTeams: null,
+        agentRoles: [{ id: "orchestrator", label: "Lead", fallbackModelSelection: cheapLead }],
+        agentRoleAssignments: { orchestrator: lead },
+        fallbackTeams: [],
+      }),
+    ).toEqual([
+      { id: "team1", label: "Team 1", assignments: { orchestrator: lead } },
+      { id: "team2", label: "Team 2", assignments: { orchestrator: cheapLead } },
+    ]);
+
+    expect(
+      effectiveAgentTeams({
+        agentTeams: null,
+        agentRoles: [{ id: "orchestrator", label: "Renamed lead" }],
+        agentRoleAssignments: null,
+        fallbackTeams: [
+          { id: "team1", label: "Strong models", assignments: { orchestrator: lead } },
+          { id: "team2", label: "Fallbacks", assignments: { orchestrator: cheapLead } },
+          { id: "cheap-models", label: "Cheap models", assignments: { coder: cheapCoder } },
+        ],
+      }),
+    ).toEqual([
+      { id: "team1", label: "Strong models", assignments: { orchestrator: lead } },
+      { id: "team2", label: "Fallbacks", assignments: {} },
+      { id: "cheap-models", label: "Cheap models", assignments: { coder: cheapCoder } },
+    ]);
+  });
+
   it.each(["__proto__", "constructor"])(
     "preserves a %s role as an enumerable assignment with options",
     (id) => {
@@ -84,6 +135,85 @@ describe("resolveAgentTeamAssignments", () => {
       expect(Object.hasOwn(resolved, id)).toBe(true);
     },
   );
+
+  it("keeps bound team ids stable and preserves priority order across reordering", () => {
+    const instanceId = ProviderInstanceId.make("codex");
+    const strongLead = { instanceId, model: "strong-lead" };
+    const fallbackLead = { instanceId, model: "fallback-lead" };
+    const cheapLead = { instanceId, model: "cheap-lead" };
+    const teams = [
+      { id: "team1", label: "Strong models", assignments: { orchestrator: strongLead } },
+      { id: "team2", label: "Fallbacks", assignments: { orchestrator: fallbackLead } },
+      { id: "cheap-models", label: "Cheap models", assignments: { orchestrator: cheapLead } },
+    ] as const;
+
+    const movedToTop = moveAgentTeam(teams, 2, 0);
+    expect(movedToTop.map((team) => team.id)).toEqual(["cheap-models", "team1", "team2"]);
+    expect(resolveAgentTeamAssignments("team1", [], undefined, movedToTop)).toEqual({
+      orchestrator: strongLead,
+    });
+    expect(resolveAgentTeamAssignments("cheap-models", [], undefined, movedToTop)).toEqual({
+      orchestrator: cheapLead,
+    });
+
+    const clearedTeam1Reordered = [
+      { id: "cheap-models", label: "Cheap models", assignments: { orchestrator: cheapLead } },
+      { id: "team1", label: "Strong models", assignments: {} },
+      { id: "team2", label: "Fallbacks", assignments: { orchestrator: fallbackLead } },
+    ];
+    expect(
+      effectiveAgentTeams({
+        agentTeams: null,
+        agentRoles: null,
+        agentRoleAssignments: null,
+        fallbackTeams: clearedTeam1Reordered,
+        fallbackRoles: [
+          { id: "orchestrator", label: "Lead", fallbackModelSelection: fallbackLead },
+        ],
+        fallbackAssignments: { orchestrator: cheapLead },
+      }),
+    ).toEqual(clearedTeam1Reordered);
+
+    expect(
+      effectiveAgentTeams({
+        agentTeams: null,
+        agentRoles: [{ id: "orchestrator", label: "Lead", fallbackModelSelection: strongLead }],
+        agentRoleAssignments: null,
+        fallbackTeams: movedToTop,
+      }),
+    ).toEqual([
+      { id: "cheap-models", label: "Cheap models", assignments: { orchestrator: cheapLead } },
+      { id: "team1", label: "Strong models", assignments: { orchestrator: strongLead } },
+      { id: "team2", label: "Fallbacks", assignments: { orchestrator: strongLead } },
+    ]);
+  });
+});
+
+describe("moveAgentTeam", () => {
+  it("reorders teams while preserving immutable ids and returns the same reference on no-ops", () => {
+    const instanceId = ProviderInstanceId.make("codex");
+    const teams = [
+      { id: "team1", label: "Team 1", assignments: { orchestrator: { instanceId, model: "m1" } } },
+      { id: "team2", label: "Team 2", assignments: { orchestrator: { instanceId, model: "m2" } } },
+      { id: "cheap", label: "Cheap", assignments: { orchestrator: { instanceId, model: "m3" } } },
+    ] as const;
+
+    const movedUp = moveAgentTeam(teams, 2, 1);
+    expect(movedUp.map((team) => team.id)).toEqual(["team1", "cheap", "team2"]);
+    expect(movedUp[1]).toBe(teams[2]);
+
+    const movedDown = moveAgentTeam(movedUp, 0, 1);
+    expect(movedDown.map((team) => team.id)).toEqual(["cheap", "team1", "team2"]);
+
+    const movedToTop = moveAgentTeam(teams, 2, 0);
+    expect(movedToTop.map((team) => team.id)).toEqual(["cheap", "team1", "team2"]);
+
+    expect(moveAgentTeam(teams, 1, 1)).toBe(teams);
+    expect(moveAgentTeam(teams, -1, 0)).toBe(teams);
+    expect(moveAgentTeam(teams, 0, -1)).toBe(teams);
+    expect(moveAgentTeam(teams, 3, 0)).toBe(teams);
+    expect(moveAgentTeam(teams, 0, 3)).toBe(teams);
+  });
 });
 
 describe("sanitizeModelSelectionOptions", () => {

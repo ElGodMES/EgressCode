@@ -1,3 +1,20 @@
+import {
+  DndContext,
+  type DragEndEvent,
+  KeyboardSensor,
+  PointerSensor,
+  closestCenter,
+  useSensor,
+  useSensors,
+} from "@dnd-kit/core";
+import { restrictToParentElement, restrictToVerticalAxis } from "@dnd-kit/modifiers";
+import {
+  SortableContext,
+  sortableKeyboardCoordinates,
+  useSortable,
+  verticalListSortingStrategy,
+} from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
 import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/reactivity";
 import { T, useGT } from "gt-react";
@@ -6,12 +23,14 @@ import {
   AuthSettingsWriteScope,
   DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
   DEFAULT_AGENT_ROLES,
+  DEFAULT_AGENT_TEAMS,
   EXECUTION_MODES,
   MAX_ADAPTIVE_REVIEW_ROUNDS,
   SPECIALIST_AGENT_ROLES,
   type AdaptiveExecutionSettings,
   type AgentRole,
   type AgentRoleAssignments,
+  type AgentTeam,
   type CapabilityTogglePolicy,
   type EnvironmentId,
   type ExecutionMode,
@@ -21,10 +40,20 @@ import {
   type ServerProvider,
   type UnifiedSettings,
 } from "@egresscode/contracts";
-import { sanitizeModelSelectionOptions } from "@egresscode/shared/agentTeamSend";
+import { moveAgentTeam, sanitizeModelSelectionOptions } from "@egresscode/shared/agentTeamSend";
 import { createModelSelection, pickModelSelection } from "@egresscode/shared/model";
 import { useNavigate } from "@tanstack/react-router";
-import { PlusIcon, XIcon } from "lucide-react";
+import {
+  ArrowDownIcon,
+  ArrowUpIcon,
+  CopyIcon,
+  GripVerticalIcon,
+  PlusIcon,
+  XIcon,
+} from "lucide-react";
+import { useState } from "react";
+
+import { cn } from "~/lib/utils";
 
 import { getCustomModelOptionsByInstance } from "../../modelSelection";
 import type { ProviderInstanceEntry } from "../../providerInstances";
@@ -78,14 +107,64 @@ export interface AgentTeamEditorProps {
   readonly environmentId: EnvironmentId | null;
   readonly scopeKey: string;
   readonly roles: ReadonlyArray<AgentRole>;
-  readonly assignments: AgentRoleAssignments;
+  readonly teams: ReadonlyArray<AgentTeam>;
   readonly mixed: boolean;
   readonly readOnly?: boolean;
   readonly modelDisabledReason: (instanceId: ProviderInstanceId, model: string) => string | null;
   readonly update: (patch: {
     readonly agentRoles?: ReadonlyArray<AgentRole>;
     readonly agentRoleAssignments?: AgentRoleAssignments;
+    readonly agentTeams?: ReadonlyArray<AgentTeam>;
   }) => void;
+}
+
+function copyAssignments(assignments: AgentRoleAssignments): Record<string, ModelSelection> {
+  const copy: Record<string, ModelSelection> = {};
+  for (const [roleId, selection] of Object.entries(assignments)) copy[roleId] = selection;
+  return copy;
+}
+
+function prunedAssignments(
+  assignments: AgentRoleAssignments,
+  roleIds: ReadonlySet<string>,
+): AgentRoleAssignments {
+  const next: Record<string, ModelSelection> = Object.create(null);
+  for (const [roleId, selection] of Object.entries(assignments)) {
+    if (roleIds.has(roleId)) next[roleId] = selection;
+  }
+  return next;
+}
+
+function mirrorLegacyTeamFields(
+  teams: ReadonlyArray<AgentTeam>,
+  roles: ReadonlyArray<AgentRole>,
+): {
+  readonly agentRoleAssignments: AgentRoleAssignments;
+  readonly agentRoles: ReadonlyArray<AgentRole>;
+} {
+  const preferred = teams[0];
+  const fallback = teams[1];
+  return {
+    agentRoleAssignments: copyAssignments(preferred?.assignments ?? {}),
+    agentRoles: roles.map((role) => {
+      const fallbackModelSelection = fallback?.assignments[role.id] ?? null;
+      return role.fallbackModelSelection === fallbackModelSelection
+        ? role
+        : { ...role, fallbackModelSelection };
+    }),
+  };
+}
+
+function defaultAgentTeams(): AgentTeam[] {
+  return DEFAULT_AGENT_TEAMS.map((team) => ({ ...team, assignments: {} }));
+}
+
+function newTeamId(teams: ReadonlyArray<AgentTeam>): string {
+  let id = "";
+  do {
+    id = `team-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  } while (teams.some((team) => team.id === id));
+  return id;
 }
 
 /**
@@ -99,7 +178,7 @@ export function AgentTeamEditor({
   environmentId,
   scopeKey,
   roles,
-  assignments,
+  teams,
   mixed,
   readOnly = false,
   modelDisabledReason,
@@ -108,45 +187,86 @@ export function AgentTeamEditor({
   const gt = useGT();
   const navigate = useNavigate();
 
+  const [selectedTeamId, setSelectedTeamId] = useState<string | null>(null);
+  const selectedTeam = teams.find((team) => team.id === selectedTeamId) ?? teams[0];
+  const selectedTeamIndex = selectedTeam
+    ? teams.findIndex((team) => team.id === selectedTeam.id)
+    : -1;
+
+  const updateTeams = (nextTeams: ReadonlyArray<AgentTeam>, nextRoles = roles) => {
+    update({
+      agentTeams: nextTeams,
+      ...mirrorLegacyTeamFields(nextTeams, nextRoles),
+    });
+  };
+
   const setRoles = (next: ReadonlyArray<AgentRole>) => {
     const nextIds = new Set(next.map((role) => role.id));
-    const nextAssignments: Record<string, ModelSelection> = {};
-    for (const [roleId, selection] of Object.entries(assignments)) {
-      if (nextIds.has(roleId)) nextAssignments[roleId] = selection;
-    }
+    const nextTeams = teams.map((team) => ({
+      ...team,
+      assignments: prunedAssignments(team.assignments, nextIds),
+    }));
     update({
-      agentRoles: next,
-      ...(Object.keys(nextAssignments).length < Object.keys(assignments).length
-        ? { agentRoleAssignments: nextAssignments }
-        : {}),
+      agentTeams: nextTeams,
+      ...mirrorLegacyTeamFields(nextTeams, next),
     });
   };
 
-  const setAssignment = (roleId: string, selection: ModelSelection | null) => {
-    const next: Record<string, ModelSelection> = { ...assignments };
-    if (selection === null) delete next[roleId];
-    else next[roleId] = selection;
-    update({ agentRoleAssignments: next });
+  const reorderTeam = (fromIndex: number, toIndex: number) => {
+    const nextTeams = moveAgentTeam(teams, fromIndex, toIndex);
+    if (nextTeams !== teams) updateTeams(nextTeams);
   };
 
-  const setFallback = (roleId: string, selection: ModelSelection | null) =>
-    update({
-      agentRoles: roles.map((role) =>
-        role.id === roleId ? { ...role, fallbackModelSelection: selection } : role,
-      ),
-    });
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
 
-  const renderModelPicker = (
-    role: AgentRole,
-    selection: ModelSelection | null,
-    fallback: boolean,
-  ) => {
+  const handleDragEnd = (event: DragEndEvent) => {
+    if (event.over === null || event.active.id === event.over.id) return;
+    const ids = teams.map((team) => team.id);
+    const from = ids.indexOf(String(event.active.id));
+    const to = ids.indexOf(String(event.over.id));
+    if (from !== -1 && to !== -1) reorderTeam(from, to);
+  };
+
+  const setTeamAssignment = (roleId: string, selection: ModelSelection | null) => {
+    if (!selectedTeam) return;
+    updateTeams(
+      teams.map((team) => {
+        if (team.id !== selectedTeam.id) return team;
+        const assignments = copyAssignments(team.assignments);
+        if (selection === null) delete assignments[roleId];
+        else assignments[roleId] = selection;
+        return { ...team, assignments };
+      }),
+    );
+  };
+
+  const setTeamLabel = (teamId: string, label: string) => {
+    updateTeams(teams.map((team) => (team.id === teamId ? { ...team, label } : team)));
+  };
+
+  const addTeam = (source?: AgentTeam) => {
+    const id = newTeamId(teams);
+    updateTeams([
+      ...teams,
+      {
+        id,
+        label: source ? `${source.label} copy` : gt("New team"),
+        assignments: source ? copyAssignments(source.assignments) : {},
+      },
+    ]);
+    setSelectedTeamId(id);
+  };
+
+  const renderModelPicker = (role: AgentRole, selection: ModelSelection | null) => {
     const selectedEntry = entries.find((entry) => entry.instanceId === selection?.instanceId);
     const anchorEntry = selectedEntry ?? entries[0];
-    if (!anchorEntry) return null;
+    if (!anchorEntry || !selectedTeam) return null;
 
-    const setSelection = (next: ModelSelection) =>
-      fallback ? setFallback(role.id, next) : setAssignment(role.id, next);
+    const teamLabel = selectedTeam.label;
+    const setSelection = (next: ModelSelection) => setTeamAssignment(role.id, next);
     const effortTraits: TraitsSelectionInput | null =
       selection && selectedEntry
         ? {
@@ -175,12 +295,8 @@ export function AgentTeamEditor({
           selection?.model,
         )}
         triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
-        triggerAriaLabel={
-          fallback
-            ? gt("Team 2 {role} model", { role: role.label })
-            : gt("Team 1 {role} model", { role: role.label })
-        }
-        {...(selection ? {} : { triggerLabel: fallback ? gt("None") : gt("Unassigned") })}
+        triggerAriaLabel={gt("{team} {role} model", { team: teamLabel, role: role.label })}
+        {...(selection ? {} : { triggerLabel: gt("Unassigned") })}
         getModelDisabledReason={modelDisabledReason}
         onOpenProviderSetup={(instanceId) => {
           if (environmentId)
@@ -194,9 +310,7 @@ export function AgentTeamEditor({
           if (reason) {
             toastManager.add({
               type: "error",
-              title: fallback
-                ? gt("Team 2 {role} model not saved", { role: role.label })
-                : gt("Team 1 {role} model not saved", { role: role.label }),
+              title: gt("{team} {role} model not saved", { team: teamLabel, role: role.label }),
               description: reason,
             });
             return;
@@ -225,11 +339,120 @@ export function AgentTeamEditor({
   return (
     <div className="mt-3 max-w-2xl space-y-3 pb-3.5" key={`${scopeKey}:${mixed}`}>
       <p className="text-xs text-muted-foreground">
-        <T>Configure each role for Team 1 and Team 2. Select a team when sending a message.</T>
+        <T>
+          Order teams by priority. Position 1 is your preferred default team; reordering keeps
+          existing threads on their assigned team.
+        </T>
       </p>
+      {!mixed ? (
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-muted-foreground">
+              <T>Team priority</T>
+            </span>
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={readOnly}
+              onClick={() => addTeam()}
+            >
+              <PlusIcon className="size-3.5" />
+              <T>Add team</T>
+            </Button>
+          </div>
+          {teams.length > 0 ? (
+            <DndContext
+              sensors={sensors}
+              collisionDetection={closestCenter}
+              modifiers={[restrictToVerticalAxis, restrictToParentElement]}
+              onDragEnd={handleDragEnd}
+            >
+              <SortableContext
+                items={teams.map((team) => team.id)}
+                strategy={verticalListSortingStrategy}
+              >
+                <ol
+                  aria-label={gt("Agent teams, preferred first")}
+                  className="divide-y divide-border/60 rounded-md border border-border/60"
+                >
+                  {teams.map((team, index) => (
+                    <SortableTeamRow
+                      key={team.id}
+                      team={team}
+                      position={index + 1}
+                      count={teams.length}
+                      selected={selectedTeam?.id === team.id}
+                      readOnly={readOnly}
+                      onSelect={() => setSelectedTeamId(team.id)}
+                      onMoveUp={() => reorderTeam(index, index - 1)}
+                      onMoveDown={() => reorderTeam(index, index + 1)}
+                    />
+                  ))}
+                </ol>
+              </SortableContext>
+            </DndContext>
+          ) : (
+            <div className="rounded-md border border-border/60 px-2.5 py-2 text-sm text-muted-foreground">
+              <T>No teams configured</T>
+            </div>
+          )}
+          {selectedTeam ? (
+            <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-border/60 px-2.5 py-2">
+              <span className="text-xs text-muted-foreground">
+                <T>Team</T>
+              </span>
+              <Input
+                aria-label={gt("Team name")}
+                size="compact"
+                className="w-40"
+                disabled={readOnly}
+                key={`${selectedTeam.id}:${selectedTeam.label}`}
+                defaultValue={selectedTeam.label}
+                onBlur={(event) => {
+                  const label = event.target.value.trim();
+                  if (label.length > 0 && label !== selectedTeam.label) {
+                    setTeamLabel(selectedTeam.id, label);
+                  }
+                }}
+              />
+              {selectedTeamIndex > 0 ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={readOnly}
+                  onClick={() => reorderTeam(selectedTeamIndex, 0)}
+                >
+                  <T>Make preferred</T>
+                </Button>
+              ) : null}
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                disabled={readOnly}
+                aria-label={gt("Duplicate {team}", { team: selectedTeam.label })}
+                onClick={() => addTeam(selectedTeam)}
+              >
+                <CopyIcon className="size-3.5" />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                disabled={readOnly}
+                aria-label={gt("Remove {team}", { team: selectedTeam.label })}
+                onClick={() => updateTeams(teams.filter((team) => team.id !== selectedTeam.id))}
+              >
+                <XIcon className="size-3.5" />
+              </Button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
       {(mixed ? [] : roles).map((role, index) => {
-        const assigned = assignments[role.id] ?? null;
-        const fallback = role.fallbackModelSelection ?? null;
+        const assigned = selectedTeam?.assignments[role.id] ?? null;
         return (
           <div key={role.id} className="space-y-1.5 rounded-md border border-border/60 px-3 py-2.5">
             <div className="flex flex-wrap items-center gap-1.5">
@@ -250,41 +473,33 @@ export function AgentTeamEditor({
                   }}
                 />
               </div>
-              <span className="shrink-0 text-xs text-muted-foreground">
-                <T>Team 1</T>
-              </span>
-              {renderModelPicker(role, assigned, false) ?? (
+              {selectedTeam ? (
+                <>
+                  <span className="shrink-0 text-xs text-muted-foreground">
+                    {selectedTeam.label}
+                  </span>
+                  {renderModelPicker(role, assigned) ?? (
+                    <span className="text-sm text-muted-foreground">
+                      <T>No providers available</T>
+                    </span>
+                  )}
+                </>
+              ) : (
                 <span className="text-sm text-muted-foreground">
-                  <T>No providers available</T>
+                  <T>Add a team to assign models</T>
                 </span>
               )}
-              {entries.length > 0 || fallback !== null ? (
-                <div className="flex min-w-0 flex-wrap items-center gap-1">
-                  <span className="shrink-0 pl-0.5 text-xs text-muted-foreground">
-                    <T>Team 2</T>
-                  </span>
-                  {renderModelPicker(role, fallback, true)}
-                  {fallback !== null ? (
-                    <Button
-                      variant="ghost-muted"
-                      size="icon-xs"
-                      disabled={readOnly}
-                      aria-label={gt("Clear Team 2 {role} model", { role: role.label })}
-                      onClick={() => setFallback(role.id, null)}
-                    >
-                      <XIcon />
-                    </Button>
-                  ) : null}
-                </div>
-              ) : null}
               <div className="ml-auto flex shrink-0 items-center gap-1">
                 {assigned ? (
                   <Button
                     variant="ghost"
                     size="xs"
                     disabled={readOnly}
-                    aria-label={gt("Clear Team 1 {role} model", { role: role.label })}
-                    onClick={() => setAssignment(role.id, null)}
+                    aria-label={gt("Clear {team} {role} model", {
+                      team: selectedTeam?.label ?? gt("Team"),
+                      role: role.label,
+                    })}
+                    onClick={() => setTeamAssignment(role.id, null)}
                   >
                     <T>Clear</T>
                   </Button>
@@ -414,6 +629,106 @@ export function AgentTeamEditor({
   );
 }
 
+function SortableTeamRow({
+  team,
+  position,
+  count,
+  selected,
+  readOnly,
+  onSelect,
+  onMoveUp,
+  onMoveDown,
+}: {
+  readonly team: AgentTeam;
+  readonly position: number;
+  readonly count: number;
+  readonly selected: boolean;
+  readonly readOnly: boolean;
+  readonly onSelect: () => void;
+  readonly onMoveUp: () => void;
+  readonly onMoveDown: () => void;
+}) {
+  const gt = useGT();
+  const {
+    attributes,
+    listeners,
+    setNodeRef,
+    setActivatorNodeRef,
+    transform,
+    transition,
+    isDragging,
+  } = useSortable({ id: team.id, disabled: readOnly || count < 2 });
+
+  return (
+    <li
+      ref={setNodeRef}
+      style={{ transform: CSS.Translate.toString(transform), transition }}
+      className={cn(
+        "flex items-center gap-1 px-1.5 py-1.5",
+        selected && "bg-accent/50",
+        isDragging && "relative z-10 rounded-md bg-background shadow-md",
+      )}
+    >
+      <button
+        type="button"
+        ref={setActivatorNodeRef}
+        {...attributes}
+        {...listeners}
+        disabled={readOnly || count < 2}
+        aria-label={gt("Reorder {team}, position {position}", {
+          team: team.label,
+          position,
+        })}
+        className="flex size-6 shrink-0 cursor-grab touch-none items-center justify-center rounded text-muted-foreground/70 outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring active:cursor-grabbing disabled:cursor-default disabled:opacity-40"
+      >
+        <GripVerticalIcon className="size-3.5" />
+      </button>
+      <span className="w-4 shrink-0 text-center text-xs tabular-nums text-muted-foreground">
+        {position}
+      </span>
+      <button
+        type="button"
+        aria-pressed={selected}
+        onClick={onSelect}
+        className="flex min-w-0 flex-1 items-center gap-1.5 rounded px-1 py-0.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      >
+        <span className="truncate text-sm font-medium text-foreground">{team.label}</span>
+        {position === 1 ? (
+          <span className="shrink-0 rounded-sm bg-success/12 px-1.5 py-0.5 text-2xs font-medium text-success-foreground">
+            <T>Preferred</T>
+          </span>
+        ) : position === 2 ? (
+          <span className="shrink-0 rounded-sm bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">
+            <T>Fallback</T>
+          </span>
+        ) : null}
+      </button>
+      <span className="flex shrink-0 items-center gap-0.5">
+        <Button
+          type="button"
+          size="icon-xs"
+          variant="ghost-muted"
+          disabled={readOnly || position === 1}
+          aria-label={gt("Move {team} up", { team: team.label })}
+          onClick={onMoveUp}
+        >
+          <ArrowUpIcon />
+        </Button>
+        <Button
+          type="button"
+          size="icon-xs"
+          variant="ghost-muted"
+          disabled={readOnly || position === count}
+          aria-label={gt("Move {team} down", { team: team.label })}
+          onClick={onMoveDown}
+        >
+          <ArrowDownIcon />
+        </Button>
+      </span>
+    </li>
+  );
+}
+
 /**
  * The environment's agent team defaults: named roles (orchestrator, coder, designer,
  * reviewer, customs) each optionally bound to a provider/model. Bound selections are
@@ -455,12 +770,20 @@ export function AgentTeamSettings({
     (environmentId !== null && (!canUpdateCommand || !hasEnvironmentWriteScope));
 
   const roles = settings.agentRoles;
-  const assignments = settings.agentRoleAssignments;
+  const teams = settings.agentTeams;
   const adaptive: AdaptiveExecutionSettings =
     settings.adaptiveExecution ?? DEFAULT_ADAPTIVE_EXECUTION_SETTINGS;
   const dirty =
     mixed ||
-    Object.keys(assignments).length > 0 ||
+    teams.length !== DEFAULT_AGENT_TEAMS.length ||
+    teams.some((team, index) => {
+      const preset = DEFAULT_AGENT_TEAMS[index];
+      return (
+        team.id !== preset?.id ||
+        team.label !== preset.label ||
+        Object.keys(team.assignments).length > 0
+      );
+    }) ||
     roles.length !== DEFAULT_AGENT_ROLES.length ||
     roles.some((role, i) => {
       const preset = DEFAULT_AGENT_ROLES[i];
@@ -531,7 +854,7 @@ export function AgentTeamSettings({
     <>
       <SettingsRow
         serverScoped
-        settingKeys={["agentRoles", "agentRoleAssignments"]}
+        settingKeys={["agentRoles", "agentRoleAssignments", "agentTeams"]}
         mixed={mixed}
         {...searchableSetting("agent-team")}
         description={gt("Named agent-team roles. Threads can override them.")}
@@ -543,6 +866,7 @@ export function AgentTeamSettings({
                 updateSettings({
                   agentRoles: [...DEFAULT_AGENT_ROLES],
                   agentRoleAssignments: {},
+                  agentTeams: defaultAgentTeams(),
                 })
               }
             />
@@ -556,7 +880,7 @@ export function AgentTeamSettings({
           environmentId={environmentId}
           scopeKey={scopeKey}
           roles={roles}
-          assignments={assignments}
+          teams={teams}
           mixed={mixed}
           readOnly={effectiveReadOnly}
           modelDisabledReason={modelDisabledReason}

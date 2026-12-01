@@ -105,7 +105,7 @@ describe("marketplaceStdioServers", () => {
     expect(darwinServers[0]?.command).toBe("npx");
   });
 
-  it("returns no servers and empty provider configs when npxAvailable is false", () => {
+  it("returns no npx-backed servers and empty provider configs when npxAvailable is false", () => {
     const servers = marketplaceStdioServers({
       enabledIds: ["filesystem", "memory", "postgres"],
       cwd: "/repo",
@@ -121,6 +121,97 @@ describe("marketplaceStdioServers", () => {
     expect(codexMarketplaceConfig(servers)).toEqual({});
     expect(acpMarketplaceMcpServers(servers)).toEqual([]);
     expect(openCodeMarketplaceMcpServers(servers)).toEqual([]);
+  });
+
+  it("keeps embedded servers when npx is unavailable and catalogs the requested MCP servers", () => {
+    const servers = marketplaceStdioServers({
+      enabledIds: ["ponytail", "superpowers", "playwright", "deepwiki"],
+      cwd: null,
+      platform: "linux",
+      npxAvailable: false,
+    });
+    expect(servers).toEqual([
+      {
+        id: "ponytail",
+        command: "ec",
+        args: ["__mcp-ponytail"],
+        runtime: "embedded",
+        env: { ELECTRON_RUN_AS_NODE: "1" },
+      },
+    ]);
+    expect(claudeMarketplaceMcpServers(servers, { npxAvailable: false }).ponytail).toMatchObject({
+      type: "stdio",
+      command: "ec",
+      args: ["__mcp-ponytail"],
+      env: { ELECTRON_RUN_AS_NODE: "1" },
+    });
+
+    const ponytailWithEnv = marketplaceStdioServers({
+      enabledIds: ["ponytail"],
+      cwd: null,
+      platform: "win32",
+      env: {
+        Path: "C:\\Windows\\System32",
+        APPDATA: "C:\\Users\\dev\\AppData\\Roaming",
+        ponytail_default_mode: "ultra",
+        UNRELATED_SECRET: "do-not-leak",
+      },
+    });
+    expect(ponytailWithEnv).toEqual([
+      {
+        id: "ponytail",
+        command: "ec",
+        args: ["__mcp-ponytail"],
+        runtime: "embedded",
+        env: {
+          Path: "C:\\Windows\\System32",
+          APPDATA: "C:\\Users\\dev\\AppData\\Roaming",
+          ELECTRON_RUN_AS_NODE: "1",
+          PONYTAIL_DEFAULT_MODE: "ultra",
+        },
+      },
+    ]);
+    expect(claudeMarketplaceMcpServers(ponytailWithEnv).ponytail?.env).toEqual({
+      Path: "C:\\Windows\\System32",
+      APPDATA: "C:\\Users\\dev\\AppData\\Roaming",
+      ELECTRON_RUN_AS_NODE: "1",
+      PONYTAIL_DEFAULT_MODE: "ultra",
+    });
+    expect(cursorMarketplaceMcpServers(ponytailWithEnv).ponytail?.env).toEqual({
+      Path: "C:\\Windows\\System32",
+      APPDATA: "C:\\Users\\dev\\AppData\\Roaming",
+      ELECTRON_RUN_AS_NODE: "1",
+      PONYTAIL_DEFAULT_MODE: "ultra",
+    });
+    expect(codexMarketplaceConfig(ponytailWithEnv)["mcp_servers.ponytail"]?.env).toEqual({
+      Path: "C:\\Windows\\System32",
+      APPDATA: "C:\\Users\\dev\\AppData\\Roaming",
+      ELECTRON_RUN_AS_NODE: "1",
+      PONYTAIL_DEFAULT_MODE: "ultra",
+    });
+    expect(acpMarketplaceMcpServers(ponytailWithEnv)[0]?.env).toEqual([
+      { name: "Path", value: "C:\\Windows\\System32" },
+      { name: "APPDATA", value: "C:\\Users\\dev\\AppData\\Roaming" },
+      { name: "ELECTRON_RUN_AS_NODE", value: "1" },
+      { name: "PONYTAIL_DEFAULT_MODE", value: "ultra" },
+    ]);
+    expect(openCodeMarketplaceMcpServers(ponytailWithEnv)[0]?.config.environment).toEqual({
+      Path: "C:\\Windows\\System32",
+      APPDATA: "C:\\Users\\dev\\AppData\\Roaming",
+      ELECTRON_RUN_AS_NODE: "1",
+      PONYTAIL_DEFAULT_MODE: "ultra",
+    });
+
+    const withNpx = marketplaceStdioServers({
+      enabledIds: ["superpowers", "playwright", "deepwiki"],
+      cwd: null,
+      platform: "linux",
+    });
+    expect(withNpx.map((server) => [server.id, server.args])).toEqual([
+      ["superpowers", ["-y", "superpowers-mcp@6.5.1"]],
+      ["playwright", ["-y", "@playwright/mcp@0.0.86"]],
+      ["deepwiki", ["-y", "mcp-remote@0.17.2", "https://mcp.deepwiki.com/mcp"]],
+    ]);
   });
 
   it("skips filesystem without cwd and strictly gates postgres without credentials", () => {
@@ -153,6 +244,7 @@ describe("marketplaceStdioServers", () => {
       id: "postgres",
       command: "npx",
       args: ["-y", "@bytebase/dbhub", "--transport", "stdio", "--readonly"],
+      runtime: "npx",
       env: {
         PATH: "/usr/local/bin",
         DSN: url,
@@ -164,6 +256,10 @@ describe("marketplaceStdioServers", () => {
       "filesystem",
       "memory",
       "postgres",
+      "ponytail",
+      "superpowers",
+      "playwright",
+      "deepwiki",
     ]);
     const postgresEntry = MCP_MARKETPLACE_SERVERS.find((server) => server.id === "postgres");
     expect(postgresEntry?.args).toEqual([

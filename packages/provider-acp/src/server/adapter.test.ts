@@ -166,6 +166,7 @@ describe("AcpAdapterV2 marketplace MCP context", () => {
                           id: "postgres" as const,
                           command: "npx",
                           args: ["-y", "@bytebase/dbhub", "--transport", "stdio", "--readonly"],
+                          runtime: "npx" as const,
                           env: { DATABASE_URL: dsn },
                         },
                       ]

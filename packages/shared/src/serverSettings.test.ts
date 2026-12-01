@@ -19,6 +19,7 @@ import { resolveProjectScripts } from "./projectScripts.ts";
 import {
   applyServerSettingsPatch,
   fallbackTextGenerationModelSelection,
+  migrateLegacyAgentTeamSettings,
   modelPreferencesMigrationPatch,
   resolveModelPreferences,
   isModelSelectionProviderEnabled,
@@ -94,6 +95,109 @@ describe("fallbackTextGenerationModelSelection", () => {
       orchestrator: lead,
     });
   });
+  it("keeps named teams canonical while mirroring the two legacy fields", () => {
+    const lead = { instanceId: ProviderInstanceId.make("codex"), model: "lead" };
+    const fallback = { instanceId: ProviderInstanceId.make("claude"), model: "fallback" };
+    const cheapLead = { instanceId: ProviderInstanceId.make("codex"), model: "cheap-lead" };
+    const teams = [
+      { id: "team1", label: "Strong models", assignments: { orchestrator: lead } },
+      { id: "team2", label: "Fallbacks", assignments: { orchestrator: fallback } },
+      { id: "cheap", label: "Cheap models", assignments: { orchestrator: cheapLead } },
+    ];
+
+    const patched = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, { agentTeams: teams });
+    expect(patched.agentTeams).toEqual(teams);
+    expect(patched.agentRoleAssignments).toEqual({ orchestrator: lead });
+    expect(
+      patched.agentRoles.find((role) => role.id === "orchestrator")?.fallbackModelSelection,
+    ).toEqual(fallback);
+
+    const legacyWrite = applyServerSettingsPatch(patched, {
+      agentRoleAssignments: { orchestrator: cheapLead },
+    });
+    expect(legacyWrite.agentTeams.find((team) => team.id === "team1")?.assignments).toEqual({
+      orchestrator: cheapLead,
+    });
+    expect(legacyWrite.agentTeams.find((team) => team.id === "cheap")?.assignments).toEqual({
+      orchestrator: cheapLead,
+    });
+  });
+
+  it("seeds empty legacy team objects from pre-team-list settings", () => {
+    const lead = { instanceId: ProviderInstanceId.make("codex"), model: "lead" };
+    const fallback = { instanceId: ProviderInstanceId.make("claude"), model: "fallback" };
+    const migrated = migrateLegacyAgentTeamSettings({
+      ...DEFAULT_SERVER_SETTINGS,
+      agentRoleAssignments: { orchestrator: lead },
+      agentRoles: DEFAULT_SERVER_SETTINGS.agentRoles.map((role) =>
+        role.id === "orchestrator" ? { ...role, fallbackModelSelection: fallback } : role,
+      ),
+    });
+
+    expect(migrated.agentTeams.find((team) => team.id === "team1")?.assignments).toEqual({
+      orchestrator: lead,
+    });
+    expect(migrated.agentTeams.find((team) => team.id === "team2")?.assignments).toEqual({
+      orchestrator: fallback,
+    });
+  });
+
+  it("mirrors priority positions 0 and 1 without corrupting reordered teams", () => {
+    const lead = { instanceId: ProviderInstanceId.make("codex"), model: "lead" };
+    const fallback = { instanceId: ProviderInstanceId.make("claude"), model: "fallback" };
+    const cheapLead = { instanceId: ProviderInstanceId.make("codex"), model: "cheap-lead" };
+    const updatedCheapLead = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "cheap-lead-v2",
+    };
+
+    const reorderedTeams = [
+      { id: "cheap", label: "Cheap models", assignments: { orchestrator: cheapLead } },
+      { id: "team1", label: "Strong models", assignments: { orchestrator: lead } },
+      { id: "team2", label: "Fallbacks", assignments: { orchestrator: fallback } },
+    ];
+
+    const patched = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      agentTeams: reorderedTeams,
+    });
+    expect(patched.agentTeams).toEqual(reorderedTeams);
+    expect(patched.agentRoleAssignments).toEqual({ orchestrator: cheapLead });
+    expect(
+      patched.agentRoles.find((role) => role.id === "orchestrator")?.fallbackModelSelection,
+    ).toEqual(lead);
+
+    const legacyWrite = applyServerSettingsPatch(patched, {
+      agentRoleAssignments: { orchestrator: updatedCheapLead },
+    });
+    expect(legacyWrite.agentTeams.map((team) => team.id)).toEqual(["cheap", "team1", "team2"]);
+    expect(legacyWrite.agentTeams[0]?.assignments).toEqual({ orchestrator: updatedCheapLead });
+    expect(legacyWrite.agentTeams[1]?.assignments).toEqual({ orchestrator: lead });
+    expect(legacyWrite.agentTeams[2]?.assignments).toEqual({ orchestrator: fallback });
+  });
+
+  it("skips legacy migration seeding when any team already has assignments", () => {
+    const cheapLead = { instanceId: ProviderInstanceId.make("codex"), model: "cheap-lead" };
+    const fallback = { instanceId: ProviderInstanceId.make("claude"), model: "fallback" };
+    const migrated = migrateLegacyAgentTeamSettings({
+      ...DEFAULT_SERVER_SETTINGS,
+      agentRoleAssignments: { orchestrator: cheapLead },
+      agentRoles: DEFAULT_SERVER_SETTINGS.agentRoles.map((role) =>
+        role.id === "orchestrator" ? { ...role, fallbackModelSelection: fallback } : role,
+      ),
+      agentTeams: [
+        { id: "cheap", label: "Cheap models", assignments: { orchestrator: cheapLead } },
+        { id: "team1", label: "Team 1", assignments: {} },
+        { id: "team2", label: "Team 2", assignments: {} },
+      ],
+    });
+
+    expect(migrated.agentTeams.find((team) => team.id === "team1")?.assignments).toEqual({});
+    expect(migrated.agentTeams.find((team) => team.id === "team2")?.assignments).toEqual({});
+    expect(migrated.agentTeams.find((team) => team.id === "cheap")?.assignments).toEqual({
+      orchestrator: cheapLead,
+    });
+  });
+
   it("falls back to a configured non-default instance", () => {
     const configured = ProviderInstanceId.make("codex_work");
     const providerInstances = {

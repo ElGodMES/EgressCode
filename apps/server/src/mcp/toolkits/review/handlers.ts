@@ -293,29 +293,21 @@ const handlers = {
           ? { explicitChecklistItemId: input.checklistItemId }
           : {}),
       });
-      const pinnedVerifyCmd = protocol.linkedChecklistItem?.verifyCmd?.trim();
-      if (input.verifyCmd !== undefined) {
-        const requestedVerifyCmd = input.verifyCmd.trim();
-        if (protocol.isIndependentReviewer) {
-          if (pinnedVerifyCmd === undefined || requestedVerifyCmd !== pinnedVerifyCmd) {
-            return yield* new OrchestratorMcpFailure({
-              code: "capability_denied",
-              message:
-                "Independent Reviewer threads cannot run a custom verifyCmd override unless it matches the linked checklist item's verifyCmd.",
-            });
-          }
-        } else if (pinnedVerifyCmd !== undefined && requestedVerifyCmd !== pinnedVerifyCmd) {
-          return yield* new OrchestratorMcpFailure({
-            code: "capability_denied",
-            message: "Custom verifyCmd override must match the linked checklist item's verifyCmd.",
-          });
-        }
+      const pinnedVerifyCmd = protocol.linkedChecklistItem?.verifyCmd?.trim() || undefined;
+      if (
+        input.verifyCmd !== undefined &&
+        !protocol.isIndependentReviewer &&
+        pinnedVerifyCmd !== undefined &&
+        input.verifyCmd.trim() !== pinnedVerifyCmd
+      ) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: "Custom verifyCmd override must match the linked checklist item's verifyCmd.",
+        });
       }
       const effectiveVerifyCmd =
         input.verifyCmd ??
-        (pinnedVerifyCmd !== undefined && pinnedVerifyCmd.length > 0
-          ? TrimmedNonEmptyString.make(pinnedVerifyCmd)
-          : undefined);
+        (pinnedVerifyCmd !== undefined ? TrimmedNonEmptyString.make(pinnedVerifyCmd) : undefined);
       const random = yield* SecureRandom.SecureRandom;
       const runId = TrimmedNonEmptyString.make(yield* random.uuidV4());
       const reviewVerification = yield* ReviewVerificationService.ReviewVerificationService;

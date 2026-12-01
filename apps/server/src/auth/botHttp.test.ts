@@ -5,6 +5,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { EnvironmentHttpApi, type OrchestrationV2ServerCommand } from "@egresscode/contracts";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Context from "effect/Context";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
@@ -28,11 +29,12 @@ import * as botHttp from "./botHttp.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { ProjectionStoreThreadNotFoundError } from "../orchestration-v2/ProjectionStore.ts";
 import * as DateTime from "effect/DateTime";
+// @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
+// @effect-diagnostics nodeBuiltinImport:off
 import * as NodePath from "node:path";
 import * as Stream from "effect/Stream";
-import * as Option from "effect/Option";
 import {
   DEFAULT_SERVER_SETTINGS,
   PlanId,
@@ -41,27 +43,38 @@ import {
   ProviderInstanceId,
   RunId,
   ThreadId,
+  UsageDay,
+  UsageLimitSourceId,
+  type AgentTeam,
+  type ModelSelection,
   type OrchestrationV2ThreadProjection,
+  type ServerProvider,
+  type UsageLimitSourceSnapshot,
+  type UsageSummary,
 } from "@egresscode/contracts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
+import * as UsageService from "../usage/UsageService.ts";
 
 const botOrchestratorId = ProviderInstanceId.make("orch-inst");
 const botCoderId = ProviderInstanceId.make("coder-inst");
 
 const botTeamTestState = {
   roleAssignments: undefined as
-    | Record<string, { readonly instanceId: typeof botOrchestratorId.Type; readonly model: string }>
+    | Record<string, { readonly instanceId: ProviderInstanceId; readonly model: string }>
     | undefined,
+  agentTeams: undefined as ReadonlyArray<AgentTeam> | undefined,
+  defaultModelSelection: undefined as ModelSelection | undefined,
+  providers: undefined as ReadonlyArray<ServerProvider> | undefined,
+  usageSummary: null as UsageSummary | null,
+  limitSources: [] as ReadonlyArray<UsageLimitSourceSnapshot>,
+  threadMessagesOverride: undefined as OrchestrationV2ThreadProjection["messages"] | undefined,
 };
 
-const readyTeamProvider = (
-  instanceId: typeof botOrchestratorId.Type,
-  displayName: string,
-  model: string,
-) => ({
+const readyTeamProvider = (instanceId: ProviderInstanceId, displayName: string, model: string) => ({
   instanceId,
   driver: ProviderDriverKind.make("cursor"),
   displayName,
@@ -73,20 +86,52 @@ const readyTeamProvider = (
   auth: { status: "authenticated" as const },
   checkedAt: "2026-04-10T00:00:00.000Z",
   models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
+  slashCommands: [],
+  skills: [],
 });
 
 const layerBotTeamSettings = Layer.mock(ServerSettings.ServerSettingsService)({
   getSettings: Effect.sync(() => ({
     ...DEFAULT_SERVER_SETTINGS,
-    agentRoleAssignments: botTeamTestState.roleAssignments,
+    ...(botTeamTestState.agentTeams !== undefined
+      ? { agentTeams: botTeamTestState.agentTeams }
+      : {}),
+    ...(botTeamTestState.defaultModelSelection !== undefined
+      ? { defaultModelSelection: botTeamTestState.defaultModelSelection }
+      : {}),
+    ...(botTeamTestState.roleAssignments !== undefined
+      ? { agentRoleAssignments: botTeamTestState.roleAssignments }
+      : {}),
   })),
 });
 
 const layerBotTeamProviders = Layer.mock(ProviderRegistry.ProviderRegistry)({
-  getProviders: Effect.succeed([
-    readyTeamProvider(botOrchestratorId, "Orchestrator", "composer-lead"),
-    readyTeamProvider(botCoderId, "Coder Prov", "composer-coder"),
-  ]),
+  getProviders: Effect.sync(
+    () =>
+      botTeamTestState.providers ?? [
+        readyTeamProvider(botOrchestratorId, "Orchestrator", "composer-lead"),
+        readyTeamProvider(botCoderId, "Coder Prov", "composer-coder"),
+      ],
+  ),
+});
+
+const layerUsageServiceTest = Layer.mock(UsageService.UsageService)({
+  readSummary: (input) =>
+    botTeamTestState.usageSummary !== null
+      ? Effect.succeed({
+          ...botTeamTestState.usageSummary,
+          sinceDay: input.sinceDay,
+          untilDay: input.untilDay,
+          buckets: botTeamTestState.usageSummary.buckets.map((bucket) => ({
+            ...bucket,
+            day: input.sinceDay,
+          })),
+        })
+      : Effect.die(new Error("no usage summary configured")),
+});
+
+const layerUsageLimitSourcesTest = Layer.mock(UsageLimitSources.UsageLimitSources)({
+  current: Effect.sync(() => botTeamTestState.limitSources),
 });
 
 const enableBotTeamAssignments = () => {
@@ -98,6 +143,12 @@ const enableBotTeamAssignments = () => {
 
 const disableBotTeamAssignments = () => {
   botTeamTestState.roleAssignments = undefined;
+  botTeamTestState.agentTeams = undefined;
+  botTeamTestState.defaultModelSelection = undefined;
+  botTeamTestState.providers = undefined;
+  botTeamTestState.usageSummary = null;
+  botTeamTestState.limitSources = [];
+  botTeamTestState.threadMessagesOverride = undefined;
 };
 
 const threadNow = DateTime.makeUnsafe("2026-01-15T15:00:00.000Z");
@@ -181,7 +232,7 @@ const projectionFixture = (): OrchestrationV2ThreadProjection =>
     providerThreads: [],
     providerTurns: [],
     runtimeRequests: [],
-    messages: [
+    messages: botTeamTestState.threadMessagesOverride ?? [
       {
         id: "msg-1",
         threadId: botThreadId,
@@ -224,7 +275,7 @@ const projectionFixture = (): OrchestrationV2ThreadProjection =>
     contextTransfers: [],
     visibleTurnItems: [],
     updatedAt: threadNow,
-  }) as OrchestrationV2ThreadProjection;
+  }) as unknown as OrchestrationV2ThreadProjection;
 
 const shellThread = {
   id: botThreadId,
@@ -247,10 +298,11 @@ const layerThreadManagement = () =>
     getThreadSnapshot: (threadId) =>
       postDispatchState.knownThreadIds.has(threadId)
         ? Effect.succeed({
+            schemaVersion: 1,
             projection: projectionFixture(),
             snapshotSequence: 1,
           })
-        : Effect.fail({ cause: new ProjectionStoreThreadNotFoundError({ threadId }) }),
+        : Effect.fail({ cause: new ProjectionStoreThreadNotFoundError({ threadId }) } as never),
     dispatch: (command) => {
       if (postDispatchState.failDispatch) {
         return Effect.fail({ _tag: "OrchestratorV2RejectedCommandError" } as never);
@@ -311,7 +363,7 @@ const projectCatalogState = {
       updatedAt: threadNow,
     },
   ] as Array<{
-    id: typeof ProjectId.Type;
+    id: ProjectId;
     title: string;
     workspaceRoot: string;
     archivedAt: null;
@@ -325,19 +377,17 @@ const projectCatalogState = {
 const layerProjectServiceTest = Layer.succeed(
   ProjectService.ProjectService,
   ProjectService.ProjectService.of({
-    getById: (projectId) => {
+    getById: (projectId: ProjectId) => {
       const shell = projectCatalogState.shells.find((entry) => entry.id === projectId);
       if (shell === undefined) {
-        return Effect.succeed(Option.none());
+        return Effect.succeedNone;
       }
-      return Effect.succeed(
-        Option.some({
-          id: shell.id,
-          title: shell.title,
-          workspaceRoot: shell.workspaceRoot,
-          deletedAt: null,
-        } as never),
-      );
+      return Effect.succeedSome({
+        id: shell.id,
+        title: shell.title,
+        workspaceRoot: shell.workspaceRoot,
+        deletedAt: null,
+      } as never);
     },
     listShells: () => Effect.succeed(projectCatalogState.shells as never),
   } as never),
@@ -346,7 +396,7 @@ const layerProjectServiceTest = Layer.succeed(
 const layerThreadLaunchTest = Layer.succeed(
   ThreadLaunchService.ThreadLaunchService,
   ThreadLaunchService.ThreadLaunchService.of({
-    launch: (input) =>
+    launch: (input: ThreadLaunchService.ThreadLaunchInput) =>
       Effect.sync(() => {
         launchState.launches.push(input);
         const commandKey = `${input.commandId}`;
@@ -405,7 +455,18 @@ const layerRoutes = HttpApiBuilder.layer(BotTestApi).pipe(
   Layer.provide(layerThreadLaunchTest),
   Layer.provide(layerBotTeamSettings),
   Layer.provide(layerBotTeamProviders),
+  Layer.provide(layerUsageServiceTest),
+  Layer.provide(layerUsageLimitSourcesTest),
 );
+
+const createBotTestHandler = (disableLogger = true) => {
+  const web = HttpRouter.toWebHandler(layerRoutes, { disableLogger });
+  const emptyContext = Context.empty();
+  return {
+    handler: (request: Request) => web.handler(request, emptyContext as never),
+    dispose: web.dispose,
+  };
+};
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
@@ -425,9 +486,7 @@ const devCookie = (handler: (req: Request) => Promise<Response>) =>
 
 it.effect("rejects unauthorized bot credential mint and revoke", () =>
   Effect.gen(function* () {
-    const handler = yield* Effect.sync(() =>
-      HttpRouter.toWebHandler(layerRoutes, { disableLogger: true }),
-    );
+    const handler = yield* Effect.sync(() => createBotTestHandler(true));
     yield* Effect.acquireUseRelease(
       Effect.succeed(handler),
       (env) =>
@@ -456,9 +515,7 @@ it.effect("rejects unauthorized bot credential mint and revoke", () =>
 
 it.effect("mint, auth, revoke, and never echoes the token in errors", () =>
   Effect.gen(function* () {
-    const handler = yield* Effect.sync(() =>
-      HttpRouter.toWebHandler(layerRoutes, { disableLogger: true }),
-    );
+    const handler = yield* Effect.sync(() => createBotTestHandler(true));
     yield* Effect.acquireUseRelease(
       Effect.succeed(handler),
       (env) =>
@@ -526,9 +583,7 @@ it.effect("mint, auth, revoke, and never echoes the token in errors", () =>
 
 it.effect("read-only bot tokens cannot post messages", () =>
   Effect.gen(function* () {
-    const handler = yield* Effect.sync(() =>
-      HttpRouter.toWebHandler(layerRoutes, { disableLogger: true }),
-    );
+    const handler = yield* Effect.sync(() => createBotTestHandler(true));
     yield* Effect.acquireUseRelease(
       Effect.succeed(handler),
       (env) =>
@@ -568,9 +623,7 @@ it.effect("read-only bot tokens cannot post messages", () =>
 
 it.effect("refuses non-loopback bot peers and allows loopback", () =>
   Effect.gen(function* () {
-    const handler = yield* Effect.sync(() =>
-      HttpRouter.toWebHandler(layerRoutes, { disableLogger: true }),
-    );
+    const handler = yield* Effect.sync(() => createBotTestHandler(true));
     yield* Effect.acquireUseRelease(
       Effect.succeed(handler),
       (env) =>
@@ -607,9 +660,7 @@ it.effect("refuses non-loopback bot peers and allows loopback", () =>
 
 it.effect("serves JSON from /bot/v1 instead of the SPA shell", () =>
   Effect.gen(function* () {
-    const handler = yield* Effect.sync(() =>
-      HttpRouter.toWebHandler(layerRoutes, { disableLogger: true }),
-    );
+    const handler = yield* Effect.sync(() => createBotTestHandler(true));
     yield* Effect.acquireUseRelease(
       Effect.succeed(handler),
       (env) =>
@@ -634,7 +685,7 @@ const mintReadBotToken = (handler: (req: Request) => Promise<Response>) =>
         body: encodeJson({ name: "Reader", scope: "read" }),
       }),
     );
-    return (await mint.json()) as { token: string };
+    return (await mint.json()) as { id: string; token: string };
   });
 
 const mintPostBotToken = (handler: (req: Request) => Promise<Response>, name = "Procury") =>
@@ -655,9 +706,7 @@ it.effect("posts bot messages with prefix, audit, and sendWithoutTeam modes", ()
     postDispatchState.calls.length = 0;
     postDispatchState.failDispatch = false;
     enableBotTeamAssignments();
-    const handler = yield* Effect.sync(() =>
-      HttpRouter.toWebHandler(layerRoutes, { disableLogger: true }),
-    );
+    const handler = yield* Effect.sync(() => createBotTestHandler(true));
     yield* Effect.acquireUseRelease(
       Effect.succeed(handler),
       (env) =>
@@ -755,9 +804,7 @@ it.effect("rejects bot posts without writing audit lines", () =>
   Effect.gen(function* () {
     postDispatchState.calls.length = 0;
     postDispatchState.failDispatch = false;
-    const handler = yield* Effect.sync(() =>
-      HttpRouter.toWebHandler(layerRoutes, { disableLogger: true }),
-    );
+    const handler = yield* Effect.sync(() => createBotTestHandler(true));
     yield* Effect.acquireUseRelease(
       Effect.succeed(handler),
       (env) =>
@@ -827,9 +874,7 @@ it.effect("rejects bot posts without writing audit lines", () =>
 
 it.effect("reads threads with messages, subagents, checklist, and ET offsets", () =>
   Effect.gen(function* () {
-    const handler = yield* Effect.sync(() =>
-      HttpRouter.toWebHandler(layerRoutes, { disableLogger: true }),
-    );
+    const handler = yield* Effect.sync(() => createBotTestHandler(true));
     yield* Effect.acquireUseRelease(
       Effect.succeed(handler),
       (env) =>
@@ -841,7 +886,10 @@ it.effect("reads threads with messages, subagents, checklist, and ET offsets", (
             }),
           );
           expect(response.status).toBe(200);
-          const body = await response.json();
+          const body = (await response.json()) as {
+            readonly messages: ReadonlyArray<{ readonly id: string; readonly createdAt: string }>;
+            readonly nextCursor: string | null;
+          };
           expect(body).toMatchObject({
             id: botThreadId,
             status: "running",
@@ -850,7 +898,7 @@ it.effect("reads threads with messages, subagents, checklist, and ET offsets", (
           });
           expect(body.messages).toHaveLength(1);
           expect(body.messages[0]).toMatchObject({ id: "msg-1" });
-          expect(body.messages[0].createdAt).toBe("2026-01-01T07:00:00.000-05:00");
+          expect(body.messages[0]?.createdAt).toBe("2026-01-01T07:00:00.000-05:00");
           expect(body.nextCursor).toBe("msg-1");
 
           const tail = await env.handler(
@@ -858,10 +906,13 @@ it.effect("reads threads with messages, subagents, checklist, and ET offsets", (
               headers: { authorization: `Bearer ${token}` },
             }),
           );
-          const paged = await tail.json();
+          const paged = (await tail.json()) as {
+            readonly messages: ReadonlyArray<{ readonly id: string; readonly createdAt: string }>;
+            readonly nextCursor: string | null;
+          };
           expect(paged.messages).toHaveLength(1);
           expect(paged.messages[0]).toMatchObject({ id: "msg-2" });
-          expect(paged.messages[0].createdAt).toBe("2026-07-01T08:00:00.000-04:00");
+          expect(paged.messages[0]?.createdAt).toBe("2026-07-01T08:00:00.000-04:00");
           expect(paged.nextCursor).toBeNull();
 
           const bad = await env.handler(
@@ -881,9 +932,7 @@ it.effect(
   () =>
     Effect.gen(function* () {
       launchState.launches.length = 0;
-      const handler = yield* Effect.sync(() =>
-        HttpRouter.toWebHandler(layerRoutes, { disableLogger: false }),
-      );
+      const handler = yield* Effect.sync(() => createBotTestHandler(false));
       yield* Effect.acquireUseRelease(
         Effect.succeed(handler),
         (env) =>
@@ -967,9 +1016,7 @@ it.effect("lists bot projects and resolves default project selection on create",
         updatedAt: DateTime.makeUnsafe("2026-01-02T00:00:00.000Z"),
       },
     ];
-    const handler = yield* Effect.sync(() =>
-      HttpRouter.toWebHandler(layerRoutes, { disableLogger: true }),
-    );
+    const handler = yield* Effect.sync(() => createBotTestHandler(true));
     yield* Effect.acquireUseRelease(
       Effect.succeed(handler),
       (env) =>
@@ -1016,9 +1063,7 @@ it.effect("returns project_not_found when the bot create catalog is empty", () =
   Effect.gen(function* () {
     launchState.launches.length = 0;
     projectCatalogState.shells = [];
-    const handler = yield* Effect.sync(() =>
-      HttpRouter.toWebHandler(layerRoutes, { disableLogger: true }),
-    );
+    const handler = yield* Effect.sync(() => createBotTestHandler(true));
     yield* Effect.acquireUseRelease(
       Effect.succeed(handler),
       (env) =>
@@ -1073,9 +1118,7 @@ it.effect("creates bot thread with formatted prefix, audit, and ensures idempote
         updatedAt: threadNow,
       },
     ];
-    const handler = yield* Effect.sync(() =>
-      HttpRouter.toWebHandler(layerRoutes, { disableLogger: true }),
-    );
+    const handler = yield* Effect.sync(() => createBotTestHandler(true));
     yield* Effect.acquireUseRelease(
       Effect.succeed(handler),
       (env) =>
@@ -1108,15 +1151,30 @@ it.effect("creates bot thread with formatted prefix, audit, and ensures idempote
 
           const createRes = await create(createPayload);
           expect(createRes.status).toBe(200);
-          const body = (await createRes.json()) as { threadId: string };
+          const body = (await createRes.json()) as {
+            threadId: string;
+            team?: {
+              id: string;
+              label: string;
+              isDefault: boolean;
+              orchestrator: { instanceId: string; model: string } | null;
+            } | null;
+          };
           expect(body.threadId).toBe("bot-cmd-12345");
+          expect(body.team).toEqual({
+            id: "team1",
+            label: "Team 1",
+            isDefault: true,
+            orchestrator: {
+              instanceId: botOrchestratorId,
+              model: "composer-lead",
+            },
+          });
           expect(launchState.launches).toHaveLength(1);
-          expect(launchState.launches[0]?.initialMessage?.text).toContain(
-            "You are leading an agent team",
-          );
-          expect(launchState.launches[0]?.initialMessage?.text).toContain(
+          expect(launchState.launches[0]?.initialMessage?.text).toBe(
             "[Bot: Procury] Investigate performance regression",
           );
+          expect(launchState.launches[0]?.initialMessage?.teamSlot).toBe("team1");
           expect(launchState.launches[0]?.modelSelection).toEqual({
             instanceId: botOrchestratorId,
             model: "composer-lead",
@@ -1140,12 +1198,15 @@ it.effect("creates bot thread with formatted prefix, audit, and ensures idempote
             }),
           );
           expect(plainCreate.status).toBe(200);
+          const plainBody = (await plainCreate.json()) as {
+            threadId: string;
+            team?: unknown;
+          };
+          expect(plainBody.team).toBeNull();
           expect(launchState.launches[0]?.initialMessage?.text).toBe(
             "[Bot: Procury] Investigate performance regression",
           );
-          expect(launchState.launches[0]?.initialMessage?.text).not.toContain(
-            "You are leading an agent team",
-          );
+          expect(launchState.launches[0]?.initialMessage?.teamSlot).toBeNull();
 
           expect(auditLinesState).toHaveLength(2);
           expect(auditLinesState[0]).toMatchObject({
@@ -1178,4 +1239,674 @@ it.effect("creates bot thread with formatted prefix, audit, and ensures idempote
     Effect.ensuring(Effect.sync(() => disableBotTeamAssignments())),
     Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   ),
+);
+
+it.effect(
+  "lists bot teams and models with deduplicated usage, ET quota windows, and zero secret leakage",
+  () =>
+    Effect.gen(function* () {
+      const claudeId = ProviderInstanceId.make("claude-main");
+      const codexId = ProviderInstanceId.make("codex-main");
+      const geminiId = ProviderInstanceId.make("antigravity-main");
+      botTeamTestState.providers = [
+        {
+          instanceId: claudeId,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          displayName: "Claude Code",
+          enabled: true,
+          installed: true,
+          version: "2.1.0",
+          status: "ready",
+          availability: "available",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-04-10T00:00:00.000Z",
+          runtimePaths: {
+            homePath: "C:\\Users\\secret\\.claude",
+            shadowHomePath: null,
+          },
+          models: [
+            {
+              slug: "claude-opus-4-6",
+              name: "Claude Opus 4.6",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          usageLimits: {
+            checkedAt: "2026-01-15T15:00:00.000Z",
+            credentialFingerprint: "secret-fp-claude",
+            windows: [
+              {
+                id: "session",
+                kind: "session",
+                label: "5h Session",
+                usedPercent: 25,
+                resetsAt: "2026-01-15T20:00:00.000Z",
+                windowDurationMins: 300,
+              },
+            ],
+          },
+        },
+        {
+          instanceId: codexId,
+          driver: ProviderDriverKind.make("codex"),
+          displayName: "Codex",
+          enabled: true,
+          installed: true,
+          version: "1.0.0",
+          status: "ready",
+          availability: "available",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-04-10T00:00:00.000Z",
+          models: [{ slug: "gpt-5.4", name: "GPT-5.4", isCustom: false, capabilities: null }],
+        },
+        {
+          instanceId: geminiId,
+          driver: ProviderDriverKind.make("antigravity"),
+          displayName: "Antigravity",
+          enabled: true,
+          installed: true,
+          version: "1.0.0",
+          status: "ready",
+          availability: "available",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-04-10T00:00:00.000Z",
+          models: [
+            { slug: "gemini-3-pro", name: "Gemini 3 Pro", isCustom: false, capabilities: null },
+          ],
+          usageLimits: {
+            checkedAt: "2026-01-15T15:00:00.000Z",
+            windows: [],
+            unavailable: { reason: "probeFailed", message: "Quota probe timed out" },
+          },
+        },
+        {
+          instanceId: ProviderInstanceId.make("codex-unauth"),
+          driver: ProviderDriverKind.make("codex"),
+          displayName: "Codex Unauth",
+          enabled: true,
+          installed: true,
+          version: "1.0.0",
+          status: "ready",
+          availability: "available",
+          auth: { status: "unauthenticated", email: "codex-secret@example.com" },
+          checkedAt: "2026-04-10T00:00:00.000Z",
+          models: [
+            { slug: "gpt-5.4-mini", name: "GPT-5.4 Mini", isCustom: false, capabilities: null },
+          ],
+          usageLimits: {
+            checkedAt: "2026-01-15T15:00:00.000Z",
+            windows: [],
+            unavailable: {
+              reason: "probeFailed",
+              message: 'Codex probe failed with CODEX_HOME set to "C:\\Users\\secret\\.codex-home"',
+            },
+          },
+        },
+      ] as unknown as ReadonlyArray<ServerProvider>;
+
+      botTeamTestState.defaultModelSelection = { instanceId: claudeId, model: "claude-opus-4-6" };
+      botTeamTestState.agentTeams = [
+        {
+          id: "team1",
+          label: "T.Claude",
+          assignments: {
+            orchestrator: { instanceId: claudeId, model: "claude-opus-4-6" },
+            coder: { instanceId: claudeId, model: "claude-opus-4-6" },
+            reviewer: { instanceId: codexId, model: "gpt-5.4" },
+          },
+        },
+        {
+          id: "team2",
+          label: "T.Gemini",
+          assignments: {
+            orchestrator: { instanceId: geminiId, model: "gemini-3-pro" },
+            coder: { instanceId: codexId, model: "gpt-5.4" },
+          },
+        },
+        {
+          id: "team3",
+          label: "T.Unauth",
+          assignments: {
+            orchestrator: { instanceId: geminiId, model: "gemini-3-pro" },
+            coder: {
+              instanceId: ProviderInstanceId.make("codex-unauth"),
+              model: "gpt-5.4-mini",
+            },
+          },
+        },
+      ];
+
+      const fixedDay = UsageDay.make("2026-01-15");
+
+      botTeamTestState.usageSummary = {
+        contractVersion: 6,
+        readAt: "2026-01-15T15:00:00.000Z",
+        timeZone: "America/New_York",
+        sinceDay: fixedDay,
+        untilDay: fixedDay,
+        buckets: [
+          {
+            day: fixedDay,
+            provider: "claude",
+            model: "claude-opus-4-6",
+            sourcePath: "C:\\Users\\secret\\.claude\\projects\\secret.jsonl",
+            totals: {
+              uncachedInputTokens: 100,
+              cachedInputTokens: 50,
+              cacheCreationTokens: 25,
+              outputTokens: 40,
+              reasoningTokens: 10,
+            },
+            costUsd: 1.5,
+            cacheSavingsUsd: 0.2,
+            costSource: "modelPriced",
+            records: 3,
+            unpricedRecords: 0,
+            sessions: 1,
+          },
+          {
+            day: fixedDay,
+            provider: "codex",
+            model: "gpt-5.4",
+            totals: {
+              uncachedInputTokens: 200,
+              cachedInputTokens: 0,
+              cacheCreationTokens: 0,
+              outputTokens: 60,
+              reasoningTokens: 0,
+            },
+            costUsd: 0.5,
+            cacheSavingsUsd: 0,
+            costSource: "modelPriced",
+            records: 2,
+            unpricedRecords: 0,
+            sessions: 1,
+          },
+        ],
+        sources: [],
+        pricing: {
+          status: "fresh",
+          source: "litellm",
+          fetchedAt: null,
+          knownModels: 2,
+        },
+        scanDurationMs: 5,
+      };
+
+      botTeamTestState.limitSources = [
+        {
+          id: UsageLimitSourceId.make("hub-1"),
+          kind: "cliproxy",
+          label: "Hub 1",
+          endpoint: "https://hub.internal",
+          checkedAt: "2026-01-15T15:00:00.000Z",
+          accounts: [
+            {
+              id: "acct-1",
+              driver: ProviderDriverKind.make("codex"),
+              email: "private-user@example.com",
+              usageLimits: {
+                checkedAt: "2026-01-15T15:00:00.000Z",
+                credentialFingerprint: "secret-fp-codex",
+                windows: [
+                  {
+                    id: "weekly",
+                    kind: "weekly",
+                    label: "Weekly",
+                    usedPercent: 40,
+                    resetsAt: "2026-01-20T15:00:00.000Z",
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ];
+
+      const handler = yield* Effect.sync(() => createBotTestHandler(true));
+      yield* Effect.acquireUseRelease(
+        Effect.succeed(handler),
+        (env) =>
+          Effect.promise(async () => {
+            const unauth = await env.handler(new Request("http://127.0.0.1/bot/v1/teams"));
+            expect(unauth.status).toBe(401);
+
+            const { id: readId, token: readToken } = await mintReadBotToken((req) =>
+              env.handler(req),
+            );
+
+            const nonLoopback = await env.handler(
+              new Request("http://203.0.113.5/bot/v1/teams", {
+                headers: { authorization: `Bearer ${readToken}`, host: "203.0.113.5" },
+              }),
+            );
+            expect(nonLoopback.status).toBe(403);
+
+            for (const [headerName, headerValue] of [
+              ["x-forwarded-host", "evil.example.com"],
+              ["x-forwarded-for", "203.0.113.5"],
+              ["x-forwarded-proto", "https"],
+              ["forwarded", "for=203.0.113.5"],
+              ["cf-connecting-ip", "203.0.113.5"],
+            ] as const) {
+              const forwardedRes = await env.handler(
+                new Request("http://127.0.0.1/bot/v1/teams", {
+                  headers: {
+                    authorization: `Bearer ${readToken}`,
+                    [headerName]: headerValue,
+                  },
+                }),
+              );
+              expect(forwardedRes.status).toBe(403);
+            }
+
+            const spoofedHostReq = new Request("http://127.0.0.1/bot/v1/teams", {
+              headers: { authorization: `Bearer ${readToken}`, host: "127.0.0.1" },
+            });
+            Object.defineProperty(spoofedHostReq, "socket", {
+              value: { remoteAddress: "203.0.113.5", localAddress: "203.0.113.10" },
+            });
+            const spoofedHostRes = await env.handler(spoofedHostReq);
+            expect(spoofedHostRes.status).toBe(403);
+
+            const okRes = await env.handler(
+              new Request("http://127.0.0.1/bot/v1/teams", {
+                headers: { authorization: `Bearer ${readToken}` },
+              }),
+            );
+            expect(okRes.status).toBe(200);
+            const rawText = await okRes.text();
+            expect(rawText).not.toContain(readToken);
+            expect(rawText).not.toContain("private-user@example.com");
+            expect(rawText).not.toContain("codex-secret@example.com");
+            expect(rawText).not.toContain("secret-fp-");
+            expect(rawText).not.toContain("C:\\\\Users\\\\secret");
+            expect(rawText).not.toContain("CODEX_HOME");
+            expect(rawText).not.toContain(".codex-home");
+            expect(rawText).not.toContain("runtimePaths");
+            expect(rawText).not.toContain("sourcePath");
+
+            const body = JSON.parse(rawText) as {
+              defaultTeamId: string | null;
+              defaultTeamLabel: string | null;
+              teams: Array<{
+                id: string;
+                label: string;
+                isDefault: boolean;
+                available: boolean;
+                orchestrator: { instanceId: string; model: string } | null;
+                roles: Array<{ roleId: string; instanceId: string; model: string }>;
+                usage: {
+                  tracked: boolean;
+                  totals: {
+                    window: string;
+                    sinceDay: string;
+                    untilDay: string;
+                    calls: number;
+                    inputTokens: number;
+                    outputTokens: number;
+                    totalTokens: number;
+                    costUsd: number;
+                  } | null;
+                  quota: {
+                    checkedAt: string | null;
+                    windows: Array<{
+                      id: string;
+                      remainingPercent: number;
+                      resetsAt: string | null;
+                    }>;
+                    unavailableReason: string | null;
+                  };
+                };
+              }>;
+              models: Array<{
+                instanceId: string;
+                model: string;
+                isDefault: boolean;
+                available: boolean;
+              }>;
+            };
+
+            expect(body.defaultTeamId).toBe("team1");
+            expect(body.defaultTeamLabel).toBe("T.Claude");
+            expect(body.teams).toHaveLength(3);
+
+            const claudeTeam = body.teams.find((team) => team.id === "team1")!;
+            expect(claudeTeam.isDefault).toBe(true);
+            expect(claudeTeam.available).toBe(true);
+            expect(claudeTeam.roles).toHaveLength(3);
+            expect(claudeTeam.usage.tracked).toBe(true);
+            expect(claudeTeam.usage.totals).toMatchObject({
+              window: "today_et",
+              calls: 5,
+              inputTokens: 375,
+              outputTokens: 100,
+              totalTokens: 475,
+              costUsd: 2.0,
+            });
+            expect(claudeTeam.usage.totals?.sinceDay).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+            expect(claudeTeam.usage.totals?.untilDay).toBe(claudeTeam.usage.totals?.sinceDay);
+            expect(claudeTeam.usage.quota.windows).toHaveLength(2);
+            expect(claudeTeam.usage.quota.windows[0]?.remainingPercent).toBe(75);
+            expect(claudeTeam.usage.quota.windows[0]?.resetsAt).toBe(
+              "2026-01-15T15:00:00.000-05:00",
+            );
+            expect(claudeTeam.usage.quota.unavailableReason).toBeNull();
+
+            const geminiTeam = body.teams.find((team) => team.id === "team2")!;
+            expect(geminiTeam.usage.quota.windows).toHaveLength(1);
+            expect(geminiTeam.usage.quota.windows[0]?.id).toBe("weekly");
+
+            const unauthTeam = body.teams.find((team) => team.id === "team3")!;
+            expect(unauthTeam.available).toBe(false);
+            expect(unauthTeam.usage.quota.windows).toHaveLength(0);
+            expect(unauthTeam.usage.quota.unavailableReason).toBe("probeFailed");
+
+            expect(body.models.find((m) => m.model === "claude-opus-4-6")?.isDefault).toBe(true);
+            expect(body.models.find((m) => m.model === "gpt-5.4")?.isDefault).toBe(false);
+            expect(body.models.find((m) => m.model === "gpt-5.4-mini")?.available).toBe(false);
+
+            const cookie = await devCookie((req) => env.handler(req));
+            await env.handler(
+              new Request("http://127.0.0.1/api/auth/bot-credentials/revoke", {
+                method: "POST",
+                headers: { "content-type": "application/json", cookie },
+                body: encodeJson({ id: readId }),
+              }),
+            );
+            const revokedRes = await env.handler(
+              new Request("http://127.0.0.1/bot/v1/teams", {
+                headers: { authorization: `Bearer ${readToken}` },
+              }),
+            );
+            expect(revokedRes.status).toBe(401);
+          }),
+        (env) => Effect.promise(() => env.dispose()),
+      );
+    }).pipe(
+      Effect.ensuring(Effect.sync(() => disableBotTeamAssignments())),
+      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    ),
+);
+
+it.effect(
+  "selects explicit or default team on create, reports team on read, and honors teamSlot on follow-up",
+  () =>
+    Effect.gen(function* () {
+      launchState.launches.length = 0;
+      launchState.launchedThreads.clear();
+      postDispatchState.calls.length = 0;
+      postDispatchState.failDispatch = false;
+      const claudeId = ProviderInstanceId.make("claude-main");
+      const codexId = ProviderInstanceId.make("codex-main");
+      const geminiId = ProviderInstanceId.make("gemini-main");
+      const offlineId = ProviderInstanceId.make("offline-main");
+
+      botTeamTestState.providers = [
+        readyTeamProvider(claudeId, "Claude", "claude-opus-4-6"),
+        readyTeamProvider(codexId, "Codex", "gpt-5.4"),
+        readyTeamProvider(geminiId, "Gemini", "gemini-3-pro"),
+        {
+          ...readyTeamProvider(offlineId, "Offline", "offline-1"),
+          status: "error",
+        },
+      ] as unknown as ReadonlyArray<ServerProvider>;
+
+      botTeamTestState.agentTeams = [
+        {
+          id: "team1",
+          label: "T.Claude",
+          assignments: {
+            orchestrator: { instanceId: claudeId, model: "claude-opus-4-6" },
+            coder: { instanceId: codexId, model: "gpt-5.4" },
+          },
+        },
+        {
+          id: "team2",
+          label: "T.Gemini",
+          assignments: {
+            orchestrator: { instanceId: geminiId, model: "gemini-3-pro" },
+            coder: { instanceId: codexId, model: "gpt-5.4" },
+          },
+        },
+        {
+          id: "team3",
+          label: "T.Broken",
+          assignments: {
+            orchestrator: { instanceId: offlineId, model: "offline-1" },
+            coder: { instanceId: codexId, model: "gpt-5.4" },
+          },
+        },
+        {
+          id: "team4",
+          label: "T.OfflineTeammate",
+          assignments: {
+            orchestrator: { instanceId: claudeId, model: "claude-opus-4-6" },
+            coder: { instanceId: offlineId, model: "offline-1" },
+          },
+        },
+        {
+          id: "team5",
+          label: "T.Homogeneous",
+          assignments: {
+            orchestrator: { instanceId: claudeId, model: "claude-opus-4-6" },
+            coder: { instanceId: claudeId, model: "claude-opus-4-6" },
+          },
+        },
+      ];
+
+      projectCatalogState.shells = [
+        {
+          id: ProjectId.make("project-bot"),
+          title: "Project Bot",
+          workspaceRoot: "/workspace/bot",
+          archivedAt: null,
+          pinnedAt: null,
+          scripts: [],
+          createdAt: threadNow,
+          updatedAt: threadNow,
+        },
+      ];
+
+      const handler = yield* Effect.sync(() => createBotTestHandler(true));
+      yield* Effect.acquireUseRelease(
+        Effect.succeed(handler),
+        (env) =>
+          Effect.promise(async () => {
+            const { token } = await mintPostBotToken((req) => env.handler(req), "Procury");
+            const postThread = (body: unknown) =>
+              env.handler(
+                new Request("http://127.0.0.1/bot/v1/threads", {
+                  method: "POST",
+                  headers: {
+                    authorization: `Bearer ${token}`,
+                    "content-type": "application/json",
+                  },
+                  body: encodeJson(body),
+                }),
+              );
+
+            const conflict = await postThread({
+              projectId: "project-bot",
+              message: "hi",
+              team: "T.Gemini",
+              sendWithoutTeam: true,
+            });
+            expect(conflict.status).toBe(400);
+            expect(await conflict.json()).toMatchObject({
+              code: "invalid_request",
+              reason: "invalid_command",
+            });
+
+            const notFound = await postThread({
+              projectId: "project-bot",
+              message: "hi",
+              team: "T.Missing",
+            });
+            expect(notFound.status).toBe(404);
+            expect(await notFound.json()).toMatchObject({
+              code: "not_found",
+              reason: "team_not_found",
+            });
+
+            const unavailable = await postThread({
+              projectId: "project-bot",
+              message: "hi",
+              team: "T.Broken",
+            });
+            expect(unavailable.status).toBe(400);
+            expect(await unavailable.json()).toMatchObject({
+              code: "invalid_request",
+              reason: "team_unavailable",
+            });
+
+            const offlineTeammate = await postThread({
+              projectId: "project-bot",
+              message: "hi",
+              team: "T.OfflineTeammate",
+            });
+            expect(offlineTeammate.status).toBe(400);
+            expect(await offlineTeammate.json()).toMatchObject({
+              code: "invalid_request",
+              reason: "team_unavailable",
+            });
+
+            for (const teamQuery of ["T.Gemini", "t.gemini", "team2"]) {
+              launchState.launches.length = 0;
+              const res = await postThread({
+                projectId: "project-bot",
+                message: `run with ${teamQuery}`,
+                team: teamQuery,
+              });
+              expect(res.status).toBe(200);
+              const created = (await res.json()) as {
+                threadId: string;
+                team: { id: string; label: string; isDefault: boolean } | null;
+              };
+              expect(created.team).toEqual({
+                id: "team2",
+                label: "T.Gemini",
+                isDefault: false,
+                orchestrator: { instanceId: geminiId, model: "gemini-3-pro" },
+              });
+              expect(launchState.launches[0]?.modelSelection).toEqual({
+                instanceId: geminiId,
+                model: "gemini-3-pro",
+              });
+              expect(launchState.launches[0]?.initialMessage?.teamSlot).toBe("team2");
+              expect(launchState.launches[0]?.initialMessage?.text).toBe(
+                `[Bot: Procury] run with ${teamQuery}`,
+              );
+            }
+
+            launchState.launches.length = 0;
+            const defaultRes = await postThread({
+              projectId: "project-bot",
+              message: "run default",
+            });
+            expect(defaultRes.status).toBe(200);
+            expect(await defaultRes.json()).toMatchObject({
+              team: {
+                id: "team1",
+                label: "T.Claude",
+                isDefault: true,
+                orchestrator: { instanceId: claudeId, model: "claude-opus-4-6" },
+              },
+            });
+            expect(launchState.launches[0]?.initialMessage?.teamSlot).toBe("team1");
+
+            botTeamTestState.threadMessagesOverride = [
+              {
+                id: "msg-1",
+                threadId: botThreadId,
+                runId: null,
+                nodeId: null,
+                role: "user",
+                text: "[Bot: Procury] start",
+                teamSlot: "team2",
+                streaming: false,
+                attachments: [],
+                createdAt: DateTime.makeUnsafe("2026-01-01T12:00:00.000Z"),
+                updatedAt: DateTime.makeUnsafe("2026-01-01T12:00:00.000Z"),
+              },
+            ] as unknown as OrchestrationV2ThreadProjection["messages"];
+
+            const readRes = await env.handler(
+              new Request(`http://127.0.0.1/bot/v1/threads/${botThreadId}`, {
+                headers: { authorization: `Bearer ${token}` },
+              }),
+            );
+            expect(readRes.status).toBe(200);
+            expect(await readRes.json()).toMatchObject({
+              id: botThreadId,
+              team: {
+                id: "team2",
+                label: "T.Gemini",
+                isDefault: false,
+                orchestrator: { instanceId: geminiId, model: "gemini-3-pro" },
+              },
+            });
+
+            const msgRes = await env.handler(
+              new Request(`http://127.0.0.1/bot/v1/threads/${botThreadId}/messages`, {
+                method: "POST",
+                headers: {
+                  authorization: `Bearer ${token}`,
+                  "content-type": "application/json",
+                },
+                body: encodeJson({ text: "follow up" }),
+              }),
+            );
+            expect(msgRes.status).toBe(200);
+            expect(postDispatchState.calls).toHaveLength(1);
+            expect(postDispatchState.calls[0]?.teamSlot).toBe("team2");
+            expect(postDispatchState.calls[0]?.text).toBe("[Bot: Procury] follow up");
+            expect(postDispatchState.calls[0]?.modelSelection).toEqual({
+              instanceId: geminiId,
+              model: "gemini-3-pro",
+            });
+
+            postDispatchState.calls.length = 0;
+            botTeamTestState.threadMessagesOverride = [
+              {
+                id: "msg-h1",
+                threadId: botThreadId,
+                runId: null,
+                nodeId: null,
+                role: "user",
+                text: "[Bot: Procury] start homogeneous",
+                teamSlot: "team5",
+                streaming: false,
+                attachments: [],
+                createdAt: DateTime.makeUnsafe("2026-01-01T12:00:00.000Z"),
+                updatedAt: DateTime.makeUnsafe("2026-01-01T12:00:00.000Z"),
+              },
+            ] as unknown as OrchestrationV2ThreadProjection["messages"];
+
+            const homogeneousMsgRes = await env.handler(
+              new Request(`http://127.0.0.1/bot/v1/threads/${botThreadId}/messages`, {
+                method: "POST",
+                headers: {
+                  authorization: `Bearer ${token}`,
+                  "content-type": "application/json",
+                },
+                body: encodeJson({ text: "follow up homogeneous" }),
+              }),
+            );
+            expect(homogeneousMsgRes.status).toBe(200);
+            expect(postDispatchState.calls).toHaveLength(1);
+            expect(postDispatchState.calls[0]?.teamSlot).toBe("team5");
+            expect(postDispatchState.calls[0]?.text).toBe("[Bot: Procury] follow up homogeneous");
+            expect(postDispatchState.calls[0]?.modelSelection).toEqual({
+              instanceId: claudeId,
+              model: "claude-opus-4-6",
+            });
+          }),
+        (env) => Effect.promise(() => env.dispose()),
+      );
+    }).pipe(
+      Effect.ensuring(Effect.sync(() => disableBotTeamAssignments())),
+      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    ),
 );

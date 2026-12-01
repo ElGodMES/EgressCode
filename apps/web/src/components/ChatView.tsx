@@ -124,6 +124,7 @@ import {
 import { formatModelSlugName, resolveSelectableModel } from "@egresscode/shared/model";
 import { projectScriptCwd, resolveProjectScripts } from "@egresscode/shared/projectScripts";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
+import { effectiveAgentTeams as resolveEffectiveAgentTeams } from "@egresscode/shared/agentTeamSend";
 import {
   fileBasename,
   isAbsolutePath,
@@ -2568,9 +2569,19 @@ export default function ChatView(props: ChatViewProps) {
   });
   const effectiveAgentRoles =
     serverProjection?.thread.agentRoles ?? activeProjectSettings.settings.agentRoles;
+  const effectiveAgentTeams = resolveEffectiveAgentTeams({
+    agentTeams: serverProjection?.thread.agentTeams,
+    agentRoles: serverProjection?.thread.agentRoles,
+    agentRoleAssignments: serverProjection?.thread.agentRoleAssignments,
+    fallbackTeams: activeProjectSettings.settings.agentTeams,
+    fallbackRoles: activeProjectSettings.settings.agentRoles,
+    fallbackAssignments: activeProjectSettings.settings.agentRoleAssignments,
+  });
   const effectiveAgentRoleAssignments =
     serverProjection?.thread.agentRoleAssignments ??
-    activeProjectSettings.settings.agentRoleAssignments;
+    (serverProjection?.thread.agentTeams != null
+      ? (effectiveAgentTeams[0]?.assignments ?? {})
+      : activeProjectSettings.settings.agentRoleAssignments);
   const [teamSendOverridesByThreadKey, setTeamSendOverridesByThreadKey] = useState<
     Readonly<Record<string, TeamSendOverride>>
   >({});
@@ -2588,16 +2599,18 @@ export default function ChatView(props: ChatViewProps) {
     },
   );
   const previousSlot = lastStartedTeamSlot(serverProjection);
+  const composerPreviousSlot = previousSlot === undefined && !isServerThread ? null : previousSlot;
   const teamSendOverride = readTeamSendOverride(
     teamSendOverridesByThreadKey,
     routeThreadKey,
-    previousSlot,
+    composerPreviousSlot,
   );
   const teamSelectionsForThread = useAtomValue(teamThreadSelectionsAtom(routeThreadKey));
   const isExistingTeamThread =
     isServerThread &&
     (serverProjection?.thread.agentRoles != null ||
       serverProjection?.thread.agentRoleAssignments != null ||
+      serverProjection?.thread.agentTeams != null ||
       teamSelectionsForThread === true ||
       isAgentTeamThread(serverProjection?.messages));
   const basePendingHandoffSelection =
@@ -2612,6 +2625,7 @@ export default function ChatView(props: ChatViewProps) {
     isExistingTeam: isExistingTeamThread,
     multipleModelSelections,
     roleAssignments: effectiveAgentRoleAssignments,
+    agentTeams: effectiveAgentTeams,
     providerInstanceEntries,
   });
   const pendingHandoffSelectionUsable = providerInstanceEntries.some(
@@ -3074,6 +3088,7 @@ export default function ChatView(props: ChatViewProps) {
     activeProjectDefaultModelSelection,
     agentRoles: effectiveAgentRoles,
     agentRoleAssignments: effectiveAgentRoleAssignments,
+    agentTeams: effectiveAgentTeams,
     teamSendOverridesByThreadKeyRef,
     updateTeamSendOverride: updateTeamSendOverrideStable,
     threadMessages: serverProjection?.messages,
@@ -3789,6 +3804,7 @@ export default function ChatView(props: ChatViewProps) {
                                 multipleModelSelections={multipleModelSelections}
                                 agentRoles={effectiveAgentRoles}
                                 agentRoleAssignments={effectiveAgentRoleAssignments}
+                                agentTeams={effectiveAgentTeams}
                                 supportsMultipleModels={
                                   serverConfig?.environment.capabilities
                                     .requiredWorktreeBootstrap === true

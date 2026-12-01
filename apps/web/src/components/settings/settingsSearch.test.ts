@@ -372,7 +372,17 @@ describe("source control host search items", () => {
 
 describe("MCP server search items", () => {
   it("routes MCP server searches to Source control & issues instead of Labs", () => {
-    for (const query of ["mcp", "marketplace", "filesystem", "memory", "postgres"]) {
+    for (const query of [
+      "mcp",
+      "marketplace",
+      "filesystem",
+      "memory",
+      "postgres",
+      "ponytail",
+      "superpowers",
+      "playwright",
+      "deepwiki",
+    ]) {
       const results = searchSettings(query);
       expect(results.some((item) => item.to === "/settings/labs")).toBe(false);
       expect(results).toContainEqual(

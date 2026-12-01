@@ -17,6 +17,7 @@ export function SettingsProviderRow(props: {
   readonly label: string;
   readonly detail?: string | null;
   readonly description: string;
+  readonly status?: string | null;
   readonly ready: boolean;
   readonly separated: boolean;
   /** Opens the integration's page; a row without one only reports. */
@@ -57,6 +58,11 @@ export function SettingsProviderRow(props: {
       <Text className="text-xs text-foreground-muted" numberOfLines={2}>
         {props.description}
       </Text>
+      {props.status ? (
+        <Text className="text-2xs text-foreground-tertiary" numberOfLines={2}>
+          {props.status}
+        </Text>
+      ) : null}
     </View>
   );
   return (
@@ -71,7 +77,9 @@ export function SettingsProviderRow(props: {
           className="min-w-0 flex-1 active:opacity-70"
           accessibilityRole="button"
           accessibilityLabel={gt("Manage {provider}", { provider: props.label })}
-          accessibilityHint={props.description}
+          accessibilityHint={
+            props.status ? `${props.description} ${props.status}` : props.description
+          }
           onPress={props.onPress}
         >
           {summary}

@@ -42,10 +42,13 @@ import { ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE } from "../../provider/antigravity
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 import { makeTurnInput } from "./AcpAdapterV2.testkit.ts";
+import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@egresscode/provider-core/server/runtimeInstructions";
 import type * as ProviderContinuationRequests from "@egresscode/provider-core/server/ProviderContinuationRequests";
 import {
+  ANTIGRAVITY_ECCODE_MCP_TOOL_NAMING_INSTRUCTIONS,
   makeAntigravityAcpAdapterFlavor,
   makeAntigravityAdapterV2,
+  type AntigravityAdapterV2RuntimeInput,
 } from "./AntigravityAdapterV2.ts";
 
 const flavor = makeAntigravityAcpAdapterFlavor({
@@ -154,6 +157,86 @@ describe("AntigravityAdapterV2 flavor", () => {
       outcome: { outcome: "selected", optionId: "opt-dev" },
     });
   });
+
+  it.effect.each([
+    {
+      label: "mcpServers includes eccode",
+      mcpServers: [{ name: "eccode", command: "node", args: [], env: [] }],
+      httpMcpServers: undefined,
+      acpMcpServers: undefined,
+      expectsEccodeInstructions: true,
+    },
+    {
+      label: "httpMcpServers includes eccode",
+      mcpServers: [],
+      httpMcpServers: [
+        { type: "http" as const, name: "eccode", url: "http://127.0.0.1:0/mcp", headers: [] },
+      ],
+      acpMcpServers: undefined,
+      expectsEccodeInstructions: true,
+    },
+    {
+      label: "acpMcpServers includes eccode",
+      mcpServers: [],
+      httpMcpServers: undefined,
+      acpMcpServers: [
+        { type: "http" as const, name: "eccode", url: "http://127.0.0.1:0/mcp", headers: [] },
+      ],
+      expectsEccodeInstructions: true,
+    },
+    {
+      label: "eccode is absent",
+      mcpServers: [{ name: "other", command: "node", args: [], env: [] }],
+      httpMcpServers: [
+        { type: "http" as const, name: "docs", url: "http://127.0.0.1:0/mcp", headers: [] },
+      ],
+      acpMcpServers: [],
+      expectsEccodeInstructions: false,
+    },
+  ])(
+    "sets sessionSystemPromptAppend when $label",
+    ({ mcpServers, httpMcpServers, acpMcpServers, expectsEccodeInstructions }) =>
+      Effect.gen(function* () {
+        let capturedInput: AntigravityAdapterV2RuntimeInput | undefined;
+        const testFlavor = makeAntigravityAcpAdapterFlavor({
+          instanceId: ProviderInstanceId.make("antigravity-test"),
+          random: yield* SecureRandom.SecureRandom,
+          fileSystem: undefined as never,
+          path: undefined as never,
+          host: undefined as never,
+          selfInvocation: undefined as never,
+          makeRuntime: (input) => {
+            capturedInput = input;
+            return Effect.succeed({} as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"]);
+          },
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.undefined,
+        });
+        yield* Effect.scoped(
+          testFlavor.makeRuntime({
+            cwd: "/tmp/project",
+            runtimePolicy: {
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              cwd: "/tmp/project",
+            },
+            mcpServers,
+            ...(httpMcpServers !== undefined ? { httpMcpServers } : {}),
+            ...(acpMcpServers !== undefined ? { acpMcpServers } : {}),
+            clientCapabilities: {},
+            clientInfo: { name: "test", version: "0.0.0" },
+            protocolLogging: undefined as never,
+            onTermination: () => Effect.void,
+          }),
+        );
+        assert.strictEqual(
+          capturedInput?.sessionSystemPromptAppend,
+          expectsEccodeInstructions
+            ? `${PULL_REQUEST_LINKING_INSTRUCTIONS}\n\n${ANTIGRAVITY_ECCODE_MCP_TOOL_NAMING_INSTRUCTIONS}`
+            : PULL_REQUEST_LINKING_INSTRUCTIONS,
+        );
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
 });
 
 const layerSession = Layer.mergeAll(

@@ -100,6 +100,7 @@ import { isAbsolutePath, normalizeProjectPathForDispatch } from "@egresscode/sha
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import {
   agentTeamTeammateLane,
+  effectiveAgentTeams,
   implicitAgentTeamTeammateId,
   resolveAgentTeamAssignments,
   sanitizeModelSelectionOptions,
@@ -5506,6 +5507,14 @@ const make = Effect.gen(function* () {
       slot,
       configuredRoles,
       thread.agentRoleAssignments ?? effective.agentRoleAssignments,
+      effectiveAgentTeams({
+        agentTeams: thread.agentTeams,
+        agentRoles: thread.agentRoles,
+        agentRoleAssignments: thread.agentRoleAssignments,
+        fallbackTeams: effective.agentTeams,
+        fallbackRoles: effective.agentRoles,
+        fallbackAssignments: effective.agentRoleAssignments,
+      }),
     );
     const roles = [
       ...configuredRoles,

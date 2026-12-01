@@ -41,8 +41,10 @@ import {
   antigravityAuthLabel,
   antigravityAuthUsesBrowser,
   buildAntigravityAcpSpawnInput,
+  buildAntigravityMcpConfigJson,
   isAntigravitySignInRequiredError,
   prepareAntigravityProfile,
+  prepareAntigravitySessionGeminiHome,
   resolveAntigravityInstanceDirectories,
   type AntigravityAuthConfig,
 } from "../antigravityAuthSupport.ts";
@@ -97,6 +99,128 @@ function refreshFailureDetail(cause: unknown) {
     cause.data.details.includes(PYTHON_SOCKS_REQUIRED)
     ? `${REFRESH_FAILED} Antigravity reported: ${PYTHON_SOCKS_REQUIRED}`
     : REFRESH_FAILED;
+}
+
+function coveredSessionMcpServerNames(
+  input: Pick<AcpSessionRuntime.AcpSessionActivationOptions, "mcpServers" | "httpMcpServers">,
+): ReadonlySet<string> {
+  const names = new Set<string>();
+  for (const server of input.mcpServers ?? []) {
+    if (
+      typeof server.name === "string" &&
+      "command" in server &&
+      typeof server.command === "string"
+    ) {
+      names.add(server.name);
+    }
+  }
+  for (const server of input.httpMcpServers ?? []) {
+    if (typeof server.name === "string" && "url" in server && typeof server.url === "string") {
+      names.add(server.name);
+    }
+  }
+  return names;
+}
+
+function areAllAcpMcpServersCovered(
+  input: Pick<
+    AcpSessionRuntime.AcpSessionActivationOptions,
+    "mcpServers" | "httpMcpServers" | "acpMcpServers"
+  >,
+): boolean {
+  const covered = coveredSessionMcpServerNames(input);
+  return (input.acpMcpServers ?? []).every(
+    (server) => typeof server.name === "string" && covered.has(server.name),
+  );
+}
+
+export function resolveAntigravitySessionMcpConfig(
+  input: Pick<
+    AcpSessionRuntime.AcpSessionActivationOptions,
+    "mcpServers" | "httpMcpServers" | "acpMcpServers"
+  >,
+):
+  | {
+      readonly initialMcpConfigJson: string;
+      readonly initialAcpMcpServers: AcpSessionRuntime.AcpSessionActivationOptions["acpMcpServers"];
+    }
+  | undefined {
+  if (coveredSessionMcpServerNames(input).size === 0 || !areAllAcpMcpServersCovered(input)) {
+    return undefined;
+  }
+  return {
+    initialMcpConfigJson: buildAntigravityMcpConfigJson({
+      mcpServers: input.mcpServers,
+      httpMcpServers: input.httpMcpServers,
+    }),
+    initialAcpMcpServers: input.acpMcpServers,
+  };
+}
+
+export function sanitizeAntigravityActivationOptions(options: {
+  readonly usesSessionGeminiHome: boolean;
+  readonly initialMcpConfigJson: string | undefined;
+  readonly initialAcpMcpServers?: AcpSessionRuntime.AcpSessionActivationOptions["acpMcpServers"];
+  readonly activationOptions: AcpSessionRuntime.AcpSessionActivationOptions | undefined;
+}): AcpSessionRuntime.AcpSessionActivationOptions | undefined {
+  const { usesSessionGeminiHome, initialMcpConfigJson, initialAcpMcpServers, activationOptions } =
+    options;
+  if (
+    !usesSessionGeminiHome ||
+    initialMcpConfigJson === undefined ||
+    activationOptions === undefined
+  ) {
+    return activationOptions;
+  }
+  if (
+    buildAntigravityMcpConfigJson({
+      mcpServers: activationOptions.mcpServers,
+      httpMcpServers: activationOptions.httpMcpServers,
+    }) === initialMcpConfigJson &&
+    areAllAcpMcpServersCovered(activationOptions) &&
+    ((activationOptions.acpMcpServers?.length ?? 0) === 0 ||
+      JSON.stringify(activationOptions.acpMcpServers) ===
+        JSON.stringify(initialAcpMcpServers ?? []))
+  ) {
+    return {
+      ...activationOptions,
+      mcpServers: [],
+      httpMcpServers: [],
+      acpMcpServers: [],
+    };
+  }
+  return activationOptions;
+}
+
+export function wrapAntigravityActivationRuntime<
+  T extends Pick<
+    AcpSessionRuntime.AcpSessionRuntime["Service"],
+    "loadSession" | "resumeSession" | "forkSession"
+  >,
+>(options: {
+  readonly runtime: T;
+  readonly usesSessionGeminiHome: boolean;
+  readonly initialMcpConfigJson: string | undefined;
+  readonly initialAcpMcpServers?: AcpSessionRuntime.AcpSessionActivationOptions["acpMcpServers"];
+}): T {
+  const { runtime, usesSessionGeminiHome, initialMcpConfigJson, initialAcpMcpServers } = options;
+  if (!usesSessionGeminiHome) return runtime;
+  const sanitize = (activationOptions: AcpSessionRuntime.AcpSessionActivationOptions | undefined) =>
+    sanitizeAntigravityActivationOptions({
+      usesSessionGeminiHome,
+      initialMcpConfigJson,
+      initialAcpMcpServers,
+      activationOptions,
+    });
+  return {
+    ...runtime,
+    loadSession: (sessionId, activationOptions) =>
+      runtime.loadSession(sessionId, sanitize(activationOptions)),
+    resumeSession: (sessionId, activationOptions) =>
+      runtime.resumeSession(sessionId, sanitize(activationOptions)),
+    forkSession: (sessionId, activationOptions, meta) =>
+      runtime.forkSession(sessionId, sanitize(activationOptions), meta),
+  };
 }
 
 export type AntigravityDriverEnv =
@@ -206,10 +330,12 @@ export const AntigravityDriver: ProviderDriver<
     const prepareSpawn = Effect.fn("AntigravityDriver.prepareSpawn")(function* (
       cwd: string,
       baseEnv: NodeJS.ProcessEnv,
+      options?: { readonly mcpConfigJson?: string | undefined },
     ): Effect.fn.Return<
       {
         readonly executable: AntigravityInstallation.AntigravityExecutable;
         readonly spawn: AcpSessionRuntime.AcpSpawnInput;
+        readonly usesSessionGeminiHome: boolean;
       },
       AcpErrors.AcpError | ProviderSetupError,
       Scope.Scope
@@ -277,6 +403,30 @@ export const AntigravityDriver: ProviderDriver<
               ),
             ),
       );
+      const sessionGeminiHome =
+        executable.harnessPath === null && options?.mcpConfigJson !== undefined
+          ? yield* Effect.acquireRelease(
+              prepareAntigravitySessionGeminiHome({
+                profile,
+                runtimeTempDirectory,
+                mcpConfigJson: options.mcpConfigJson,
+              }).pipe(
+                Effect.provideService(FileSystem.FileSystem, fileSystem),
+                Effect.provideService(Path.Path, path),
+                Effect.mapError((cause) =>
+                  cause._tag === "AcpTransportError"
+                    ? cause
+                    : new ProviderSetupError({
+                        instanceId,
+                        operation: "start",
+                        detail: "Could not prepare the Antigravity session MCP configuration.",
+                        cause,
+                      }),
+                ),
+              ),
+              (resource) => resource.cleanup,
+            )
+          : undefined;
       return {
         executable,
         spawn: buildAntigravityAcpSpawnInput({
@@ -286,7 +436,9 @@ export const AntigravityDriver: ProviderDriver<
           baseEnv,
           auth,
           runtimeTempDirectory,
+          geminiHomeOverride: sessionGeminiHome?.geminiHome,
         }),
+        usesSessionGeminiHome: sessionGeminiHome !== undefined,
       };
     });
 
@@ -300,21 +452,32 @@ export const AntigravityDriver: ProviderDriver<
       // `buildAntigravityAcpSpawnInput` sets `extendEnv: false`, so thread variables only reach the
       // agent's shell through `baseEnv`.
       const { processEnvironment: threadEnvironment, ...runtimeInput } = input;
-      const { executable, spawn } = yield* prepareSpawn(
+      const sessionMcpConfig = resolveAntigravitySessionMcpConfig(runtimeInput);
+      const initialMcpConfigJson = sessionMcpConfig?.initialMcpConfigJson;
+      const { executable, spawn, usesSessionGeminiHome } = yield* prepareSpawn(
         runtimeInput.cwd,
         threadEnvironment === undefined
           ? processEnvironment
           : { ...processEnvironment, ...threadEnvironment },
+        { mcpConfigJson: initialMcpConfigJson },
       );
       const runtime = yield* makeAntigravityAcpRuntime({
-        ...runtimeInput,
+        ...(usesSessionGeminiHome
+          ? { ...runtimeInput, mcpServers: [], httpMcpServers: [], acpMcpServers: [] }
+          : runtimeInput),
         runtimeVersion: executable.version,
         authMethod: auth.authMethod,
         childProcessSpawner: spawner,
         spawn,
       }).pipe(Effect.provideService(SecureRandom.SecureRandom, random));
+      const activationRuntime = wrapAntigravityActivationRuntime({
+        runtime,
+        usesSessionGeminiHome,
+        initialMcpConfigJson,
+        initialAcpMcpServers: sessionMcpConfig?.initialAcpMcpServers,
+      });
       return {
-        ...runtime,
+        ...activationRuntime,
         ...(executable.harnessPath === null
           ? { setMode: (modeId: string) => runtime.setMode(antigravityCliSessionMode(modeId)) }
           : {}),

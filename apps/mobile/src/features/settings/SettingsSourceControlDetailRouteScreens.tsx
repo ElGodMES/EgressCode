@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { StaticScreenProps } from "@react-navigation/native";
 import { issueTrackerSummary } from "@egresscode/client-runtime/state/issue-trackers";
+import { mcpServerDescription } from "@egresscode/client-runtime/state/mcp-servers";
 import { sourceControlClients } from "@egresscode/client-runtime/source-control-clients";
 import {
   AuthSettingsWriteScope,
@@ -10,6 +11,7 @@ import {
 import * as Option from "effect/Option";
 import { T, useGT, useMessages } from "gt-react-native";
 import type { ReactNode } from "react";
+import { View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText as Text } from "../../components/ui/AppText";
@@ -32,7 +34,7 @@ import {
 import {
   isConfigurableMcpServerId,
   McpServerCredentialForm,
-  mcpServerRowSummary,
+  mcpServerRowStatus,
   type ConfigurableMcpServerId,
 } from "./components/McpServersSection";
 import { SettingsScreen } from "./components/SettingsScreen";
@@ -246,15 +248,26 @@ export function SettingsMcpServerRouteScreen({
   );
   const isEnabled = enabledIds.includes(serverId);
   const disabled = !canWrite || !canUpdate;
+  const status =
+    server !== undefined
+      ? mcpServerRowStatus(server, discoveryItem, discovery.data, isEnabled, messages)
+      : null;
   return (
     <DetailPage title={server?.name ?? gt("MCP server")}>
       {!environment || !server || !isConfigurableMcpServerId(server.id) ? (
         <Unavailable />
       ) : (
         <>
-          <Text selectable className="px-2 text-sm text-foreground-muted">
-            {mcpServerRowSummary(server, discoveryItem, discovery.data, isEnabled, messages)}
-          </Text>
+          <View className="gap-1 px-2">
+            <Text selectable className="text-sm text-foreground-muted">
+              {mcpServerDescription(server, messages)}
+            </Text>
+            {status !== null ? (
+              <Text selectable className="text-xs text-foreground-tertiary">
+                {status}
+              </Text>
+            ) : null}
+          </View>
           <SettingsSection title={gt("Connection string")}>
             <McpServerCredentialForm
               environment={environment}

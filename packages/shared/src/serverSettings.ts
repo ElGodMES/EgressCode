@@ -14,6 +14,7 @@ import {
   textGeneratorForSelection,
   isProviderTextGenerationCapable,
   type ModelSelection,
+  type AgentTeam,
   type ProjectId,
   type ProjectScopedServerSettingKey,
   ProjectSettingsOverrides,
@@ -21,6 +22,7 @@ import {
   ProviderInstanceId,
   type ServerProvider,
   ServerSettings,
+  legacyTeam2Assignments,
   type ServerSettingsPatch,
   withIdleCompaction,
 } from "@egresscode/contracts";
@@ -258,6 +260,79 @@ const byHost = (tokens: unknown) =>
       token,
     ]),
   );
+
+type AgentTeamSettingsFields = Pick<
+  ServerSettings,
+  "agentRoles" | "agentRoleAssignments" | "agentTeams"
+>;
+
+function copyAssignments(assignments: ServerSettings["agentRoleAssignments"]) {
+  return Object.fromEntries(Object.entries(assignments));
+}
+
+/** Older settings files store Team 2 on role.fallbackModelSelection; seed empty team objects once. */
+export function migrateLegacyAgentTeamSettings<T extends AgentTeamSettingsFields>(settings: T): T {
+  if (settings.agentTeams.some((team) => Object.keys(team.assignments).length > 0)) {
+    return settings;
+  }
+  const legacyPrimary = settings.agentRoleAssignments;
+  const legacySecondary = legacyTeam2Assignments(settings.agentRoles);
+  let changed = false;
+  const agentTeams = settings.agentTeams.map((team) => {
+    if (
+      team.id === "team1" &&
+      Object.keys(team.assignments).length === 0 &&
+      Object.keys(legacyPrimary).length > 0
+    ) {
+      changed = true;
+      return { ...team, assignments: copyAssignments(legacyPrimary) };
+    }
+    if (
+      team.id === "team2" &&
+      Object.keys(team.assignments).length === 0 &&
+      Object.keys(legacySecondary).length > 0
+    ) {
+      changed = true;
+      return { ...team, assignments: copyAssignments(legacySecondary) };
+    }
+    return team;
+  });
+  return changed ? { ...settings, agentTeams } : settings;
+}
+
+/** Team objects are canonical; mirror the top two priority slots for older clients and failover. */
+export function syncAgentTeamsToLegacyFields<T extends AgentTeamSettingsFields>(settings: T): T {
+  const primaryTeam = settings.agentTeams[0];
+  const fallbackTeam = settings.agentTeams[1];
+  const agentRoles = settings.agentRoles.map((role) => {
+    const fallbackModelSelection = fallbackTeam?.assignments[role.id] ?? null;
+    return role.fallbackModelSelection === fallbackModelSelection
+      ? role
+      : { ...role, fallbackModelSelection };
+  });
+  return {
+    ...settings,
+    agentRoles,
+    agentRoleAssignments: copyAssignments(primaryTeam?.assignments ?? {}),
+  };
+}
+
+/** Older clients still write the historical fields; mirror those writes into priority positions 1 and 2. */
+export function syncAgentTeamsFromLegacyFields<T extends AgentTeamSettingsFields>(settings: T): T {
+  const secondary = legacyTeam2Assignments(settings.agentRoles);
+  return {
+    ...settings,
+    agentTeams: settings.agentTeams.map((team, index): AgentTeam => {
+      if (index === 0) {
+        return { ...team, assignments: copyAssignments(settings.agentRoleAssignments) };
+      }
+      if (index === 1) {
+        return { ...team, assignments: copyAssignments(secondary) };
+      }
+      return team;
+    }),
+  };
+}
 
 const knownProjectOverrideKeys = new Set(Object.keys(ProjectSettingsOverrides.fields));
 
@@ -612,6 +687,7 @@ export function applyServerSettingsPatch(
     ...(patch.agentRoleAssignments !== undefined
       ? { agentRoleAssignments: patch.agentRoleAssignments }
       : {}),
+    ...(patch.agentTeams !== undefined ? { agentTeams: patch.agentTeams } : {}),
     ...(patch.speechPostProcessingModelSelection !== undefined
       ? { speechPostProcessingModelSelection: patch.speechPostProcessingModelSelection }
       : {}),
@@ -678,8 +754,14 @@ export function applyServerSettingsPatch(
   const resolvedBackgroundActivity = resolveBackgroundActivitySettings(
     normalizedBackgroundActivity,
   );
+  const nextWithAgentTeams =
+    patch.agentTeams !== undefined
+      ? syncAgentTeamsToLegacyFields(nextWithReplacementsBase)
+      : patch.agentRoles !== undefined || patch.agentRoleAssignments !== undefined
+        ? syncAgentTeamsFromLegacyFields(nextWithReplacementsBase)
+        : nextWithReplacementsBase;
   const nextWithReplacements = {
-    ...withIdleCompaction(nextWithReplacementsBase, patchedIdleCompaction(current, patch)),
+    ...withIdleCompaction(nextWithAgentTeams, patchedIdleCompaction(current, patch)),
     ...deriveLegacyProjectOverrides(nextWithReplacementsBase),
     backgroundActivity: normalizedBackgroundActivity,
     automaticGitFetchInterval: resolvedBackgroundActivity.automaticGitFetchInterval,

@@ -71,6 +71,7 @@ import {
   AgentRoleAssignments,
   AgentRolesSetting,
   AgentTeamSlot,
+  AgentTeamsSetting,
   SubagentTokenBudget,
 } from "./settings.ts";
 import { ThreadIssueKey, ThreadIssueLink, ThreadIssueLinkSource } from "./issue.ts";
@@ -558,6 +559,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   /** Per-thread agent team override; null/absent inherits the environment's server settings. */
   agentRoles: Schema.optional(Schema.NullOr(AgentRolesSetting)),
   agentRoleAssignments: Schema.optional(Schema.NullOr(AgentRoleAssignments)),
+  agentTeams: Schema.optional(Schema.NullOr(AgentTeamsSetting)),
   guestShare: Schema.optional(Schema.NullOr(ThreadGuestShare)),
   pinnedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -3434,6 +3436,7 @@ export const OrchestrationV2Command = Schema.Union([
     /** Set (value) or clear (null) the thread's agent team override; absent leaves it unchanged. */
     agentRoles: Schema.optional(Schema.NullOr(AgentRolesSetting)),
     agentRoleAssignments: Schema.optional(Schema.NullOr(AgentRoleAssignments)),
+    agentTeams: Schema.optional(Schema.NullOr(AgentTeamsSetting)),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.pull-request.link"),

@@ -13,7 +13,7 @@ import {
   resolveEffectiveNextTurnModelSelection,
   resolvePendingHandoff,
 } from "@egresscode/client-runtime/handoff";
-import { isAgentTeamThread } from "@egresscode/shared/agentTeamSend";
+import { effectiveAgentTeams, isAgentTeamThread } from "@egresscode/shared/agentTeamSend";
 import { lastStartedTeamSlot } from "@egresscode/client-runtime/team-send-plan";
 import { resolveAgentTeamAssignments } from "@egresscode/shared/agentTeamSend";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
@@ -365,16 +365,29 @@ export function useThreadComposerState(input: {
   const isExistingTeam =
     threadProjection?.thread.agentRoles != null ||
     threadProjection?.thread.agentRoleAssignments != null ||
+    threadProjection?.thread.agentTeams != null ||
     isAgentTeamThread(selectedThreadMessages);
   const projectSettings = serverConfig?.settings
     ? resolveProjectSettings(serverConfig.settings, selectedThread?.projectId ?? null).settings
     : undefined;
   const previousSlot = lastStartedTeamSlot(threadProjection);
   const selectedSlot = selectedDraft.teamSlot === undefined ? previousSlot : selectedDraft.teamSlot;
+  const effectiveTeams = effectiveAgentTeams({
+    agentTeams: threadProjection?.thread.agentTeams,
+    agentRoles: threadProjection?.thread.agentRoles,
+    agentRoleAssignments: threadProjection?.thread.agentRoleAssignments,
+    fallbackTeams: projectSettings?.agentTeams ?? [],
+    fallbackRoles: projectSettings?.agentRoles,
+    fallbackAssignments: projectSettings?.agentRoleAssignments,
+  });
   const effectiveRoleAssignments = resolveAgentTeamAssignments(
-    selectedSlot ?? "team1",
+    selectedSlot ??
+      effectiveTeams.find((team) => team.assignments.orchestrator !== undefined)?.id ??
+      effectiveTeams[0]?.id ??
+      "team1",
     threadProjection?.thread.agentRoles ?? projectSettings?.agentRoles ?? [],
     threadProjection?.thread.agentRoleAssignments ?? projectSettings?.agentRoleAssignments,
+    effectiveTeams,
   );
   const orchestratorSelection = effectiveRoleAssignments?.orchestrator;
   const orchestratorProvider = orchestratorSelection

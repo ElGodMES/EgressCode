@@ -327,6 +327,12 @@ describe("ScratchpadEntryMetadata, ChecklistItemStatus, VerificationEvidence, an
     const decodedEvidence = decodeEvidence(evidence);
     expect(decodedEvidence).toEqual(evidence);
     expect(decodeEvidence(encodeEvidence(decodedEvidence))).toEqual(evidence);
+
+    const delegatedReceiptId =
+      "rcpt_node:delegated-task:command%3Amcp%3Aaaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa%3Adelegate-task%3Abbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    expect(delegatedReceiptId.length).toBeGreaterThan(128);
+    const delegatedReceiptEvidence = { ...evidence, receiptId: delegatedReceiptId };
+    expect(decodeEvidence(delegatedReceiptEvidence)).toEqual(delegatedReceiptEvidence);
     expect(VERIFICATION_EVIDENCE_KINDS).toHaveLength(8);
 
     const item = decodeItem({

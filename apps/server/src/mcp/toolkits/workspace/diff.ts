@@ -582,7 +582,25 @@ export const runWorkspaceDiff = Effect.fn("WorkspaceDiff.runWorkspaceDiff")(func
   const scope = staged ? "staged" : baseRef !== undefined ? `base=${baseRef}` : "working";
   if (result.exitCode !== 0) {
     const stderr = normalizeUtf8ProcessOutput(result.stderr).trim();
-    if (/not a git repository/i.test(stderr)) {
+    const isNonRepositoryGitStderr = (text: string) => /not a git repository/i.test(text);
+    let notGitRepository = isNonRepositoryGitStderr(stderr);
+    if (!notGitRepository && baseRef !== undefined && /could not access/i.test(stderr)) {
+      const probe = yield* vcs
+        .run({
+          operation: "WorkspaceHandlers.diff.repoProbe",
+          command: "git",
+          args: ["rev-parse", "--is-inside-work-tree"],
+          cwd: input.rootAbsolute,
+          allowNonZeroExit: true,
+          timeoutMs: GIT_DIFF_TIMEOUT_MS,
+          outputMode: "truncate",
+          appendTruncationMarker: false,
+        })
+        .pipe(Effect.mapError((error) => ioFailure(`Failed to run git diff: ${error.message}`)));
+      notGitRepository =
+        probe.exitCode !== 0 && isNonRepositoryGitStderr(normalizeUtf8ProcessOutput(probe.stderr));
+    }
+    if (notGitRepository) {
       return formatCappedDiffResult(
         {
           scope,

@@ -142,6 +142,20 @@ const extractAntigravitySubagentUpdate: NonNullable<AcpAdapterV2Flavor["extractS
   };
 };
 
+export const ANTIGRAVITY_ECCODE_MCP_TOOL_NAMING_INSTRUCTIONS = `<eccode_mcp_tools>
+Tools from the \`eccode\` MCP server are declared with the \`mcp_eccode_\` prefix (for example \`mcp_eccode_ec_ws_read\`, \`mcp_eccode_ec_ws_search\`, \`mcp_eccode_ec_diff\`, \`mcp_eccode_ec_verify_diff\`). Whenever instructions mention an \`ec_*\` or \`eccode.*\` tool name, call its declared \`mcp_eccode_<tool>\` name instead of the unprefixed name.
+</eccode_mcp_tools>`;
+
+function hasEccodeMcpServer(
+  input: Pick<AcpAdapterV2RuntimeInput, "mcpServers" | "httpMcpServers" | "acpMcpServers">,
+): boolean {
+  return [
+    ...input.mcpServers,
+    ...(input.httpMcpServers ?? []),
+    ...(input.acpMcpServers ?? []),
+  ].some((server) => server.name === "eccode");
+}
+
 interface AntigravityFlavorServices {
   readonly random: SecureRandom.SecureRandom["Service"];
   readonly fileSystem: FileSystem.FileSystem;
@@ -172,7 +186,9 @@ export function makeAntigravityAcpAdapterFlavor(
           options.makeRuntime({
             ...input,
             clientFileReads: true,
-            sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
+            sessionSystemPromptAppend: hasEccodeMcpServer(input)
+              ? `${PULL_REQUEST_LINKING_INSTRUCTIONS}\n\n${ANTIGRAVITY_ECCODE_MCP_TOOL_NAMING_INSTRUCTIONS}`
+              : PULL_REQUEST_LINKING_INSTRUCTIONS,
           }),
         )
         .pipe(Effect.provideService(Scope.Scope, scope));

@@ -163,6 +163,63 @@ const ownerA = ThreadId.make("thread:coder-a");
 const ownerB = ThreadId.make("thread:coder-b");
 const projectId = ProjectId.make("project:team-store");
 
+it.effect("strict checklist reads accept delegated completion receipt ids", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const scope = yield* teamScratchpadScope(teamThreadId);
+      yield* mutateTeamChecklist(scope, {
+        action: "set",
+        items: [{ id: "W0-PLAN", text: "Plan the wave" }],
+      });
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const metaPath = path.join(scope.dir, "checklist-meta.json");
+      const delegatedReceiptId =
+        "rcpt_node:delegated-task:command%3Amcp%3Aaaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa%3Adelegate-task%3Abbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+      expect(delegatedReceiptId.length).toBeGreaterThan(128);
+      const evidence = {
+        kind: "completion_receipt",
+        passed: true,
+        summary: "Delegated reviewer receipt passed.",
+        receiptId: delegatedReceiptId,
+        verifierRole: "reviewer",
+        recordedAt: "2026-12-01T15:57:38.434Z",
+      };
+      yield* fs.writeFileString(
+        metaPath,
+        JSON.stringify({
+          version: 1,
+          items: {
+            "W0-PLAN": {
+              verificationEvidence: [evidence],
+              candidateIndex: {
+                selectedReceiptId: null,
+                attempts: [],
+                priorEvidence: [evidence],
+                reviewOutcomes: [],
+              },
+            },
+          },
+        }),
+      );
+
+      const checklist = yield* readTeamChecklist(scope, {
+        strict: true,
+        candidateItemId: "W0-PLAN",
+      });
+
+      expect(checklist.items[0]?.verificationEvidence).toEqual([evidence]);
+      expect(checklist.candidateReceiptRequired).toBe(false);
+    }),
+  ).pipe(
+    Effect.provide(
+      ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix: "ec-team-store-test-" }).pipe(
+        Layer.provideMerge(NodeServices.layer),
+      ),
+    ),
+  ),
+);
+
 it.effect("uses the last live team root within 48 local or linked parent hops", () =>
   Effect.gen(function* () {
     const ids = Array.from({ length: 50 }, (_, index) => ThreadId.make(`team-hop-${index}`));

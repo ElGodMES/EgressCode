@@ -12,6 +12,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { modelSelectionCommandType } from "@egresscode/shared/model";
 import { topOfPinnedRunOrderKey } from "@egresscode/shared/pinOrderKey";
+import { effectiveAgentTeams } from "@egresscode/shared/agentTeamSend";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 
 import { isIndependentReviewerInLineage } from "../../delegatedRoleLineage.ts";
@@ -233,7 +234,8 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
     (input) =>
       input.modelSelection === undefined &&
       input.agentRoles === undefined &&
-      input.agentRoleAssignments === undefined,
+      input.agentRoleAssignments === undefined &&
+      input.agentTeams === undefined,
     McpToolAccess.reads((input) =>
       Effect.gen(function* () {
         const {
@@ -251,6 +253,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
             : resolveProjectSettings(serverSettings, thread.projectId).settings;
         const agentRoles = thread.agentRoles ?? null;
         const agentRoleAssignments = thread.agentRoleAssignments ?? null;
+        const agentTeams = thread.agentTeams ?? null;
         return {
           threadId: thread.id,
           modelSelection: thread.modelSelection,
@@ -258,9 +261,18 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           interactionMode: thread.interactionMode,
           agentRoles,
           agentRoleAssignments,
+          agentTeams,
           effectiveAgentRoles: agentRoles ?? settings?.agentRoles ?? null,
           effectiveAgentRoleAssignments:
             agentRoleAssignments ?? settings?.agentRoleAssignments ?? null,
+          effectiveAgentTeams: effectiveAgentTeams({
+            agentTeams: thread.agentTeams,
+            agentRoles: thread.agentRoles,
+            agentRoleAssignments: thread.agentRoleAssignments,
+            fallbackTeams: settings?.agentTeams ?? [],
+            fallbackRoles: settings?.agentRoles,
+            fallbackAssignments: settings?.agentRoleAssignments,
+          }),
         };
       }),
     ),
@@ -271,7 +283,11 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           projection: { thread },
         } = yield* readThread(input.threadId);
         let sequence = 0;
-        if (input.agentRoles !== undefined || input.agentRoleAssignments !== undefined) {
+        if (
+          input.agentRoles !== undefined ||
+          input.agentRoleAssignments !== undefined ||
+          input.agentTeams !== undefined
+        ) {
           let agentRoles = input.agentRoles;
           if (agentRoles != null) {
             const settingsService = Option.getOrNull(
@@ -302,6 +318,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
               ...(input.agentRoleAssignments === undefined
                 ? {}
                 : { agentRoleAssignments: input.agentRoleAssignments }),
+              ...(input.agentTeams === undefined ? {} : { agentTeams: input.agentTeams }),
             })
             .pipe(Effect.mapError(dispatchFailure));
           sequence = result.sequence;

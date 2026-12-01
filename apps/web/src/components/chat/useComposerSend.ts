@@ -36,7 +36,7 @@ import {
   ProviderInteractionMode,
   RuntimeMode,
 } from "@egresscode/contracts";
-import type { AgentRole, AgentRoleAssignments } from "@egresscode/contracts/settings";
+import type { AgentRole, AgentRoleAssignments, AgentTeam } from "@egresscode/contracts/settings";
 import { deriveThreadTitleSeed } from "@egresscode/client-runtime/operations";
 import { wasBootstrapThreadDeleted } from "@egresscode/client-runtime/errors";
 import {
@@ -53,6 +53,7 @@ import {
   scopeProjectRef,
   scopeThreadRef,
 } from "@egresscode/client-runtime/environment";
+import { effectiveAgentTeams } from "@egresscode/shared/agentTeamSend";
 import { createModelSelection } from "@egresscode/shared/model";
 import { msg } from "gt-react";
 import { type SetStateAction, useLayoutEffect, useRef } from "react";
@@ -227,6 +228,7 @@ interface ComposerSendInput {
   readonly activeProjectDefaultModelSelection: ModelSelection | null;
   readonly agentRoles: ReadonlyArray<AgentRole>;
   readonly agentRoleAssignments: AgentRoleAssignments;
+  readonly agentTeams: ReadonlyArray<AgentTeam>;
   readonly adaptiveExecutionSettings?: AdaptiveExecutionSettings | undefined;
   readonly usageSaverSettings?: UsageSaverSettings | undefined;
   readonly configuredIdleCompaction?: IdleCompactionMode | undefined;
@@ -343,6 +345,7 @@ export function useComposerSend(input: ComposerSendInput) {
     activeProjectDefaultModelSelection,
     agentRoles,
     agentRoleAssignments,
+    agentTeams,
     adaptiveExecutionSettings,
     usageSaverSettings,
     configuredIdleCompaction: configuredIdleCompactionInput,
@@ -767,6 +770,7 @@ export function useComposerSend(input: ComposerSendInput) {
       activeThread !== undefined &&
       (teamThread?.agentRoles != null ||
         teamThread?.agentRoleAssignments != null ||
+        teamThread?.agentTeams != null ||
         appAtomRegistry.get(
           teamThreadSelectionsAtom(
             scopedThreadKey(scopeThreadRef(activeThread.environmentId, activeThread.id)),
@@ -774,10 +778,11 @@ export function useComposerSend(input: ComposerSendInput) {
         ) === true ||
         isAgentTeamThread(threadMessages));
 
+    const previousTeamSlot = lastStartedTeamSlot(teamProjection);
     const routeTeamSendOverride = readTeamSendOverride(
       teamSendOverridesByThreadKeyRef?.current,
       routeThreadKey,
-      lastStartedTeamSlot(teamProjection),
+      previousTeamSlot === undefined && isLocalDraftThread ? null : previousTeamSlot,
     );
     const environmentServerSettings =
       readEnvironmentPresentation(environmentId)?.serverConfig?.settings;
@@ -826,6 +831,12 @@ export function useComposerSend(input: ComposerSendInput) {
       sendWithoutTeam: routeTeamSendOverride.sendWithoutTeam,
       multipleModelSelections: sendCtx.multipleModelSelections,
       roleAssignments: teamThread?.agentRoleAssignments ?? agentRoleAssignments,
+      agentTeams: effectiveAgentTeams({
+        agentTeams: teamThread?.agentTeams,
+        agentRoles: teamThread?.agentRoles,
+        agentRoleAssignments: teamThread?.agentRoleAssignments,
+        fallbackTeams: agentTeams,
+      }),
       roles: teamThread?.agentRoles ?? agentRoles,
       providerInstanceEntries,
       composerSelection: sendCtx.selectedModelSelection,

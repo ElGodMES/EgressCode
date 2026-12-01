@@ -691,7 +691,7 @@ export function NewTaskDraftScreen(props: {
     const queued = await settlePromise(() =>
       enqueueThreadOutboxMessage({
         ...message,
-        ...(draft.teamSlot === undefined ? {} : { teamSlot: draft.teamSlot }),
+        teamSlot: draft.teamSlot ?? null,
       }),
     );
     flow.setSubmitting(false);

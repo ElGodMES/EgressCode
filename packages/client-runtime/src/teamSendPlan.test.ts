@@ -162,6 +162,32 @@ describe("explicit composer team slot", () => {
     expect(result.teamPlan?.leadPrompt).toContain(`options ${JSON.stringify(worker.options)}`);
   });
 
+  it("dispatches a custom named team roster", () => {
+    const result = resolveComposerTeamSendPlan({
+      teamSlot: "cheap-models",
+      messageText: "continue",
+      isExistingTeam: false,
+      providerInstanceEntries: readyEntries,
+      roles: [
+        { id: "orchestrator", label: "Lead" },
+        { id: "coder", label: "Coder" },
+      ],
+      roleAssignments: { orchestrator: orchestratorSel },
+      agentTeams: [
+        {
+          id: "cheap-models",
+          label: "Cheap models",
+          assignments: { orchestrator: coderSel, coder: reviewerSel },
+        },
+      ],
+    });
+
+    expect(result.teamBlockReason).toBeNull();
+    expect(result.teamPlan?.selection).toEqual(coderSel);
+    expect(result.teamPlan?.leadPrompt).toContain("Coder");
+    expect(result.teamPlan?.leadPrompt).toContain("gemini-3-flash");
+  });
+
   it.each(["enabled", "disabled", "auto"] as const)(
     "overrides %s delegation policy on an existing thread",
     (teamPolicy) => {
@@ -353,6 +379,18 @@ describe("teamSendPlan core team planning", () => {
         "gemini-3-flash",
       ),
     ).toContain("Sign in");
+  });
+
+  it("uses an explicit single-agent override when a draft supplies a null previous slot", () => {
+    expect(readTeamSendOverride({}, "draft", null)).toEqual({
+      teamSlot: null,
+      sendToTeam: false,
+      sendWithoutTeam: true,
+    });
+    expect(readTeamSendOverride({}, "existing")).toEqual({
+      sendToTeam: false,
+      sendWithoutTeam: false,
+    });
   });
 
   it("keeps per-route TeamSendOverride state isolated across routes", () => {

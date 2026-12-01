@@ -15,6 +15,7 @@ import {
   type AdaptiveOrchestrationPolicy,
   type AgentRole,
   type AgentRoleAssignments,
+  type AgentTeam,
   type AgentTeamSlot,
   type CapabilityActivationPolicy,
   type ExecutionMode,
@@ -428,6 +429,7 @@ export function resolveRouteTeamPendingHandoffSelection(input: {
   readonly isExistingTeam: boolean;
   readonly multipleModelSelections: ReadonlyArray<ModelSelection> | null | undefined;
   readonly roleAssignments: AgentRoleAssignments | undefined;
+  readonly agentTeams?: ReadonlyArray<AgentTeam> | undefined;
   readonly providerInstanceEntries: ReadonlyArray<TeamSendProviderEntry>;
 }): ModelSelection | null {
   const override = readTeamSendOverride(
@@ -438,7 +440,12 @@ export function resolveRouteTeamPendingHandoffSelection(input: {
   const assignments =
     override.teamSlot == null
       ? input.roleAssignments
-      : resolveAgentTeamAssignments(override.teamSlot, input.roles ?? [], input.roleAssignments);
+      : resolveAgentTeamAssignments(
+          override.teamSlot,
+          input.roles ?? [],
+          input.roleAssignments,
+          input.agentTeams,
+        );
   const selections = resolveTeamSelectionsFromRoleAssignments(assignments);
   const canOptInTeamSend =
     override.teamSlot != null
@@ -1148,6 +1155,7 @@ export interface AdaptiveSendPlanInput {
   readonly sendWithoutTeam?: boolean | undefined;
   readonly multipleModelSelections?: ReadonlyArray<ModelSelection> | null | undefined;
   readonly roleAssignments?: AgentRoleAssignments | undefined;
+  readonly agentTeams?: ReadonlyArray<AgentTeam> | undefined;
   readonly roles?: ReadonlyArray<AgentRole> | undefined;
   readonly providerInstanceEntries: ReadonlyArray<TeamSendProviderEntry>;
   readonly composerSelection?: ModelSelection | null | undefined;
@@ -1207,7 +1215,12 @@ export function resolveAdaptiveExecutionSendPlan(
   const selectedAssignments =
     input.teamSlot == null
       ? input.roleAssignments
-      : resolveAgentTeamAssignments(input.teamSlot, input.roles ?? [], input.roleAssignments);
+      : resolveAgentTeamAssignments(
+          input.teamSlot,
+          input.roles ?? [],
+          input.roleAssignments,
+          input.agentTeams,
+        );
   const { isTeammateAvailable } = input;
   const roleAssignments =
     input.teamSlot != null && isTeammateAvailable

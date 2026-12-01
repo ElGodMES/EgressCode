@@ -29,6 +29,10 @@ describe("toggleMcpMarketplaceServer", () => {
       "filesystem",
       "memory",
       "postgres",
+      "ponytail",
+      "superpowers",
+      "playwright",
+      "deepwiki",
     ]);
   });
 });

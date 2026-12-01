@@ -1,10 +1,12 @@
 import {
   DEFAULT_AGENT_ROLES,
+  DEFAULT_AGENT_TEAMS,
   DEFAULT_UNIFIED_SETTINGS,
   ProviderDriverKind,
   ProviderInstanceId,
   type AgentRole,
   type AgentRoleAssignments,
+  type AgentTeam,
   type ServerProvider,
   type UnifiedSettings,
 } from "@egresscode/contracts";
@@ -141,11 +143,14 @@ function narrowContainer() {
 function ControlledAgentTeamSettings(props: {
   readonly initialRoles?: ReadonlyArray<AgentRole>;
   readonly initialAssignments?: AgentRoleAssignments;
+  readonly initialTeams?: ReadonlyArray<AgentTeam>;
+  readonly readOnly?: boolean;
 }) {
   const [settings, setSettings] = useState<UnifiedSettings>(() => ({
     ...DEFAULT_UNIFIED_SETTINGS,
     agentRoles: props.initialRoles ?? [...DEFAULT_AGENT_ROLES],
     agentRoleAssignments: props.initialAssignments ?? {},
+    agentTeams: props.initialTeams ?? DEFAULT_AGENT_TEAMS.map((team) => ({ ...team })),
   }));
   state.onPatch.mockImplementation((patch: Partial<UnifiedSettings>) => {
     setSettings((prev) => ({
@@ -154,6 +159,7 @@ function ControlledAgentTeamSettings(props: {
       ...(patch.agentRoleAssignments !== undefined
         ? { agentRoleAssignments: patch.agentRoleAssignments }
         : {}),
+      ...(patch.agentTeams !== undefined ? { agentTeams: patch.agentTeams } : {}),
     }));
   });
   return (
@@ -164,47 +170,36 @@ function ControlledAgentTeamSettings(props: {
       environmentId={null}
       scopeKey="test-scope"
       mixed={false}
+      {...(props.readOnly !== undefined ? { readOnly: props.readOnly } : {})}
       modelDisabledReason={() => null}
     />
   );
 }
 
-it("wraps cleanly at 300px, sanitizes fallback options, isolates primary/fallback clears, and resets team defaults", async () => {
+it("edits named teams independently at 300px and resets team defaults", async () => {
   state.onPatch.mockReset();
   using mount = narrowContainer();
 
-  const coderRole = DEFAULT_AGENT_ROLES.find((role) => role.id === "coder")!;
-  const initialRoles: ReadonlyArray<AgentRole> = DEFAULT_AGENT_ROLES.map((role) =>
-    role.id === "coder"
-      ? {
-          ...coderRole,
-          fallbackModelSelection: createModelSelection(claudeInstanceId, "claude-sonnet-4-6", [
-            { id: "effort", value: "high" },
-          ]),
-        }
-      : role,
-  );
-  const initialAssignments: AgentRoleAssignments = {
-    coder: createModelSelection(claudeInstanceId, "claude-sonnet-4-6", [
-      { id: "effort", value: "high" },
-    ]),
-    orchestrator: createModelSelection(codexInstanceId, "gpt-5.4"),
-  };
+  const coderSelection = createModelSelection(claudeInstanceId, "claude-sonnet-4-6", [
+    { id: "effort", value: "high" },
+  ]);
+  const orchestratorSelection = createModelSelection(codexInstanceId, "gpt-5.4");
+  const initialTeams: ReadonlyArray<AgentTeam> = [
+    {
+      id: "team1",
+      label: "Team 1",
+      assignments: { coder: coderSelection, orchestrator: orchestratorSelection },
+    },
+    { id: "team2", label: "Team 2", assignments: { coder: coderSelection } },
+  ];
 
-  await using _screen = await render(
-    <ControlledAgentTeamSettings
-      initialRoles={initialRoles}
-      initialAssignments={initialAssignments}
-    />,
-    { container: mount.container },
-  );
+  await using _screen = await render(<ControlledAgentTeamSettings initialTeams={initialTeams} />, {
+    container: mount.container,
+  });
 
-  // Orchestrator fallback defaults to "None", while Coder shows its assigned fallback and reset action.
-  const orchestratorFallback = page.getByRole("button", { name: /^Team 2 Orchestrator model\b/ });
-  await expect.element(orchestratorFallback).toHaveTextContent("None");
-  await expect.element(page.getByRole("button", { name: "agent team" })).toBeVisible();
-
-  // Verify 300px panel layout wraps without horizontal overflow on the role header row.
+  // Verify 300px panel layout wraps without horizontal overflow on the priority list and role header row.
+  const priorityList = page.getByRole("list", { name: "Agent teams, preferred first" }).element();
+  expect(priorityList.scrollWidth).toBeLessThanOrEqual(priorityList.clientWidth + 1);
   const coderInput = page.getByRole("textbox", { name: "Coder role name" }).element();
   const inputWrapper = coderInput.closest<HTMLElement>(".w-36");
   const headerRow = coderInput.closest<HTMLElement>(".flex-wrap");
@@ -212,58 +207,76 @@ it("wraps cleanly at 300px, sanitizes fallback options, isolates primary/fallbac
   expect(headerRow).not.toBeNull();
   expect(headerRow!.scrollWidth).toBeLessThanOrEqual(headerRow!.clientWidth + 1);
 
-  // Switching Coder's fallback from Claude (effort) to Codex (reasoningEffort) sanitizes stale options.
-  await page.getByRole("button", { name: /^Team 2 Coder model\b/ }).click();
+  // Switching Team 1's Coder from Claude (effort) to Codex (reasoningEffort) sanitizes stale options.
+  await page.getByRole("button", { name: /^Team 1 Coder model\b/ }).click();
   await userEvent.keyboard("GPT-5.4");
   await page.getByRole("option", { name: /GPT-5\.4/ }).click();
   const switchedPatch = state.onPatch.mock.calls.at(-1)?.[0] as
     | Partial<UnifiedSettings>
     | undefined;
-  const switchedCoder = switchedPatch?.agentRoles?.find((role) => role.id === "coder");
-  expect(switchedCoder?.fallbackModelSelection).toEqual(
+  const switchedTeam1 = switchedPatch?.agentTeams?.find((team) => team.id === "team1");
+  expect(switchedTeam1?.assignments.coder).toEqual(
+    createModelSelection(codexInstanceId, "gpt-5.4"),
+  );
+  expect(switchedPatch?.agentRoleAssignments?.coder).toEqual(
     createModelSelection(codexInstanceId, "gpt-5.4"),
   );
   await expect
     .element(page.getByRole("button", { name: /^Team 1 Coder model\b/ }))
-    .toHaveTextContent("Sonnet 4.6High");
-
-  // Clearing primary model keeps Coder's fallback intact.
-  await page.getByRole("button", { name: "Clear Team 1 Coder model", exact: true }).click();
-  expect(state.onPatch.mock.calls.at(-1)?.[0].agentRoleAssignments?.coder).toBeUndefined();
-  expect(state.onPatch.mock.calls.at(-1)?.[0].agentRoleAssignments?.orchestrator).toEqual(
-    initialAssignments.orchestrator,
-  );
-  await expect
-    .element(page.getByRole("button", { name: /^Team 2 Coder model\b/ }))
     .toHaveTextContent("GPT-5.4");
-  await expect
-    .element(page.getByRole("button", { name: /^Team 1 Coder model\b/ }))
-    .toHaveTextContent("Unassigned");
-  await expect
-    .element(page.getByRole("button", { name: "Clear Team 2 Coder model" }))
-    .toBeVisible();
 
-  // Clearing Coder's fallback leaves the other primary assignment intact.
-  await page.getByRole("button", { name: "Clear Team 2 Coder model" }).click();
+  // Team 2 keeps its own Coder assignment when Team 1's assignment is cleared.
+  await page.getByRole("button", { name: "Clear Team 1 Coder model", exact: true }).click();
+  await page.getByRole("button", { name: /^Team 2\b/ }).click();
   await expect
     .element(page.getByRole("button", { name: /^Team 2 Coder model\b/ }))
-    .toHaveTextContent("None");
-  await expect
-    .element(page.getByRole("button", { name: "Clear Team 1 Orchestrator model" }))
-    .toBeVisible();
+    .toHaveTextContent("Sonnet 4.6High");
+  await page.getByRole("button", { name: "Clear Team 2 Coder model", exact: true }).click();
+  const clearedPatch = state.onPatch.mock.calls.at(-1)?.[0] as Partial<UnifiedSettings> | undefined;
+  expect(
+    clearedPatch?.agentTeams?.find((team) => team.id === "team1")?.assignments.orchestrator,
+  ).toEqual(orchestratorSelection);
+  expect(
+    clearedPatch?.agentTeams?.find((team) => team.id === "team2")?.assignments.coder,
+  ).toBeUndefined();
 
-  // Setting a fallback on Orchestrator marks team settings dirty again, and team Reset restores defaults.
-  await orchestratorFallback.click();
-  await userEvent.keyboard("GPT-5.4");
-  await page.getByRole("option", { name: /GPT-5\.4/ }).click();
+  // Add, rename, duplicate, and remove a named team.
+  await page.getByRole("button", { name: "Add team" }).click();
+  const addedPatch = state.onPatch.mock.calls.at(-1)?.[0] as Partial<UnifiedSettings> | undefined;
+  expect(addedPatch?.agentTeams).toHaveLength(3);
+  await expect.element(page.getByRole("textbox", { name: "Team name" })).toHaveValue("New team");
+  await page.getByRole("textbox", { name: "Team name" }).fill("Cheap models");
+  await page.getByRole("textbox", { name: "Coder role name" }).click();
+  await expect
+    .poll(() =>
+      state.onPatch.mock.calls.some((call) =>
+        (call[0] as Partial<UnifiedSettings>).agentTeams?.some(
+          (team) => team.label === "Cheap models",
+        ),
+      ),
+    )
+    .toBe(true);
+  await page.getByRole("button", { name: "Duplicate Cheap models" }).click();
+  const duplicatedPatch = state.onPatch.mock.calls.at(-1)?.[0] as
+    | Partial<UnifiedSettings>
+    | undefined;
+  expect(duplicatedPatch?.agentTeams?.some((team) => team.label === "Cheap models copy")).toBe(
+    true,
+  );
+  await page.getByRole("button", { name: "Remove Cheap models copy", exact: true }).click();
+  const removedPatch = state.onPatch.mock.calls.at(-1)?.[0] as Partial<UnifiedSettings> | undefined;
+  expect(removedPatch?.agentTeams).toHaveLength(3);
+
+  // Reset restores the two empty legacy teams and clears their mirrored fields.
   const resetBtn = page.getByRole("button", { name: "agent team" });
   await expect.element(resetBtn).toBeVisible();
   await resetBtn.click();
-  await expect.element(orchestratorFallback).toHaveTextContent("None");
-  expect(state.onPatch.mock.calls.at(-1)?.[0]).toEqual({
-    agentRoles: [...DEFAULT_AGENT_ROLES],
-    agentRoleAssignments: {},
-  });
+  const resetPatch = state.onPatch.mock.calls.at(-1)?.[0] as Partial<UnifiedSettings> | undefined;
+  expect(resetPatch?.agentRoleAssignments).toEqual({});
+  expect(resetPatch?.agentTeams).toEqual([
+    { id: "team1", label: "Team 1", assignments: {} },
+    { id: "team2", label: "Team 2", assignments: {} },
+  ]);
 });
 
 it("clamps the review rounds input on blur when the saved value is already 100", async () => {
@@ -361,4 +374,134 @@ it("commits role renames on blur and preserves usageSaver when resetting adaptiv
       preserveVerificationQuality: false,
     },
   });
+});
+
+it("reorders team priority with Make preferred, step buttons, and respects readOnly", async () => {
+  state.onPatch.mockReset();
+
+  const claudeSel = createModelSelection(claudeInstanceId, "claude-sonnet-4-6");
+  const geminiSel = createModelSelection(codexInstanceId, "gpt-5.4", [
+    { id: "reasoningEffort", value: "low" },
+  ]);
+  const bestSel = createModelSelection(codexInstanceId, "gpt-5.4", [
+    { id: "reasoningEffort", value: "high" },
+  ]);
+
+  const initialTeams: ReadonlyArray<AgentTeam> = [
+    { id: "team1", label: "T.Claude", assignments: { orchestrator: claudeSel, coder: claudeSel } },
+    { id: "team2", label: "T.Gemini", assignments: { orchestrator: geminiSel, coder: geminiSel } },
+    { id: "team-best", label: "T.Best", assignments: { orchestrator: bestSel, coder: bestSel } },
+  ];
+
+  {
+    await using _screen = await render(<ControlledAgentTeamSettings initialTeams={initialTeams} />);
+    const list = page.getByRole("list", { name: "Agent teams, preferred first" });
+
+    await expect
+      .element(list.getByRole("button", { name: /^T\.Claude\b/ }))
+      .toHaveTextContent("T.ClaudePreferred");
+    await expect
+      .element(list.getByRole("button", { name: /^T\.Gemini\b/ }))
+      .toHaveTextContent("T.GeminiFallback");
+    await expect
+      .element(list.getByRole("button", { name: "Move T.Claude up", exact: true }))
+      .toBeDisabled();
+    await expect
+      .element(list.getByRole("button", { name: "Move T.Best down", exact: true }))
+      .toBeDisabled();
+
+    await list.getByRole("button", { name: /^T\.Best\b/ }).click();
+    await page.getByRole("button", { name: "Make preferred", exact: true }).click();
+
+    const makePreferredPatch = state.onPatch.mock.calls.at(-1)?.[0] as
+      | Partial<UnifiedSettings>
+      | undefined;
+    expect(makePreferredPatch?.agentTeams?.map((t) => t.id)).toEqual([
+      "team-best",
+      "team1",
+      "team2",
+    ]);
+    expect(makePreferredPatch?.agentTeams?.[0]?.assignments).toEqual({
+      orchestrator: bestSel,
+      coder: bestSel,
+    });
+    expect(makePreferredPatch?.agentTeams?.[1]?.assignments).toEqual({
+      orchestrator: claudeSel,
+      coder: claudeSel,
+    });
+    expect(makePreferredPatch?.agentRoleAssignments).toEqual({
+      orchestrator: bestSel,
+      coder: bestSel,
+    });
+    expect(
+      makePreferredPatch?.agentRoles?.find((r) => r.id === "orchestrator")?.fallbackModelSelection,
+    ).toEqual(claudeSel);
+    await expect
+      .element(list.getByRole("button", { name: /^T\.Best\b/ }))
+      .toHaveTextContent("T.BestPreferred");
+    await expect
+      .element(list.getByRole("button", { name: /^T\.Claude\b/ }))
+      .toHaveTextContent("T.ClaudeFallback");
+
+    await list.getByRole("button", { name: "Move T.Best down", exact: true }).click();
+    const moveDownPatch = state.onPatch.mock.calls.at(-1)?.[0] as
+      | Partial<UnifiedSettings>
+      | undefined;
+    expect(moveDownPatch?.agentTeams?.map((t) => t.id)).toEqual(["team1", "team-best", "team2"]);
+    expect(moveDownPatch?.agentRoleAssignments).toEqual({
+      orchestrator: claudeSel,
+      coder: claudeSel,
+    });
+    expect(
+      moveDownPatch?.agentRoles?.find((r) => r.id === "coder")?.fallbackModelSelection,
+    ).toEqual(bestSel);
+
+    await list.getByRole("button", { name: "Move T.Best up", exact: true }).click();
+    const moveUpPatch = state.onPatch.mock.calls.at(-1)?.[0] as
+      | Partial<UnifiedSettings>
+      | undefined;
+    expect(moveUpPatch?.agentTeams?.map((t) => t.id)).toEqual(["team-best", "team1", "team2"]);
+    expect(moveUpPatch?.agentTeams?.[0]?.assignments).toEqual({
+      orchestrator: bestSel,
+      coder: bestSel,
+    });
+    expect(moveUpPatch?.agentTeams?.[1]?.assignments).toEqual({
+      orchestrator: claudeSel,
+      coder: claudeSel,
+    });
+    expect(moveUpPatch?.agentTeams?.[2]?.assignments).toEqual({
+      orchestrator: geminiSel,
+      coder: geminiSel,
+    });
+    expect(moveUpPatch?.agentRoleAssignments).toEqual({
+      orchestrator: bestSel,
+      coder: bestSel,
+    });
+    expect(moveUpPatch?.agentRoles?.find((r) => r.id === "coder")?.fallbackModelSelection).toEqual(
+      claudeSel,
+    );
+    await expect
+      .element(list.getByRole("button", { name: "Move T.Best up", exact: true }))
+      .toBeDisabled();
+    await expect
+      .element(list.getByRole("button", { name: "Move T.Gemini down", exact: true }))
+      .toBeDisabled();
+  }
+
+  {
+    await using _readOnlyScreen = await render(
+      <ControlledAgentTeamSettings initialTeams={initialTeams} readOnly />,
+    );
+    const list = page.getByRole("list", { name: "Agent teams, preferred first" });
+    await expect
+      .element(list.getByRole("button", { name: "Move T.Claude down", exact: true }))
+      .toBeDisabled();
+    await expect
+      .element(list.getByRole("button", { name: "Move T.Gemini up", exact: true }))
+      .toBeDisabled();
+    await list.getByRole("button", { name: /^T\.Best\b/ }).click();
+    await expect
+      .element(page.getByRole("button", { name: "Make preferred", exact: true }))
+      .toBeDisabled();
+  }
 });

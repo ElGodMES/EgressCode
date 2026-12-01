@@ -302,7 +302,7 @@ export const VerificationEvidence = Schema.Struct({
   passed: Schema.Boolean,
   summary: TrimmedNonEmptyString.check(Schema.isMaxLength(1_000)),
   command: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(1_000))),
-  receiptId: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
+  receiptId: Schema.optional(TrimmedNonEmptyString),
   candidateReceiptId: Schema.optionalKey(Sha256Digest),
   verifierRole: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(64))),
   recordedAt: IsoDateTime,

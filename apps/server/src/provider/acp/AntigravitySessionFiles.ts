@@ -1,12 +1,15 @@
 // @effect-diagnostics nodeBuiltinImport:off -- node:sqlite reads the native session database read-only.
+import * as NodeFSP from "node:fs/promises";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 
+import { unlinkOrRemoveDirectoryLink } from "../antigravityAuthSupport.ts";
 import { protoFields } from "./AntigravityChildWork.ts";
 import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
 
@@ -171,6 +174,52 @@ const warnRuntimeTempLeftovers = Effect.logWarning(
   "Could not remove leftover Antigravity runtime temp files.",
 );
 
+async function removeDirectoryWithoutFollowingLinks(
+  path: Path.Path,
+  targetPath: string,
+): Promise<boolean> {
+  let lstat;
+  try {
+    lstat = await NodeFSP.lstat(targetPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+      return false;
+    }
+    throw error;
+  }
+  if (lstat.isSymbolicLink()) {
+    await unlinkOrRemoveDirectoryLink(targetPath);
+    return true;
+  }
+  if (lstat.isDirectory()) {
+    const entries = await NodeFSP.readdir(targetPath);
+    for (const entry of entries) {
+      await removeDirectoryWithoutFollowingLinks(path, path.join(targetPath, entry));
+    }
+    await NodeFSP.rmdir(targetPath);
+    return true;
+  }
+  await NodeFSP.rm(targetPath, { force: true });
+  return true;
+}
+
+const removeRetiredPath = (fs: FileSystem.FileSystem, path: Path.Path, targetPath: string) =>
+  Effect.tryPromise({
+    try: () => removeDirectoryWithoutFollowingLinks(path, targetPath),
+    catch: (cause) =>
+      PlatformError.systemError({
+        _tag: "Unknown",
+        module: "FileSystem",
+        method: "remove",
+        pathOrDescriptor: targetPath,
+        cause,
+      }),
+  }).pipe(
+    Effect.flatMap((removed) =>
+      removed ? Effect.void : fs.remove(targetPath, { recursive: true, force: true }),
+    ),
+  );
+
 /**
  * Sweep only private runtimes before launch; Windows does not protect live extracted data files from deletion.
  * Moves leftovers aside and returns their slow deletion (seconds on Windows) to run off the startup path.
@@ -184,16 +233,16 @@ export const retireAntigravityRuntimeTempDirs = Effect.fn("retireAntigravityRunt
     if (yield* fs.exists(tempDirectory)) {
       yield* fs.makeTempDirectory({ directory: parent, prefix }).pipe(
         Effect.flatMap((retired) => fs.rename(tempDirectory, path.join(retired, "runtime"))),
-        Effect.catch(() => fs.remove(tempDirectory, { recursive: true, force: true })),
+        Effect.catch(() => removeRetiredPath(fs, path, tempDirectory)),
       );
     }
     const entries = yield* fs.readDirectory(parent).pipe(Effect.orElseSucceed(() => []));
     return Effect.forEach(
       entries.filter((entry) => entry.startsWith(prefix)),
       (entry) =>
-        fs
-          .remove(path.join(parent, entry), { recursive: true, force: true })
-          .pipe(Effect.catch(() => warnRuntimeTempLeftovers)),
+        removeRetiredPath(fs, path, path.join(parent, entry)).pipe(
+          Effect.catch(() => warnRuntimeTempLeftovers),
+        ),
       { discard: true },
     );
   },

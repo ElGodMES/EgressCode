@@ -25,6 +25,7 @@
 - [Guest links](./user/guest-links.md)
 - [EC Connect troubleshooting](./user/ec-connect-troubleshooting.md)
 - [Outside agents (MCP)](./user/outside-agents.md)
+- [MCP servers](./user/mcp-marketplace.md)
 - [Running in the background](./user/background-service.md)
 - [Updating Egress Code](./user/updating.md)
 - [Triage an issue](./user/triage.md)

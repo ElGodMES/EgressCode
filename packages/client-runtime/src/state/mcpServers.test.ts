@@ -13,6 +13,7 @@ import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { Atom, AtomRegistry } from "effect/reactivity";
+import { mFallback } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
 import { AVAILABLE_CONNECTION_STATE, BearerConnectionTarget } from "../connection/model.ts";
@@ -20,7 +21,11 @@ import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as Persistence from "../platform/persistence.ts";
 import type { RpcSession } from "../rpc/session.ts";
-import { createMcpServersEnvironmentAtoms, mcpServerSummary } from "./mcpServers.ts";
+import {
+  createMcpServersEnvironmentAtoms,
+  mcpServerDescription,
+  mcpServerStatus,
+} from "./mcpServers.ts";
 
 const ENVIRONMENT_ID = EnvironmentId.make("mcp-env-1");
 
@@ -140,15 +145,31 @@ describe("createMcpServersEnvironmentAtoms", () => {
   );
 });
 
-describe("mcpServerSummary", () => {
+describe("mcpServerDescription", () => {
+  it("resolves every curated catalog server description through the resolver and passes unknown descriptions through", () => {
+    for (const server of MCP_MARKETPLACE_SERVERS) {
+      expect(mcpServerDescription(server)).toBe(server.description);
+    }
+
+    const prefixResolve = ((descriptor: Parameters<typeof mFallback>[0]) =>
+      `i18n:${mFallback(descriptor)}`) as unknown as MFunctionType;
+    for (const server of MCP_MARKETPLACE_SERVERS) {
+      expect(mcpServerDescription(server, prefixResolve)).toBe(`i18n:${server.description}`);
+    }
+
+    expect(
+      mcpServerDescription({ description: "Uncataloged server description." }, prefixResolve),
+    ).toBe("Uncataloged server description.");
+  });
+});
+
+describe("mcpServerStatus", () => {
   const filesystem = MCP_MARKETPLACE_SERVERS.find((server) => server.id === "filesystem")!;
   const postgres = MCP_MARKETPLACE_SERVERS.find((server) => server.id === "postgres")!;
 
-  it("falls back to the catalog description when discovery has not loaded", () => {
-    expect(mcpServerSummary(filesystem, undefined, false)).toBe(
-      "Read and write files in the thread folder.",
-    );
-    expect(mcpServerSummary(postgres, undefined, false)).toContain("@bytebase/dbhub");
+  it("returns null when discovery has not loaded", () => {
+    expect(mcpServerStatus(filesystem, undefined, false)).toBeNull();
+    expect(mcpServerStatus(postgres, undefined, true)).toBeNull();
   });
 
   it("describes unavailable and not_configured states truthfully", () => {
@@ -158,7 +179,7 @@ describe("mcpServerSummary", () => {
       configStatus: "unavailable",
       credentialSource: "none",
     };
-    expect(mcpServerSummary(filesystem, unavailable, true)).toBe(
+    expect(mcpServerStatus(filesystem, unavailable, true)).toBe(
       "npx is not available on the server host. Install Node.js to run this server.",
     );
 
@@ -166,7 +187,7 @@ describe("mcpServerSummary", () => {
       ...unavailable,
       detail: "Node.js 20+ is required.",
     };
-    expect(mcpServerSummary(filesystem, unavailableWithDetail, false)).toBe(
+    expect(mcpServerStatus(filesystem, unavailableWithDetail, false)).toBe(
       "Node.js 20+ is required.",
     );
 
@@ -176,15 +197,15 @@ describe("mcpServerSummary", () => {
       configStatus: "not_configured",
       credentialSource: "none",
     };
-    expect(mcpServerSummary(postgres, unconfiguredPostgres, true)).toBe(
+    expect(mcpServerStatus(postgres, unconfiguredPostgres, true)).toBe(
       "Enabled, but not configured. Add a Postgres connection string to start this server.",
     );
-    expect(mcpServerSummary(postgres, unconfiguredPostgres, false)).toBe(
+    expect(mcpServerStatus(postgres, unconfiguredPostgres, false)).toBe(
       "Not configured. Add a Postgres connection string or set DATABASE_URL.",
     );
 
     expect(
-      mcpServerSummary(
+      mcpServerStatus(
         filesystem,
         {
           id: "filesystem",
@@ -197,7 +218,7 @@ describe("mcpServerSummary", () => {
       ),
     ).toBe("Custom config required.");
     expect(
-      mcpServerSummary(
+      mcpServerStatus(
         filesystem,
         {
           id: "filesystem",
@@ -207,12 +228,12 @@ describe("mcpServerSummary", () => {
         },
         false,
       ),
-    ).toBe("Read and write files in the thread folder.");
+    ).toBeNull();
   });
 
   it("describes ready states by enabled flag and credential source, threading a custom resolver", () => {
     expect(
-      mcpServerSummary(
+      mcpServerStatus(
         filesystem,
         {
           id: "filesystem",
@@ -225,7 +246,20 @@ describe("mcpServerSummary", () => {
     ).toBe("Enabled · starts with agent sessions");
 
     expect(
-      mcpServerSummary(
+      mcpServerStatus(
+        filesystem,
+        {
+          id: "filesystem",
+          runtimeAvailable: true,
+          configStatus: "ready",
+          credentialSource: "none",
+        },
+        false,
+      ),
+    ).toBeNull();
+
+    expect(
+      mcpServerStatus(
         postgres,
         {
           id: "postgres",
@@ -238,7 +272,7 @@ describe("mcpServerSummary", () => {
     ).toBe("Enabled · using saved credential");
 
     expect(
-      mcpServerSummary(
+      mcpServerStatus(
         postgres,
         {
           id: "postgres",
@@ -252,7 +286,7 @@ describe("mcpServerSummary", () => {
     ).toBe("Disabled · DATABASE_URL detected in environment");
 
     expect(
-      mcpServerSummary(
+      mcpServerStatus(
         postgres,
         {
           id: "postgres",
@@ -265,9 +299,9 @@ describe("mcpServerSummary", () => {
       ),
     ).toBe("Enabled · using DATABASE_URL from environment");
 
-    const customResolve = (() => "translated-summary") as unknown as MFunctionType;
+    const customResolve = (() => "translated-status") as unknown as MFunctionType;
     expect(
-      mcpServerSummary(
+      mcpServerStatus(
         postgres,
         {
           id: "postgres",
@@ -278,6 +312,6 @@ describe("mcpServerSummary", () => {
         false,
         customResolve,
       ),
-    ).toBe("translated-summary");
+    ).toBe("translated-status");
   });
 });

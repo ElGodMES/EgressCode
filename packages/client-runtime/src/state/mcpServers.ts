@@ -34,6 +34,10 @@ const KNOWN_CATALOG_DESCRIPTIONS = [
   msg(
     "Read-only Postgres query access via @bytebase/dbhub. Uses DATABASE_URL as the connection string.",
   ),
+  msg("Embedded lazy senior dev instructions as a prompt and read-only tool."),
+  msg("Disciplined engineering skills and workflows through Superpowers MCP."),
+  msg("Browser automation through accessibility snapshots with Playwright MCP."),
+  msg("Ask questions and read documentation for public repositories indexed on DeepWiki."),
 ] as const;
 
 function translateCatalogDescription(description: string, resolve: MFunctionType): string {
@@ -43,18 +47,26 @@ function translateCatalogDescription(description: string, resolve: MFunctionType
   return known === undefined ? description : resolve(known);
 }
 
+/** Translated catalog description explaining what an MCP server is and does. */
+export function mcpServerDescription(
+  server: Pick<McpMarketplaceServer, "description">,
+  resolve: MFunctionType = mFallback,
+): string {
+  return translateCatalogDescription(server.description, resolve);
+}
+
 /**
- * Shared summary line for an MCP server row across web and mobile. Reflects host runtime
- * availability, credential readiness, credential source, and enabled state.
+ * Shared runtime and credential status line for an MCP server row across web and mobile.
+ * Returns `null` when there is no status beyond the catalog description.
  */
-export function mcpServerSummary(
-  server: Pick<McpMarketplaceServer, "id" | "description">,
+export function mcpServerStatus(
+  server: Pick<McpMarketplaceServer, "id">,
   discoveryItem: McpServerDiscoveryItem | undefined,
   isEnabled: boolean,
   resolve: MFunctionType = mFallback,
-): string {
+): string | null {
   if (discoveryItem === undefined) {
-    return translateCatalogDescription(server.description, resolve);
+    return null;
   }
   if (!discoveryItem.runtimeAvailable || discoveryItem.configStatus === "unavailable") {
     return (
@@ -72,7 +84,7 @@ export function mcpServerSummary(
           )
         : resolve(msg("Not configured. Add a Postgres connection string or set DATABASE_URL."));
     }
-    return discoveryItem.detail ?? translateCatalogDescription(server.description, resolve);
+    return discoveryItem.detail ?? null;
   }
 
   if (isEnabled) {
@@ -104,6 +116,6 @@ export function mcpServerSummary(
           )
         : resolve(msg("Disabled · environment credential ready"));
     case "none":
-      return translateCatalogDescription(server.description, resolve);
+      return null;
   }
 }

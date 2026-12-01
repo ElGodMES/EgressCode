@@ -1,3 +1,5 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFSP from "node:fs/promises";
 import * as Sink from "effect/Sink";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
@@ -23,16 +25,19 @@ import { symlinksSupported } from "@egresscode/shared/testing/symlinks";
 import {
   ANTIGRAVITY_AUTH_BROWSER_MARKER,
   ANTIGRAVITY_AUTH_STDOUT_PREFIX,
+  ANTIGRAVITY_MCP_TOOL_TIMEOUT_SECONDS,
   ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE,
   type AntigravityAuthConfig,
   type AntigravityProfile,
   buildAntigravityAcpSpawnInput,
+  buildAntigravityMcpConfigJson,
   isAntigravitySignInRequiredError,
   makeAntigravityStderrHandler,
   makeAntigravityStdoutTransform,
   antigravityLoginResponse,
   parseAntigravityAuthorizationUrl,
   prepareAntigravityProfile,
+  prepareAntigravitySessionGeminiHome,
   resolveAntigravityInstanceDirectories,
 } from "./antigravityAuthSupport.ts";
 
@@ -867,5 +872,141 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
         expect(yield* fs.exists(profileDirectory)).toBe(false);
       }
     }),
+  );
+
+  it("builds mcp_config.json with 600s default timeout and HTTP overrides", () => {
+    expect(ANTIGRAVITY_MCP_TOOL_TIMEOUT_SECONDS).toBe(600);
+    const json = buildAntigravityMcpConfigJson({
+      mcpServers: [
+        {
+          name: "eccode",
+          command: "node",
+          args: ["bridge.js"],
+          env: [{ name: "TOKEN", value: "abc" }],
+        },
+        {
+          name: "other",
+          command: "npx",
+          args: ["-y", "other-mcp"],
+          env: [],
+        },
+      ],
+      httpMcpServers: [
+        {
+          type: "http",
+          name: "eccode",
+          url: "http://127.0.0.1:4321/mcp",
+          headers: [{ name: "authorization", value: "Bearer secret" }],
+        },
+      ],
+    });
+    expect(decodeJson(json)).toEqual({
+      mcpServers: {
+        eccode: {
+          url: "http://127.0.0.1:4321/mcp",
+          headers: { authorization: "Bearer secret" },
+          timeoutSeconds: 600,
+        },
+        other: {
+          command: "npx",
+          args: ["-y", "other-mcp"],
+          timeoutSeconds: 600,
+        },
+      },
+    });
+  });
+
+  it.effect(
+    "prepares per-session gemini-home with mcp_config.json and unlinks junctions on cleanup",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped();
+        const baseGeminiHome = path.join(root, "profile");
+        const skillsTarget = path.join(root, "user-skills");
+        const runtimeTemp = path.join(root, "run-1");
+        yield* fs.makeDirectory(path.join(baseGeminiHome, "config"), { recursive: true });
+        yield* fs.makeDirectory(path.join(baseGeminiHome, "antigravity-acp"), { recursive: true });
+        yield* fs.makeDirectory(skillsTarget, { recursive: true });
+        yield* fs.writeFileString(path.join(skillsTarget, "SKILL.md"), "keep me");
+        yield* fs.writeFileString(path.join(baseGeminiHome, "antigravity-acp", "token.txt"), "tok");
+        yield* fs.writeFileString(path.join(baseGeminiHome, "top.txt"), "top");
+        yield* fs.writeFileString(path.join(baseGeminiHome, "config", "config.json"), '{"a":1}');
+        yield* fs.writeFileString(
+          path.join(baseGeminiHome, "config", "mcp_config.json"),
+          '{"old":true}',
+        );
+        const platform = yield* HostProcess.Platform;
+        const linkType = platform === "win32" ? "junction" : "dir";
+        const profileSkills = path.join(baseGeminiHome, "skills");
+        const canLink = platform === "win32" || symlinksSupported;
+        if (canLink) {
+          yield* Effect.promise(() => NodeFSP.symlink(skillsTarget, profileSkills, linkType));
+        }
+
+        const profile: AntigravityProfile = {
+          platform,
+          geminiHome: baseGeminiHome,
+          acpDirectory: path.join(baseGeminiHome, "antigravity-acp"),
+          tokenPath: path.join(baseGeminiHome, "antigravity-acp", "acp_token.json"),
+          tempDirectory: root,
+          browserCommand: "helper",
+        };
+        yield* fs.makeDirectory(runtimeTemp, { recursive: true });
+        const mcpConfigJson = buildAntigravityMcpConfigJson({
+          httpMcpServers: [
+            { type: "http", name: "eccode", url: "http://127.0.0.1:1/mcp", headers: [] },
+          ],
+        });
+
+        const prepared = yield* prepareAntigravitySessionGeminiHome({
+          profile,
+          runtimeTempDirectory: runtimeTemp,
+          mcpConfigJson,
+        });
+
+        expect(prepared.geminiHome).toBe(path.join(runtimeTemp, "gemini-home"));
+        expect(yield* fs.readFileString(path.join(prepared.geminiHome, "top.txt"))).toBe("top");
+        expect(
+          yield* fs.readFileString(path.join(prepared.geminiHome, "config", "config.json")),
+        ).toBe('{"a":1}');
+        expect(
+          decodeJson(
+            yield* fs.readFileString(path.join(prepared.geminiHome, "config", "mcp_config.json")),
+          ),
+        ).toEqual({
+          mcpServers: {
+            eccode: { url: "http://127.0.0.1:1/mcp", timeoutSeconds: 600 },
+          },
+        });
+        if (canLink) {
+          expect(
+            yield* fs.readFileString(path.join(prepared.geminiHome, "skills", "SKILL.md")),
+          ).toBe("keep me");
+        }
+
+        const spawn = buildAntigravityAcpSpawnInput({
+          installation: { executablePath: "/bin/agy", harnessPath: null },
+          profile,
+          cwd: root,
+          geminiHomeOverride: prepared.geminiHome,
+        });
+        expect(spawn.args).toEqual([
+          "acp",
+          "--gemini-dir",
+          prepared.geminiHome,
+          "--app-data-dir",
+          "antigravity-acp",
+        ]);
+        expect(spawn.env?.GEMINI_HOME).toBe(prepared.geminiHome);
+
+        yield* prepared.cleanup;
+        expect(yield* fs.exists(prepared.geminiHome)).toBe(false);
+        expect(yield* fs.readFileString(path.join(skillsTarget, "SKILL.md"))).toBe("keep me");
+        expect(
+          yield* fs.readFileString(path.join(baseGeminiHome, "antigravity-acp", "token.txt")),
+        ).toBe("tok");
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

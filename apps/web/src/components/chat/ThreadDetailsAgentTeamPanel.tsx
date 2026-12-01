@@ -8,6 +8,7 @@ import {
 import {
   type AgentRole,
   type AgentRoleAssignments,
+  type AgentTeam,
   AuthOrchestrationOperateScope,
   type EnvironmentId,
   type ProviderInstanceId,
@@ -58,9 +59,10 @@ export function ThreadDetailsAgentTeamPanel(props: {
 
   if (thread === null) return null;
 
-  const overridden = thread.agentRoles != null || thread.agentRoleAssignments != null;
+  const overridden =
+    thread.agentRoles != null || thread.agentRoleAssignments != null || thread.agentTeams != null;
   const roles = thread.agentRoles ?? projectSettings.agentRoles;
-  const assignments = thread.agentRoleAssignments ?? projectSettings.agentRoleAssignments;
+  const teams = thread.agentTeams ?? projectSettings.agentTeams;
 
   const reportFailure = (error: unknown) => {
     toastManager.add(
@@ -75,6 +77,7 @@ export function ThreadDetailsAgentTeamPanel(props: {
   const update = async (patch: {
     readonly agentRoles?: ReadonlyArray<AgentRole> | null;
     readonly agentRoleAssignments?: AgentRoleAssignments | null;
+    readonly agentTeams?: ReadonlyArray<AgentTeam> | null;
   }) => {
     if (!canOperate) return;
     const result = await updateThreadMetadata({
@@ -87,6 +90,9 @@ export function ThreadDetailsAgentTeamPanel(props: {
         ...(patch.agentRoleAssignments === undefined
           ? {}
           : { agentRoleAssignments: patch.agentRoleAssignments }),
+        ...(patch.agentTeams === undefined
+          ? {}
+          : { agentTeams: patch.agentTeams === null ? null : [...patch.agentTeams] }),
       },
     });
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
@@ -113,7 +119,9 @@ export function ThreadDetailsAgentTeamPanel(props: {
             size="icon-xs"
             aria-label={gt("Use environment defaults")}
             disabled={!canOperate}
-            onClick={() => void update({ agentRoles: null, agentRoleAssignments: null })}
+            onClick={() =>
+              void update({ agentRoles: null, agentRoleAssignments: null, agentTeams: null })
+            }
           >
             <RotateCcwIcon className="size-3.5" />
           </Button>
@@ -137,7 +145,7 @@ export function ThreadDetailsAgentTeamPanel(props: {
           environmentId={props.environmentId}
           scopeKey={props.threadId}
           roles={roles}
-          assignments={assignments}
+          teams={teams}
           mixed={false}
           modelDisabledReason={modelDisabledReason}
           update={(patch) => void update(patch)}

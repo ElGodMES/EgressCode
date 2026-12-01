@@ -30,6 +30,7 @@ const withHarness = Effect.fn("marketplaceMcp.test.withHarness")(function* <A, E
     readonly extraEnv?: NodeJS.ProcessEnv;
     readonly binFiles?: ReadonlyArray<string>;
     readonly execPath?: string;
+    readonly isExecutable?: boolean;
     readonly secretValues?: Readonly<Record<string, string>>;
   },
   body: (ctx: {
@@ -68,6 +69,11 @@ const withHarness = Effect.fn("marketplaceMcp.test.withHarness")(function* <A, E
     Effect.provideService(HostProcess.Platform, platform),
     Effect.provideService(HostProcess.Environment, env),
     Effect.provideService(HostProcess.ExecutablePath, input.execPath ?? path.join(binDir, "node")),
+    Effect.provideService(HostProcess.Arguments, [
+      input.execPath ?? path.join(binDir, "node"),
+      path.join(binDir, "ec"),
+    ]),
+    Effect.provideService(HostProcess.IsExecutable, input.isExecutable ?? false),
     Effect.provideService(CommandResolutionCache, new Map()),
   );
 });
@@ -117,42 +123,132 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
     ),
   );
 
-  it.effect("returns [] and reports unavailable when npx is missing from PATH", () =>
-    withHarness(
-      {
-        platform: "linux",
-        binFiles: [],
-        settings: {
-          enabledMcpMarketplaceIds: ["filesystem", "memory", "postgres"],
-          mcpMarketplaceCredentials: {
-            postgresDatabaseUrl: "postgres://ro:pw@localhost:5432/app",
+  it.effect(
+    "returns [] for npx-backed servers and reports them unavailable when npx is missing",
+    () =>
+      withHarness(
+        {
+          platform: "linux",
+          binFiles: [],
+          settings: {
+            enabledMcpMarketplaceIds: ["filesystem", "memory", "postgres"],
+            mcpMarketplaceCredentials: {
+              postgresDatabaseUrl: "postgres://ro:pw@localhost:5432/app",
+            },
           },
         },
+        ({ env, marketplace, discovery }) =>
+          Effect.gen(function* () {
+            const servers = yield* marketplace.servers({
+              cwd: "/workspace",
+              env,
+            });
+            assert.deepEqual(servers, []);
+
+            const result = yield* discovery.discover;
+            assert.isFalse(result.npxAvailable);
+            assert.equal(result.installHint, ServerMarketplaceMcp.NPX_INSTALL_HINT);
+            assert.deepEqual(
+              result.servers.map((item) => ({
+                id: item.id,
+                runtimeAvailable: item.runtimeAvailable,
+                configStatus: item.configStatus,
+              })),
+              [
+                { id: "filesystem", runtimeAvailable: false, configStatus: "unavailable" },
+                { id: "memory", runtimeAvailable: false, configStatus: "unavailable" },
+                { id: "postgres", runtimeAvailable: false, configStatus: "unavailable" },
+                { id: "ponytail", runtimeAvailable: true, configStatus: "ready" },
+                { id: "superpowers", runtimeAvailable: false, configStatus: "unavailable" },
+                { id: "playwright", runtimeAvailable: false, configStatus: "unavailable" },
+                { id: "deepwiki", runtimeAvailable: false, configStatus: "unavailable" },
+              ],
+            );
+            assert.notInclude(JSON.stringify(result), "postgres://ro:pw@localhost:5432/app");
+          }),
+      ),
+  );
+
+  it.effect(
+    "launches embedded Ponytail through the current Egress Code entrypoint without npx",
+    () =>
+      withHarness(
+        {
+          platform: "linux",
+          binFiles: [],
+          extraEnv: {
+            XDG_CONFIG_HOME: "/tmp/xdg-config",
+            PONYTAIL_DEFAULT_MODE: "lite",
+            UNRELATED_SECRET: "do-not-leak",
+          },
+          settings: {
+            enabledMcpMarketplaceIds: ["ponytail"],
+          },
+        },
+        ({ env, marketplace, discovery }) =>
+          Effect.gen(function* () {
+            const servers = yield* marketplace.servers({
+              cwd: "/workspace",
+              env,
+            });
+            assert.equal(servers.length, 1);
+            const ponytail = servers[0];
+            assert.equal(ponytail?.id, "ponytail");
+            assert.equal(ponytail?.runtime, "embedded");
+            assert.match(ponytail?.command ?? "", /node$/);
+            assert.match(ponytail?.args[0] ?? "", /ec$/);
+            assert.equal(ponytail?.args[1], "__mcp-ponytail");
+            assert.deepEqual(ponytail?.env, {
+              PATH: env.PATH ?? "",
+              XDG_CONFIG_HOME: "/tmp/xdg-config",
+              ELECTRON_RUN_AS_NODE: "1",
+              PONYTAIL_DEFAULT_MODE: "lite",
+            });
+
+            const result = yield* discovery.discover;
+            const item = result.servers.find((server) => server.id === "ponytail");
+            assert.deepEqual(item, {
+              id: "ponytail",
+              runtimeAvailable: true,
+              configStatus: "ready",
+              credentialSource: "none",
+            });
+          }),
+      ),
+  );
+
+  it.effect("launches embedded Ponytail via packaged executable with ELECTRON_RUN_AS_NODE=1", () =>
+    withHarness(
+      {
+        platform: "win32",
+        binFiles: [],
+        execPath: "C:\\Program Files\\EgressCode\\EgressCode.exe",
+        isExecutable: true,
+        extraEnv: {
+          APPDATA: "C:\\Users\\dev\\AppData\\Roaming",
+          UNRELATED_SECRET: "do-not-leak",
+        },
+        settings: {
+          enabledMcpMarketplaceIds: ["ponytail"],
+        },
       },
-      ({ env, marketplace, discovery }) =>
+      ({ env, marketplace }) =>
         Effect.gen(function* () {
           const servers = yield* marketplace.servers({
-            cwd: "/workspace",
+            cwd: "C:\\workspace",
             env,
           });
-          assert.deepEqual(servers, []);
-
-          const result = yield* discovery.discover;
-          assert.isFalse(result.npxAvailable);
-          assert.equal(result.installHint, ServerMarketplaceMcp.NPX_INSTALL_HINT);
-          assert.deepEqual(
-            result.servers.map((item) => ({
-              id: item.id,
-              runtimeAvailable: item.runtimeAvailable,
-              configStatus: item.configStatus,
-            })),
-            [
-              { id: "filesystem", runtimeAvailable: false, configStatus: "unavailable" },
-              { id: "memory", runtimeAvailable: false, configStatus: "unavailable" },
-              { id: "postgres", runtimeAvailable: false, configStatus: "unavailable" },
-            ],
-          );
-          assert.notInclude(JSON.stringify(result), "postgres://ro:pw@localhost:5432/app");
+          assert.equal(servers.length, 1);
+          const ponytail = servers[0];
+          assert.equal(ponytail?.id, "ponytail");
+          assert.equal(ponytail?.runtime, "embedded");
+          assert.equal(ponytail?.command, "C:\\Program Files\\EgressCode\\EgressCode.exe");
+          assert.deepEqual(ponytail?.args, ["__mcp-ponytail"]);
+          assert.deepEqual(ponytail?.env, {
+            PATH: env.PATH ?? "",
+            APPDATA: "C:\\Users\\dev\\AppData\\Roaming",
+            ELECTRON_RUN_AS_NODE: "1",
+          });
         }),
     ),
   );
@@ -341,7 +437,15 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
           assert.isTrue(result.npxAvailable);
           assert.deepEqual(
             result.servers.map((item) => item.id),
-            ["filesystem", "memory", "postgres"],
+            [
+              "filesystem",
+              "memory",
+              "postgres",
+              "ponytail",
+              "superpowers",
+              "playwright",
+              "deepwiki",
+            ],
           );
         }).pipe(
           Effect.provide(serviceLayer),

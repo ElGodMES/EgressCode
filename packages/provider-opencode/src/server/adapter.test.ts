@@ -5435,11 +5435,13 @@ it.effect(
                     id: "filesystem",
                     command: "npx",
                     args: ["-y", "@modelcontextprotocol/server-filesystem", input.cwd ?? "/"],
+                    runtime: "npx" as const,
                   },
                   {
                     id: "postgres",
                     command: "npx",
                     args: ["-y", "@bytebase/dbhub", "--transport", "stdio", "--readonly"],
+                    runtime: "npx" as const,
                     env: { DATABASE_URL: "postgres://opencode@localhost/db" },
                   },
                 ]);
@@ -5556,11 +5558,13 @@ it.effect(
                 id: "filesystem",
                 command: "npx",
                 args: ["-y", "@modelcontextprotocol/server-filesystem", input.cwd ?? "/"],
+                runtime: "npx" as const,
               },
               {
                 id: "postgres",
                 command: "npx",
                 args: ["-y", "@bytebase/dbhub", "--transport", "stdio", "--readonly"],
+                runtime: "npx" as const,
                 env: { DATABASE_URL: "postgres://opencode@localhost/db" },
               },
             ]),

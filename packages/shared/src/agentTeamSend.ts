@@ -1,8 +1,10 @@
 import {
   DEFAULT_AGENT_ROLES,
+  legacyTeam2Assignments,
   normalizeAgentRoles,
   type AgentRole,
   type AgentRoleAssignments,
+  type AgentTeam,
   type AgentTeamSlot,
   type ModelSelection,
   type OrchestratorMcpTaskRole,
@@ -106,17 +108,108 @@ export type AgentTeamProviderSnapshot = {
   readonly status: "ready" | "warning" | "error" | "disabled";
 };
 
+export function moveAgentTeam(
+  teams: readonly AgentTeam[],
+  fromIndex: number,
+  toIndex: number,
+): ReadonlyArray<AgentTeam> {
+  if (
+    fromIndex === toIndex ||
+    fromIndex < 0 ||
+    toIndex < 0 ||
+    fromIndex >= teams.length ||
+    toIndex >= teams.length
+  ) {
+    return teams;
+  }
+  const next = teams.slice();
+  const [moved] = next.splice(fromIndex, 1);
+  if (moved === undefined) return teams;
+  next.splice(toIndex, 0, moved);
+  return next;
+}
+
 export function resolveAgentTeamAssignments(
   slot: AgentTeamSlot,
   roles: readonly AgentRole[],
   assignments: AgentRoleAssignments | undefined,
+  teams?: readonly AgentTeam[],
 ): AgentRoleAssignments {
+  if (teams !== undefined) {
+    return teams.find((team) => team.id === slot)?.assignments ?? {};
+  }
   if (slot === "team1") return assignments ?? {};
   const resolved: Record<string, ModelSelection> = Object.create(null);
   for (const role of roles) {
     if (role.fallbackModelSelection) resolved[role.id] = role.fallbackModelSelection;
   }
   return resolved;
+}
+
+/**
+ * A thread override without a team list is a legacy two-slot override. The legacy
+ * fields overrode Team 1 and Team 2 independently, so inherit the unaffected slot
+ * and every named team from the fallback settings.
+ */
+export function effectiveAgentTeams(input: {
+  readonly agentTeams: readonly AgentTeam[] | null | undefined;
+  readonly agentRoles: readonly AgentRole[] | null | undefined;
+  readonly agentRoleAssignments: AgentRoleAssignments | null | undefined;
+  readonly fallbackTeams: readonly AgentTeam[];
+  readonly fallbackRoles?: readonly AgentRole[] | undefined;
+  readonly fallbackAssignments?: AgentRoleAssignments | undefined;
+}): readonly AgentTeam[] {
+  if (input.agentTeams != null) return input.agentTeams;
+  // Older servers have only the two legacy fields. Seed empty default slots from
+  // those fields here too; an intentional clear mirrors empty legacy fields and stays empty.
+  const hasAnyFallbackTeamAssignments = input.fallbackTeams.some(
+    (team) => Object.keys(team.assignments).length > 0,
+  );
+  const fallbackTeams = hasAnyFallbackTeamAssignments
+    ? input.fallbackTeams
+    : input.fallbackTeams.map((team) => {
+        const primaryAssignments = input.fallbackAssignments;
+        if (
+          team.id === "team1" &&
+          Object.keys(team.assignments).length === 0 &&
+          primaryAssignments !== undefined &&
+          Object.keys(primaryAssignments).length > 0
+        ) {
+          return { ...team, assignments: { ...primaryAssignments } };
+        }
+        if (team.id === "team2" && Object.keys(team.assignments).length === 0) {
+          const secondary = legacyTeam2Assignments(input.fallbackRoles ?? []);
+          if (Object.keys(secondary).length > 0) return { ...team, assignments: secondary };
+        }
+        return team;
+      });
+  if (input.agentRoles == null && input.agentRoleAssignments == null) return fallbackTeams;
+
+  const fallbackTeam1 = fallbackTeams.find((team) => team.id === "team1");
+  const fallbackTeam2 = fallbackTeams.find((team) => team.id === "team2");
+  const team1Assignments = input.agentRoleAssignments ?? fallbackTeam1?.assignments ?? {};
+  const team2Assignments =
+    input.agentRoles != null
+      ? legacyTeam2Assignments(input.agentRoles)
+      : (fallbackTeam2?.assignments ?? {});
+  const updatedFallbackTeams = fallbackTeams.map((team) => {
+    if (team.id === "team1") {
+      return { ...team, assignments: team1Assignments };
+    }
+    if (team.id === "team2") {
+      return { ...team, assignments: team2Assignments };
+    }
+    return team;
+  });
+  const missingLegacySlots: AgentTeam[] = [
+    ...(fallbackTeam1 === undefined
+      ? [{ id: "team1", label: "Team 1", assignments: team1Assignments }]
+      : []),
+    ...(fallbackTeam2 === undefined
+      ? [{ id: "team2", label: "Team 2", assignments: team2Assignments }]
+      : []),
+  ];
+  return [...missingLegacySlots, ...updatedFallbackTeams];
 }
 
 export function resolveTeamSelectionsFromRoleAssignments(

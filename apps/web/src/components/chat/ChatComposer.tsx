@@ -282,6 +282,8 @@ import { type AppModelOption, getAppModelOptionsForInstance } from "../../modelS
 import type {
   AgentRole,
   AgentRoleAssignments,
+  AgentTeam,
+  AgentTeamSlot,
   UnifiedSettings,
 } from "@egresscode/contracts/settings";
 import { isVideoAttachment, type SessionPhase, type Thread } from "../../types";
@@ -449,6 +451,7 @@ export interface ChatComposerProps {
   activeProjectId: ProjectId | null;
   agentRoles: ReadonlyArray<AgentRole>;
   agentRoleAssignments: AgentRoleAssignments;
+  agentTeams: ReadonlyArray<AgentTeam>;
   projectName?: string | undefined;
 
   compactThreadUnavailable: boolean;
@@ -570,6 +573,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     activeProjectId,
     agentRoles,
     agentRoleAssignments: primaryRoleAssignments,
+    agentTeams,
     projectName,
     compactThreadUnavailable,
     compactDisabled,
@@ -950,7 +954,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const { sendToTeam, sendWithoutTeam } = effectiveTeamSendOverride;
   const gt = useGT();
   const selectedSlot = effectiveTeamSendOverride.teamSlot;
-  const updateTeamSlot = useStableCallback((teamSlot: "team1" | "team2" | null) => {
+  const updateTeamSlot = useStableCallback((teamSlot: AgentTeamSlot | null) => {
     const patch = { teamSlot, sendToTeam: teamSlot !== null, sendWithoutTeam: teamSlot === null };
     if (props.teamSendOverride === undefined) {
       setLocalTeamSendOverridesByRoute((current) =>
@@ -959,7 +963,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     }
     props.onTeamSendOverrideChange?.(routeSendToTeamKey, patch);
   });
-  const selectTeam = useStableCallback((teamSlot: "team1" | "team2" | null) => {
+  const selectTeam = useStableCallback((teamSlot: AgentTeamSlot | null) => {
     setMultipleModelSelections(null);
     updateTeamSlot(teamSlot);
   });
@@ -967,13 +971,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     if (selections !== null) updateTeamSlot(null);
     setMultipleModelSelections(selections);
   });
-  const alternateAssignments = resolveAgentTeamAssignments(
-    "team2",
-    agentRoles,
-    primaryRoleAssignments,
-  );
   const agentRoleAssignments =
-    selectedSlot === "team2" ? alternateAssignments : primaryRoleAssignments;
+    selectedSlot == null
+      ? primaryRoleAssignments
+      : resolveAgentTeamAssignments(selectedSlot, agentRoles, primaryRoleAssignments, agentTeams);
+  const defaultTeamSlot =
+    agentTeams.find((team) => team.assignments.orchestrator !== undefined)?.id ??
+    agentTeams[0]?.id ??
+    "team1";
   const selectedTeamLead = selectedSlot != null ? agentRoleAssignments.orchestrator : undefined;
   const dispatchProviderEntry = selectedTeamLead
     ? providerInstanceEntries.find((entry) => entry.instanceId === selectedTeamLead.instanceId)
@@ -2570,7 +2575,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     (routeKind === "server" && isAgentTeamThread(threadMessages));
   const composerMessages = useMessages();
   const setSendToTeam = useStableCallback((next: boolean) =>
-    selectTeam(next ? (selectedSlot ?? "team1") : null),
+    selectTeam(next ? (selectedSlot ?? defaultTeamSlot) : null),
   );
   const roleAssignmentCount = Object.keys(agentRoleAssignments).length;
   const sendToTeamVisibility = resolveSendToTeamControlVisibility({
@@ -2715,8 +2720,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             }
             onChange={(event) => {
               const value = event.target.value;
-              if (value === "single" || value === "team1" || value === "team2")
-                selectTeam(value === "single" ? null : value);
+              if (value === "single") {
+                selectTeam(null);
+              } else if (agentTeams.some((team) => team.id === value)) {
+                selectTeam(value);
+              }
             }}
           >
             {multipleModelSelections !== null && (
@@ -2730,18 +2738,28 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               </option>
             )}
             <option value="single">{gt("Single agent")}</option>
-            {(["team1", "team2"] as const).map((slot) => {
+            {selectedSlot != null && agentTeams.every((team) => team.id !== selectedSlot) ? (
+              <option value={selectedSlot} disabled>
+                {selectedSlot}
+              </option>
+            ) : null}
+            {agentTeams.map((team) => {
+              const roster = resolveAgentTeamAssignments(
+                team.id,
+                agentRoles,
+                primaryRoleAssignments,
+                agentTeams,
+              );
               const reason = resolveSendToTeamBlockReason({
                 strictRoster: true,
-                roleAssignments: slot === "team2" ? alternateAssignments : primaryRoleAssignments,
+                roleAssignments: roster,
                 providerInstanceEntries,
               });
-              const label = slot === "team1" ? gt("Team 1") : gt("Team 2");
               return (
-                <option key={slot} value={slot} disabled={reason !== null}>
+                <option key={team.id} value={team.id} disabled={reason !== null}>
                   {reason === null
-                    ? label
-                    : label +
+                    ? team.label
+                    : team.label +
                       " \u00b7 " +
                       (reason === "orchestrator-unavailable"
                         ? gt("Orchestrator unavailable")

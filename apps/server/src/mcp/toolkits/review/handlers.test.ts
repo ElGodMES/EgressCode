@@ -1086,7 +1086,7 @@ it.effect(
 );
 
 it.effect(
-  "ec_verify_diff blocks custom verifyCmd overrides unless matching item.verifyCmd and does not mutate Coder retries for independentReviewer",
+  "ec_verify_diff allows custom verifyCmd overrides and does not mutate Coder retries for independentReviewer while keeping non-reviewers and candidate mode pinned",
   () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -1220,12 +1220,16 @@ it.effect(
         }),
       );
 
-      const runDiff = (callerId: ThreadId, verifyCmd?: string) =>
+      const runDiff = (
+        callerId: ThreadId,
+        verifyCmd?: string,
+        checklistItemId: string = pinnedItem.id,
+      ) =>
         Effect.gen(function* () {
           const built = yield* ReviewToolkit;
           return yield* built
             .handle("ec_verify_diff", {
-              checklistItemId: pinnedItem.id,
+              checklistItemId: TrimmedNonEmptyString.make(checklistItemId),
               ...(verifyCmd !== undefined
                 ? { verifyCmd: TrimmedNonEmptyString.make(verifyCmd) }
                 : {}),
@@ -1323,7 +1327,10 @@ it.effect(
       const runCandidate = (
         callerId: ThreadId,
         input: Partial<
-          Pick<ReviewVerifyDiffInput, "checklistItemId" | "candidate" | "paths" | "cwd">
+          Pick<
+            ReviewVerifyDiffInput,
+            "checklistItemId" | "candidate" | "paths" | "cwd" | "verifyCmd"
+          >
         >,
       ) =>
         Effect.gen(function* () {
@@ -1350,6 +1357,25 @@ it.effect(
 
       const invalid = yield* runCandidate(orchestratorThreadId, { ...candidateInput, paths: [] });
       expect(invalid).toMatchObject({ failure: { code: "invalid_request" } });
+      const beforeCandidateVerifyCmdCalls = verificationCalls.length;
+      const beforeCandidateVerifyCmdSeen = seen.length;
+      const reviewerCandidateWithVerifyCmd = yield* runCandidate(reviewerThreadId, {
+        checklistItemId: pinnedItem.id,
+        candidate: replay,
+        verifyCmd: TrimmedNonEmptyString.make("echo custom"),
+      });
+      expect(reviewerCandidateWithVerifyCmd).toMatchObject({
+        failure: { code: "invalid_request" },
+      });
+      const orchestratorCandidateWithVerifyCmd = yield* runCandidate(orchestratorThreadId, {
+        ...candidateInput,
+        verifyCmd: TrimmedNonEmptyString.make("echo custom"),
+      });
+      expect(orchestratorCandidateWithVerifyCmd).toMatchObject({
+        failure: { code: "invalid_request" },
+      });
+      expect(verificationCalls).toHaveLength(beforeCandidateVerifyCmdCalls);
+      expect(seen).toHaveLength(beforeCandidateVerifyCmdSeen);
       const wrongRoot = yield* runCandidate(orchestratorThreadId, {
         ...candidateInput,
         cwd: TrimmedNonEmptyString.make(baseDir),
@@ -1517,29 +1543,58 @@ it.effect(
         "None",
       );
 
-      // Reviewer cannot override verifyCmd to an arbitrary command
-      const reviewerOverride = yield* runDiff(reviewerThreadId, "echo hijacked");
-      expect(Result.isFailure(reviewerOverride)).toBe(true);
-      if (Result.isFailure(reviewerOverride)) {
-        expect(reviewerOverride.failure).toMatchObject({ code: "capability_denied" });
-      }
+      // Reviewer CAN override verifyCmd to a custom command in live ec_verify_diff
+      const customReviewerCmd = "vp test run apps/server/src/custom.test.ts";
+      const reviewerOverride = yield* runDiff(reviewerThreadId, customReviewerCmd);
+      expect(Result.isSuccess(reviewerOverride)).toBe(true);
+      expect(seen).toHaveLength(1);
+      expect(seen[0]?.input.verifyCmd).toBe(customReviewerCmd);
+      expect(seen[0]?.options?.isIndependentReviewer).toBe(true);
+      expect(seen[0]?.options?.checklistItemId).toBe(pinnedItem.id);
 
-      // Coder cannot override a pinned item.verifyCmd either
+      // Coder cannot override a pinned item.verifyCmd
       const coderOverride = yield* runDiff(coderThreadId, "echo hijacked");
       expect(Result.isFailure(coderOverride)).toBe(true);
       if (Result.isFailure(coderOverride)) {
         expect(coderOverride.failure).toMatchObject({ code: "capability_denied" });
       }
 
-      // Reviewer CAN pass the exact pinned item.verifyCmd
-      const reviewerMatching = yield* runDiff(
-        reviewerThreadId,
-        "vp test run apps/server/src/demo.test.ts",
+      // Reviewer omitting verifyCmd still runs the pinned item.verifyCmd
+      const reviewerDefault = yield* runDiff(reviewerThreadId);
+      expect(Result.isSuccess(reviewerDefault)).toBe(true);
+      expect(seen).toHaveLength(2);
+      expect(seen[1]?.input.verifyCmd).toBe(pinnedItem.verifyCmd);
+      expect(seen[1]?.options?.isIndependentReviewer).toBe(true);
+      expect(seen[1]?.options?.checklistItemId).toBe(pinnedItem.id);
+
+      // Reviewer CAN pass a custom verifyCmd when the linked checklist item has no verifyCmd pinned
+      const unpinnedId = TrimmedNonEmptyString.make("item-unpinned-reviewer-cmd");
+      const { revision: beforeUnpinnedRevision } = yield* readTeamChecklist(seededScope).pipe(
+        Effect.provide(NodeServices.layer),
       );
-      expect(Result.isSuccess(reviewerMatching)).toBe(true);
-      expect(seen).toHaveLength(1);
-      expect(seen[0]?.options?.isIndependentReviewer).toBe(true);
-      expect(seen[0]?.options?.checklistItemId).toBe(pinnedItem.id);
+      yield* mutateTeamChecklist(seededScope, {
+        action: "set",
+        expectedRevision: beforeUnpinnedRevision,
+        items: [
+          pinnedItem,
+          physicalItem,
+          {
+            id: unpinnedId,
+            text: "Unpinned item for reviewer custom verifyCmd",
+            status: "pending" as const,
+            root: workspaceRoot,
+            baseSha: "1".repeat(40),
+            files: ["apps/server/src/demo.ts"],
+          },
+        ],
+      }).pipe(Effect.provide(NodeServices.layer));
+      const unpinnedCustomCmd = "vp test run apps/server/src/unpinned-custom.test.ts";
+      const reviewerUnpinned = yield* runDiff(reviewerThreadId, unpinnedCustomCmd, unpinnedId);
+      expect(Result.isSuccess(reviewerUnpinned)).toBe(true);
+      expect(seen).toHaveLength(3);
+      expect(seen[2]?.input.verifyCmd).toBe(unpinnedCustomCmd);
+      expect(seen[2]?.options?.isIndependentReviewer).toBe(true);
+      expect(seen[2]?.options?.checklistItemId).toBe(unpinnedId);
 
       // Checklist retry count was never mutated
       const checklistAfter = yield* readTeamChecklist(seededScope).pipe(
@@ -1647,6 +1702,7 @@ it.effect(
       yield* fs.writeFileString(logoPath, "<svg></svg>\n");
 
       const chainedVerifyCmd = 'node -e "process.exit(0)" && node -e "process.exit(0)"';
+      const failingVerifyCmd = 'node -e "process.exit(1)"';
       const configLayer = ServerConfig.layerTest(workspaceRoot, baseDir);
 
       yield* Effect.gen(function* () {
@@ -1662,6 +1718,14 @@ it.effect(
               files: [logoPath],
               verifyCmd: chainedVerifyCmd,
             },
+            {
+              id: "item-zerodep-coder-fail",
+              text: "Verify SVG asset with failing coder verifyCmd",
+              status: "in_progress",
+              owner: "Coder",
+              files: [logoPath],
+              verifyCmd: failingVerifyCmd,
+            },
           ],
         });
         yield* recordTeamDelegatedTaskContext(scope, {
@@ -1669,6 +1733,13 @@ it.effect(
           childThreadId: reviewerThreadId,
           checklistItemId: "item-zerodep-win",
           ownerRole: "review",
+          baseSha: null,
+        });
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: NodeId.make("task-coder-int"),
+          childThreadId: coderThreadId,
+          checklistItemId: "item-zerodep-coder-fail",
+          ownerRole: "implementation",
           baseSha: null,
         });
       }).pipe(Effect.provide(configLayer.pipe(Layer.provideMerge(NodeServices.layer))));
@@ -1679,6 +1750,7 @@ it.effect(
         readonly shell: unknown;
       }> = [];
       const mockSpawner = ChildProcessSpawner.make((command) => {
+        let shouldFail = false;
         if (ChildProcess.isStandardCommand(command)) {
           const raw = command as unknown as {
             readonly command: string;
@@ -1699,16 +1771,22 @@ it.effect(
               }),
             );
           }
+          shouldFail =
+            raw.command.includes(failingVerifyCmd) ||
+            raw.args.some(
+              (arg) =>
+                String(arg).includes(failingVerifyCmd) || String(arg).includes("process.exit(1)"),
+            );
         }
         return Effect.succeed(
           ChildProcessSpawner.makeHandle({
             pid: ChildProcessSpawner.ProcessId(202),
-            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(shouldFail ? 1 : 0)),
             isRunning: Effect.succeed(false),
             kill: () => Effect.void,
             unref: Effect.succeed(Effect.void),
             stdin: Sink.drain,
-            stdout: Stream.encodeText(Stream.make("ok\n")),
+            stdout: Stream.encodeText(Stream.make(shouldFail ? "failed\n" : "ok\n")),
             stderr: Stream.empty,
             all: Stream.empty,
             getInputFd: () => Sink.drain,
@@ -1909,6 +1987,83 @@ it.effect(
         expect(value.counts.skipped).toBe(1);
         expect(value.failures).toEqual([]);
       }
+
+      const reviewerFailingVerifyDiff = yield* Effect.gen(function* () {
+        const built = yield* ReviewToolkit;
+        return yield* built
+          .handle("ec_verify_diff", {
+            checklistItemId: TrimmedNonEmptyString.make("item-zerodep-win"),
+            verifyCmd: TrimmedNonEmptyString.make(failingVerifyCmd),
+          })
+          .pipe(
+            Stream.unwrap,
+            Stream.run(Sink.last()),
+            Effect.flatMap(Effect.fromOption),
+            Effect.result,
+          );
+      }).pipe(
+        Effect.provide(layer),
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provideService(
+          McpInvocationContext.McpInvocationContext,
+          scopeFor(reviewerThreadId),
+        ),
+      );
+
+      expect(Result.isSuccess(reviewerFailingVerifyDiff)).toBe(true);
+      if (Result.isSuccess(reviewerFailingVerifyDiff)) {
+        const value = yield* decodeReviewVerifyDiffResult(reviewerFailingVerifyDiff.success.result);
+        expect(value.status).toBe("failed");
+      }
+      expect(
+        spawns.some(
+          (s) =>
+            s.command.includes(failingVerifyCmd) ||
+            s.args.some((arg) => arg.includes(failingVerifyCmd) || arg.includes("process.exit(1)")),
+        ),
+      ).toBe(true);
+
+      const checklistAfterReviewerFail = yield* Effect.gen(function* () {
+        const scope = yield* teamScratchpadScope(orchestratorThreadId);
+        return yield* readTeamChecklist(scope);
+      }).pipe(Effect.provide(configLayer.pipe(Layer.provideMerge(NodeServices.layer))));
+      const reviewerItemAfterFail = checklistAfterReviewerFail.items.find(
+        (entry) => entry.id === "item-zerodep-win",
+      );
+      expect(reviewerItemAfterFail?.verificationRetryCount ?? 0).toBe(0);
+
+      const coderFailingVerifyDiff = yield* Effect.gen(function* () {
+        const built = yield* ReviewToolkit;
+        return yield* built
+          .handle("ec_verify_diff", {
+            checklistItemId: TrimmedNonEmptyString.make("item-zerodep-coder-fail"),
+          })
+          .pipe(
+            Stream.unwrap,
+            Stream.run(Sink.last()),
+            Effect.flatMap(Effect.fromOption),
+            Effect.result,
+          );
+      }).pipe(
+        Effect.provide(layer),
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scopeFor(coderThreadId)),
+      );
+
+      expect(Result.isSuccess(coderFailingVerifyDiff)).toBe(true);
+      if (Result.isSuccess(coderFailingVerifyDiff)) {
+        const value = yield* decodeReviewVerifyDiffResult(coderFailingVerifyDiff.success.result);
+        expect(value.status).toBe("failed");
+      }
+
+      const checklistAfterCoderFail = yield* Effect.gen(function* () {
+        const scope = yield* teamScratchpadScope(orchestratorThreadId);
+        return yield* readTeamChecklist(scope);
+      }).pipe(Effect.provide(configLayer.pipe(Layer.provideMerge(NodeServices.layer))));
+      const coderItemAfterFail = checklistAfterCoderFail.items.find(
+        (entry) => entry.id === "item-zerodep-coder-fail",
+      );
+      expect(coderItemAfterFail?.verificationRetryCount).toBe(1);
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 

@@ -1,5 +1,8 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
-import { mcpServerSummary } from "@egresscode/client-runtime/state/mcp-servers";
+import {
+  mcpServerDescription,
+  mcpServerStatus,
+} from "@egresscode/client-runtime/state/mcp-servers";
 import {
   isSecretReference,
   type EnvironmentId,
@@ -10,7 +13,16 @@ import {
   type SettingsSecretValue,
 } from "@egresscode/contracts";
 import { T, useGT, useMessages } from "gt-react";
-import { BrainIcon, ChevronDownIcon, DatabaseIcon, FolderIcon } from "lucide-react";
+import {
+  BrainIcon,
+  ChevronDownIcon,
+  DatabaseIcon,
+  FolderIcon,
+  GlobeIcon,
+  PlayIcon,
+  StarIcon,
+  ZapIcon,
+} from "lucide-react";
 import { useContext, useRef, useState, type ElementType } from "react";
 
 import { useEnvironmentSettings } from "../../hooks/useSettings";
@@ -61,6 +73,10 @@ const SERVER_ICONS: Readonly<Record<McpMarketplaceServerId, ServerIconComponent>
   filesystem: FolderIcon,
   memory: BrainIcon,
   postgres: DatabaseIcon,
+  ponytail: ZapIcon,
+  superpowers: StarIcon,
+  playwright: PlayIcon,
+  deepwiki: GlobeIcon,
 };
 
 function isConfigurableServerId(id: McpMarketplaceServerId): id is ConfigurableMcpServerId {
@@ -277,16 +293,18 @@ function McpServerRow({
   const isEnabled = enabledIds.includes(server.id);
   const configurable = isConfigurableServerId(server.id);
   const runtimeAvailable =
-    npxAvailable &&
+    (server.runtime === "embedded" || npxAvailable) &&
     discoveryItem?.runtimeAvailable !== false &&
     discoveryItem?.configStatus !== "unavailable";
   const dotClassName = mcpServerStatusDot(discoveryItem, isEnabled, runtimeAvailable);
-  const summary = mcpServerSummary(server, discoveryItem, isEnabled, messages);
+  const description = mcpServerDescription(server, messages);
+  const status = mcpServerStatus(server, discoveryItem, isEnabled, messages);
   const showInstallHint =
+    server.runtime === "npx" &&
     !npxAvailable &&
     installHint !== null &&
     installHint.trim().length > 0 &&
-    !summary.includes(installHint);
+    !(status?.includes(installHint) ?? false);
 
   const [isExpanded, setIsExpanded] = useState(false);
   const searchTargetId = useSettingsSearchTargetId();
@@ -326,10 +344,17 @@ function McpServerRow({
               <span className="truncate text-sm font-medium text-foreground">{server.name}</span>
               {badge}
             </div>
-            <p className="flex min-w-0 flex-wrap items-center gap-x-1 text-xs leading-normal text-muted-foreground/80">
-              <span>{summary}</span>
-              {showInstallHint ? <span>{installHint}</span> : null}
-            </p>
+            <div className="space-y-0.5">
+              <p className="max-w-2xl text-pretty text-xs leading-normal text-muted-foreground">
+                {description}
+              </p>
+              {status !== null || showInstallHint ? (
+                <p className="flex min-w-0 flex-wrap items-center gap-x-1 text-2xs leading-normal text-muted-foreground/75">
+                  {status !== null ? <span>{status}</span> : null}
+                  {showInstallHint ? <span>{installHint}</span> : null}
+                </p>
+              ) : null}
+            </div>
           </div>
           <div className="flex w-full shrink-0 items-center gap-2 sm:w-auto sm:justify-end">
             {configurable ? (
