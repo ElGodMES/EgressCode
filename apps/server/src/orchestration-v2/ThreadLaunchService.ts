@@ -768,6 +768,9 @@ const make = Effect.gen(function* () {
               if (required) return yield* missing;
               return undefined;
             }
+            if (context.receiptGitBaseline?.state === "aborted_before_release") {
+              return yield* missing;
+            }
             let needsBaseline = required;
             if (context.resumedFromTaskId !== undefined) {
               const source = (history ?? (yield* readTeamDelegatedTaskBudgetHistory(scope))).find(
@@ -775,6 +778,9 @@ const make = Effect.gen(function* () {
               );
               const sourceBaseline = source?.receiptGitBaseline;
               const sourceIdentity = source?.receiptWorktree;
+              if (sourceBaseline?.state === "aborted_before_release") {
+                return yield* missing;
+              }
               const receipts = yield* listTeamCompletionReceiptRecords(scope, {
                 strict: true,
               }).pipe(Effect.mapError(() => missing));
@@ -806,6 +812,7 @@ const make = Effect.gen(function* () {
                   path.relative(identity.gitDir, expectedIdentity.gitDir) !== "" ||
                   path.relative(identity.root, expectedIdentity.root) !== "" ||
                   path.relative(identity.commonDir, expectedIdentity.commonDir) !== "" ||
+                  (sourceBaseline?.state === "read_only" && baseline?.state !== "read_only") ||
                   (sourceBaseline?.state === "captured" &&
                     (baseline?.state !== "captured" ||
                       baseline.directoryIdentity !== sourceBaseline.directoryIdentity ||
@@ -835,6 +842,48 @@ const make = Effect.gen(function* () {
         Effect.provideService(Path.Path, path),
       );
     });
+
+    const markDelegatedReceiptAbortedBeforeRelease = Effect.gen(function* () {
+      const task = input.receiptTask;
+      if (task === undefined || Option.isNone(configOption)) return;
+      const teamThreadId = yield* resolveTeamThreadId(task.ownerThreadId, { strict: true }).pipe(
+        Effect.provideService(ThreadManagement.ThreadManagementService, threads),
+        Effect.catchCause(() => Effect.succeed(null)),
+      );
+      if (teamThreadId === null) return;
+      return yield* Effect.gen(function* () {
+        const scope = yield* teamScratchpadScope(teamThreadId);
+        yield* withTeamDelegatedTaskRegistration(
+          scope,
+          Effect.gen(function* () {
+            const context = yield* readTeamDelegatedTaskContext(scope, task.id);
+            if (
+              context?.childThreadId !== threadId ||
+              context.receiptSealed === true ||
+              (context.receiptGitBaseline?.state !== "pending" &&
+                context.receiptGitBaseline?.state !== "captured")
+            ) {
+              return;
+            }
+            yield* recordTeamDelegatedTaskContext(scope, {
+              ...context,
+              receiptGitBaseline: { state: "aborted_before_release" },
+            });
+          }),
+        );
+      }).pipe(
+        Effect.provideService(ServerConfig.ServerConfig, configOption.value),
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      );
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Unable to mark failed pre-release receipt baseline as aborted", {
+          threadId,
+          cause,
+        }),
+      ),
+    );
 
     const reused = input.reusedWorktree;
     const tracked = input.workspaceStrategy.type === "worktree" || reused !== undefined;
@@ -924,6 +973,9 @@ const make = Effect.gen(function* () {
       );
     let workspaceRecorded = resumedDestination !== undefined;
     let runReleased = false;
+    let startedWithPendingBaseline = false;
+    let setupStarted = false;
+    let existingReceiptWorktree: TeamDelegatedTaskContext["receiptWorktree"] | undefined;
     // Stop background renames before forgetting worktrees; completed renames record them again.
     let branchRename: Fiber.Fiber<unknown> | null = null;
     if (input.workspaceStrategy.type === "worktree") {
@@ -945,10 +997,15 @@ const make = Effect.gen(function* () {
     }
     yield* Effect.gen(function* () {
       const initialMessage = input.initialMessage;
-      const receiptWorktree = yield* withReceiptContext((_, context) =>
-        Effect.succeed(context.receiptWorktree),
+      const receiptContext = yield* withReceiptContext((_, context) =>
+        Effect.succeed({
+          receiptWorktree: context.receiptWorktree,
+          startedPending: context.receiptGitBaseline?.state === "pending",
+        }),
       ).pipe(Effect.mapError(mapError(input, "release-run", threadId)));
-      const existingReceiptWorktree =
+      startedWithPendingBaseline = receiptContext?.startedPending === true;
+      const receiptWorktree = receiptContext?.receiptWorktree;
+      existingReceiptWorktree =
         input.workspaceStrategy.type === "existing_worktree" ? receiptWorktree : undefined;
       if (
         existingReceiptWorktree !== undefined &&
@@ -1392,27 +1449,34 @@ const make = Effect.gen(function* () {
       const setup =
         worktreePath === null || existingReceiptWorktree !== undefined
           ? ({ status: "no-script" } as const)
-          : yield* setupScripts
-              .runForThread({
-                threadId,
-                projectId: input.projectId,
-                projectCwd: project.workspaceRoot,
-                worktreePath,
-                ...(tracked
-                  ? {
-                      observeCompletion: {
-                        onOutputLine: (line: string) =>
-                          setupTracker.appendTail(threadId, "setup-script", line),
-                      },
-                    }
-                  : {}),
-                project: {
-                  id: project.id,
-                  workspaceRoot: project.workspaceRoot,
-                  scripts: project.scripts,
-                },
-              })
-              .pipe(Effect.mapError(mapError(input, "run-setup-script", threadId)));
+          : yield* Effect.gen(function* () {
+              setupStarted = true;
+              const result = yield* setupScripts
+                .runForThread({
+                  threadId,
+                  projectId: input.projectId,
+                  projectCwd: project.workspaceRoot,
+                  worktreePath,
+                  ...(tracked
+                    ? {
+                        observeCompletion: {
+                          onOutputLine: (line: string) =>
+                            setupTracker.appendTail(threadId, "setup-script", line),
+                        },
+                      }
+                    : {}),
+                  project: {
+                    id: project.id,
+                    workspaceRoot: project.workspaceRoot,
+                    scripts: project.scripts,
+                  },
+                })
+                .pipe(Effect.mapError(mapError(input, "run-setup-script", threadId)));
+              if (result.status === "no-script") {
+                setupStarted = false;
+              }
+              return result;
+            });
 
       let awaitAsyncSetup = Effect.void;
       if (setup.status === "started") {
@@ -1506,17 +1570,18 @@ const make = Effect.gen(function* () {
         }),
       ).pipe(Effect.mapError(mapError(input, "release-run", threadId)));
       if (existingReceiptWorktree !== undefined && worktreePath !== null) {
+        const verifiedExistingWorktree = existingReceiptWorktree;
         const isRegisteredInRepository = (repository: string) =>
           worktrees.listWorktreePaths(repository).pipe(
             Effect.flatMap((listed) =>
               Effect.findFirst(listed, (candidate) =>
-                matchesGitReceiptRootDirectory(candidate, existingReceiptWorktree),
+                matchesGitReceiptRootDirectory(candidate, verifiedExistingWorktree),
               ),
             ),
             Effect.map(Option.isSome),
           );
         const registered =
-          existingReceiptWorktree.kind === "reused"
+          verifiedExistingWorktree.kind === "reused"
             ? yield* isRegisteredInRepository(workspaceRoot).pipe(
                 Effect.mapError(mapError(input, "release-run", threadId)),
               )
@@ -1562,7 +1627,7 @@ const make = Effect.gen(function* () {
         yield* verifyDelegatedTaskExistingWorktree(
           worktrees.execute,
           worktreePath,
-          existingReceiptWorktree,
+          verifiedExistingWorktree,
         ).pipe(Effect.mapError(mapError(input, "release-run", threadId)));
       }
       yield* setupTracker.markUncancellable(threadId);
@@ -1615,6 +1680,13 @@ const make = Effect.gen(function* () {
             yield* terminals
               .close({ threadId, terminalId: setupTerminalId, deleteHistory: true })
               .pipe(Effect.ignore);
+          if (
+            !runReleased &&
+            startedWithPendingBaseline &&
+            (existingReceiptWorktree !== undefined || !setupStarted)
+          ) {
+            yield* markDelegatedReceiptAbortedBeforeRelease;
+          }
           const removedPath = createdWorktreePath ?? resumedDestination?.worktreePath;
           if (!removedPath || runReleased || (!cancelled && workspaceRecorded)) return;
           if (branchRename !== null) yield* Fiber.interrupt(branchRename);

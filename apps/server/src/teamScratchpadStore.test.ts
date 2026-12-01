@@ -68,6 +68,7 @@ import {
   recordTeamCompletionReceipt,
   recordTeamDelegatedTaskContext,
   releaseTeamReservation,
+  requiresWorktreeReceiptPatch,
   reserveTeamFiles,
   resolveTeamThreadIdFromLookup,
   sealTeamWorktreeReceipt,
@@ -4201,6 +4202,91 @@ it.effect(
             (item) => item.id === "item-reopen",
           )?.status,
         ).toBe("completed");
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "round-trips aborted_before_release and read_only receipt baselines and prunes only settled entries",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const configLayer = ServerConfig.ServerConfig.layerTest(process.cwd(), {
+          prefix: "ec-team-store-ro-aborted-",
+        }).pipe(Layer.provideMerge(NodeServices.layer));
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+        const inheritedWorktree = {
+          kind: "inherited" as const,
+          root: "/checkout",
+          gitDir: "/repo/.git/worktrees/checkout",
+          commonDir: "/repo/.git",
+          directoryIdentity: "root/git/common",
+        };
+        const roActive = {
+          taskId: NodeId.make("node:ro-active"),
+          childThreadId: ownerA,
+          baseSha: "a".repeat(40),
+          receiptGitBaseline: { state: "read_only" as const },
+          receiptWorktree: inheritedWorktree,
+        };
+        const aborted = {
+          taskId: NodeId.make("node:aborted-pre-release"),
+          childThreadId: ownerA,
+          baseSha: "a".repeat(40),
+          receiptGitBaseline: { state: "aborted_before_release" as const },
+          receiptWorktree: inheritedWorktree,
+        };
+        const roDone = {
+          taskId: NodeId.make("node:ro-done"),
+          childThreadId: ownerB,
+          baseSha: "a".repeat(40),
+          receiptGitBaseline: { state: "read_only" as const },
+          receiptWorktree: inheritedWorktree,
+          receiptFinalizedKey: "node:ro-done:run:1:completed",
+        };
+
+        expect(requiresWorktreeReceiptPatch(undefined)).toBe(false);
+        expect(requiresWorktreeReceiptPatch(roActive)).toBe(false);
+        expect(requiresWorktreeReceiptPatch({ ...roActive, receiptSealed: true })).toBe(true);
+        expect(requiresWorktreeReceiptPatch(aborted)).toBe(false);
+        expect(requiresWorktreeReceiptPatch({ ...aborted, receiptSealed: true })).toBe(true);
+        expect(
+          requiresWorktreeReceiptPatch({
+            ...roActive,
+            receiptGitBaseline: { state: "pending" },
+          }),
+        ).toBe(true);
+        expect(
+          requiresWorktreeReceiptPatch({
+            receiptWorktree: inheritedWorktree,
+          }),
+        ).toBe(true);
+
+        yield* Effect.gen(function* () {
+          yield* recordTeamDelegatedTaskContext(scope, roActive);
+          yield* recordTeamDelegatedTaskContext(scope, aborted);
+          yield* recordTeamDelegatedTaskContext(scope, roDone);
+
+          expect(yield* readTeamDelegatedTaskContext(scope, roActive.taskId)).toStrictEqual(
+            roActive,
+          );
+          expect(yield* readTeamDelegatedTaskContext(scope, aborted.taskId)).toStrictEqual(aborted);
+          expect(yield* readTeamDelegatedTaskContext(scope, roDone.taskId)).toStrictEqual(roDone);
+
+          for (let index = 0; index < 405; index += 1) {
+            yield* recordTeamDelegatedTaskContext(scope, {
+              taskId: NodeId.make(`node:settled-fill-${index}`),
+              childThreadId: ownerB,
+              baseSha: null,
+            });
+          }
+
+          expect(yield* readTeamDelegatedTaskContext(scope, roActive.taskId)).toStrictEqual(
+            roActive,
+          );
+          expect(yield* readTeamDelegatedTaskContext(scope, aborted.taskId)).toBeUndefined();
+          expect(yield* readTeamDelegatedTaskContext(scope, roDone.taskId)).toBeUndefined();
+        }).pipe(Effect.provide(configLayer));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

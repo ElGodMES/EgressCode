@@ -10,6 +10,7 @@ import * as NodePath from "node:path";
 import { formatPatch, structuredPatch } from "diff";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import { parse as parseYaml } from "yaml";
 
 import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 
@@ -410,25 +411,312 @@ function changedReceiptPath() {
   });
 }
 
-function multiplyLinkedReceiptFile() {
+const MAX_PNPM_LOCKFILE_BYTES = 32 * 1024 * 1024;
+const PNPM_HASHED_ENTRY_PATTERN = /^(.+)_[0-9a-f]{32}$/;
+
+type HardLinkVerifier = (
+  file: string,
+  absolute: string,
+  info: NodeFS.BigIntStats,
+) => Promise<bigint>;
+
+function sanitizeReceiptDiagnosticPath(file: string): string {
+  let cleaned = "";
+  for (let index = 0; index < file.length; index += 1) {
+    const code = file.charCodeAt(index);
+    cleaned += code < 0x20 || code === 0x7f ? "?" : file[index]!;
+  }
+  return cleaned.length > 240 ? `${cleaned.slice(0, 237)}...` : cleaned;
+}
+
+function multiplyLinkedReceiptFile(file?: string, nlink?: bigint) {
+  if (file === undefined) {
+    return new GitReceiptError({
+      message: "A receipt path has multiple hard links.",
+    });
+  }
+  const suffix = nlink !== undefined ? ` (nlink=${nlink.toString()})` : "";
   return new GitReceiptError({
-    message: "A receipt path has multiple hard links.",
+    message: `A receipt path has multiple hard links: ${sanitizeReceiptDiagnosticPath(file)}${suffix}.`,
   });
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parsePnpmDirectoryPackageName(key: string): string | undefined {
+  const atIndex = key.startsWith("@") ? key.indexOf("@", 1) : key.indexOf("@");
+  if (atIndex <= 0) return undefined;
+  const pkgName = key.slice(0, atIndex);
+  if (pkgName.startsWith("@")) {
+    const parts = pkgName.split("/");
+    if (
+      parts.length !== 2 ||
+      !parts[0] ||
+      !parts[1] ||
+      parts[0] === "@" ||
+      parts[1] === "." ||
+      parts[1] === ".."
+    ) {
+      return undefined;
+    }
+    return pkgName;
+  }
+  if (pkgName.includes("/") || pkgName === "." || pkgName === "..") return undefined;
+  return pkgName;
+}
+
+function normalizePnpmSourceDirectory(rawDirectory: string): string | undefined {
+  const normalized = rawDirectory.replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/+$/, "");
+  if (
+    normalized.length === 0 ||
+    normalized.startsWith("/") ||
+    /^[a-z]:/i.test(normalized) ||
+    normalized === "node_modules" ||
+    normalized.startsWith("node_modules/")
+  ) {
+    return undefined;
+  }
+  const segments = normalized.split("/");
+  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
+    return undefined;
+  }
+  return normalized;
+}
+
+function matchesPnpmStoreEntry(entryName: string, pkgName: string): boolean {
+  const escaped = pkgName.replace("/", "+");
+  if (entryName.startsWith(`${escaped}@`)) return true;
+  const hashed = PNPM_HASHED_ENTRY_PATTERN.exec(entryName);
+  const prefix = hashed?.[1];
+  if (prefix === undefined) return false;
+  return (
+    prefix.startsWith(`${escaped}@`) ||
+    (prefix.length >= Math.min(escaped.length, 16) && escaped.startsWith(prefix))
+  );
+}
+
+async function verifyConfinedDirectory(
+  root: string,
+  rootIdentity: string,
+  relativeNativePath: string,
+): Promise<string | undefined> {
+  try {
+    await canonicalParents(root, rootIdentity, NodePath.join(relativeNativePath, "_"));
+    const directory = NodePath.join(root, relativeNativePath);
+    const info = await lstatIfPresent(directory);
+    if (
+      info === undefined ||
+      info.isSymbolicLink() ||
+      !info.isDirectory() ||
+      !sameGitReceiptDirectory(directory, await NodeFSP.realpath(directory))
+    ) {
+      return undefined;
+    }
+    return directory;
+  } catch {
+    return undefined;
+  }
+}
+
+async function readConfinedPnpmLockfile(
+  root: string,
+  rootIdentity: string,
+): Promise<string | undefined> {
+  const lockRelative = NodePath.join("node_modules", ".pnpm", "lock.yaml");
+  try {
+    const lockAbsolute = confinedReceiptPath(root, lockRelative);
+    const parents = await canonicalParents(root, rootIdentity, lockRelative);
+    const info = await lstatIfPresent(lockAbsolute);
+    if (
+      info === undefined ||
+      info.isSymbolicLink() ||
+      !info.isFile() ||
+      info.nlink !== 1n ||
+      info.size > BigInt(MAX_PNPM_LOCKFILE_BYTES) ||
+      !sameGitReceiptDirectory(lockAbsolute, await NodeFSP.realpath(lockAbsolute))
+    ) {
+      return undefined;
+    }
+    const verifyPath = receiptPathVerifier(
+      root,
+      rootIdentity,
+      "node_modules/.pnpm/lock.yaml",
+      lockAbsolute,
+      lockRelative,
+      parents,
+      info,
+      1n,
+    );
+    const chunks: Buffer[] = [];
+    await readVerifiedReceiptFile(
+      "node_modules/.pnpm/lock.yaml",
+      lockAbsolute,
+      info,
+      verifyPath,
+      (bytes) => {
+        chunks.push(Buffer.from(bytes));
+      },
+      1n,
+    );
+    return Buffer.concat(chunks).toString("utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+async function loadConfinedPnpmDirectoryGroups(
+  root: string,
+  rootIdentity: string,
+): Promise<ReadonlyArray<ReadonlyArray<string>> | undefined> {
+  const pnpmRelative = NodePath.join("node_modules", ".pnpm");
+  const pnpmDir = await verifyConfinedDirectory(root, rootIdentity, pnpmRelative);
+  if (pnpmDir === undefined) return undefined;
+  const rawLockfile = await readConfinedPnpmLockfile(root, rootIdentity);
+  if (rawLockfile === undefined) return undefined;
+
+  let parsed: unknown;
+  try {
+    parsed = parseYaml(rawLockfile);
+  } catch {
+    return undefined;
+  }
+  if (!isPlainRecord(parsed) || !isPlainRecord(parsed.packages)) return undefined;
+
+  const directoryDeps: Array<{ readonly pkgName: string; readonly sourceDir: string }> = [];
+  for (const [key, entry] of Object.entries(parsed.packages)) {
+    if (!isPlainRecord(entry) || !isPlainRecord(entry.resolution)) continue;
+    if (entry.resolution.type !== "directory" || typeof entry.resolution.directory !== "string") {
+      continue;
+    }
+    const pkgName = parsePnpmDirectoryPackageName(key);
+    const sourceDir = normalizePnpmSourceDirectory(entry.resolution.directory);
+    if (pkgName !== undefined && sourceDir !== undefined) {
+      directoryDeps.push({ pkgName, sourceDir });
+    }
+  }
+  if (directoryDeps.length === 0) return undefined;
+
+  const storeEntries = await NodeFSP.readdir(pnpmDir, { withFileTypes: true }).catch(() => []);
+  const dirNames = storeEntries
+    .filter((entry) => !entry.isSymbolicLink() && entry.isDirectory())
+    .map((entry) => entry.name);
+  if (dirNames.length === 0) return undefined;
+
+  const mirrorsBySourceDir = new Map<string, Set<string>>();
+  for (const { pkgName, sourceDir } of directoryDeps) {
+    if (
+      (await verifyConfinedDirectory(
+        root,
+        rootIdentity,
+        NodePath.join(...sourceDir.split("/")),
+      )) === undefined
+    ) {
+      continue;
+    }
+    for (const entryName of dirNames) {
+      if (!matchesPnpmStoreEntry(entryName, pkgName)) continue;
+      const mirrorParts = [
+        "node_modules",
+        ".pnpm",
+        entryName,
+        "node_modules",
+        ...pkgName.split("/"),
+      ];
+      if (
+        (await verifyConfinedDirectory(root, rootIdentity, NodePath.join(...mirrorParts))) ===
+        undefined
+      ) {
+        continue;
+      }
+      let targets = mirrorsBySourceDir.get(sourceDir);
+      if (targets === undefined) {
+        targets = new Set<string>();
+        mirrorsBySourceDir.set(sourceDir, targets);
+      }
+      targets.add(mirrorParts.join("/"));
+    }
+  }
+  return [...mirrorsBySourceDir].map(([sourceDir, mirrors]) => [sourceDir, ...mirrors]);
+}
+
+function createConfinedHardLinkAccountant(root: string, rootIdentity: string): HardLinkVerifier {
+  let cachedGroups: Promise<ReadonlyArray<ReadonlyArray<string>> | undefined> | undefined;
+  return async (file, absolute, info) => {
+    if (!info.isFile() || info.nlink === 1n) return 1n;
+    const normalizedFile = file.replaceAll("\\", "/");
+    cachedGroups ??= loadConfinedPnpmDirectoryGroups(root, rootIdentity);
+    const groups = await cachedGroups;
+    if (groups === undefined || groups.length === 0) {
+      throw multiplyLinkedReceiptFile(normalizedFile, info.nlink);
+    }
+    const verifiedSiblings = new Set<string>();
+    for (const groupDirs of groups) {
+      for (const dir of groupDirs) {
+        if (!normalizedFile.startsWith(`${dir}/`)) continue;
+        const subPathPosix = normalizedFile.slice(dir.length + 1);
+        if (subPathPosix.length === 0) continue;
+        for (const siblingDir of groupDirs) {
+          if (siblingDir === dir) continue;
+          try {
+            const siblingRelative = NodePath.join(
+              ...siblingDir.split("/"),
+              ...subPathPosix.split("/"),
+            );
+            const siblingAbsolute = confinedReceiptPath(root, siblingRelative);
+            if (sameGitReceiptDirectory(siblingAbsolute, absolute)) continue;
+            await canonicalParents(root, rootIdentity, NodePath.relative(root, siblingAbsolute));
+            const siblingInfo = await lstatIfPresent(siblingAbsolute);
+            if (
+              siblingInfo === undefined ||
+              siblingInfo.isSymbolicLink() ||
+              !siblingInfo.isFile() ||
+              !sameFileIdentity(info, siblingInfo)
+            ) {
+              continue;
+            }
+            const siblingReal = await NodeFSP.realpath(siblingAbsolute);
+            if (!sameGitReceiptDirectory(siblingAbsolute, siblingReal)) continue;
+            verifiedSiblings.add(siblingReal);
+          } catch {
+            // Reject unverified sibling candidates by leaving them out of expectedNlink.
+          }
+        }
+      }
+    }
+    const expectedNlink = 1n + BigInt(verifiedSiblings.size);
+    if (info.nlink !== expectedNlink) {
+      throw multiplyLinkedReceiptFile(normalizedFile, info.nlink);
+    }
+    return expectedNlink;
+  };
 }
 
 function receiptPathVerifier(
   root: string,
   rootIdentity: string,
+  file: string,
   absolute: string,
   relative: string,
   parents: ReadonlyArray<NodeFS.BigIntStats>,
   info: NodeFS.BigIntStats,
+  expectedNlink = 1n,
+  verifyHardLinks?: HardLinkVerifier,
 ) {
   return async () => {
     const currentParents = await canonicalParents(root, rootIdentity, relative);
     const current = await lstatIfPresent(absolute);
-    if (current?.isFile() && current.nlink !== 1n) {
-      throw multiplyLinkedReceiptFile();
+    if (current?.isFile()) {
+      if (current.nlink !== expectedNlink) {
+        throw multiplyLinkedReceiptFile(file, current.nlink);
+      }
+      if (verifyHardLinks !== undefined && current.nlink > 1n) {
+        const verifiedNlink = await verifyHardLinks(file, absolute, current);
+        if (verifiedNlink !== expectedNlink) {
+          throw multiplyLinkedReceiptFile(file, current.nlink);
+        }
+      }
     }
     if (
       parents.length !== relative.split(NodePath.sep).length ||
@@ -446,10 +734,12 @@ function receiptPathVerifier(
 }
 
 async function readVerifiedReceiptFile(
+  file: string,
   absolute: string,
   info: NodeFS.BigIntStats,
   verifyPath: () => Promise<void>,
   onChunk: (bytes: Buffer, length: number) => void,
+  expectedNlink = 1n,
 ) {
   let length = 0;
   const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = NodeFS.constants;
@@ -457,8 +747,8 @@ async function readVerifiedReceiptFile(
   try {
     const verifyHandle = async () => {
       const stat = await handle.stat({ bigint: true });
-      if (stat.isFile() && stat.nlink !== 1n) {
-        throw multiplyLinkedReceiptFile();
+      if (stat.isFile() && stat.nlink !== expectedNlink) {
+        throw multiplyLinkedReceiptFile(file, stat.nlink);
       }
       if (!stat.isFile() || !sameFileIdentity(stat, info) || stat.ctimeNs !== info.ctimeNs) {
         throw changedReceiptPath();
@@ -487,6 +777,7 @@ async function fileState(
   blobHash: BlobHash,
   trackedMode: RegularMode | "120000" | undefined,
   allowDirectoryAsDeleted: boolean,
+  verifyHardLinks?: HardLinkVerifier,
 ) {
   const absolute = confinedReceiptPath(root, file);
   const relative = NodePath.relative(root, absolute);
@@ -494,12 +785,26 @@ async function fileState(
   const info = await lstatIfPresent(absolute);
   if (info === undefined || (info.isDirectory() && allowDirectoryAsDeleted)) {
     if (info !== undefined) {
-      await receiptPathVerifier(root, rootIdentity, absolute, relative, parents, info)();
+      await receiptPathVerifier(root, rootIdentity, file, absolute, relative, parents, info)();
     }
     return { state: "deleted", contentDigest: null, mode: undefined, oid: undefined, text: "" };
   }
 
-  const verifyPath = receiptPathVerifier(root, rootIdentity, absolute, relative, parents, info);
+  const expectedNlink =
+    info.isFile() && verifyHardLinks !== undefined
+      ? await verifyHardLinks(file, absolute, info)
+      : 1n;
+  const verifyPath = receiptPathVerifier(
+    root,
+    rootIdentity,
+    file,
+    absolute,
+    relative,
+    parents,
+    info,
+    expectedNlink,
+    verifyHardLinks,
+  );
   if (info.isSymbolicLink()) {
     const link = await NodeFSP.readlink(absolute, { encoding: "buffer" });
     await verifyPath();
@@ -516,20 +821,27 @@ async function fileState(
   if (!info.isFile()) {
     throw new GitReceiptError({ message: "A receipt path has an unsupported file type." });
   }
-  if (info.nlink !== 1n) {
-    throw multiplyLinkedReceiptFile();
+  if (info.nlink !== expectedNlink) {
+    throw multiplyLinkedReceiptFile(file, info.nlink);
   }
   const digest = NodeCrypto.createHash("sha256");
   const blobDigest = gitBlobHash(blobHash, info.size);
   let binary = false;
   let chunks: Buffer[] | undefined = info.size <= BigInt(MAX_PREIMAGE_BYTES) ? [] : undefined;
-  await readVerifiedReceiptFile(absolute, info, verifyPath, (bytes, length) => {
-    digest.update(bytes);
-    blobDigest.update(bytes);
-    if (length > MAX_PREIMAGE_BYTES) chunks = undefined;
-    chunks?.push(Buffer.from(bytes));
-    binary ||= bytes.includes(0);
-  });
+  await readVerifiedReceiptFile(
+    file,
+    absolute,
+    info,
+    verifyPath,
+    (bytes, length) => {
+      digest.update(bytes);
+      blobDigest.update(bytes);
+      if (length > MAX_PREIMAGE_BYTES) chunks = undefined;
+      chunks?.push(Buffer.from(bytes));
+      binary ||= bytes.includes(0);
+    },
+    expectedNlink,
+  );
   const mode = trackedMode ?? ((info.mode & 0o100n) === 0n ? "100644" : "100755");
   const executableBits =
     trackedMode === undefined ? (info.mode & 0o111n).toString(8) : mode === "100755" ? "100" : "0";
@@ -561,10 +873,19 @@ const readFileState = Effect.fn("DelegatedTaskReceiptGitState.readFileState")(
     blobHash: BlobHash,
     trackedMode: RegularMode | "120000" | undefined,
     allowDirectoryAsDeleted: boolean,
+    verifyHardLinks?: HardLinkVerifier,
   ) =>
     Effect.tryPromise({
       try: () =>
-        fileState(root, rootIdentity, file, blobHash, trackedMode, allowDirectoryAsDeleted),
+        fileState(
+          root,
+          rootIdentity,
+          file,
+          blobHash,
+          trackedMode,
+          allowDirectoryAsDeleted,
+          verifyHardLinks,
+        ),
       catch: (cause) =>
         isGitReceiptError(cause)
           ? cause
@@ -613,6 +934,7 @@ const discoverTrackedCandidates = Effect.fn(
   rootIdentity: string,
   trustFileMode: boolean,
   captureFiltered: boolean,
+  verifyHardLinks?: HardLinkVerifier,
 ) {
   const indexPath = (yield* readGit(execute, root, [
     "rev-parse",
@@ -698,9 +1020,15 @@ const discoverTrackedCandidates = Effect.fn(
               return (await lstatIfPresent(gitMarker)) === undefined ? false : absolute;
             }
             if (mode === "120000" ? !info.isSymbolicLink() : !info.isFile()) return true;
-            if (info.isFile() && info.nlink !== 1n) {
-              throw multiplyLinkedReceiptFile();
-            }
+            const expectedNlink = info.isFile()
+              ? verifyHardLinks !== undefined
+                ? await verifyHardLinks(file, absolute, info)
+                : info.nlink !== 1n
+                  ? (() => {
+                      throw multiplyLinkedReceiptFile(file, info.nlink);
+                    })()
+                  : 1n
+              : 1n;
             if (
               trustFileMode &&
               info.isFile() &&
@@ -730,15 +1058,25 @@ const discoverTrackedCandidates = Effect.fn(
             const verifyPath = receiptPathVerifier(
               root,
               rootIdentity,
+              file,
               absolute,
               relative,
               parents,
               info,
+              expectedNlink,
+              verifyHardLinks,
             );
             const blob = gitBlobHash(oid.length === 40 ? "sha1" : "sha256", info.size);
-            await readVerifiedReceiptFile(absolute, info, verifyPath, (bytes) => {
-              blob.update(bytes);
-            });
+            await readVerifiedReceiptFile(
+              file,
+              absolute,
+              info,
+              verifyPath,
+              (bytes) => {
+                blob.update(bytes);
+              },
+              expectedNlink,
+            );
             return blob.digest("hex") !== oid;
           },
           catch: (cause) =>
@@ -841,6 +1179,7 @@ const discoverChanges = Effect.fn("DelegatedTaskReceiptGitState.discoverChanges"
   head: string,
   captureFiltered = false,
   currentHead = head,
+  verifyHardLinks?: HardLinkVerifier,
 ) {
   if (!gitCommitIdPattern.test(head) || !gitCommitIdPattern.test(currentHead)) {
     return yield* new GitReceiptError({
@@ -871,6 +1210,7 @@ const discoverChanges = Effect.fn("DelegatedTaskReceiptGitState.discoverChanges"
     rootIdentity,
     trustFileMode,
     captureFiltered,
+    verifyHardLinks,
   );
   const untrackedOutput = yield* readGit(execute, root, [
     "ls-files",
@@ -1722,7 +2062,16 @@ export const captureDelegatedTaskGitBaseline = Effect.fn(
     : verifyDelegatedTaskExistingWorktree(execute, cwd, expected);
   const head = (yield* readGit(execute, root, ["rev-parse", "--verify", "HEAD"])).trim();
   const rootIdentity = directoryIdentity.split("/", 1)[0]!;
-  const discovery = yield* discoverChanges(execute, root, rootIdentity, head, captureFiltered);
+  const verifyHardLinks = createConfinedHardLinkAccountant(root, rootIdentity);
+  const discovery = yield* discoverChanges(
+    execute,
+    root,
+    rootIdentity,
+    head,
+    captureFiltered,
+    head,
+    verifyHardLinks,
+  );
   const entries: Array<DelegatedTaskGitBaseline["entries"][number]> = [];
   let remaining = MAX_PREIMAGE_BYTES;
   for (const file of [...discovery.files].toSorted()) {
@@ -1734,6 +2083,8 @@ export const captureDelegatedTaskGitBaseline = Effect.fn(
       head,
       file,
       discovery,
+      undefined,
+      verifyHardLinks,
     );
     if (
       !discovery.filtered.has(file) &&
@@ -1850,6 +2201,7 @@ const inspectReceiptFile = Effect.fn("DelegatedTaskReceiptGitState.inspectReceip
   file: string,
   discovery: Discovery,
   launch?: Pick<DelegatedTaskGitBaseline["entries"][number], "mode">,
+  verifyHardLinks?: HardLinkVerifier,
 ) {
   const indexEntry = discovery.index.get(file);
   const isUntracked = discovery.untracked.has(file);
@@ -1878,6 +2230,7 @@ const inspectReceiptFile = Effect.fn("DelegatedTaskReceiptGitState.inspectReceip
     head.length === 40 ? "sha1" : "sha256",
     trackedMode,
     allowDirectoryAsDeleted,
+    verifyHardLinks,
   );
   return {
     original,
@@ -2333,6 +2686,7 @@ export const compareDelegatedTaskGitBaseline = Effect.fn(
   }
   const previous = new Map(baseline.entries.map((entry) => [entry.path, entry]));
   const rootIdentity = actual.directoryIdentity.split("/", 1)[0]!;
+  const verifyHardLinks = createConfinedHardLinkAccountant(actual.root, rootIdentity);
   const currentHead = (yield* readGit(execute, actual.root, [
     "rev-parse",
     "--verify",
@@ -2345,6 +2699,7 @@ export const compareDelegatedTaskGitBaseline = Effect.fn(
     baseline.head,
     false,
     currentHead,
+    verifyHardLinks,
   );
   const files: string[] = [];
   let additions = 0;
@@ -2371,6 +2726,7 @@ export const compareDelegatedTaskGitBaseline = Effect.fn(
       file,
       discovery,
       launch,
+      verifyHardLinks,
     );
     if (launch?.fingerprint === fingerprint) continue;
     if (

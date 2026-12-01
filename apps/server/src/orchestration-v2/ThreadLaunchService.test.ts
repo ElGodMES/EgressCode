@@ -2388,6 +2388,343 @@ it.live(
     ),
 );
 
+it.live(
+  "marks a pending inherited receipt baseline as aborted_before_release when preparation fails before release",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const { execute, listWorktreePaths } = yield* GitVcsDriver.GitVcsDriver;
+      const tmp = yield* fs.makeTempDirectoryScoped({ prefix: "ec-launch-abort-pre-release-" });
+      const primary = path.join(tmp, "primary");
+      const linked = path.join(tmp, "linked");
+      const git = (cwd: string, ...args: ReadonlyArray<string>) =>
+        execute({ cwd, args, operation: "ThreadLaunchTest.git" });
+      yield* fs.makeDirectory(primary);
+      yield* git(primary, "init");
+      yield* git(
+        primary,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "Initial",
+      );
+      const revision = (yield* git(primary, "rev-parse", "HEAD")).stdout.trim();
+      yield* git(primary, "worktree", "add", "-b", "feature", linked, revision);
+      const identity = yield* resolveDelegatedTaskGitWorktree(execute, linked);
+
+      const owner = launchInput({
+        command: "receipt:abort:owner",
+        thread: "receipt:abort:owner",
+        message: "Start",
+      });
+      const scratchpad = yield* teamScratchpadScope(owner.threadId);
+      const releasedThreads = new Set<ThreadId>();
+      const harness = makeHarness({
+        workspaceRoot: primary,
+        executeReceiptGit: (input) =>
+          input.args.includes("ls-files")
+            ? Effect.succeed({
+                exitCode: 128,
+                stdout: "",
+                stderr: "fatal: simulated pre-release baseline failure",
+              } as never)
+            : execute(input),
+        listWorktreePaths,
+        dispatch: (command, dispatch) => {
+          if (command.type === "prepared-run.release") {
+            releasedThreads.add(command.threadId);
+          }
+          return dispatch(command);
+        },
+      });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        yield* launches.launch(owner);
+        const parent = yield* threads.getThreadProjection(owner.threadId);
+        const parentRun = parent.runs[0]!;
+
+        const firstCommandId = CommandId.make("receipt:abort:first");
+        yield* threads.dispatch({
+          type: "delegated_task.request",
+          createdBy: "agent",
+          creationSource: "mcp",
+          commandId: firstCommandId,
+          parentThreadId: owner.threadId,
+          parentRunId: parentRun.id,
+          parentNodeId: parentRun.rootNodeId!,
+          task: "Inherited task that fails before release",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          workspaceStrategy: { type: "existing_worktree", worktreePath: linked, branch: "feature" },
+        });
+        const firstTask = (yield* threads.getThreadProjection(owner.threadId)).subagents.at(-1)!;
+        const firstChildId = firstTask.childThreadId!;
+        const firstRun = (yield* threads.getThreadProjection(firstChildId)).runs[0]!;
+        yield* recordTeamDelegatedTaskContext(scratchpad, {
+          taskId: firstTask.id,
+          childThreadId: firstChildId,
+          baseSha: revision,
+          receiptGitBaseline: { state: "pending" },
+          receiptWorktree: { ...identity, kind: "inherited" },
+        });
+        yield* launches.prepareRun({
+          commandId: firstCommandId,
+          threadId: firstChildId,
+          runId: firstRun.id,
+        });
+        const settled = yield* preparationSettled(firstChildId);
+        assert.equal(settled.runs[0]?.status, "failed");
+        assert.isFalse(releasedThreads.has(firstChildId));
+        assert.deepEqual(
+          (yield* readTeamDelegatedTaskContext(scratchpad, firstTask.id))?.receiptGitBaseline,
+          { state: "aborted_before_release" },
+        );
+
+        const directAbortedCommandId = CommandId.make("receipt:abort:direct");
+        yield* threads.dispatch({
+          type: "delegated_task.request",
+          createdBy: "agent",
+          creationSource: "mcp",
+          commandId: directAbortedCommandId,
+          parentThreadId: owner.threadId,
+          parentRunId: parentRun.id,
+          parentNodeId: parentRun.rootNodeId!,
+          task: "Reject already aborted baseline",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          workspaceStrategy: { type: "existing_worktree", worktreePath: linked, branch: "feature" },
+        });
+        const directTask = (yield* threads.getThreadProjection(owner.threadId)).subagents.at(-1)!;
+        const directChildId = directTask.childThreadId!;
+        const directRun = (yield* threads.getThreadProjection(directChildId)).runs[0]!;
+        yield* recordTeamDelegatedTaskContext(scratchpad, {
+          taskId: directTask.id,
+          childThreadId: directChildId,
+          baseSha: revision,
+          receiptGitBaseline: { state: "aborted_before_release" },
+          receiptWorktree: { ...identity, kind: "inherited" },
+        });
+        yield* launches.prepareRun({
+          commandId: directAbortedCommandId,
+          threadId: directChildId,
+          runId: directRun.id,
+        });
+        const directSettled = yield* preparationSettled(directChildId);
+        assert.equal(directSettled.runs[0]?.status, "failed");
+        assert.isFalse(releasedThreads.has(directChildId));
+
+        const resumeAbortedCommandId = CommandId.make("receipt:abort:resume");
+        yield* threads.dispatch({
+          type: "delegated_task.request",
+          createdBy: "agent",
+          creationSource: "mcp",
+          commandId: resumeAbortedCommandId,
+          parentThreadId: owner.threadId,
+          parentRunId: parentRun.id,
+          parentNodeId: parentRun.rootNodeId!,
+          task: "Reject resuming aborted source task",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          workspaceStrategy: { type: "existing_worktree", worktreePath: linked, branch: "feature" },
+        });
+        const resumeTask = (yield* threads.getThreadProjection(owner.threadId)).subagents.at(-1)!;
+        const resumeChildId = resumeTask.childThreadId!;
+        const resumeRun = (yield* threads.getThreadProjection(resumeChildId)).runs[0]!;
+        yield* recordTeamDelegatedTaskContext(scratchpad, {
+          taskId: resumeTask.id,
+          childThreadId: resumeChildId,
+          baseSha: revision,
+          resumedFromTaskId: firstTask.id,
+          receiptGitBaseline: { state: "pending" },
+          receiptWorktree: { ...identity, kind: "inherited" },
+        });
+        yield* launches.prepareRun({
+          commandId: resumeAbortedCommandId,
+          threadId: resumeChildId,
+          runId: resumeRun.id,
+        });
+        const resumeSettled = yield* preparationSettled(resumeChildId);
+        assert.equal(resumeSettled.runs[0]?.status, "failed");
+        assert.isFalse(releasedThreads.has(resumeChildId));
+      }).pipe(
+        Effect.provide(
+          harness.layer.pipe(
+            Layer.provideMerge(
+              Layer.mergeAll(
+                Layer.succeed(ServerConfig.ServerConfig, config),
+                Layer.mock(SecretRequests.SecretRequests)({}),
+              ),
+            ),
+          ),
+        ),
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        GitVcsDriver.layer.pipe(
+          Layer.provideMerge(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-launch-abort-pre-release-" }),
+          ),
+          Layer.provide(VcsProcess.layer),
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+);
+
+it.live(
+  "releases a read_only inherited worktree after verifying registration without capturing a git baseline",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const { execute, listWorktreePaths } = yield* GitVcsDriver.GitVcsDriver;
+      const tmp = yield* fs.makeTempDirectoryScoped({ prefix: "ec-launch-read-only-ro-" });
+      const primary = path.join(tmp, "primary");
+      const linked = path.join(tmp, "linked");
+      const git = (cwd: string, ...args: ReadonlyArray<string>) =>
+        execute({ cwd, args, operation: "ThreadLaunchTest.git" });
+      yield* fs.makeDirectory(primary);
+      yield* git(primary, "init");
+      yield* git(
+        primary,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "Initial",
+      );
+      const revision = (yield* git(primary, "rev-parse", "HEAD")).stdout.trim();
+      yield* git(primary, "worktree", "add", "-b", "feature", linked, revision);
+      const identity = yield* resolveDelegatedTaskGitWorktree(execute, linked);
+
+      let baselineCaptureCalled = false;
+      let failedMessage: string | undefined;
+      const owner = launchInput({
+        command: "receipt:readonly:owner",
+        thread: "receipt:readonly:owner",
+        message: "Start",
+      });
+      const scratchpad = yield* teamScratchpadScope(owner.threadId);
+      const releasedThreads = new Set<ThreadId>();
+      const harness = makeHarness({
+        workspaceRoot: primary,
+        executeReceiptGit: (input) => {
+          if (input.args.includes("ls-files")) {
+            baselineCaptureCalled = true;
+          }
+          return execute(input);
+        },
+        listWorktreePaths,
+        dispatch: (command, dispatch) => {
+          if (command.type === "prepared-run.release") {
+            releasedThreads.add(command.threadId);
+          } else if (command.type === "prepared-run.fail") {
+            failedMessage = command.failure.message;
+          }
+          return dispatch(command);
+        },
+      });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        yield* launches.launch(owner);
+        const parent = yield* threads.getThreadProjection(owner.threadId);
+        const parentRun = parent.runs[0]!;
+
+        const runReadOnly = (commandKey: string) =>
+          Effect.gen(function* () {
+            const commandId = CommandId.make(commandKey);
+            yield* threads.dispatch({
+              type: "delegated_task.request",
+              createdBy: "agent",
+              creationSource: "mcp",
+              commandId,
+              parentThreadId: owner.threadId,
+              parentRunId: parentRun.id,
+              parentNodeId: parentRun.rootNodeId!,
+              task: "Read-only inherited review",
+              modelSelection,
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              workspaceStrategy: {
+                type: "existing_worktree",
+                worktreePath: linked,
+                branch: "feature",
+              },
+            });
+            const task = (yield* threads.getThreadProjection(owner.threadId)).subagents.at(-1)!;
+            const childThreadId = task.childThreadId!;
+            const childRun = (yield* threads.getThreadProjection(childThreadId)).runs[0]!;
+            yield* recordTeamDelegatedTaskContext(scratchpad, {
+              taskId: task.id,
+              childThreadId,
+              baseSha: revision,
+              receiptGitBaseline: { state: "read_only" },
+              receiptWorktree: { ...identity, kind: "inherited" },
+            });
+            yield* launches.prepareRun({ commandId, threadId: childThreadId, runId: childRun.id });
+            const settled = yield* preparationSettled(childThreadId);
+            return { task, childThreadId, settled };
+          });
+
+        const released = yield* runReadOnly("receipt:readonly:ok");
+        assert.equal(released.settled.runs[0]?.status, "starting");
+        assert.isTrue(releasedThreads.has(released.childThreadId));
+        assert.isFalse(baselineCaptureCalled);
+        assert.deepEqual(
+          (yield* readTeamDelegatedTaskContext(scratchpad, released.task.id))?.receiptGitBaseline,
+          { state: "read_only" },
+        );
+
+        yield* fs.writeFileString(
+          path.join(identity.gitDir, "gitdir"),
+          path.join(tmp, "unregistered", ".git") + "\n",
+        );
+        const unregistered = yield* runReadOnly("receipt:readonly:unregistered");
+        assert.equal(unregistered.settled.runs[0]?.status, "failed");
+        assert.isFalse(releasedThreads.has(unregistered.childThreadId));
+        assert.include(failedMessage ?? "", "no longer registered to the project");
+      }).pipe(
+        Effect.provide(
+          harness.layer.pipe(
+            Layer.provideMerge(
+              Layer.mergeAll(
+                Layer.succeed(ServerConfig.ServerConfig, config),
+                Layer.mock(SecretRequests.SecretRequests)({}),
+              ),
+            ),
+          ),
+        ),
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        GitVcsDriver.layer.pipe(
+          Layer.provideMerge(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-launch-read-only-ro-" }),
+          ),
+          Layer.provide(VcsProcess.layer),
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+);
+
 it.effect("rejects a draft claim whose trusted project differs from the thread", () => {
   const harness = makeHarness({
     dispatch: (command, dispatch) =>

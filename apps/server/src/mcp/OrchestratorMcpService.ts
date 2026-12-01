@@ -18,6 +18,7 @@ import {
   MessageId,
   type ModelSelection,
   NodeId,
+  ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   ORCHESTRATOR_MCP_DEFAULT_WAIT_TIMEOUT_MS,
   ORCHESTRATOR_MCP_MAX_WAIT_TIMEOUT_MS,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
@@ -313,6 +314,7 @@ import {
   releaseChecklistItemClaim,
   releaseTeamReservationsByOwner,
   removeUncommittedTeamDelegatedTaskIntent,
+  requiresWorktreeReceiptPatch,
   resolveTeamThreadId,
   type TeamDelegatedTaskContext,
   type TeamScratchpadChecklistItem,
@@ -1281,6 +1283,47 @@ export const isThreadManagementError = Schema.is(ThreadManagementService.ThreadM
 
 function failure(code: OrchestratorMcpFailure["code"], message: string): OrchestratorMcpFailure {
   return new OrchestratorMcpFailure({ code, message });
+}
+
+const WORKSPACE_PREPARATION_INPUT = "Preparing workspace";
+
+function isVerifiedUnstartedPreReleaseFailure(
+  child: {
+    readonly runs: ReadonlyArray<
+      Pick<OrchestrationV2Run, "status" | "startedAt" | "workspacePreparation">
+    >;
+  },
+  extra: {
+    readonly providerTurns: ReadonlyArray<OrchestrationV2ProviderTurn>;
+    readonly turnItems: ReadonlyArray<OrchestrationV2TurnItem>;
+  },
+  options: { readonly requirePrepEvidence: boolean },
+): boolean {
+  if (!Array.isArray(extra.providerTurns) || !Array.isArray(extra.turnItems)) return false;
+  if (extra.providerTurns.length > 0) return false;
+  if (
+    !child.runs.every(
+      (run) => (run.status === "failed" || run.status === "cancelled") && run.startedAt === null,
+    )
+  ) {
+    return false;
+  }
+  const hasPostPrepActivity = extra.turnItems.some(
+    (item) =>
+      item.type === "file_change" ||
+      item.type === "dynamic_tool" ||
+      (item.type === "command_execution" &&
+        (item.input !== WORKSPACE_PREPARATION_INPUT || item.status === "completed")),
+  );
+  if (hasPostPrepActivity) return false;
+  if (!options.requirePrepEvidence) return true;
+  if (child.runs.length === 0) return false;
+  const hasPrepError = extra.turnItems.some(
+    (item) =>
+      item.type === "error" &&
+      item.failure.code === ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+  );
+  return hasPrepError || child.runs.every((run) => run.workspacePreparation !== undefined);
 }
 
 export function threadManagementFailure(error: unknown): OrchestratorMcpFailure {
@@ -3694,10 +3737,7 @@ const make = Effect.gen(function* () {
         const persistError = new GitReceiptError({
           message: "Unable to persist the finalized delegated worktree receipt.",
         });
-        let requiresPersistence =
-          hasWorktreeReceipt ||
-          knownContext?.receiptGitBaseline !== undefined ||
-          knownContext?.receiptWorktree !== undefined;
+        let requiresPersistence = hasWorktreeReceipt || requiresWorktreeReceiptPatch(knownContext);
         const update = Effect.gen(function* () {
           const context = input.registrationHeld
             ? knownContext
@@ -3708,8 +3748,7 @@ const make = Effect.gen(function* () {
             if (requiresPersistence) return yield* persistError;
             return;
           }
-          requiresPersistence ||=
-            context.receiptGitBaseline !== undefined || context.receiptWorktree !== undefined;
+          requiresPersistence ||= requiresWorktreeReceiptPatch(context);
           if (
             (context.receiptFinalizedKey === terminalKey && (!sealed || context.receiptSealed)) ||
             (!sealed && context.receiptSealed === true && context.receiptFinalizedKey !== undefined)
@@ -3732,10 +3771,7 @@ const make = Effect.gen(function* () {
       },
     );
 
-    const requiresSavedPatch = (context: TeamDelegatedTaskContext | undefined) =>
-      context?.receiptGitBaseline !== undefined ||
-      context?.receiptWorktree !== undefined ||
-      context?.receiptSealed === true;
+    const requiresSavedPatch = requiresWorktreeReceiptPatch;
     const readReceiptTaskContext =
       Option.isSome(store) && !input.registrationHeld
         ? store.value
@@ -3855,14 +3891,18 @@ const make = Effect.gen(function* () {
         message: "The delegated worktree receipt baseline was not captured.",
       });
     }
-    if (baseline !== undefined && !childWorktree) {
+    if (baseline?.state === "aborted_before_release") {
+      return undefined;
+    }
+    const capturedBaseline = baseline?.state === "captured" ? baseline : undefined;
+    if (capturedBaseline !== undefined && !childWorktree) {
       return yield* new GitReceiptError({
         message: "The delegated worktree is unavailable for receipt comparison.",
       });
     }
     const delta =
-      baseline !== undefined && childWorktree
-        ? yield* compareDelegatedTaskGitBaseline(gitDriver.execute, childWorktree, baseline)
+      capturedBaseline !== undefined && childWorktree
+        ? yield* compareDelegatedTaskGitBaseline(gitDriver.execute, childWorktree, capturedBaseline)
         : undefined;
     const contextRoot = taskContext?.root?.trim();
     const fallbackProjectRoot =
@@ -3911,7 +3951,7 @@ const make = Effect.gen(function* () {
       Effect.catchCause(() => Effect.succeed(null)),
     );
     const rawBaseSha = taskContext?.baseSha?.trim();
-    const baseSha = baseline?.head ?? (rawBaseSha ? rawBaseSha : null);
+    const baseSha = capturedBaseline?.head ?? (rawBaseSha ? rawBaseSha : null);
 
     const receiptTurnItems = yield* threadManagement
       .getThreadRecords(input.childThreadId, ["turnItems"], {
@@ -6576,7 +6616,7 @@ const make = Effect.gen(function* () {
           (!!requestedItem && (!linkedId || linkedId === requestedItem.id))) &&
         (!linkedId || !!linkedItem);
       const managedReceipt =
-        taskContext?.receiptGitBaseline !== undefined ||
+        requiresWorktreeReceiptPatch(taskContext) ||
         (receiptRecord !== undefined && hasSavedReceiptPatch(receiptRecord));
       const summary =
         task?.status === "completed"
@@ -6951,23 +6991,39 @@ const make = Effect.gen(function* () {
       history: ReadonlyArray<TeamDelegatedTaskContext>,
       source: OrchestrationV2Subagent | undefined,
       parent: { id: ThreadId; subagents: ReadonlyArray<OrchestrationV2Subagent> },
+      options?: { readonly access?: "read" | "write" },
     ) {
+      const access = options?.access ?? "write";
       const unavailableWorktree = failure(
         "invalid_request",
         "The managed Git worktree is still in use or a prior owner's receipt could not be sealed.",
       );
-      const records = yield* store
+      const failUnavailable = (reason: string, details?: Record<string, unknown>) =>
+        Effect.logWarning("Managed Git worktree checkout unavailable", {
+          reason,
+          access,
+          worktreeRoot: identity.root,
+          ...details,
+        }).pipe(Effect.flatMap(() => Effect.fail(unavailableWorktree)));
+      const listedRecords = yield* store
         .provide(listTeamCompletionReceiptRecords(store.scope, { strict: true }))
-        .pipe(Effect.mapError(() => unavailableWorktree));
+        .pipe(Effect.result);
+      if (Result.isFailure(listedRecords)) {
+        return yield* failUnavailable("receipt_store_unavailable", {
+          cause: listedRecords.failure,
+        });
+      }
       const sealedRecords = new Map(
-        records.flatMap((record) =>
+        listedRecords.success.flatMap((record) =>
           record.sealed === true && record.terminalKey !== undefined
             ? [[record.receipt.taskId, { record, terminalKey: record.terminalKey }] as const]
             : [],
         ),
       );
-      const persistSealedContext = (entry: TeamDelegatedTaskContext, terminalKey: string) =>
-        store
+      const persistSealedContext = Effect.fn(
+        "OrchestratorMcpService.sealManagedCheckoutOwners.persistSealedContext",
+      )(function* (entry: TeamDelegatedTaskContext, terminalKey: string) {
+        const saved = yield* store
           .provide(
             recordTeamDelegatedTaskContext(store.scope, {
               ...entry,
@@ -6975,7 +7031,15 @@ const make = Effect.gen(function* () {
               receiptFinalizedKey: terminalKey,
             }),
           )
-          .pipe(Effect.mapError(() => unavailableWorktree));
+          .pipe(Effect.result);
+        if (Result.isFailure(saved)) {
+          return yield* failUnavailable("persist_sealed_context_failed", {
+            taskId: entry.taskId,
+            cause: saved.failure,
+          });
+        }
+        return saved.success;
+      });
 
       // The team registration lock covers the ownership scan, sealing, and binding the new child.
       const unsealedOwners = [];
@@ -6987,32 +7051,50 @@ const make = Effect.gen(function* () {
         if (checkout === undefined || !sameGitReceiptCheckout(checkout, identity)) continue;
 
         if (entry.registrationState === "intent" && entry.commandId !== undefined) {
-          const committed = yield* threadManagement
+          const committedResult = yield* threadManagement
             .hasReceipt(CommandId.make(entry.commandId))
-            .pipe(Effect.mapError(() => unavailableWorktree));
-          if (!committed) continue;
+            .pipe(Effect.result);
+          if (Result.isFailure(committedResult)) {
+            return yield* failUnavailable("intent_receipt_check_failed", {
+              taskId: entry.taskId,
+              cause: committedResult.failure,
+            });
+          }
+          if (!committedResult.success) continue;
         }
         const childThreadId = entry.childThreadId;
-        if (childThreadId === null) return yield* unavailableWorktree;
-        const child = yield* threadManagement
+        if (childThreadId === null) {
+          return yield* failUnavailable("missing_child_thread", { taskId: entry.taskId });
+        }
+        const childResult = yield* threadManagement
           .getThreadRecords(childThreadId, ["runs", "messages", "contextTransfers"], {
             messageRoles: ["user"],
           })
-          .pipe(Effect.mapError(() => unavailableWorktree));
+          .pipe(Effect.result);
+        if (Result.isFailure(childResult)) {
+          return yield* failUnavailable("child_records_unavailable", {
+            taskId: entry.taskId,
+            cause: childResult.failure,
+          });
+        }
+        const child = childResult.success;
         const ownerParentId = child.thread.lineage.parentThreadId;
-        if (
-          ownerParentId == null ||
-          child.runs.some(
-            (run) => run.status === "queued" || ThreadManagementService.isActiveRun(run),
-          )
-        )
-          return yield* unavailableWorktree;
-        const ownerTasks =
-          ownerParentId === parent.id
-            ? parent.subagents
-            : (yield* loadThreadRecords(ownerParentId, ["subagents"]).pipe(
-                Effect.mapError(() => unavailableWorktree),
-              )).subagents;
+        if (ownerParentId == null) {
+          return yield* failUnavailable("missing_owner_parent", { taskId: entry.taskId });
+        }
+        let ownerTasks = parent.subagents;
+        if (ownerParentId !== parent.id) {
+          const ownerResult = yield* loadThreadRecords(ownerParentId, ["subagents"]).pipe(
+            Effect.result,
+          );
+          if (Result.isFailure(ownerResult)) {
+            return yield* failUnavailable("owner_parent_subagents_unavailable", {
+              taskId: entry.taskId,
+              cause: ownerResult.failure,
+            });
+          }
+          ownerTasks = ownerResult.success.subagents;
+        }
         const task =
           entry.taskId === source?.id
             ? source
@@ -7021,28 +7103,130 @@ const make = Effect.gen(function* () {
           task?.origin !== "app_owned" ||
           task.threadId !== ownerParentId ||
           task.childThreadId !== childThreadId ||
-          task.remoteChild !== undefined ||
-          !isTerminalTaskStatus(task.status)
-        )
-          return yield* unavailableWorktree;
+          task.remoteChild !== undefined
+        ) {
+          return yield* failUnavailable("invalid_owner_task", { taskId: entry.taskId });
+        }
+
+        const hasActiveRun = child.runs.some(
+          (run) => run.status === "queued" || ThreadManagementService.isActiveRun(run),
+        );
+        const terminal = isTerminalTaskStatus(task.status);
+        if (baseline?.state === "read_only") {
+          if (hasActiveRun || !terminal) {
+            if (access === "read") continue;
+            return yield* failUnavailable("active_read_only_owner", { taskId: entry.taskId });
+          }
+          if (task.id === source?.id) foundSource = true;
+          continue;
+        }
+
+        if (hasActiveRun || !terminal) {
+          return yield* failUnavailable("active_owner", {
+            taskId: entry.taskId,
+            baselineState: baseline?.state ?? "none",
+            taskStatus: task.status,
+          });
+        }
 
         if (task.id === source?.id) foundSource = true;
         const sealed = sealedRecords.get(task.id);
         if (sealed !== undefined) {
           if (sealed.record.patchFile !== undefined) {
-            yield* store
+            const verified = yield* store
               .provide(verifyTeamCompletionReceiptPatch(store.scope, sealed.record))
-              .pipe(Effect.mapError(() => unavailableWorktree));
+              .pipe(Effect.result);
+            if (Result.isFailure(verified)) {
+              return yield* failUnavailable("sealed_patch_invalid", {
+                taskId: entry.taskId,
+                cause: verified.failure,
+              });
+            }
           }
           if (entry.receiptSealed !== true || entry.receiptFinalizedKey !== sealed.terminalKey)
             yield* persistSealedContext(entry, sealed.terminalKey);
           continue;
         }
-        if (entry.receiptSealed === true || baseline?.state !== "captured")
-          return yield* unavailableWorktree;
+        if (baseline?.state === "aborted_before_release") {
+          if (
+            entry.receiptSealed === true ||
+            task.id === source?.id ||
+            (task.status !== "failed" && task.status !== "cancelled")
+          ) {
+            return yield* failUnavailable("invalid_aborted_before_release", {
+              taskId: entry.taskId,
+              taskStatus: task.status,
+            });
+          }
+          const extraResult = yield* threadManagement
+            .getThreadRecords(childThreadId, ["providerTurns", "turnItems"])
+            .pipe(Effect.result);
+          if (
+            Result.isFailure(extraResult) ||
+            !isVerifiedUnstartedPreReleaseFailure(child, extraResult.success, {
+              requirePrepEvidence: false,
+            })
+          ) {
+            return yield* failUnavailable("started_aborted_before_release", {
+              taskId: entry.taskId,
+            });
+          }
+          continue;
+        }
+        if (
+          baseline?.state === "pending" &&
+          entry.receiptSealed !== true &&
+          task.id !== source?.id &&
+          (task.status === "failed" || task.status === "cancelled")
+        ) {
+          const extraResult = yield* threadManagement
+            .getThreadRecords(childThreadId, ["providerTurns", "turnItems"])
+            .pipe(Effect.result);
+          if (
+            Result.isSuccess(extraResult) &&
+            isVerifiedUnstartedPreReleaseFailure(child, extraResult.success, {
+              requirePrepEvidence: true,
+            })
+          ) {
+            const recovered: TeamDelegatedTaskContext = {
+              ...entry,
+              receiptGitBaseline: { state: "aborted_before_release" },
+            };
+            const persisted = yield* store
+              .provide(recordTeamDelegatedTaskContext(store.scope, recovered))
+              .pipe(Effect.result);
+            if (Result.isFailure(persisted)) {
+              return yield* failUnavailable("legacy_pending_recovery_write_failed", {
+                taskId: entry.taskId,
+                cause: persisted.failure,
+              });
+            }
+            delegatedTaskContextByTaskId.set(entry.taskId, recovered);
+            yield* Effect.logWarning("Recovered legacy pre-release pending receipt owner", {
+              taskId: entry.taskId,
+              worktreeRoot: identity.root,
+            });
+            continue;
+          }
+        }
+        if (entry.receiptSealed === true || baseline?.state !== "captured") {
+          return yield* failUnavailable(
+            entry.receiptSealed === true
+              ? "missing_sealed_receipt_record"
+              : baseline?.state === "pending"
+                ? "unsealed_pending_baseline"
+                : "uncaptured_baseline",
+            {
+              taskId: entry.taskId,
+              baselineState: baseline?.state ?? "none",
+            },
+          );
+        }
         unsealedOwners.push({ entry, child, task, childThreadId, status: task.status });
       }
-      if (source !== undefined && !foundSource) return yield* unavailableWorktree;
+      if (source !== undefined && !foundSource) {
+        return yield* failUnavailable("missing_source_owner", { sourceTaskId: source.id });
+      }
 
       for (const { entry, child, task, childThreadId, status } of unsealedOwners) {
         const childRun = delegatedTaskRun(child, task);
@@ -7057,7 +7241,7 @@ const make = Effect.gen(function* () {
             ].filter((id): id is RunId => id !== undefined),
           ),
         ];
-        const finalized = yield* finalizeTerminalTaskReceipt({
+        const finalizedResult = yield* finalizeTerminalTaskReceipt({
           parentThreadId: task.threadId,
           task,
           childThreadId,
@@ -7068,13 +7252,23 @@ const make = Effect.gen(function* () {
           taskRunIds,
           taskContext: entry,
           registrationHeld: true,
-        }).pipe(Effect.mapError(() => unavailableWorktree));
-        if (finalized === undefined) return yield* unavailableWorktree;
+        }).pipe(Effect.result);
+        if (Result.isFailure(finalizedResult) || finalizedResult.success === undefined) {
+          return yield* failUnavailable("finalize_prior_owner_failed", {
+            taskId: entry.taskId,
+            cause: Result.isFailure(finalizedResult) ? finalizedResult.failure : undefined,
+          });
+        }
         const terminalKey = `${task.id}:${terminalRunId ?? "none"}:${status}`;
         const sealed = yield* store
           .provide(sealTeamWorktreeReceipt(store.scope, task.id, terminalKey))
-          .pipe(Effect.mapError(() => unavailableWorktree));
-        if (!sealed) return yield* unavailableWorktree;
+          .pipe(Effect.result);
+        if (Result.isFailure(sealed) || !sealed.success) {
+          return yield* failUnavailable("seal_prior_owner_failed", {
+            taskId: entry.taskId,
+            cause: Result.isFailure(sealed) ? sealed.failure : undefined,
+          });
+        }
         yield* persistSealedContext(entry, terminalKey);
       }
     },
@@ -11008,6 +11202,21 @@ const make = Effect.gen(function* () {
                   ? { clampToCeiling: true }
                   : undefined,
               ));
+            const isExplicitWritableRole =
+              delegateInput.role === "implementation" ||
+              delegateInput.role === "design" ||
+              delegateInput.role === "test";
+            const isReadOnlyChild =
+              !isExplicitWritableRole &&
+              (delegateInput.role === "inspector" ||
+                delegateInput.role === "planner" ||
+                delegateInput.role === "research" ||
+                delegateInput.role === "review" ||
+                readOnlyClampedModes !== undefined ||
+                isReadOnlyDelegatedRole(resolvedRoleHint, roleHeaderTask, roleHeaderTitle) ||
+                (resumeSource !== undefined &&
+                  delegateInput.role === undefined &&
+                  isReadOnlyDelegatedRole(resumeModeRole, undefined)));
             let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
             let capturedRoot: string | undefined;
             let capturedBaseSha: string | null = null;
@@ -11055,10 +11264,14 @@ const make = Effect.gen(function* () {
                     "invalid_request",
                     "The resumed Git worktree no longer matches its receipt baseline.",
                   );
+                  const isResumedReadOnly =
+                    receiptGitBaseline?.state === "read_only" &&
+                    receiptWorktree !== undefined &&
+                    isReadOnlyChild;
                   if (
                     Option.isNone(store) ||
                     resumeSource.history === undefined ||
-                    receiptGitBaseline?.state !== "captured"
+                    (!isResumedReadOnly && receiptGitBaseline?.state !== "captured")
                   ) {
                     return yield* unavailableWorktree;
                   }
@@ -11072,10 +11285,12 @@ const make = Effect.gen(function* () {
                         )
                   ).pipe(Effect.mapError(() => unavailableWorktree));
                   if (
-                    identity.directoryIdentity !== receiptGitBaseline.directoryIdentity ||
-                    !sameGitReceiptDirectory(identity.root, receiptGitBaseline.root) ||
-                    !sameGitReceiptDirectory(identity.gitDir, receiptGitBaseline.gitDir) ||
-                    !sameGitReceiptDirectory(identity.commonDir, receiptGitBaseline.commonDir)
+                    !isResumedReadOnly &&
+                    receiptGitBaseline?.state === "captured" &&
+                    (identity.directoryIdentity !== receiptGitBaseline.directoryIdentity ||
+                      !sameGitReceiptDirectory(identity.root, receiptGitBaseline.root) ||
+                      !sameGitReceiptDirectory(identity.gitDir, receiptGitBaseline.gitDir) ||
+                      !sameGitReceiptDirectory(identity.commonDir, receiptGitBaseline.commonDir))
                   )
                     return yield* unavailableWorktree;
 
@@ -11085,6 +11300,7 @@ const make = Effect.gen(function* () {
                     resumeSource.history,
                     { ...resumeSource.sourceTask, status: resumeSource.sourceStatus },
                     { id: parent.thread.id, subagents: resumeSource.parentSubagents },
+                    { access: isResumedReadOnly ? "read" : "write" },
                   );
                   receiptWorktree ??= { ...identity, kind: "inherited" };
                 }
@@ -11293,11 +11509,18 @@ const make = Effect.gen(function* () {
                       ),
                     );
                   const { subagents } = yield* loadThreadRecords(parent.thread.id, ["subagents"]);
-                  yield* sealManagedCheckoutOwners(store.value, identity, history, undefined, {
-                    id: parent.thread.id,
-                    subagents,
-                  });
+                  yield* sealManagedCheckoutOwners(
+                    store.value,
+                    identity,
+                    history,
+                    undefined,
+                    { id: parent.thread.id, subagents },
+                    { access: isReadOnlyChild ? "read" : "write" },
+                  );
                   receiptWorktree = { ...identity, kind: "inherited" };
+                  if (isReadOnlyChild) {
+                    receiptGitBaseline = { state: "read_only" };
+                  }
                   capturedRoot = identity.root;
                   workspaceStrategy = {
                     type: "existing_worktree",
@@ -11310,6 +11533,7 @@ const make = Effect.gen(function* () {
             if (
               !accepted &&
               resumeSource === undefined &&
+              receiptGitBaseline === undefined &&
               Option.isSome(store) &&
               (workspaceStrategy?.type === "worktree" || receiptWorktree !== undefined)
             ) {

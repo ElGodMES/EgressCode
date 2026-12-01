@@ -2022,12 +2022,7 @@ const linkMatchingCompletionReceipts = Effect.fn(
       if (Result.isFailure(yield* Effect.result(readVerifiedReceiptPatch(scope, record)))) continue;
     } else if (!hasSavedReceiptPatch(record)) {
       const task = tasksById.get(taskId);
-      if (
-        Result.isFailure(tasks) ||
-        task?.receiptGitBaseline !== undefined ||
-        task?.receiptWorktree !== undefined ||
-        task?.receiptSealed === true
-      ) {
+      if (Result.isFailure(tasks) || requiresWorktreeReceiptPatch(task)) {
         continue;
       }
     }
@@ -7505,6 +7500,8 @@ export interface TeamDelegatedTaskContext {
   readonly receiptGitBaseline?:
     | DelegatedTaskGitBaseline
     | { readonly state: "pending" }
+    | { readonly state: "aborted_before_release" }
+    | { readonly state: "read_only" }
     | undefined;
   readonly receiptWorktree?: DelegatedTaskExistingWorktree | undefined;
   readonly receiptSealed?: boolean | undefined;
@@ -7521,6 +7518,23 @@ export interface TeamDelegatedTaskContext {
   readonly scratchpadRecordedKey?: string | undefined;
 }
 
+export function requiresWorktreeReceiptPatch(
+  context:
+    | Pick<TeamDelegatedTaskContext, "receiptGitBaseline" | "receiptWorktree" | "receiptSealed">
+    | undefined,
+): boolean {
+  if (context === undefined) return false;
+  const baselineState = context.receiptGitBaseline?.state;
+  if (baselineState === "read_only" || baselineState === "aborted_before_release") {
+    return context.receiptSealed === true;
+  }
+  return (
+    context.receiptGitBaseline !== undefined ||
+    context.receiptWorktree !== undefined ||
+    context.receiptSealed === true
+  );
+}
+
 const TeamDelegatedTaskContextSchema = Schema.Struct({
   taskId: Schema.String,
   childThreadId: Schema.NullOr(Schema.String),
@@ -7534,7 +7548,12 @@ const TeamDelegatedTaskContextSchema = Schema.Struct({
   baseSha: Schema.NullOr(Schema.String),
   reviewDiffFingerprint: Schema.optionalKey(Schema.String),
   receiptGitBaseline: Schema.optionalKey(
-    Schema.Union([DelegatedTaskGitBaseline, Schema.Struct({ state: Schema.Literal("pending") })]),
+    Schema.Union([
+      DelegatedTaskGitBaseline,
+      Schema.Struct({ state: Schema.Literal("pending") }),
+      Schema.Struct({ state: Schema.Literal("aborted_before_release") }),
+      Schema.Struct({ state: Schema.Literal("read_only") }),
+    ]),
   ),
   receiptWorktree: Schema.optionalKey(DelegatedTaskExistingWorktree),
   receiptSealed: Schema.optionalKey(Schema.Boolean),
@@ -7604,12 +7623,13 @@ function isUnsettledDelegatedTaskContext(
   sealedReceipts?: ReadonlySet<NodeId>,
 ): boolean {
   if (entry.registrationState === "intent") return true;
-  if (
-    sealedReceipts !== undefined &&
-    (entry.receiptGitBaseline !== undefined || entry.receiptWorktree !== undefined) &&
-    !sealedReceipts.has(entry.taskId)
-  )
-    return true;
+  if (sealedReceipts !== undefined) {
+    if (entry.receiptGitBaseline?.state === "read_only") {
+      if (entry.receiptFinalizedKey === undefined) return true;
+    } else if (requiresWorktreeReceiptPatch(entry) && !sealedReceipts.has(entry.taskId)) {
+      return true;
+    }
+  }
   if (entry.checklistItemId === undefined && entry.recordToScratchpad === undefined) {
     return false;
   }
@@ -7919,10 +7939,7 @@ export const settleTeamDelegatedTask = Effect.fn("TeamScratchpadStore.settleTeam
           const receipts = yield* Effect.result(
             listTeamCompletionReceiptRecords(scope, { strict: true }),
           );
-          const requiresSavedPatch =
-            context.receiptGitBaseline !== undefined ||
-            context.receiptWorktree !== undefined ||
-            context.receiptSealed === true;
+          const requiresSavedPatch = requiresWorktreeReceiptPatch(context);
           const persistedRecord = Result.isSuccess(receipts)
             ? receipts.success.find(
                 (record) =>

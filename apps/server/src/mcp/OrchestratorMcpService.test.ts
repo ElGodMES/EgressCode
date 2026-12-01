@@ -16,6 +16,7 @@ import {
   MessageId,
   type ModelSelection,
   NodeId,
+  ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type OrchestrationV2RemoteTaskChild,
   PlanId,
   ORCHESTRATOR_MCP_DEFAULT_WAIT_TIMEOUT_MS,
@@ -28068,6 +28069,824 @@ describe("OrchestratorMcpService review attachment, receipt ordering, and TDD re
                 (r) => r.taskId === revErrTask.taskId,
               )?.status,
               "failed",
+            );
+          }).pipe(Effect.provide(harness.layer));
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("OrchestratorMcpService managed worktree receipt recovery and RW lock", () => {
+  const rwParentThreadId = ThreadId.make("thread:rw-receipt-parent");
+  const rwParentRunId = RunId.make("run:rw-receipt-parent");
+  const rwParentNodeId = NodeId.make("node:rw-receipt-root");
+  const rwProjectId = ProjectId.make("project:rw-receipt");
+  const rwCodexInstanceId = ProviderInstanceId.make("codex");
+  const rwScope: McpInvocationScope = {
+    environmentId: EnvironmentId.make("environment:rw-receipt"),
+    requestNamespace: "provider-session:rw-receipt",
+    thread: {
+      threadId: rwParentThreadId,
+      providerSessionId: "provider-session:rw-receipt",
+      providerInstanceId: rwCodexInstanceId,
+    },
+    client: undefined,
+    capabilities: new Set(["orchestration"]),
+    issuedAt: 1,
+  };
+
+  const readyCodexProvider = (): ServerProvider => ({
+    instanceId: rwCodexInstanceId,
+    driver: ProviderDriverKind.make("codex"),
+    enabled: true,
+    installed: true,
+    version: "test",
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-10-15T12:00:00.000Z",
+    models: [{ slug: "gpt-5.4", name: "gpt-5.4", isCustom: false, capabilities: null }],
+    slashCommands: [],
+    skills: [],
+    supportedRuntimeModes: ["approval-required", "auto", "full-access"],
+  });
+
+  const setupManagedInheritedHarness = (
+    primaryRoot: string,
+    linkedRoot: string,
+    configLayer: Layer.Layer<ServerConfig.ServerConfig>,
+  ) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const commonDir = path.join(primaryRoot, ".git");
+      const linkedGitDir = path.join(commonDir, "worktrees", "linked");
+      yield* fs.makeDirectory(primaryRoot, { recursive: true });
+      yield* fs.makeDirectory(linkedRoot, { recursive: true });
+      yield* fs.makeDirectory(linkedGitDir, { recursive: true });
+
+      const parentShell = {
+        ...liveThreadShell(rwParentThreadId),
+        projectId: rwProjectId,
+        worktreePath: linkedRoot,
+        branch: "feature",
+      };
+      const baseSha = "1111111111111111111111111111111111111111";
+
+      interface ManagedMockTask {
+        readonly id: NodeId;
+        readonly childThreadId: ThreadId;
+        readonly prompt: string;
+        readonly title: string | null;
+        readonly assignedRole?: string | null;
+        readonly status: "running" | "completed" | "failed" | "cancelled";
+        readonly result: string | null;
+        readonly runs: ReadonlyArray<{
+          readonly id: RunId;
+          readonly status: "preparing" | "running" | "completed" | "failed" | "cancelled";
+          readonly startedAt: DateTime.DateTime | null;
+          readonly completedAt: DateTime.DateTime | null;
+          readonly workspacePreparation?:
+            | { readonly type: "worktree" }
+            | { readonly type: "existing_worktree"; readonly worktreePath: string };
+        }>;
+        readonly providerTurns: ReadonlyArray<Record<string, unknown>>;
+        readonly turnItems: ReadonlyArray<Record<string, unknown>>;
+      }
+
+      const tasksRef = yield* Ref.make<ReadonlyMap<NodeId, ManagedMockTask>>(new Map());
+      let seq = 0;
+
+      const deps = Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        configLayer,
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          hasReceipt: () => Effect.succeed(false),
+          assertProviderInstanceEnabled: () => Effect.void,
+          isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+          delegatedTaskResultPending: () => Effect.succeed(false),
+          cancelDelegatedTask: () => Effect.void,
+          listAppOwnedChildThreadIds: () => Effect.succeed([]),
+          getThreadShell: (id) =>
+            id === rwParentThreadId
+              ? Effect.succeed(parentShell)
+              : Effect.succeed({
+                  ...liveThreadShell(id),
+                  projectId: rwProjectId,
+                  worktreePath: linkedRoot,
+                  branch: "feature",
+                  lineage: {
+                    rootThreadId: rwParentThreadId,
+                    parentThreadId: rwParentThreadId,
+                    relationshipToParent: "subagent" as const,
+                  },
+                }),
+          getThreadRecords: (threadId) =>
+            Ref.get(tasksRef).pipe(
+              Effect.map((tasks) => {
+                if (threadId === rwParentThreadId) {
+                  return {
+                    ...idleThreadProjection(parentShell),
+                    thread: parentShell,
+                    runs: [
+                      {
+                        id: rwParentRunId,
+                        ordinal: 1,
+                        status: "running",
+                        rootNodeId: rwParentNodeId,
+                        providerInstanceId: rwCodexInstanceId,
+                        modelSelection: { instanceId: rwCodexInstanceId, model: "gpt-5.4" },
+                      },
+                    ],
+                    subagents: [...tasks.values()].map((entry) => ({
+                      id: entry.id,
+                      threadId: rwParentThreadId,
+                      runId: rwParentRunId,
+                      parentNodeId: rwParentNodeId,
+                      origin: "app_owned" as const,
+                      childThreadId: entry.childThreadId,
+                      providerInstanceId: rwCodexInstanceId,
+                      driver: "codex",
+                      model: "gpt-5.4",
+                      prompt: entry.prompt,
+                      title: entry.title,
+                      ...(entry.assignedRole === undefined
+                        ? {}
+                        : { assignedRole: entry.assignedRole }),
+                      status: entry.status,
+                      result: entry.result,
+                      startedAt: DateTime.makeUnsafe(100),
+                      completedAt: entry.status === "running" ? null : DateTime.makeUnsafe(250),
+                      updatedAt: DateTime.makeUnsafe(250),
+                    })),
+                  } as unknown as OrchestrationV2ThreadProjection;
+                }
+                const matching = [...tasks.values()].find((t) => t.childThreadId === threadId);
+                return {
+                  ...idleThreadProjection(liveThreadShell(threadId)),
+                  thread: {
+                    ...liveThreadShell(threadId),
+                    projectId: rwProjectId,
+                    worktreePath: linkedRoot,
+                    branch: "feature",
+                    lineage: {
+                      rootThreadId: rwParentThreadId,
+                      parentThreadId: rwParentThreadId,
+                      relationshipToParent: "subagent" as const,
+                    },
+                  },
+                  runs:
+                    matching === undefined
+                      ? []
+                      : matching.runs.map((run, index) => ({
+                          id: run.id,
+                          ordinal: index + 1,
+                          delegatedTaskId: matching.id,
+                          status: run.status,
+                          providerInstanceId: rwCodexInstanceId,
+                          modelSelection: { instanceId: rwCodexInstanceId, model: "gpt-5.4" },
+                          requestedAt: DateTime.makeUnsafe(100),
+                          startedAt: run.startedAt,
+                          completedAt: run.completedAt,
+                          ...(run.workspacePreparation === undefined
+                            ? {}
+                            : { workspacePreparation: run.workspacePreparation }),
+                        })),
+                  providerTurns: matching?.providerTurns ?? [],
+                  turnItems: matching?.turnItems ?? [],
+                } as unknown as OrchestrationV2ThreadProjection;
+              }),
+            ),
+          dispatch: (command) =>
+            Effect.gen(function* () {
+              if (command.type !== "delegated_task.request") {
+                return { sequence: 1, storedEvents: [] } as never;
+              }
+              seq += 1;
+              const id = IdAllocator.derive.delegatedTaskNode({ commandId: command.commandId });
+              const childThreadId = IdAllocator.derive.delegatedTaskThread({
+                commandId: command.commandId,
+              });
+              const created: ManagedMockTask = {
+                id,
+                childThreadId,
+                prompt: command.task,
+                title: command.title ?? null,
+                status: "running",
+                result: null,
+                runs: [
+                  {
+                    id: RunId.make(`run:${id}`),
+                    status: "running",
+                    startedAt: DateTime.makeUnsafe(100),
+                    completedAt: null,
+                  },
+                ],
+                providerTurns: [],
+                turnItems: [],
+              };
+              yield* Ref.update(tasksRef, (map) => {
+                const next = new Map(map);
+                next.set(id, created);
+                return next;
+              });
+              return {
+                sequence: seq,
+                storedEvents: [
+                  {
+                    event: {
+                      type: "subagent.updated",
+                      payload: {
+                        id,
+                        threadId: rwParentThreadId,
+                        origin: "app_owned",
+                        childThreadId,
+                        providerInstanceId: rwCodexInstanceId,
+                        driver: "codex",
+                        model: "gpt-5.4",
+                        prompt: command.task,
+                        title: command.title ?? null,
+                        status: "running",
+                        result: null,
+                      },
+                    },
+                  },
+                ],
+              } as never;
+            }),
+        }),
+        ServerSettings.layerTest({
+          agentRoleAssignments: {
+            coder: { instanceId: rwCodexInstanceId, model: "gpt-5.4" },
+            reviewer: { instanceId: rwCodexInstanceId, model: "gpt-5.4" },
+            inspector: { instanceId: rwCodexInstanceId, model: "gpt-5.4" },
+          },
+        }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([readyCodexProvider()]),
+          refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+        }),
+        Layer.succeed(
+          ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+          ProviderAdapterRegistry.ProviderAdapterRegistryV2.of({
+            list: () => Effect.succeed([rwCodexInstanceId]),
+            get: () =>
+              Effect.succeed({
+                instanceId: rwCodexInstanceId,
+              } as unknown as ProviderAdapter.ProviderAdapterV2["Service"]),
+          }),
+        ),
+        Layer.mock(ProjectService.ProjectService)({
+          getById: () =>
+            Effect.succeedSome({
+              id: rwProjectId,
+              title: "RW Receipt Project",
+              workspaceRoot: primaryRoot,
+            } as Project),
+        }),
+        Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+        Layer.mock(GitVcsDriver.GitVcsDriver)({
+          resolveCommit: () => Effect.succeed({ commitSha: baseSha }),
+          listWorktreePaths: () => Effect.succeed([primaryRoot, linkedRoot]),
+          execute: (req) =>
+            Effect.sync(() => {
+              if (req.args.includes("--absolute-git-dir")) {
+                return {
+                  exitCode: 0,
+                  stdout: [
+                    req.cwd === primaryRoot ? primaryRoot : linkedRoot,
+                    req.cwd === primaryRoot ? commonDir : linkedGitDir,
+                    commonDir,
+                    "",
+                  ].join("\n"),
+                  stderr: "",
+                } as never;
+              }
+              if (req.args.includes("--verify")) {
+                return { exitCode: 0, stdout: baseSha, stderr: "" } as never;
+              }
+              return { exitCode: 0, stdout: "", stderr: "" } as never;
+            }),
+        }),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+      );
+
+      const upsertTask = (task: ManagedMockTask) =>
+        Ref.update(tasksRef, (map) => {
+          const next = new Map(map);
+          next.set(task.id, task);
+          return next;
+        });
+
+      const updateTask = (
+        taskId: NodeId,
+        update: Partial<Omit<ManagedMockTask, "id" | "childThreadId">>,
+      ) =>
+        Ref.update(tasksRef, (map) => {
+          const current = map.get(taskId);
+          if (current === undefined) return map;
+          const next = new Map(map);
+          next.set(taskId, { ...current, ...update });
+          return next;
+        });
+
+      return {
+        baseSha,
+        layer: OrchestratorMcpService.layer.pipe(Layer.provideMerge(deps)),
+        upsertTask,
+        updateTask,
+      };
+    });
+
+  it.effect(
+    "allows next checkout owner after aborted_before_release while refusing reuse/resume and started aborted runs",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const tmp = yield* fs.makeTempDirectoryScoped({ prefix: "ec-mcp-abort-ws-" });
+          const primaryRoot = path.join(tmp, "primary");
+          const linkedRoot = path.join(tmp, "linked");
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(ServerConfig.layerTest(process.cwd(), { prefix: "ec-mcp-abort-" })),
+          );
+          const harness = yield* setupManagedInheritedHarness(primaryRoot, linkedRoot, configLayer);
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const gitDriver = yield* GitVcsDriver.GitVcsDriver;
+            const scratchpadScope = yield* teamScratchpadScope(rwParentThreadId);
+            const identity = yield* resolveDelegatedTaskGitWorktree(gitDriver.execute, linkedRoot);
+            const abortedTaskId = NodeId.make("node:prior-aborted-pre-release");
+            const abortedChildId = ThreadId.make("thread:prior-aborted-pre-release");
+
+            yield* harness.upsertTask({
+              id: abortedTaskId,
+              childThreadId: abortedChildId,
+              prompt: "Implement change that failed before release",
+              title: null,
+              status: "failed",
+              result: null,
+              runs: [
+                {
+                  id: RunId.make("run:aborted-pre-release"),
+                  status: "failed",
+                  startedAt: null,
+                  completedAt: DateTime.makeUnsafe(120),
+                  workspacePreparation: { type: "existing_worktree", worktreePath: linkedRoot },
+                },
+              ],
+              providerTurns: [],
+              turnItems: [
+                {
+                  id: "ti:aborted-prep-err",
+                  type: "error",
+                  status: "failed",
+                  failure: {
+                    code: ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+                    message: "Workspace preparation failed",
+                  },
+                },
+              ],
+            });
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              taskId: abortedTaskId,
+              childThreadId: abortedChildId,
+              baseSha: harness.baseSha,
+              receiptGitBaseline: { state: "aborted_before_release" },
+              receiptWorktree: { ...identity, kind: "inherited" },
+            });
+
+            const reuseRejected = yield* service
+              .delegateTask(rwScope, {
+                role: "implementation",
+                task: "Should not reuse aborted worktree",
+                reuseWorktreeFromTaskId: abortedTaskId,
+                mode: "async",
+                clientRequestId: "reuse-aborted-rejected",
+              })
+              .pipe(Effect.flip);
+            assert.equal(reuseRejected.code, "invalid_request");
+
+            const resumeRejected = yield* service
+              .delegateTask(rwScope, {
+                role: "implementation",
+                task: "Should not resume aborted task",
+                resumeFromTaskId: abortedTaskId,
+                mode: "async",
+                clientRequestId: "resume-aborted-rejected",
+              })
+              .pipe(Effect.flip);
+            assert.equal(resumeRejected.code, "invalid_request");
+
+            const nextOwner = yield* service.delegateTask(rwScope, {
+              role: "implementation",
+              task: "Proceed after prior aborted_before_release owner",
+              mode: "async",
+              clientRequestId: "unblock-after-aborted",
+            });
+            assert.equal(nextOwner.status, "running");
+
+            yield* harness.updateTask(nextOwner.taskId, {
+              status: "completed",
+              result: "Done.",
+              runs: [
+                {
+                  id: RunId.make(`run:${nextOwner.taskId}`),
+                  status: "completed",
+                  startedAt: DateTime.makeUnsafe(100),
+                  completedAt: DateTime.makeUnsafe(250),
+                },
+              ],
+            });
+            const nextContext = yield* readTeamDelegatedTaskContext(
+              scratchpadScope,
+              nextOwner.taskId,
+            );
+            assert.isDefined(nextContext);
+            const capturedBaseline = yield* captureDelegatedTaskGitBaseline(
+              gitDriver.execute,
+              linkedRoot,
+            );
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              ...nextContext!,
+              receiptGitBaseline: capturedBaseline,
+            });
+
+            // Tampered aborted_before_release whose run actually started still fails closed.
+            yield* harness.updateTask(abortedTaskId, {
+              runs: [
+                {
+                  id: RunId.make("run:tampered-aborted"),
+                  status: "failed",
+                  startedAt: DateTime.makeUnsafe(110),
+                  completedAt: DateTime.makeUnsafe(120),
+                },
+              ],
+            });
+            const blocked = yield* service
+              .delegateTask(rwScope, {
+                role: "implementation",
+                task: "Must fail closed when aborted task actually started",
+                mode: "async",
+                clientRequestId: "tampered-aborted-blocked",
+              })
+              .pipe(Effect.flip);
+            assert.equal(blocked.code, "invalid_request");
+            assert.equal(
+              blocked.message,
+              "The managed Git worktree is still in use or a prior owner's receipt could not be sealed.",
+            );
+          }).pipe(Effect.provide(harness.layer));
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "recovers legacy pre-release pending owner while keeping started pending owners fail-closed",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const tmp = yield* fs.makeTempDirectoryScoped({ prefix: "ec-mcp-legacy-pend-ws-" });
+          const primaryRoot = path.join(tmp, "primary");
+          const linkedRoot = path.join(tmp, "linked");
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-mcp-legacy-pend-" }),
+            ),
+          );
+          const harness = yield* setupManagedInheritedHarness(primaryRoot, linkedRoot, configLayer);
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const gitDriver = yield* GitVcsDriver.GitVcsDriver;
+            const scratchpadScope = yield* teamScratchpadScope(rwParentThreadId);
+            const identity = yield* resolveDelegatedTaskGitWorktree(gitDriver.execute, linkedRoot);
+            const legacyTaskId = NodeId.make("node:legacy-bricked-pending");
+            const legacyChildId = ThreadId.make("thread:legacy-bricked-pending");
+
+            yield* harness.upsertTask({
+              id: legacyTaskId,
+              childThreadId: legacyChildId,
+              prompt: "Legacy bricked pre-release task",
+              title: null,
+              status: "failed",
+              result: null,
+              runs: [
+                {
+                  id: RunId.make("run:legacy-pre-release"),
+                  status: "failed",
+                  startedAt: null,
+                  completedAt: DateTime.makeUnsafe(120),
+                  workspacePreparation: { type: "existing_worktree", worktreePath: linkedRoot },
+                },
+              ],
+              providerTurns: [],
+              turnItems: [
+                {
+                  id: "ti:legacy-prep-err",
+                  type: "error",
+                  status: "failed",
+                  failure: {
+                    code: ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+                    message: "A receipt path has multiple hard links.",
+                  },
+                },
+              ],
+            });
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              taskId: legacyTaskId,
+              childThreadId: legacyChildId,
+              baseSha: harness.baseSha,
+              receiptGitBaseline: { state: "pending" },
+              receiptWorktree: { ...identity, kind: "inherited" },
+            });
+
+            const unblocked = yield* service.delegateTask(rwScope, {
+              role: "implementation",
+              task: "Proceed after recovering legacy bricked owner",
+              mode: "async",
+              clientRequestId: "unblock-legacy-pending",
+            });
+            assert.equal(unblocked.status, "running");
+            assert.deepEqual(
+              (yield* readTeamDelegatedTaskContext(scratchpadScope, legacyTaskId))
+                ?.receiptGitBaseline,
+              { state: "aborted_before_release" },
+            );
+
+            // Settle unblocked task cleanly, then add a started pending failure that MUST fail closed.
+            yield* harness.updateTask(unblocked.taskId, {
+              status: "completed",
+              result: "Done.",
+              runs: [
+                {
+                  id: RunId.make(`run:${unblocked.taskId}`),
+                  status: "completed",
+                  startedAt: DateTime.makeUnsafe(100),
+                  completedAt: DateTime.makeUnsafe(250),
+                },
+              ],
+            });
+            const nextContext = yield* readTeamDelegatedTaskContext(
+              scratchpadScope,
+              unblocked.taskId,
+            );
+            assert.isDefined(nextContext);
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              ...nextContext!,
+              receiptGitBaseline: yield* captureDelegatedTaskGitBaseline(
+                gitDriver.execute,
+                linkedRoot,
+              ),
+            });
+
+            const startedPendingId = NodeId.make("node:started-pending-owner");
+            const startedPendingChild = ThreadId.make("thread:started-pending-owner");
+            yield* harness.upsertTask({
+              id: startedPendingId,
+              childThreadId: startedPendingChild,
+              prompt: "Task that actually started with pending baseline",
+              title: null,
+              status: "failed",
+              result: null,
+              runs: [
+                {
+                  id: RunId.make("run:started-pending"),
+                  status: "failed",
+                  startedAt: DateTime.makeUnsafe(150),
+                  completedAt: DateTime.makeUnsafe(200),
+                },
+              ],
+              providerTurns: [{ id: "turn:1" }],
+              turnItems: [{ id: "ti:edit", type: "file_change", fileName: "src/foo.ts" }],
+            });
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              taskId: startedPendingId,
+              childThreadId: startedPendingChild,
+              baseSha: harness.baseSha,
+              receiptGitBaseline: { state: "pending" },
+              receiptWorktree: { ...identity, kind: "inherited" },
+            });
+
+            const blocked = yield* service
+              .delegateTask(rwScope, {
+                role: "implementation",
+                task: "Must refuse checkout after started pending failure",
+                mode: "async",
+                clientRequestId: "started-pending-fail-closed",
+              })
+              .pipe(Effect.flip);
+            assert.equal(blocked.code, "invalid_request");
+            assert.equal(
+              blocked.message,
+              "The managed Git worktree is still in use or a prior owner's receipt could not be sealed.",
+            );
+            assert.deepEqual(
+              (yield* readTeamDelegatedTaskContext(scratchpadScope, startedPendingId))
+                ?.receiptGitBaseline,
+              { state: "pending" },
+            );
+          }).pipe(Effect.provide(harness.layer));
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "allows concurrent read_only readers on inherited worktree and serializes writers against readers",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const tmp = yield* fs.makeTempDirectoryScoped({ prefix: "ec-mcp-rw-lock-ws-" });
+          const primaryRoot = path.join(tmp, "primary");
+          const linkedRoot = path.join(tmp, "linked");
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-mcp-rw-lock-" }),
+            ),
+          );
+          const harness = yield* setupManagedInheritedHarness(primaryRoot, linkedRoot, configLayer);
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const gitDriver = yield* GitVcsDriver.GitVcsDriver;
+            const scratchpadScope = yield* teamScratchpadScope(rwParentThreadId);
+
+            // 1. Two concurrent read-only delegates on the same inherited checkout both succeed.
+            const secReview = yield* service.delegateTask(rwScope, {
+              role: "review",
+              task: "[security-reviewer] Audit RPC security invariants",
+              mode: "async",
+              clientRequestId: "rw-reader-1",
+            });
+            const inspector = yield* service.delegateTask(rwScope, {
+              role: "inspector",
+              task: "Verify test outputs",
+              mode: "async",
+              clientRequestId: "rw-reader-2",
+            });
+
+            const secContext = yield* readTeamDelegatedTaskContext(
+              scratchpadScope,
+              secReview.taskId,
+            );
+            const inspContext = yield* readTeamDelegatedTaskContext(
+              scratchpadScope,
+              inspector.taskId,
+            );
+            assert.equal(secContext?.receiptWorktree?.kind, "inherited");
+            assert.deepEqual(secContext?.receiptGitBaseline, { state: "read_only" });
+            assert.equal(inspContext?.receiptWorktree?.kind, "inherited");
+            assert.deepEqual(inspContext?.receiptGitBaseline, { state: "read_only" });
+
+            // 2. While readers are active, a writable delegate is rejected.
+            const blockedWriter = yield* service
+              .delegateTask(rwScope, {
+                role: "implementation",
+                task: "Edit code while readers are active",
+                mode: "async",
+                clientRequestId: "rw-blocked-writer",
+              })
+              .pipe(Effect.flip);
+            assert.equal(blockedWriter.code, "invalid_request");
+            assert.equal(
+              blockedWriter.message,
+              "The managed Git worktree is still in use or a prior owner's receipt could not be sealed.",
+            );
+
+            // 3. Complete inspector and fail secReview so resumeFromTaskId can target secReview; read_only settles cleanly without needing a captured baseline.
+            yield* harness.updateTask(secReview.taskId, {
+              status: "failed",
+              result: "Interrupted mid-review.",
+              runs: [
+                {
+                  id: RunId.make(`run:${secReview.taskId}`),
+                  status: "failed",
+                  startedAt: DateTime.makeUnsafe(100),
+                  completedAt: DateTime.makeUnsafe(200),
+                },
+              ],
+            });
+            yield* harness.updateTask(inspector.taskId, {
+              status: "completed",
+              result: "PASS\nVerified.",
+              runs: [
+                {
+                  id: RunId.make(`run:${inspector.taskId}`),
+                  status: "completed",
+                  startedAt: DateTime.makeUnsafe(100),
+                  completedAt: DateTime.makeUnsafe(200),
+                },
+              ],
+            });
+            assert.isUndefined((yield* service.taskStatus(rwScope, secReview.taskId)).receiptError);
+            const inspStatus = yield* service.taskStatus(rwScope, inspector.taskId);
+            assert.equal(inspStatus.status, "completed");
+            assert.isUndefined(inspStatus.receiptError);
+
+            // 4. Resuming a terminal read_only task as a read-only role keeps read_only; resuming as implementation fails closed.
+            const resumedReader = yield* service.delegateTask(rwScope, {
+              role: "review",
+              resumeFromTaskId: secReview.taskId,
+              task: "Follow-up read-only review check",
+              mode: "async",
+              clientRequestId: "rw-resume-ro-as-ro",
+            });
+            assert.deepEqual(
+              (yield* readTeamDelegatedTaskContext(scratchpadScope, resumedReader.taskId))
+                ?.receiptGitBaseline,
+              { state: "read_only" },
+            );
+            const blockedResumeWriter = yield* service
+              .delegateTask(rwScope, {
+                role: "implementation",
+                resumeFromTaskId: secReview.taskId,
+                task: "Try upgrading read_only lineage to writer",
+                mode: "async",
+                clientRequestId: "rw-resume-ro-as-writer",
+              })
+              .pipe(Effect.flip);
+            assert.equal(blockedResumeWriter.code, "invalid_request");
+
+            yield* harness.updateTask(resumedReader.taskId, {
+              status: "completed",
+              result: "PASS\nDone.",
+              runs: [
+                {
+                  id: RunId.make(`run:${resumedReader.taskId}`),
+                  status: "completed",
+                  startedAt: DateTime.makeUnsafe(100),
+                  completedAt: DateTime.makeUnsafe(220),
+                },
+              ],
+            });
+
+            // 5. Once all readers are terminal, a writable delegate acquires write lock with pending baseline.
+            const writer = yield* service.delegateTask(rwScope, {
+              role: "implementation",
+              task: "Implement fix after readers finish",
+              mode: "async",
+              clientRequestId: "rw-writer-acquired",
+            });
+            const writerContext = yield* readTeamDelegatedTaskContext(
+              scratchpadScope,
+              writer.taskId,
+            );
+            assert.equal(writerContext?.receiptWorktree?.kind, "inherited");
+            assert.deepEqual(writerContext?.receiptGitBaseline, { state: "pending" });
+
+            // 6. While the writer is active, a new read-only delegate is rejected.
+            const blockedReader = yield* service
+              .delegateTask(rwScope, {
+                role: "review",
+                task: "Cannot read while writer is running",
+                mode: "async",
+                clientRequestId: "rw-blocked-reader",
+              })
+              .pipe(Effect.flip);
+            assert.equal(blockedReader.code, "invalid_request");
+            assert.equal(
+              blockedReader.message,
+              "The managed Git worktree is still in use or a prior owner's receipt could not be sealed.",
+            );
+
+            // Settle writer with captured baseline and confirm next reader unblocks.
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              ...writerContext!,
+              receiptGitBaseline: yield* captureDelegatedTaskGitBaseline(
+                gitDriver.execute,
+                linkedRoot,
+              ),
+            });
+            yield* harness.updateTask(writer.taskId, {
+              status: "completed",
+              result: "Implemented fix.",
+              runs: [
+                {
+                  id: RunId.make(`run:${writer.taskId}`),
+                  status: "completed",
+                  startedAt: DateTime.makeUnsafe(100),
+                  completedAt: DateTime.makeUnsafe(300),
+                },
+              ],
+            });
+            const postWriterReader = yield* service.delegateTask(rwScope, {
+              role: "review",
+              task: "Review after writer finishes",
+              mode: "async",
+              clientRequestId: "rw-reader-after-writer",
+            });
+            assert.deepEqual(
+              (yield* readTeamDelegatedTaskContext(scratchpadScope, postWriterReader.taskId))
+                ?.receiptGitBaseline,
+              { state: "read_only" },
             );
           }).pipe(Effect.provide(harness.layer));
         }),

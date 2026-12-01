@@ -2673,6 +2673,155 @@ it.live("rejects multiply hard-linked regular files during capture and compariso
   }).pipe(Effect.scoped, Effect.provide(testLayer)),
 );
 
+it.live(
+  "allows tracked files hard-linked exclusively inside confined node_modules/.pnpm file: mirrors",
+  () =>
+    Effect.gen(function* () {
+      const { fs, path, execute, root, tmp } = yield* initCheckout();
+      const git = (...args: ReadonlyArray<string>) =>
+        execute({ operation: "ReceiptTest.git", cwd: root, args });
+      const pkgRelDir = "apps/mobile/modules/ec-highlights";
+      const pkgRelFile = `${pkgRelDir}/package.json`;
+      const tracked = path.join(root, "apps", "mobile", "modules", "ec-highlights", "package.json");
+      yield* fs.makeDirectory(path.dirname(tracked), { recursive: true });
+      yield* fs.writeFileString(path.join(root, ".gitignore"), "node_modules/\n");
+      yield* fs.writeFileString(
+        tracked,
+        '{\n  "name": "@egresscode/mobile-highlights-native"\n}\n',
+      );
+      yield* git("add", ".gitignore", pkgRelFile);
+      yield* git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "Commit local module",
+      );
+
+      const pnpmRoot = path.join(root, "node_modules", ".pnpm");
+      const mirrorDir = path.join(
+        pnpmRoot,
+        "@egresscode+mobile-highligh_8cc864f2ba5fd7241aac1bcbb057e6bd",
+        "node_modules",
+        "@egresscode",
+        "mobile-highlights-native",
+      );
+      yield* fs.makeDirectory(mirrorDir, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(pnpmRoot, "lock.yaml"),
+        [
+          "lockfileVersion: '9.0'",
+          "",
+          "packages:",
+          "",
+          `  '@egresscode/mobile-highlights-native@file:${pkgRelDir}':`,
+          `    resolution: {directory: ${pkgRelDir}, type: directory}`,
+          "",
+        ].join("\n"),
+      );
+      const mirrorFile = path.join(mirrorDir, "package.json");
+      yield* Effect.promise(() => NodeFSP.link(tracked, mirrorFile));
+
+      const baseline = yield* captureDelegatedTaskGitBaseline(execute, root);
+      assert.deepEqual(baseline.entries, []);
+
+      yield* fs.writeFileString(
+        tracked,
+        '{\n  "name": "@egresscode/mobile-highlights-native",\n  "version": "1.0.0"\n}\n',
+      );
+      const delta = yield* compareDelegatedTaskGitBaseline(execute, root, baseline);
+      assert.deepEqual(delta.files, [pkgRelFile]);
+      assert.include(delta.patch, '+  "version": "1.0.0"');
+
+      const outsideLink = path.join(tmp, "outside-link.txt");
+      yield* Effect.promise(() => NodeFSP.link(tracked, outsideLink));
+      const captureWithOutsideLink = yield* captureDelegatedTaskGitBaseline(execute, root).pipe(
+        Effect.flip,
+      );
+      assert.equal(captureWithOutsideLink._tag, "GitReceiptError");
+      assert.include(captureWithOutsideLink.message, "hard links");
+      assert.include(captureWithOutsideLink.message, pkgRelFile);
+
+      const compareWithOutsideLink = yield* compareDelegatedTaskGitBaseline(
+        execute,
+        root,
+        baseline,
+      ).pipe(Effect.flip);
+      assert.equal(compareWithOutsideLink._tag, "GitReceiptError");
+      assert.include(compareWithOutsideLink.message, "hard links");
+      assert.include(compareWithOutsideLink.message, pkgRelFile);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live(
+  "rejects hard-linked tracked files when node_modules mirror is a symlink or junction escaping the checkout",
+  () =>
+    Effect.gen(function* () {
+      const { fs, path, execute, root, tmp } = yield* initCheckout();
+      const platform = yield* HostProcess.Platform;
+      const git = (...args: ReadonlyArray<string>) =>
+        execute({ operation: "ReceiptTest.git", cwd: root, args });
+      const pkgRelDir = "apps/mobile/modules/ec-highlights";
+      const pkgRelFile = `${pkgRelDir}/package.json`;
+      const tracked = path.join(root, "apps", "mobile", "modules", "ec-highlights", "package.json");
+      yield* fs.makeDirectory(path.dirname(tracked), { recursive: true });
+      yield* fs.writeFileString(path.join(root, ".gitignore"), "node_modules/\n");
+      yield* fs.writeFileString(
+        tracked,
+        '{\n  "name": "@egresscode/mobile-highlights-native"\n}\n',
+      );
+      yield* git("add", ".gitignore", pkgRelFile);
+      yield* git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "Commit local module",
+      );
+
+      const outsideNodeModules = path.join(tmp, "external-node-modules");
+      const outsidePnpmRoot = path.join(outsideNodeModules, ".pnpm");
+      const outsideMirrorDir = path.join(
+        outsidePnpmRoot,
+        "@egresscode+mobile-highligh_8cc864f2ba5fd7241aac1bcbb057e6bd",
+        "node_modules",
+        "@egresscode",
+        "mobile-highlights-native",
+      );
+      yield* fs.makeDirectory(outsideMirrorDir, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(outsidePnpmRoot, "lock.yaml"),
+        [
+          "lockfileVersion: '9.0'",
+          "",
+          "packages:",
+          "",
+          `  '@egresscode/mobile-highlights-native@file:${pkgRelDir}':`,
+          `    resolution: {directory: ${pkgRelDir}, type: directory}`,
+          "",
+        ].join("\n"),
+      );
+      yield* Effect.promise(() =>
+        NodeFSP.symlink(
+          outsideNodeModules,
+          path.join(root, "node_modules"),
+          platform === "win32" ? "junction" : "dir",
+        ),
+      );
+      yield* Effect.promise(() =>
+        NodeFSP.link(tracked, path.join(outsideMirrorDir, "package.json")),
+      );
+
+      const err = yield* captureDelegatedTaskGitBaseline(execute, root).pipe(Effect.flip);
+      assert.equal(err._tag, "GitReceiptError");
+      assert.include(err.message, "hard links");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
 it.live("matches launch ignored prefixes using actual directory case semantics", () =>
   Effect.gen(function* () {
     const { fs, path, execute, root } = yield* initCheckout();
