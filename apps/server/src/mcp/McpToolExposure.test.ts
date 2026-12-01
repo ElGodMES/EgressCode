@@ -389,7 +389,6 @@ it.effect(
         "ec_ws_read",
         "ec_lesson_read",
         "ec_lesson_search",
-        "ec_lesson_add",
         "ec_checklist",
       ]) {
         expect(registeredNames.has(requiredCore), `${requiredCore} registered`).toBe(true);
@@ -450,7 +449,21 @@ it.effect(
         true,
       );
 
-      // Deferring clients can find tools omitted from their initial wire budget.
+      // Read-only delegated roles (reviewer, planner, inspector) must never be offered ec_lesson_add.
+      expect(registeredNames.has("ec_lesson_add"), "ec_lesson_add registered").toBe(true);
+      expect(McpToolExposure.REVIEWER_CORE_TOOLS.has("ec_lesson_add")).toBe(false);
+      expect(McpToolExposure.PLANNER_CORE_TOOLS.has("ec_lesson_add")).toBe(false);
+      expect(McpToolExposure.INSPECTOR_CORE_TOOLS.has("ec_lesson_add")).toBe(false);
+      expect(McpToolAccess.isToolListedForDelegatedRole("reviewer", "ec_lesson_add")).toBe(false);
+      expect(McpToolAccess.isToolEagerlyListedForDelegatedRole("reviewer", "ec_lesson_add")).toBe(
+        false,
+      );
+      expect(exposure.isListed("s-reviewer-core", "ec_lesson_add", "reviewer")).toBe(false);
+      yield* exposure.search("s-reviewer-core", "ec_lesson_add");
+      expect(exposure.isListed("s-reviewer-core", "ec_lesson_add", "reviewer")).toBe(false);
+
+      // Every eagerly listed tool for every delegated role must also be allowed by
+      // isToolListedForDelegatedRole and initially listed in deferred exposure.
       for (const role of ["inspector", "planner", "reviewer", "coder"] as const) {
         for (const tool of allTools) {
           if (tool.name === McpToolExposure.TOOL_SEARCH) continue;
@@ -464,7 +477,7 @@ it.effect(
               `${role} deferred parity for eager ${tool.name}`,
             ).toBe(
               !(role === "reviewer" && tool.name === "ec_candidate_evidence") &&
-                !(role === "coder" && tool.name === "ec_ws_recent"),
+                !(role === "coder" && tool.name === "ec_build_hint"),
             );
           }
         }

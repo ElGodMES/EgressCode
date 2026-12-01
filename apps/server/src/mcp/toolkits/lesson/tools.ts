@@ -1,4 +1,12 @@
-import { OrchestratorMcpFailure } from "@egresscode/contracts";
+import {
+  OrchestratorMcpFailure,
+  SIM_MEMORY_MAX_DETAIL_LENGTH,
+  SIM_MEMORY_MAX_DOMAIN_LENGTH,
+  SIM_MEMORY_MAX_GROUP_LENGTH,
+  SIM_MEMORY_MAX_IDENTIFIER_LENGTH,
+  SIM_MEMORY_MAX_REQUEST_ID_LENGTH,
+  SIM_MEMORY_STATUSES,
+} from "@egresscode/contracts";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
@@ -12,6 +20,19 @@ import * as ServerSettings from "../../../serverSettings.ts";
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
 import { UnadvertisedAliases } from "../../advertisedJsonSchema.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import {
+  isLessonRole,
+  lessonMatchesPaths,
+  lessonMatchesRole,
+  lessonSeverityRank,
+  MAX_LESSON_PATH_LENGTH,
+  MAX_LESSON_PATHS,
+  normalizeLessonPath,
+  normalizeLessonRoles,
+  type LessonRole,
+  type LessonSeverity,
+  type LessonTags,
+} from "../../projectLessonStorage.ts";
 
 const dependencies = [
   McpInvocationContext.McpInvocationContext,
@@ -27,7 +48,7 @@ const dependencies = [
 
 const WorkspaceRoot = Schema.optional(Schema.String.check(Schema.isMaxLength(1_000)));
 
-const LessonRole = Schema.Literals([
+const LessonRoleSchema = Schema.Literals([
   "orchestrator",
   "planner",
   "coder",
@@ -35,152 +56,71 @@ const LessonRole = Schema.Literals([
   "designer",
   "inspector",
 ]);
-const LessonSeverity = Schema.Literals(["high", "medium", "low"]);
-export type LessonRole = typeof LessonRole.Type;
-export type LessonSeverity = typeof LessonSeverity.Type;
+const LessonSeveritySchema = Schema.Literals(["high", "medium", "low"]);
 
-export const MAX_LESSON_PATHS = 20;
-const MAX_LESSON_PATH_LENGTH = 240;
 export const MAX_READ_LIMIT = 100;
 export const MIN_READ_MAX_BYTES = 2;
 export const MAX_READ_MAX_BYTES = 65_536;
+
+const SimMemoryScopeSchema = Schema.Literals(["project", "global"]);
+const SimMemoryStatusSchema = Schema.Literals(SIM_MEMORY_STATUSES);
+const SimMemoryObservationResultSchema = Schema.Literals(["pass", "fail", "retry", "note"]);
+const boundedString = (maxLength: number) =>
+  Schema.String.check(
+    Schema.makeFilter((value) => value.length >= 1 && value.length <= maxLength, {
+      expected: `a string of length 1..${maxLength}`,
+    }),
+  );
+const SimMemoryMetadataInputSchema = Schema.Struct({
+  rootCause: Schema.optional(boundedString(SIM_MEMORY_MAX_DETAIL_LENGTH)),
+  rationale: Schema.optional(boundedString(SIM_MEMORY_MAX_DETAIL_LENGTH)),
+  predicted: Schema.optional(boundedString(SIM_MEMORY_MAX_DETAIL_LENGTH)),
+  observed: Schema.optional(boundedString(SIM_MEMORY_MAX_DETAIL_LENGTH)),
+  model: Schema.optional(boundedString(SIM_MEMORY_MAX_IDENTIFIER_LENGTH)),
+  providerInstanceId: Schema.optional(boundedString(SIM_MEMORY_MAX_IDENTIFIER_LENGTH)),
+  domain: Schema.optional(boundedString(SIM_MEMORY_MAX_DOMAIN_LENGTH)),
+  problemGroup: Schema.optional(boundedString(SIM_MEMORY_MAX_GROUP_LENGTH)),
+});
+const SimMemoryReadFiltersSchema = Schema.Struct({
+  status: Schema.optional(SimMemoryStatusSchema),
+  domain: Schema.optional(boundedString(SIM_MEMORY_MAX_DOMAIN_LENGTH)),
+  problemGroup: Schema.optional(boundedString(SIM_MEMORY_MAX_GROUP_LENGTH)),
+  model: Schema.optional(boundedString(SIM_MEMORY_MAX_IDENTIFIER_LENGTH)),
+});
 
 const LessonPaths = Schema.Array(
   Schema.String.check(Schema.isMaxLength(MAX_LESSON_PATH_LENGTH)),
 ).check(Schema.isMaxLength(MAX_LESSON_PATHS));
 const LessonTagsSchema = Schema.Struct({
-  roles: Schema.optional(Schema.Array(LessonRole)),
+  roles: Schema.optional(Schema.Array(LessonRoleSchema)),
   paths: Schema.optional(LessonPaths),
-  severity: Schema.optional(LessonSeverity),
+  severity: Schema.optional(LessonSeveritySchema),
 });
 
-export type LessonTags = typeof LessonTagsSchema.Type;
-
-export const isLessonRole = Schema.is(LessonRole);
-const isLessonSeverity = Schema.is(LessonSeverity);
-
-export function normalizeLessonRoles(roles: ReadonlyArray<LessonRole>) {
-  return LessonRole.literals.filter((role) => roles.includes(role));
-}
-
-export function normalizeLessonPath(path: string): string | undefined {
-  const cleaned = path.trim().replaceAll("\\", "/");
-  if (/^(?:\/|[a-z]:)/i.test(cleaned) || /[\u0000-\u001f\u007f\u2028\u2029]/u.test(cleaned)) {
-    return undefined;
-  }
-  const segments = cleaned.split("/").filter((segment) => segment !== "" && segment !== ".");
-  const normalized = segments.join("/");
-  return normalized.length > 0 &&
-    normalized.length <= MAX_LESSON_PATH_LENGTH &&
-    !segments.includes("..")
-    ? normalized
-    : undefined;
-}
-
-export function parseLessonTags(record: Record<string, unknown>): LessonTags {
-  const roles = Array.isArray(record.roles)
-    ? normalizeLessonRoles(record.roles.filter(isLessonRole))
-    : [];
-  const paths = Array.isArray(record.paths)
-    ? [
-        ...new Set(
-          record.paths.flatMap((value: unknown) => {
-            const path = typeof value === "string" ? normalizeLessonPath(value) : undefined;
-            return path === undefined ? [] : [path];
-          }),
-        ),
-      ].slice(0, MAX_LESSON_PATHS)
-    : [];
-  return {
-    ...(roles.length > 0 ? { roles } : {}),
-    ...(paths.length > 0 ? { paths } : {}),
-    ...(isLessonSeverity(record.severity) ? { severity: record.severity } : {}),
-  };
-}
-
-export function parseLessonMetadata(line: string): Record<string, unknown> | undefined {
-  const match = /^\s*<!--\s*ec_lesson:\s*(\{.*\})\s*-->\s*$/.exec(line);
-  if (match === null) return undefined;
-  try {
-    const record: unknown = JSON.parse(match[1]!);
-    return typeof record === "object" && record !== null ? (record as Record<string, unknown>) : {};
-  } catch {
-    return {};
-  }
-}
-
-export function lessonMatchesRole(lesson: LessonTags, role: LessonRole | undefined) {
-  return role === undefined || !lesson.roles?.length || lesson.roles.includes(role);
-}
-
-export function lessonSeverityRank(severity: LessonSeverity | undefined) {
-  return severity === "high" ? 3 : severity === "low" ? 1 : 2;
-}
-
-function matchesPathSegment(pattern: string, value: string) {
-  const parts = pattern.split("*");
-  if (parts.length === 1) return pattern === value;
-  const start = parts[0]!;
-  const end = parts.at(-1)!;
-  if (!value.startsWith(start) || !value.endsWith(end)) return false;
-  let offset = start.length;
-  const endOffset = value.length - end.length;
-  for (const part of parts.slice(1, -1)) {
-    const found = value.indexOf(part, offset);
-    if (found === -1) return false;
-    offset = found + part.length;
-  }
-  return offset <= endOffset;
-}
-
-function matchesPathPrefix(pattern: ReadonlyArray<string>, path: ReadonlyArray<string>) {
-  const firstWildcard = pattern.findIndex((segment) => segment.includes("*"));
-  if (firstWildcard === -1) {
-    const length = Math.min(pattern.length, path.length);
-    return pattern.slice(0, length).every((segment, index) => segment === path[index]);
-  }
-  // A directory above the glob is relevant, but consuming the path with ** cannot bypass its suffix.
-  if (path.length <= firstWildcard && path.every((segment, index) => segment === pattern[index])) {
-    return true;
-  }
-  let positions = new Set([0]);
-  for (const segment of pattern) {
-    if (segment === "**") {
-      const first = positions.values().next().value!;
-      positions = new Set(
-        Array.from({ length: path.length - first + 1 }, (_, index) => first + index),
-      );
-    } else {
-      positions = new Set(
-        [...positions].flatMap((index) =>
-          index < path.length && matchesPathSegment(segment, path[index]!) ? [index + 1] : [],
-        ),
-      );
-    }
-    if (positions.size === 0) return false;
-  }
-  return true;
-}
-
-export function lessonMatchesPaths(lesson: LessonTags, paths: Iterable<string>) {
-  if (!lesson.paths?.length) return false;
-  const candidates = [...paths].map((path) => path.toLowerCase().split("/"));
-  return lesson.paths.some((path) => {
-    const pattern = path.toLowerCase().split("/");
-    return candidates.some(
-      (candidate) =>
-        matchesPathPrefix(pattern, candidate) ||
-        (candidate.some((segment) => segment.includes("*")) &&
-          matchesPathPrefix(candidate, pattern)),
-    );
-  });
-}
+export {
+  isLessonRole,
+  lessonMatchesPaths,
+  lessonMatchesRole,
+  lessonSeverityRank,
+  MAX_LESSON_PATHS,
+  normalizeLessonPath,
+  normalizeLessonRoles,
+  type LessonRole,
+  type LessonSeverity,
+  type LessonTags,
+};
 
 const LessonReadSchema = Schema.Struct({
   id: Schema.String,
   date: Schema.String,
   text: Schema.String,
   ...LessonTagsSchema.fields,
+  simId: Schema.optional(Schema.String),
+  scope: Schema.optional(SimMemoryScopeSchema),
+  status: Schema.optional(SimMemoryStatusSchema),
+  revision: Schema.optional(Schema.Int),
+  supersedesId: Schema.optional(Schema.String),
+  ...SimMemoryMetadataInputSchema.fields,
 });
 
 const LessonSchema = Schema.Struct({
@@ -194,7 +134,7 @@ export const LessonToolkit = Toolkit.make(
     description: "Read workspace lessons.",
     parameters: Schema.Struct({
       root: WorkspaceRoot,
-      role: Schema.optional(LessonRole),
+      role: Schema.optional(LessonRoleSchema),
       paths: Schema.optional(LessonPaths),
       includeAll: Schema.optional(Schema.Boolean),
       all: Schema.optional(Schema.Boolean),
@@ -210,6 +150,7 @@ export const LessonToolkit = Toolkit.make(
           Schema.isLessThanOrEqualTo(MAX_READ_MAX_BYTES),
         ),
       ),
+      ...SimMemoryReadFiltersSchema.fields,
     }),
     success: Schema.Struct({
       lessons: Schema.Array(LessonReadSchema),
@@ -230,9 +171,10 @@ export const LessonToolkit = Toolkit.make(
     parameters: Schema.Struct({
       query: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500)),
       root: WorkspaceRoot,
-      role: Schema.optional(LessonRole),
+      role: Schema.optional(LessonRoleSchema),
       paths: Schema.optional(LessonPaths),
-      severity: Schema.optional(LessonSeverity),
+      severity: Schema.optional(LessonSeveritySchema),
+      ...SimMemoryReadFiltersSchema.fields,
     }),
     success: Schema.Struct({
       root: Schema.String,
@@ -254,6 +196,7 @@ export const LessonToolkit = Toolkit.make(
       root: WorkspaceRoot,
       checklistItemId: Schema.optional(Schema.String.check(Schema.isMaxLength(128))),
       ...LessonTagsSchema.fields,
+      ...SimMemoryMetadataInputSchema.fields,
     }),
     success: Schema.Struct({
       root: Schema.String,
@@ -265,6 +208,55 @@ export const LessonToolkit = Toolkit.make(
     dependencies,
   })
     .annotate(Tool.Title, "Add workspace lesson")
+    .annotate(Tool.Readonly, false)
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Idempotent, false)
+    .annotate(Tool.OpenWorld, false)
+    .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
+  Tool.make("ec_lesson_revise", {
+    description: "Revise a SIM memory lesson in the caller's current project scope.",
+    parameters: Schema.Struct({
+      id: boundedString(1_024),
+      expectedRevision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+      mode: Schema.Literals(["update_in_place", "supersede"]),
+      requestId: Schema.optional(boundedString(SIM_MEMORY_MAX_REQUEST_ID_LENGTH)),
+      root: WorkspaceRoot,
+      text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500)),
+      ...LessonTagsSchema.fields,
+      ...SimMemoryMetadataInputSchema.fields,
+    }),
+    success: Schema.Struct({
+      root: Schema.String,
+      lesson: LessonSchema,
+    }),
+    failure: OrchestratorMcpFailure,
+    dependencies,
+  })
+    .annotate(Tool.Title, "Revise SIM memory lesson")
+    .annotate(Tool.Readonly, false)
+    .annotate(Tool.Destructive, false)
+    .annotate(Tool.Idempotent, false)
+    .annotate(Tool.OpenWorld, false)
+    .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
+  Tool.make("ec_lesson_record_observation", {
+    description: "Record bounded model evidence for a SIM memory lesson.",
+    parameters: Schema.Struct({
+      id: boundedString(1_024),
+      requestId: Schema.optional(boundedString(SIM_MEMORY_MAX_REQUEST_ID_LENGTH)),
+      root: WorkspaceRoot,
+      model: boundedString(SIM_MEMORY_MAX_IDENTIFIER_LENGTH),
+      providerInstanceId: Schema.optional(boundedString(SIM_MEMORY_MAX_IDENTIFIER_LENGTH)),
+      result: SimMemoryObservationResultSchema,
+      summary: boundedString(SIM_MEMORY_MAX_DETAIL_LENGTH),
+    }),
+    success: Schema.Struct({
+      root: Schema.String,
+      lesson: LessonSchema,
+    }),
+    failure: OrchestratorMcpFailure,
+    dependencies,
+  })
+    .annotate(Tool.Title, "Record SIM memory observation")
     .annotate(Tool.Readonly, false)
     .annotate(Tool.Destructive, false)
     .annotate(Tool.Idempotent, false)

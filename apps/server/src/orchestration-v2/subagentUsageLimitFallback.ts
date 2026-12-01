@@ -29,6 +29,9 @@ import {
   findDelegatedRole,
   findLegacyDelegatedRole,
   PREINJECTED_ROOT_CONTEXT_GUIDANCE,
+  PREINJECTED_STANDING_CHILD_PREAMBLE,
+  READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE,
+  READ_ONLY_STANDING_CHILD_PREAMBLE,
   STANDING_CHILD_PREAMBLE,
   stripLeadingHostEnvironment,
 } from "../mcp/delegatedTaskModes.ts";
@@ -92,10 +95,18 @@ function stripDelegatedPromptBoilerplate(message: string | null | undefined): st
     .trimStart()
     .replace(/^Act as the .+? sub-agent for this task\.(?:\r?\n|$)/i, "")
     .trimStart();
-  const preamble = [STANDING_CHILD_PREAMBLE, historicalStandingChildPreamble].find((prefix) =>
-    rest.startsWith(prefix),
-  );
-  if (preamble !== undefined) rest = rest.slice(preamble.length).trimStart();
+  for (const preamble of [
+    STANDING_CHILD_PREAMBLE,
+    PREINJECTED_STANDING_CHILD_PREAMBLE,
+    READ_ONLY_STANDING_CHILD_PREAMBLE,
+    READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE,
+    historicalStandingChildPreamble,
+  ]) {
+    if (rest.startsWith(preamble)) {
+      rest = rest.slice(preamble.length).trimStart();
+      break;
+    }
+  }
   rest = stripLeadingHostEnvironment(rest);
   if (rest.startsWith(PREINJECTED_ROOT_CONTEXT_GUIDANCE)) {
     rest = rest

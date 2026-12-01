@@ -1,23 +1,27 @@
 import * as ServerConfig from "../../../config.ts";
 
-import { OrchestratorMcpFailure } from "@egresscode/contracts";
+import {
+  OrchestratorMcpFailure,
+  SimMemoryFields,
+  SimMemoryRecordObservationInput,
+  SimMemoryReviseInput,
+  simLegacyRecordKey,
+  type ProjectId,
+  type SimMemoryError,
+  type SimMemoryRecord,
+} from "@egresscode/contracts";
 import { hasAgentTeamLeadPreamble } from "@egresscode/shared/agentTeamSend";
-import { isWindowsRenameLock } from "@egresscode/shared/atomicWrite";
-import * as HostProcess from "@egresscode/shared/HostProcess";
 import { isAbsolutePath } from "@egresscode/shared/path";
-import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as Ref from "effect/Ref";
-import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 import type { Tool } from "effect/ai";
 
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as SimMemoryService from "../../../simMemory/SimMemoryService.ts";
 import {
   findTeamDelegatedTaskContextByChildThread,
   mutateTeamChecklist,
@@ -29,15 +33,25 @@ import {
 import { resolveCallerDelegatedRole } from "../../delegatedRoleLineage.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
-import { assertLiveCaller, loadCaller } from "../../threadAccess.ts";
+import { assertLiveCaller, loadCaller, resolveProjectId } from "../../threadAccess.ts";
 import {
+  LessonMutationGate,
+  LessonMutationQueue,
+  mutateProjectLessonOverlay,
+  readProjectLessonsSnapshot,
+} from "../../projectLessonOverlay.ts";
+import {
+  applyLessonInsert,
+  applyLessonUpdate,
   exactLessonRootPath,
   lessonIdForText,
-  mergeProjectLessons,
   normalizeLessonText,
   parseLessonsDocument,
+  parseLessonSimMetadata,
+  sha256Hex,
   resolveRegisteredProjectLessonPath,
   type LessonEntry,
+  type LessonSimMetadata,
   type ParsedLesson,
 } from "../../projectLessonStorage.ts";
 import { resolveLessonFile, resolveWorkspaceRootsContext } from "../workspace/handlers.ts";
@@ -63,32 +77,17 @@ const DEFAULT_READ_LIMIT = 60;
 const DEFAULT_READ_MAX_BYTES = 32_768;
 const AGENTS_FILE = "AGENTS.md";
 const MAX_DISTILLED_LESSON_SENTENCES = 10;
-const LOCKED_RENAME_RETRIES = 40;
-const LOCKED_RENAME_RETRY_DELAY = "200 millis";
 
-export { lessonIdForText, normalizeLessonText, parseLessonsDocument, type LessonEntry };
-
-interface RootLockState {
-  readonly waiters: ReadonlyArray<Deferred.Deferred<void>>;
-}
-
-// Shared across all invocation layers in the owning server process, keyed by canonical root path.
-const sharedRootLocks = Ref.makeUnsafe<ReadonlyMap<string, RootLockState>>(new Map());
-
-// Test seams for deterministic concurrency verification; production uses default no-ops.
-export const LessonMutationGate = Context.Reference<Effect.Effect<void>>(
-  "ec/mcp/lesson/LessonMutationGate",
-  { defaultValue: () => Effect.void },
-);
-
-export const LessonMutationQueue = Context.Reference<Effect.Effect<void>>(
-  "ec/mcp/lesson/LessonMutationQueue",
-  { defaultValue: () => Effect.void },
-);
+export {
+  LessonMutationGate,
+  LessonMutationQueue,
+  lessonIdForText,
+  normalizeLessonText,
+  parseLessonsDocument,
+  type LessonEntry,
+};
 
 const utcDateFromUtc = (instant: DateTime.Utc): string => DateTime.formatIso(instant).slice(0, 10);
-
-const ANY_HEADING_RE = /^#{1,6}\s+/;
 
 const BENIGN_ARTICLES = new Set(["a", "an", "the"]);
 const PLAIN_PROSE_WORD_RE = /^[a-zA-Z]+(?:'[a-zA-Z]+)?$/;
@@ -328,73 +327,6 @@ const nearDuplicateKey = (normalized: string): string | null => {
   return tokens.length >= 2 ? tokens.join("\0") : null;
 };
 
-const formatMetadataLine = ({ updatedAt, occurrences, roles, paths, severity }: LessonEntry) => {
-  const json = JSON.stringify({ updatedAt, occurrences, roles, paths, severity })
-    .replaceAll("--", "\\u002d\\u002d")
-    .replaceAll(">", "\\u003e")
-    .replaceAll("\u2028", "\\u2028")
-    .replaceAll("\u2029", "\\u2029");
-  return `  <!-- ec_lesson: ${json} -->`;
-};
-
-const applyLessonUpdate = (
-  lines: ReadonlyArray<string>,
-  target: ParsedLesson,
-  updated: LessonEntry,
-): string => {
-  const next = [...lines];
-  const metadataLine = formatMetadataLine(updated);
-  if (target.metadataLineIndex !== null) {
-    next[target.metadataLineIndex] = metadataLine;
-  } else {
-    next.splice(target.bulletLineIndex + 1, 0, metadataLine);
-  }
-  return next.join("\n");
-};
-
-const applyLessonInsert = (lines: ReadonlyArray<string>, lesson: LessonEntry): string => {
-  const next = [...lines];
-  const wantedHeading = `## ${lesson.date}`;
-  const id = /^[a-f0-9]{8}$/i.test(lesson.id) ? lesson.id : `[${lesson.id}]`;
-  const entryLines = [`- ${id} ${lesson.text}`, formatMetadataLine(lesson)];
-
-  let headingIndex = -1;
-  for (let i = next.length - 1; i >= 0; i -= 1) {
-    if (next[i] === wantedHeading) {
-      headingIndex = i;
-      break;
-    }
-  }
-
-  if (headingIndex !== -1) {
-    let sectionEnd = next.length;
-    for (let i = headingIndex + 1; i < next.length; i += 1) {
-      if (ANY_HEADING_RE.test(next[i]!)) {
-        sectionEnd = i;
-        break;
-      }
-    }
-    let insertAt = sectionEnd;
-    while (insertAt > headingIndex + 1 && next[insertAt - 1]!.trim() === "") {
-      insertAt -= 1;
-    }
-    if (insertAt === headingIndex + 1) {
-      const needsTrailingBlank = insertAt < next.length && next[insertAt] !== "";
-      next.splice(insertAt, 0, "", ...entryLines, ...(needsTrailingBlank ? [""] : []));
-    } else {
-      next.splice(insertAt, 0, ...entryLines);
-    }
-    return next.join("\n");
-  }
-
-  while (next.length > 0 && next[next.length - 1]!.trim() === "") {
-    next.pop();
-  }
-  if (next.length > 0) next.push("");
-  next.push(wantedHeading, "", ...entryLines);
-  return next.join("\n");
-};
-
 const findDuplicateLesson = (
   lessons: ReadonlyArray<ParsedLesson>,
   normalized: string,
@@ -473,103 +405,37 @@ const resolveLessonRoot = Effect.fn("LessonHandlers.resolveLessonRoot")(function
         }),
     ),
   );
-  return { root, overlay };
+  return { root, selected, overlay, stateDir: config.stateDir, projectId: caller.projectId };
 });
 
-const readLessonsFile = Effect.fn("LessonHandlers.readLessonsFile")(function* (
-  target: string,
-  seed = false,
-) {
-  const fs = yield* FileSystem.FileSystem;
-  const raw = yield* fs.readFileString(target).pipe(
-    Effect.catchIf(
-      (error) => error.reason._tag === "NotFound",
-      () => Effect.succeed(""),
-    ),
-    Effect.mapError(
-      () =>
-        new OrchestratorMcpFailure({
-          code: "orchestration_error",
-          message: "Failed to read lessons.",
-        }),
-    ),
-  );
-  return parseLessonsDocument(raw, seed);
-});
-
-const readLessonsAtRoot = Effect.fn("LessonHandlers.readLessonsAtRoot")(function* (
-  root: string,
-  overlay: string | undefined,
-) {
-  const resolved = yield* resolveLessonFile(root, LESSONS_RELATIVE);
-  const seed = yield* readLessonsFile(resolved.target, true);
-  const stored = overlay === undefined ? parseLessonsDocument("") : yield* readLessonsFile(overlay);
-  const merged = mergeProjectLessons(
-    seed.lessons,
-    stored.lessons,
-    (item) => item.entry.id,
-    (item) => item.entry.text,
-  );
-  return { stored, merged, lessons: merged.map((item) => item.entry) };
-});
-
-const renameWithWindowsRetry = Effect.fn("LessonHandlers.renameWithWindowsRetry")(function* (
-  tempPath: string,
-  targetPath: string,
-) {
-  const fileSystem = yield* FileSystem.FileSystem;
-  const platform = yield* HostProcess.Platform;
-  if (platform !== "win32") {
-    return yield* fileSystem.rename(tempPath, targetPath);
-  }
-  const firstAttempt = yield* Effect.result(fileSystem.rename(tempPath, targetPath));
-  if (Result.isSuccess(firstAttempt)) return;
-  let lastError = firstAttempt.failure;
-  if (!isWindowsRenameLock(lastError)) {
-    return yield* lastError;
-  }
-  for (let retry = 0; retry < LOCKED_RENAME_RETRIES; retry += 1) {
-    yield* Effect.sleep(LOCKED_RENAME_RETRY_DELAY);
-    const attempt = yield* Effect.result(fileSystem.rename(tempPath, targetPath));
-    if (Result.isSuccess(attempt)) return;
-    lastError = attempt.failure;
-    if (!isWindowsRenameLock(lastError)) {
-      return yield* lastError;
-    }
-  }
-  return yield* lastError;
-});
-
-const writeLessonsDocument = Effect.fn("LessonHandlers.writeLessonsDocument")(function* (
-  target: string,
-  content: string,
-) {
-  const fileSystem = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  if (content.length === 0) {
-    yield* fileSystem.remove(target, { force: true }).pipe(Effect.ignore);
-    return;
-  }
-  const dir = path.dirname(target);
-  yield* Effect.scoped(
-    Effect.gen(function* () {
-      yield* fileSystem.makeDirectory(dir, { recursive: true });
-      const tempPath = yield* fileSystem.makeTempFileScoped({
-        directory: dir,
-        prefix: ".lessons.md.",
-        suffix: ".tmp",
-      });
-      yield* fileSystem.writeFileString(tempPath, `${content}\n`);
-      yield* renameWithWindowsRetry(tempPath, target);
+const readLessonsAtRoot = Effect.fn("LessonHandlers.readLessonsAtRoot")(function* ({
+  root,
+  overlay,
+  stateDir,
+  projectId,
+}: Effect.Success<ReturnType<typeof resolveLessonRoot>>) {
+  return yield* readProjectLessonsSnapshot({
+    workspaceRoot: root,
+    overlayPath: overlay,
+    stateDir,
+    authorizedProjectId: projectId,
+  }).pipe(
+    Effect.catchTags({
+      ProjectLessonOverlayAccessError: (error) =>
+        Effect.fail(
+          new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: error.message,
+          }),
+        ),
+      ProjectLessonOverlayIoError: () =>
+        Effect.fail(
+          new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: "Failed to read lessons.",
+          }),
+        ),
     }),
-  ).pipe(
-    Effect.mapError(
-      () =>
-        new OrchestratorMcpFailure({
-          code: "orchestration_error",
-          message: `Failed to write ${LESSONS_RELATIVE}.`,
-        }),
-    ),
   );
 });
 
@@ -587,11 +453,176 @@ const agentsContainsLesson = Effect.fn("LessonHandlers.agentsContainsLesson")(fu
   return agents.toLowerCase().includes(normalized.toLowerCase());
 });
 
-interface LessonReadEntry extends LessonTags {
+interface LessonReadEntry extends LessonTags, LessonSimMetadata {
   readonly id: string;
   readonly date: string;
   readonly text: string;
+  readonly scope?: "project" | "global" | undefined;
 }
+
+const visibleSimMetadata = (entry: LessonEntry): LessonSimMetadata => {
+  const { suppressed: _suppressed, ...visible } = parseLessonSimMetadata(entry.extraMetadata);
+  return visible;
+};
+
+const lessonReadEntry = (entry: LessonEntry): LessonReadEntry => ({
+  id: entry.id,
+  date: entry.date,
+  text: entry.text,
+  ...(entry.roles !== undefined ? { roles: entry.roles } : {}),
+  ...(entry.paths !== undefined ? { paths: entry.paths } : {}),
+  ...(entry.severity !== undefined ? { severity: entry.severity } : {}),
+  ...visibleSimMetadata(entry),
+});
+
+const lessonSchemaEntry = (entry: LessonEntry) => ({
+  ...lessonReadEntry(entry),
+  updatedAt: entry.updatedAt,
+  occurrences: entry.occurrences,
+});
+
+interface SimMemoryReadFilters {
+  readonly status?: LessonSimMetadata["status"] | undefined;
+  readonly domain?: string | undefined;
+  readonly problemGroup?: string | undefined;
+  readonly model?: string | undefined;
+}
+
+const isInactiveLessonStatus = (status: LessonSimMetadata["status"] | undefined): boolean =>
+  status === "superseded" || status === "retired";
+
+const requireWritableLessonOverlay = Effect.fn("LessonHandlers.requireWritableLessonOverlay")(
+  function* (overlay: string | undefined) {
+    if (overlay === undefined) {
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message:
+          "Lesson writes require the calling project's exact, uniquely registered workspace root.",
+      });
+    }
+    return overlay;
+  },
+);
+
+const matchesSimMemoryReadFilters = (entry: LessonEntry, input: SimMemoryReadFilters): boolean => {
+  const metadata = parseLessonSimMetadata(entry.extraMetadata);
+  const status = metadata.status ?? "active";
+  if (input.status === undefined) {
+    if (isInactiveLessonStatus(status)) return false;
+  } else if (status !== input.status) {
+    return false;
+  }
+  if (input.domain !== undefined && metadata.domain !== input.domain) return false;
+  if (input.problemGroup !== undefined && metadata.problemGroup !== input.problemGroup) {
+    return false;
+  }
+  if (input.model !== undefined && metadata.model !== input.model) return false;
+  return true;
+};
+
+const simMemoryFailure = (error: SimMemoryError) =>
+  new OrchestratorMcpFailure({
+    code:
+      error.reason === "unauthorized"
+        ? "capability_denied"
+        : error.reason === "invalid_input" ||
+            error.reason === "not_found" ||
+            error.reason === "revision_conflict"
+          ? "invalid_request"
+          : "orchestration_error",
+    message: error.message,
+  });
+
+const requireSimMemoryService = Effect.fn("LessonHandlers.requireSimMemoryService")(function* () {
+  const service = yield* Effect.serviceOption(SimMemoryService.SimMemoryService);
+  if (Option.isNone(service)) {
+    return yield* new OrchestratorMcpFailure({
+      code: "orchestration_error",
+      message: "SIM memory is unavailable on this server.",
+    });
+  }
+  return service.value;
+});
+
+const lessonSimMemoryCaller = Effect.fn("LessonHandlers.lessonSimMemoryCaller")(function* () {
+  const context = yield* loadCaller();
+  const projectId = yield* resolveProjectId(context, undefined);
+  return {
+    projectId,
+    caller: {
+      canRead: true,
+      canOperate: true,
+      canManageGlobal: false,
+      projectIds: [projectId],
+    } satisfies SimMemoryService.SimMemoryCaller,
+  };
+});
+
+const simMetadataInputKeys = [
+  "rootCause",
+  "rationale",
+  "predicted",
+  "observed",
+  "model",
+  "providerInstanceId",
+  "domain",
+  "problemGroup",
+] as const;
+
+const simMetadataFromFields = (fields: SimMemoryFields) =>
+  Object.fromEntries(
+    simMetadataInputKeys.flatMap((key) => {
+      const value = fields[key];
+      return value === undefined ? [] : [[key, value]];
+    }),
+  );
+
+const decodeSimMemoryFieldsSchema = Schema.decodeUnknownEffect(SimMemoryFields);
+const decodeSimMemoryReviseInput = Schema.decodeEffect(SimMemoryReviseInput);
+const decodeSimMemoryRecordObservationInput = Schema.decodeEffect(SimMemoryRecordObservationInput);
+
+const decodeSimMemoryFields = Effect.fn("LessonHandlers.decodeSimMemoryFields")(function* (
+  raw: unknown,
+) {
+  return yield* decodeSimMemoryFieldsSchema(raw).pipe(
+    Effect.mapError(
+      () =>
+        new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "SIM memory fields must be non-empty bounded text with valid tags.",
+        }),
+    ),
+  );
+});
+
+const lessonFromSimRecord = (record: SimMemoryRecord): LessonEntry => ({
+  id: record.lessonId,
+  date: record.date,
+  text: record.text,
+  updatedAt: record.updatedAt,
+  occurrences: record.occurrences,
+  ...(record.roles !== undefined ? { roles: record.roles } : {}),
+  ...(record.paths !== undefined ? { paths: record.paths } : {}),
+  ...(record.severity !== undefined ? { severity: record.severity } : {}),
+  extraMetadata: {
+    simId: record.id,
+    revision: record.revision,
+    status: record.status,
+    ...(record.supersedesId !== undefined ? { supersedesId: record.supersedesId } : {}),
+    ...simMetadataFromFields(record),
+  },
+});
+
+const lessonFromSimMemoryRecord = (record: SimMemoryRecord) => ({
+  ...lessonSchemaEntry(lessonFromSimRecord(record)),
+  scope: record.scope,
+});
+
+const stableRequestId = (operation: string, input: unknown) =>
+  `mcp:${operation}:${sha256Hex(JSON.stringify(input)).slice(0, 48)}`;
+
+const simMemoryTargetId = (id: string, projectId: ProjectId) =>
+  id.startsWith("sim:") || id.startsWith("legacy:") ? id : simLegacyRecordKey(projectId, id);
 
 const normalizeInputPaths = Effect.fn("LessonHandlers.normalizeInputPaths")(function* (
   paths: ReadonlyArray<string> | undefined,
@@ -672,15 +703,7 @@ const selectLessonsPage = (
   let usedBytes = 2;
   for (const item of ranked) {
     if (selected.length >= limit) break;
-    const { id, date, text, roles, paths, severity } = item.entry;
-    const readEntry: LessonReadEntry = {
-      id,
-      date,
-      text,
-      ...(roles !== undefined ? { roles } : {}),
-      ...(paths !== undefined ? { paths } : {}),
-      ...(severity !== undefined ? { severity } : {}),
-    };
+    const readEntry = lessonReadEntry(item.entry);
     const entryBytes = Buffer.byteLength(JSON.stringify(readEntry), "utf8");
     const nextBytes = selected.length === 0 ? 2 + entryBytes : usedBytes + 1 + entryBytes;
     if (nextBytes > maxBytes) {
@@ -793,79 +816,11 @@ const linkLessonToChecklistItem = Effect.fn("LessonHandlers.linkLessonToChecklis
 
 const requireActiveCaller = loadCaller().pipe(Effect.tap(assertLiveCaller), Effect.asVoid);
 
-const releaseRootLock = (rootKey: string) =>
-  Ref.modify(sharedRootLocks, (map) => {
-    const existing = map.get(rootKey);
-    if (existing === undefined) return [undefined, map] as const;
-    const [head, ...rest] = existing.waiters;
-    const next = new Map(map);
-    if (head === undefined) {
-      next.delete(rootKey);
-      return [undefined, next] as const;
-    }
-    next.set(rootKey, { waiters: rest });
-    return [head, next] as const;
-  }).pipe(
-    Effect.flatMap((nextTicket) =>
-      nextTicket === undefined
-        ? Effect.void
-        : Deferred.succeed(nextTicket, undefined).pipe(Effect.asVoid),
-    ),
-  );
-
-const withRootMutationLock = <A, E, R>(
-  rootKey: string,
-  effect: Effect.Effect<A, E, R>,
-): Effect.Effect<A, E, R> =>
-  Effect.uninterruptibleMask((restore) =>
-    Effect.gen(function* () {
-      const queueHook = yield* LessonMutationQueue;
-      const ticket = yield* Deferred.make<void>();
-      const acquired = yield* Ref.modify(sharedRootLocks, (map) => {
-        const existing = map.get(rootKey);
-        const next = new Map(map);
-        if (existing === undefined) {
-          next.set(rootKey, { waiters: [] });
-          return [true, next] as const;
-        }
-        next.set(rootKey, { waiters: [...existing.waiters, ticket] });
-        return [false, next] as const;
-      });
-
-      if (!acquired) {
-        yield* restore(queueHook.pipe(Effect.andThen(Deferred.await(ticket)))).pipe(
-          Effect.onExit((exit) =>
-            Exit.isSuccess(exit)
-              ? Effect.void
-              : Ref.modify(sharedRootLocks, (map) => {
-                  const existing = map.get(rootKey);
-                  if (existing === undefined) return [false, map] as const;
-                  const index = existing.waiters.indexOf(ticket);
-                  if (index === -1) return [false, map] as const;
-                  const next = new Map(map);
-                  next.set(rootKey, {
-                    waiters: [
-                      ...existing.waiters.slice(0, index),
-                      ...existing.waiters.slice(index + 1),
-                    ],
-                  });
-                  return [true, next] as const;
-                }).pipe(
-                  Effect.flatMap((removed) => (removed ? Effect.void : releaseRootLock(rootKey))),
-                ),
-          ),
-        );
-      }
-
-      return yield* restore(effect).pipe(Effect.ensuring(releaseRootLock(rootKey)));
-    }),
-  );
-
 const handlers = {
   ec_lesson_read: McpToolAccess.readsAsCaller(
     (input: Tool.Parameters<typeof LessonToolkit.tools.ec_lesson_read>) =>
       Effect.gen(function* () {
-        const { root, overlay } = yield* resolveLessonRoot(input.root);
+        const location = yield* resolveLessonRoot(input.root);
         const limit = input.limit ?? DEFAULT_READ_LIMIT;
         if (limit < 1 || limit > MAX_READ_LIMIT) {
           return yield* new OrchestratorMcpFailure({
@@ -883,9 +838,12 @@ const handlers = {
         const paths = yield* normalizeInputPaths(input.paths);
         const role: LessonRole | undefined =
           input.includeAll || input.all ? undefined : (input.role ?? (yield* callerLessonRole()));
-        const { lessons } = yield* readLessonsAtRoot(root, overlay);
+        const { lessons } = yield* readLessonsAtRoot(location);
         const page = selectLessonsPage(
-          lessons.filter((lesson) => lessonMatchesRole(lesson, role)),
+          lessons.filter(
+            (lesson) =>
+              lessonMatchesRole(lesson, role) && matchesSimMemoryReadFilters(lesson, input),
+          ),
           limit,
           maxBytes,
           paths,
@@ -896,7 +854,7 @@ const handlers = {
   ec_lesson_search: McpToolAccess.readsAsCaller(
     (input: Tool.Parameters<typeof LessonToolkit.tools.ec_lesson_search>) =>
       Effect.gen(function* () {
-        const { root, overlay } = yield* resolveLessonRoot(input.root);
+        const location = yield* resolveLessonRoot(input.root);
         const query = input.query.trim();
         if (query.length === 0) {
           return yield* new OrchestratorMcpFailure({
@@ -905,7 +863,7 @@ const handlers = {
           });
         }
         const paths = yield* normalizeInputPaths(input.paths);
-        const { lessons } = yield* readLessonsAtRoot(root, overlay);
+        const { lessons } = yield* readLessonsAtRoot(location);
         const needle = query.toLowerCase();
         const hits: Array<LessonEntry> = [];
         for (const lesson of lessons) {
@@ -914,6 +872,7 @@ const handlers = {
           if (input.severity !== undefined && (lesson.severity ?? "medium") !== input.severity) {
             continue;
           }
+          if (!matchesSimMemoryReadFilters(lesson, input)) continue;
           if (
             ![lesson.id, lesson.text, ...(lesson.paths ?? [])].some((value) =>
               value.toLowerCase().includes(needle),
@@ -923,13 +882,18 @@ const handlers = {
           hits.push(lesson);
           if (hits.length >= MAX_SEARCH_HITS) break;
         }
-        return { root, lessons: hits };
+        return {
+          root: location.root,
+          lessons: hits.map(lessonSchemaEntry),
+        };
       }),
   ),
-  ec_lesson_add: McpToolAccess.readsAsCaller(
+  ec_lesson_add: McpToolAccess.actsAsCaller(
     (input: Tool.Parameters<typeof LessonToolkit.tools.ec_lesson_add>) =>
       Effect.gen(function* () {
-        const { root, overlay } = yield* resolveLessonRoot(input.root);
+        const { root, selected, overlay, stateDir, projectId } = yield* resolveLessonRoot(
+          input.root,
+        );
         const trimmed = input.text.trim();
         if (trimmed.length === 0 || trimmed.length > 500) {
           return yield* new OrchestratorMcpFailure({
@@ -952,22 +916,48 @@ const handlers = {
         }
         const paths = yield* normalizeInputPaths(input.paths);
         const roles = normalizeLessonRoles(input.roles ?? []);
+        const rawSimMetadataInput = {
+          rootCause: input.rootCause,
+          rationale: input.rationale,
+          predicted: input.predicted,
+          observed: input.observed,
+          model: input.model,
+          providerInstanceId: input.providerInstanceId,
+          domain: input.domain,
+          problemGroup: input.problemGroup,
+        };
+        const hasSimMetadataInput = Object.values(rawSimMetadataInput).some(
+          (value) => value !== undefined,
+        );
+        const simFields = hasSimMetadataInput
+          ? yield* decodeSimMemoryFields({
+              text: normalized,
+              ...rawSimMetadataInput,
+              ...(roles.length > 0 ? { roles } : {}),
+              ...(paths.length > 0 ? { paths } : {}),
+              ...(input.severity !== undefined ? { severity: input.severity } : {}),
+            })
+          : undefined;
+        const lessonText = simFields?.text ?? normalized;
+        const lessonRoles = simFields?.roles !== undefined ? [...simFields.roles] : roles;
+        const lessonPaths = simFields?.paths !== undefined ? [...simFields.paths] : paths;
+        const lessonSeverity = simFields?.severity ?? input.severity;
+        const simMetadata = simFields === undefined ? undefined : simMetadataFromFields(simFields);
 
-        if (overlay === undefined) {
-          return yield* new OrchestratorMcpFailure({
-            code: "invalid_request",
-            message:
-              "Lesson writes require the calling project's exact, uniquely registered workspace root.",
-          });
-        }
-        return yield* withRootMutationLock(
-          overlay,
-          Effect.gen(function* () {
+        const verifiedOverlay = yield* requireWritableLessonOverlay(overlay);
+        let checklistLink: ResolvedChecklistLink | undefined;
+        const mutation = yield* mutateProjectLessonOverlay({
+          selectedRoot: selected,
+          seedWorkspaceRoot: root,
+          stateDir,
+          authorizedProjectId: projectId,
+          beforeRead: Effect.fn("LessonHandlers.ec_lesson_add.beforeRead")(function* () {
             yield* requireActiveCaller;
             const current = yield* resolveLessonRoot(input.root);
-            if (current.overlay !== overlay || current.root !== root)
+            if (current.overlay !== verifiedOverlay || current.root !== root) {
               return yield* invalidLessonRoot();
-            const checklistLink = yield* resolveLessonChecklistLink(input.checklistItemId);
+            }
+            checklistLink = yield* resolveLessonChecklistLink(input.checklistItemId);
             if (checklistLink !== undefined) {
               const sentenceCount = countLessonSentences(normalized);
               if (sentenceCount < 1 || sentenceCount > MAX_DISTILLED_LESSON_SENTENCES) {
@@ -984,25 +974,33 @@ const handlers = {
                   "This lesson text already appears in AGENTS.md for this workspace root. Keep AGENTS.md as the source of standing rules.",
               });
             }
-
-            const snapshot = yield* readLessonsAtRoot(root, overlay);
-            yield* yield* LessonMutationGate;
-
+          }),
+          mutate: Effect.fn("LessonHandlers.ec_lesson_add.mutate")(function* ({ snapshot }) {
             const now = yield* DateTime.now;
             const updatedAt = DateTime.formatIso(now);
-            const existing = findDuplicateLesson(snapshot.merged, normalized);
+            const activeLessons = snapshot.merged.filter(
+              (item) => !isInactiveLessonStatus(parseLessonSimMetadata(item.extraMetadata).status),
+            );
+            const existing = findDuplicateLesson(activeLessons, lessonText);
 
             if (existing !== null) {
               const mergedPaths = yield* normalizeInputPaths([
                 ...(existing.entry.paths ?? []),
-                ...paths,
+                ...lessonPaths,
               ]);
-              const mergedRoles = normalizeLessonRoles([...(existing.entry.roles ?? []), ...roles]);
+              const mergedRoles = normalizeLessonRoles([
+                ...(existing.entry.roles ?? []),
+                ...lessonRoles,
+              ]);
               const severity: LessonSeverity | undefined =
-                input.severity !== undefined &&
-                lessonSeverityRank(input.severity) >= lessonSeverityRank(existing.entry.severity)
-                  ? input.severity
+                lessonSeverity !== undefined &&
+                lessonSeverityRank(lessonSeverity) >= lessonSeverityRank(existing.entry.severity)
+                  ? lessonSeverity
                   : existing.entry.severity;
+              const mergedExtraMetadata =
+                simMetadata === undefined
+                  ? existing.extraMetadata
+                  : { ...existing.extraMetadata, ...simMetadata };
               const updated: LessonEntry = {
                 ...existing.entry,
                 updatedAt,
@@ -1010,52 +1008,183 @@ const handlers = {
                 ...(mergedRoles.length > 0 ? { roles: mergedRoles } : {}),
                 ...(mergedPaths.length > 0 ? { paths: mergedPaths } : {}),
                 ...(severity !== undefined ? { severity } : {}),
+                extraMetadata: mergedExtraMetadata,
               };
               const nextContent = snapshot.stored.lessons.includes(existing)
-                ? applyLessonUpdate(snapshot.stored.lines, existing, updated)
-                : applyLessonInsert(snapshot.stored.lines, updated);
-              yield* writeLessonsDocument(overlay, nextContent);
-              const linkedChecklistItemId =
-                checklistLink !== undefined
-                  ? yield* linkLessonToChecklistItem(checklistLink, updated.id)
-                  : undefined;
+                ? applyLessonUpdate(snapshot.stored, existing, updated, {
+                    extraMetadata: mergedExtraMetadata,
+                    includeUpdatedAt: true,
+                    includeOccurrences: true,
+                  })
+                : applyLessonInsert(snapshot.stored, updated, {
+                    extraMetadata: mergedExtraMetadata,
+                    includeUpdatedAt: true,
+                    includeOccurrences: true,
+                  });
+              const content =
+                !snapshot.overlay.exists && nextContent.length > 0 && !nextContent.endsWith("\n")
+                  ? `${nextContent}\n`
+                  : nextContent;
               return {
-                root,
-                lesson: updated,
-                deduplicated: true,
-                ...(linkedChecklistItemId !== undefined
-                  ? { checklistItemId: linkedChecklistItemId }
-                  : {}),
+                content,
+                result: { lesson: updated, deduplicated: true },
               };
             }
 
-            const id = allocateLessonId(normalized, snapshot.merged);
+            const id = allocateLessonId(lessonText, snapshot.merged);
             const lesson: LessonEntry = {
               id,
               date: utcDateFromUtc(now),
-              text: normalized,
+              text: lessonText,
               updatedAt,
               occurrences: 1,
-              ...(roles.length > 0 ? { roles } : {}),
-              ...(paths.length > 0 ? { paths } : {}),
-              ...(input.severity !== undefined ? { severity: input.severity } : {}),
+              ...(lessonRoles.length > 0 ? { roles: lessonRoles } : {}),
+              ...(lessonPaths.length > 0 ? { paths: lessonPaths } : {}),
+              ...(lessonSeverity !== undefined ? { severity: lessonSeverity } : {}),
+              ...(simMetadata !== undefined ? { extraMetadata: simMetadata } : {}),
             };
-            const nextContent = applyLessonInsert(snapshot.stored.lines, lesson);
-            yield* writeLessonsDocument(overlay, nextContent);
-            const linkedChecklistItemId =
-              checklistLink !== undefined
-                ? yield* linkLessonToChecklistItem(checklistLink, lesson.id)
-                : undefined;
-            return {
-              root,
+            const nextContent = applyLessonInsert(
+              snapshot.stored,
               lesson,
-              deduplicated: false,
-              ...(linkedChecklistItemId !== undefined
-                ? { checklistItemId: linkedChecklistItemId }
-                : {}),
+              simMetadata !== undefined ? { extraMetadata: simMetadata } : {},
+            );
+            const content =
+              !snapshot.overlay.exists && nextContent.length > 0 && !nextContent.endsWith("\n")
+                ? `${nextContent}\n`
+                : nextContent;
+            return {
+              content,
+              result: { lesson, deduplicated: false },
             };
           }),
+        }).pipe(
+          Effect.catchTags({
+            ProjectLessonOverlayAccessError: (error) =>
+              Effect.fail(
+                new OrchestratorMcpFailure({
+                  code: "invalid_request",
+                  message: error.message,
+                }),
+              ),
+            ProjectLessonOverlayConflictError: (error) =>
+              Effect.fail(
+                new OrchestratorMcpFailure({
+                  code: "orchestration_error",
+                  message: error.message,
+                }),
+              ),
+            ProjectLessonOverlayIoError: () =>
+              Effect.fail(
+                new OrchestratorMcpFailure({
+                  code: "orchestration_error",
+                  message: `Failed to write ${LESSONS_RELATIVE}.`,
+                }),
+              ),
+          }),
         );
+
+        const linkedChecklistItemId =
+          checklistLink !== undefined
+            ? yield* linkLessonToChecklistItem(checklistLink, mutation.result.lesson.id)
+            : undefined;
+        return {
+          root,
+          lesson: lessonSchemaEntry(mutation.result.lesson),
+          deduplicated: mutation.result.deduplicated,
+          ...(linkedChecklistItemId !== undefined
+            ? { checklistItemId: linkedChecklistItemId }
+            : {}),
+        };
+      }),
+  ),
+  ec_lesson_revise: McpToolAccess.actsAsCaller(
+    (input: Tool.Parameters<typeof LessonToolkit.tools.ec_lesson_revise>) =>
+      Effect.gen(function* () {
+        const location = yield* resolveLessonRoot(input.root);
+        yield* requireWritableLessonOverlay(location.overlay);
+        const service = yield* requireSimMemoryService();
+        const { projectId, caller } = yield* lessonSimMemoryCaller();
+        const paths = yield* normalizeInputPaths(input.paths);
+        const roles = normalizeLessonRoles(input.roles ?? []);
+        const fields = yield* decodeSimMemoryFields({
+          text: input.text,
+          rootCause: input.rootCause,
+          rationale: input.rationale,
+          predicted: input.predicted,
+          observed: input.observed,
+          model: input.model,
+          providerInstanceId: input.providerInstanceId,
+          domain: input.domain,
+          problemGroup: input.problemGroup,
+          ...(roles.length > 0 ? { roles } : {}),
+          ...(paths.length > 0 ? { paths } : {}),
+          ...(input.severity !== undefined ? { severity: input.severity } : {}),
+        });
+        const revisionInput = yield* decodeSimMemoryReviseInput({
+          requestId:
+            input.requestId ??
+            stableRequestId("revise", {
+              projectId,
+              id: input.id,
+              expectedRevision: input.expectedRevision,
+              mode: input.mode,
+              fields,
+            }),
+          id: simMemoryTargetId(input.id, projectId),
+          expectedRevision: input.expectedRevision,
+          mode: input.mode,
+          fields,
+        }).pipe(
+          Effect.mapError(
+            () =>
+              new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message: "Pass a valid SIM memory revision request.",
+              }),
+          ),
+        );
+        const record = yield* service
+          .revise(caller, revisionInput)
+          .pipe(Effect.mapError(simMemoryFailure));
+        return { root: location.root, lesson: lessonFromSimMemoryRecord(record) };
+      }),
+  ),
+  ec_lesson_record_observation: McpToolAccess.actsAsCaller(
+    (input: Tool.Parameters<typeof LessonToolkit.tools.ec_lesson_record_observation>) =>
+      Effect.gen(function* () {
+        const location = yield* resolveLessonRoot(input.root);
+        yield* requireWritableLessonOverlay(location.overlay);
+        const service = yield* requireSimMemoryService();
+        const { projectId, caller } = yield* lessonSimMemoryCaller();
+        const observationInput = yield* decodeSimMemoryRecordObservationInput({
+          requestId:
+            input.requestId ??
+            stableRequestId("observation", {
+              projectId,
+              id: input.id,
+              model: input.model,
+              providerInstanceId: input.providerInstanceId,
+              result: input.result,
+              summary: input.summary,
+            }),
+          id: simMemoryTargetId(input.id, projectId),
+          model: input.model,
+          providerInstanceId: input.providerInstanceId,
+          result: input.result,
+          summary: input.summary,
+        }).pipe(
+          Effect.mapError(
+            () =>
+              new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message: "Pass a valid SIM memory observation request.",
+              }),
+          ),
+        );
+        const record = yield* service
+          .recordObservation(caller, observationInput)
+          .pipe(Effect.mapError(simMemoryFailure));
+        return { root: location.root, lesson: lessonFromSimMemoryRecord(record) };
       }),
   ),
 } satisfies McpToolAccess.Handlers<typeof LessonToolkit.tools>;

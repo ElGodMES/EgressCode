@@ -45,11 +45,20 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import {
+  buildDelegatedWorktreeBranchName,
   buildTemporaryWorktreeBranchName,
   flattenTemporaryWorktreeBranchName,
   formatGeneratedBranchName,
   isTemporaryWorktreeBranch,
 } from "@egresscode/shared/git";
+
+import {
+  createDelegatedWorktreeWithRetry,
+  extractDelegatedTaskTextForSlug,
+  guardDelegatedWorktreeBranchRef,
+  isDelegatedWorktreeBranchRef,
+  stripRecordedDelegatedHandoff,
+} from "../mcp/delegatedWorktree.ts";
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -76,6 +85,7 @@ import {
   readTeamDelegatedTaskContext,
   recordTeamDelegatedTaskContext,
   resolveTeamThreadId,
+  resolveTeamThreadIdFromLookup,
   teamScratchpadScope,
   withTeamDelegatedTaskRegistration,
 } from "../teamScratchpadStore.ts";
@@ -233,6 +243,8 @@ type PreparationInput = Pick<
     readonly workspace: "root" | "worktree" | "existing_worktree";
   };
   readonly worktreeBindingProjectId?: ProjectId;
+  readonly delegatedBranchBase?: string | undefined;
+  readonly requireRecordedBaseCommit?: boolean | undefined;
 };
 
 export interface ThreadLaunchPreparationInput {
@@ -981,7 +993,7 @@ const make = Effect.gen(function* () {
     if (input.workspaceStrategy.type === "worktree") {
       yield* setupTracker.begin({
         threadId,
-        branch: input.workspaceStrategy.branch ?? null,
+        branch: input.delegatedBranchBase ?? input.workspaceStrategy.branch ?? null,
         baseRef: input.workspaceStrategy.baseRef,
         stages: ["fetch", "checkout", "submodules", "setup-script", "agent"],
         fiber: yield* Effect.fiber,
@@ -1065,8 +1077,12 @@ const make = Effect.gen(function* () {
       );
 
       const requestedBranch = input.workspaceStrategy.branch;
+      const delegatedBranchBase =
+        input.workspaceStrategy.type === "worktree" ? input.delegatedBranchBase : undefined;
       const generatedTemporaryBranch =
-        input.workspaceStrategy.type === "worktree" && requestedBranch === undefined;
+        input.workspaceStrategy.type === "worktree" &&
+        requestedBranch === undefined &&
+        delegatedBranchBase === undefined;
       let branch: string | null;
       if (generatedTemporaryBranch) {
         const uuid = yield* randomUuidV4;
@@ -1082,6 +1098,8 @@ const make = Effect.gen(function* () {
             instructions: "",
           });
         }
+      } else if (delegatedBranchBase !== undefined) {
+        branch = delegatedBranchBase;
       } else {
         branch = yield* launchBranch(input.workspaceStrategy, project.workspaceRoot);
       }
@@ -1104,8 +1122,26 @@ const make = Effect.gen(function* () {
         const requestedBaseRef = input.workspaceStrategy.baseRef;
         let startRef = requestedBaseRef;
         let baseRefName = requestedBaseRef;
+        const verifyPinnedCommit = (oid: string) =>
+          worktrees
+            .execute({
+              operation: "ThreadLaunchService.verifyPinnedBaseCommit",
+              cwd: project.workspaceRoot,
+              args: ["rev-parse", "--verify", "--quiet", "--end-of-options", `${oid}^{commit}`],
+              allowNonZeroExit: true,
+            })
+            .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
+        const trimmedBase = requestedBaseRef.trim();
+        const localProbe =
+          input.requireRecordedBaseCommit === true && /^[0-9a-f]{40,64}$/i.test(trimmedBase)
+            ? yield* verifyPinnedCommit(trimmedBase)
+            : null;
+        const hasLocalCommit =
+          localProbe?.exitCode === 0 &&
+          localProbe.stdoutTruncated !== true &&
+          localProbe.stdout.trim().toLowerCase() === trimmedBase.toLowerCase();
         const remote =
-          input.workspaceStrategy.startFromOrigin === true
+          !hasLocalCommit && input.workspaceStrategy.startFromOrigin === true
             ? yield* git
                 .resolveWorktreeBaseRemote({
                   cwd: project.workspaceRoot,
@@ -1113,6 +1149,22 @@ const make = Effect.gen(function* () {
                 })
                 .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)))
             : null;
+        const failPinnedBase = (cause?: unknown) =>
+          Effect.fail(
+            mapError(
+              input,
+              "provision-worktree",
+              threadId,
+            )(
+              new ThreadLaunchBaseRefError({
+                projectId: project.id,
+                projectTitle: project.title,
+                workspaceRoot: project.workspaceRoot,
+                baseRef: requestedBaseRef,
+                ...(cause === undefined ? {} : { cause }),
+              }),
+            ),
+          );
         const shouldFetch = remote !== null;
         yield* setupTracker.stageStatus(threadId, "fetch", shouldFetch ? "running" : "skipped");
         let fetchedBase = false;
@@ -1128,37 +1180,84 @@ const make = Effect.gen(function* () {
             startRef = remoteBase.commitSha;
             baseRefName = `refs/remotes/${remoteBase.remoteRefName}`;
             fetchedBase = true;
+          } else if (input.requireRecordedBaseCommit === true) {
+            return yield* failPinnedBase();
           }
         }
         if (shouldFetch) yield* setupTracker.stageStatus(threadId, "fetch", "done");
-        // `:/text` bases are commit searches, not refs; `hasCommit` treats the appended
-        // `^{commit}` as part of the pattern (same guard as checkWorktreeBase).
-        const recordedBaseResolves =
-          fetchedBase ||
-          startRef.startsWith(":") ||
-          (yield* git
-            .hasCommit({
+        if (hasLocalCommit) {
+          startRef = localProbe.stdout.trim();
+        } else if (input.requireRecordedBaseCommit === true) {
+          const pinnedBase = startRef.trim();
+          if (pinnedBase.length === 0) {
+            return yield* failPinnedBase();
+          }
+          // Resolve `:/text` searches and `-` (`@{-1}`) to an object ID before peeling to commit.
+          const resolvedBaseExpression = pinnedBase === "-" ? "@{-1}" : pinnedBase;
+          const resolved = yield* worktrees
+            .execute({
+              operation: "ThreadLaunchService.resolvePinnedBase",
               cwd: project.workspaceRoot,
-              // `git worktree add` reads `-` as the previous checkout.
-              refName: startRef === "-" ? "@{-1}" : startRef,
+              args: [
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                resolvedBaseExpression,
+              ],
+              allowNonZeroExit: true,
             })
-            .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId))));
-        if (!recordedBaseResolves) {
-          const remoteName =
-            remote?.remoteName ??
+            .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
+          const resolvedOid = resolved.stdout.trim();
+          if (
+            resolved.exitCode !== 0 ||
+            resolved.stdoutTruncated === true ||
+            !/^[0-9a-f]{40,64}$/i.test(resolvedOid)
+          ) {
+            return yield* failPinnedBase(resolved.stderr.trim() || undefined);
+          }
+          const verified = yield* verifyPinnedCommit(resolvedOid);
+          const verifiedSha = verified.stdout.trim();
+          const expectsExactCommitId = /^[0-9a-f]{40,64}$/i.test(pinnedBase);
+          if (
+            verified.exitCode !== 0 ||
+            verified.stdoutTruncated === true ||
+            !/^[0-9a-f]{40,64}$/i.test(verifiedSha) ||
+            (expectsExactCommitId && verifiedSha.toLowerCase() !== pinnedBase.toLowerCase())
+          ) {
+            return yield* failPinnedBase(verified.stderr.trim() || undefined);
+          }
+          startRef = verifiedSha;
+        } else {
+          // `:/text` bases are commit searches, not refs; `hasCommit` treats the appended
+          // `^{commit}` as part of the pattern (same guard as checkWorktreeBase).
+          const recordedBaseResolves =
+            fetchedBase ||
+            startRef.startsWith(":") ||
             (yield* git
-              .resolvePrimaryRemoteName(project.workspaceRoot)
-              .pipe(Effect.orElseSucceed(() => null)));
-          const fallback = yield* worktreeFallbackBase(project.workspaceRoot, remoteName).pipe(
-            Effect.orElseSucceed(() => null),
-          );
-          if (fallback !== null) {
-            startRef = fallback.startRef;
-            baseRefName = fallback.baseRefName;
-            yield* setupTracker.update(threadId, (snapshot) => ({
-              ...snapshot,
-              baseRef: fallback.baseRefName,
-            }));
+              .hasCommit({
+                cwd: project.workspaceRoot,
+                // `git worktree add` reads `-` as the previous checkout.
+                refName: startRef === "-" ? "@{-1}" : startRef,
+              })
+              .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId))));
+          if (!recordedBaseResolves) {
+            const remoteName =
+              remote?.remoteName ??
+              (yield* git
+                .resolvePrimaryRemoteName(project.workspaceRoot)
+                .pipe(Effect.orElseSucceed(() => null)));
+            const fallback = yield* worktreeFallbackBase(project.workspaceRoot, remoteName).pipe(
+              Effect.orElseSucceed(() => null),
+            );
+            if (fallback !== null) {
+              startRef = fallback.startRef;
+              baseRefName = fallback.baseRefName;
+              yield* setupTracker.update(threadId, (snapshot) => ({
+                ...snapshot,
+                baseRef: fallback.baseRefName,
+              }));
+            }
           }
         }
         if (branch !== null && (generatedTemporaryBranch || isTemporaryWorktreeBranch(branch))) {
@@ -1181,81 +1280,92 @@ const make = Effect.gen(function* () {
         }
         yield* setupTracker.stageStatus(threadId, "checkout", "running");
         let submoduleProgressReportedAt = Number.NEGATIVE_INFINITY;
-        const worktree = yield* git
-          .createWorktree(
-            {
-              cwd: project.workspaceRoot,
-              refName: startRef,
-              newRefName: branch!,
-              baseRefName,
-              path: null,
+        const buildWorktreeOptions = (
+          candidateBranch: string,
+        ): Parameters<typeof git.createWorktree>[1] => ({
+          retainOnUnclaimedFailure: runId !== null && input.worktreeBindingProjectId === project.id,
+          progress: {
+            onWorktreeClaimed: (claimedPath) =>
+              Effect.sync(() => {
+                createdWorktreePath = claimedPath;
+                createdBranch = candidateBranch;
+              }),
+            onCheckoutProgress: (progress) =>
+              setupTracker.stage(threadId, "checkout", { percent: progress.percent }),
+            onSubmodulesStarted: () =>
+              setupTracker
+                .stageStatus(threadId, "checkout", "done")
+                .pipe(Effect.andThen(setupTracker.stageStatus(threadId, "submodules", "running"))),
+            onSubmodulesDisabled: ({ source }) =>
+              setupTracker.stageStatus(threadId, "submodules", "skipped", `disabled in ${source}`),
+            onSubmoduleLine: (line) => {
+              // Paths may contain quotes; git closes the path with "': ".
+              const submodulePath = /^\s*Submodule path '(.+)': /.exec(line)?.[1];
+              if (submodulePath !== undefined) {
+                return setupTracker.stage(threadId, "submodules", { detail: submodulePath });
+              }
+              if (parseGitCloneProgressLine(line) === null) return Effect.void;
+              // Git redraws on every percent; hold the websocket to one update a second.
+              return Effect.flatMap(Clock.currentTimeMillis, (now) => {
+                if (now - submoduleProgressReportedAt < 1000) return Effect.void;
+                submoduleProgressReportedAt = now;
+                return setupTracker.stage(threadId, "submodules", {
+                  detail: line.trim().replace(/\s+/g, " "),
+                });
+              });
             },
-            {
-              retainOnUnclaimedFailure:
-                runId !== null && input.worktreeBindingProjectId === project.id,
-              progress: {
-                onWorktreeClaimed: (path) =>
-                  Effect.sync(() => {
-                    createdWorktreePath = path;
-                    createdBranch = branch;
-                  }),
-                onCheckoutProgress: (progress) =>
-                  setupTracker.stage(threadId, "checkout", { percent: progress.percent }),
-                onSubmodulesStarted: () =>
-                  setupTracker
-                    .stageStatus(threadId, "checkout", "done")
-                    .pipe(
-                      Effect.andThen(setupTracker.stageStatus(threadId, "submodules", "running")),
-                    ),
-                onSubmodulesDisabled: ({ source }) =>
-                  setupTracker.stageStatus(
-                    threadId,
-                    "submodules",
-                    "skipped",
-                    `disabled in ${source}`,
-                  ),
-                onSubmoduleLine: (line) => {
-                  // Paths may contain quotes; git closes the path with "': ".
-                  const submodulePath = /^\s*Submodule path '(.+)': /.exec(line)?.[1];
-                  if (submodulePath !== undefined) {
-                    return setupTracker.stage(threadId, "submodules", { detail: submodulePath });
-                  }
-                  if (parseGitCloneProgressLine(line) === null) return Effect.void;
-                  // Git redraws on every percent; hold the websocket to one update a second.
-                  return Effect.flatMap(Clock.currentTimeMillis, (now) => {
-                    if (now - submoduleProgressReportedAt < 1000) return Effect.void;
-                    submoduleProgressReportedAt = now;
-                    return setupTracker.stage(threadId, "submodules", {
-                      detail: line.trim().replace(/\s+/g, " "),
-                    });
-                  });
+            onSubmodulesFinished: ({ ok, detail }) =>
+              setupTracker.stageStatus(
+                threadId,
+                "submodules",
+                ok ? "done" : "warning",
+                ok ? undefined : (detail ?? "submodule checkout failed"),
+              ),
+          },
+        });
+        const worktree = yield* (
+          delegatedBranchBase !== undefined
+            ? createDelegatedWorktreeWithRetry(
+                {
+                  createWorktree: git.createWorktree,
+                  hasCommit: git.hasCommit,
+                  execute: worktrees.execute,
                 },
-                onSubmodulesFinished: ({ ok, detail }) =>
-                  setupTracker.stageStatus(
-                    threadId,
-                    "submodules",
-                    ok ? "done" : "warning",
-                    ok ? undefined : (detail ?? "submodule checkout failed"),
-                  ),
-              },
-            },
-          )
-          .pipe(
-            Effect.catchIf(
-              (error) => error.reason === "ref_not_found",
-              (cause) =>
-                Effect.fail(
-                  new ThreadLaunchBaseRefError({
-                    projectId: project.id,
-                    projectTitle: project.title,
-                    workspaceRoot: project.workspaceRoot,
-                    baseRef: requestedBaseRef,
-                    cause,
-                  }),
-                ),
-            ),
-            Effect.mapError(mapError(input, "provision-worktree", threadId)),
-          );
+                {
+                  cwd: project.workspaceRoot,
+                  startRef,
+                  baseRefName,
+                  baseBranch: delegatedBranchBase,
+                  path: null,
+                  createOptions: buildWorktreeOptions,
+                },
+              ).pipe(Effect.map((created) => created.worktree))
+            : git.createWorktree(
+                {
+                  cwd: project.workspaceRoot,
+                  refName: startRef,
+                  newRefName: branch!,
+                  baseRefName,
+                  path: null,
+                },
+                buildWorktreeOptions(branch!),
+              )
+        ).pipe(
+          Effect.catchIf(
+            (error) => error._tag === "GitCommandError" && error.reason === "ref_not_found",
+            (cause) =>
+              Effect.fail(
+                new ThreadLaunchBaseRefError({
+                  projectId: project.id,
+                  projectTitle: project.title,
+                  workspaceRoot: project.workspaceRoot,
+                  baseRef: requestedBaseRef,
+                  cause,
+                }),
+              ),
+          ),
+          Effect.mapError(mapError(input, "provision-worktree", threadId)),
+        );
         worktreePath = worktree.worktree.path;
         branch = worktree.worktree.refName;
         createdWorktreePath = worktreePath;
@@ -2317,6 +2427,60 @@ const make = Effect.gen(function* () {
             },
           }
         : null;
+    const isDelegatedWorktreeLaunch =
+      reuse === null &&
+      workspacePreparation.type === "worktree" &&
+      thread.lineage.relationshipToParent === "subagent";
+    let delegatedBranchBase: string | undefined;
+    if (isDelegatedWorktreeLaunch) {
+      if (workspacePreparation.branch === undefined) {
+        const parentId = thread.lineage.parentThreadId;
+        const parentTask =
+          parentId !== null && thread.forkedFrom?.type === "node"
+            ? (yield* threads.getThreadRecords(parentId, ["subagents"], {
+                subagentIds: [thread.forkedFrom.nodeId],
+              })).subagents[0]
+            : undefined;
+        const slugInput = extractDelegatedTaskTextForSlug({
+          title: parentTask === undefined ? thread.title : undefined,
+          task: parentTask?.prompt ?? message?.text,
+        });
+        let task = slugInput.task;
+        // Resume registrations can inherit handoff IDs even when no handoff was injected.
+        if (
+          parentTask?.childThreadId === thread.id &&
+          parentTask.title === null &&
+          parentTask.resumedFromTaskId === undefined &&
+          task !== undefined &&
+          (slugInput.handoffCandidate !== undefined || task.startsWith("<handoff_context ")) &&
+          Option.isSome(configOption)
+        ) {
+          const teamId = yield* resolveTeamThreadIdFromLookup(
+            parentTask.threadId,
+            threads.getThreadShell,
+            { strict: true },
+          );
+          if (teamId !== null) {
+            const context = yield* teamScratchpadScope(teamId).pipe(
+              Effect.flatMap((scope) => readTeamDelegatedTaskContext(scope, parentTask.id)),
+              Effect.provideService(ServerConfig.ServerConfig, configOption.value),
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(Path.Path, path),
+            );
+            const source = context?.handoffTaskIds?.[0];
+            if (context?.childThreadId === thread.id && !context.resumedFromTaskId && source) {
+              task = stripRecordedDelegatedHandoff(task, source, slugInput.handoffCandidate);
+            }
+          }
+        }
+        delegatedBranchBase = buildDelegatedWorktreeBranchName({
+          task,
+          title: parentTask?.title ?? slugInput.title,
+        });
+      } else if (isDelegatedWorktreeBranchRef(workspacePreparation.branch)) {
+        delegatedBranchBase = guardDelegatedWorktreeBranchRef(workspacePreparation.branch);
+      }
+    }
     return yield* schedulePreparation(
       {
         commandId: input.commandId,
@@ -2340,6 +2504,8 @@ const make = Effect.gen(function* () {
               },
             }
           : {}),
+        ...(delegatedBranchBase === undefined ? {} : { delegatedBranchBase }),
+        ...(isDelegatedWorktreeLaunch ? { requireRecordedBaseCommit: true } : {}),
         ...(message === undefined
           ? {}
           : {

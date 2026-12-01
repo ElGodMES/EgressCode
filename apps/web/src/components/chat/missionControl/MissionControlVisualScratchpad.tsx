@@ -13,10 +13,12 @@ import type {
   AssetResource,
   EnvironmentId,
   OrchestrationV2ThreadScratchpad,
+  ProjectId,
   ScratchpadScope,
   ThreadId,
   TimestampFormat,
 } from "@egresscode/contracts";
+import { Link } from "@tanstack/react-router";
 import { useGT } from "gt-react";
 import {
   AlertTriangleIcon,
@@ -31,8 +33,12 @@ import {
 import { useState } from "react";
 
 import { cn } from "~/lib/utils";
+import { useThreadShell } from "~/state/entities";
 import { formatDayAwareTimestamp } from "~/timestampFormat";
 import ChatMarkdown from "../../ChatMarkdown";
+import { resolveMemoryProjectScope } from "../../CommandPalette.logic";
+import { validateMemoryLedgerSearch } from "../../settings/simMemory/simMemoryLedger.logic";
+import { useSettingsProjectGroups } from "../../settings/useSettingsProjectGroups";
 import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
 import { Input } from "../../ui/input";
@@ -340,6 +346,29 @@ function ScratchpadEntryCard({
   );
 }
 
+function ScratchpadMemoryLink({
+  environmentId,
+  projectId,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId;
+}) {
+  const gt = useGT();
+  const groups = useSettingsProjectGroups();
+  const scope = resolveMemoryProjectScope(groups, environmentId, projectId);
+  if (scope === null) return null;
+
+  return (
+    <Button
+      size="micro"
+      variant="ghost-muted"
+      render={<Link to="/settings/memory" search={validateMemoryLedgerSearch({ ...scope })} />}
+    >
+      {gt("Open Memory")}
+    </Button>
+  );
+}
+
 export function MissionControlVisualScratchpad({
   environmentId,
   threadId,
@@ -353,6 +382,7 @@ export function MissionControlVisualScratchpad({
   onShowLatest,
 }: MissionControlVisualScratchpadProps) {
   const gt = useGT();
+  const thread = useThreadShell(scopeThreadRef(environmentId, threadId));
   const [notesExpanded, setNotesExpanded] = useState(defaultExpanded);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedAuthor, setSelectedAuthor] = useState<string | null>(null);
@@ -469,6 +499,9 @@ export function MissionControlVisualScratchpad({
 
       {notesExpanded ? (
         <div className="min-w-0 max-w-full space-y-1.5">
+          {thread?.projectId === undefined ? null : (
+            <ScratchpadMemoryLink environmentId={environmentId} projectId={thread.projectId} />
+          )}
           {entries.length > 0 ? (
             <div className="min-w-0 max-w-full space-y-1.5">
               <div className="flex min-w-0 max-w-full items-center gap-1">

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vite-plus/test";
+import { beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import {
   EnvironmentId,
   makeProviderSettingsSchema,
@@ -7,6 +7,7 @@ import {
 import { UNKNOWN_SOURCE_CONTROL_CLIENT } from "@egresscode/client-runtime/source-control-clients";
 import * as Schema from "effect/Schema";
 import { decodeMsg } from "gt-react";
+import { createHashHistory } from "@tanstack/react-router";
 
 import {
   filterAvailableSettingsSearchItems,
@@ -86,6 +87,13 @@ describe("searchSettings", () => {
     expect(searchSettings("scheduled tasks")[0]).toMatchObject({
       id: "scheduled-tasks",
       to: "/settings/scheduled-tasks",
+    });
+  });
+
+  it.each(["memory", "sim", "lessons"])("finds SIM memory for %s", (query) => {
+    expect(searchSettings(query)[0]).toMatchObject({
+      id: "sim-memory",
+      to: "/settings/memory",
     });
   });
 
@@ -405,6 +413,72 @@ describe("MCP server search items", () => {
       scope: "environment-defaults",
       environmentOnly: true,
     });
+  });
+});
+
+describe("Memory settings route", () => {
+  let getRouter: typeof import("../../router").getRouter;
+
+  beforeAll(async () => {
+    ({ getRouter } = await import("../../router"));
+  });
+
+  it("canonicalizes a legacy record link without losing the desktop hash anchor on reload", async () => {
+    const { configuredHostedAppUrl } = await import("../../hostedPairing");
+    const url = new URL(
+      "/index.html#/settings/memory?environmentId=remote&recordId=lesson-1#sim-memory",
+      configuredHostedAppUrl(),
+    );
+    const browser = {
+      location: url,
+      history: {
+        state: {},
+        replaceState(state: object, _title: string, href?: string) {
+          browser.history.state = state;
+          if (href !== undefined) url.href = new URL(href, url).href;
+        },
+        pushState: vi.fn(),
+      },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    const history = createHashHistory({ window: browser });
+    vi.stubGlobal("window", browser);
+    try {
+      const router = getRouter(history);
+      await router.load();
+      const canonical = router.state.redirect?.options.href;
+      expect(canonical).toBeDefined();
+      const destination = new URL(canonical!, url);
+      expect(destination.pathname).toBe("/settings/memory");
+      expect(Object.fromEntries(destination.searchParams)).toEqual({
+        recordEnvironmentId: "remote",
+        recordId: "lesson-1",
+      });
+      expect(destination.hash).toBe("#sim-memory");
+
+      await router.navigate({ href: canonical!, replace: true });
+      history.flush();
+      expect(url.hash).toBe(`#${destination.pathname}${destination.search}${destination.hash}`);
+
+      const reloadedHistory = createHashHistory({ window: browser });
+      try {
+        const reloaded = getRouter(reloadedHistory);
+        await reloaded.load();
+        expect(reloaded.state.redirect).toBeUndefined();
+        expect(reloaded.state.location.pathname).toBe("/settings/memory");
+        expect(reloaded.state.location.hash).toBe("sim-memory");
+        expect(reloaded.state.matches.at(-1)?.search).toEqual({
+          recordEnvironmentId: "remote",
+          recordId: "lesson-1",
+        });
+      } finally {
+        reloadedHistory.destroy();
+      }
+    } finally {
+      history.destroy();
+      vi.unstubAllGlobals();
+    }
   });
 });
 

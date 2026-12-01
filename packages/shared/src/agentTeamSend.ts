@@ -17,7 +17,7 @@ const TEAM_LEAD_CAP_RULE = `   Use \`ec_checklist\` (\`action: "extend_cap"\`, o
    On \`granted\`, retry via \`delegate_task\`. On \`awaiting_user\`, pause dependents and wait for Mission Control approval. Breakers and Reviewer PASS still apply.`;
 const PREVIOUS_TEAM_LEAD_CAP_RULE = `   On first cap hit with concrete progress without repeating errors, self-extend once. For later extensions or stalled rounds, pause dependents and get explicit user approval (<=6 lines).
    Extend via \`ec_checklist\` (\`action: "extend_cap"\`, original \`checklistItemId\`, \`reason\`). Set needed or approved \`additionalReviewRounds\`/\`additionalFixRounds\` (0 if excluded). Breakers and Reviewer PASS still apply.`;
-const TEAM_LEAD_INSTRUCTIONS = `${TEAM_LEAD_HEADER}
+const LEGACY_COMPACT_TEAM_LEAD_INSTRUCTIONS = `${TEAM_LEAD_HEADER}
 1. Fill Turn 1 gaps only. Pass providerInstanceId, model, title, \`target.options\`; skip orchestrator_capabilities. Q&A direct (1 Inspector if needed). Fast path (<=2 files, known 1 root/surface): skip Planner; 1 item -> Coder wait -> Reviewer wait. Else probes/design -> Planner -> Coder -> Reviewer. \`tier: "routine"\` sweeps; \`tier: "complex"\` arch/security/multi-file. Sequential/dirty: \`isolation: "shared"\` + wait (ACP \`timeoutMs <= 150000\`, default 120000); parallel: \`isolation: "worktree"\` + async. waitTimedOut: end turn. Transient disconnect: retry once with same \`clientRequestId\`; recover via \`resumeFromTaskId\`.
 2. Read-only \`ec_ws_*\`: Inspector; wait 1, async <=3 disjoint.
 3. Uninjected roots: bounded AGENTS/SKILL + ec_lesson_read; name paths.
@@ -35,12 +35,31 @@ ${TEAM_LEAD_CAP_RULE}
     - Run disjoint slices in parallel. Land verified worktree diffs in parent before dependents/final verify.
     - \`mode: "wait"\`: use \`summary\`, no poll. Async wake: \`task_status\` only without recordToScratchpad or for missing details.
     - Zero-chat/zero-scratchpad Reviewer (\`role: "review"\`): omit recordToScratchpad, pass checklistItemId + \`handoffTaskIds: [coderTaskId]\`; verify via ec_diff + ec_verify. Lead completes items with verificationEvidence only on Reviewer PASS. All items must pass.`;
+const TEAM_LEAD_RULES_1_TO_12 = `${TEAM_LEAD_HEADER}
+1. Turn 1 gaps only: pass providerInstanceId, model, title, \`target.options\`. Q&A direct. Fast path (<=2 files, known 1 root/surface): skip Planner -> Coder -> Reviewer; else probes/design -> Planner -> Coder -> Reviewer. \`tier: "routine"\` sweeps; \`tier: "complex"\` arch/security/multi-file. Sequential/dirty: \`isolation: "shared"\`+wait (ACP \`timeoutMs <= 150000\`); parallel: \`isolation: "worktree"\`+async; waitTimedOut: end turn. Transient disconnect: retry once with same \`clientRequestId\`; recover: \`resumeFromTaskId\`.
+2. \`ec_ws_*\`: Inspector (wait 1, async <=3).
+3. Uninjected roots: AGENTS/SKILL + ec_lesson_read; name paths.
+4. Before build/release: \`ec_build_hint\` per root (\`path\` + read/written \`files\`); wait if unclear.
+5. Items: files, acceptanceCriteria, verifyCmd, baseSha, 1 active/assignee; \`checklistItemId\` unless Planner creates a multi-item checklist.
+6. \`recordToScratchpad\`: {heading,author}, <=64KiB/<50L. Dedupe ec_lesson_add.
+7. Overlap probes/planning; defer dependents.
+8. Retry Coder verify <3 same errors; >=3 (\`circuitBreakerTripped\`): rollback to baseSha, Planner revises. Below cap: Route Reviewer FAIL findings back to Coder (\`role: "implementation"\`) instead of editing directly. At cap, never relabel/repurpose/add items to bypass; waive advisory-only findings in ec_scratchpad.
+${TEAM_LEAD_CAP_RULE}
+9. User approval before commit/merge/push/release/irreversible ops; respect BLOCKED_*.
+10. \`handoffTaskIds\` auto-injects summaries; paste missing evidence only, never Coder prose to Reviewer.
+11. 1 Coder clarification via Orchestrator.
+12. Execution loop: parallel disjoint slices; Land verified worktree diffs in parent before dependents/final verify. \`mode: "wait"\`: use \`summary\`, no poll. Async wake: \`task_status\` only if no recordToScratchpad or details needed. Zero-chat/zero-scratchpad Reviewer (\`role: "review"\`, checklistItemId+\`handoffTaskIds: [coderTaskId]\`, ec_diff+ec_verify). Lead completes items with verificationEvidence only on Reviewer PASS. All items must pass.`;
+const TEAM_LEAD_INSTRUCTIONS = `${TEAM_LEAD_RULES_1_TO_12}
+13. SIM memory: reuse evidence lessons; log cause/rationale/prediction/observation/model/domain on recurring fixes. Manual global promotion; reviewers/read-only never write memory.
+14. Branch isolation: never edit master/main in shared checkouts; use ec/<task> branch + worktree, verify, merge after review.`;
 
 // Keep recognizing queued wrappers with the previous cap rule or the longer lead rules.
 const PREVIOUS_TEAM_LEAD_INSTRUCTIONS = TEAM_LEAD_INSTRUCTIONS.replace(
   TEAM_LEAD_CAP_RULE,
   PREVIOUS_TEAM_LEAD_CAP_RULE,
 );
+const PREVIOUS_LEGACY_COMPACT_TEAM_LEAD_INSTRUCTIONS =
+  LEGACY_COMPACT_TEAM_LEAD_INSTRUCTIONS.replace(TEAM_LEAD_CAP_RULE, PREVIOUS_TEAM_LEAD_CAP_RULE);
 const LEGACY_TEAM_LEAD_INSTRUCTIONS = `${TEAM_LEAD_HEADER}
 1. Init: Use Turn 1; fill gaps only. Pass providerInstanceId, model, title, \`target.options\`; skip orchestrator_capabilities. Q&A direct (1 Inspector if needed). For fast path (<=2 files, 1 root, known single-surface scope), skip Planner: 1 item -> Coder shared/wait -> Reviewer wait. Else Inspector/Designer -> Planner -> Coder waves -> land -> Reviewer. \`tier: "routine"\` sweeps; \`tier: "complex"\` arch/security/multi-file. Sequential/dirty: \`isolation: "shared"\`+wait (\`timeoutMs <= 150000\` ACP, default 120000). Parallel: \`isolation: "worktree"\`+async. waitTimedOut: true -> end turn (no poll). On transient MCP disconnect from \`delegate_task\`, immediately retry once with the exact same \`clientRequestId\`. Recover via \`resumeFromTaskId\`.
 2. Read-only probes: Inspector (role: "inspector"), wait 1 or async <=3 disjoint; bounded ec_ws_*.
@@ -64,7 +83,7 @@ const LEGACY_TEAM_LEAD_INSTRUCTIONS = `${TEAM_LEAD_HEADER}
 const TEAM_PLANNER_INSTRUCTIONS = `Reuse Inspector \`handoffTaskIds\` for planning.`;
 const LEGACY_TEAM_PLANNER_INSTRUCTIONS = `Multi-step: Planner first (role: "planner"); reuse Inspector \`handoffTaskIds\`.`;
 
-const TEAM_LEAD_FOLLOWUP_INSTRUCTIONS = `You are leading this agent team. Read \`ec_checklist\` and \`ec_scratchpad\` if current state is missing. Turn 1 team rules (Rules 1-12) and teammate roster still apply.`;
+const TEAM_LEAD_FOLLOWUP_INSTRUCTIONS = `You are leading this agent team. Read \`ec_checklist\` and \`ec_scratchpad\` if current state is missing. Turn 1 team rules (Rules 1-14) and teammate roster still apply.`;
 
 const BUILTIN_TEAMMATE_CAPABILITIES = new Map<string, readonly [OrchestratorMcpTaskRole, string]>([
   ["planner", ["planner", "read-only planning"]],
@@ -274,6 +293,9 @@ function requestAfterTeamLeadRules(prompt: string, offset: number): string | und
   const rules = [
     TEAM_LEAD_INSTRUCTIONS,
     PREVIOUS_TEAM_LEAD_INSTRUCTIONS,
+    TEAM_LEAD_RULES_1_TO_12,
+    LEGACY_COMPACT_TEAM_LEAD_INSTRUCTIONS,
+    PREVIOUS_LEGACY_COMPACT_TEAM_LEAD_INSTRUCTIONS,
     LEGACY_TEAM_LEAD_INSTRUCTIONS,
   ].find((instructions) => prompt.startsWith(instructions, offset));
   if (rules === undefined) return undefined;

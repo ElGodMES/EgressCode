@@ -1,4 +1,6 @@
 import {
+  BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS,
+  SIM_MEMORY_AGENT_INSTRUCTIONS,
   type AgentRole,
   type DelegatedAssignmentRole,
   type OrchestrationV2Subagent,
@@ -390,15 +392,19 @@ export function resolveInteractionMode(
   return Effect.succeed(candidate);
 }
 
-export const STANDING_CHILD_PREAMBLE = `Read AGENTS.md and ec_lesson_read for the task root, or the thread workspace if none is named. Read only a matching SKILL.md body when needed. Follow the assigned role and file scope. Do not edit files, start builds, or mutate team state unless the role permits it.`;
+export const STANDING_CHILD_PREAMBLE = `${SIM_MEMORY_AGENT_INSTRUCTIONS} ${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS} Read AGENTS.md and ec_lesson_read for the task root, or the thread workspace if none is named. Read only a matching SKILL.md body when needed. Follow the assigned role and file scope. Do not edit files, start builds, or mutate team state unless the role permits it.`;
 
-export const PREINJECTED_STANDING_CHILD_PREAMBLE = `Use the pre-injected workspace context. Read more only for a truncated section, a needed matching SKILL.md body, or a different root. Follow the assigned role and file scope. Do not edit files, start builds, or mutate team state unless the role permits it.`;
+export const PREINJECTED_STANDING_CHILD_PREAMBLE = `${SIM_MEMORY_AGENT_INSTRUCTIONS} ${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS} Use the pre-injected workspace context. Read more only for a truncated section, a needed matching SKILL.md body, or a different root. Follow the assigned role and file scope. Do not edit files, start builds, or mutate team state unless the role permits it.`;
+
+export const READ_ONLY_STANDING_CHILD_PREAMBLE = `${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS} SIM memory is read-only for this role: use lessons when evidence supports them, but do not write, revise, or promote memory. Read AGENTS.md and ec_lesson_read for the task root, or the thread workspace if none is named. Read only a matching SKILL.md body when needed. Follow the assigned role and file scope. Do not edit files or start builds.`;
+
+export const READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE = `${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS} SIM memory is read-only for this role: use lessons when evidence supports them, but do not write, revise, or promote memory. Use the pre-injected workspace context. Read more only for a truncated section, a needed matching SKILL.md body, or a different root. Follow the assigned role and file scope. Do not edit files or start builds.`;
 
 export const DEFAULT_MAX_ACTIVE_LEAF_INSPECTORS_PER_THREAD = 3;
 
-const INSPECTOR_STANDING_PREAMBLE = `Call ec_lesson_read for the root named in the task, or the thread workspace when none is named, and read that root's AGENTS.md for context only; you may also call ec_scratchpad or ec_checklist with action: "read" only for shared context. Do not call ec_lesson_add, ec_build_hint, ec_scratchpad (append/write/clear), or ec_checklist (add_item/update_item/remove_item/set/add/update/clear). Do not edit files or start builds.`;
+const INSPECTOR_STANDING_PREAMBLE = `${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS} SIM memory is read-only for this role: use lessons but do not write, revise, or promote memory. Call ec_lesson_read for the root named in the task, or the thread workspace when none is named, and read that root's AGENTS.md for context only; you may also call ec_scratchpad or ec_checklist with action: "read" only for shared context. Do not call ec_lesson_add, ec_build_hint, ec_scratchpad (append/write/clear), or ec_checklist (add_item/update_item/remove_item/set/add/update/clear). Do not edit files or start builds.`;
 
-const INSPECTOR_PREINJECTED_STANDING_PREAMBLE = `You may call ec_scratchpad or ec_checklist with action: "read" only for shared context. Do not call ec_lesson_add, ec_build_hint, ec_scratchpad (append/write/clear), or ec_checklist (add_item/update_item/remove_item/set/add/update/clear). Do not edit files or start builds.`;
+const INSPECTOR_PREINJECTED_STANDING_PREAMBLE = `${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS} SIM memory is read-only for this role: use lessons but do not write, revise, or promote memory. You may call ec_scratchpad or ec_checklist with action: "read" only for shared context. Do not call ec_lesson_add, ec_build_hint, ec_scratchpad (append/write/clear), or ec_checklist (add_item/update_item/remove_item/set/add/update/clear). Do not edit files or start builds.`;
 
 const LEAF_INSPECTOR_TOOL_GUARDRAIL = `You are a leaf Inspector delegate (read-only); your MCP tool list is trimmed to your core read surface: ec_ws_map, ec_ws_search, ec_ws_symbols, ec_ws_read, ec_ws_recent, ec_lesson_read, ec_lesson_search, ec_scratchpad (action: "read" only), and ec_checklist (action: "read" only). Never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_*). PR, issue, CI, preview, theme, and workbench MCP tools are omitted. Never call delegate_task, thread/task control, or write tools. Server read cap: soft wrap-up warning at 18 calls / 2,000 lines; hard block past 25 calls / 3,000 lines. Do not delegate further.`;
 
@@ -710,6 +716,7 @@ export function reconcilePreinjectedStandingPreamble(
   if (options.hasPreinjectedContext) {
     return withHostGuidance
       .replaceAll(STANDING_CHILD_PREAMBLE, PREINJECTED_STANDING_CHILD_PREAMBLE)
+      .replaceAll(READ_ONLY_STANDING_CHILD_PREAMBLE, READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE)
       .replaceAll(INSPECTOR_STANDING_PREAMBLE, INSPECTOR_PREINJECTED_STANDING_PREAMBLE);
   }
   let next = withHostGuidance;
@@ -722,7 +729,21 @@ export function reconcilePreinjectedStandingPreamble(
   }
   return next
     .replaceAll(PREINJECTED_STANDING_CHILD_PREAMBLE, STANDING_CHILD_PREAMBLE)
+    .replaceAll(READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE, READ_ONLY_STANDING_CHILD_PREAMBLE)
     .replaceAll(INSPECTOR_PREINJECTED_STANDING_PREAMBLE, INSPECTOR_STANDING_PREAMBLE);
+}
+
+export function usesReadOnlyStandingPreamble(
+  role: string | null | undefined,
+  prompt?: string | null | undefined,
+  title?: string | null | undefined,
+): boolean {
+  const normalized = role?.trim().toLowerCase();
+  return (
+    isReadOnlyDelegatedRole(role, prompt, title) ||
+    normalized === "design" ||
+    normalized === "designer"
+  );
 }
 
 const READ_ONLY_DELEGATED_ROLES = new Set(["inspector", "planner", "review", "research"]);
@@ -907,8 +928,8 @@ function plannerTaskPrompt(task: string, options?: DelegatedTaskPromptOptions): 
   const preinjected = hasActualPreinjectedWorkspaceContext(task, options);
   const configuredBrief = formatConfiguredRoleBrief(task, options);
   const body = preinjected
-    ? `${PLANNER_TOOL_MAP}\n\n${preinjectedPromptHead(options)}${task}\n\n${PREINJECTED_STANDING_CHILD_PREAMBLE}${configuredBrief}`
-    : `${STANDING_CHILD_PREAMBLE}${configuredBrief}\n\n${PLANNER_TOOL_MAP}${formatDelegatedPromptContext(options)}\n\n${task}`;
+    ? `${PLANNER_TOOL_MAP}\n\n${preinjectedPromptHead(options)}${task}\n\n${READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE}${configuredBrief}`
+    : `${READ_ONLY_STANDING_CHILD_PREAMBLE}${configuredBrief}\n\n${PLANNER_TOOL_MAP}${formatDelegatedPromptContext(options)}\n\n${task}`;
   return `${PLANNER_PROMPT_MARKER}
 
 Act as the planner sub-agent for this task.
@@ -983,11 +1004,18 @@ export function localTaskLaunch(
     (explicitRole === undefined || explicitRole === "general") &&
     effectiveSpecialist === undefined
   ) {
+    const genericReadOnly = usesReadOnlyStandingPreamble(explicitRole, input.task, input.title);
+    const genericStandingPreamble = genericReadOnly
+      ? READ_ONLY_STANDING_CHILD_PREAMBLE
+      : STANDING_CHILD_PREAMBLE;
+    const genericPreinjectedPreamble = genericReadOnly
+      ? READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE
+      : PREINJECTED_STANDING_CHILD_PREAMBLE;
     return {
       assignedRole: "general",
       childMessage: preinjected
-        ? `${preinjectedPromptHead(options)}${input.task}\n\n${PREINJECTED_STANDING_CHILD_PREAMBLE}${configuredBrief}`
-        : `${STANDING_CHILD_PREAMBLE}${configuredBrief}${formatDelegatedPromptContext(options)}\n\n${input.task}`,
+        ? `${preinjectedPromptHead(options)}${input.task}\n\n${genericPreinjectedPreamble}${configuredBrief}`
+        : `${genericStandingPreamble}${configuredBrief}${formatDelegatedPromptContext(options)}\n\n${input.task}`,
     };
   }
   const roleLabel =
@@ -1020,15 +1048,23 @@ export function localTaskLaunch(
     : "";
   const toolMap = roleToolMap(effectiveSpecialist ?? roleLabel);
   const toolMapSection = toolMap === undefined ? "" : `\n\n${toolMap}`;
+  const isReadOnlyRolePrompt =
+    isReadOnlySpecialist || usesReadOnlyStandingPreamble(promptRole, input.task, input.title);
+  const standingPreamble = isReadOnlyRolePrompt
+    ? READ_ONLY_STANDING_CHILD_PREAMBLE
+    : STANDING_CHILD_PREAMBLE;
+  const preinjectedPreamble = isReadOnlyRolePrompt
+    ? READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE
+    : PREINJECTED_STANDING_CHILD_PREAMBLE;
   if (!preinjected) {
     return {
       assignedRole,
-      childMessage: `Act as the ${promptRole} sub-agent for this task.\n\n${roleBriefSection}${candidateGuidanceSection}${readOnlyGuardrailSection}${STANDING_CHILD_PREAMBLE}${configuredBrief}${toolMapSection}${formatDelegatedPromptContext(options)}\n\n${input.task}`,
+      childMessage: `Act as the ${promptRole} sub-agent for this task.\n\n${roleBriefSection}${candidateGuidanceSection}${readOnlyGuardrailSection}${standingPreamble}${configuredBrief}${toolMapSection}${formatDelegatedPromptContext(options)}\n\n${input.task}`,
     };
   }
   const head = preinjectedPromptHead(options);
   return {
     assignedRole,
-    childMessage: `Act as the ${promptRole} sub-agent for this task.\n\n${roleBriefSection}${candidateGuidanceSection}${readOnlyGuardrailSection}${toolMapSection === "" ? "" : `${toolMap}\n\n`}${head}${input.task}\n\n${PREINJECTED_STANDING_CHILD_PREAMBLE}${configuredBrief}`,
+    childMessage: `Act as the ${promptRole} sub-agent for this task.\n\n${roleBriefSection}${candidateGuidanceSection}${readOnlyGuardrailSection}${toolMapSection === "" ? "" : `${toolMap}\n\n`}${head}${input.task}\n\n${preinjectedPreamble}${configuredBrief}`,
   };
 }

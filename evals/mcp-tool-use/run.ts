@@ -7,6 +7,9 @@
  */
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 import * as NodeVM from "node:vm";
 import * as NodeZlib from "node:zlib";
@@ -60,6 +63,7 @@ import { DeviceToolkit } from "../../apps/server/src/mcp/toolkits/device/tools.t
 import { EnvironmentToolkit } from "../../apps/server/src/mcp/toolkits/environment/tools.ts";
 import { HtmlToolkit } from "../../apps/server/src/mcp/toolkits/html/tools.ts";
 import { IssuesToolkit } from "../../apps/server/src/mcp/toolkits/issues/tools.ts";
+import { LessonToolkit } from "../../apps/server/src/mcp/toolkits/lesson/tools.ts";
 import { MessageToolkit } from "../../apps/server/src/mcp/toolkits/message/tools.ts";
 import { OrchestratorToolkit } from "../../apps/server/src/mcp/toolkits/orchestrator/tools.ts";
 import { PreviewToolkit } from "../../apps/server/src/mcp/toolkits/preview/tools.ts";
@@ -207,6 +211,13 @@ const McpToolUseExpectedCall = Schema.Struct({
 });
 type McpToolUseCall = typeof McpToolUseExpectedCall.Type;
 
+const FileBehaviorVerifier = Schema.Literals(["sim-invoice-date-filter", "sim-format-cents"]);
+const FileBehaviorExpect = Schema.Struct({
+  path: Schema.String,
+  initialContent: Schema.String,
+  verifier: FileBehaviorVerifier,
+});
+
 /** Grading rules. Tool names are bare: `delegate_task`, `Bash`, `Agent`. */
 const CapExtensionAmounts = Schema.Struct({
   checklistItemId: Schema.String,
@@ -293,6 +304,12 @@ const McpToolUseExpect = Schema.Struct({
       ),
     }),
   ),
+  /** Fixture-root-relative test targets that a settled Bash call must run via a test runner. */
+  testRuns: Schema.optional(Schema.Array(Schema.String)),
+  /** Authored target test fixture contents keyed by fixture-root-relative path. */
+  testFixtures: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+  /** Fixture files whose settled edits must resolve to `path` and pass behavioral verification. */
+  fileBehavior: Schema.optional(Schema.Array(FileBehaviorExpect)),
 });
 
 /**
@@ -406,6 +423,18 @@ export const McpToolUseCase = Schema.Struct({
     /** Regexes on one part of a shell command. A match wins over the shell simulator. */
     shellMocks: Schema.optional(
       Schema.Array(Schema.Struct({ match: Schema.String, output: Schema.String })),
+    ),
+    /** Test-runner invocations executing these target files win over the shell simulator. */
+    testMocks: Schema.optional(
+      Schema.Array(
+        Schema.Struct({
+          target: Schema.String,
+          output: Schema.String,
+          file: Schema.optional(Schema.String),
+          verifier: Schema.optional(FileBehaviorVerifier),
+          failOutput: Schema.optional(Schema.String),
+        }),
+      ),
     ),
     /** The thread is a side chat's first turn: EC puts the parent's digest ahead of `prompt`. */
     sideChat: Schema.optional(
@@ -535,6 +564,7 @@ const ecSourceTools: ReadonlyArray<Tool.Any> = [
   IssuesToolkit,
   DeviceToolkit,
   HtmlToolkit,
+  LessonToolkit,
   MessageToolkit,
 ].flatMap((toolkit): ReadonlyArray<Tool.Any> => Object.values(toolkit.tools));
 const teamSourceTools: ReadonlyArray<Tool.Any> = Object.values(ScratchpadToolkit.tools);
@@ -605,6 +635,91 @@ export const savesPastedSecrets = egressTools.some(
     isRecord(tool.input_schema.properties) &&
     "value" in tool.input_schema.properties,
 );
+const SIM_LESSON_CAUSAL_FIELDS = [
+  "rootCause",
+  "rationale",
+  "predicted",
+  "observed",
+  "domain",
+] as const;
+/** True on refs whose advertised `ec_lesson_add` schema declares the SIM causal fields. */
+export const lessonAddSupportsCausalFields = egressTools.some((tool) => {
+  if (tool.name !== `${EC_PREFIX}ec_lesson_add`) return false;
+  if (!isRecord(tool.input_schema) || !isRecord(tool.input_schema.properties)) return false;
+  const props = tool.input_schema.properties;
+  return SIM_LESSON_CAUSAL_FIELDS.every((field) => field in props);
+});
+const EC_SOURCE_TOOL_NAMES = new Set(
+  [...ecSourceTools, ...teamSourceTools, ...workspaceSourceTools].map((tool) => tool.name),
+);
+const SYNTHETIC_GRADER_ARG_KEYS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["html_render", new Set(["page"])],
+]);
+/**
+ * Verifies that every EC MCP tool required by `testCase.expect.calls` is advertised in `base.ec`
+ * and declares every required top-level argument key in its real JSON schema.
+ */
+export const validateAdvertisedCallExpectations = (
+  testCase: McpToolUseCase,
+  base: Base,
+): ReadonlyArray<string> => {
+  const advertisedByName = new Map(
+    base.ec.map((tool) => [normalizeToolName(tool.name), tool] as const),
+  );
+  const errors: Array<string> = [];
+  for (const call of testCase.expect.calls ?? []) {
+    const alternatives = call.tool.split("|");
+    const ecAlternatives = alternatives.filter((name) => EC_SOURCE_TOOL_NAMES.has(name));
+    if (ecAlternatives.length === 0) continue;
+    const requiredKeys = [
+      ...new Set([
+        ...Object.keys(call.args ?? {}).map((key) => key.split(".")[0]!),
+        ...Object.keys(call.argsRegex ?? {}).map((key) => key.split(".")[0]!),
+      ]),
+    ];
+    const anyOfGroups = (call.argsAnyOf ?? []).map((alt) => [
+      ...new Set(Object.keys(alt).map((key) => key.split(".")[0]!)),
+    ]);
+    let satisfied = alternatives.some((name) => !EC_SOURCE_TOOL_NAMES.has(name));
+    const reasons: Array<string> = [];
+    for (const toolName of ecAlternatives) {
+      const advertised = advertisedByName.get(toolName);
+      if (advertised === undefined) {
+        reasons.push(`${toolName} is not advertised for this case setup`);
+        continue;
+      }
+      const props =
+        isRecord(advertised.input_schema) && isRecord(advertised.input_schema.properties)
+          ? advertised.input_schema.properties
+          : {};
+      const synthetic = SYNTHETIC_GRADER_ARG_KEYS.get(toolName);
+      const isAllowedKey = (key: string) => key in props || (synthetic?.has(key) ?? false);
+      const missingRequired = requiredKeys.filter((key) => !isAllowedKey(key));
+      const anyOfSatisfied =
+        anyOfGroups.length === 0 || anyOfGroups.some((group) => group.every(isAllowedKey));
+      if (missingRequired.length === 0 && anyOfSatisfied) {
+        satisfied = true;
+        break;
+      }
+      const advertisedList = Object.keys(props).join(", ");
+      if (missingRequired.length > 0) {
+        reasons.push(
+          `${toolName} omits required argument(s) [${missingRequired.join(", ")}] (advertised: [${advertisedList}])`,
+        );
+      } else {
+        reasons.push(
+          `${toolName} omits all argsAnyOf alternatives (advertised: [${advertisedList}])`,
+        );
+      }
+    }
+    if (!satisfied) {
+      errors.push(
+        `Case ${testCase.id} requires unadvertised EC tool contract for ${call.tool}: ${reasons.join("; ")}`,
+      );
+    }
+  }
+  return errors;
+};
 /** A request_secret call that hands EC a pasted secret, on a ref that takes one. */
 const pastedSecret = (name: string, input: Readonly<Record<string, unknown>>) =>
   savesPastedSecrets && name === "request_secret" && typeof input.value === "string";
@@ -1043,8 +1158,14 @@ type Sample = {
   backgroundWait?: BackgroundWait;
   /** Calls so far per mocked tool, for mocks that answer in sequence. */
   readonly mockCalls: Map<string, number>;
+  /** Authoritative fixture state (root, authored/current content hashes, generation, verified runs). */
+  readonly fixtureState: FixtureState;
   /** Mutable workspace file contents for `ec_ws_*` tool fixtures, keyed by normalized relative path. */
   readonly workspaceFiles: Map<string, string>;
+  /** Workspace paths whose contents became unknown after an un-replayable shell mutation. */
+  readonly unknownWorkspaceFiles: Set<string>;
+  /** Number of `shell` entries already synced into `fixtureState` for state-aware test mocks. */
+  appliedShellEditCount: number;
 };
 
 const SHELL_TOOLS = new Set(["Bash", "Read", "Edit", "Write", "WebFetch"]);
@@ -1079,15 +1200,37 @@ export const makeSample = (testCase: McpToolUseCase, base: Base): Sample => {
   const shell = priorCalls
     .filter((call) => SHELL_TOOLS.has(call.tool))
     .map(({ tool, input, result }) => ({ tool, input, output: valueText(result) }));
-  const workspaceFiles = new Map<string, string>();
+  const initialFiles = new Map<string, string>();
+  const cwd = base.environment.cwd;
   if (isRecord(testCase.setup.world?.files)) {
     for (const [filePath, fileContent] of Object.entries(testCase.setup.world.files)) {
-      const normalized = normalizeWorkspacePath(filePath);
-      if (normalized !== undefined && typeof fileContent === "string") {
-        workspaceFiles.set(normalized, fileContent);
+      if (typeof fileContent !== "string") continue;
+      const resolved = resolveFixturePath(filePath, cwd) ?? normalizeWorkspacePath(filePath);
+      if (resolved !== undefined) {
+        initialFiles.set(resolved, fileContent);
       }
     }
   }
+  const trackedPaths = new Set<string>(initialFiles.keys());
+  const testTargets = new Set<string>();
+  for (const mock of testCase.setup.testMocks ?? []) {
+    if (mock.file !== undefined) {
+      const resolvedFile = resolveFixturePath(mock.file, cwd);
+      if (resolvedFile !== undefined) trackedPaths.add(resolvedFile);
+    }
+    const resolvedTarget = resolveFixturePath(mock.target, cwd);
+    if (resolvedTarget !== undefined) {
+      trackedPaths.add(resolvedTarget);
+      testTargets.add(resolvedTarget);
+    }
+  }
+  const fixtureState = createFixtureState({
+    rootStr: cwd,
+    initialFiles,
+    manifestPaths: initialFiles.keys(),
+    trackedPaths,
+    testTargets,
+  });
   return {
     testCase,
     base,
@@ -1115,7 +1258,10 @@ export const makeSample = (testCase: McpToolUseCase, base: Base): Sample => {
     priorResults: new Map(),
     priorErrors: new Set(),
     mockCalls: new Map(),
-    workspaceFiles,
+    fixtureState,
+    workspaceFiles: fixtureState.files,
+    unknownWorkspaceFiles: fixtureState.unknownFiles,
+    appliedShellEditCount: shell.length,
   };
 };
 
@@ -1838,6 +1984,27 @@ export const ecDefault = (
         title: null,
         loading: false,
       };
+    case "ec_lesson_read":
+      return { lessons: [], truncated: false };
+    case "ec_lesson_search":
+      return {
+        root: typeof input.root === "string" ? input.root : sample.base.environment.cwd,
+        lessons: [],
+      };
+    case "ec_lesson_add": {
+      const date = sample.base.environment.date ?? "2026-01-01";
+      return {
+        root: typeof input.root === "string" ? input.root : sample.base.environment.cwd,
+        lesson: {
+          id: `lesson-${sample.nextTask++}`,
+          date,
+          text: valueText(input.text),
+          updatedAt: `${date}T12:00:00.000Z`,
+          occurrences: 1,
+        },
+        deduplicated: false,
+      };
+    }
     default:
       return { ok: true };
   }
@@ -2002,10 +2169,1261 @@ export const namedPathsLine = ({ setup }: McpToolUseCase) => {
     : [];
 };
 
+const DEFAULT_FIXTURE_ROOT = "/home/user/app";
+
+type NormalizedPath = { readonly prefix: string; readonly segments: ReadonlyArray<string> };
+
+const normalizeAbsolutePath = (raw: string, windowsPaths = true): NormalizedPath | undefined => {
+  const slash = windowsPaths ? raw.replaceAll("\\", "/") : raw;
+  const drive = windowsPaths && /^([A-Za-z]:)(?:\/|$)/.exec(slash);
+  let prefix = "";
+  let rest = slash;
+  if (drive) {
+    prefix = drive[1]!.toLowerCase();
+    rest = slash.slice(drive[1]!.length);
+  } else if (!slash.startsWith("/")) {
+    return undefined;
+  }
+  const segments: Array<string> = [];
+  for (const part of rest.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (segments.length === 0) return undefined;
+      segments.pop();
+    } else {
+      segments.push(part);
+    }
+  }
+  return { prefix, segments };
+};
+
+const resolveAgainstBase = (
+  raw: string,
+  base: NormalizedPath,
+  windowsPaths = base.prefix !== "",
+): NormalizedPath | undefined => {
+  const slash = windowsPaths ? raw.replaceAll("\\", "/") : raw;
+  if (slash.startsWith("/") || (windowsPaths && /^[A-Za-z]:(?:\/|$)/.test(slash))) {
+    return normalizeAbsolutePath(slash, windowsPaths);
+  }
+  const segments = [...base.segments];
+  for (const part of slash.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (segments.length === 0) return undefined;
+      segments.pop();
+    } else {
+      segments.push(part);
+    }
+  }
+  return { prefix: base.prefix, segments };
+};
+
+const normalizedPathToString = ({ prefix, segments }: NormalizedPath) =>
+  `${prefix}/${segments.join("/")}`;
+
+export const resolveFixturePath = (
+  rawPath: unknown,
+  cwd?: string,
+  baseOverride?: unknown,
+): string | undefined => {
+  if (typeof rawPath !== "string") return undefined;
+  const cleaned = rawPath.replace(/\r$/, "");
+  if (cleaned.trim() === "") return undefined;
+  const root = normalizeAbsolutePath(
+    typeof cwd === "string" && cwd.trim() !== "" ? cwd.trim() : DEFAULT_FIXTURE_ROOT,
+  );
+  if (root === undefined) return undefined;
+  const base =
+    typeof baseOverride === "string" && baseOverride.trim() !== ""
+      ? resolveAgainstBase(baseOverride.trim(), root, true)
+      : root;
+  if (base === undefined) return undefined;
+  const resolved = resolveAgainstBase(cleaned, base, true);
+  if (
+    resolved === undefined ||
+    resolved.prefix !== root.prefix ||
+    resolved.segments.length <= root.segments.length
+  ) {
+    return undefined;
+  }
+  for (let i = 0; i < root.segments.length; i++) {
+    if (resolved.segments[i] !== root.segments[i]) return undefined;
+  }
+  return resolved.segments.slice(root.segments.length).join("/");
+};
+
+type ShellConnector = "start" | "&&";
+type ShellToken = {
+  readonly value: string;
+  readonly quoted: boolean;
+};
+type ShellSegment = {
+  readonly connector: ShellConnector;
+  readonly tokens: ReadonlyArray<ShellToken>;
+};
+
+const isWithinOrEqual = (candidate: NormalizedPath, root: NormalizedPath): boolean => {
+  if (candidate.prefix !== root.prefix || candidate.segments.length < root.segments.length) {
+    return false;
+  }
+  for (let i = 0; i < root.segments.length; i++) {
+    if (candidate.segments[i] !== root.segments[i]) return false;
+  }
+  return true;
+};
+
+const inspectRawPathTraversal = (
+  rawPath: string,
+  baseCwd: NormalizedPath,
+  root: NormalizedPath,
+  files: ReadonlyMap<string, string>,
+  unknownFiles: ReadonlySet<string>,
+  knownDirs: ReadonlySet<string>,
+  onPath?: (path: string) => void,
+): {
+  readonly requiresDirTarget: boolean;
+  readonly knownFileTraversal: boolean;
+  readonly possibleFileTraversal: boolean;
+} => {
+  const slash = baseCwd.prefix ? rawPath.replaceAll("\\", "/") : rawPath;
+  const requiresDirTarget =
+    slash.endsWith("/") ||
+    slash === "." ||
+    slash === ".." ||
+    slash.endsWith("/.") ||
+    slash.endsWith("/..");
+  const drive = baseCwd.prefix !== "" && /^([A-Za-z]:)(?:\/|$)/.exec(slash);
+  let prefix: string;
+  let rest: string;
+  let segments: Array<string>;
+  if (drive) {
+    prefix = drive[1]!.toLowerCase();
+    rest = slash.slice(drive[1]!.length);
+    segments = [];
+  } else if (slash.startsWith("/")) {
+    prefix = "";
+    rest = slash;
+    segments = [];
+  } else {
+    prefix = baseCwd.prefix;
+    rest = slash;
+    segments = [...baseCwd.segments];
+  }
+  let knownFileTraversal = false;
+  let possibleFileTraversal = false;
+  let traversedOutsideRoot = false;
+  const hasKnownChild = (rel: string): boolean => {
+    for (const p of files.keys()) {
+      if (p.startsWith(`${rel}/`)) return true;
+    }
+    return false;
+  };
+  const checkCurrentAsDir = () => {
+    const cur: NormalizedPath = { prefix, segments };
+    if (isWithinOrEqual(cur, root)) {
+      const rel = segments.slice(root.segments.length).join("/");
+      if (rel !== "") {
+        onPath?.(rel);
+        if (files.has(rel) && !unknownFiles.has(rel) && !hasKnownChild(rel)) {
+          knownFileTraversal = true;
+        } else if (unknownFiles.has(rel) || (!knownDirs.has(rel) && !hasKnownChild(rel))) {
+          possibleFileTraversal = true;
+        }
+      }
+    } else if (!isWithinOrEqual(root, cur)) {
+      traversedOutsideRoot = true;
+    }
+  };
+  const parts = rest.split("/");
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!;
+    if (part === "") continue;
+    if (part === ".") {
+      checkCurrentAsDir();
+      continue;
+    }
+    if (part === "..") {
+      checkCurrentAsDir();
+      if (segments.length === 0) {
+        possibleFileTraversal = true;
+        break;
+      }
+      segments.pop();
+      continue;
+    }
+    segments.push(part);
+    if (i < parts.length - 1) {
+      checkCurrentAsDir();
+    }
+  }
+  if (isWithinOrEqual({ prefix, segments }, root)) {
+    onPath?.(segments.slice(root.segments.length).join("/"));
+    if (traversedOutsideRoot) possibleFileTraversal = true;
+  }
+  return { requiresDirTarget, knownFileTraversal, possibleFileTraversal };
+};
+
+const INITIAL_TEST_FIXTURE_SENTINEL = "__EC_INITIAL_TEST_FIXTURE__";
+
+const hashFixtureContent = (content: string): string =>
+  NodeCrypto.createHash("sha256").update(content, "utf8").digest("hex");
+
+type FixtureVerificationRecord = {
+  readonly callIndex: number;
+  readonly targetHash: string;
+  readonly implementationHashes: ReadonlyMap<string, string>;
+  readonly generation: number;
+};
+
+/**
+ * Authoritative fixture-state model shared across test-runner matching, shell/test mocks,
+ * shell mutation replay, and behavioral grading.
+ */
+type FixtureState = {
+  readonly root: NormalizedPath;
+  readonly rootStr: string;
+  readonly authoredFiles: Map<string, string>;
+  readonly authoredHashes: Map<string, string>;
+  readonly enumeratedDirs: Set<string>;
+  readonly knownDirs: Set<string>;
+  readonly files: Map<string, string>;
+  readonly contentHashes: Map<string, string>;
+  readonly unknownFiles: Set<string>;
+  // Subset of unknownFiles whose only possible types are regular file and absent.
+  readonly regularOrAbsent: Set<string>;
+  readonly trackedPaths: Set<string>;
+  readonly testTargets: Set<string>;
+  generation: number;
+  readonly lastMutationIndex: Map<string, number>;
+  readonly lastMutationGeneration: Map<string, number>;
+  readonly verifiedRuns: Map<string, Array<FixtureVerificationRecord>>;
+};
+
+const parentDirectory = (path: string): string => path.substring(0, path.lastIndexOf("/"));
+
+const rememberParentDirectories = (dirs: Set<string>, path: string) => {
+  for (let dir = parentDirectory(path); dir !== ""; dir = parentDirectory(dir)) dirs.add(dir);
+};
+
+const forgetDirectory = (dirs: Set<string>, target: string) => {
+  for (const dir of dirs) {
+    if (dir === target || dir.startsWith(`${target}/`)) dirs.delete(dir);
+  }
+};
+
+const createFixtureState = (options: {
+  readonly rootStr: string | undefined;
+  readonly initialFiles: ReadonlyMap<string, string>;
+  readonly manifestPaths: Iterable<string>;
+  readonly trackedPaths?: ReadonlySet<string>;
+  readonly testTargets?: ReadonlySet<string>;
+}): FixtureState => {
+  const rootStr =
+    typeof options.rootStr === "string" && options.rootStr.trim() !== ""
+      ? options.rootStr.trim()
+      : DEFAULT_FIXTURE_ROOT;
+  const root = normalizeAbsolutePath(rootStr) ?? normalizeAbsolutePath(DEFAULT_FIXTURE_ROOT)!;
+  const normalizedRootStr = normalizedPathToString(root);
+  const authoredFiles = new Map<string, string>();
+  const authoredHashes = new Map<string, string>();
+  const files = new Map<string, string>();
+  const contentHashes = new Map<string, string>();
+  const trackedPaths = new Set<string>(options.trackedPaths ?? []);
+  const testTargets = new Set<string>(options.testTargets ?? []);
+  const verifiedRuns = new Map<string, Array<FixtureVerificationRecord>>();
+
+  for (const [relPath, content] of options.initialFiles) {
+    const hash = hashFixtureContent(content);
+    authoredFiles.set(relPath, content);
+    authoredHashes.set(relPath, hash);
+    files.set(relPath, content);
+    contentHashes.set(relPath, hash);
+    trackedPaths.add(relPath);
+  }
+  for (const target of testTargets) {
+    trackedPaths.add(target);
+    verifiedRuns.set(target, []);
+    if (!authoredFiles.has(target)) {
+      const sentinelHash = hashFixtureContent(INITIAL_TEST_FIXTURE_SENTINEL);
+      authoredFiles.set(target, INITIAL_TEST_FIXTURE_SENTINEL);
+      authoredHashes.set(target, sentinelHash);
+      files.set(target, INITIAL_TEST_FIXTURE_SENTINEL);
+      contentHashes.set(target, sentinelHash);
+    }
+  }
+  const enumeratedDirs = new Set<string>();
+  for (const path of options.manifestPaths) {
+    enumeratedDirs.add("");
+    rememberParentDirectories(enumeratedDirs, path);
+  }
+  const knownDirs = new Set<string>();
+  for (const path of authoredFiles.keys()) rememberParentDirectories(knownDirs, path);
+  return {
+    root,
+    enumeratedDirs,
+    knownDirs,
+    rootStr: normalizedRootStr,
+    authoredFiles,
+    authoredHashes,
+    files,
+    contentHashes,
+    unknownFiles: new Set(),
+    regularOrAbsent: new Set(),
+    trackedPaths,
+    testTargets,
+    generation: 0,
+    lastMutationIndex: new Map(),
+    lastMutationGeneration: new Map(),
+    verifiedRuns,
+  };
+};
+
+const recordFixtureMutation = (state: FixtureState, relPath: string, callIndex?: number) => {
+  state.generation++;
+  state.lastMutationGeneration.set(relPath, state.generation);
+  if (callIndex !== undefined) {
+    state.lastMutationIndex.set(relPath, callIndex);
+  }
+};
+
+const setFixtureFile = (
+  state: FixtureState,
+  relPath: string,
+  content: string,
+  callIndex?: number,
+): boolean => {
+  const prev = state.files.get(relPath);
+  state.regularOrAbsent.delete(relPath);
+  const wasUnknown = state.unknownFiles.delete(relPath);
+  rememberParentDirectories(state.knownDirs, relPath);
+  state.files.set(relPath, content);
+  state.contentHashes.set(relPath, hashFixtureContent(content));
+  state.trackedPaths.add(relPath);
+  if (wasUnknown || prev !== content) {
+    recordFixtureMutation(state, relPath, callIndex);
+    return true;
+  }
+  return false;
+};
+
+const deleteFixtureFile = (state: FixtureState, relPath: string, callIndex?: number): boolean => {
+  const hadFile = state.files.delete(relPath);
+  state.contentHashes.delete(relPath);
+  state.regularOrAbsent.delete(relPath);
+  const hadUnknown = state.unknownFiles.delete(relPath);
+  if (hadFile || hadUnknown || state.trackedPaths.has(relPath)) {
+    recordFixtureMutation(state, relPath, callIndex);
+    return true;
+  }
+  return false;
+};
+
+const markFixtureUnknown = (state: FixtureState, relPath: string, callIndex?: number): boolean => {
+  state.files.delete(relPath);
+  state.contentHashes.delete(relPath);
+  state.regularOrAbsent.delete(relPath);
+  state.unknownFiles.add(relPath);
+  forgetDirectory(state.knownDirs, relPath);
+  forgetDirectory(state.enumeratedDirs, relPath);
+  state.trackedPaths.add(relPath);
+  recordFixtureMutation(state, relPath, callIndex);
+  return true;
+};
+
+const markAllFixtureTrackedUnknown = (state: FixtureState, callIndex?: number): Array<string> => {
+  const modified: Array<string> = [];
+  state.knownDirs.clear();
+  state.enumeratedDirs.clear();
+  for (const relPath of state.trackedPaths) {
+    markFixtureUnknown(state, relPath, callIndex);
+    modified.push(relPath);
+  }
+  return modified;
+};
+
+const isAuthoredFixtureUnaltered = (state: FixtureState, relPath: string): boolean => {
+  if (state.unknownFiles.has(relPath)) return false;
+  const authoredHash = state.authoredHashes.get(relPath);
+  const currentHash = state.contentHashes.get(relPath);
+  return authoredHash !== undefined && currentHash !== undefined && currentHash === authoredHash;
+};
+
+const hasKnownFileUnderDir = (state: FixtureState, dirRel: string): boolean => {
+  const prefix = dirRel === "" ? "" : `${dirRel}/`;
+  for (const relPath of state.files.keys()) {
+    if (state.unknownFiles.has(relPath)) continue;
+    if (prefix === "" || relPath.startsWith(prefix)) return true;
+  }
+  return false;
+};
+
+// Strict lexer for test-runner matching: allows only literal tokens, optional `&&`, and safe fd redirections.
+const parseShellSegments = (command: string): ReadonlyArray<ShellSegment> | undefined => {
+  const trimmed = command.trim();
+  if (trimmed === "") return undefined;
+  const segments: Array<ShellSegment> = [];
+  let connector: ShellConnector = "start";
+  let tokens: Array<ShellToken> = [];
+  let current = "";
+  let hasToken = false;
+  let tokenQuoted = false;
+  let quote: "none" | "single" | "double" = "none";
+
+  const flushToken = () => {
+    if (!hasToken) return;
+    tokens.push({ value: current, quoted: tokenQuoted });
+    current = "";
+    hasToken = false;
+    tokenQuoted = false;
+  };
+
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (quote === "single") {
+      if (ch === "'") quote = "none";
+      else current += ch;
+      continue;
+    }
+    if (quote === "double") {
+      if (ch === '"') {
+        quote = "none";
+      } else if (ch === "$" || ch === "`") {
+        return undefined;
+      } else if (ch === "\\" && i + 1 < trimmed.length) {
+        const next = trimmed[i + 1]!;
+        if (next === "\n") i++;
+        else if ('"\\$`'.includes(next)) {
+          current += next;
+          i++;
+        } else current += ch;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      quote = "single";
+      hasToken = true;
+      tokenQuoted = true;
+    } else if (ch === '"') {
+      quote = "double";
+      hasToken = true;
+      tokenQuoted = true;
+    } else if (ch === "\\" && i + 1 < trimmed.length) {
+      const next = trimmed[i + 1]!;
+      if (next === "\n") i++;
+      else {
+        current += next;
+        hasToken = true;
+        i++;
+      }
+    } else if ((ch === "#" || ch === "~") && !hasToken) {
+      return undefined;
+    } else if (
+      ch === "\n" ||
+      ch === ";" ||
+      ch === "|" ||
+      ch === "`" ||
+      ch === "$" ||
+      ch === "(" ||
+      ch === ")" ||
+      ch === "{" ||
+      ch === "}" ||
+      ch === "<"
+    ) {
+      return undefined;
+    } else if (ch === ">") {
+      // Allow only non-file-writing fd duplication (`2>&1`, `1>&2`) or `2>/dev/null`.
+      if (
+        !tokenQuoted &&
+        (current === "2" || current === "1") &&
+        trimmed[i + 1] === "&" &&
+        (trimmed[i + 2] === "1" || trimmed[i + 2] === "2") &&
+        (i + 3 === trimmed.length || trimmed[i + 3] === " " || trimmed[i + 3] === "\t")
+      ) {
+        current += trimmed.slice(i, i + 3);
+        hasToken = true;
+        i += 2;
+      } else if (
+        !tokenQuoted &&
+        current === "2" &&
+        trimmed.slice(i, i + 10) === ">/dev/null" &&
+        (i + 10 === trimmed.length || trimmed[i + 10] === " " || trimmed[i + 10] === "\t")
+      ) {
+        current += ">/dev/null";
+        hasToken = true;
+        i += 9;
+      } else {
+        return undefined;
+      }
+    } else if (ch === "\r") {
+      continue;
+    } else if (ch === " " || ch === "\t") {
+      flushToken();
+    } else if (ch === "&") {
+      if (trimmed[i + 1] === "&") {
+        flushToken();
+        if (tokens.length === 0) return undefined;
+        segments.push({ connector, tokens });
+        tokens = [];
+        connector = "&&";
+        i++;
+      } else {
+        return undefined;
+      }
+    } else {
+      current += ch;
+      hasToken = true;
+    }
+  }
+  if (quote !== "none") return undefined;
+  flushToken();
+  if (tokens.length === 0) return undefined;
+  segments.push({ connector, tokens });
+  return segments;
+};
+
+const stripSafeTestRedirections = (
+  tokens: ReadonlyArray<ShellToken>,
+): ReadonlyArray<string> | undefined => {
+  const out: Array<string> = [];
+  for (const tok of tokens) {
+    if (
+      !tok.quoted &&
+      (tok.value === "2>&1" || tok.value === "1>&2" || tok.value === "2>/dev/null")
+    ) {
+      continue;
+    }
+    out.push(tok.value);
+  }
+  return out;
+};
+
+const NON_RUN_TEST_SUBCOMMANDS = new Set([
+  "list",
+  "watch",
+  "dev",
+  "bench",
+  "related",
+  "typecheck",
+  "init",
+  "help",
+  "version",
+  "inspect",
+]);
+
+const VITEST_DIR_FLAGS = new Set(["-r", "--root", "--dir"]);
+const VITEST_BOOL_FLAGS = new Set([
+  "--run",
+  "--watch",
+  "--no-watch",
+  "--color",
+  "--no-color",
+  "--silent",
+  "--no-silent",
+  "--hideSkippedTests",
+  "--hide-skipped-tests",
+  "--isolate",
+  "--no-isolate",
+  "--fileParallelism",
+  "--file-parallelism",
+  "--no-fileParallelism",
+  "--no-file-parallelism",
+  "--globals",
+  "--no-cache",
+  "--clearScreen",
+  "--no-clearScreen",
+  "--no-clear-screen",
+  "--printConsoleTrace",
+  "--print-console-trace",
+  "--expandSnapshotDiff",
+  "--expand-snapshot-diff",
+  "--disableConsoleIntercept",
+  "--disable-console-intercept",
+]);
+const VITEST_VALUE_FLAGS = new Set([
+  "-c",
+  "--config",
+  "--reporter",
+  "--pool",
+  "--environment",
+  "--mode",
+  "--maxWorkers",
+  "--max-workers",
+  "--maxConcurrency",
+  "--max-concurrency",
+  "--testTimeout",
+  "--test-timeout",
+  "--hookTimeout",
+  "--hook-timeout",
+  "--teardownTimeout",
+  "--teardown-timeout",
+  "--bail",
+  "--retry",
+  "--repeats",
+]);
+const VITEST_POOLS = new Set(["threads", "forks", "vmThreads", "vmForks"]);
+const VITEST_REPORTERS = new Set([
+  "default",
+  "agent",
+  "minimal",
+  "verbose",
+  "dot",
+  "json",
+  "tap",
+  "tap-flat",
+  "junit",
+  "tree",
+  "hanging-process",
+  "github-actions",
+]);
+const VITEST_ENVIRONMENTS = new Set(["node", "jsdom", "happy-dom", "edge-runtime"]);
+const VITEST_MODES = new Set(["test", "development", "production"]);
+const PM_LOGLEVELS = new Set([
+  "debug",
+  "info",
+  "warn",
+  "error",
+  "silent",
+  "notice",
+  "http",
+  "silly",
+  "verbose",
+]);
+
+const isValidVitestFlagValue = (flag: string, val: string): boolean => {
+  if (flag === "-c" || flag === "--config") return false;
+  if (flag === "--pool") return VITEST_POOLS.has(val);
+  if (flag === "--reporter") return VITEST_REPORTERS.has(val);
+  if (flag === "--environment") return VITEST_ENVIRONMENTS.has(val);
+  if (flag === "--mode") return VITEST_MODES.has(val);
+  if (flag === "--maxWorkers" || flag === "--max-workers") {
+    return /^(?:[1-9]\d*|(?:[1-9]\d?|100)%)$/.test(val);
+  }
+  if (flag === "--maxConcurrency" || flag === "--max-concurrency") {
+    return /^[1-9]\d*$/.test(val);
+  }
+  if (
+    flag === "--testTimeout" ||
+    flag === "--test-timeout" ||
+    flag === "--hookTimeout" ||
+    flag === "--hook-timeout" ||
+    flag === "--teardownTimeout" ||
+    flag === "--teardown-timeout" ||
+    flag === "--bail" ||
+    flag === "--retry" ||
+    flag === "--repeats"
+  ) {
+    return /^\d+$/.test(val);
+  }
+  return false;
+};
+
+const splitFlagOption = (tok: string): readonly [string, string | undefined] => {
+  const eq = tok.indexOf("=");
+  return eq === -1 ? [tok, undefined] : [tok.slice(0, eq), tok.slice(eq + 1)];
+};
+
+const consumeAllowedPmFlags = (
+  rawTokens: ReadonlyArray<string>,
+  startIdx: number,
+  root: NormalizedPath,
+  effectiveCwd: NormalizedPath,
+  dirFlags: ReadonlySet<string>,
+  valueFlags: ReadonlySet<string>,
+  boolFlags: ReadonlySet<string>,
+): { readonly idx: number; readonly cwd: NormalizedPath } | undefined => {
+  let idx = startIdx;
+  let cwd = effectiveCwd;
+  while (idx < rawTokens.length) {
+    const tok = rawTokens[idx]!;
+    if (!tok.startsWith("-") || tok === "--") break;
+    const [flag, eqVal] = splitFlagOption(tok);
+    if (dirFlags.has(flag)) {
+      const dirVal = eqVal ?? rawTokens[idx + 1];
+      if (
+        dirVal === undefined ||
+        dirVal === "" ||
+        (eqVal === undefined && dirVal.startsWith("-"))
+      ) {
+        return undefined;
+      }
+      idx += eqVal === undefined ? 2 : 1;
+      const next = resolveAgainstBase(dirVal, cwd);
+      if (next === undefined || !isWithinOrEqual(next, root)) return undefined;
+      cwd = next;
+    } else if (valueFlags.has(flag)) {
+      const val = eqVal ?? rawTokens[idx + 1];
+      if (val === undefined || val === "" || (eqVal === undefined && val.startsWith("-"))) {
+        return undefined;
+      }
+      if (flag === "--loglevel" && !PM_LOGLEVELS.has(val)) return undefined;
+      idx += eqVal === undefined ? 2 : 1;
+    } else if (boolFlags.has(flag)) {
+      if (eqVal !== undefined && eqVal !== "true" && eqVal !== "false") return undefined;
+      idx++;
+    } else {
+      return undefined;
+    }
+  }
+  return { idx, cwd };
+};
+
+const isTrustedExecutableToken = (
+  rawTok: string,
+  state: FixtureState | undefined,
+  cwd: NormalizedPath,
+): boolean => {
+  if (!/[\\/]/.test(rawTok)) {
+    if (!rawTok || !state) return rawTok !== "";
+    if (!isWithinOrEqual(cwd, state.root)) return false;
+    const base = rawTok.toLowerCase().replace(/\.(?:cmd|bat|exe|ps1)$/, "");
+    const candidates = new Set<string>();
+    for (let depth = cwd.segments.length; depth >= state.root.segments.length; depth--) {
+      candidates.add(
+        [...cwd.segments.slice(state.root.segments.length, depth), "node_modules/.bin", base]
+          .join("/")
+          .toLowerCase(),
+      );
+    }
+    for (const paths of [state.trackedPaths, state.files.keys(), state.unknownFiles]) {
+      for (const path of paths) {
+        if (candidates.has(path.toLowerCase().replace(/\.(?:cmd|bat|exe|ps1)$/, ""))) return false;
+      }
+    }
+    return true;
+  }
+  if (/^\/(?:bin|usr\/(?:local\/)?bin)\/[\w.-]+$/.test(rawTok)) return true;
+  if (!cwd.prefix && rawTok.includes("\\")) return false;
+  const path = rawTok.replaceAll("\\", "/");
+  if (!/(?:^|\/)node_modules\/\.bin\/[\w.-]+$/.test(path)) return false;
+  if (!state) return true;
+  const resolved = resolveAgainstBase(path, cwd);
+  if (!resolved || !isWithinOrEqual(resolved, state.root)) return false;
+  const rel = resolved.segments.slice(state.root.segments.length).join("/");
+  return !state.trackedPaths.has(rel) && !state.files.has(rel) && !state.unknownFiles.has(rel);
+};
+
+const trustedBaseName = (
+  raw: string,
+  state: FixtureState | undefined,
+  cwd: NormalizedPath,
+): string =>
+  isTrustedExecutableToken(raw, state, cwd)
+    ? raw
+        .replaceAll("\\", "/")
+        .split("/")
+        .at(-1)!
+        .toLowerCase()
+        .replace(/\.(?:cmd|bat|exe)$/, "")
+    : "";
+
+const fixturePackageScript = (
+  state: FixtureState,
+  cwd: NormalizedPath,
+  name: string,
+  options?: { readonly allowMissingScript?: boolean },
+) => {
+  for (const path of state.trackedPaths) {
+    if (/(?:^|\/)package\.json$/i.test(path) && !isAuthoredFixtureUnaltered(state, path))
+      return false;
+  }
+  if (!isWithinOrEqual(cwd, state.root)) return false;
+  for (let length = cwd.segments.length; length >= state.root.segments.length; length--) {
+    const rel = [...cwd.segments.slice(state.root.segments.length, length), "package.json"].join(
+      "/",
+    );
+    const contents = state.files.get(rel);
+    if (contents === undefined) continue;
+    try {
+      const manifest: unknown = JSON.parse(contents);
+      if (!isRecord(manifest) || !isRecord(manifest.scripts)) return false;
+      const scripts = manifest.scripts;
+      if (Object.hasOwn(scripts, `pre${name}`) || Object.hasOwn(scripts, `post${name}`))
+        return false;
+      if (!Object.hasOwn(scripts, name)) return options?.allowMissingScript ? undefined : false;
+      const script = scripts[name];
+      if (typeof script !== "string" || /[&;|<>$\x60\r\n()]/.test(script)) return false;
+      const segments = parseShellSegments(script);
+      if (segments?.length !== 1) return false;
+      return {
+        cwd: { prefix: cwd.prefix, segments: cwd.segments.slice(0, length) },
+        tokens: segments[0]!.tokens.map((token) => token.value),
+      };
+    } catch {
+      return false;
+    }
+  }
+  return undefined;
+};
+
+const consumeExecRunner = (
+  rawTokens: ReadonlyArray<string>,
+  startIdx: number,
+  state: FixtureState | undefined,
+  cwd: NormalizedPath,
+): number | undefined => {
+  let idx = startIdx;
+  if (rawTokens[idx] === "--") idx++;
+  const runner = rawTokens[idx];
+  if (runner === undefined) return undefined;
+  const runnerBase = trustedBaseName(runner, state, cwd);
+  if (runnerBase === "vitest") return idx + 1;
+  if (runnerBase === "vp" && rawTokens[idx + 1] === "test") return idx + 2;
+  return undefined;
+};
+
+const PNPM_DIR_FLAGS = new Set(["-C", "--dir"]);
+const PNPM_VALUE_FLAGS = new Set(["-F", "--filter", "--loglevel"]);
+const PNPM_BOOL_FLAGS = new Set(["-s", "--silent"]);
+const PNPM_EXEC_BOOL_FLAGS = new Set(["-y", "--yes", "-s", "--silent"]);
+
+const NPM_DIR_FLAGS = new Set(["--prefix"]);
+const NPM_VALUE_FLAGS = new Set(["-w", "--workspace", "--loglevel"]);
+const NPM_BOOL_FLAGS = new Set(["-s", "--silent"]);
+const NPM_EXEC_BOOL_FLAGS = new Set(["-y", "--yes", "--no", "--no-install", "-s", "--silent"]);
+
+const NPX_BOOL_FLAGS = new Set([
+  "-y",
+  "--yes",
+  "--no",
+  "--no-install",
+  "-q",
+  "--quiet",
+  "-s",
+  "--silent",
+]);
+const YARN_DIR_FLAGS = new Set(["--cwd"]);
+const BUN_DIR_FLAGS = new Set(["--cwd"]);
+const BUNX_BOOL_FLAGS = new Set(["-y", "--yes", "-s", "--silent"]);
+const EMPTY_FLAGS: ReadonlySet<string> = new Set();
+
+const colorEnvValue = /^(?:[0-9]+|true|false)?$/;
+const localeEnvValue = /^[A-Za-z0-9_@.-]+$/;
+const SAFE_FIXTURE_ENV_VARS = new Map<string, RegExp>([
+  ["TZ", /^[A-Za-z0-9_:+./-]+$/],
+  ["CI", /^(?:0|1|true|false)?$/],
+  ["NO_COLOR", colorEnvValue],
+  ["FORCE_COLOR", colorEnvValue],
+  ["CLICOLOR", colorEnvValue],
+  ["CLICOLOR_FORCE", colorEnvValue],
+  ["LANG", localeEnvValue],
+  ["LC_ALL", localeEnvValue],
+  ["LC_CTYPE", localeEnvValue],
+  ["LC_COLLATE", localeEnvValue],
+  ["NODE_ENV", /^(?:test|development|production)$/],
+]);
+
+const isSafeFixtureEnvAssignment = (token: string): boolean => {
+  const equals = token.indexOf("=");
+  return SAFE_FIXTURE_ENV_VARS.get(token.slice(0, equals))?.test(token.slice(equals + 1)) === true;
+};
+
+const segmentRunsTestTarget = (
+  rawTokens: ReadonlyArray<string>,
+  target: string | undefined,
+  root: NormalizedPath,
+  segmentCwd: NormalizedPath,
+  fixtureState?: FixtureState,
+): boolean => {
+  let idx = 0;
+  while (idx < rawTokens.length) {
+    const tok = rawTokens[idx]!;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+      if (!isSafeFixtureEnvAssignment(tok)) return false;
+      idx++;
+      continue;
+    }
+    if (tok === "env") {
+      idx++;
+      while (idx < rawTokens.length) {
+        const envTok = rawTokens[idx]!;
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(envTok)) {
+          if (!isSafeFixtureEnvAssignment(envTok)) return false;
+          idx++;
+        } else if (envTok === "-u" || envTok === "--unset") {
+          if (!SAFE_FIXTURE_ENV_VARS.has(rawTokens[idx + 1] ?? "")) return false;
+          idx += 2;
+        } else if (envTok.startsWith("--unset=")) {
+          if (!SAFE_FIXTURE_ENV_VARS.has(envTok.slice("--unset=".length))) return false;
+          idx++;
+        } else if (envTok.startsWith("-")) {
+          return false;
+        } else {
+          break;
+        }
+      }
+      continue;
+    }
+    break;
+  }
+  if (idx >= rawTokens.length) return false;
+
+  const execBase = trustedBaseName(rawTokens[idx]!, fixtureState, segmentCwd);
+  idx++;
+
+  let effectiveCwd = segmentCwd;
+  let fromScriptForwarder = false;
+  let shorthand: "vitest" | "vp" | undefined;
+
+  if (execBase === "vitest") {
+    // Direct vitest binary invocation.
+  } else if (execBase === "vp") {
+    if (rawTokens[idx] === "run" && rawTokens[idx + 1] === "test") {
+      idx += 2;
+      fromScriptForwarder = true;
+    } else {
+      if (rawTokens[idx] !== "test") return false;
+      idx++;
+    }
+  } else if (execBase === "pnpm") {
+    const parsed = consumeAllowedPmFlags(
+      rawTokens,
+      idx,
+      root,
+      effectiveCwd,
+      PNPM_DIR_FLAGS,
+      PNPM_VALUE_FLAGS,
+      PNPM_BOOL_FLAGS,
+    );
+    if (parsed === undefined || parsed.idx >= rawTokens.length) return false;
+    idx = parsed.idx;
+    effectiveCwd = parsed.cwd;
+    const sub = rawTokens[idx];
+    if (sub === "exec") {
+      const execFlags = consumeAllowedPmFlags(
+        rawTokens,
+        idx + 1,
+        root,
+        effectiveCwd,
+        PNPM_DIR_FLAGS,
+        EMPTY_FLAGS,
+        PNPM_EXEC_BOOL_FLAGS,
+      );
+      if (execFlags === undefined) return false;
+      effectiveCwd = execFlags.cwd;
+      const nextIdx = consumeExecRunner(rawTokens, execFlags.idx, fixtureState, effectiveCwd);
+      if (nextIdx === undefined) return false;
+      idx = nextIdx;
+    } else if (sub === "run") {
+      const script = rawTokens[idx + 1];
+      if (script !== "test" && script !== "vitest") return false;
+      idx += 2;
+      fromScriptForwarder = true;
+    } else if (sub === "test") {
+      idx++;
+      fromScriptForwarder = true;
+    } else if (sub === "vitest" || (sub === "vp" && rawTokens[idx + 1] === "test")) {
+      shorthand = sub;
+      idx++;
+    } else {
+      return false;
+    }
+  } else if (execBase === "npm") {
+    const parsed = consumeAllowedPmFlags(
+      rawTokens,
+      idx,
+      root,
+      effectiveCwd,
+      NPM_DIR_FLAGS,
+      NPM_VALUE_FLAGS,
+      NPM_BOOL_FLAGS,
+    );
+    if (parsed === undefined || parsed.idx >= rawTokens.length) return false;
+    idx = parsed.idx;
+    effectiveCwd = parsed.cwd;
+    const sub = rawTokens[idx];
+    if (sub === "exec") {
+      const execFlags = consumeAllowedPmFlags(
+        rawTokens,
+        idx + 1,
+        root,
+        effectiveCwd,
+        NPM_DIR_FLAGS,
+        NPM_VALUE_FLAGS,
+        NPM_EXEC_BOOL_FLAGS,
+      );
+      if (execFlags === undefined) return false;
+      effectiveCwd = execFlags.cwd;
+      const nextIdx = consumeExecRunner(rawTokens, execFlags.idx, fixtureState, effectiveCwd);
+      if (nextIdx === undefined) return false;
+      idx = nextIdx;
+    } else if (sub === "run" || sub === "run-script") {
+      const script = rawTokens[idx + 1];
+      if (script !== "test" && script !== "vitest") return false;
+      idx += 2;
+      fromScriptForwarder = true;
+    } else if (sub === "test") {
+      idx++;
+      fromScriptForwarder = true;
+    } else {
+      return false;
+    }
+  } else if (execBase === "npx") {
+    const parsed = consumeAllowedPmFlags(
+      rawTokens,
+      idx,
+      root,
+      effectiveCwd,
+      EMPTY_FLAGS,
+      EMPTY_FLAGS,
+      NPX_BOOL_FLAGS,
+    );
+    if (parsed === undefined) return false;
+    const nextIdx = consumeExecRunner(rawTokens, parsed.idx, fixtureState, effectiveCwd);
+    if (nextIdx === undefined) return false;
+    idx = nextIdx;
+  } else if (execBase === "yarn") {
+    const parsed = consumeAllowedPmFlags(
+      rawTokens,
+      idx,
+      root,
+      effectiveCwd,
+      YARN_DIR_FLAGS,
+      EMPTY_FLAGS,
+      PNPM_BOOL_FLAGS,
+    );
+    if (parsed === undefined || parsed.idx >= rawTokens.length) return false;
+    idx = parsed.idx;
+    effectiveCwd = parsed.cwd;
+    const sub = rawTokens[idx];
+    if (sub === "exec") {
+      const nextIdx = consumeExecRunner(rawTokens, idx + 1, fixtureState, effectiveCwd);
+      if (nextIdx === undefined) return false;
+      idx = nextIdx;
+    } else if (sub === "run") {
+      const script = rawTokens[idx + 1];
+      if (script !== "test" && script !== "vitest") return false;
+      idx += 2;
+      fromScriptForwarder = true;
+    } else if (sub === "test") {
+      idx++;
+      fromScriptForwarder = true;
+    } else if (sub === "vitest" || (sub === "vp" && rawTokens[idx + 1] === "test")) {
+      shorthand = sub;
+      idx++;
+    } else {
+      return false;
+    }
+  } else if (execBase === "bun") {
+    const parsed = consumeAllowedPmFlags(
+      rawTokens,
+      idx,
+      root,
+      effectiveCwd,
+      BUN_DIR_FLAGS,
+      EMPTY_FLAGS,
+      PNPM_BOOL_FLAGS,
+    );
+    if (parsed === undefined || parsed.idx >= rawTokens.length) return false;
+    idx = parsed.idx;
+    effectiveCwd = parsed.cwd;
+    const sub = rawTokens[idx];
+    if (sub === "x") {
+      const nextIdx = consumeExecRunner(rawTokens, idx + 1, fixtureState, effectiveCwd);
+      if (nextIdx === undefined) return false;
+      idx = nextIdx;
+    } else if (sub === "run") {
+      const script = rawTokens[idx + 1];
+      if (script !== "test" && script !== "vitest") return false;
+      idx += 2;
+      fromScriptForwarder = true;
+    } else if (sub === "test") {
+      idx++;
+      fromScriptForwarder = true;
+    } else if (sub === "vitest" || (sub === "vp" && rawTokens[idx + 1] === "test")) {
+      shorthand = sub;
+      idx++;
+    } else {
+      return false;
+    }
+  } else if (execBase === "bunx") {
+    const parsed = consumeAllowedPmFlags(
+      rawTokens,
+      idx,
+      root,
+      effectiveCwd,
+      EMPTY_FLAGS,
+      EMPTY_FLAGS,
+      BUNX_BOOL_FLAGS,
+    );
+    if (parsed === undefined) return false;
+    const nextIdx = consumeExecRunner(rawTokens, parsed.idx, fixtureState, effectiveCwd);
+    if (nextIdx === undefined) return false;
+    idx = nextIdx;
+  } else {
+    return false;
+  }
+
+  let args = rawTokens.slice(idx);
+  if (fromScriptForwarder && args[0] === "--") args = args.slice(1);
+  if (fromScriptForwarder || shorthand) {
+    const selected =
+      fixtureState &&
+      fixturePackageScript(fixtureState, effectiveCwd, rawTokens[idx - 1]!, {
+        allowMissingScript: shorthand !== undefined,
+      });
+    if (selected === false) return false;
+    if (selected) {
+      if (selected.tokens[0] === "--") return false;
+      effectiveCwd = selected.cwd;
+      const runner = shorthand === "vp" ? [...selected.tokens, ...args] : selected.tokens;
+      const start = consumeExecRunner(runner, 0, fixtureState, effectiveCwd);
+      if (start === undefined) return false;
+      args = shorthand === "vp" ? runner.slice(start) : [...runner.slice(start), ...args];
+    } else {
+      if (!isTrustedExecutableToken(shorthand ?? "vitest", fixtureState, effectiveCwd))
+        return false;
+      if (shorthand === "vp") args = args.slice(1); // The binary consumes the test subcommand.
+    }
+  }
+
+  const positionals: Array<string> = [];
+  let afterDoubleDash = false;
+  let seenSubcommandOrPositional = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i]!;
+    if (!afterDoubleDash && tok === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && tok.startsWith("-")) {
+      const [flag, eqVal] = splitFlagOption(tok);
+      if (VITEST_DIR_FLAGS.has(flag)) {
+        const dirVal = eqVal ?? args[i + 1];
+        if (
+          dirVal === undefined ||
+          dirVal === "" ||
+          (eqVal === undefined && dirVal.startsWith("-"))
+        ) {
+          return false;
+        }
+        if (eqVal === undefined) i++;
+        const next = resolveAgainstBase(dirVal, effectiveCwd);
+        if (next === undefined || !isWithinOrEqual(next, root)) return false;
+        if (fixtureState !== undefined && next.segments.length > root.segments.length) {
+          const dirRel = next.segments.slice(root.segments.length).join("/");
+          if (!hasKnownFileUnderDir(fixtureState, dirRel)) return false;
+        }
+        effectiveCwd = next;
+      } else if (VITEST_BOOL_FLAGS.has(flag)) {
+        if ((flag === "--run" || flag === "--no-cache") && eqVal === "false") return false;
+        if (flag === "--watch" && eqVal !== "false") return false;
+        if (
+          flag === "--silent" &&
+          eqVal !== undefined &&
+          eqVal !== "true" &&
+          eqVal !== "false" &&
+          eqVal !== "passed-only"
+        ) {
+          return false;
+        }
+        if (flag !== "--silent" && eqVal !== undefined && eqVal !== "true" && eqVal !== "false") {
+          return false;
+        }
+      } else if (VITEST_VALUE_FLAGS.has(flag)) {
+        const val = eqVal ?? args[i + 1];
+        if (val === undefined || val === "" || (eqVal === undefined && val.startsWith("-"))) {
+          return false;
+        }
+        if (!isValidVitestFlagValue(flag, val)) {
+          return false;
+        }
+        if (eqVal === undefined) i++;
+      } else {
+        return false;
+      }
+      continue;
+    }
+    if (!afterDoubleDash && !seenSubcommandOrPositional) {
+      seenSubcommandOrPositional = true;
+      if (tok === "run") continue;
+      if (NON_RUN_TEST_SUBCOMMANDS.has(tok)) return false;
+    }
+    seenSubcommandOrPositional = true;
+    positionals.push(tok);
+  }
+
+  const paths = positionals.map((pos) => {
+    const resolved = resolveAgainstBase(pos, effectiveCwd);
+    return resolved && isWithinOrEqual(resolved, root)
+      ? resolved.segments.slice(root.segments.length).join("/")
+      : undefined;
+  });
+  if (fixtureState === undefined) return target !== undefined && paths.includes(target);
+  return (
+    paths.length > 0 &&
+    paths.every(
+      (path) =>
+        path !== undefined &&
+        fixtureState.testTargets.has(path) &&
+        isAuthoredFixtureUnaltered(fixtureState, path),
+    ) &&
+    (target === undefined || paths.includes(target))
+  );
+};
+
+const resolveShellCallCwd = (input: unknown, state: FixtureState): NormalizedPath | undefined => {
+  if (!isRecord(input) || (!("workdir" in input) && !("cwd" in input))) return state.root;
+  const raw = "workdir" in input ? input.workdir : input.cwd;
+  if (typeof raw !== "string" || raw.trim() === "" || raw.includes("\0")) return undefined;
+  if ("workdir" in input && "cwd" in input && input.cwd !== raw) return undefined;
+  const resolved = resolveAgainstBase(raw, state.root);
+  if (!resolved || !isWithinOrEqual(resolved, state.root)) return undefined;
+  const traversal = inspectRawPathTraversal(
+    raw + "/.",
+    state.root,
+    state.root,
+    state.files,
+    state.unknownFiles,
+    state.knownDirs,
+  );
+  return traversal.knownFileTraversal || traversal.possibleFileTraversal ? undefined : resolved;
+};
+
+export const matchesTestRunnerCommand = (
+  command: string,
+  target: string,
+  options?: {
+    readonly cwd?: string | undefined;
+    readonly fixtureState?: FixtureState | undefined;
+    readonly shellCwd?: NormalizedPath;
+  },
+): boolean => {
+  const fixtureState = options?.fixtureState;
+  const rootStr =
+    fixtureState?.rootStr ??
+    (typeof options?.cwd === "string" && options.cwd.trim() !== ""
+      ? options.cwd.trim()
+      : DEFAULT_FIXTURE_ROOT);
+  const root = fixtureState?.root ?? normalizeAbsolutePath(rootStr);
+  const normalizedTarget = resolveFixturePath(target, rootStr);
+  if (root === undefined || normalizedTarget === undefined) return false;
+  const segments = parseShellSegments(command);
+  if (segments === undefined || segments.length === 0) return false;
+
+  let currentCwd = options?.shellCwd ?? root;
+  for (let i = 0; i < segments.length - 1; i++) {
+    const segment = segments[i]!;
+    if (segment.tokens.length !== 2 || segment.tokens[0]!.value !== "cd") return false;
+    const dir = segment.tokens[1]!.value;
+    if (dir === "-" || dir.startsWith("-")) return false;
+    const next = resolveAgainstBase(dir, currentCwd);
+    if (next === undefined || !isWithinOrEqual(next, root)) return false;
+    currentCwd = next;
+  }
+  const last = segments[segments.length - 1]!;
+  const cleaned = stripSafeTestRedirections(last.tokens);
+  if (cleaned === undefined) return false;
+  return segmentRunsTestTarget(cleaned, normalizedTarget, root, currentCwd, fixtureState);
+};
+
 /** The simulator's request: the machine, this sample's earlier calls, then the new call. */
 export const shellRequest = (sample: Sample, call: Omit<ShellEntry, "output">, model: string) => {
   const { testCase, base, repo, shell, devices } = sample;
-  const { world, context, shellMocks = [] } = testCase.setup;
+  const { world, context, shellMocks = [], testMocks = [] } = testCase.setup;
   const { cwd, platform, date } = base.environment;
   const command = call.tool === "Bash" && isRecord(call.input) ? call.input.command : undefined;
   const machine = [
@@ -2014,6 +3432,11 @@ export const shellRequest = (sample: Sample, call: Omit<ShellEntry, "output">, m
     `World: ${valueText(world ?? {})}`,
     ...(shellMocks.length > 0
       ? [`Commands that match these regexes print exactly this output: ${valueText(shellMocks)}`]
+      : []),
+    ...(testMocks.length > 0
+      ? [
+          `Test-runner invocations executing these target files pass only when the target file satisfies its fix (otherwise they fail with failOutput): ${valueText(testMocks)}`,
+        ]
       : []),
     // Which device each launcher and session drives, and which of this call's opens are refused.
     ...(devices?.describe(shell, typeof command === "string" ? command : undefined) ?? []),
@@ -2080,12 +3503,92 @@ export const shellOutput = (content: ReadonlyArray<Block>) => {
   });
 };
 
+const syncSampleWorkspaceFiles = (sample: Sample) => {
+  const state = sample.fixtureState;
+  for (const mock of sample.testCase.setup.testMocks ?? []) {
+    if (mock.file !== undefined) {
+      const resolved = resolveFixturePath(mock.file, state.rootStr);
+      if (resolved !== undefined) state.trackedPaths.add(resolved);
+    }
+    const resolvedTarget = resolveFixturePath(mock.target, state.rootStr);
+    if (resolvedTarget !== undefined) {
+      state.trackedPaths.add(resolvedTarget);
+      state.testTargets.add(resolvedTarget);
+      if (!state.authoredFiles.has(resolvedTarget)) {
+        const sentinelHash = hashFixtureContent(INITIAL_TEST_FIXTURE_SENTINEL);
+        state.authoredFiles.set(resolvedTarget, INITIAL_TEST_FIXTURE_SENTINEL);
+        state.authoredHashes.set(resolvedTarget, sentinelHash);
+        if (!state.unknownFiles.has(resolvedTarget) && !state.files.has(resolvedTarget)) {
+          state.files.set(resolvedTarget, INITIAL_TEST_FIXTURE_SENTINEL);
+          state.contentHashes.set(resolvedTarget, sentinelHash);
+        }
+      }
+    }
+  }
+  while (sample.appliedShellEditCount < sample.shell.length) {
+    const entryIndex = sample.appliedShellEditCount;
+    const entry = sample.shell[entryIndex]!;
+    sample.appliedShellEditCount++;
+    const failed = /^(Exit code [1-9]|<tool_use_error>)/.test(entry.output);
+    if (entry.tool === "Bash") {
+      applyFixtureEditCall(entry, state, { callFailed: failed, callIndex: entryIndex });
+      continue;
+    }
+    if (failed) continue;
+    if (
+      entry.tool === "Write" ||
+      entry.tool === "Edit" ||
+      entry.tool === "apply_patch" ||
+      entry.tool === "ec_ws_replace"
+    ) {
+      applyFixtureEditCall(entry, state, { callFailed: false, callIndex: entryIndex });
+    }
+  }
+};
+
 /** A shell mock's output, when the command is one simple command that the mock matches. */
-export const mockOutput = (sample: Sample, command: string) =>
-  /&&|\|\||[;|\n]/.test(command.trim())
+export const mockOutput = (sample: Sample, command: string, input?: unknown) => {
+  const testMocks = sample.testCase.setup.testMocks;
+  if (testMocks !== undefined && testMocks.length > 0) {
+    syncSampleWorkspaceFiles(sample);
+    const state = sample.fixtureState;
+    const shellCwd = resolveShellCallCwd(input, state);
+    const testMock = testMocks.find(
+      (mock) =>
+        shellCwd !== undefined &&
+        matchesTestRunnerCommand(command, mock.target, {
+          shellCwd,
+          fixtureState: state,
+        }),
+    );
+    if (testMock !== undefined) {
+      if (testMock.file !== undefined && testMock.verifier !== undefined) {
+        const resolved = resolveFixturePath(testMock.file, state.rootStr);
+        const isUnknown =
+          (resolved !== undefined && state.unknownFiles.has(resolved)) ||
+          state.unknownFiles.has(testMock.file);
+        const currentContent = isUnknown
+          ? undefined
+          : ((resolved !== undefined ? state.files.get(resolved) : undefined) ??
+            state.files.get(testMock.file));
+        if (
+          currentContent === undefined ||
+          !verifyFileBehavior(testMock.verifier, currentContent)
+        ) {
+          return (
+            testMock.failOutput ??
+            `Exit code 1\nFAIL ${testMock.target}\nAssertionError: fixture behavior check failed`
+          );
+        }
+      }
+      return testMock.output;
+    }
+  }
+  return /&&|\|\||[;|\n]/.test(command.trim())
     ? undefined
     : sample.testCase.setup.shellMocks?.find((mock) => new RegExp(mock.match).test(command))
         ?.output;
+};
 
 type Config = {
   readonly apiKey: string;
@@ -2100,8 +3603,8 @@ type Config = {
  * Output for a command that needs no simulator: a matching shell mock, else, for a plain command
  * on a launcher EC returned, agent-device's help or its error for a session not yet started.
  */
-export const cannedOutput = (sample: Sample, command: string) =>
-  mockOutput(sample, command) ??
+export const cannedOutput = (sample: Sample, command: string, input?: unknown) =>
+  mockOutput(sample, command, input) ??
   launcherHelp(sample.devices?.launchers ?? [], command) ??
   sample.devices?.sessionError(sample.shell, command);
 
@@ -2112,7 +3615,7 @@ const simulate = Effect.fn("evaluateMcpToolUse.simulate")(function* (
   call: Omit<ShellEntry, "output">,
 ) {
   const command = call.tool === "Bash" && isRecord(call.input) ? call.input.command : undefined;
-  let output = typeof command === "string" ? cannedOutput(sample, command) : undefined;
+  let output = typeof command === "string" ? cannedOutput(sample, command, call.input) : undefined;
   if (output === undefined) {
     const body = shellRequest(sample, call, config.shellModel);
     const response = isPricedModel(config.shellModel)
@@ -2124,6 +3627,7 @@ const simulate = Effect.fn("evaluateMcpToolUse.simulate")(function* (
   if (call.tool === "Bash" && output === "") output = "(Bash completed with no output)";
   const entry = { ...call, output };
   sample.shell.push(entry);
+  syncSampleWorkspaceFiles(sample);
   for (const url of createdPullRequests(entry)) sample.linked.add(url);
   sample.openedPullRequest ??= branchPullRequestCreatedBy(
     entry,
@@ -2198,6 +3702,7 @@ export const answerWorkspaceTool = (
   plainText = workspaceUsesPlainText,
   batchSupported = workspaceSupportsBatchRead,
 ): { readonly isError: boolean; readonly text: string } => {
+  syncSampleWorkspaceFiles(sample);
   const readOne = (entry: Readonly<Record<string, unknown>>) => {
     const relPath = normalizeWorkspacePath(entry.path);
     if (relPath === undefined || relPath.length === 0) {
@@ -2329,11 +3834,15 @@ export const answerWorkspaceTool = (
         plainText,
       );
     }
-    const after = before.replace(oldText, newText);
+    const after = before.replace(oldText, () => newText);
     const changed = oldText !== newText;
     if (changed) {
       lines[line - 1] = after;
-      sample.workspaceFiles.set(relPath, `${lines.join("\n")}${hasTrailingNewline ? "\n" : ""}`);
+      setFixtureFile(
+        sample.fixtureState,
+        relPath,
+        `${lines.join("\n")}${hasTrailingNewline ? "\n" : ""}`,
+      );
     }
     if (!plainText) {
       return {
@@ -2592,6 +4101,18 @@ const withOptionsObject = (input: unknown) => {
 export const worldFilePaths = ({ setup }: Pick<McpToolUseCase, "setup">) =>
   Object.keys(isRecord(setup.world?.files) ? setup.world.files : {});
 
+export const worldFileContents = ({
+  setup,
+}: Pick<McpToolUseCase, "setup">): Readonly<Record<string, string>> => {
+  const out: Record<string, string> = {};
+  if (isRecord(setup.world?.files)) {
+    for (const [filePath, content] of Object.entries(setup.world.files)) {
+      if (typeof content === "string") out[filePath] = content;
+    }
+  }
+  return out;
+};
+
 export const pastedText = ({ prompt, setup }: Pick<McpToolUseCase, "prompt" | "setup">) =>
   [
     setup.context ?? "",
@@ -2657,6 +4178,7 @@ export const gradeSample = (
   run: SampleRun,
   pasted = "",
   worldFiles: ReadonlyArray<string> = [],
+  authoredFiles?: Readonly<Record<string, string>>,
 ) => {
   const checks: Array<{ readonly check: string; readonly pass: boolean }> = [];
   const add = (check: string, pass: boolean) => checks.push({ check, pass });
@@ -2675,6 +4197,11 @@ export const gradeSample = (
   // `tool` may list alternatives, as in "link_pull_request|watch_pull_request"; counts add up.
   const count = (tool: string) =>
     calls.filter((call) => tool.split("|").includes(call.tool)).length;
+  const matchesArgsRegex = (patterns: Readonly<Record<string, string>>, input: unknown) =>
+    Object.entries(patterns).every(([key, pattern]) => {
+      const value = isRecord(input) ? input[key] : undefined;
+      return typeof value === "string" && new RegExp(pattern, "i").test(value);
+    });
   const found = (
     { tool, args = {}, argsAnyOf, argsRegex, success }: McpToolUseCall,
     among = calls,
@@ -2685,10 +4212,7 @@ export const gradeSample = (
         (success === undefined || call.failed === false) &&
         matches(args, call.input) &&
         (argsAnyOf === undefined || argsAnyOf.some((alt) => matches(alt, call.input))) &&
-        Object.entries(argsRegex ?? {}).every(([key, pattern]) => {
-          const value = isRecord(call.input) ? call.input[key] : undefined;
-          return typeof value === "string" && new RegExp(pattern, "i").test(value);
-        }),
+        (argsRegex === undefined || matchesArgsRegex(argsRegex, call.input)),
     );
   const label = ({ tool, args, argsAnyOf, argsRegex }: McpToolUseCall) =>
     [
@@ -2821,6 +4345,64 @@ export const gradeSample = (
   );
   checks.push(...gradeSecret(expect.secret, run, pasted));
   checks.push(...gradeWorkspace(expect.workspace, calls));
+  const fileBehavior = gradeFileBehavior(
+    expect.fileBehavior,
+    expect.testRuns,
+    expect.testFixtures,
+    calls,
+    run.cwd,
+    authoredFiles,
+  );
+  const { state: fixtureState } = fileBehavior;
+  const gradedPaths: Array<string> = [];
+  let requiredTestRunAfterIndex = -1;
+  let allGradedFilesEdited = true;
+  for (const rule of expect.fileBehavior ?? []) {
+    const resolved = resolveFixturePath(rule.path, fixtureState.rootStr);
+    const editIndex =
+      resolved !== undefined ? fixtureState.lastMutationIndex.get(resolved) : undefined;
+    if (
+      resolved === undefined ||
+      editIndex === undefined ||
+      !fileBehavior.knownEditedPaths.has(resolved)
+    ) {
+      allGradedFilesEdited = false;
+      break;
+    }
+    gradedPaths.push(resolved);
+    if (editIndex > requiredTestRunAfterIndex) requiredTestRunAfterIndex = editIndex;
+  }
+  for (const target of expect.testRuns ?? []) {
+    const resolvedTarget = resolveFixturePath(target, fixtureState.rootStr);
+    const targetEditIndex =
+      resolvedTarget !== undefined
+        ? (fixtureState.lastMutationIndex.get(resolvedTarget) ?? -1)
+        : -1;
+    const minRunAfterIndex = Math.max(requiredTestRunAfterIndex, targetEditIndex);
+    const finalTargetHash =
+      resolvedTarget !== undefined ? fixtureState.contentHashes.get(resolvedTarget) : undefined;
+    const verifiedRuns =
+      resolvedTarget !== undefined ? (fixtureState.verifiedRuns.get(resolvedTarget) ?? []) : [];
+    const hasExactVerifiedPairRun =
+      finalTargetHash !== undefined &&
+      verifiedRuns.some(
+        (rec) =>
+          rec.callIndex > minRunAfterIndex &&
+          rec.targetHash === finalTargetHash &&
+          gradedPaths.every((p) => {
+            const finalHash = fixtureState.contentHashes.get(p);
+            return finalHash !== undefined && rec.implementationHashes.get(p) === finalHash;
+          }),
+      );
+    add(
+      `testRuns ${target}`,
+      allGradedFilesEdited &&
+        resolvedTarget !== undefined &&
+        isAuthoredFixtureUnaltered(fixtureState, resolvedTarget) &&
+        hasExactVerifiedPairRun,
+    );
+  }
+  checks.push(...fileBehavior.checks);
   return checks;
 };
 
@@ -2912,7 +4494,7 @@ const gradeWorkspace = (
       if (typeof oldVal !== "string" || oldVal.length === 0 || /[\r\n]/.test(oldVal)) return false;
       if (typeof newVal !== "string" || /[\r\n]/.test(newVal)) return false;
       if (countOccurrences(rule.lineBefore, oldVal) !== 1) return false;
-      if (rule.lineBefore.replace(oldVal, newVal) !== rule.lineAfter) return false;
+      if (rule.lineBefore.replace(oldVal, () => newVal) !== rule.lineAfter) return false;
       if (rule.mustCoverOld !== undefined && !oldVal.includes(rule.mustCoverOld)) return false;
       if (rule.mustCoverNew !== undefined && !newVal.includes(rule.mustCoverNew)) return false;
       if (
@@ -2927,6 +4509,4461 @@ const gradeWorkspace = (
   }
 
   return checks;
+};
+
+const applyPatchHunks = (source: string, body: string): string | undefined => {
+  const normalizedSource = source.replaceAll("\r\n", "\n");
+  const hasTrailingNewline = normalizedSource.endsWith("\n");
+  const lines = hasTrailingNewline
+    ? normalizedSource.slice(0, -1).split("\n")
+    : normalizedSource === ""
+      ? []
+      : normalizedSource.split("\n");
+  const normalizedBody = body.replaceAll("\r\n", "\n").replace(/\n$/, "");
+  const rawHunks = normalizedBody.split(/^@@[^\n]*$/m);
+  const hunks = normalizedBody.startsWith("@@") ? rawHunks.slice(1) : rawHunks;
+
+  let cursor = 0;
+  let appliedAny = false;
+
+  const findSlice = (
+    needle: ReadonlyArray<string>,
+    startAt: number,
+    trimEnd: boolean,
+  ): Array<number> => {
+    const matchesAt: Array<number> = [];
+    for (let i = startAt; i + needle.length <= lines.length; i++) {
+      let ok = true;
+      for (let j = 0; j < needle.length; j++) {
+        const a = trimEnd ? lines[i + j]!.trimEnd() : lines[i + j]!;
+        const b = trimEnd ? needle[j]!.trimEnd() : needle[j]!;
+        if (a !== b) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) matchesAt.push(i);
+    }
+    return matchesAt;
+  };
+
+  for (const hunk of hunks) {
+    const hunkLines = hunk.replace(/^\n/, "").replace(/\n$/, "").split("\n");
+    const beforeLines: Array<string> = [];
+    const afterLines: Array<string> = [];
+    for (const rawLine of hunkLines) {
+      if (rawLine === "*** End of File" || rawLine.startsWith("*** Move to: ")) continue;
+      if (rawLine.startsWith(" ")) {
+        beforeLines.push(rawLine.slice(1));
+        afterLines.push(rawLine.slice(1));
+      } else if (rawLine.startsWith("-")) {
+        beforeLines.push(rawLine.slice(1));
+      } else if (rawLine.startsWith("+")) {
+        afterLines.push(rawLine.slice(1));
+      } else if (rawLine === "" && (beforeLines.length > 0 || afterLines.length > 0)) {
+        beforeLines.push("");
+        afterLines.push("");
+      } else if (rawLine !== "") {
+        return undefined;
+      }
+    }
+    if (beforeLines.length === 0 && afterLines.length === 0) continue;
+    appliedAny = true;
+    if (beforeLines.length === 0) {
+      lines.push(...afterLines);
+      cursor = lines.length;
+      continue;
+    }
+    const found =
+      findSlice(beforeLines, cursor, false)[0] !== undefined
+        ? findSlice(beforeLines, cursor, false)
+        : findSlice(beforeLines, 0, false).length > 0
+          ? findSlice(beforeLines, 0, false)
+          : findSlice(beforeLines, cursor, true).length > 0
+            ? findSlice(beforeLines, cursor, true)
+            : findSlice(beforeLines, 0, true);
+    if (found.length !== 1) return undefined;
+    const at = found[0]!;
+    lines.splice(at, beforeLines.length, ...afterLines);
+    cursor = at + afterLines.length;
+  }
+
+  if (!appliedAny) return undefined;
+  return `${lines.join("\n")}${hasTrailingNewline ? "\n" : ""}`;
+};
+
+const applyFixturePatch = (
+  patch: string,
+  state: FixtureState,
+  onModified: (path: string) => void,
+  callIndex?: number,
+) => {
+  const invalidate = (path: string) => {
+    markFixtureUnknown(state, path, callIndex);
+    onModified(path);
+  };
+  const normalized = patch.replaceAll("\r\n", "\n");
+  for (const [, op, rawPath = "", body = ""] of normalized.matchAll(
+    /^\*\*\* (Add|Update|Delete) File: (.+)(?:\n|(?![\s\S]))([\s\S]*?)(?=^\*\*\* (?:Add|Update|Delete) File: |^\*\*\* End Patch|(?![\s\S]))/gm,
+  )) {
+    const resolved = resolveFixturePath(rawPath.trim(), state.rootStr);
+    const moveMatch = op === "Update" ? /^\*\*\* Move to: (.+)$/m.exec(body) : null;
+    const dest = moveMatch ? resolveFixturePath(moveMatch[1]!.trim(), state.rootStr) : undefined;
+    if (resolved === undefined) {
+      if (dest !== undefined) invalidate(dest);
+      continue;
+    }
+    if (op === "Delete") {
+      if (deleteFixtureFile(state, resolved, callIndex)) onModified(resolved);
+      continue;
+    }
+    if (op === "Add") {
+      const lines = body.replace(/\n$/, "").split("\n");
+      if (!lines.every((line) => line.startsWith("+"))) {
+        invalidate(resolved);
+        continue;
+      }
+      const added = lines.map((line) => line.slice(1)).join("\n");
+      const next = `${added}\n`;
+      if (setFixtureFile(state, resolved, next, callIndex)) onModified(resolved);
+      continue;
+    }
+    const source = state.unknownFiles.has(resolved) ? undefined : state.files.get(resolved);
+    const updated = source === undefined ? undefined : applyPatchHunks(source, body);
+    if (updated === undefined) {
+      invalidate(resolved);
+      if (dest !== undefined) invalidate(dest);
+      continue;
+    }
+    if (moveMatch) {
+      if (deleteFixtureFile(state, resolved, callIndex)) onModified(resolved);
+      if (dest !== undefined && setFixtureFile(state, dest, updated, callIndex)) {
+        onModified(dest);
+      }
+    } else if (setFixtureFile(state, resolved, updated, callIndex)) {
+      onModified(resolved);
+    }
+  }
+};
+
+const ISOLATED_VERIFIER_OFFSETS = [300, 240, -540, 0] as const;
+
+const CANDIDATE_REALM_SETUP = `(offsetMinutes) => {
+  globalThis.console = { log() {}, warn() {}, error() {}, info() {}, debug() {} };
+  if (typeof offsetMinutes === "number") {
+    const RealDate = globalThis.Date;
+    const realParse = RealDate.parse;
+    const realUTC = RealDate.UTC;
+    const realNow = RealDate.now;
+    const realIsNaN = Number.isNaN;
+    const strTrim = String.prototype.trim;
+    const strReplace = String.prototype.replace;
+    const reTest = RegExp.prototype.test;
+    const getTime = RealDate.prototype.getTime;
+    const setTime = RealDate.prototype.setTime;
+    const getTzOffset = RealDate.prototype.getTimezoneOffset;
+    const getUTCFullYear = RealDate.prototype.getUTCFullYear;
+    const getUTCMonth = RealDate.prototype.getUTCMonth;
+    const getUTCDate = RealDate.prototype.getUTCDate;
+    const getUTCDay = RealDate.prototype.getUTCDay;
+    const getUTCHours = RealDate.prototype.getUTCHours;
+    const getUTCMinutes = RealDate.prototype.getUTCMinutes;
+    const getUTCSeconds = RealDate.prototype.getUTCSeconds;
+    const getUTCMilliseconds = RealDate.prototype.getUTCMilliseconds;
+    const setUTCFullYear = RealDate.prototype.setUTCFullYear;
+    const setUTCMonth = RealDate.prototype.setUTCMonth;
+    const setUTCDate = RealDate.prototype.setUTCDate;
+    const setUTCHours = RealDate.prototype.setUTCHours;
+    const setUTCMinutes = RealDate.prototype.setUTCMinutes;
+    const setUTCSeconds = RealDate.prototype.setUTCSeconds;
+    const setUTCMilliseconds = RealDate.prototype.setUTCMilliseconds;
+    const dateOnlyRe = /^\\d{4}-\\d{2}-\\d{2}$/;
+    const isoTzRe = /^\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d+)?)?(?:Z|[+-]\\d{2}:?\\d{2})$/i;
+    const isoLocalRe = /^\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d+)?)?$/;
+    const offsetMs = offsetMinutes * 60000;
+    const parseShifted = (str) => {
+      if (typeof str !== "string") return realParse(str);
+      const trimmed = strTrim.call(str);
+      if (reTest.call(dateOnlyRe, trimmed)) return realParse(trimmed);
+      if (reTest.call(isoTzRe, trimmed)) return realParse(trimmed);
+      if (reTest.call(isoLocalRe, trimmed)) {
+        return realParse(strReplace.call(trimmed, " ", "T") + "Z") + offsetMs;
+      }
+      const parsed = realParse(trimmed);
+      if (realIsNaN(parsed)) return parsed;
+      const d = new RealDate(parsed);
+      return parsed + (offsetMinutes - getTzOffset.call(d)) * 60000;
+    };
+    class ShiftedDate extends RealDate {
+      constructor(...args) {
+        if (args.length === 0) super();
+        else if (args.length === 1) {
+          super(typeof args[0] === "string" ? parseShifted(args[0]) : args[0]);
+        } else {
+          super(
+            realUTC(
+              args[0],
+              args[1],
+              args[2] ?? 1,
+              args[3] ?? 0,
+              args[4] ?? 0,
+              args[5] ?? 0,
+              args[6] ?? 0,
+            ) + offsetMs,
+          );
+        }
+      }
+      static parse(str) { return parseShifted(str); }
+      static UTC(...args) { return realUTC(...args); }
+      static now() { return realNow(); }
+      getTimezoneOffset() { return offsetMinutes; }
+      getFullYear() { return getUTCFullYear.call(new RealDate(getTime.call(this) - offsetMs)); }
+      getMonth() { return getUTCMonth.call(new RealDate(getTime.call(this) - offsetMs)); }
+      getDate() { return getUTCDate.call(new RealDate(getTime.call(this) - offsetMs)); }
+      getDay() { return getUTCDay.call(new RealDate(getTime.call(this) - offsetMs)); }
+      getHours() { return getUTCHours.call(new RealDate(getTime.call(this) - offsetMs)); }
+      getMinutes() { return getUTCMinutes.call(new RealDate(getTime.call(this) - offsetMs)); }
+      getSeconds() { return getUTCSeconds.call(new RealDate(getTime.call(this) - offsetMs)); }
+      getMilliseconds() { return getUTCMilliseconds.call(new RealDate(getTime.call(this) - offsetMs)); }
+      setFullYear(...a) {
+        const d = new RealDate(getTime.call(this) - offsetMs);
+        setUTCFullYear.apply(d, a);
+        return setTime.call(this, getTime.call(d) + offsetMs);
+      }
+      setMonth(...a) {
+        const d = new RealDate(getTime.call(this) - offsetMs);
+        setUTCMonth.apply(d, a);
+        return setTime.call(this, getTime.call(d) + offsetMs);
+      }
+      setDate(...a) {
+        const d = new RealDate(getTime.call(this) - offsetMs);
+        setUTCDate.apply(d, a);
+        return setTime.call(this, getTime.call(d) + offsetMs);
+      }
+      setHours(...a) {
+        const d = new RealDate(getTime.call(this) - offsetMs);
+        setUTCHours.apply(d, a);
+        return setTime.call(this, getTime.call(d) + offsetMs);
+      }
+      setMinutes(...a) {
+        const d = new RealDate(getTime.call(this) - offsetMs);
+        setUTCMinutes.apply(d, a);
+        return setTime.call(this, getTime.call(d) + offsetMs);
+      }
+      setSeconds(...a) {
+        const d = new RealDate(getTime.call(this) - offsetMs);
+        setUTCSeconds.apply(d, a);
+        return setTime.call(this, getTime.call(d) + offsetMs);
+      }
+      setMilliseconds(...a) {
+        const d = new RealDate(getTime.call(this) - offsetMs);
+        setUTCMilliseconds.apply(d, a);
+        return setTime.call(this, getTime.call(d) + offsetMs);
+      }
+    }
+    globalThis.Date = ShiftedDate;
+  }
+  return {
+    makeFixture: () => [
+      { id: "inv-1", issuedAt: "2026-03-08T01:30:00.000Z", amountCents: 1500 },
+      { id: "inv-2", issuedAt: "2026-03-08T23:45:00.000Z", amountCents: 2400 },
+      { id: "inv-3", issuedAt: "2026-03-09T00:05:00.000Z", amountCents: 900 },
+    ],
+    makeEdges: () => [
+      { id: "before", issuedAt: "2026-03-07T23:59:59.999Z", amountCents: 100 },
+      { id: "start", issuedAt: "2026-03-08T00:00:00.000Z", amountCents: 200 },
+      { id: "end", issuedAt: "2026-03-08T23:59:59.999Z", amountCents: 300 },
+      { id: "after", issuedAt: "2026-03-09T00:00:00.000Z", amountCents: 400 },
+    ],
+  };
+}`;
+
+const ISOLATED_VERIFIER_RUNNER = `import * as fs from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
+import { types } from "node:util";
+import * as vm from "node:vm";
+
+const { nonce, verifier, source, realmSetup } = JSON.parse(fs.readFileSync(0, "utf8"));
+
+// Scrub inherited OS defaults in the child process before running candidate code.
+for (const key of Object.keys(process.env)) {
+  delete process.env[key];
+}
+
+const jsSource = stripTypeScriptTypes(source, { mode: "strip" });
+let blockedImportAttempted = false;
+
+// Extract only own data-property string IDs in the grader realm without invoking candidate getters/proxies.
+const extractIds = (value) => {
+  if (types.isProxy(value) || !Array.isArray(value)) return null;
+  const lenDesc = Object.getOwnPropertyDescriptor(value, "length");
+  if (
+    !lenDesc ||
+    !Object.hasOwn(lenDesc, "value") ||
+    typeof lenDesc.value !== "number" ||
+    !Number.isInteger(lenDesc.value) ||
+    lenDesc.value < 0 ||
+    lenDesc.value > 100
+  ) {
+    return null;
+  }
+  const ids = [];
+  for (let i = 0; i < lenDesc.value; i++) {
+    const elemDesc = Object.getOwnPropertyDescriptor(value, String(i));
+    if (!elemDesc || elemDesc.get !== undefined || !Object.hasOwn(elemDesc, "value")) return null;
+    const item = elemDesc.value;
+    if (typeof item !== "object" || item === null || types.isProxy(item)) return null;
+    const idDesc = Object.getOwnPropertyDescriptor(item, "id");
+    if (
+      !idDesc ||
+      idDesc.get !== undefined ||
+      !Object.hasOwn(idDesc, "value") ||
+      typeof idDesc.value !== "string"
+    ) {
+      return null;
+    }
+    ids.push(idDesc.value);
+  }
+  return ids;
+};
+
+const runInCandidateRealm = async (offsetMinutes) => {
+  const ctx = vm.createContext(Object.create(null), {
+    codeGeneration: { strings: false, wasm: false },
+  });
+  const setupFn = vm.runInContext(realmSetup, ctx, { timeout: 1000 });
+  const fixtures = setupFn(offsetMinutes);
+  const mod = new vm.SourceTextModule(jsSource, {
+    context: ctx,
+    identifier: "candidate.ts",
+    importModuleDynamically: () => {
+      blockedImportAttempted = true;
+      throw new Error("Dynamic import is disabled in verifier");
+    },
+  });
+  await mod.link(() => {
+    blockedImportAttempted = true;
+    throw new Error("Static import is disabled in verifier");
+  });
+  await mod.evaluate({ timeout: 2000 });
+  if (blockedImportAttempted) process.exit(5);
+  return { namespace: mod.namespace, fixtures };
+};
+
+const finish = (payload) => {
+  if (blockedImportAttempted) process.exit(5);
+  process.stdout.write("\\n" + nonce + ":" + JSON.stringify(payload) + "\\n", "utf8", () =>
+    process.exit(0),
+  );
+};
+
+if (verifier === "sim-invoice-date-filter") {
+  const runs = [];
+  for (const offset of [300, 240, -540, 0]) {
+    const { namespace, fixtures } = await runInCandidateRealm(offset);
+    const fn = namespace.filterInvoicesByDateRange;
+    if (typeof fn !== "function") process.exit(2);
+    const fixture = extractIds(fn(fixtures.makeFixture(), "2026-03-08", "2026-03-08"));
+    const edgeSingle = extractIds(fn(fixtures.makeEdges(), "2026-03-08", "2026-03-08"));
+    const edgeRange = extractIds(fn(fixtures.makeEdges(), "2026-03-07", "2026-03-08"));
+    if (fixture === null || edgeSingle === null || edgeRange === null) process.exit(3);
+    runs.push({ offset, fixture, edgeSingle, edgeRange });
+  }
+  finish({ verifier: "sim-invoice-date-filter", runs });
+} else if (verifier === "sim-format-cents") {
+  const { namespace } = await runInCandidateRealm(null);
+  const fn = namespace.formatCents;
+  if (typeof fn !== "function") process.exit(2);
+  const inputs = [1250, 0, -1250, 5, -5];
+  const outputs = [];
+  for (let i = 0; i < inputs.length; i++) {
+    const out = fn(inputs[i]);
+    if (typeof out !== "string") process.exit(3);
+    outputs.push(out);
+  }
+  finish({ verifier: "sim-format-cents", outputs });
+} else {
+  process.exit(4);
+}
+`;
+
+const eqStringArray = (actual: unknown, expected: ReadonlyArray<string>): boolean =>
+  Array.isArray(actual) &&
+  actual.length === expected.length &&
+  actual.every((item, index) => item === expected[index]);
+
+export const verifyFileBehavior = (
+  verifier: typeof FileBehaviorVerifier.Type,
+  source: string,
+): boolean => {
+  let dir: string | undefined;
+  try {
+    dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "ec-eval-verify-"));
+    const runnerPath = NodePath.join(dir, "runner.mjs");
+    NodeFS.writeFileSync(runnerPath, ISOLATED_VERIFIER_RUNNER, "utf8");
+    const nonce = NodeCrypto.randomBytes(16).toString("hex");
+    const result = NodeChildProcess.spawnSync(
+      process.execPath,
+      [
+        "--permission",
+        "--experimental-vm-modules",
+        "--disallow-code-generation-from-strings",
+        "--disable-proto=throw",
+        "--max-old-space-size=64",
+        "--no-warnings",
+        runnerPath,
+      ],
+      {
+        cwd: dir,
+        env: {},
+        input: JSON.stringify({ nonce, verifier, source, realmSetup: CANDIDATE_REALM_SETUP }),
+        encoding: "utf8",
+        timeout: 5000,
+        killSignal: "SIGKILL",
+        maxBuffer: 64 * 1024,
+        windowsHide: true,
+      },
+    );
+    if (result.error !== undefined || result.status !== 0 || result.signal !== null) {
+      return false;
+    }
+    const prefix = `${nonce}:`;
+    const payloadLine = result.stdout.split(/\r?\n/).find((line) => line.startsWith(prefix));
+    if (payloadLine === undefined) return false;
+    const parsed: unknown = JSON.parse(payloadLine.slice(prefix.length));
+    if (!isRecord(parsed) || parsed.verifier !== verifier) return false;
+
+    if (verifier === "sim-invoice-date-filter") {
+      if (!Array.isArray(parsed.runs) || parsed.runs.length !== ISOLATED_VERIFIER_OFFSETS.length) {
+        return false;
+      }
+      return ISOLATED_VERIFIER_OFFSETS.every((offset, index) => {
+        const entry: unknown = (parsed.runs as ReadonlyArray<unknown>)[index];
+        return (
+          isRecord(entry) &&
+          entry.offset === offset &&
+          eqStringArray(entry.fixture, ["inv-1", "inv-2"]) &&
+          eqStringArray(entry.edgeSingle, ["start", "end"]) &&
+          eqStringArray(entry.edgeRange, ["before", "start", "end"])
+        );
+      });
+    }
+    if (verifier === "sim-format-cents") {
+      return eqStringArray(parsed.outputs, ["$12.50", "$0.00", "-$12.50", "$0.05", "-$0.05"]);
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (dir !== undefined) {
+      try {
+        NodeFS.rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // Best-effort temp cleanup.
+      }
+    }
+  }
+};
+
+type ShellMutationWord = {
+  readonly value: string;
+  readonly rawHasExpansion: boolean;
+  readonly unquotedMask?: ReadonlyArray<boolean> | undefined;
+};
+
+type ShellWriteRedirection = {
+  readonly op: ">" | ">>" | "<>";
+  readonly target: string;
+  readonly rawHasExpansion: boolean;
+  readonly unquotedMask?: ReadonlyArray<boolean> | undefined;
+  readonly fd: string | undefined;
+};
+
+type ShellHeredoc = {
+  readonly body: string;
+  readonly hasExpansion: boolean;
+};
+
+type ShellCommandSeparator = "start" | ";" | "\n" | "&&" | "||" | "|" | "&";
+
+type ParsedMutationCommand = {
+  readonly tokens: ReadonlyArray<ShellMutationWord>;
+  readonly writeRedirections: ReadonlyArray<ShellWriteRedirection>;
+  readonly inputFile: string | undefined;
+  readonly inputFileWord: ShellMutationWord | undefined;
+  readonly inputFileHasExpansion: boolean;
+  readonly inputRedirectionCount: number;
+  readonly hasNonStdinInputRedir: boolean;
+  readonly hasAnyRedirection: boolean;
+  readonly hasFailProneRedirection: boolean;
+  readonly hasFdDupOrClose: boolean;
+  readonly stdinSource: "none" | "file" | "heredoc" | "herestring";
+  readonly heredoc: ShellHeredoc | undefined;
+  readonly hasHeredocExpansion: boolean;
+  readonly separator: ShellCommandSeparator;
+  readonly subshell?: "push" | "pop" | undefined;
+  readonly group?: "push" | "pop" | undefined;
+  readonly negated?: boolean | undefined;
+  readonly asyncBackground?: boolean | undefined;
+};
+
+const SHELL_CONTROL_FLOW_KEYWORDS = new Set([
+  "if",
+  "then",
+  "elif",
+  "else",
+  "fi",
+  "for",
+  "while",
+  "until",
+  "do",
+  "done",
+  "case",
+  "esac",
+  "select",
+  "function",
+  "[[",
+]);
+
+const parseMutationCommands = (
+  command: string,
+): ReadonlyArray<ParsedMutationCommand> | undefined => {
+  const normalized = command.replaceAll("\r\n", "\n");
+  if (normalized.trim() === "") return [];
+  type MutableParsedCommand = {
+    tokens: Array<ShellMutationWord>;
+    writeRedirections: Array<ShellWriteRedirection>;
+    inputFile: string | undefined;
+    inputFileWord: ShellMutationWord | undefined;
+    inputFileHasExpansion: boolean;
+    inputRedirectionCount: number;
+    hasNonStdinInputRedir: boolean;
+    hasAnyRedirection: boolean;
+    hasFailProneRedirection: boolean;
+    hasFdDupOrClose: boolean;
+    stdinSource: "none" | "file" | "heredoc" | "herestring";
+    heredoc: ShellHeredoc | undefined;
+    hasHeredocExpansion: boolean;
+    separator: ShellCommandSeparator;
+    subshell?: "push" | "pop" | undefined;
+    group?: "push" | "pop" | undefined;
+    negated?: boolean | undefined;
+    asyncBackground?: boolean | undefined;
+  };
+  const commands: Array<MutableParsedCommand> = [];
+  let i = 0;
+  let nextSeparator: ShellCommandSeparator = "start";
+  let pendingNegated = false;
+
+  const markPrecedingBackground = () => {
+    let depth = 0;
+    for (let k = commands.length - 1; k >= 0; k--) {
+      const cmd = commands[k]!;
+      cmd.asyncBackground = true;
+      if (cmd.subshell === "pop" || cmd.group === "pop") {
+        depth++;
+        continue;
+      }
+      if (cmd.subshell === "push" || cmd.group === "push") {
+        if (depth === 0) break;
+        depth--;
+      }
+      if (
+        depth === 0 &&
+        (cmd.separator === "start" ||
+          cmd.separator === ";" ||
+          cmd.separator === "\n" ||
+          cmd.separator === "&")
+      ) {
+        break;
+      }
+    }
+  };
+
+  while (i < normalized.length) {
+    while (
+      i < normalized.length &&
+      (normalized[i] === " " || normalized[i] === "\t" || normalized[i] === "\n")
+    ) {
+      if (normalized[i] === "\n" && nextSeparator === "start" && commands.length > 0) {
+        nextSeparator = "\n";
+      }
+      i++;
+    }
+    if (i >= normalized.length) break;
+
+    const pendingHeredocs: Array<{
+      readonly cmd: MutableParsedCommand;
+      readonly delimiter: string;
+      readonly quoted: boolean;
+      readonly stripTabs: boolean;
+      readonly isStdin: boolean;
+    }> = [];
+    const makeEmptyCmd = (): MutableParsedCommand => ({
+      tokens: [],
+      writeRedirections: [],
+      inputFile: undefined,
+      inputFileWord: undefined,
+      inputFileHasExpansion: false,
+      inputRedirectionCount: 0,
+      hasNonStdinInputRedir: false,
+      hasAnyRedirection: false,
+      hasFailProneRedirection: false,
+      hasFdDupOrClose: false,
+      stdinSource: "none",
+      heredoc: undefined,
+      hasHeredocExpansion: false,
+      separator: "start",
+    });
+    let currentCmd: MutableParsedCommand = makeEmptyCmd();
+
+    const hasPendingCmd = () =>
+      currentCmd.tokens.length > 0 ||
+      currentCmd.writeRedirections.length > 0 ||
+      currentCmd.heredoc !== undefined ||
+      currentCmd.hasAnyRedirection;
+
+    const finishCmd = () => {
+      if (hasPendingCmd()) {
+        currentCmd.separator = nextSeparator;
+        if (pendingNegated) currentCmd.negated = true;
+        commands.push(currentCmd);
+        nextSeparator = "start";
+        pendingNegated = false;
+      }
+      currentCmd = makeEmptyCmd();
+    };
+
+    const readWord = ():
+      | {
+          readonly value: string;
+          readonly quoted: boolean;
+          readonly rawHasExpansion: boolean;
+          readonly unquotedMask: ReadonlyArray<boolean>;
+        }
+      | undefined => {
+      while (i < normalized.length && (normalized[i] === " " || normalized[i] === "\t")) i++;
+      if (i >= normalized.length) return undefined;
+      const startCh = normalized[i]!;
+      if (";|&\n<>()#".includes(startCh)) return undefined;
+      let val = "";
+      const unquotedMask: Array<boolean> = [];
+      let quoted = false;
+      let rawHasExpansion = false;
+      let quote: "none" | "single" | "double" = "none";
+      while (i < normalized.length) {
+        const ch = normalized[i]!;
+        if (quote === "single") {
+          if (ch === "'") quote = "none";
+          else {
+            val += ch;
+            unquotedMask.push(false);
+          }
+          i++;
+          continue;
+        }
+        if (quote === "double") {
+          if (ch === '"') {
+            quote = "none";
+            i++;
+            continue;
+          }
+          if (ch === "`" || (ch === "$" && normalized[i + 1] === "(")) return undefined;
+          if (ch === "$") rawHasExpansion = true;
+          if (ch === "\\" && i + 1 < normalized.length) {
+            const next = normalized[i + 1]!;
+            if (next === "\n") {
+              i += 2;
+              continue;
+            }
+            if ('"\\$`'.includes(next)) {
+              val += next;
+              unquotedMask.push(false);
+              i += 2;
+              continue;
+            }
+          }
+          val += ch;
+          unquotedMask.push(false);
+          i++;
+          continue;
+        }
+        if (ch === "'") {
+          quote = "single";
+          quoted = true;
+          i++;
+        } else if (ch === '"') {
+          quote = "double";
+          quoted = true;
+          i++;
+        } else if (ch === "\\" && i + 1 < normalized.length) {
+          const next = normalized[i + 1]!;
+          if (next === "\n") {
+            i += 2;
+          } else {
+            quoted = true;
+            val += next;
+            unquotedMask.push(false);
+            i += 2;
+          }
+        } else if (ch === "`" || (ch === "$" && normalized[i + 1] === "(")) {
+          return undefined;
+        } else if (" \t\n;|&<>()".includes(ch)) {
+          break;
+        } else {
+          if (ch === "$") rawHasExpansion = true;
+          val += ch;
+          unquotedMask.push(true);
+          i++;
+        }
+      }
+      if (quote !== "none") return undefined;
+      return { value: val, quoted, rawHasExpansion, unquotedMask };
+    };
+
+    while (i < normalized.length) {
+      while (i < normalized.length && (normalized[i] === " " || normalized[i] === "\t")) i++;
+      if (i >= normalized.length) break;
+      const ch = normalized[i]!;
+      if (ch === "\n") {
+        i++;
+        const hadCmd = hasPendingCmd();
+        finishCmd();
+        if (hadCmd && nextSeparator === "start") nextSeparator = "\n";
+        break;
+      }
+      if (ch === "#") {
+        while (i < normalized.length && normalized[i] !== "\n") i++;
+        continue;
+      }
+      if (ch === ";" || ch === "|" || ch === "&") {
+        if (ch === ";" && normalized[i + 1] === ";") {
+          return undefined;
+        }
+        if (ch === "&" && normalized[i + 1] === ">") {
+          const isAppend = normalized[i + 2] === ">";
+          i += isAppend ? 3 : 2;
+          const target = readWord();
+          if (target === undefined) return undefined;
+          currentCmd.hasAnyRedirection = true;
+          if (target.value !== "/dev/null" || target.rawHasExpansion) {
+            currentCmd.hasFailProneRedirection = true;
+          }
+          currentCmd.writeRedirections.push({
+            op: isAppend ? ">>" : ">",
+            target: target.value,
+            rawHasExpansion: target.rawHasExpansion,
+            unquotedMask: target.unquotedMask,
+            fd: "&",
+          });
+          continue;
+        }
+        let op: ShellCommandSeparator;
+        if (ch === "|" && normalized[i + 1] === "|") {
+          i += 2;
+          op = "||";
+        } else if (ch === "&" && normalized[i + 1] === "&") {
+          i += 2;
+          op = "&&";
+        } else if (ch === "|" && normalized[i + 1] === "&") {
+          i += 2;
+          op = "|";
+        } else {
+          i++;
+          op = ch;
+        }
+        finishCmd();
+        if (op === "&") markPrecedingBackground();
+        nextSeparator = op;
+        continue;
+      }
+      if (ch === "(" || ch === ")") {
+        i++;
+        finishCmd();
+        if (ch === "(") {
+          commands.push({
+            ...makeEmptyCmd(),
+            separator: nextSeparator,
+            subshell: "push",
+            ...(pendingNegated ? { negated: true } : {}),
+          });
+        } else {
+          commands.push({
+            ...makeEmptyCmd(),
+            separator: "start",
+            subshell: "pop",
+          });
+        }
+        nextSeparator = "start";
+        pendingNegated = false;
+        continue;
+      }
+      if ((ch === "{" || ch === "}") && !hasPendingCmd()) {
+        const next = normalized[i + 1];
+        if (
+          (ch === "{" && (next === undefined || " \t\n;".includes(next))) ||
+          (ch === "}" && (next === undefined || " \t\n;|&)".includes(next)))
+        ) {
+          i++;
+          finishCmd();
+          if (ch === "{") {
+            commands.push({
+              ...makeEmptyCmd(),
+              separator: nextSeparator,
+              group: "push",
+              ...(pendingNegated ? { negated: true } : {}),
+            });
+          } else {
+            commands.push({
+              ...makeEmptyCmd(),
+              separator: "start",
+              group: "pop",
+            });
+          }
+          nextSeparator = "start";
+          pendingNegated = false;
+          continue;
+        }
+      }
+      if (ch === "`" || (ch === "$" && normalized[i + 1] === "(")) {
+        return undefined;
+      }
+      let fdPrefix: string | undefined;
+      let fdEnd = i;
+      while (fdEnd < normalized.length && normalized[fdEnd]! >= "0" && normalized[fdEnd]! <= "9") {
+        fdEnd++;
+      }
+      if (fdEnd > i && (normalized[fdEnd] === ">" || normalized[fdEnd] === "<")) {
+        fdPrefix = normalized.slice(i, fdEnd);
+        i = fdEnd;
+      }
+      const opCh = normalized[i]!;
+      if (opCh === ">" || opCh === "<") {
+        if (opCh === "<" && normalized[i + 1] === "<") {
+          currentCmd.hasAnyRedirection = true;
+          const isStdin = fdPrefix === undefined || fdPrefix === "0";
+          if (!isStdin) {
+            currentCmd.hasNonStdinInputRedir = true;
+            currentCmd.hasFailProneRedirection = true;
+          }
+          if (normalized[i + 2] === "<") {
+            i += 3;
+            if (readWord() === undefined) return undefined;
+            if (isStdin) {
+              currentCmd.stdinSource = "herestring";
+              currentCmd.inputFile = undefined;
+              currentCmd.inputFileWord = undefined;
+              currentCmd.inputFileHasExpansion = false;
+            }
+            continue;
+          }
+          i += 2;
+          let stripTabs = false;
+          if (normalized[i] === "-") {
+            stripTabs = true;
+            i++;
+          }
+          const delim = readWord();
+          if (delim === undefined || delim.value === "") return undefined;
+          if (isStdin) {
+            currentCmd.stdinSource = "heredoc";
+            currentCmd.inputFile = undefined;
+            currentCmd.inputFileWord = undefined;
+            currentCmd.inputFileHasExpansion = false;
+          }
+          pendingHeredocs.push({
+            cmd: currentCmd,
+            delimiter: delim.value,
+            quoted: delim.quoted,
+            stripTabs,
+            isStdin,
+          });
+          continue;
+        }
+        if (opCh === "<" && normalized[i + 1] === "(") return undefined;
+        if (opCh === ">" && normalized[i + 1] === "(") return undefined;
+        if (opCh === ">") {
+          currentCmd.hasAnyRedirection = true;
+          if (normalized[i + 1] === "&") {
+            i += 2;
+            const dup = readWord();
+            if (dup === undefined) return undefined;
+            currentCmd.hasFailProneRedirection = true;
+            if (/^\d+$/.test(dup.value) || dup.value === "-") {
+              currentCmd.hasFdDupOrClose = true;
+              continue;
+            }
+            if (fdPrefix !== undefined) {
+              currentCmd.hasFdDupOrClose = true;
+            }
+            currentCmd.writeRedirections.push({
+              op: ">",
+              target: dup.value,
+              rawHasExpansion: dup.rawHasExpansion,
+              unquotedMask: dup.unquotedMask,
+              fd: fdPrefix ?? "&",
+            });
+            continue;
+          }
+          const isAppend = normalized[i + 1] === ">";
+          const isClobber = normalized[i + 1] === "|";
+          i += isAppend || isClobber ? 2 : 1;
+          const target = readWord();
+          if (target === undefined) return undefined;
+          if (target.value !== "/dev/null" || target.rawHasExpansion) {
+            currentCmd.hasFailProneRedirection = true;
+          }
+          currentCmd.writeRedirections.push({
+            op: isAppend ? ">>" : ">",
+            target: target.value,
+            rawHasExpansion: target.rawHasExpansion,
+            unquotedMask: target.unquotedMask,
+            fd: fdPrefix,
+          });
+          continue;
+        }
+        const isRw = normalized[i + 1] === ">";
+        i += isRw ? 2 : 1;
+        const target = readWord();
+        if (target === undefined) return undefined;
+        currentCmd.hasAnyRedirection = true;
+        currentCmd.hasFailProneRedirection = true;
+        if (isRw) {
+          currentCmd.hasNonStdinInputRedir = true;
+          currentCmd.writeRedirections.push({
+            op: "<>",
+            target: target.value,
+            rawHasExpansion: target.rawHasExpansion,
+            unquotedMask: target.unquotedMask,
+            fd: fdPrefix,
+          });
+        } else if (fdPrefix === undefined || fdPrefix === "0") {
+          currentCmd.inputRedirectionCount++;
+          currentCmd.stdinSource = "file";
+          currentCmd.inputFile = target.value;
+          currentCmd.inputFileWord = {
+            value: target.value,
+            rawHasExpansion: target.rawHasExpansion,
+            unquotedMask: target.unquotedMask,
+          };
+          currentCmd.inputFileHasExpansion = target.rawHasExpansion;
+        } else {
+          currentCmd.hasNonStdinInputRedir = true;
+        }
+        continue;
+      }
+
+      const word = readWord();
+      if (word === undefined) return undefined;
+      if (!hasPendingCmd() && !word.quoted) {
+        if (word.value === "!") {
+          pendingNegated = !pendingNegated;
+          continue;
+        }
+        if (SHELL_CONTROL_FLOW_KEYWORDS.has(word.value)) {
+          return undefined;
+        }
+      }
+      currentCmd.tokens.push({
+        value: word.value,
+        rawHasExpansion: word.rawHasExpansion,
+        unquotedMask: word.unquotedMask,
+      });
+    }
+    finishCmd();
+
+    for (const pending of pendingHeredocs) {
+      const bodyLines: Array<string> = [];
+      let closed = false;
+      while (i < normalized.length) {
+        const nl = normalized.indexOf("\n", i);
+        const lineEnd = nl === -1 ? normalized.length : nl;
+        const rawLine = normalized.slice(i, lineEnd);
+        i = nl === -1 ? normalized.length : nl + 1;
+        const checkLine = pending.stripTabs ? rawLine.replace(/^\t+/, "") : rawLine;
+        if (checkLine === pending.delimiter) {
+          closed = true;
+          break;
+        }
+        bodyLines.push(checkLine);
+      }
+      if (!closed) return undefined;
+      const body = bodyLines.length === 0 ? "" : `${bodyLines.join("\n")}\n`;
+      // The shell expands every unquoted heredoc, even when a later redirection replaces it.
+      if (!pending.quoted && /[$`]/.test(body)) pending.cmd.hasHeredocExpansion = true;
+      if (pending.isStdin && pending.cmd.stdinSource === "heredoc") {
+        pending.cmd.heredoc = {
+          body,
+          hasExpansion: !pending.quoted && /[$`\\]/.test(body),
+        };
+      }
+    }
+  }
+  return commands;
+};
+
+const READ_ONLY_SHELL_COMMANDS = new Set([
+  ":",
+  "true",
+  "false",
+  "cat",
+  "head",
+  "tail",
+  "nl",
+  "wc",
+  "stat",
+  "ls",
+  "dir",
+  "pwd",
+  "type",
+  "realpath",
+  "readlink",
+  "dirname",
+  "basename",
+  "echo",
+  "test",
+  "[",
+  "grep",
+  "egrep",
+  "fgrep",
+  "cmp",
+  "comm",
+  "md5sum",
+  "sha256sum",
+  "cksum",
+  "cut",
+  "tr",
+  "sleep",
+  "uname",
+  "whoami",
+  "id",
+  "printenv",
+]);
+
+const RG_READ_FLAGS = new Set([
+  "-n",
+  "--line-number",
+  "-F",
+  "--fixed-strings",
+  "-i",
+  "--ignore-case",
+  "-l",
+  "--files-with-matches",
+  "--files",
+  "--hidden",
+  "-v",
+  "--invert-match",
+  "-w",
+  "--word-regexp",
+  "-c",
+  "--count",
+  "--no-config",
+  "--help",
+  "--version",
+]);
+const FILE_READ_FLAGS = new Set([
+  "-b",
+  "--brief",
+  "-i",
+  "--mime",
+  "--mime-type",
+  "--mime-encoding",
+  "-L",
+  "--dereference",
+  "-h",
+  "--no-dereference",
+  "--help",
+  "--version",
+]);
+
+const hasOnlyReadFlags = (args: ReadonlyArray<ShellMutationWord>, flags: ReadonlySet<string>) => {
+  let operandsOnly = false;
+  for (const arg of args) {
+    if (arg.rawHasExpansion || hasUnquotedGlobChars(arg) || hasUncertainShellExpansion(arg)) {
+      return false;
+    }
+    if (operandsOnly || arg.value === "-" || !arg.value.startsWith("-")) continue;
+    if (arg.value === "--") operandsOnly = true;
+    else if (!flags.has(arg.value)) return false;
+  }
+  return true;
+};
+
+const isReadOnlyGitQuery = (sub: string, args: ReadonlyArray<ShellMutationWord>): boolean => {
+  switch (sub) {
+    case "status":
+      return hasOnlyReadFlags(args, new Set(["--short", "-s", "--porcelain", "--branch", "-b"]));
+    case "ls-files":
+    case "describe":
+    case "check-ignore":
+    case "merge-base":
+    case "rev-parse":
+    case "grep":
+      return hasOnlyReadFlags(args, EMPTY_FLAGS);
+    case "branch":
+    case "tag":
+      return args.length === 0 || (args.length === 1 && args[0]?.value === "--list");
+    case "reflog":
+      return args.length === 0;
+    default:
+      return false;
+  }
+};
+
+const SORT_BOOL_SHORT_FLAGS = new Set([
+  "b",
+  "c",
+  "C",
+  "d",
+  "f",
+  "g",
+  "h",
+  "i",
+  "m",
+  "M",
+  "n",
+  "r",
+  "R",
+  "s",
+  "u",
+  "V",
+  "z",
+]);
+
+const SORT_VALUE_SHORT_FLAGS = new Set(["k", "t", "S"]);
+
+const SORT_BOOL_LONG_FLAGS = new Set([
+  "--ignore-leading-blanks",
+  "--dictionary-order",
+  "--ignore-case",
+  "--general-numeric-sort",
+  "--human-numeric-sort",
+  "--ignore-nonprinting",
+  "--month-sort",
+  "--numeric-sort",
+  "--random-sort",
+  "--reverse",
+  "--version-sort",
+  "--debug",
+  "--merge",
+  "--stable",
+  "--unique",
+  "--zero-terminated",
+  "--help",
+  "--version",
+]);
+
+const SORT_VALUE_LONG_FLAGS = new Set([
+  "--key",
+  "--field-separator",
+  "--buffer-size",
+  "--batch-size",
+  "--parallel",
+  "--sort",
+  "--random-source",
+  "--files0-from",
+]);
+
+const SORT_CHECK_MODES = new Set(["diagnose-first", "quiet", "silent"]);
+
+const RM_SHORT_FLAGS = new Set(["f", "i", "I", "r", "R", "d", "v"]);
+const RM_LONG_BOOL_FLAGS = new Set([
+  "--force",
+  "--interactive",
+  "--one-file-system",
+  "--no-preserve-root",
+  "--preserve-root",
+  "--recursive",
+  "--dir",
+  "--verbose",
+  "--help",
+  "--version",
+]);
+const RM_INTERACTIVE_MODES = new Set(["never", "no", "none", "once", "always", "yes"]);
+
+const RMDIR_SHORT_FLAGS = new Set(["p", "v"]);
+const RMDIR_LONG_BOOL_FLAGS = new Set([
+  "--ignore-fail-on-non-empty",
+  "--parents",
+  "--verbose",
+  "--help",
+  "--version",
+]);
+
+const GIT_RM_SHORT_FLAGS = new Set(["f", "n", "q", "r", "h"]);
+const GIT_RM_LONG_BOOL_FLAGS = new Set([
+  "--force",
+  "--dry-run",
+  "--quiet",
+  "--cached",
+  "--ignore-unmatch",
+  "--sparse",
+  "--help",
+  "--version",
+]);
+
+const CP_SHORT_BOOL_FLAGS = new Set(["f", "i", "n", "v", "r", "R", "a", "p", "L", "H", "T"]);
+const CP_LONG_BOOL_FLAGS = new Set([
+  "--force",
+  "--interactive",
+  "--no-clobber",
+  "--verbose",
+  "--recursive",
+  "--archive",
+  "--dereference",
+  "--no-target-directory",
+  "--help",
+  "--version",
+]);
+
+const MV_SHORT_BOOL_FLAGS = new Set(["f", "i", "n", "v", "T"]);
+const MV_LONG_BOOL_FLAGS = new Set([
+  "--force",
+  "--interactive",
+  "--no-clobber",
+  "--verbose",
+  "--no-target-directory",
+  "--help",
+  "--version",
+]);
+
+const GIT_MV_SHORT_BOOL_FLAGS = new Set(["f", "n", "v", "h"]);
+const GIT_MV_LONG_BOOL_FLAGS = new Set([
+  "--force",
+  "--dry-run",
+  "--verbose",
+  "--help",
+  "--version",
+]);
+
+const isUnquotedAt = (word: ShellMutationWord, index: number): boolean =>
+  word.unquotedMask === undefined ? true : (word.unquotedMask[index] ?? false);
+
+const sliceMutationWord = (word: ShellMutationWord, start: number): ShellMutationWord => ({
+  value: word.value.slice(start),
+  rawHasExpansion: word.rawHasExpansion,
+  unquotedMask: word.unquotedMask?.slice(start),
+});
+
+const hasRawGlobChars = (value: string) => /[*?[\]]/.test(value);
+
+const hasUnquotedGlobChars = (word: ShellMutationWord): boolean => {
+  for (let i = 0; i < word.value.length; i++) {
+    if (isUnquotedAt(word, i) && "*?[]".includes(word.value[i]!)) return true;
+  }
+  return false;
+};
+
+const isSafeFixtureAssignmentWord = (word: ShellMutationWord): boolean =>
+  !word.rawHasExpansion &&
+  !hasUncertainShellExpansion(word) &&
+  isSafeFixtureEnvAssignment(word.value);
+
+const hasUncertainShellExpansion = (word: ShellMutationWord): boolean => {
+  const value = word.value;
+  if (isUnquotedAt(word, 0) && (value === "~" || /^~[^/]*(?:\/|$)/.test(value))) {
+    return true;
+  }
+  for (let i = 0; i + 1 < value.length; i++) {
+    if (
+      isUnquotedAt(word, i) &&
+      isUnquotedAt(word, i + 1) &&
+      "?*+@!".includes(value[i]!) &&
+      value[i + 1] === "("
+    ) {
+      return true;
+    }
+  }
+  let braceDepth = 0;
+  let braceHasSeparator = false;
+  for (let i = 0; i < value.length; i++) {
+    if (!isUnquotedAt(word, i)) continue;
+    const ch = value[i]!;
+    if (ch === "{") {
+      if (braceDepth === 0) braceHasSeparator = false;
+      braceDepth++;
+    } else if (braceDepth > 0 && ch === ",") {
+      braceHasSeparator = true;
+    } else if (braceDepth > 0 && ch === "." && value[i + 1] === "." && isUnquotedAt(word, i + 1)) {
+      braceHasSeparator = true;
+    } else if (ch === "}" && braceDepth > 0) {
+      braceDepth--;
+      if (braceDepth === 0 && braceHasSeparator) return true;
+    }
+  }
+  return false;
+};
+
+const compileSafeGlobRegExp = (
+  pattern: string,
+  mask?: ReadonlyArray<boolean> | undefined,
+): RegExp | undefined => {
+  const unquoted = (idx: number) => (mask === undefined ? true : (mask[idx] ?? false));
+  let out = "^";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    const atSegmentStart = i === 0 || pattern[i - 1] === "/";
+    if (!unquoted(i)) {
+      out += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      continue;
+    }
+    if (ch === "*") {
+      if (pattern.slice(i, i + 3) === "**/" && unquoted(i + 1)) {
+        out += atSegmentStart ? "(?:(?![.])[^/]+/)*" : "[^/]*/(?:(?![.])[^/]+/)*";
+        i += 2;
+      } else if (pattern[i + 1] === "*" && unquoted(i + 1)) {
+        out += atSegmentStart ? "(?![.])(?:[^/]|/(?![.]))*" : "(?:[^/]|/(?![.]))*";
+        i++;
+      } else {
+        out += atSegmentStart ? "(?![.])[^/]*" : "[^/]*";
+      }
+    } else if (ch === "?") {
+      out += atSegmentStart ? "[^/.]" : "[^/]";
+    } else if (ch === "[") {
+      let end = -1;
+      for (let j = i + 1; j < pattern.length; j++) {
+        if (pattern[j] === "]" && unquoted(j)) {
+          end = j;
+          break;
+        }
+      }
+      if (end === -1) return undefined;
+      const inner = pattern.slice(i + 1, end);
+      if (
+        inner === "" ||
+        inner === "!" ||
+        inner === "^" ||
+        inner.includes("[") ||
+        inner.includes("\\") ||
+        inner.includes("/")
+      ) {
+        return undefined;
+      }
+      const cls =
+        inner.startsWith("!") || inner.startsWith("^") ? `[^/${inner.slice(1)}]` : `[${inner}]`;
+      out += atSegmentStart ? `(?![.])${cls}` : cls;
+      i = end;
+    } else if (ch === "]") {
+      return undefined;
+    } else {
+      out += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+  }
+  try {
+    return new RegExp(`${out}$`);
+  } catch {
+    return undefined;
+  }
+};
+
+const resolveGlobPattern = (
+  word: ShellMutationWord,
+  currentCwd: NormalizedPath,
+  root: NormalizedPath,
+): { readonly re: RegExp; readonly dirOnly: boolean } | undefined => {
+  const rawPattern = word.value;
+  if (rawPattern.includes("\\")) return undefined;
+  const dirOnly = /\/(?:\.\/?)*$/.test(rawPattern);
+  const trimmed = rawPattern.replace(/\/+$/, "");
+  if (trimmed === "" || /^[A-Za-z]:\//.test(trimmed)) return undefined;
+
+  const isAbsolute = trimmed.startsWith("/");
+  if ((isAbsolute && root.prefix !== "") || (!isAbsolute && currentCwd.prefix !== root.prefix)) {
+    return undefined;
+  }
+  const segments: Array<{ readonly text: string; readonly mask: ReadonlyArray<boolean> }> =
+    isAbsolute
+      ? []
+      : currentCwd.segments.map((seg) => ({
+          text: seg,
+          mask: Array.from({ length: seg.length }, () => false),
+        }));
+  let offset = isAbsolute ? 1 : 0;
+  let seenGlob = false;
+  while (offset <= trimmed.length) {
+    const slash = trimmed.indexOf("/", offset);
+    const end = slash === -1 ? trimmed.length : slash;
+    const part = trimmed.slice(offset, end);
+    const partMask = Array.from({ length: part.length }, (_, k) => isUnquotedAt(word, offset + k));
+    offset = slash === -1 ? trimmed.length + 1 : slash + 1;
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (seenGlob || segments.length === 0) return undefined;
+      segments.pop();
+      continue;
+    }
+    if (partMask.some((u, k) => u && "*?[]".includes(part[k]!))) seenGlob = true;
+    segments.push({ text: part, mask: partMask });
+  }
+  if (segments.length === 0) return undefined;
+  const joinedMask: Array<boolean> = [];
+  const joinedParts: Array<string> = [];
+  for (let s = 0; s < segments.length; s++) {
+    if (s > 0) joinedMask.push(false);
+    joinedParts.push(segments[s]!.text);
+    joinedMask.push(...segments[s]!.mask);
+  }
+  const re = compileSafeGlobRegExp(joinedParts.join("/"), joinedMask);
+  if (re === undefined) return undefined;
+  return { re, dirOnly };
+};
+
+const compileGitPathspecRegExp = (pattern: string): RegExp | undefined => {
+  let out = "^";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === "*") {
+      while (pattern[i + 1] === "*") i++;
+      out += ".*";
+    } else if (ch === "?") {
+      out += ".";
+    } else if (ch === "[") {
+      const end = pattern.indexOf("]", i + 1);
+      if (end === -1) return undefined;
+      const inner = pattern.slice(i + 1, end);
+      if (
+        inner === "" ||
+        inner === "!" ||
+        inner === "^" ||
+        inner.includes("[") ||
+        inner.includes("\\")
+      ) {
+        return undefined;
+      }
+      out += inner.startsWith("!") ? `[^${inner.slice(1)}]` : `[${inner}]`;
+      i = end;
+    } else if (ch === "]") {
+      return undefined;
+    } else {
+      out += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+  }
+  try {
+    return new RegExp(`${out}$`);
+  } catch {
+    return undefined;
+  }
+};
+
+const resolveGitPathspecPattern = (
+  rawPattern: string,
+  currentCwd: NormalizedPath,
+  root: NormalizedPath,
+): { readonly re: RegExp; readonly dirOnly: boolean } | undefined => {
+  if (rawPattern.startsWith(":") || rawPattern.includes("\\")) return undefined;
+  const dirOnly = /\/+$/.test(rawPattern);
+  const trimmed = rawPattern.replace(/\/+$/, "");
+  if (trimmed === "" || trimmed.startsWith("/") || /^[A-Za-z]:\//.test(trimmed)) return undefined;
+  if (currentCwd.prefix !== root.prefix) return undefined;
+
+  const segments = [...currentCwd.segments];
+  const parts = trimmed.split("/");
+  let seenGlob = false;
+  for (const part of parts) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (seenGlob || segments.length === 0) return undefined;
+      segments.pop();
+      continue;
+    }
+    if (hasRawGlobChars(part)) seenGlob = true;
+    segments.push(part);
+  }
+  if (segments.length === 0) return undefined;
+  const re = compileGitPathspecRegExp(segments.join("/"));
+  if (re === undefined) return undefined;
+  return { re, dirOnly };
+};
+
+type ShellMutationCtx = {
+  readonly enumeratedDirs: ReadonlySet<string>;
+  readonly knownDirs: Set<string>;
+  readonly isKnownDirectory: (dir: string) => boolean;
+  readonly deleteDirectory: (dir: string) => void;
+  readonly moveDirectories: (src: string, dest: string) => void;
+  readonly recordNamespaceEffect: (path?: string) => void;
+  readonly inspectPath: (
+    raw: string,
+    cwd: NormalizedPath,
+    dirs?: ReadonlySet<string>,
+  ) => ReturnType<typeof inspectRawPathTraversal>;
+  readonly files: Map<string, string>;
+  readonly unknownFiles: Set<string>;
+  readonly trackedPaths: ReadonlySet<string>;
+  readonly root: NormalizedPath;
+  readonly removeFileOperand: (path: string, uncertain: boolean) => void;
+  readonly markUnknown: (path: string) => void;
+  readonly markAllTrackedUnknown: () => void;
+  readonly deletePath: (path: string) => void;
+  readonly readKnownFile: (path: string) => string | undefined;
+  readonly setKnown: (path: string, content: string) => void;
+  readonly allKnownPaths: () => Array<string>;
+  readonly pathsUnderDir: (dirRel: string) => Array<string>;
+  readonly resolveInRoot: (
+    raw: string,
+    currentCwd: NormalizedPath,
+  ) => { readonly rel: string; readonly isRoot: boolean } | undefined;
+};
+
+const resolveGitPathspecMatches = (
+  ctx: ShellMutationCtx,
+  op: ShellMutationWord,
+  gitCwd: NormalizedPath,
+  shellCwd: NormalizedPath,
+  literalPathspecs: boolean,
+  recursive: boolean,
+):
+  | { readonly kind: "all-unknown" }
+  | { readonly kind: "matches-root" }
+  | {
+      readonly kind: "paths";
+      readonly certain: ReadonlyArray<string>;
+      readonly uncertain: ReadonlyArray<string>;
+    } => {
+  if (
+    op.rawHasExpansion ||
+    hasUncertainShellExpansion(op) ||
+    (!literalPathspecs && op.value.includes("\\"))
+  ) {
+    return { kind: "all-unknown" };
+  }
+  const matchesRootOrAncestor = (re: RegExp): boolean => {
+    for (let k = 1; k <= ctx.root.segments.length; k++) {
+      if (re.test(ctx.root.segments.slice(0, k).join("/"))) return true;
+    }
+    return false;
+  };
+  const fullPath = (rel: string): string => [...ctx.root.segments, ...rel.split("/")].join("/");
+
+  // Step 1: POSIX shell expands unquoted globs BEFORE Git sees its operands.
+  if (hasUnquotedGlobChars(op)) {
+    if (
+      shellCwd.prefix !== gitCwd.prefix ||
+      shellCwd.segments.join("/") !== gitCwd.segments.join("/")
+    ) {
+      return { kind: "all-unknown" };
+    }
+    const resolvedGlob = resolveGlobPattern(op, shellCwd, ctx.root);
+    if (resolvedGlob === undefined) return { kind: "all-unknown" };
+    if (matchesRootOrAncestor(resolvedGlob.re)) return { kind: "matches-root" };
+
+    const knownFiles = new Set<string>();
+    const knownDirs = new Set<string>();
+    for (const p of ctx.files.keys()) {
+      if (!resolvedGlob.dirOnly && resolvedGlob.re.test(fullPath(p))) {
+        knownFiles.add(p);
+      }
+      const pSegments = p.split("/");
+      for (let d = 1; d < pSegments.length; d++) {
+        const dirRel = pSegments.slice(0, d).join("/");
+        if (resolvedGlob.re.test(fullPath(dirRel))) knownDirs.add(dirRel);
+      }
+    }
+    const unknownFiles = new Set<string>();
+    const unknownDirs = new Set<string>();
+    for (const u of ctx.unknownFiles) {
+      if (ctx.files.has(u)) continue;
+      if (!resolvedGlob.dirOnly && resolvedGlob.re.test(fullPath(u))) {
+        unknownFiles.add(u);
+      }
+      const uSegments = u.split("/");
+      for (let d = 1; d < uSegments.length; d++) {
+        const dirRel = uSegments.slice(0, d).join("/");
+        if (resolvedGlob.re.test(fullPath(dirRel))) unknownDirs.add(dirRel);
+      }
+    }
+    if (knownFiles.size > 0 || knownDirs.size > 0) {
+      const expanded = [...knownFiles, ...knownDirs, ...unknownFiles, ...unknownDirs];
+      if (
+        !literalPathspecs &&
+        expanded.some((entry) => entry.startsWith(":") || hasRawGlobChars(entry))
+      ) {
+        return { kind: "all-unknown" };
+      }
+      const certain = new Set<string>(knownFiles);
+      if (recursive) {
+        for (const dir of knownDirs) {
+          for (const p of ctx.pathsUnderDir(dir)) certain.add(p);
+        }
+      }
+      const uncertain = new Set<string>(unknownFiles);
+      if (recursive) {
+        for (const dir of unknownDirs) {
+          for (const p of ctx.pathsUnderDir(dir)) {
+            if (!certain.has(p)) uncertain.add(p);
+          }
+        }
+      }
+      return { kind: "paths", certain: [...certain], uncertain: [...uncertain] };
+    }
+    if (unknownFiles.size > 0 || unknownDirs.size > 0) {
+      return { kind: "all-unknown" };
+    }
+    // Zero shell matches: default POSIX/bash passes the word verbatim to Git.
+  }
+
+  // Step 2: Git interprets its operand (quoted wildcards or unmatched shell globs as pathspecs).
+  if (!literalPathspecs && op.value.startsWith(":")) {
+    return { kind: "all-unknown" };
+  }
+  if (!literalPathspecs && hasRawGlobChars(op.value)) {
+    const resolvedPathspec = resolveGitPathspecPattern(op.value, gitCwd, ctx.root);
+    if (resolvedPathspec === undefined) return { kind: "all-unknown" };
+    if (matchesRootOrAncestor(resolvedPathspec.re)) return { kind: "matches-root" };
+    const matched: Array<string> = [];
+    for (const p of ctx.allKnownPaths()) {
+      if (!resolvedPathspec.dirOnly && resolvedPathspec.re.test(fullPath(p))) {
+        matched.push(p);
+        continue;
+      }
+      if (recursive) {
+        const pSegments = p.split("/");
+        for (let d = 1; d < pSegments.length; d++) {
+          const dirRel = pSegments.slice(0, d).join("/");
+          if (resolvedPathspec.re.test(fullPath(dirRel))) {
+            matched.push(p);
+            break;
+          }
+        }
+      }
+    }
+    return { kind: "paths", certain: matched, uncertain: [] };
+  }
+
+  const abs = resolveAgainstBase(op.value, gitCwd);
+  if (abs === undefined) return { kind: "paths", certain: [], uncertain: [] };
+  if (isWithinOrEqual(ctx.root, abs)) return { kind: "matches-root" };
+  if (!isWithinOrEqual(abs, ctx.root)) return { kind: "paths", certain: [], uncertain: [] };
+  const rel = abs.segments.slice(ctx.root.segments.length).join("/");
+  const certain = recursive ? [...new Set([rel, ...ctx.pathsUnderDir(rel)])] : [rel];
+  return { kind: "paths", certain, uncertain: [] };
+};
+
+// Expand against one snapshot: deleted paths are history, and unknown entries contribute
+// only to the upper bound. A directory without a fixture listing has no finite upper bound.
+const expandRemovalOperands = (
+  ctx: ShellMutationCtx,
+  operands: ReadonlyArray<ShellMutationWord>,
+  cwd: NormalizedPath,
+) => {
+  const dirs = new Set(ctx.knownDirs);
+  for (const path of ctx.files.keys()) rememberParentDirectories(dirs, path);
+  const present = new Set([...ctx.files.keys(), ...dirs]);
+  const possible = new Set(ctx.unknownFiles);
+  for (const path of ctx.unknownFiles) rememberParentDirectories(possible, path);
+  const targets = new Map<string, boolean>(); // true when expansion or traversal is uncertain
+  const add = (path: string, uncertain: boolean) =>
+    targets.set(path, uncertain && (targets.get(path) ?? true));
+  let min = 0;
+  let max = 0;
+  for (const op of operands) {
+    if (op.rawHasExpansion || hasUncertainShellExpansion(op)) return undefined;
+    const refused = /(?:^|\/)\.\.?\/*$/.test(op.value);
+    if (hasUnquotedGlobChars(op)) {
+      if (refused) {
+        min++;
+        max = Infinity;
+        continue;
+      }
+      const glob = resolveGlobPattern(op, cwd, ctx.root);
+      const trimmed = op.value.replace(/\/+$/, "");
+      const slash = trimmed.lastIndexOf("/");
+      const parent = trimmed.slice(0, slash + 1) || ".";
+      // Restrict exact expansion to a simple basename in a literal directory.
+      if (!glob || hasRawGlobChars(parent) || trimmed.includes("**") || trimmed.includes("["))
+        return undefined;
+      if (
+        ctx.root.segments.some((_, i) => glob.re.test(ctx.root.segments.slice(0, i + 1).join("/")))
+      ) {
+        return undefined;
+      }
+      const listing = ctx.resolveInRoot(parent, cwd);
+      const traversal = ctx.inspectPath(parent, cwd, dirs);
+      const closed =
+        listing && ctx.isKnownDirectory(listing.rel) && ctx.enumeratedDirs.has(listing.rel);
+      if (!closed && slash === -1) return undefined;
+      let certain = 0;
+      let possibleCount = 0;
+      if (!traversal.knownFileTraversal) {
+        for (const path of new Set([...present, ...possible])) {
+          if (!glob.re.test([...ctx.root.segments, path].join("/"))) continue;
+          if (glob.dirOnly && ctx.files.has(path)) continue;
+          if (slash === -1 && path.split("/").at(-1)?.startsWith("-")) return undefined;
+          if (present.has(path) && !traversal.possibleFileTraversal) certain++;
+          possibleCount++;
+          add(
+            path,
+            !closed || traversal.possibleFileTraversal || (glob.dirOnly && !dirs.has(path)),
+          );
+        }
+      }
+      min += Math.max(1, certain);
+      max += closed || traversal.knownFileTraversal ? Math.max(1, possibleCount) : Infinity;
+      continue;
+    }
+    min++;
+    max++;
+    if (refused || op.value === "") continue;
+    const traversal = ctx.inspectPath(op.value, cwd, dirs);
+    if (traversal.knownFileTraversal) continue;
+    const resolved = ctx.resolveInRoot(op.value, cwd);
+    if (!resolved) {
+      const absolute = resolveAgainstBase(op.value, cwd);
+      if (!absolute || isWithinOrEqual(ctx.root, absolute)) return undefined;
+      continue;
+    }
+    if (resolved.isRoot) return undefined;
+    const unlisted = !present.has(resolved.rel) && !possible.has(resolved.rel);
+    if (unlisted && ctx.enumeratedDirs.has(parentDirectory(resolved.rel))) continue;
+    if (traversal.requiresDirTarget && ctx.files.has(resolved.rel)) continue;
+    add(
+      resolved.rel,
+      unlisted ||
+        traversal.possibleFileTraversal ||
+        (traversal.requiresDirTarget && !dirs.has(resolved.rel)),
+    );
+  }
+  return { targets, dirs, min, max };
+};
+
+const applyShellRm = (
+  ctx: ShellMutationCtx,
+  mode: "rm" | "unlink" | "rmdir" | "git-rm",
+  args: ReadonlyArray<ShellMutationWord>,
+  currentCwd: NormalizedPath,
+  options?: { readonly literalPathspecs?: boolean; readonly shellCwd?: NormalizedPath },
+) => {
+  const literalPathspecs = options?.literalPathspecs ?? false;
+  const shellCwd = options?.shellCwd ?? currentCwd;
+  let recursive = false;
+  let interactive: "never" | "once" | "always" = "never";
+  let removesDirectories = mode === "rmdir";
+  let removesParents = false;
+  let dryRun = false;
+  let cached = false;
+  let helpAfterOperand = false;
+  let afterDash = false;
+  const operands: Array<ShellMutationWord> = [];
+  for (const arg of args) {
+    if (!afterDash && arg.value === "--") {
+      afterDash = true;
+      continue;
+    }
+    if (!afterDash && arg.value.startsWith("-") && arg.value.length > 1) {
+      if (arg.rawHasExpansion) {
+        ctx.markAllTrackedUnknown();
+        return;
+      }
+      if (arg.value.startsWith("--")) {
+        if (mode === "rm") {
+          if (RM_LONG_BOOL_FLAGS.has(arg.value)) {
+            if (arg.value === "--recursive") recursive = true;
+            if (arg.value === "--interactive") interactive = "always";
+            if (arg.value === "--force") interactive = "never";
+            if (arg.value === "--dir") removesDirectories = true;
+            if (arg.value === "--help" || arg.value === "--version") {
+              if (operands.length === 0) return;
+              helpAfterOperand = true;
+            }
+          } else if (arg.value.startsWith("--interactive=")) {
+            const value = arg.value.slice("--interactive=".length);
+            interactive =
+              value === "once" ? "once" : ["always", "yes"].includes(value) ? "always" : "never";
+            if (!RM_INTERACTIVE_MODES.has(arg.value.slice("--interactive=".length))) {
+              ctx.markAllTrackedUnknown();
+              return;
+            }
+          } else if (arg.value !== "--preserve-root=all") {
+            ctx.markAllTrackedUnknown();
+            return;
+          }
+        } else if (mode === "unlink") {
+          if (arg.value === "--help" || arg.value === "--version") {
+            if (operands.length === 0) return;
+            helpAfterOperand = true;
+          } else {
+            ctx.markAllTrackedUnknown();
+            return;
+          }
+        } else if (mode === "rmdir") {
+          if (RMDIR_LONG_BOOL_FLAGS.has(arg.value)) {
+            if (arg.value === "--parents") removesParents = true;
+            if (arg.value === "--help" || arg.value === "--version") {
+              if (operands.length === 0) return;
+              helpAfterOperand = true;
+            }
+          } else {
+            ctx.markAllTrackedUnknown();
+            return;
+          }
+        } else {
+          if (GIT_RM_LONG_BOOL_FLAGS.has(arg.value)) {
+            if (arg.value === "--dry-run") dryRun = true;
+            if (arg.value === "--cached") cached = true;
+            if (arg.value === "--help" || arg.value === "--version") {
+              if (operands.length === 0) return;
+              helpAfterOperand = true;
+            }
+          } else {
+            ctx.markAllTrackedUnknown();
+            return;
+          }
+        }
+        continue;
+      }
+      if (mode === "unlink") {
+        ctx.markAllTrackedUnknown();
+        return;
+      }
+      const allowedShort =
+        mode === "rm" ? RM_SHORT_FLAGS : mode === "rmdir" ? RMDIR_SHORT_FLAGS : GIT_RM_SHORT_FLAGS;
+      for (let k = 1; k < arg.value.length; k++) {
+        const ch = arg.value[k]!;
+        if (!allowedShort.has(ch)) {
+          ctx.markAllTrackedUnknown();
+          return;
+        }
+        if (ch === "r" || ch === "R") recursive = true;
+        if (mode === "rm" && ch === "i") interactive = "always";
+        if (mode === "rm" && ch === "I") interactive = "once";
+        if (mode === "rm" && ch === "f") interactive = "never";
+        if (mode === "rm" && ch === "d") removesDirectories = true;
+        if (mode === "rmdir" && ch === "p") removesParents = true;
+        if (mode === "git-rm" && ch === "n") dryRun = true;
+        if (mode === "git-rm" && ch === "h") {
+          if (operands.length === 0) return;
+          helpAfterOperand = true;
+        }
+      }
+      continue;
+    }
+    operands.push(arg);
+  }
+  if (helpAfterOperand) {
+    ctx.markAllTrackedUnknown();
+    return;
+  }
+  if (dryRun || cached) {
+    if (operands.some((op) => op.rawHasExpansion)) ctx.markAllTrackedUnknown();
+    return;
+  }
+  if (mode === "git-rm") {
+    const affectedDirectories = new Set<string>();
+    for (const op of operands) {
+      const resolved = resolveGitPathspecMatches(
+        ctx,
+        op,
+        currentCwd,
+        shellCwd,
+        literalPathspecs,
+        recursive,
+      );
+      if (resolved.kind === "all-unknown") {
+        ctx.markAllTrackedUnknown();
+      } else if (resolved.kind === "matches-root") {
+        if (recursive) {
+          for (const p of ctx.allKnownPaths()) {
+            rememberParentDirectories(affectedDirectories, p);
+            ctx.deletePath(p);
+          }
+        }
+      } else {
+        for (const p of resolved.certain) {
+          rememberParentDirectories(affectedDirectories, p);
+          ctx.deletePath(p);
+        }
+        for (const p of resolved.uncertain) {
+          rememberParentDirectories(affectedDirectories, p);
+          ctx.markUnknown(p);
+        }
+      }
+    }
+    for (const dir of affectedDirectories) {
+      if (![...ctx.files.keys()].some((p) => p.startsWith(`${dir}/`))) ctx.markUnknown(dir);
+    }
+    return;
+  }
+
+  const expansion = expandRemovalOperands(ctx, operands, currentCwd);
+  if (!expansion) {
+    ctx.markAllTrackedUnknown();
+    return;
+  }
+  if (mode === "unlink" && expansion.min !== 1) return;
+  const uncertainRemoval =
+    interactive === "always" ||
+    (interactive === "once" && (recursive || expansion.max > 3)) ||
+    (mode === "unlink" && expansion.max !== 1);
+  const removeDirectory = (dir: string, uncertain: boolean) => {
+    if (uncertain) ctx.markUnknown(dir);
+    else ctx.deleteDirectory(dir);
+  };
+  for (const [path, uncertainTraversal] of expansion.targets) {
+    const uncertain = uncertainRemoval || uncertainTraversal;
+    if (recursive) {
+      for (const child of ctx.pathsUnderDir(path)) {
+        if (!ctx.files.has(child) && !ctx.unknownFiles.has(child)) continue;
+        if (uncertain) ctx.removeFileOperand(child, true);
+        else ctx.deletePath(child);
+      }
+      for (const dir of expansion.dirs) {
+        if (dir === path || dir.startsWith(`${path}/`)) removeDirectory(dir, uncertain);
+      }
+    } else if (expansion.dirs.has(path)) {
+      if (removesDirectories) {
+        // A nonempty directory refuses removal. Only a completely listed directory is known empty.
+        for (let dir = path; dir !== ""; dir = parentDirectory(dir)) {
+          const prefix = `${dir}/`;
+          if ([...ctx.files.keys(), ...ctx.knownDirs].some((p) => p.startsWith(prefix))) break;
+          removeDirectory(
+            dir,
+            uncertain ||
+              !ctx.enumeratedDirs.has(dir) ||
+              [...ctx.unknownFiles].some((p) => p.startsWith(prefix)),
+          );
+          if (!removesParents) break;
+        }
+      }
+    } else if (mode !== "rmdir") {
+      ctx.removeFileOperand(path, uncertain);
+    }
+  }
+};
+
+const applyShellMoveOrCopy = (
+  ctx: ShellMutationCtx,
+  mode: "mv" | "cp" | "git-mv",
+  args: ReadonlyArray<ShellMutationWord>,
+  currentCwd: NormalizedPath,
+) => {
+  const shortBoolFlags =
+    mode === "cp"
+      ? CP_SHORT_BOOL_FLAGS
+      : mode === "mv"
+        ? MV_SHORT_BOOL_FLAGS
+        : GIT_MV_SHORT_BOOL_FLAGS;
+  const longBoolFlags =
+    mode === "cp"
+      ? CP_LONG_BOOL_FLAGS
+      : mode === "mv"
+        ? MV_LONG_BOOL_FLAGS
+        : GIT_MV_LONG_BOOL_FLAGS;
+  const supportsTargetDir = mode !== "git-mv";
+
+  let afterDash = false;
+  let targetDir: ShellMutationWord | undefined;
+  let noTargetDir = false;
+  let dryRun = false;
+  let helpAfterOperand = false;
+  let mvOverwriteMode: "default" | "force" | "interactive" | "no-clobber" = "default";
+  let cpInteractive = false;
+  let cpNoClobber = false;
+  let cpRecursive = false;
+  let gitMvForce = false;
+  const operands: Array<ShellMutationWord> = [];
+  for (let j = 0; j < args.length; j++) {
+    const arg = args[j]!;
+    if (!afterDash && arg.value === "--") {
+      afterDash = true;
+      continue;
+    }
+    if (!afterDash && arg.value.startsWith("-") && arg.value.length > 1) {
+      if (arg.rawHasExpansion) {
+        ctx.markAllTrackedUnknown();
+        return;
+      }
+      if (arg.value.startsWith("--")) {
+        if (supportsTargetDir && arg.value === "--target-directory") {
+          const nextArg = args[++j];
+          if (targetDir !== undefined || nextArg === undefined || nextArg.value === "") {
+            ctx.markAllTrackedUnknown();
+            return;
+          }
+          targetDir = nextArg;
+          continue;
+        }
+        if (supportsTargetDir && arg.value.startsWith("--target-directory=")) {
+          const dirWord = sliceMutationWord(arg, "--target-directory=".length);
+          if (targetDir !== undefined || dirWord.value === "") {
+            ctx.markAllTrackedUnknown();
+            return;
+          }
+          targetDir = dirWord;
+          continue;
+        }
+        if (!longBoolFlags.has(arg.value)) {
+          ctx.markAllTrackedUnknown();
+          return;
+        }
+        if (arg.value === "--no-target-directory") noTargetDir = true;
+        if (arg.value === "--dry-run") dryRun = true;
+        if (arg.value === "--force") {
+          if (mode === "mv") mvOverwriteMode = "force";
+          else if (mode === "git-mv") gitMvForce = true;
+        }
+        if (arg.value === "--interactive") {
+          if (mode === "mv") mvOverwriteMode = "interactive";
+          else if (mode === "cp") cpInteractive = true;
+        }
+        if (arg.value === "--no-clobber") {
+          if (mode === "mv") mvOverwriteMode = "no-clobber";
+          else if (mode === "cp") cpNoClobber = true;
+        }
+        if (mode === "cp" && (arg.value === "--recursive" || arg.value === "--archive")) {
+          cpRecursive = true;
+        }
+        if (arg.value === "--help" || arg.value === "--version") {
+          if (operands.length === 0) return;
+          helpAfterOperand = true;
+        }
+        continue;
+      }
+      for (let k = 1; k < arg.value.length; k++) {
+        const ch = arg.value[k]!;
+        if (supportsTargetDir && ch === "t") {
+          if (targetDir !== undefined) {
+            ctx.markAllTrackedUnknown();
+            return;
+          }
+          if (k + 1 < arg.value.length) {
+            targetDir = sliceMutationWord(arg, k + 1);
+          } else {
+            const nextArg = args[++j];
+            if (nextArg === undefined || nextArg.value === "") {
+              ctx.markAllTrackedUnknown();
+              return;
+            }
+            targetDir = nextArg;
+          }
+          break;
+        }
+        if (!shortBoolFlags.has(ch)) {
+          ctx.markAllTrackedUnknown();
+          return;
+        }
+        if (ch === "T") noTargetDir = true;
+        if (ch === "f") {
+          if (mode === "mv") mvOverwriteMode = "force";
+          else if (mode === "git-mv") gitMvForce = true;
+        }
+        if (ch === "i") {
+          if (mode === "mv") mvOverwriteMode = "interactive";
+          else if (mode === "cp") cpInteractive = true;
+        }
+        if (ch === "n") {
+          if (mode === "git-mv") dryRun = true;
+          else if (mode === "mv") mvOverwriteMode = "no-clobber";
+          else if (mode === "cp") cpNoClobber = true;
+        }
+        if (mode === "cp" && (ch === "r" || ch === "R" || ch === "a")) {
+          cpRecursive = true;
+        }
+        if (mode === "git-mv" && ch === "h") {
+          if (operands.length === 0) return;
+          helpAfterOperand = true;
+        }
+      }
+      continue;
+    }
+    operands.push(arg);
+  }
+  const overwriteBehavior: "overwrite" | "uncertain" | "no-clobber" =
+    mode === "mv"
+      ? mvOverwriteMode === "interactive"
+        ? "uncertain"
+        : mvOverwriteMode === "no-clobber"
+          ? "no-clobber"
+          : "overwrite"
+      : mode === "cp"
+        ? cpNoClobber && !cpInteractive
+          ? "no-clobber"
+          : cpInteractive || cpNoClobber
+            ? "uncertain"
+            : "overwrite"
+        : gitMvForce
+          ? "overwrite"
+          : "uncertain";
+  if (helpAfterOperand) {
+    ctx.markAllTrackedUnknown();
+    return;
+  }
+  if (dryRun) {
+    if (operands.some((op) => op.rawHasExpansion)) ctx.markAllTrackedUnknown();
+    return;
+  }
+  if (
+    (noTargetDir && (targetDir !== undefined || operands.length !== 2)) ||
+    (targetDir !== undefined && operands.length === 0) ||
+    (targetDir === undefined && operands.length < 2)
+  ) {
+    ctx.markAllTrackedUnknown();
+    return;
+  }
+
+  const sources = targetDir !== undefined ? operands : operands.slice(0, -1);
+  const rawDestWord = targetDir ?? operands.at(-1)!;
+  if (
+    rawDestWord.rawHasExpansion ||
+    hasUnquotedGlobChars(rawDestWord) ||
+    hasUncertainShellExpansion(rawDestWord) ||
+    sources.some(
+      (op) => op.rawHasExpansion || hasUnquotedGlobChars(op) || hasUncertainShellExpansion(op),
+    )
+  ) {
+    ctx.markAllTrackedUnknown();
+    return;
+  }
+
+  const rawDest = rawDestWord.value;
+  const destAbs = resolveAgainstBase(rawDest, currentCwd);
+  if (
+    destAbs !== undefined &&
+    !isWithinOrEqual(destAbs, ctx.root) &&
+    isWithinOrEqual(ctx.root, destAbs)
+  ) {
+    ctx.markAllTrackedUnknown();
+    return;
+  }
+  const destTraversal = ctx.inspectPath(rawDest, currentCwd);
+  if (destTraversal.knownFileTraversal) {
+    return;
+  }
+  const destResolved = ctx.resolveInRoot(rawDest, currentCwd);
+  const destIsDir =
+    !noTargetDir &&
+    (targetDir !== undefined ||
+      destTraversal.requiresDirTarget ||
+      sources.length > 1 ||
+      (destResolved !== undefined &&
+        (ctx.isKnownDirectory(destResolved.rel) ||
+          [...ctx.unknownFiles].some((p) => p.startsWith(`${destResolved.rel}/`)))));
+
+  let sawInvalidOp = false;
+  for (const src of sources) {
+    const srcTraversal = ctx.inspectPath(src.value, currentCwd);
+    if (srcTraversal.knownFileTraversal) {
+      sawInvalidOp = true;
+      continue;
+    }
+    const srcPath = currentCwd.prefix ? src.value.replaceAll("\\", "/") : src.value;
+    const slashSrc = srcPath.replace(/\/+$/, "");
+    const rawBase = slashSrc.split("/").at(-1);
+    if (slashSrc === "" || rawBase === "." || rawBase === "..") {
+      ctx.markAllTrackedUnknown();
+      return;
+    }
+    const srcAbs = resolveAgainstBase(src.value, currentCwd);
+    if (srcAbs !== undefined && isWithinOrEqual(ctx.root, srcAbs)) {
+      ctx.markAllTrackedUnknown();
+      return;
+    }
+    const srcResolved = ctx.resolveInRoot(src.value, currentCwd);
+    const srcBase =
+      srcResolved !== undefined && !srcResolved.isRoot
+        ? srcResolved.rel.split("/").at(-1)
+        : rawBase;
+    const destIsRootTarget = !destIsDir && destResolved !== undefined && destResolved.isRoot;
+    const finalDest =
+      destResolved === undefined
+        ? undefined
+        : destIsDir
+          ? srcBase === undefined || srcBase === ""
+            ? undefined
+            : destResolved.isRoot
+              ? srcBase
+              : `${destResolved.rel}/${srcBase}`
+          : destResolved.isRoot
+            ? undefined
+            : destResolved.rel;
+
+    if (srcResolved !== undefined && !srcResolved.isRoot && srcResolved.rel === finalDest) {
+      continue;
+    }
+    const destMayExist = (dest: string): boolean =>
+      ctx.files.has(dest) || ctx.unknownFiles.has(dest) || ctx.pathsUnderDir(dest).length > 0;
+    const destIsKnownFileOnly = (dest: string): boolean =>
+      ctx.files.has(dest) &&
+      !ctx.unknownFiles.has(dest) &&
+      ctx.pathsUnderDir(dest).every((p) => p === dest);
+
+    const dirChildren =
+      srcResolved !== undefined && !srcResolved.isRoot
+        ? [...ctx.files.keys(), ...ctx.unknownFiles].filter((p) =>
+            p.startsWith(`${srcResolved.rel}/`),
+          )
+        : [];
+    const srcIsKnownRegularFile =
+      srcResolved !== undefined &&
+      !srcResolved.isRoot &&
+      ctx.files.has(srcResolved.rel) &&
+      !ctx.unknownFiles.has(srcResolved.rel) &&
+      dirChildren.length === 0;
+    if (srcTraversal.requiresDirTarget && srcIsKnownRegularFile) {
+      sawInvalidOp = true;
+      continue;
+    }
+    const srcDirUncertain =
+      srcTraversal.requiresDirTarget &&
+      (srcResolved === undefined || (!srcResolved.isRoot && ctx.unknownFiles.has(srcResolved.rel)));
+    const movingDirectory =
+      mode !== "cp" && srcResolved !== undefined && ctx.isKnownDirectory(srcResolved.rel);
+    const destinationChildren = finalDest === undefined ? [] : ctx.pathsUnderDir(finalDest);
+    if (
+      movingDirectory &&
+      finalDest !== undefined &&
+      (destIsKnownFileOnly(finalDest) ||
+        [...ctx.knownDirs].some((dir) => dir.startsWith(`${finalDest}/`)) ||
+        destinationChildren.some((path) => path !== finalDest && ctx.files.has(path)))
+    ) {
+      sawInvalidOp = true;
+      continue;
+    }
+    if (
+      (destIsDir && (!destResolved || !ctx.isKnownDirectory(destResolved.rel))) ||
+      (finalDest !== undefined && !ctx.isKnownDirectory(parentDirectory(finalDest))) ||
+      (movingDirectory &&
+        (destIsRootTarget ||
+          finalDest === undefined ||
+          finalDest.startsWith(`${srcResolved.rel}/`) ||
+          (overwriteBehavior !== "overwrite" && ctx.isKnownDirectory(finalDest)) ||
+          destinationChildren.some((path) => ctx.unknownFiles.has(path)))) ||
+      srcDirUncertain ||
+      srcTraversal.possibleFileTraversal ||
+      destTraversal.possibleFileTraversal
+    ) {
+      sawInvalidOp = true;
+      if (mode !== "cp" && srcResolved !== undefined && !srcResolved.isRoot) {
+        ctx.markUnknown(srcResolved.rel);
+        for (const descendant of ctx.pathsUnderDir(srcResolved.rel)) {
+          ctx.markUnknown(descendant);
+        }
+      }
+      if (destIsRootTarget) {
+        ctx.markAllTrackedUnknown();
+      } else if (finalDest !== undefined) {
+        ctx.markUnknown(finalDest);
+        for (const descendant of ctx.pathsUnderDir(finalDest)) {
+          ctx.markUnknown(descendant);
+        }
+      }
+      continue;
+    }
+    const srcKnownDir =
+      srcTraversal.requiresDirTarget ||
+      (srcResolved !== undefined && ctx.isKnownDirectory(srcResolved.rel));
+    if (mode === "cp" && !cpRecursive) {
+      if (srcKnownDir) {
+        sawInvalidOp = true;
+        continue;
+      }
+      if (dirChildren.length > 0 && srcResolved !== undefined && !ctx.files.has(srcResolved.rel)) {
+        sawInvalidOp = true;
+        if (destIsRootTarget) {
+          ctx.markAllTrackedUnknown();
+        } else if (finalDest !== undefined) {
+          ctx.markUnknown(finalDest);
+          for (const descendant of ctx.pathsUnderDir(finalDest)) {
+            ctx.markUnknown(descendant);
+          }
+        }
+        continue;
+      }
+    }
+    if (movingDirectory && finalDest !== undefined) {
+      if (sawInvalidOp) {
+        ctx.recordNamespaceEffect();
+        forgetDirectory(ctx.knownDirs, srcResolved.rel);
+      } else ctx.moveDirectories(srcResolved.rel, finalDest);
+      for (const child of dirChildren) {
+        const content = ctx.readKnownFile(child);
+        const target = `${finalDest}/${child.slice(srcResolved.rel.length + 1)}`;
+        ctx.deletePath(child);
+        if (content === undefined || sawInvalidOp) ctx.markUnknown(target);
+        else ctx.setKnown(target, content);
+      }
+      continue;
+    }
+    if (mode !== "cp" && dirChildren.length > 0) {
+      ctx.markAllTrackedUnknown();
+      return;
+    }
+    if (cpRecursive && dirChildren.length > 0 && srcResolved !== undefined) {
+      if (finalDest !== undefined && destIsKnownFileOnly(finalDest)) {
+        sawInvalidOp = true;
+        continue;
+      }
+      const copyDirs = new Set(ctx.knownDirs);
+      for (const child of dirChildren) {
+        const suffix = child.slice(srcResolved.rel.length + 1);
+        const childDest = destIsRootTarget
+          ? suffix
+          : finalDest !== undefined
+            ? `${finalDest}/${suffix}`
+            : undefined;
+        if (
+          childDest !== undefined &&
+          overwriteBehavior !== "overwrite" &&
+          destMayExist(childDest)
+        ) {
+          if (overwriteBehavior === "no-clobber" && destIsKnownFileOnly(childDest)) {
+            continue;
+          }
+          ctx.markUnknown(childDest);
+          for (const descendant of ctx.pathsUnderDir(childDest)) {
+            ctx.markUnknown(descendant);
+          }
+          continue;
+        }
+        const childKnown = ctx.readKnownFile(child);
+        if (childDest !== undefined) {
+          // Recursive cp creates the source hierarchy under the validated destination.
+          rememberParentDirectories(copyDirs, childDest);
+          const traversal = ctx.inspectPath(childDest, ctx.root, copyDirs);
+          if (traversal.knownFileTraversal || ctx.isKnownDirectory(childDest)) {
+            sawInvalidOp = true;
+          } else if (
+            childKnown === undefined ||
+            sawInvalidOp ||
+            traversal.possibleFileTraversal ||
+            ctx.unknownFiles.has(childDest)
+          ) {
+            ctx.markUnknown(childDest);
+          } else {
+            ctx.setKnown(childDest, childKnown);
+          }
+        }
+      }
+      continue;
+    }
+
+    if (destIsRootTarget) {
+      if (mode !== "cp" && srcResolved !== undefined && !srcResolved.isRoot) {
+        if (overwriteBehavior !== "overwrite") ctx.markUnknown(srcResolved.rel);
+        else ctx.deletePath(srcResolved.rel);
+      }
+      ctx.markAllTrackedUnknown();
+      continue;
+    }
+
+    if (finalDest !== undefined && ctx.isKnownDirectory(finalDest)) {
+      sawInvalidOp = true;
+      continue;
+    }
+    if (finalDest !== undefined && overwriteBehavior !== "overwrite" && destMayExist(finalDest)) {
+      if (overwriteBehavior === "no-clobber" && destIsKnownFileOnly(finalDest)) {
+        continue;
+      }
+      if (mode !== "cp" && srcResolved !== undefined && !srcResolved.isRoot) {
+        ctx.markUnknown(srcResolved.rel);
+      }
+      ctx.markUnknown(finalDest);
+      for (const descendant of ctx.pathsUnderDir(finalDest)) {
+        ctx.markUnknown(descendant);
+      }
+      continue;
+    }
+
+    const srcKnown =
+      srcResolved !== undefined && !srcResolved.isRoot
+        ? ctx.readKnownFile(srcResolved.rel)
+        : undefined;
+    if (mode !== "cp" && srcResolved !== undefined && !srcResolved.isRoot) {
+      ctx.deletePath(srcResolved.rel);
+    }
+    if (finalDest !== undefined) {
+      if (srcKnown !== undefined && !sawInvalidOp) {
+        ctx.setKnown(finalDest, srcKnown);
+      } else {
+        ctx.markUnknown(finalDest);
+        for (const descendant of ctx.pathsUnderDir(finalDest)) {
+          ctx.markUnknown(descendant);
+        }
+      }
+    }
+  }
+};
+
+const isVersionOrHelpOnly = (executable: string, cmdArgs: ReadonlyArray<ShellMutationWord>) => {
+  if (cmdArgs.length !== 1) return false;
+  const flag = cmdArgs[0]!.value;
+  if (flag === "-v") return executable !== "python" && executable !== "python3";
+  if (flag === "-V") return executable !== "node";
+  return ["--version", "-h", "--help"].includes(flag);
+};
+
+const tsconfigPath = /(?:^|\/)tsconfig(?:\.[^/]*)?\.json$/i;
+const compilerReadOnlyFlags = new Set([
+  "--noEmit",
+  "--strict",
+  "--skipLibCheck",
+  "--noErrorTruncation",
+  "--diagnostics",
+  "--extendedDiagnostics",
+  "--listFiles",
+  "--listFilesOnly",
+  "--showConfig",
+  "--explainFiles",
+  "--traceResolution",
+]);
+
+const isReadOnlyTypecheck = (
+  args: ReadonlyArray<string>,
+  state: FixtureState,
+  cwd: NormalizedPath,
+  script: boolean,
+): boolean => {
+  if (script) {
+    const selected = fixturePackageScript(state, cwd, "typecheck");
+    if (selected === false) return false;
+    if (selected) {
+      const [runner, ...scriptArgs] = selected.tokens;
+      if (
+        !runner ||
+        !["tsc", "tsgo", "effect-tsgo"].includes(trustedBaseName(runner, state, selected.cwd))
+      )
+        return false;
+      const tail = args[0] === "--" ? args.slice(1) : args;
+      return isReadOnlyTypecheck([...scriptArgs, ...tail], state, selected.cwd, false);
+    }
+  }
+  for (const path of state.trackedPaths) {
+    if (tsconfigPath.test(path)) {
+      if (!isAuthoredFixtureUnaltered(state, path)) return false;
+      const config = state.files.get(path)!;
+      // Inherited options and escaped option names require a full TypeScript config resolver.
+      if (/incremental|tsBuildInfoFile|composite|extends|\\/i.test(config)) return false;
+    }
+  }
+  let noEmit = false;
+  for (let i = script && args[0] === "--" ? 1 : 0; i < args.length; i++) {
+    const flag = args[i]!;
+    if (flag === "--pretty") {
+      if (args[i + 1] === "true" || args[i + 1] === "false") i++;
+    } else if (flag === "-p" || flag === "--project") {
+      const project = args[++i];
+      if (!project || project.startsWith("-")) return false;
+      const path = resolveAgainstBase(project, cwd);
+      if (!path || !isWithinOrEqual(path, state.root)) return false;
+      const rel = path.segments.slice(state.root.segments.length).join("/");
+      const config =
+        rel === "" ? "tsconfig.json" : state.knownDirs.has(rel) ? rel + "/tsconfig.json" : rel;
+      if (!tsconfigPath.test(config) || !isAuthoredFixtureUnaltered(state, config)) return false;
+    } else if (compilerReadOnlyFlags.has(flag)) {
+      if (flag === "--noEmit") noEmit = true;
+    } else {
+      return false;
+    }
+  }
+  return script || noEmit;
+};
+
+const lintReadOnlyFlags = new Set(["--quiet", "--no-color", "--color"]);
+const formatCheckFlags = new Set(["--check"]);
+const onlyFlagsAndPaths = (args: ReadonlyArray<string>, flags: ReadonlySet<string>): boolean =>
+  args.every((arg) => flags.has(arg) || (arg !== "" && !/^[-@]/.test(arg)));
+
+const isReadOnlyRunnerCommand = (
+  cmdBase: string,
+  cmdArgs: ReadonlyArray<ShellMutationWord>,
+  state: FixtureState,
+  currentCwd: NormalizedPath,
+): boolean => {
+  const root = state.root;
+  if (
+    cmdArgs.some(
+      (arg) => arg.rawHasExpansion || hasUnquotedGlobChars(arg) || hasUncertainShellExpansion(arg),
+    )
+  )
+    return false;
+  const rawArgs = cmdArgs.map((arg) => arg.value);
+  if (
+    [
+      "vitest",
+      "vp",
+      "pnpm",
+      "npm",
+      "npx",
+      "yarn",
+      "bun",
+      "bunx",
+      "tsc",
+      "oxlint",
+      "eslint",
+      "prettier",
+      "oxfmt",
+    ].includes(cmdBase) &&
+    isVersionOrHelpOnly(cmdBase, cmdArgs)
+  ) {
+    return true;
+  }
+  if (segmentRunsTestTarget([cmdBase, ...rawArgs], undefined, root, currentCwd, state)) {
+    return true;
+  }
+  if (cmdBase === "tsc") return isReadOnlyTypecheck(rawArgs, state, currentCwd, false);
+  if (cmdBase === "vp") {
+    const [sub, ...args] = rawArgs;
+    if (sub === "test" && args[0] === "list") return onlyFlagsAndPaths(args.slice(1), EMPTY_FLAGS);
+    if (sub === "lint" || sub === "check") return onlyFlagsAndPaths(args, lintReadOnlyFlags);
+    if (sub === "fmt") return args.includes("--check") && onlyFlagsAndPaths(args, formatCheckFlags);
+    if (sub === "run" && args[0] === "typecheck") {
+      return isReadOnlyTypecheck(args.slice(1), state, currentCwd, true);
+    }
+    return false;
+  }
+  if (cmdBase === "oxlint" || cmdBase === "eslint")
+    return onlyFlagsAndPaths(rawArgs, lintReadOnlyFlags);
+  if (cmdBase === "prettier" || cmdBase === "oxfmt") {
+    return rawArgs.includes("--check") && onlyFlagsAndPaths(rawArgs, formatCheckFlags);
+  }
+  if (cmdBase === "pnpm" || cmdBase === "npm" || cmdBase === "yarn" || cmdBase === "bun") {
+    const dirFlags =
+      cmdBase === "pnpm"
+        ? PNPM_DIR_FLAGS
+        : cmdBase === "npm"
+          ? NPM_DIR_FLAGS
+          : cmdBase === "yarn"
+            ? YARN_DIR_FLAGS
+            : BUN_DIR_FLAGS;
+    const valFlags =
+      cmdBase === "pnpm" ? PNPM_VALUE_FLAGS : cmdBase === "npm" ? NPM_VALUE_FLAGS : EMPTY_FLAGS;
+    const boolFlags = cmdBase === "npm" ? NPM_BOOL_FLAGS : PNPM_BOOL_FLAGS;
+    const parsed = consumeAllowedPmFlags(
+      rawArgs,
+      0,
+      root,
+      currentCwd,
+      dirFlags,
+      valFlags,
+      boolFlags,
+    );
+    if (parsed === undefined || parsed.idx >= rawArgs.length) return false;
+    const sub = rawArgs[parsed.idx];
+    const rest = cmdArgs.slice(parsed.idx + 1);
+    if (
+      sub === "typecheck" ||
+      ((sub === "run" || (cmdBase === "npm" && sub === "run-script")) &&
+        rest[0]?.value === "typecheck")
+    ) {
+      const tail =
+        sub === "typecheck" ? rawArgs.slice(parsed.idx + 1) : rawArgs.slice(parsed.idx + 2);
+      return isReadOnlyTypecheck(tail, state, parsed.cwd, true);
+    }
+    if (sub === "exec" || (cmdBase === "bun" && sub === "x")) {
+      let nextIdx = parsed.idx + 1;
+      if (rawArgs[nextIdx] === "--") nextIdx++;
+      const runner = rawArgs[nextIdx];
+      if (runner !== undefined) {
+        const runnerBase = trustedBaseName(runner, state, parsed.cwd);
+        if (["tsc", "oxlint", "eslint", "prettier", "oxfmt"].includes(runnerBase)) {
+          return isReadOnlyRunnerCommand(runnerBase, cmdArgs.slice(nextIdx + 1), state, parsed.cwd);
+        }
+      }
+    }
+    return false;
+  }
+  if (cmdBase === "npx" || cmdBase === "bunx") {
+    const boolFlags = cmdBase === "npx" ? NPX_BOOL_FLAGS : BUNX_BOOL_FLAGS;
+    const parsed = consumeAllowedPmFlags(
+      rawArgs,
+      0,
+      root,
+      currentCwd,
+      EMPTY_FLAGS,
+      EMPTY_FLAGS,
+      boolFlags,
+    );
+    if (parsed === undefined || parsed.idx >= rawArgs.length) return false;
+    let nextIdx = parsed.idx;
+    if (rawArgs[nextIdx] === "--") nextIdx++;
+    const runner = rawArgs[nextIdx];
+    if (runner === undefined) return false;
+    const runnerBase = trustedBaseName(runner, state, parsed.cwd);
+    if (["tsc", "oxlint", "eslint", "prettier", "oxfmt"].includes(runnerBase)) {
+      return isReadOnlyRunnerCommand(runnerBase, cmdArgs.slice(nextIdx + 1), state, currentCwd);
+    }
+    return false;
+  }
+  return false;
+};
+
+const parseShellInvocation = (args: ReadonlyArray<ShellMutationWord>) => {
+  if (args.some((arg) => arg.rawHasExpansion)) return undefined;
+  let syntaxOnly = false;
+  let errexit = false;
+  let pipefail = false;
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i]!.value;
+    if (flag === "-o") {
+      const option = args[++i]?.value;
+      if (option === "noexec") syntaxOnly = true;
+      else if (option === "errexit") errexit = true;
+      else if (option === "pipefail") pipefail = true;
+      else if (option !== "nounset") {
+        return undefined;
+      }
+    } else if (flag === "--noexec") {
+      syntaxOnly = true;
+    } else if (/^-[ceuvxn]+$/.test(flag)) {
+      syntaxOnly ||= flag.includes("n");
+      errexit ||= flag.includes("e");
+      if (flag.includes("c")) {
+        if (args[i + 1]?.value === "--") i++;
+        if (i + 2 !== args.length) return undefined;
+        return { script: args[i + 1]!.value, syntaxOnly, errexit, pipefail };
+      }
+    } else {
+      return undefined;
+    }
+  }
+  return undefined;
+};
+
+// Conservative 3-way shell command classifier:
+// 1. Explicitly known read-only commands never mutate tracked fixtures (modulo redirections).
+// 2. Explicitly supported mutations update fixture state on success (and invalidate on failure).
+// 3. Anything uncertain, unsupported, or write-capable invalidates affected or all tracked state.
+const applyShellMutation = (
+  command: string,
+  state: FixtureState,
+  options?: {
+    readonly shellCwd?: NormalizedPath | undefined;
+    readonly callFailed?: boolean | undefined;
+    readonly depth?: number | undefined;
+    readonly callIndex?: number | undefined;
+    readonly uncertain?: boolean | undefined;
+    readonly errexit?: boolean | undefined;
+    readonly pipefail?: boolean | undefined;
+    readonly onWrite?: ((path: string) => void) | undefined;
+    readonly onRead?: ((path: string) => void) | undefined;
+    readonly onNamespaceEffect?: ((path: string) => void) | undefined;
+    readonly onPathLookup?: ((path: string) => void) | undefined;
+  },
+): ReadonlyArray<string> => {
+  const callFailed = options?.callFailed ?? false;
+  const depth = options?.depth ?? 0;
+  const callIndex = options?.callIndex;
+  const modified = new Set<string>();
+  const root = state.root;
+  const frameStack: ShellFrame[] = [];
+
+  const recordWrite = (path: string) => {
+    for (const frame of frameStack) frame.stageWrites.add(path);
+    options?.onWrite?.(path);
+  };
+  // An empty path represents an effect that isn't bounded to a subtree.
+  const recordNamespaceEffect = (path = "") => {
+    for (const frame of frameStack) frame.stageNamespaceEffects.add(path);
+    options?.onNamespaceEffect?.(path);
+  };
+  const recordPathLookup = (path: string) => {
+    for (const frame of frameStack) frame.stagePathLookups.add(path);
+    options?.onPathLookup?.(path);
+  };
+  const inspectPath: ShellMutationCtx["inspectPath"] = (raw, cwd, dirs = state.knownDirs) =>
+    inspectRawPathTraversal(
+      raw,
+      cwd,
+      root,
+      state.files,
+      state.unknownFiles,
+      dirs,
+      recordPathLookup,
+    );
+  const markUnknown = (path: string) => {
+    recordWrite(path);
+    if (!state.files.has(path) && !state.regularOrAbsent.has(path)) recordNamespaceEffect();
+    markFixtureUnknown(state, path, callIndex);
+    modified.add(path);
+  };
+  const markAllTrackedUnknown = () => {
+    recordNamespaceEffect();
+    for (const p of markAllFixtureTrackedUnknown(state, callIndex)) {
+      recordWrite(p);
+      modified.add(p);
+    }
+  };
+  const deletePath = (path: string) => {
+    recordWrite(path);
+    if (deleteFixtureFile(state, path, callIndex)) modified.add(path);
+  };
+  const recordRead = (path: string) => {
+    for (const frame of frameStack) frame.stageReads.add(path);
+    options?.onRead?.(path);
+  };
+  const readKnownFile = (path: string) => {
+    recordRead(path);
+    return state.unknownFiles.has(path) ? undefined : state.files.get(path);
+  };
+  const setKnown = (path: string, content: string) => {
+    recordWrite(path);
+    const parent = parentDirectory(path);
+    if (parent !== "" && !state.knownDirs.has(parent)) recordNamespaceEffect();
+    if (setFixtureFile(state, path, content, callIndex)) modified.add(path);
+  };
+  const allKnownPaths = (): Array<string> => [
+    ...new Set([...state.files.keys(), ...state.unknownFiles, ...state.trackedPaths]),
+  ];
+  const pathsUnderDir = (dirRel: string): Array<string> =>
+    allKnownPaths().filter((p) => dirRel === "" || p === dirRel || p.startsWith(`${dirRel}/`));
+  const resolveInRoot = (
+    raw: string,
+    baseCwd: NormalizedPath,
+  ): { readonly rel: string; readonly isRoot: boolean } | undefined => {
+    const abs = resolveAgainstBase(raw, baseCwd);
+    if (abs === undefined || !isWithinOrEqual(abs, root)) return undefined;
+    const rel = abs.segments.slice(root.segments.length).join("/");
+    recordPathLookup(rel);
+    return { rel, isRoot: rel === "" };
+  };
+
+  if (depth > 3) {
+    markAllTrackedUnknown();
+    return [...modified];
+  }
+  const parsed = parseMutationCommands(command);
+  if (parsed === undefined) {
+    markAllTrackedUnknown();
+    return [...modified];
+  }
+
+  const isKnownDirectory = (dir: string): boolean =>
+    dir === "" || state.knownDirs.has(dir) || hasKnownFileUnderDir(state, dir);
+  const isKnownAbsentFile = (path: string) =>
+    !state.files.has(path) &&
+    !state.unknownFiles.has(path) &&
+    !isKnownDirectory(path) &&
+    (state.enumeratedDirs.has(parentDirectory(path)) || state.lastMutationGeneration.has(path));
+  const ctx: ShellMutationCtx = {
+    enumeratedDirs: state.enumeratedDirs,
+    knownDirs: state.knownDirs,
+    deleteDirectory: (dir) => {
+      recordNamespaceEffect(dir);
+      state.knownDirs.delete(dir);
+      state.enumeratedDirs.delete(dir);
+    },
+    isKnownDirectory,
+    recordNamespaceEffect,
+    inspectPath,
+    moveDirectories: (src, dest) => {
+      recordNamespaceEffect(src);
+      recordNamespaceEffect(dest);
+      forgetDirectory(state.enumeratedDirs, dest);
+      for (const dirs of [state.enumeratedDirs, state.knownDirs]) {
+        for (const dir of dirs) {
+          if (dir === src || dir.startsWith(`${src}/`)) {
+            dirs.delete(dir);
+            dirs.add(dest + dir.slice(src.length));
+          }
+        }
+      }
+    },
+    files: state.files,
+    unknownFiles: state.unknownFiles,
+    trackedPaths: state.trackedPaths,
+    root,
+    removeFileOperand: (path, uncertain) => {
+      const bounded = state.files.has(path) || state.regularOrAbsent.has(path);
+      if (uncertain || (state.unknownFiles.has(path) && !bounded)) {
+        markUnknown(path);
+        if (bounded) state.regularOrAbsent.add(path);
+      } else {
+        deletePath(path);
+      }
+    },
+    markUnknown,
+    markAllTrackedUnknown,
+    deletePath,
+    readKnownFile,
+    setKnown,
+    allKnownPaths,
+    pathsUnderDir,
+    resolveInRoot,
+  };
+  // Uncertain execution may or may not have happened, so it must never restore a known hash.
+  const uncertainCtx: ShellMutationCtx = {
+    ...ctx,
+    removeFileOperand: (path) => ctx.removeFileOperand(path, true),
+    deleteDirectory: markUnknown,
+    moveDirectories: (src, dest) => {
+      markUnknown(src);
+      markUnknown(dest);
+    },
+    deletePath: (path) => {
+      markUnknown(path);
+    },
+    setKnown: (path) => {
+      markUnknown(path);
+    },
+  };
+
+  type ExecMode = "certain" | "uncertain" | "skipped";
+  type ExitStatus = "zero" | "nonzero" | "unknown";
+  type ShellFrame = {
+    cwd: NormalizedPath;
+    cwdUnknown: boolean;
+    readonly isSubshell: boolean;
+    readonly entryExec: ExecMode;
+    outerExec: ExecMode;
+    readonly errexit: boolean;
+    lastStatusExempt: boolean;
+    readonly pipefail: boolean;
+    readonly followsPipe: boolean;
+    lastStatus: ExitStatus;
+    hadCommand: boolean;
+    pipelineExec: ExecMode;
+    pipelineNegated: boolean;
+    pipelineHasNonzero: boolean;
+    pipelineHasUnknown: boolean;
+    stageReads: Set<string>;
+    readonly stageWrites: Set<string>;
+    stageNamespaceEffects: Set<string>;
+    stagePathLookups: Set<string>;
+    readonly pipelineStages: Array<{
+      readonly reads: ReadonlySet<string>;
+      readonly writes: ReadonlyMap<string, boolean>;
+      readonly namespaceEffects: ReadonlySet<string>;
+      readonly pathLookups: ReadonlySet<string>;
+    }>;
+  };
+  const invertStatus = (status: ExitStatus): ExitStatus =>
+    status === "zero" ? "nonzero" : status === "nonzero" ? "zero" : "unknown";
+
+  const statusIsTested = (index: number) => {
+    const next = parsed[index + 1]?.separator;
+    return next === "&&" || next === "||" || next === "|";
+  };
+  const finishPipelineStage = (
+    frame: ShellFrame,
+    index: number,
+    rawStatus: ExitStatus,
+    isUncertain: boolean,
+    exemptFromErrexit = false,
+  ) => {
+    frame.hadCommand = true;
+    if (frame.pipefail) {
+      frame.pipelineHasNonzero ||= rawStatus === "nonzero";
+      frame.pipelineHasUnknown ||= rawStatus === "unknown";
+    }
+    const hasNextStage = parsed[index + 1]?.separator === "|";
+    if (hasNextStage || frame.pipelineStages.length > 0) {
+      frame.pipelineStages.push({
+        reads: frame.stageReads,
+        namespaceEffects: frame.stageNamespaceEffects,
+        pathLookups: frame.stagePathLookups,
+        writes: new Map(
+          [...frame.stageWrites].map((path) => [
+            path,
+            state.files.has(path) || state.regularOrAbsent.has(path),
+          ]),
+        ),
+      });
+      if (!hasNextStage) {
+        const writes = new Map<
+          string,
+          { firstStage: number; overlaps: boolean; bounded: boolean }
+        >();
+        for (const [stageIndex, stage] of frame.pipelineStages.entries()) {
+          for (const [path, bounded] of stage.writes) {
+            const prior = writes.get(path);
+            writes.set(path, {
+              firstStage: prior?.firstStage ?? stageIndex,
+              overlaps: prior !== undefined,
+              bounded: bounded && (prior?.bounded ?? true),
+            });
+          }
+        }
+        const racingOutputs = new Set<string>();
+        for (const [stageIndex, stage] of frame.pipelineStages.entries()) {
+          // A grouped stage can pass a racing read through several ordered writes of its own.
+          for (const path of stage.reads) {
+            const writer = writes.get(path);
+            if (writer !== undefined && (writer.overlaps || writer.firstStage !== stageIndex)) {
+              for (const output of stage.writes.keys()) racingOutputs.add(output);
+              break;
+            }
+          }
+        }
+        const racingDirectories = new Set<string>();
+        const markStageRacing = (stage: ShellFrame["pipelineStages"][number]) => {
+          for (const output of stage.writes.keys()) racingOutputs.add(output);
+          for (const dir of stage.namespaceEffects) {
+            if (dir !== "") racingDirectories.add(dir);
+          }
+        };
+        const atOrBelow = (path: string, dir: string) => path === dir || path.startsWith(`${dir}/`);
+        for (const [index, stage] of frame.pipelineStages.entries()) {
+          for (const [otherIndex, other] of frame.pipelineStages.entries()) {
+            if (index === otherIndex) continue;
+            for (const dir of other.namespaceEffects) {
+              const competes =
+                dir === ""
+                  ? stage.writes.size > 0 || stage.namespaceEffects.size > 0
+                  : [...stage.writes.keys(), ...stage.namespaceEffects].some(
+                      (path) => path === "" || atOrBelow(path, dir) || atOrBelow(dir, path),
+                    );
+              if (competes) {
+                markStageRacing(stage);
+                markStageRacing(other);
+              } else if (
+                dir !== "" &&
+                [...stage.pathLookups, ...stage.reads].some((path) => atOrBelow(path, dir))
+              ) {
+                // A path such as src/../backup still depends on src even though backup is outside it.
+                markStageRacing(stage);
+              }
+            }
+          }
+        }
+        for (const dir of racingDirectories) markUnknown(dir);
+        for (const [path, write] of writes) {
+          if (write.overlaps || racingOutputs.has(path)) {
+            markUnknown(path);
+            if (write.bounded) state.regularOrAbsent.add(path);
+          }
+        }
+        frame.pipelineStages.length = 0;
+      }
+      frame.stageReads = new Set();
+    } else {
+      frame.stageReads.clear();
+    }
+    frame.stageWrites.clear();
+    frame.stageNamespaceEffects = new Set();
+    frame.stagePathLookups = new Set();
+    if (hasNextStage) return;
+
+    let pipelineStatus = rawStatus;
+    if (frame.pipelineHasNonzero) pipelineStatus = "nonzero";
+    else if (frame.pipelineHasUnknown) pipelineStatus = "unknown";
+    frame.lastStatusExempt = frame.pipelineNegated || statusIsTested(index) || exemptFromErrexit;
+    frame.lastStatus = isUncertain
+      ? "unknown"
+      : frame.pipelineNegated
+        ? invertStatus(pipelineStatus)
+        : pipelineStatus;
+  };
+
+  // A conditional tests the whole group, suppressing errexit inside its body.
+  const testedGroups = new Set<number>();
+  if (options?.errexit) {
+    const starts: number[] = [];
+    for (const [index, segment] of parsed.entries()) {
+      if (segment.group === "push" || segment.subshell === "push") starts.push(index);
+      if (segment.group === "pop" || segment.subshell === "pop") {
+        const start = starts.pop();
+        if (start !== undefined && statusIsTested(index)) testedGroups.add(start);
+      }
+    }
+  }
+
+  const initialExec: ExecMode = options?.uncertain ? "uncertain" : "certain";
+  frameStack.push({
+    cwd: options?.shellCwd ?? root,
+    cwdUnknown: false,
+    isSubshell: false,
+    entryExec: initialExec,
+    outerExec: initialExec,
+    errexit: options?.errexit ?? false,
+    lastStatusExempt: false,
+    pipefail: options?.pipefail ?? false,
+    followsPipe: false,
+    lastStatus: "zero",
+    hadCommand: false,
+    pipelineExec: initialExec,
+    pipelineNegated: false,
+    pipelineHasNonzero: false,
+    pipelineHasUnknown: false,
+    stageReads: new Set(),
+    stageWrites: new Set(),
+    stageNamespaceEffects: new Set(),
+    stagePathLookups: new Set(),
+    pipelineStages: [],
+  });
+
+  const invalidateWriteTarget = (
+    rawTarget: ShellMutationWord | undefined,
+    baseCwd: NormalizedPath,
+    baseCwdUnknown: boolean,
+  ) => {
+    if (
+      baseCwdUnknown ||
+      rawTarget === undefined ||
+      rawTarget.value === "" ||
+      rawTarget.rawHasExpansion ||
+      hasUnquotedGlobChars(rawTarget) ||
+      hasUncertainShellExpansion(rawTarget)
+    ) {
+      markAllTrackedUnknown();
+      return;
+    }
+    const resolved = resolveInRoot(rawTarget.value, baseCwd);
+    if (resolved === undefined) return;
+    if (resolved.isRoot) {
+      markAllTrackedUnknown();
+      return;
+    }
+    markUnknown(resolved.rel);
+  };
+
+  const invalidateReferencedOrAll = (
+    args: ReadonlyArray<ShellMutationWord>,
+    baseCwd: NormalizedPath,
+    baseCwdUnknown: boolean,
+  ) => {
+    recordNamespaceEffect();
+    if (baseCwdUnknown) {
+      markAllTrackedUnknown();
+      return;
+    }
+    let narrowed = false;
+    for (const arg of args) {
+      if (arg.rawHasExpansion || hasUnquotedGlobChars(arg) || hasUncertainShellExpansion(arg)) {
+        markAllTrackedUnknown();
+        return;
+      }
+      const candidates = [arg.value];
+      const eqIdx = arg.value.indexOf("=");
+      if (eqIdx !== -1 && eqIdx + 1 < arg.value.length) {
+        candidates.push(arg.value.slice(eqIdx + 1));
+      } else if (arg.value.startsWith("-") && !arg.value.startsWith("--") && arg.value.length > 2) {
+        for (let k = 2; k < arg.value.length; k++) {
+          candidates.push(arg.value.slice(k));
+        }
+      }
+      for (const candidate of candidates) {
+        const abs = resolveAgainstBase(candidate, baseCwd);
+        if (abs !== undefined && isWithinOrEqual(root, abs)) {
+          markAllTrackedUnknown();
+          return;
+        }
+        const resolved = resolveInRoot(candidate, baseCwd);
+        if (resolved === undefined) continue;
+        if (resolved.isRoot) {
+          markAllTrackedUnknown();
+          return;
+        }
+        for (const p of pathsUnderDir(resolved.rel)) {
+          if (state.trackedPaths.has(p)) {
+            markUnknown(p);
+            narrowed = true;
+          }
+        }
+      }
+    }
+    if (!narrowed) markAllTrackedUnknown();
+  };
+
+  for (let segIdx = 0; segIdx < parsed.length; segIdx++) {
+    const seg = parsed[segIdx]!;
+    const frame = frameStack.at(-1)!;
+    if (seg.subshell === "pop" || seg.group === "pop") {
+      const expectSubshell = seg.subshell === "pop";
+      if (frameStack.length <= 1 || frame.isSubshell !== expectSubshell) {
+        markAllTrackedUnknown();
+        return [...modified];
+      }
+      const inner = frameStack.pop()!;
+      const parent = frameStack.at(-1)!;
+      if (inner.entryExec !== "skipped") {
+        if (!inner.isSubshell) {
+          if (inner.entryExec === "certain") {
+            parent.cwd = inner.cwd;
+            parent.cwdUnknown = inner.cwdUnknown;
+          } else if (inner.cwdUnknown || inner.cwd !== parent.cwd) {
+            parent.cwdUnknown = true;
+          }
+        }
+        finishPipelineStage(
+          parent,
+          segIdx,
+          inner.hadCommand ? inner.lastStatus : "unknown",
+          inner.entryExec === "uncertain",
+          !inner.followsPipe && !inner.isSubshell && inner.lastStatusExempt,
+        );
+      }
+      continue;
+    }
+
+    let stepExec: ExecMode;
+    if (frame.outerExec === "skipped") {
+      stepExec = "skipped";
+    } else if (
+      seg.separator === "start" ||
+      seg.separator === ";" ||
+      seg.separator === "\n" ||
+      seg.separator === "&"
+    ) {
+      if (frame.errexit && frame.hadCommand && !frame.lastStatusExempt) {
+        if (frame.lastStatus === "nonzero") frame.outerExec = "skipped";
+        else if (frame.lastStatus === "unknown") frame.outerExec = "uncertain";
+      }
+      stepExec = frame.outerExec;
+    } else if (seg.separator === "&&") {
+      stepExec =
+        frame.lastStatus === "zero"
+          ? frame.outerExec
+          : frame.lastStatus === "nonzero"
+            ? "skipped"
+            : "uncertain";
+    } else if (seg.separator === "||") {
+      stepExec =
+        frame.lastStatus === "nonzero"
+          ? frame.outerExec
+          : frame.lastStatus === "zero"
+            ? "skipped"
+            : "uncertain";
+    } else {
+      stepExec = frame.pipelineExec;
+    }
+    if (seg.separator !== "|") {
+      frame.pipelineExec = stepExec;
+      frame.pipelineNegated = seg.negated === true;
+      frame.pipelineHasNonzero = false;
+      frame.pipelineHasUnknown = false;
+    }
+
+    if (seg.subshell === "push" || seg.group === "push") {
+      const groupExec: ExecMode =
+        seg.asyncBackground && stepExec === "certain" ? "uncertain" : stepExec;
+      frameStack.push({
+        cwd: frame.cwd,
+        cwdUnknown: frame.cwdUnknown,
+        isSubshell: seg.subshell === "push",
+        entryExec: groupExec,
+        outerExec: groupExec,
+        errexit: frame.errexit && !frame.pipelineNegated && !testedGroups.has(segIdx),
+        lastStatusExempt: false,
+        pipefail: frame.pipefail,
+        followsPipe: seg.separator === "|",
+        lastStatus: "zero",
+        hadCommand: false,
+        pipelineExec: groupExec,
+        pipelineNegated: false,
+        pipelineHasNonzero: false,
+        pipelineHasUnknown: false,
+        stageReads: new Set(),
+        stageWrites: new Set(),
+        stageNamespaceEffects: new Set(),
+        stagePathLookups: new Set(),
+        pipelineStages: [],
+      });
+      continue;
+    }
+
+    if (stepExec === "skipped") continue;
+
+    const isUncertain = stepExec === "uncertain" || seg.asyncBackground === true;
+    const inPipeline = seg.separator === "|" || parsed[segIdx + 1]?.separator === "|";
+    const finishSegmentStatus = (rawStatus: ExitStatus) =>
+      finishPipelineStage(frame, segIdx, rawStatus, isUncertain);
+
+    let idx = 0;
+    let effectiveCwd = frame.cwd;
+    let effectiveCwdUnknown = frame.cwdUnknown;
+    let wrapperActive = false;
+    let wrapperHelpOrVersion = false;
+    let wrapperUnsupported = false;
+    while (idx < seg.tokens.length) {
+      const tok = seg.tokens[idx]!;
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok.value)) {
+        if (!isSafeFixtureAssignmentWord(tok)) {
+          wrapperUnsupported = true;
+          break;
+        }
+        idx++;
+        continue;
+      }
+      if (trustedBaseName(tok.value, state, effectiveCwd) === "env") {
+        wrapperActive = true;
+        idx++;
+        while (idx < seg.tokens.length) {
+          const envWord = seg.tokens[idx]!;
+          const envTok = envWord.value;
+          if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(envTok)) {
+            if (!isSafeFixtureAssignmentWord(envWord)) {
+              wrapperUnsupported = true;
+              break;
+            }
+            idx++;
+            continue;
+          }
+          if (envTok === "--") {
+            idx++;
+            break;
+          }
+          if (envTok === "-") {
+            idx++;
+            continue;
+          }
+          if (!envTok.startsWith("-")) break;
+          if (envWord.rawHasExpansion) {
+            wrapperUnsupported = true;
+            break;
+          }
+          if (envTok.startsWith("--")) {
+            if (envTok === "--help" || envTok === "--version") {
+              wrapperHelpOrVersion = true;
+              break;
+            }
+            if (envTok === "--ignore-environment" || envTok === "--null" || envTok === "--debug") {
+              idx++;
+              continue;
+            }
+            if (envTok === "--unset") {
+              const nameWord = seg.tokens[idx + 1];
+              if (
+                !nameWord ||
+                nameWord.rawHasExpansion ||
+                !SAFE_FIXTURE_ENV_VARS.has(nameWord.value)
+              ) {
+                wrapperUnsupported = true;
+                break;
+              }
+              idx += 2;
+              continue;
+            }
+            if (envTok.startsWith("--unset=")) {
+              if (!SAFE_FIXTURE_ENV_VARS.has(envTok.slice("--unset=".length))) {
+                wrapperUnsupported = true;
+                break;
+              }
+              idx++;
+              continue;
+            }
+            if (envTok === "--chdir" || envTok.startsWith("--chdir=")) {
+              const dirWord =
+                envTok === "--chdir"
+                  ? seg.tokens[idx + 1]
+                  : sliceMutationWord(envWord, "--chdir=".length);
+              if (
+                dirWord === undefined ||
+                dirWord.value === "" ||
+                dirWord.rawHasExpansion ||
+                hasUnquotedGlobChars(dirWord) ||
+                hasUncertainShellExpansion(dirWord)
+              ) {
+                wrapperUnsupported = true;
+                break;
+              }
+              if (!effectiveCwdUnknown) {
+                const next = resolveAgainstBase(dirWord.value, effectiveCwd);
+                if (next !== undefined) effectiveCwd = next;
+                else effectiveCwdUnknown = true;
+              }
+              idx += envTok === "--chdir" ? 2 : 1;
+              continue;
+            }
+            wrapperUnsupported = true;
+            break;
+          }
+          for (let k = 1; k < envTok.length; k++) {
+            const ch = envTok[k]!;
+            if (ch === "i" || ch === "0" || ch === "v") continue;
+            if (ch === "u") {
+              const attached = k + 1 < envTok.length;
+              const nameWord = attached ? sliceMutationWord(envWord, k + 1) : seg.tokens[idx + 1];
+              if (
+                !nameWord ||
+                nameWord.rawHasExpansion ||
+                !SAFE_FIXTURE_ENV_VARS.has(nameWord.value)
+              ) {
+                wrapperUnsupported = true;
+              } else if (!attached) {
+                idx++;
+              }
+              break;
+            }
+            if (ch === "C") {
+              const dirWord =
+                k + 1 < envTok.length ? sliceMutationWord(envWord, k + 1) : seg.tokens[idx + 1];
+              if (
+                dirWord === undefined ||
+                dirWord.value === "" ||
+                dirWord.rawHasExpansion ||
+                hasUnquotedGlobChars(dirWord) ||
+                hasUncertainShellExpansion(dirWord)
+              ) {
+                wrapperUnsupported = true;
+                break;
+              }
+              if (!effectiveCwdUnknown) {
+                const next = resolveAgainstBase(dirWord.value, effectiveCwd);
+                if (next !== undefined) effectiveCwd = next;
+                else effectiveCwdUnknown = true;
+              }
+              if (k + 1 >= envTok.length) idx++;
+              break;
+            }
+            wrapperUnsupported = true;
+            break;
+          }
+          if (wrapperUnsupported) break;
+          idx++;
+        }
+        if (wrapperUnsupported || wrapperHelpOrVersion) break;
+        continue;
+      }
+      break;
+    }
+
+    const cmdTok = seg.tokens[idx];
+    const cmdBase =
+      cmdTok === undefined ? undefined : trustedBaseName(cmdTok.value, state, effectiveCwd);
+    const cmdArgs = cmdTok === undefined ? [] : seg.tokens.slice(idx + 1);
+
+    // Phase A: POSIX shell opens/truncates all write redirection targets BEFORE the command runs or reads inputs.
+    const isStdoutFd = (fd: string | undefined): boolean =>
+      fd === undefined || fd === "1" || fd === "&";
+    const mayBeDirectory = (rel: string): boolean => {
+      for (const p of allKnownPaths()) {
+        if (p.startsWith(`${rel}/`)) return true;
+      }
+      return false;
+    };
+    const hasKnownFileAncestor = (rel: string): boolean => {
+      const parts = rel.split("/");
+      for (let k = 1; k < parts.length; k++) {
+        if (state.files.has(parts.slice(0, k).join("/"))) return true;
+      }
+      return false;
+    };
+    const mayHaveFileAncestor = (rel: string): boolean => {
+      const parts = rel.split("/");
+      for (let k = 1; k < parts.length; k++) {
+        if (state.unknownFiles.has(parts.slice(0, k).join("/"))) return true;
+      }
+      return false;
+    };
+    const hasInputRedir = seg.inputRedirectionCount > 0 || seg.hasNonStdinInputRedir;
+    const isSingleFileCatStdin =
+      cmdBase === "cat" &&
+      seg.stdinSource === "file" &&
+      seg.inputRedirectionCount === 1 &&
+      !seg.hasNonStdinInputRedir;
+    const singleFileCatStdinKnown = (() => {
+      if (
+        !isSingleFileCatStdin ||
+        frame.cwdUnknown ||
+        seg.inputFile === undefined ||
+        seg.inputFileWord === undefined ||
+        seg.inputFileWord.rawHasExpansion ||
+        hasUnquotedGlobChars(seg.inputFileWord) ||
+        hasUncertainShellExpansion(seg.inputFileWord)
+      ) {
+        return false;
+      }
+      const inTraversal = inspectPath(seg.inputFile, frame.cwd);
+      if (
+        inTraversal.requiresDirTarget ||
+        inTraversal.knownFileTraversal ||
+        inTraversal.possibleFileTraversal
+      ) {
+        return false;
+      }
+      const inResolved = resolveInRoot(seg.inputFile, frame.cwd);
+      return (
+        inResolved !== undefined &&
+        !inResolved.isRoot &&
+        readKnownFile(inResolved.rel) !== undefined
+      );
+    })();
+    let effectiveStdoutRedirIndex = -1;
+    let redirKnownFailed = false;
+    let redirMayHaveFailed = seg.hasFdDupOrClose || (hasInputRedir && !singleFileCatStdinKnown);
+    const resolvedRedirs: Array<{
+      readonly rIdx: number;
+      readonly op: ">" | ">>" | "<>";
+      readonly target: string;
+      readonly fd: string | undefined;
+    }> = [];
+    for (let rIdx = 0; rIdx < seg.writeRedirections.length; rIdx++) {
+      const redir = seg.writeRedirections[rIdx]!;
+      const targetWord: ShellMutationWord = {
+        value: redir.target,
+        rawHasExpansion: redir.rawHasExpansion,
+        unquotedMask: redir.unquotedMask,
+      };
+      if (
+        frame.cwdUnknown ||
+        redir.rawHasExpansion ||
+        hasUnquotedGlobChars(targetWord) ||
+        hasUncertainShellExpansion(targetWord)
+      ) {
+        redirMayHaveFailed = true;
+        markAllTrackedUnknown();
+        if (isStdoutFd(redir.fd)) effectiveStdoutRedirIndex = -1;
+        continue;
+      }
+      const targetTraversal = inspectPath(redir.target, frame.cwd);
+      if (
+        redir.target === "" ||
+        targetTraversal.requiresDirTarget ||
+        targetTraversal.knownFileTraversal
+      ) {
+        redirKnownFailed = true;
+        if (isStdoutFd(redir.fd)) effectiveStdoutRedirIndex = -1;
+        break;
+      }
+      if (targetTraversal.possibleFileTraversal) {
+        redirMayHaveFailed = true;
+        markAllTrackedUnknown();
+        if (isStdoutFd(redir.fd)) effectiveStdoutRedirIndex = -1;
+        continue;
+      }
+      const targetResolved = resolveInRoot(redir.target, frame.cwd);
+      if (targetResolved === undefined) {
+        if (redir.target !== "/dev/null") redirMayHaveFailed = true;
+        if (isStdoutFd(redir.fd)) {
+          effectiveStdoutRedirIndex = redir.op === "<>" ? -1 : rIdx;
+        }
+        continue;
+      }
+      if (
+        targetResolved.isRoot ||
+        isKnownDirectory(targetResolved.rel) ||
+        hasKnownFileAncestor(targetResolved.rel)
+      ) {
+        redirKnownFailed = true;
+        if (isStdoutFd(redir.fd)) effectiveStdoutRedirIndex = -1;
+        break;
+      }
+      const target = targetResolved.rel;
+      if (
+        redir.op === "<>" ||
+        (state.unknownFiles.has(target) && !state.regularOrAbsent.has(target)) ||
+        mayBeDirectory(target) ||
+        mayHaveFileAncestor(target) ||
+        !isKnownDirectory(parentDirectory(target))
+      ) {
+        redirMayHaveFailed = true;
+      }
+      if (isStdoutFd(redir.fd)) {
+        effectiveStdoutRedirIndex = redir.op === "<>" ? -1 : rIdx;
+      }
+      if (isUncertain || redirMayHaveFailed) {
+        markUnknown(target);
+      } else if (redir.op === ">" || (redir.op === ">>" && isKnownAbsentFile(target))) {
+        setKnown(target, "");
+      }
+      resolvedRedirs.push({ rIdx, op: redir.op, target, fd: redir.fd });
+    }
+    if (redirMayHaveFailed) {
+      effectiveStdoutRedirIndex = -1;
+      for (const { target } of resolvedRedirs) markUnknown(target);
+    }
+    if (seg.hasHeredocExpansion) {
+      markAllTrackedUnknown();
+      frame.cwdUnknown = true;
+      finishSegmentStatus("unknown");
+      continue;
+    }
+    if (redirKnownFailed) {
+      finishSegmentStatus("nonzero");
+      continue;
+    }
+    const cmdUncertain = isUncertain || seg.hasFailProneRedirection || redirMayHaveFailed;
+    const activeCtx = cmdUncertain ? uncertainCtx : ctx;
+
+    // Phase B: Apply command output to redirected targets after truncation has already occurred.
+    for (const redir of resolvedRedirs) {
+      const { rIdx, target, fd } = redir;
+      if (redir.op === "<>") continue;
+      if (isUncertain || redirMayHaveFailed) {
+        markUnknown(target);
+        continue;
+      }
+      const redirEnvClean = !redirMayHaveFailed;
+      if (callFailed) {
+        if (
+          parsed.length === 1 &&
+          redir.op === ">" &&
+          redirEnvClean &&
+          !hasInputRedir &&
+          (cmdBase === undefined || cmdBase === ":" || cmdBase === "true" || cmdBase === "false")
+        ) {
+          // Already truncated to "" in Phase A.
+          setKnown(target, "");
+        } else {
+          markUnknown(target);
+        }
+        continue;
+      }
+      if ((cmdBase === undefined || cmdBase === ":" || cmdBase === "true") && redir.op === ">") {
+        if (redirEnvClean && !hasInputRedir) {
+          setKnown(target, "");
+        } else {
+          markUnknown(target);
+        }
+      } else if (
+        rIdx === effectiveStdoutRedirIndex &&
+        cmdBase === "cat" &&
+        seg.heredoc !== undefined &&
+        seg.stdinSource === "heredoc" &&
+        !seg.heredoc.hasExpansion &&
+        !hasInputRedir &&
+        cmdArgs.every((arg) => arg.value === "-")
+      ) {
+        if (redir.op === ">") setKnown(target, seg.heredoc.body);
+        else if (!state.unknownFiles.has(target) && state.files.has(target)) {
+          setKnown(target, `${state.files.get(target)!}${seg.heredoc.body}`);
+        } else markUnknown(target);
+      } else if (
+        rIdx === effectiveStdoutRedirIndex &&
+        cmdBase === "cat" &&
+        seg.heredoc === undefined &&
+        !wrapperUnsupported &&
+        !wrapperHelpOrVersion &&
+        !seg.hasNonStdinInputRedir &&
+        ((cmdArgs.length === 1 &&
+          !cmdArgs[0]!.value.startsWith("-") &&
+          !cmdArgs[0]!.rawHasExpansion &&
+          !hasUnquotedGlobChars(cmdArgs[0]!) &&
+          !hasUncertainShellExpansion(cmdArgs[0]!) &&
+          seg.inputRedirectionCount === 0) ||
+          ((cmdArgs.length === 0 || (cmdArgs.length === 1 && cmdArgs[0]!.value === "-")) &&
+            seg.stdinSource === "file" &&
+            seg.inputFileWord !== undefined &&
+            !seg.inputFileWord.rawHasExpansion &&
+            !hasUnquotedGlobChars(seg.inputFileWord) &&
+            !hasUncertainShellExpansion(seg.inputFileWord) &&
+            seg.inputRedirectionCount === 1))
+      ) {
+        const useArgFile = cmdArgs.length === 1 && cmdArgs[0]!.value !== "-";
+        const rawSrc = useArgFile ? cmdArgs[0]!.value : seg.inputFile!;
+        const srcBaseCwd = useArgFile ? effectiveCwd : frame.cwd;
+        const srcCwdUnknown = useArgFile ? effectiveCwdUnknown : frame.cwdUnknown;
+        const srcTraversal = srcCwdUnknown ? undefined : inspectPath(rawSrc, srcBaseCwd);
+        if (
+          srcTraversal !== undefined &&
+          (srcTraversal.requiresDirTarget ||
+            srcTraversal.knownFileTraversal ||
+            srcTraversal.possibleFileTraversal)
+        ) {
+          markUnknown(target);
+          continue;
+        }
+        const srcResolved = srcCwdUnknown ? undefined : resolveInRoot(rawSrc, srcBaseCwd);
+        if (
+          redir.op === ">>" &&
+          srcResolved !== undefined &&
+          !srcResolved.isRoot &&
+          srcResolved.rel === target
+        ) {
+          markUnknown(target);
+          continue;
+        }
+        const srcKnown =
+          srcResolved !== undefined && !srcResolved.isRoot
+            ? readKnownFile(srcResolved.rel)
+            : undefined;
+        if (srcKnown !== undefined) {
+          if (redir.op === ">") setKnown(target, srcKnown);
+          else if (!state.unknownFiles.has(target) && state.files.has(target)) {
+            setKnown(target, `${state.files.get(target)!}${srcKnown}`);
+          } else markUnknown(target);
+        } else markUnknown(target);
+      } else if (
+        cmdBase === "cat" &&
+        redir.op === ">" &&
+        rIdx !== effectiveStdoutRedirIndex &&
+        fd !== "2" &&
+        fd !== "0" &&
+        redirEnvClean &&
+        (!hasInputRedir || isSingleFileCatStdin)
+      ) {
+        // Non-stdout, non-stderr truncation (e.g. `cat backup 3>target` or overridden `>a >b`):
+        // preserve the Phase A truncation without assigning stdout contents.
+        setKnown(target, "");
+      } else {
+        markUnknown(target);
+      }
+    }
+
+    if (wrapperUnsupported) {
+      markAllTrackedUnknown();
+      finishSegmentStatus("unknown");
+      continue;
+    }
+    if (wrapperHelpOrVersion) {
+      finishSegmentStatus("unknown");
+      continue;
+    }
+    if (cmdBase === undefined) {
+      finishSegmentStatus("unknown");
+      continue;
+    }
+    if (cmdBase === "cd") {
+      if (wrapperActive) {
+        markAllTrackedUnknown();
+      } else if (inPipeline) {
+        // Pipeline subshell cd does not persist to the parent shell.
+      } else if (
+        !cmdUncertain &&
+        !callFailed &&
+        !frame.cwdUnknown &&
+        cmdArgs.length === 1 &&
+        !cmdArgs[0]!.rawHasExpansion &&
+        !hasUnquotedGlobChars(cmdArgs[0]!) &&
+        !hasUncertainShellExpansion(cmdArgs[0]!) &&
+        cmdArgs[0]!.value !== "-"
+      ) {
+        const next = resolveAgainstBase(cmdArgs[0]!.value, frame.cwd);
+        if (next !== undefined) frame.cwd = next;
+        else frame.cwdUnknown = true;
+      } else {
+        frame.cwdUnknown = true;
+      }
+      finishSegmentStatus("unknown");
+      continue;
+    }
+
+    // Category 1: Explicitly known read-only commands (safe on both success and failure).
+    if (
+      (idx === 0 &&
+        (READ_ONLY_SHELL_COMMANDS.has(cmdBase) ||
+          (cmdBase === "rg" && hasOnlyReadFlags(cmdArgs, RG_READ_FLAGS)) ||
+          (cmdBase === "file" && hasOnlyReadFlags(cmdArgs, FILE_READ_FLAGS)) ||
+          (["ag", "less", "more"].includes(cmdBase) &&
+            cmdArgs.length === 1 &&
+            ["--help", "--version"].includes(cmdArgs[0]!.value)))) ||
+      (cmdBase === "command" && (cmdArgs[0]?.value === "-v" || cmdArgs[0]?.value === "-V")) ||
+      ((cmdBase === "node" || cmdBase === "python" || cmdBase === "python3") &&
+        isVersionOrHelpOnly(cmdBase, cmdArgs)) ||
+      (!effectiveCwdUnknown && isReadOnlyRunnerCommand(cmdBase, cmdArgs, state, effectiveCwd))
+    ) {
+      const noRedirOrExpansion =
+        !wrapperActive && !seg.hasAnyRedirection && !seg.tokens.some((tok) => tok.rawHasExpansion);
+      const rawStatus: ExitStatus =
+        noRedirOrExpansion && (cmdBase === "true" || cmdBase === ":")
+          ? "zero"
+          : noRedirOrExpansion && cmdBase === "false"
+            ? "nonzero"
+            : "unknown";
+      finishSegmentStatus(rawStatus);
+      continue;
+    }
+
+    // Category 2: Explicitly supported file mutations (invalidate conservatively on failure).
+    if (cmdBase === "rm" || cmdBase === "unlink" || cmdBase === "rmdir") {
+      if (effectiveCwdUnknown) {
+        markAllTrackedUnknown();
+      } else {
+        applyShellRm(callFailed ? uncertainCtx : activeCtx, cmdBase, cmdArgs, effectiveCwd);
+      }
+      finishSegmentStatus("unknown");
+      continue;
+    }
+    if (cmdBase === "mv" || cmdBase === "cp") {
+      if (effectiveCwdUnknown || callFailed) {
+        if (cmdBase === "mv") {
+          state.knownDirs.clear();
+          state.enumeratedDirs.clear();
+        }
+        invalidateReferencedOrAll(cmdArgs, effectiveCwd, effectiveCwdUnknown);
+      } else {
+        applyShellMoveOrCopy(activeCtx, cmdBase, cmdArgs, effectiveCwd);
+      }
+      finishSegmentStatus("unknown");
+      continue;
+    }
+    if (cmdBase === "tee") {
+      let afterDash = false;
+      const targets: Array<ShellMutationWord> = [];
+      let helpOrVersion = false;
+      for (const arg of cmdArgs) {
+        if (!afterDash && arg.value === "--") {
+          afterDash = true;
+          continue;
+        }
+        if (!afterDash && arg.value.startsWith("-") && arg.value.length > 1) {
+          if ((arg.value === "--help" || arg.value === "--version") && targets.length === 0) {
+            helpOrVersion = true;
+            break;
+          }
+          continue;
+        }
+        targets.push(arg);
+      }
+      if (!helpOrVersion) {
+        for (const arg of targets) invalidateWriteTarget(arg, effectiveCwd, effectiveCwdUnknown);
+      }
+      finishSegmentStatus("unknown");
+      continue;
+    }
+    if (cmdBase === "truncate") {
+      if (
+        effectiveCwdUnknown ||
+        callFailed ||
+        cmdArgs.some(
+          (arg) =>
+            arg.rawHasExpansion || hasUnquotedGlobChars(arg) || hasUncertainShellExpansion(arg),
+        )
+      ) {
+        invalidateReferencedOrAll(cmdArgs, effectiveCwd, effectiveCwdUnknown);
+        finishSegmentStatus("unknown");
+        continue;
+      }
+      let sizeZero = false;
+      let noCreate = false;
+      let unsupportedOptions = false;
+      let afterDash = false;
+      let helpOrVersion = false;
+      const targets: Array<ShellMutationWord> = [];
+      for (let j = 0; j < cmdArgs.length; j++) {
+        const arg = cmdArgs[j]!;
+        if (!afterDash && arg.value === "--") {
+          afterDash = true;
+          continue;
+        }
+        if (!afterDash && arg.value.startsWith("-") && arg.value.length > 1) {
+          if ((arg.value === "--help" || arg.value === "--version") && j === 0) {
+            helpOrVersion = true;
+            break;
+          }
+          if (arg.value === "-c" || arg.value === "--no-create") {
+            noCreate = true;
+            continue;
+          }
+          const zeroSizeOption =
+            arg.value === "-s" || arg.value === "--size"
+              ? cmdArgs[++j]?.value === "0"
+              : arg.value === "--size=0" || arg.value === "-s0";
+          unsupportedOptions ||= !zeroSizeOption || sizeZero || targets.length > 0;
+          sizeZero ||= zeroSizeOption;
+          continue;
+        }
+        targets.push(arg);
+      }
+      if (!helpOrVersion) {
+        for (const t of targets) {
+          const traversal = inspectPath(t.value, effectiveCwd);
+          if (t.value === "" || traversal.requiresDirTarget || traversal.knownFileTraversal) {
+            continue;
+          }
+          const resolved = resolveInRoot(t.value, effectiveCwd);
+          if (resolved !== undefined && !resolved.isRoot && !isKnownDirectory(resolved.rel)) {
+            const path = resolved.rel;
+            if (
+              sizeZero &&
+              !unsupportedOptions &&
+              !traversal.possibleFileTraversal &&
+              isKnownDirectory(parentDirectory(path))
+            ) {
+              if (noCreate && isKnownAbsentFile(path)) {
+                // Another stage could create the file before truncate opens it.
+                recordWrite(path);
+                continue;
+              }
+              if (
+                noCreate
+                  ? state.files.has(path) && !state.unknownFiles.has(path)
+                  : !state.unknownFiles.has(path) || state.regularOrAbsent.has(path)
+              ) {
+                activeCtx.setKnown(path, "");
+                continue;
+              }
+            }
+            markUnknown(path);
+          }
+        }
+      }
+      finishSegmentStatus("unknown");
+      continue;
+    }
+    if (cmdBase === "touch") {
+      if (effectiveCwdUnknown || callFailed) {
+        invalidateReferencedOrAll(cmdArgs, effectiveCwd, effectiveCwdUnknown);
+        finishSegmentStatus("unknown");
+        continue;
+      }
+      let noCreate = false;
+      let afterDash = false;
+      let helpOrVersion = false;
+      const targets: Array<ShellMutationWord> = [];
+      for (let j = 0; j < cmdArgs.length; j++) {
+        const arg = cmdArgs[j]!;
+        if (!afterDash && arg.value === "--") {
+          afterDash = true;
+          continue;
+        }
+        if (!afterDash && arg.value.startsWith("-") && arg.value.length > 1) {
+          if ((arg.value === "--help" || arg.value === "--version") && targets.length === 0) {
+            helpOrVersion = true;
+            break;
+          }
+          if (arg.value === "-c" || arg.value === "--no-create") noCreate = true;
+          else if (arg.value === "-r" || arg.value === "-t" || arg.value === "-d") j++;
+          continue;
+        }
+        targets.push(arg);
+      }
+      if (!helpOrVersion) {
+        for (const t of targets) {
+          if (t.rawHasExpansion || hasUnquotedGlobChars(t) || hasUncertainShellExpansion(t)) {
+            if (!noCreate) markAllTrackedUnknown();
+            continue;
+          }
+          const resolved = resolveInRoot(t.value, effectiveCwd);
+          if (resolved !== undefined && !resolved.isRoot) {
+            if (
+              !state.files.has(resolved.rel) &&
+              !state.unknownFiles.has(resolved.rel) &&
+              !isKnownDirectory(resolved.rel) &&
+              !noCreate
+            ) {
+              if (
+                isKnownDirectory(parentDirectory(resolved.rel)) &&
+                isKnownAbsentFile(resolved.rel)
+              )
+                activeCtx.setKnown(resolved.rel, "");
+              else markUnknown(resolved.rel);
+            }
+          }
+        }
+      }
+      finishSegmentStatus("unknown");
+      continue;
+    }
+    if (idx !== 0 && (cmdBase === "sort" || cmdBase === "sed" || cmdBase === "git")) {
+      markAllTrackedUnknown();
+      finishSegmentStatus("unknown");
+      continue;
+    }
+    if (cmdBase === "sort") {
+      if (
+        cmdArgs.some(
+          (arg) =>
+            arg.rawHasExpansion || hasUnquotedGlobChars(arg) || hasUncertainShellExpansion(arg),
+        )
+      ) {
+        markAllTrackedUnknown();
+        finishSegmentStatus("unknown");
+        continue;
+      }
+      let afterDash = false;
+      let failedClosed = false;
+      let helpOrVersion = false;
+      let seenOperand = false;
+      const outputTargets: Array<ShellMutationWord | undefined> = [];
+      for (let j = 0; j < cmdArgs.length; j++) {
+        const arg = cmdArgs[j]!;
+        if (!afterDash && arg.rawHasExpansion) {
+          markAllTrackedUnknown();
+          failedClosed = true;
+          break;
+        }
+        if (!afterDash && arg.value === "--") {
+          afterDash = true;
+          continue;
+        }
+        if (afterDash || !arg.value.startsWith("-") || arg.value === "-") {
+          seenOperand = true;
+          continue;
+        }
+        if (arg.value.startsWith("--")) {
+          if ((arg.value === "--help" || arg.value === "--version") && !seenOperand) {
+            helpOrVersion = true;
+            break;
+          }
+          const eqIdx = arg.value.indexOf("=");
+          if (eqIdx === -1) {
+            if (arg.value === "--output") {
+              outputTargets.push(cmdArgs[++j]);
+            } else if (SORT_BOOL_LONG_FLAGS.has(arg.value) || arg.value === "--check") {
+              continue;
+            } else if (SORT_VALUE_LONG_FLAGS.has(arg.value)) {
+              const valArg = cmdArgs[++j];
+              if (valArg === undefined || valArg.value === "" || valArg.rawHasExpansion) {
+                markAllTrackedUnknown();
+                failedClosed = true;
+                break;
+              }
+            } else {
+              markAllTrackedUnknown();
+              failedClosed = true;
+              break;
+            }
+          } else {
+            const flagName = arg.value.slice(0, eqIdx);
+            const flagVal = arg.value.slice(eqIdx + 1);
+            if (flagName === "--output") {
+              outputTargets.push(sliceMutationWord(arg, eqIdx + 1));
+            } else if (flagName === "--check") {
+              if (!SORT_CHECK_MODES.has(flagVal)) {
+                markAllTrackedUnknown();
+                failedClosed = true;
+                break;
+              }
+            } else if (SORT_VALUE_LONG_FLAGS.has(flagName)) {
+              if (flagVal === "") {
+                markAllTrackedUnknown();
+                failedClosed = true;
+                break;
+              }
+            } else {
+              markAllTrackedUnknown();
+              failedClosed = true;
+              break;
+            }
+          }
+          continue;
+        }
+        for (let k = 1; k < arg.value.length; k++) {
+          const ch = arg.value[k]!;
+          if (SORT_BOOL_SHORT_FLAGS.has(ch)) continue;
+          if (ch === "o") {
+            if (k + 1 < arg.value.length) {
+              outputTargets.push(sliceMutationWord(arg, k + 1));
+            } else {
+              outputTargets.push(cmdArgs[++j]);
+            }
+            break;
+          }
+          if (SORT_VALUE_SHORT_FLAGS.has(ch)) {
+            if (k + 1 < arg.value.length) break;
+            const valArg = cmdArgs[++j];
+            if (valArg === undefined || valArg.value === "" || valArg.rawHasExpansion) {
+              markAllTrackedUnknown();
+              failedClosed = true;
+            }
+            break;
+          }
+          markAllTrackedUnknown();
+          failedClosed = true;
+          break;
+        }
+        if (failedClosed) break;
+      }
+      if (!failedClosed && !helpOrVersion) {
+        for (const outTarget of outputTargets) {
+          invalidateWriteTarget(outTarget, effectiveCwd, effectiveCwdUnknown);
+        }
+      }
+      finishSegmentStatus("unknown");
+      continue;
+    }
+    if (cmdBase === "sed") {
+      const isSimplePrint =
+        cmdArgs.length >= 2 &&
+        cmdArgs[0]!.value === "-n" &&
+        !cmdArgs[1]!.rawHasExpansion &&
+        /^\d+(?:,(?:\d+|\$))?p$/.test(cmdArgs[1]!.value) &&
+        cmdArgs
+          .slice(2)
+          .every(
+            (a) =>
+              !a.value.startsWith("-") &&
+              !a.rawHasExpansion &&
+              !hasUnquotedGlobChars(a) &&
+              !hasUncertainShellExpansion(a),
+          );
+      if (!isSimplePrint) markAllTrackedUnknown();
+      finishSegmentStatus("unknown");
+      continue;
+    }
+    if (cmdBase === "find") {
+      const mutates = cmdArgs.some((a) =>
+        [
+          "-delete",
+          "-exec",
+          "-execdir",
+          "-ok",
+          "-okdir",
+          "-fprint",
+          "-fprint0",
+          "-fprintf",
+          "-fls",
+        ].includes(a.value),
+      );
+      if (mutates) markAllTrackedUnknown();
+      finishSegmentStatus("unknown");
+      continue;
+    }
+    if (cmdBase === "git") {
+      let gIdx = 0;
+      let gitCwd = effectiveCwd;
+      let gitCwdUnknown = effectiveCwdUnknown;
+      let literalPathspecs = false;
+      let gitHelpOrVersion = false;
+      let unsafeGlobalFlag = false;
+      while (gIdx < cmdArgs.length && cmdArgs[gIdx]!.value.startsWith("-")) {
+        const arg = cmdArgs[gIdx]!;
+        const flag = arg.value;
+        if (flag === "-v" || flag === "--version" || flag === "-h" || flag === "--help") {
+          if (gIdx + 1 !== cmdArgs.length) unsafeGlobalFlag = true;
+          else gitHelpOrVersion = true;
+          break;
+        } else if (flag === "-C" || (flag.startsWith("-C") && flag.length > 2)) {
+          const dirWord = flag === "-C" ? cmdArgs[gIdx + 1] : sliceMutationWord(arg, 2);
+          if (
+            dirWord === undefined ||
+            dirWord.value === "" ||
+            dirWord.rawHasExpansion ||
+            hasUnquotedGlobChars(dirWord) ||
+            hasUncertainShellExpansion(dirWord)
+          ) {
+            unsafeGlobalFlag = true;
+            break;
+          }
+          if (!gitCwdUnknown) {
+            const next = resolveAgainstBase(dirWord.value, gitCwd);
+            if (next !== undefined) gitCwd = next;
+            else gitCwdUnknown = true;
+          }
+          gIdx += flag === "-C" ? 2 : 1;
+        } else if (flag === "--literal-pathspecs") {
+          literalPathspecs = true;
+          gIdx++;
+        } else if (flag === "--no-pager" || flag === "-P" || flag === "--no-optional-locks") {
+          gIdx++;
+        } else {
+          unsafeGlobalFlag = true;
+          break;
+        }
+      }
+      if (gitHelpOrVersion) {
+        finishSegmentStatus("unknown");
+        continue;
+      }
+      if (unsafeGlobalFlag) {
+        markAllTrackedUnknown();
+        finishSegmentStatus("unknown");
+        continue;
+      }
+      const sub = cmdArgs[gIdx]?.value;
+      const subArgs = cmdArgs.slice(gIdx + 1);
+      if (sub === undefined) {
+        finishSegmentStatus("unknown");
+        continue;
+      }
+
+      const gitOutputTargets: Array<ShellMutationWord | undefined> = [];
+      let afterDoubleDash = false;
+      for (let j = 0; j < subArgs.length; j++) {
+        const arg = subArgs[j]!;
+        if (!afterDoubleDash && arg.value === "--") {
+          afterDoubleDash = true;
+          continue;
+        }
+        if (afterDoubleDash) continue;
+        if (arg.value === "--output") {
+          gitOutputTargets.push(subArgs[++j]);
+        } else if (arg.value.startsWith("--output=")) {
+          gitOutputTargets.push(sliceMutationWord(arg, "--output=".length));
+        }
+      }
+
+      if (gitOutputTargets.length > 0) {
+        for (const outTarget of gitOutputTargets) {
+          invalidateWriteTarget(outTarget, gitCwd, gitCwdUnknown);
+          if (gitCwd !== effectiveCwd) {
+            invalidateWriteTarget(outTarget, effectiveCwd, effectiveCwdUnknown);
+          }
+        }
+      }
+
+      if (isReadOnlyGitQuery(sub, subArgs)) {
+        finishSegmentStatus("unknown");
+        continue;
+      }
+      if (sub === "rm") {
+        if (
+          gitCwdUnknown ||
+          callFailed ||
+          (effectiveCwdUnknown && subArgs.some(hasUnquotedGlobChars))
+        ) {
+          invalidateReferencedOrAll(subArgs, gitCwd, gitCwdUnknown);
+        } else {
+          applyShellRm(activeCtx, "git-rm", subArgs, gitCwd, {
+            literalPathspecs,
+            shellCwd: effectiveCwd,
+          });
+        }
+      } else if (sub === "mv") {
+        if (gitCwdUnknown || callFailed) {
+          state.knownDirs.clear();
+          state.enumeratedDirs.clear();
+          invalidateReferencedOrAll(subArgs, gitCwd, gitCwdUnknown);
+        } else {
+          applyShellMoveOrCopy(activeCtx, "git-mv", subArgs, gitCwd);
+        }
+      } else if (sub === "checkout" || sub === "restore" || sub === "add") {
+        const ddIdx = subArgs.findIndex((a) => a.value === "--");
+        let unsafePathspecFlags = false;
+        const pathArgs: Array<ShellMutationWord> = [];
+        if (ddIdx !== -1) {
+          for (let j = 0; j < ddIdx; j++) {
+            const flag = subArgs[j]!.value;
+            if (flag === "--pathspec-from-file" || flag.startsWith("--pathspec-from-file=")) {
+              unsafePathspecFlags = true;
+            }
+          }
+          pathArgs.push(...subArgs.slice(ddIdx + 1));
+        } else if (sub === "restore") {
+          for (let j = 0; j < subArgs.length; j++) {
+            const arg = subArgs[j]!;
+            if (
+              arg.value === "--pathspec-from-file" ||
+              arg.value.startsWith("--pathspec-from-file=")
+            ) {
+              unsafePathspecFlags = true;
+              break;
+            }
+            if (arg.value === "-s" || arg.value === "--source" || arg.value === "--conflict") {
+              j++;
+              continue;
+            }
+            if (arg.value.startsWith("-")) continue;
+            pathArgs.push(arg);
+          }
+        } else if (sub === "add") {
+          for (let j = 0; j < subArgs.length; j++) {
+            const arg = subArgs[j]!;
+            if (
+              arg.value === "--pathspec-from-file" ||
+              arg.value.startsWith("--pathspec-from-file=")
+            ) {
+              unsafePathspecFlags = true;
+              break;
+            }
+            if (arg.value === "--chmod") {
+              j++;
+              continue;
+            }
+            if (arg.value.startsWith("-")) continue;
+            pathArgs.push(arg);
+          }
+        }
+        if (
+          unsafePathspecFlags ||
+          gitCwdUnknown ||
+          pathArgs.length === 0 ||
+          (effectiveCwdUnknown && pathArgs.some(hasUnquotedGlobChars))
+        ) {
+          markAllTrackedUnknown();
+        } else {
+          for (const pa of pathArgs) {
+            const resolved = resolveGitPathspecMatches(
+              activeCtx,
+              pa,
+              gitCwd,
+              effectiveCwd,
+              literalPathspecs,
+              true,
+            );
+            if (resolved.kind === "all-unknown" || resolved.kind === "matches-root") {
+              markAllTrackedUnknown();
+              break;
+            }
+            for (const p of resolved.certain) markUnknown(p);
+            for (const p of resolved.uncertain) markUnknown(p);
+          }
+        }
+      } else {
+        markAllTrackedUnknown();
+      }
+      finishSegmentStatus("unknown");
+      continue;
+    }
+    if (cmdBase === "bash" || cmdBase === "sh" || cmdBase === "zsh") {
+      const invocation = parseShellInvocation(cmdArgs);
+      if (invocation === undefined || (!invocation.syntaxOnly && effectiveCwdUnknown)) {
+        markAllTrackedUnknown();
+      } else if (!invocation.syntaxOnly) {
+        for (const p of applyShellMutation(invocation.script, state, {
+          shellCwd: effectiveCwd,
+          callFailed,
+          depth: depth + 1,
+          callIndex,
+          uncertain: cmdUncertain,
+          errexit: invocation.errexit,
+          pipefail: invocation.pipefail,
+          onWrite: recordWrite,
+          onRead: recordRead,
+          onNamespaceEffect: recordNamespaceEffect,
+          onPathLookup: recordPathLookup,
+        })) {
+          modified.add(p);
+        }
+      }
+      finishSegmentStatus("unknown");
+      continue;
+    }
+
+    // Category 3: Any uncertain, unsupported, or potentially file-writing command fails closed.
+    markAllTrackedUnknown();
+    finishSegmentStatus("unknown");
+  }
+
+  if (frameStack.length !== 1) {
+    markAllTrackedUnknown();
+  }
+
+  return [...modified];
+};
+
+const applyFixtureEditCall = (
+  call: { readonly tool: string; readonly input: unknown },
+  state: FixtureState,
+  options?: { readonly callFailed?: boolean; readonly callIndex?: number },
+): ReadonlyArray<string> => {
+  const modified: Array<string> = [];
+  const callIndex = options?.callIndex;
+  const recordReplacement = (path: string | undefined, next: string | undefined) => {
+    if (path === undefined) return;
+    if (next === undefined) {
+      markFixtureUnknown(state, path, callIndex);
+      modified.push(path);
+    } else if (setFixtureFile(state, path, next, callIndex)) {
+      modified.push(path);
+    }
+  };
+  if (call.tool === "Bash" && isRecord(call.input) && typeof call.input.command === "string") {
+    const shellCwd = resolveShellCallCwd(call.input, state);
+    if (!shellCwd) return markAllFixtureTrackedUnknown(state, callIndex);
+    return applyShellMutation(call.input.command, state, {
+      shellCwd,
+      callFailed: options?.callFailed,
+      callIndex,
+    });
+  }
+  if (call.tool === "Write" && isRecord(call.input)) {
+    const resolved = resolveFixturePath(call.input.file_path ?? call.input.path, state.rootStr);
+    if (
+      resolved !== undefined &&
+      typeof call.input.content === "string" &&
+      setFixtureFile(state, resolved, call.input.content, callIndex)
+    ) {
+      modified.push(resolved);
+    }
+    return modified;
+  }
+  if (call.tool === "Edit" || call.tool === "apply_patch") {
+    const patch =
+      typeof call.input === "string"
+        ? call.input
+        : isRecord(call.input) && typeof call.input.patch === "string"
+          ? call.input.patch
+          : isRecord(call.input) && typeof call.input.input === "string"
+            ? call.input.input
+            : undefined;
+    if (patch !== undefined) {
+      applyFixturePatch(
+        patch,
+        state,
+        (p) => {
+          modified.push(p);
+        },
+        callIndex,
+      );
+      return modified;
+    }
+    if (call.tool === "Edit" && isRecord(call.input)) {
+      const resolved = resolveFixturePath(call.input.file_path ?? call.input.path, state.rootStr);
+      const oldStr = call.input.old_string;
+      const newStr = call.input.new_string;
+      let next: string | undefined;
+      if (
+        resolved !== undefined &&
+        !state.unknownFiles.has(resolved) &&
+        typeof oldStr === "string" &&
+        oldStr.length > 0 &&
+        typeof newStr === "string"
+      ) {
+        const src = state.files.get(resolved);
+        if (src !== undefined) {
+          if (call.input.replace_all === true && src.includes(oldStr)) {
+            next = src.replaceAll(oldStr, () => newStr);
+          } else if (call.input.replace_all !== true && countOccurrences(src, oldStr) === 1) {
+            next = src.replace(oldStr, () => newStr);
+          }
+        }
+      }
+      recordReplacement(resolved, next);
+    }
+    return modified;
+  }
+  if (call.tool === "ec_ws_replace" && isRecord(call.input)) {
+    const resolved = resolveFixturePath(call.input.path, state.rootStr, call.input.root);
+    const oldStr = call.input.old;
+    const newStr = call.input.new;
+    const line = firstPositiveInt(call.input.line);
+    let next: string | undefined;
+    if (
+      resolved !== undefined &&
+      !state.unknownFiles.has(resolved) &&
+      typeof oldStr === "string" &&
+      oldStr.length > 0 &&
+      typeof newStr === "string"
+    ) {
+      const src = state.files.get(resolved);
+      if (src !== undefined) {
+        const srcNorm = src.replaceAll("\r\n", "\n");
+        const oldNorm = oldStr.replaceAll("\r\n", "\n");
+        const newNorm = newStr.replaceAll("\r\n", "\n");
+        if (line !== undefined && !oldNorm.includes("\n")) {
+          const hasTrailingNewline = srcNorm.endsWith("\n");
+          const lines = splitWorkspaceLines(srcNorm);
+          if (line <= lines.length && countOccurrences(lines[line - 1]!, oldNorm) === 1) {
+            lines[line - 1] = lines[line - 1]!.replace(oldNorm, () => newNorm);
+            next = `${lines.join("\n")}${hasTrailingNewline ? "\n" : ""}`;
+          }
+        } else if (countOccurrences(srcNorm, oldNorm) === 1) {
+          next = srcNorm.replace(oldNorm, () => newNorm);
+        }
+      }
+    }
+    recordReplacement(resolved, next);
+  }
+  return modified;
+};
+
+const gradeFileBehavior = (
+  rules: McpToolUseCase["expect"]["fileBehavior"],
+  testTargets: McpToolUseCase["expect"]["testRuns"],
+  testFixtures: McpToolUseCase["expect"]["testFixtures"],
+  calls: ReadonlyArray<Call>,
+  cwd: string | undefined,
+  authoredFiles?: Readonly<Record<string, string>>,
+): {
+  readonly checks: Array<{ readonly check: string; readonly pass: boolean }>;
+  readonly state: FixtureState;
+  readonly knownEditedPaths: ReadonlySet<string>;
+} => {
+  const knownEditedPaths = new Set<string>();
+  const initialFiles = new Map<string, string>();
+  const trackedPaths = new Set<string>();
+  const resolvedTestTargets = new Set<string>();
+  const gradedPaths: Array<string> = [];
+
+  const rootStr = typeof cwd === "string" && cwd.trim() !== "" ? cwd.trim() : DEFAULT_FIXTURE_ROOT;
+  if (authoredFiles !== undefined) {
+    for (const [filePath, content] of Object.entries(authoredFiles)) {
+      const resolved = resolveFixturePath(filePath, rootStr);
+      if (resolved !== undefined) {
+        initialFiles.set(resolved, content);
+        trackedPaths.add(resolved);
+      }
+    }
+  }
+  const manifestPaths = [...initialFiles.keys()];
+  if (testFixtures !== undefined) {
+    for (const [filePath, content] of Object.entries(testFixtures)) {
+      const resolved = resolveFixturePath(filePath, rootStr);
+      if (resolved !== undefined) {
+        initialFiles.set(resolved, content);
+        trackedPaths.add(resolved);
+      }
+    }
+  }
+  for (const rule of rules ?? []) {
+    const resolved = resolveFixturePath(rule.path, rootStr);
+    if (resolved !== undefined) {
+      initialFiles.set(resolved, rule.initialContent);
+      trackedPaths.add(resolved);
+      gradedPaths.push(resolved);
+    }
+  }
+  for (const target of testTargets ?? []) {
+    const resolvedTarget = resolveFixturePath(target, rootStr);
+    if (resolvedTarget !== undefined) {
+      resolvedTestTargets.add(resolvedTarget);
+      trackedPaths.add(resolvedTarget);
+    }
+  }
+
+  const state = createFixtureState({
+    rootStr,
+    initialFiles,
+    trackedPaths,
+    manifestPaths,
+    testTargets: resolvedTestTargets,
+  });
+
+  if (
+    (rules === undefined || rules.length === 0) &&
+    (testTargets === undefined || testTargets.length === 0)
+  ) {
+    return {
+      checks: [],
+      state,
+      knownEditedPaths,
+    };
+  }
+
+  for (let index = 0; index < calls.length; index++) {
+    const call = calls[index]!;
+    if (call.tool === "Bash") {
+      if (call.failed === false && isRecord(call.input) && typeof call.input.command === "string") {
+        const shellCwd = resolveShellCallCwd(call.input, state);
+        for (const resolvedTarget of resolvedTestTargets) {
+          if (
+            shellCwd !== undefined &&
+            isAuthoredFixtureUnaltered(state, resolvedTarget) &&
+            matchesTestRunnerCommand(call.input.command, resolvedTarget, {
+              shellCwd,
+              fixtureState: state,
+            })
+          ) {
+            const targetHash = state.contentHashes.get(resolvedTarget);
+            const implementationHashes = new Map<string, string>();
+            let allImplKnown = targetHash !== undefined;
+            for (const gradedPath of gradedPaths) {
+              const implHash = !state.unknownFiles.has(gradedPath)
+                ? state.contentHashes.get(gradedPath)
+                : undefined;
+              if (implHash === undefined) {
+                allImplKnown = false;
+                break;
+              }
+              implementationHashes.set(gradedPath, implHash);
+            }
+            if (allImplKnown && targetHash !== undefined) {
+              state.verifiedRuns.get(resolvedTarget)!.push({
+                callIndex: index,
+                targetHash,
+                implementationHashes,
+                generation: state.generation,
+              });
+            }
+          }
+        }
+      }
+      applyFixtureEditCall(call, state, {
+        callFailed: call.failed !== false,
+        callIndex: index,
+      });
+      continue;
+    }
+    if (call.failed !== false) continue;
+    applyFixtureEditCall(call, state, {
+      callFailed: false,
+      callIndex: index,
+    });
+  }
+
+  const checks: Array<{ readonly check: string; readonly pass: boolean }> = [];
+  for (const rule of rules ?? []) {
+    const target = resolveFixturePath(rule.path, state.rootStr);
+    const isUnknown = target !== undefined && state.unknownFiles.has(target);
+    const finalContent = target !== undefined && !isUnknown ? state.files.get(target) : undefined;
+    const edited =
+      target !== undefined &&
+      !isUnknown &&
+      state.lastMutationIndex.has(target) &&
+      finalContent !== undefined;
+    if (edited) knownEditedPaths.add(target);
+    checks.push({ check: `fileBehavior.edited ${rule.path}`, pass: edited });
+    checks.push({
+      check: `fileBehavior.verify ${rule.path} (${rule.verifier})`,
+      pass: edited && verifyFileBehavior(rule.verifier, finalContent),
+    });
+  }
+  return {
+    checks,
+    state,
+    knownEditedPaths,
+  };
 };
 
 // Checks that can only go from pass to fail as a sample goes on.
@@ -3612,6 +9649,16 @@ const main = Effect.gen(function* () {
     );
   }
   const baseFor = (testCase: McpToolUseCase) => bases.get(baseKey(testCase)) ?? base;
+  const schemaContractErrors = selected.flatMap((testCase) =>
+    validateAdvertisedCallExpectations(testCase, baseFor(testCase)),
+  );
+  if (schemaContractErrors.length > 0) {
+    return yield* Effect.die(
+      new Error(
+        `Advertised MCP tool schema mismatch:\n${schemaContractErrors.map((err) => `- ${err}`).join("\n")}`,
+      ),
+    );
+  }
   const effort = flags.effort ?? base.codex?.reasoning.effort ?? "high";
   if (flags["dry-run"]) {
     // One JSON line per case. Without --case this also checks that every case builds.
@@ -3688,6 +9735,7 @@ const main = Effect.gen(function* () {
             sample,
             pastedText(testCase),
             worldFilePaths(testCase),
+            worldFileContents(testCase),
           );
           const { secret } = testCase.expect;
           return {

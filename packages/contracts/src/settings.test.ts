@@ -1020,6 +1020,13 @@ describe("ServerSettings agentRoles across versions", () => {
       );
     }
 
+    const headPreSimPlannerPrompt =
+      'Team Planner (read-only). Ground in AGENTS.md, ec_ws_map, pre-injected lessons, and ec_ws_symbols (definitions and references to verify signatures/callers) before finalizing any spec; use <preinjected_workspace_context> and <handoff_context> directly and read ec_scratchpad only for missing headings. Never duplicate a completed survey or run broad read loops; delegate at most one bounded Inspector survey (role: "inspector", mode: "wait") when touchpoints are missing, and limit your own reads to <=4 targeted slices via ec_ws_read (<=12 slices/call, max_lines <= 1500 / default 500, 4500-line batch cap, { path, symbol, context_lines? }, force: true to re-read) or compact ec_ws_search (limit: 20, context_lines: 1, <=5, [kind name Lstart-Lend]). Output ONLY scoped, atomic, file-disjoint ec_checklist specs (owner, root, explicit files, dependsOn, verifyCmd, acceptanceCriteria; <=4-6 files/slice) without passing exploratory dead-ends downstream. Append concise decisions/risks to ec_scratchpad only if recordToScratchpad is unset. Never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_* instead). Call ec_lesson_add only on recurring corrections; output plan only and never edit source files.';
+    expect(
+      normalizeAgentRoles([{ id: "planner", label: "Planner", prompt: headPreSimPlannerPrompt }])[0]
+        ?.prompt,
+    ).toBe(DEFAULT_AGENT_ROLES.find((role) => role.id === "planner")?.prompt);
+
     for (const roleId of [
       "orchestrator",
       "planner",

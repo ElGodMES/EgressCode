@@ -132,8 +132,9 @@ export function useOpenChangeRequestLink(
         if (!resolvedThreadRef) {
           void navigate({
             to: "/pull-requests",
-            search: (previous) => ({
+            search: ({ environmentId, ...previous }) => ({
               ...previous,
+              ...(environmentId === undefined ? {} : { environmentId }),
               involvement: previous.involvement ?? "all",
               state: previous.state ?? "all",
               ...pullRequestsSearch,

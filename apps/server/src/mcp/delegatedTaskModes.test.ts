@@ -46,6 +46,8 @@ import {
   PREINJECTED_STANDING_CHILD_PREAMBLE,
   PLANNER_PROMPT_MARKER,
   plannerDelegationModes,
+  READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE,
+  READ_ONLY_STANDING_CHILD_PREAMBLE,
   readOnlySpecialistDelegationModes,
   reconcilePreinjectedStandingPreamble,
   resolveInteractionMode,
@@ -106,9 +108,13 @@ it.each(["general", "implementation", "planner", "inspector"] as const)(
       const preamble =
         role === "inspector"
           ? "Do not edit files or start builds."
-          : preinjectedRootContext === undefined
-            ? STANDING_CHILD_PREAMBLE
-            : PREINJECTED_STANDING_CHILD_PREAMBLE;
+          : role === "planner"
+            ? preinjectedRootContext === undefined
+              ? READ_ONLY_STANDING_CHILD_PREAMBLE
+              : READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE
+            : preinjectedRootContext === undefined
+              ? STANDING_CHILD_PREAMBLE
+              : PREINJECTED_STANDING_CHILD_PREAMBLE;
       expect(prompt).toContain(`${preamble}\n\n${block}`);
       const taskWithBrief = { role, task: `${task}\n\n${brief}` };
       expect(taskPrompt(taskWithBrief, { ...options, configuredRoleBrief: brief })).toBe(
@@ -306,11 +312,22 @@ describe("delegatedTaskModes leaf Inspector", () => {
     expect(embedded.endsWith(PREINJECTED_STANDING_CHILD_PREAMBLE)).toBe(true);
 
     // Worktree delegates dispatch before their checkout exists, so taskPrompt
-    // must keep STANDING_CHILD_PREAMBLE until ProviderTurnStartService injects
-    // actual <preinjected_workspace_context>.
-    for (const role of ["implementation", "review", "design", "planner"] as const) {
+    // must keep STANDING_CHILD_PREAMBLE / READ_ONLY_STANDING_CHILD_PREAMBLE until
+    // ProviderTurnStartService injects actual <preinjected_workspace_context>.
+    const worktreeImpl = taskPrompt({
+      task: "Do the work",
+      role: "implementation",
+      isolation: "worktree",
+    });
+    expect(worktreeImpl).toContain(STANDING_CHILD_PREAMBLE);
+    expect(worktreeImpl).not.toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+    expect(worktreeImpl).not.toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
+
+    for (const role of ["review", "design", "planner"] as const) {
       const worktreePrompt = taskPrompt({ task: "Do the work", role, isolation: "worktree" });
-      expect(worktreePrompt).toContain(STANDING_CHILD_PREAMBLE);
+      expect(worktreePrompt).toContain(READ_ONLY_STANDING_CHILD_PREAMBLE);
+      expect(worktreePrompt).not.toContain(READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE);
+      expect(worktreePrompt).not.toContain(STANDING_CHILD_PREAMBLE);
       expect(worktreePrompt).not.toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
       expect(worktreePrompt).not.toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
     }
@@ -340,9 +357,11 @@ describe("delegatedTaskModes leaf Inspector", () => {
     );
     expect(plannerWithCtx.startsWith(PLANNER_PROMPT_MARKER)).toBe(true);
     expect(plannerWithCtx).not.toContain(STANDING_CHILD_PREAMBLE);
+    expect(plannerWithCtx).not.toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+    expect(plannerWithCtx).not.toContain(READ_ONLY_STANDING_CHILD_PREAMBLE);
     expect(plannerWithCtx).toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
     expect(plannerWithCtx).toContain("<preinjected_workspace_context");
-    expect(plannerWithCtx.endsWith(PREINJECTED_STANDING_CHILD_PREAMBLE)).toBe(true);
+    expect(plannerWithCtx.endsWith(READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE)).toBe(true);
     expect(plannerWithCtx.indexOf("<preinjected_workspace_context")).toBeLessThan(
       plannerWithCtx.indexOf("Map the plan"),
     );
@@ -742,8 +761,13 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
     );
     expect(prompt).not.toContain("Native -> eccode tools");
     expect(prompt).not.toContain(STANDING_CHILD_PREAMBLE);
-    expect(prompt).toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
-    if (role === undefined || role === "general") {
+    expect(prompt).not.toContain(READ_ONLY_STANDING_CHILD_PREAMBLE);
+    if (role === "design") {
+      expect(prompt).toContain(READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE);
+      expect(prompt).not.toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+    } else {
+      expect(prompt).toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+      expect(prompt).not.toContain(READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE);
       expect(prompt.startsWith(PREINJECTED_ROOT_CONTEXT_GUIDANCE)).toBe(true);
     }
   }
@@ -947,7 +971,92 @@ describe("reconcilePreinjectedStandingPreamble", () => {
       hasPreinjectedContext: false,
     });
     expect(inspectorDowngraded).toBe(inspectorWithout);
+
+    for (const role of ["planner", "review", "design", "architect"] as const) {
+      const readOnlyWithout = taskPrompt({ role: role as "planner", task: "Inspect changes." });
+      expect(readOnlyWithout).toContain(READ_ONLY_STANDING_CHILD_PREAMBLE);
+      const readOnlyUpgraded = reconcilePreinjectedStandingPreamble(readOnlyWithout, {
+        hasPreinjectedContext: true,
+      });
+      expect(readOnlyUpgraded).toContain(READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE);
+      expect(readOnlyUpgraded).not.toContain(READ_ONLY_STANDING_CHILD_PREAMBLE);
+      expect(
+        reconcilePreinjectedStandingPreamble(readOnlyUpgraded, { hasPreinjectedContext: true }),
+      ).toBe(readOnlyUpgraded);
+
+      const readOnlyDowngraded = reconcilePreinjectedStandingPreamble(readOnlyUpgraded, {
+        hasPreinjectedContext: false,
+      });
+      expect(readOnlyDowngraded).toContain(READ_ONLY_STANDING_CHILD_PREAMBLE);
+      expect(readOnlyDowngraded).not.toContain(READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE);
+    }
   });
+});
+
+it("gives read-only delegated roles the read-only SIM preamble while keeping writable roles on the writable preamble", () => {
+  const workspace =
+    '<preinjected_workspace_context root="/repo">\n### AGENTS.md\n# Rules\n</preinjected_workspace_context>';
+  expect(Buffer.byteLength(READ_ONLY_STANDING_CHILD_PREAMBLE, "utf8")).toBeLessThan(
+    Buffer.byteLength(STANDING_CHILD_PREAMBLE, "utf8"),
+  );
+  expect(Buffer.byteLength(READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE, "utf8")).toBeLessThan(
+    Buffer.byteLength(PREINJECTED_STANDING_CHILD_PREAMBLE, "utf8"),
+  );
+
+  for (const role of [
+    "planner",
+    "review",
+    "reviewer",
+    "security-reviewer",
+    "designer",
+    "design",
+    "architect",
+    "researcher",
+    "research",
+    "performance-specialist",
+  ] as const) {
+    const cold = taskPrompt({ role: role as "review", task: "Evaluate target." });
+    expect(cold, role).toContain(READ_ONLY_STANDING_CHILD_PREAMBLE);
+    expect(cold, role).not.toContain(STANDING_CHILD_PREAMBLE);
+    expect(cold, role).not.toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+    expect(cold, role).not.toContain("call ec_lesson_add on that root");
+    expect(cold, role).toContain(
+      "SIM memory is read-only for this role: use lessons when evidence supports them, but do not write, revise, or promote memory.",
+    );
+    expect(cold, role).not.toContain("ec_lesson_add");
+    expect(cold, role).toContain("Do not edit files or start builds.");
+
+    const preinjected = taskPrompt(
+      { role: role as "review", task: "Evaluate target." },
+      { preinjectedRootContext: workspace },
+    );
+    expect(preinjected, role).toContain(READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE);
+    expect(preinjected, role).not.toContain(READ_ONLY_STANDING_CHILD_PREAMBLE);
+    expect(preinjected, role).not.toContain(STANDING_CHILD_PREAMBLE);
+    expect(preinjected, role).not.toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+    expect(preinjected, role).not.toContain("call ec_lesson_add on that root");
+  }
+
+  for (const role of [
+    "implementation",
+    "coder",
+    "implementer",
+    "debugger",
+    "integration-specialist",
+    "test-engineer",
+    "general",
+  ] as const) {
+    const cold = taskPrompt({ role: role as "implementation", task: "Implement target." });
+    expect(cold, role).toContain(STANDING_CHILD_PREAMBLE);
+    expect(cold, role).not.toContain(READ_ONLY_STANDING_CHILD_PREAMBLE);
+
+    const preinjected = taskPrompt(
+      { role: role as "implementation", task: "Implement target." },
+      { preinjectedRootContext: workspace },
+    );
+    expect(preinjected, role).toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+    expect(preinjected, role).not.toContain(READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE);
+  }
 });
 
 describe("host environment pre-injection", () => {
@@ -992,7 +1101,12 @@ describe("host environment pre-injection", () => {
         prompt.indexOf("<preinjected_workspace_context"),
       );
       expect(prompt, role).toContain(`${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${workspace}`);
-      if (role !== "inspector") {
+      if (role === "planner" || role === "review") {
+        expect(prompt, role).toContain(READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE);
+        expect(prompt, role).not.toContain(READ_ONLY_STANDING_CHILD_PREAMBLE);
+        expect(prompt, role).not.toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+        expect(prompt, role).not.toContain(STANDING_CHILD_PREAMBLE);
+      } else if (role !== "inspector") {
         expect(prompt, role).toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
         expect(prompt, role).not.toContain(STANDING_CHILD_PREAMBLE);
       }
@@ -1006,8 +1120,13 @@ describe("host environment pre-injection", () => {
         { preinjectedRootContext: hostXml },
       );
       expect(occurrences(prompt, hostBlock), role).toBe(1);
-      expect(prompt, role).toContain(STANDING_CHILD_PREAMBLE);
-      expect(prompt, role).not.toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+      if (role === "planner") {
+        expect(prompt, role).toContain(READ_ONLY_STANDING_CHILD_PREAMBLE);
+        expect(prompt, role).not.toContain(READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE);
+      } else {
+        expect(prompt, role).toContain(STANDING_CHILD_PREAMBLE);
+        expect(prompt, role).not.toContain(PREINJECTED_STANDING_CHILD_PREAMBLE);
+      }
       expect(prompt, role).not.toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
     }
     const inspector = leafInspectorTaskPrompt("Locate callers.", {

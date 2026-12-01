@@ -627,7 +627,7 @@ describe("buildAgentTeamLeadPrompt", () => {
     expect(followUp?.orchestratorSelection).toEqual(updatedOrchestrator);
     expect(followUp?.leadPrompt).toContain("You are leading this agent team.");
     expect(followUp?.leadPrompt).toContain(
-      "Turn 1 team rules (Rules 1-12) and teammate roster still apply.",
+      "Turn 1 team rules (Rules 1-14) and teammate roster still apply.",
     );
     expect(followUp?.leadPrompt).toContain("User follow-up request:");
     expect(followUp?.leadPrompt).not.toContain("You are leading an agent team.");
@@ -782,6 +782,32 @@ Rules:
     );
     expect(previousPrompt).not.toBe(turn1!.leadPrompt);
     expect(initialAgentTeamRequest(`${previousPrompt}\n\n${quotedBody}`)).toBe(quotedBody);
+
+    const legacyCompactWithPreviousCapRule = `You are leading an agent team. Use \`eccode.delegate_task\`, never native subagents.
+Rules:
+1. Fill Turn 1 gaps only. Pass providerInstanceId, model, title, \`target.options\`; skip orchestrator_capabilities. Q&A direct (1 Inspector if needed). Fast path (<=2 files, known 1 root/surface): skip Planner; 1 item -> Coder wait -> Reviewer wait. Else probes/design -> Planner -> Coder -> Reviewer. \`tier: "routine"\` sweeps; \`tier: "complex"\` arch/security/multi-file. Sequential/dirty: \`isolation: "shared"\` + wait (ACP \`timeoutMs <= 150000\`, default 120000); parallel: \`isolation: "worktree"\` + async. waitTimedOut: end turn. Transient disconnect: retry once with same \`clientRequestId\`; recover via \`resumeFromTaskId\`.
+2. Read-only \`ec_ws_*\`: Inspector; wait 1, async <=3 disjoint.
+3. Uninjected roots: bounded AGENTS/SKILL + ec_lesson_read; name paths.
+4. Before build/release: \`ec_build_hint\` per root (\`path\` + read/written \`files\`); wait if not clear.
+5. Atomic items: files, acceptanceCriteria, verifyCmd; clean baseSha, 1 active/assignee. \`checklistItemId\` unless Planner creates a multi-item checklist.
+6. \`recordToScratchpad\`: {heading,author}, <=64 KiB, <50 lines. Dedupe ec_lesson_add after >1 constraint retry.
+7. Overlap probes/planning; defer dependents.
+8. Retry Coder verify <3 same errors; >=3 (\`circuitBreakerTripped\`): rollback to baseSha -> Planner revises. Below cap: Route Reviewer FAIL findings back to Coder (\`role: "implementation"\`) instead of editing directly.
+   At item cap, never relabel/repurpose/add items to bypass. For advisory-only findings on verified patches, record waivers + rationale in ec_scratchpad.
+   On first cap hit with concrete progress without repeating errors, self-extend once. For later extensions or stalled rounds, pause dependents and get explicit user approval (<=6 lines).
+   Extend via \`ec_checklist\` (\`action: "extend_cap"\`, original \`checklistItemId\`, \`reason\`). Set needed or approved \`additionalReviewRounds\`/\`additionalFixRounds\` (0 if excluded). Breakers and Reviewer PASS still apply.
+9. User approval before commit/merge/push/release/irreversible ops. Respect BLOCKED_*.
+10. \`handoffTaskIds\` auto-injects summaries; paste missing evidence only, never Coder prose to Reviewer.
+11. Coder gets 1 clarification via Orchestrator.
+12. Execution loop:
+    - Run disjoint slices in parallel. Land verified worktree diffs in parent before dependents/final verify.
+    - \`mode: "wait"\`: use \`summary\`, no poll. Async wake: \`task_status\` only without recordToScratchpad or for missing details.
+    - Zero-chat/zero-scratchpad Reviewer (\`role: "review"\`): omit recordToScratchpad, pass checklistItemId + \`handoffTaskIds: [coderTaskId]\`; verify via ec_diff + ec_verify. Lead completes items with verificationEvidence only on Reviewer PASS. All items must pass.
+
+User request:`;
+    expect(initialAgentTeamRequest(`${legacyCompactWithPreviousCapRule}\n\n${quotedBody}`)).toBe(
+      quotedBody,
+    );
 
     const customTurn1 = buildAgentTeamLeadPrompt({
       selections: [orchestrator, coder],

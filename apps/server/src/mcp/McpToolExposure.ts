@@ -26,7 +26,6 @@ export const PLANNER_CORE_TOOLS: ReadonlySet<string> = new Set([
   "ec_lesson_search",
   "ec_scratchpad",
   "ec_checklist",
-  "ec_lesson_add",
   "ec_build_hint",
   "delegate_task",
   "task_status",
@@ -46,7 +45,6 @@ export const REVIEWER_CORE_TOOLS: ReadonlySet<string> = new Set([
   "ec_diff",
   "ec_lesson_read",
   "ec_lesson_search",
-  "ec_lesson_add",
   "ec_checklist",
   "ec_verify",
   "ec_verify_diff",
@@ -55,16 +53,20 @@ export const REVIEWER_CORE_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 /** Tools hidden from Independent Reviewer tools/list (both eager and deferred). */
-const REVIEWER_HIDDEN_TOOLS: ReadonlySet<string> = new Set(["ec_scratchpad", "ec_thread_search"]);
+const REVIEWER_HIDDEN_TOOLS: ReadonlySet<string> = new Set([
+  "ec_scratchpad",
+  "ec_thread_search",
+  "ec_lesson_add",
+  "ec_lesson_revise",
+  "ec_lesson_record_observation",
+]);
 
 // Preview schemas stay discoverable without exceeding Coder's initial list budget.
 export const CODER_CORE_TOOLS: ReadonlySet<string> = new Set([
-  "ec_ws_map",
   "ec_ws_search",
   "ec_ws_symbols",
   "ec_ws_read",
   "ec_ws_replace",
-  "ec_ws_recent",
   "ec_scratchpad",
   "ec_checklist",
   "ec_lesson_read",
@@ -126,9 +128,12 @@ function isDirectToolForRole(role: DelegatedLineageRole | undefined, tool: strin
         (REVIEWER_CORE_TOOLS.has(tool) && tool !== "ec_candidate_evidence") || tool === TOOL_SEARCH
       );
     case "coder":
-      return (CODER_CORE_TOOLS.has(tool) && tool !== "ec_ws_recent") || tool === TOOL_SEARCH;
+      return (CODER_CORE_TOOLS.has(tool) && tool !== "ec_build_hint") || tool === TOOL_SEARCH;
     case undefined:
-      return ORCHESTRATOR_CORE_TOOLS.has(tool) || tool === TOOL_SEARCH;
+      return (
+        (ORCHESTRATOR_CORE_TOOLS.has(tool) && tool !== "ec_candidate_evidence") ||
+        tool === TOOL_SEARCH
+      );
     default:
       return DIRECT_TOOLS.has(tool);
   }

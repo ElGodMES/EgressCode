@@ -59,6 +59,7 @@ import { useLocation, useNavigate } from "@tanstack/react-router";
 import { useGT } from "gt-react";
 import {
   ArrowLeftIcon,
+  BookOpenIcon,
   BracesIcon,
   BugIcon,
   ChartNoAxesColumnIcon,
@@ -102,6 +103,7 @@ import {
 } from "react";
 import type { LegendListRef } from "@legendapp/list/react";
 import { useAtomValue } from "@effect/atom-react";
+import { Atom } from "effect/reactivity";
 
 import { isDesktopLocalConnectionTarget } from "../connection/desktopLocal";
 import { useDesktopLocalBootstraps } from "../connection/useDesktopLocalBootstraps";
@@ -131,6 +133,7 @@ import { filesystemEnvironment, useFilesystemReadAccess } from "../state/filesys
 import { projectEnvironment } from "../state/projects";
 import { useEnvironmentQuery } from "../state/query";
 import { serverEnvironment } from "../state/server";
+import { simMemoryEnvironment } from "../state/simMemory";
 import { threadEnvironment } from "../state/threads";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { sourceControlEnvironment } from "../state/sourceControl";
@@ -240,6 +243,7 @@ import {
   createCommandPaletteSearchState,
   type CommandPaletteGroup,
   resolveAddProjectEntry,
+  resolveMemoryProjectScope,
   type AddProjectCloneFlow,
   type AddProjectEnvironmentOption,
   buildPaletteRemoteSourceReadiness,
@@ -288,6 +292,15 @@ import { openGuestShareDialog } from "./chat/guestShareDialogState";
 import { openUseInAnotherApp } from "./mcp/UseInAnotherAppDialog";
 import { ProjectContentSearchDialog } from "./search/ProjectContentSearchDialog";
 import { settingsForThisPlatform, SETTINGS_SECTION_LABELS } from "./settings/settingsSearch";
+import { selectScopedSettingsEnvironments } from "./settings/scopedSettings";
+import { resolveSettingsScope } from "./settings/settingsScope";
+import { selectSingleEnvironmentScope } from "./settings/settingsScopeAxis";
+import { validateSettingsRouteSearch } from "./settings/settingsScopeNavigation";
+import {
+  buildMemoryLedgerCreateSearch,
+  memoryLedgerSearchToFilter,
+  validateMemoryLedgerSearch,
+} from "./settings/simMemory/simMemoryLedger.logic";
 import { primaryServerKeybindingsAtom } from "../state/server";
 import { resolveShortcutCommand, threadJumpIndexFromCommand } from "../keybindings";
 import { CommandDialog, CommandDialogPopup, CommandFooterAction } from "./ui/command";
@@ -440,6 +453,13 @@ function CommandPaletteDialog(props: {
   );
 }
 
+const memoryCreateDestinationAtom = Atom.family((environmentIdsKey: string) => {
+  const environmentIds = JSON.parse(environmentIdsKey) as readonly EnvironmentId[];
+  return Atom.make((get) =>
+    environmentIds.find((id) => get(simMemoryEnvironment.create.permissionAtom(id))),
+  );
+});
+
 function OpenCommandPaletteDialog(props: {
   readonly openIntent: CommandPaletteOpenIntent | null;
   readonly setOpen: (open: boolean) => void;
@@ -450,7 +470,7 @@ function OpenCommandPaletteDialog(props: {
   readonly initialContext: CommandPaletteReturnContext | undefined;
 }) {
   const navigate = useNavigate();
-  const pathname = useLocation({ select: (location) => location.pathname });
+  const { pathname, search: locationSearch } = useLocation();
   const gt = useGT();
   const { openChildSearch, setOpen } = props;
   // Keyed by palette session: the intent and restored search only seed this
@@ -517,7 +537,7 @@ function OpenCommandPaletteDialog(props: {
   const desktopLocalBootstraps = useDesktopLocalBootstraps();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const availableSettingsSearchItems = useAvailableSettingsSearchItems();
-  const { activeDraftThread, activeThread, defaultProjectRef, handleNewThread } =
+  const { activeDraftThread, activeThread, defaultProjectRef, handleNewThread, routeThreadRef } =
     useHandleNewThread();
   const activeThreadRef =
     activeThread === null ? null : scopeThreadRef(activeThread.environmentId, activeThread.id);
@@ -750,6 +770,57 @@ function OpenCommandPaletteDialog(props: {
   const currentProjectEnvironmentId =
     activeThread?.environmentId ?? activeDraftThread?.environmentId ?? null;
   const currentProjectId = activeThread?.projectId ?? activeDraftThread?.projectId ?? null;
+  const settingsRouteSearch =
+    pathname === "/settings" || pathname.startsWith("/settings/")
+      ? validateSettingsRouteSearch(locationSearch)
+      : null;
+  // The palette sits above the Settings provider, which can select a machine absent from the URL.
+  const memorySettingsScope =
+    settingsRouteSearch !== null &&
+    (pathname === "/settings/providers" || pathname === "/settings/secrets")
+      ? selectSingleEnvironmentScope(
+          settingsRouteSearch,
+          resolveSettingsScope(settingsRouteSearch, projectGroups, environments),
+          environments,
+          primaryEnvironmentId,
+        )
+      : settingsRouteSearch;
+  const memoryProjectEnvironmentId = routeThreadRef?.environmentId ?? currentProjectEnvironmentId;
+  // A thread without a resolved checkout must not fall back to another project.
+  const memoryScope =
+    memorySettingsScope ??
+    (memoryProjectEnvironmentId !== null && currentProjectId !== null
+      ? resolveMemoryProjectScope(projectGroups, memoryProjectEnvironmentId, currentProjectId)
+      : paletteRouteTarget === null
+        ? {}
+        : null);
+  const memorySearch = memoryScope === null ? null : validateMemoryLedgerSearch({ ...memoryScope });
+  const memoryFilterEnvironmentId =
+    pathname === "/settings/memory"
+      ? memoryLedgerSearchToFilter(validateMemoryLedgerSearch(locationSearch)).environmentId
+      : undefined;
+  const memoryDestinations =
+    memoryScope === null
+      ? null
+      : selectScopedSettingsEnvironments(
+          resolveSettingsScope(memoryScope, projectGroups, environments),
+          environments,
+          primaryEnvironmentId,
+        );
+  const memoryCandidateIds = (memoryDestinations?.connectedEnvironments ?? [])
+    .map((environment) => environment.environmentId)
+    .filter((id) => memoryFilterEnvironmentId === undefined || id === memoryFilterEnvironmentId);
+  const preferredMemoryEnvironmentId = memoryDestinations?.environment?.environmentId;
+  const memoryCreateEnvironmentId = useAtomValue(
+    memoryCreateDestinationAtom(
+      JSON.stringify(
+        preferredMemoryEnvironmentId !== undefined &&
+          memoryCandidateIds.includes(preferredMemoryEnvironmentId)
+          ? [...new Set([preferredMemoryEnvironmentId, ...memoryCandidateIds])]
+          : memoryCandidateIds,
+      ),
+    ),
+  );
   const scratchTargetEnvironmentId = scratchEnvironmentId(currentProjectEnvironmentId);
   const supportsTriage = (environmentId: EnvironmentId | null) =>
     environments.find((environment) => environment.environmentId === environmentId)?.serverConfig
@@ -1914,28 +1985,66 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
+  if (memorySearch !== null) {
+    actionItems.push({
+      kind: "action",
+      value: "action:open-memory",
+      title: gt("Open Memory"),
+      searchTerms: ["SIM memory", "lessons", "ledger"],
+      icon: <BookOpenIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        await navigate({ to: "/settings/memory", search: memorySearch });
+      },
+    });
+  }
+  if (memorySearch !== null && memoryCreateEnvironmentId !== undefined) {
+    const createSearch = buildMemoryLedgerCreateSearch(memorySearch, {
+      environmentId: memoryCreateEnvironmentId,
+      scope: "project",
+    });
+    if (createSearch.action === "create") {
+      actionItems.push({
+        kind: "action",
+        value: "action:create-memory",
+        title: gt("Create memory"),
+        searchTerms: ["new memory", "add lesson"],
+        icon: <SquarePenIcon className={ITEM_ICON_CLASS} />,
+        run: async () => {
+          await navigate({ to: "/settings/memory", search: createSearch });
+        },
+      });
+    }
+  }
+
   const rootGroups = buildRootGroups({ actionItems, recentThreadItems });
   // Every setting goes to the palette's own matcher, so settings get the same
   // word starts and typo tolerance as threads.
   const settingsSearchItems: CommandPaletteActionItem[] = settingsForThisPlatform(
     availableSettingsSearchItems,
-  ).map((item) => ({
-    kind: "action",
-    value: `setting:${item.id}`,
-    searchTerms: [item.title, SETTINGS_SECTION_LABELS[item.to], ...(item.searchTerms ?? [])],
-    title: item.title,
-    description: `Settings · ${SETTINGS_SECTION_LABELS[item.to]}`,
-    ...(item.secondary ? { secondary: true } : {}),
-    icon: <SettingsIcon className={ITEM_ICON_CLASS} />,
-    run: async () => {
-      await navigate({
-        to: item.to,
-        hash: item.targetId ?? item.id,
-        replace: pathname === item.to,
-        hashScrollIntoView: false,
-      });
-    },
-  }));
+  )
+    .filter((item) => item.id !== "sim-memory" || memorySearch !== null)
+    .map((item) => ({
+      kind: "action",
+      value: `setting:${item.id}`,
+      searchTerms: [item.title, SETTINGS_SECTION_LABELS[item.to], ...(item.searchTerms ?? [])],
+      title: item.title,
+      description: `Settings · ${SETTINGS_SECTION_LABELS[item.to]}`,
+      ...(item.secondary ? { secondary: true } : {}),
+      icon: <SettingsIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        await navigate({
+          to: item.to,
+          ...(item.id === "sim-memory" &&
+          memorySearch !== null &&
+          (memorySettingsScope !== null || paletteRouteTarget !== null)
+            ? { search: memorySearch }
+            : {}),
+          hash: item.targetId ?? item.id,
+          replace: pathname === item.to,
+          hashScrollIntoView: false,
+        });
+      },
+    }));
   const sourceSelectionViewValue =
     addProjectEnvironmentId === null ? null : `sources:${addProjectEnvironmentId}`;
   const activeGroups =

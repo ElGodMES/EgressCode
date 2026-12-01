@@ -31,6 +31,7 @@ import {
   AuthAccessStreamError,
   type AuthAccessStreamEvent,
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   AuthProvidersManageScope,
   type AuthEnvironmentScope,
   type ScheduledTaskListResult,
@@ -100,6 +101,7 @@ import {
   PersistChatAttachmentsError,
   RpcClientId,
   EnvironmentAuthorizationError,
+  SimMemoryError,
   ThreadId,
   type TerminalMetadataStreamEvent,
   type PullRequestRef,
@@ -118,6 +120,7 @@ import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
 import * as NativeChildWorkQuery from "./orchestration-v2/NativeChildWorkQuery.ts";
 import * as TeamScratchpadStore from "./teamScratchpadStore.ts";
 import * as ServerConfig from "./config.ts";
+import * as SimMemoryService from "./simMemory/SimMemoryService.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
@@ -1597,6 +1600,7 @@ export const layerWsRpc = (
         ),
       );
       const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+      const simMemoryOption = yield* Effect.serviceOption(SimMemoryService.SimMemoryService);
       const sourceControlDiscovery = yield* SourceControlDiscovery.SourceControlDiscovery;
       const mcpServersDiscovery = yield* Effect.serviceOption(MarketplaceMcp.McpServersDiscovery);
       const secretCheck = yield* SecretCheck.SecretCheck;
@@ -1631,6 +1635,48 @@ export const layerWsRpc = (
         currentSession.scopes.includes(requiredScope)
           ? effect
           : Effect.fail(rpcAuthorizationError(requiredScope));
+
+      // SIM memory resolves at the destination: this session's scopes decide read and operate, and
+      // its ledger covers only projects registered here. A forwarded call arrives as the link's
+      // session, so it gets that link's grants rather than the originating client's.
+      const simMemoryCanOperate = currentSession.scopes.includes(AuthOrchestrationOperateScope);
+      const simMemoryCaller: () => Effect.Effect<SimMemoryService.SimMemoryCaller, SimMemoryError> =
+        Effect.fn("ws.simMemory.caller")(function* () {
+          const projects = yield* projectStore.list().pipe(
+            Effect.mapError(
+              () =>
+                new SimMemoryError({
+                  reason: "storage_error",
+                  message: "SIM memory storage is not available on this server.",
+                }),
+            ),
+          );
+          return {
+            canRead:
+              simMemoryCanOperate || currentSession.scopes.includes(AuthOrchestrationReadScope),
+            canOperate: simMemoryCanOperate,
+            canManageGlobal: simMemoryCanOperate,
+            projectIds: projects.map((project) => project.projectId),
+          } satisfies SimMemoryService.SimMemoryCaller;
+        });
+      const withSimMemory = <A>(
+        requiredScope: AuthEnvironmentScope,
+        use: (
+          service: SimMemoryService.SimMemoryService["Service"],
+          caller: SimMemoryService.SimMemoryCaller,
+        ) => Effect.Effect<A, SimMemoryError>,
+      ) =>
+        authorizeEffect(
+          requiredScope,
+          Option.isSome(simMemoryOption)
+            ? simMemoryCaller().pipe(Effect.flatMap((caller) => use(simMemoryOption.value, caller)))
+            : Effect.fail(
+                new SimMemoryError({
+                  reason: "storage_error",
+                  message: "SIM memory storage is not available on this server.",
+                }),
+              ),
+        );
 
       const listAcpRegistrySessions = Effect.fn("ws.acpRegistry.listSessions")(function* (
         input: AcpRegistryListSessionsInput,
@@ -2007,6 +2053,30 @@ export const layerWsRpc = (
         [WS_METHODS.issuesUpdate]: (input) => issues.update(input),
         [WS_METHODS.issuesSetState]: (input) => issues.setState(input),
         [WS_METHODS.issuesReact]: (input) => issues.react(input),
+        [WS_METHODS.simMemoryList]: (input) =>
+          withSimMemory(AuthOrchestrationReadScope, (service, caller) =>
+            service.list(caller, input),
+          ),
+        [WS_METHODS.simMemoryCreate]: (input) =>
+          withSimMemory(AuthOrchestrationOperateScope, (service, caller) =>
+            service.create(caller, input),
+          ),
+        [WS_METHODS.simMemoryRevise]: (input) =>
+          withSimMemory(AuthOrchestrationOperateScope, (service, caller) =>
+            service.revise(caller, input),
+          ),
+        [WS_METHODS.simMemorySetScope]: (input) =>
+          withSimMemory(AuthOrchestrationOperateScope, (service, caller) =>
+            service.setScope(caller, input),
+          ),
+        [WS_METHODS.simMemorySetStatus]: (input) =>
+          withSimMemory(AuthOrchestrationOperateScope, (service, caller) =>
+            service.setStatus(caller, input),
+          ),
+        [WS_METHODS.simMemoryRecordObservation]: (input) =>
+          withSimMemory(AuthOrchestrationOperateScope, (service, caller) =>
+            service.recordObservation(caller, input),
+          ),
         [WS_METHODS.issueTrackersList]: () => issueTrackers.list,
         [WS_METHODS.issueTrackersConnect]: (input) => issueTrackers.connect(input),
         [WS_METHODS.issueTrackersBindProject]: (input) => issueTrackers.bindProject(input),
@@ -3715,6 +3785,7 @@ export const layer = Layer.unwrap(
     const reviewGuides = yield* PullRequestReviewGuideService.PullRequestReviewGuideService;
     const peerLinks = yield* PeerLinks.PeerLinks;
     const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
+    const simMemory = yield* SimMemoryService.SimMemoryService;
     const sql = yield* SqlClient.SqlClient;
     const orchestratorMcp = yield* OrchestratorMcpService.OrchestratorMcpService;
     const projections = yield* ProjectionStoreV2;
@@ -3825,6 +3896,7 @@ export const layer = Layer.unwrap(
               ),
               Layer.provide(Layer.succeed(PeerLinks.PeerLinks, peerLinks)),
               Layer.provide(Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests)),
+              Layer.provide(Layer.succeed(SimMemoryService.SimMemoryService, simMemory)),
               Layer.provide(MarketplaceMcp.discoveryLayer),
               Layer.provide(
                 SourceControlDiscovery.layer.pipe(

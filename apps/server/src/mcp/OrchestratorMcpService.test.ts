@@ -67,6 +67,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
@@ -87,7 +88,6 @@ import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
 import { buildAgentTeamLeadPrompt } from "@egresscode/shared/agentTeamSend";
 import { MAX_LINEAGE_DEPTH } from "@egresscode/shared/scratchpad";
 import * as LegacyV1ThreadImporter from "../orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
-import { ChildProcessSpawner } from "effect/process";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -231,7 +231,9 @@ function seedFilesystem(fs: FileSystem.FileSystem, literal: string, trimmed: str
       [literalSeedRoot, literal],
       [literalSeedRoot.trim(), trimmed],
     ] as const) {
-      if (target.startsWith(virtual + "/")) return directory + target.slice(virtual.length);
+      if (target === virtual || target.startsWith(virtual + "/")) {
+        return directory + target.slice(virtual.length);
+      }
     }
     return target;
   };
@@ -4193,6 +4195,32 @@ describe("OrchestratorMcpService provider resolution", () => {
             }),
             Layer.mock(GitVcsDriver.GitVcsDriver)({
               resolveCommit: () => Effect.succeed({ commitSha: worktreeSha }),
+              execute: ({ args }) =>
+                args[0] === "remote"
+                  ? Effect.succeed({
+                      exitCode: 0 as never,
+                      stdout: "",
+                      stderr: "",
+                      stdoutTruncated: false,
+                      stderrTruncated: false,
+                    })
+                  : args[0] === "config" && args.includes("init.defaultBranch")
+                    ? Effect.succeed({
+                        exitCode: 1 as never,
+                        stdout: "",
+                        stderr: "",
+                        stdoutTruncated: false,
+                        stderrTruncated: false,
+                      })
+                    : args[0] === "show-ref" && args[1] === "--exists"
+                      ? Effect.succeed({
+                          exitCode: 0 as never,
+                          stdout: "",
+                          stderr: "",
+                          stdoutTruncated: false,
+                          stderrTruncated: false,
+                        })
+                      : Effect.die(new Error(`Unexpected git execute in test: ${args.join(" ")}`)),
             }),
             Layer.mock(SecretRequests.SecretRequests)({}),
             Layer.mock(RemoteDelegation.RemoteDelegation)({}),
@@ -4241,6 +4269,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           assert.deepEqual(requests[0]!.workspaceStrategy, {
             type: "worktree",
             baseRef: worktreeSha,
+            branch: "ec/implement-the-isolated-change",
             startFromOrigin: false,
           });
 
@@ -5986,7 +6015,11 @@ describe("OrchestratorMcpService provider resolution", () => {
             .delegateTask(scope, {
               task: placement === "planner" ? "Plan the routing change." : "Review the change.",
               ...(placement === "planner"
-                ? { role: "planner", recordToScratchpad: { heading: "Routing plan" } }
+                ? {
+                    role: "planner",
+                    title: "Routing plan",
+                    recordToScratchpad: { heading: "Routing plan" },
+                  }
                 : {}),
               ...(placement === "remote"
                 ? { target: { environmentId: remoteChild.environmentId } }
@@ -5998,6 +6031,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           yield* Deferred.await(waiting);
           if (placement === "planner") {
             const task = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]!;
+            assert.equal(task.title, "Routing plan");
             const childId = task.childThreadId!;
             const child = yield* orchestrator.getThreadProjection(childId);
             const run = child.runs[0]!;
@@ -6093,6 +6127,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           const parent = yield* orchestrator.getThreadProjection(parentThreadId);
           const task = parent.subagents.find((subagent) => subagent.origin === "app_owned");
           assert.equal(task?.status, "running");
+          assert.isNull(task?.title);
           assert.equal(
             task?.completionWake,
             "always",
@@ -10888,10 +10923,25 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
     skills: [],
   });
 
-  const singleCodexAdapterLayer = (instanceIds = [codexInstanceId]) =>
-    Layer.succeed(
+  type GetValidatedCapabilities =
+    ProviderAdapterRegistry.ProviderAdapterRegistryV2["Service"]["getValidatedCapabilities"];
+  const singleCodexAdapterLayer = (
+    instanceIdsOrGetValidatedCapabilities:
+      | ReadonlyArray<ProviderInstanceId>
+      | GetValidatedCapabilities = [codexInstanceId],
+    maybeGetValidatedCapabilities?: GetValidatedCapabilities,
+  ) => {
+    const isCapabilitiesFn = typeof instanceIdsOrGetValidatedCapabilities === "function";
+    const instanceIds: ReadonlyArray<ProviderInstanceId> = isCapabilitiesFn
+      ? [codexInstanceId]
+      : (instanceIdsOrGetValidatedCapabilities ?? [codexInstanceId]);
+    const getValidatedCapabilities = isCapabilitiesFn
+      ? instanceIdsOrGetValidatedCapabilities
+      : maybeGetValidatedCapabilities;
+    return Layer.succeed(
       ProviderAdapterRegistry.ProviderAdapterRegistryV2,
       ProviderAdapterRegistry.ProviderAdapterRegistryV2.of({
+        ...(getValidatedCapabilities === undefined ? {} : { getValidatedCapabilities }),
         list: () => Effect.succeed(instanceIds),
         get: (instanceId) =>
           instanceIds.includes(instanceId)
@@ -10903,6 +10953,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               ),
       }),
     );
+  };
 
   const makeParentProjection = (
     subagents: ReadonlyArray<unknown>,
@@ -12121,7 +12172,6 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             yield* service.delegateTask(scope, {
               role: "review",
               task: "Review the managed receipt for the second sibling",
-              isolation: "worktree",
               handoffTaskIds: [second.taskId],
               mode: "async",
             });
@@ -13323,6 +13373,43 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                         detail: "fatal: not a git repository",
                       }),
                     ),
+              execute: ({ cwd, args }) =>
+                cwd !== gitRoot
+                  ? Effect.fail(
+                      new GitCommandError({
+                        operation: "execute",
+                        command: `git ${args.join(" ")}`,
+                        cwd,
+                        detail: "fatal: not a git repository",
+                      }),
+                    )
+                  : args[0] === "remote"
+                    ? Effect.succeed({
+                        exitCode: 0 as never,
+                        stdout: "",
+                        stderr: "",
+                        stdoutTruncated: false,
+                        stderrTruncated: false,
+                      })
+                    : args[0] === "config" && args.includes("init.defaultBranch")
+                      ? Effect.succeed({
+                          exitCode: 1 as never,
+                          stdout: "",
+                          stderr: "",
+                          stdoutTruncated: false,
+                          stderrTruncated: false,
+                        })
+                      : args[0] === "show-ref" && args[1] === "--exists"
+                        ? Effect.succeed({
+                            exitCode: 0 as never,
+                            stdout: "",
+                            stderr: "",
+                            stdoutTruncated: false,
+                            stderrTruncated: false,
+                          })
+                        : Effect.die(
+                            new Error(`Unexpected git execute in test: ${args.join(" ")}`),
+                          ),
             }),
             Layer.mock(SecretRequests.SecretRequests)({}),
             Layer.mock(RemoteDelegation.RemoteDelegation)({}),
@@ -15365,6 +15452,12 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             path.join(isolatedWorktreePath, "AGENTS.md"),
             "# Isolated Worktree Rules\nStay inside the resumed checkout.\n",
           );
+          const isolatedAdminDir = path.join(workspaceRoot, ".git", "worktrees", "isolated-worker");
+          yield* baseFs.makeDirectory(isolatedAdminDir, { recursive: true });
+          yield* baseFs.writeFileString(
+            path.join(isolatedAdminDir, "gitdir"),
+            `${literalSeedRoot.trim()}/.git\n`,
+          );
           const configLayer = Layer.succeedContext(
             yield* Layer.build(
               ServerConfig.layerTest(process.cwd(), { prefix: "ec-resume-worktree-state-" }),
@@ -15558,9 +15651,42 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             }),
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
             Layer.mock(GitVcsDriver.GitVcsDriver)({
-              resolveCommit: () => Effect.succeed({ commitSha: midSha }),
-              execute: (input) =>
-                Ref.update(gitCwdsRef, (cwds) => [...cwds, input.cwd]).pipe(
+              resolveCommit: ({ revision }) =>
+                Effect.succeed({
+                  commitSha: revision === originalBaseSha ? originalBaseSha : midSha,
+                }),
+              execute: (input) => {
+                if (input.args[0] === "worktree" && input.args[1] === "list") {
+                  return Effect.succeed({
+                    exitCode: 0,
+                    stdout: [
+                      `worktree ${workspaceRoot}`,
+                      `HEAD ${originalBaseSha}`,
+                      "branch refs/heads/main",
+                      "",
+                      `worktree ${literalSeedRoot.trim()}`,
+                      `HEAD ${midSha}`,
+                      `branch refs/heads/${isolatedBranch}`,
+                      "",
+                      "",
+                    ].join("\0"),
+                    stderr: "",
+                  } as never);
+                }
+                if (input.args[0] === "rev-parse") {
+                  const commonGitDir = path.join(workspaceRoot, ".git");
+                  return Effect.succeed({
+                    exitCode: 0,
+                    stdout:
+                      input.cwd === workspaceRoot
+                        ? `${commonGitDir}\n`
+                        : `${literalSeedRoot.trim()}\n${path.join(commonGitDir, "worktrees", "isolated-worker")}\n${commonGitDir}\n`,
+                    stderr: "",
+                    stdoutTruncated: false,
+                    stderrTruncated: false,
+                  } as never);
+                }
+                return Ref.update(gitCwdsRef, (cwds) => [...cwds, input.cwd]).pipe(
                   Effect.as({
                     exitCode: 0,
                     stdout: input.args.includes("--numstat")
@@ -15568,7 +15694,8 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                       : "M  src/wt.ts\n",
                     stderr: "",
                   } as never),
-                ),
+                );
+              },
             }),
             Layer.mock(SecretRequests.SecretRequests)({}),
             Layer.mock(RemoteDelegation.RemoteDelegation)({}),
@@ -15635,6 +15762,2159 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                 seedFilesystem(baseFs, isolatedWorktreePath, workspaceRoot),
               ),
             ),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "honors explicit isolation: 'shared' on resumeFromTaskId even when the prior isolated worktree still survives",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          const workspaceRoot = yield* baseFs.makeTempDirectoryScoped({
+            prefix: "ec-resume-shared-ws-",
+          });
+          const isolatedWorktreePath = yield* baseFs.makeTempDirectoryScoped({
+            prefix: "ec-resume-shared-iso-",
+          });
+          const path = yield* Path.Path;
+          yield* baseFs.writeFileString(path.join(workspaceRoot, "AGENTS.md"), "# Parent Rules\n");
+          yield* baseFs.writeFileString(
+            path.join(isolatedWorktreePath, "AGENTS.md"),
+            "# Isolated Worktree Rules\n",
+          );
+          const isolatedAdminDir = path.join(workspaceRoot, ".git", "worktrees", "isolated-worker");
+          yield* baseFs.makeDirectory(isolatedAdminDir, { recursive: true });
+          yield* baseFs.writeFileString(
+            path.join(isolatedAdminDir, "gitdir"),
+            `${isolatedWorktreePath}/.git\n`,
+          );
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-resume-shared-state-" }),
+            ),
+          );
+          const testProjectId = ProjectId.make("project:resume-shared");
+          const testParentThreadId = ThreadId.make("thread:resume-shared-parent");
+          const testParentRunId = RunId.make("run:resume-shared-parent");
+          const testParentNodeId = NodeId.make("node:resume-shared-parent");
+          const task1Id = NodeId.make("node:resume-shared-1");
+          const task2Id = NodeId.make("node:resume-shared-2");
+          const child1Id = ThreadId.make("thread:resume-shared-child-1");
+          const child2Id = ThreadId.make("thread:resume-shared-child-2");
+          const originalBaseSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+          const midSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+          const isolatedBranch = "ec/isolated-worker";
+          const resumeScope = makeResumeScope(testParentThreadId, "shared-override");
+
+          const commandsRef = yield* Ref.make<Array<ObservedLocalLaunch>>([]);
+          const gitCwdsRef = yield* Ref.make<Array<string>>([]);
+
+          const makeShell = (threadId: ThreadId): OrchestrationV2ThreadShell => ({
+            ...liveThreadShell(threadId),
+            projectId: testProjectId,
+            worktreePath: threadId === testParentThreadId ? workspaceRoot : isolatedWorktreePath,
+            branch: threadId === testParentThreadId ? "main" : isolatedBranch,
+            ...(threadId !== testParentThreadId
+              ? {
+                  lineage: {
+                    rootThreadId: testParentThreadId,
+                    parentThreadId: testParentThreadId,
+                    relationshipToParent: "subagent" as const,
+                  },
+                }
+              : {}),
+          });
+
+          const threadManagementLayer = Layer.mock(ThreadManagementService.ThreadManagementService)(
+            {
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              getThreadShell: (threadId) => Effect.succeed(makeShell(threadId)),
+              getThreadRecords: (threadId) =>
+                Effect.gen(function* () {
+                  const commands = yield* Ref.get(commandsRef);
+                  if (threadId === testParentThreadId) {
+                    const subagents: Array<Record<string, unknown>> = [
+                      {
+                        id: task1Id,
+                        threadId: testParentThreadId,
+                        origin: "app_owned",
+                        childThreadId: child1Id,
+                        providerInstanceId: codexInstanceId,
+                        driver: "codex",
+                        model: "gpt-5.4",
+                        prompt: "Initial isolated work",
+                        status: "failed",
+                        result: "Interrupted in isolated worktree",
+                        completedAt: DateTime.makeUnsafe(100),
+                      },
+                    ];
+                    if (commands.length >= 1) {
+                      subagents.push({
+                        id: task2Id,
+                        threadId: testParentThreadId,
+                        origin: "app_owned",
+                        childThreadId: child2Id,
+                        providerInstanceId: codexInstanceId,
+                        driver: "codex",
+                        model: "gpt-5.4",
+                        prompt: commands[0]!.task,
+                        resumedFromTaskId: commands[0]!.resumedFromTaskId,
+                        status: "running",
+                        result: null,
+                      });
+                    }
+                    return {
+                      ...idleThreadProjection(makeShell(testParentThreadId)),
+                      runs: [
+                        {
+                          id: testParentRunId,
+                          ordinal: 1,
+                          status: "running",
+                          rootNodeId: testParentNodeId,
+                          providerInstanceId: codexInstanceId,
+                          modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                        },
+                      ],
+                      subagents,
+                    } as unknown as OrchestrationV2ThreadProjection;
+                  }
+                  const isChild1 = threadId === child1Id;
+                  return {
+                    ...idleThreadProjection(makeShell(threadId)),
+                    runs: [
+                      {
+                        id: RunId.make(`run:${threadId}`),
+                        ordinal: 1,
+                        status: isChild1 ? "failed" : "running",
+                        delegatedTaskId: isChild1 ? task1Id : task2Id,
+                        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                      },
+                    ],
+                  } as unknown as OrchestrationV2ThreadProjection;
+                }),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type === "delegated_task.request") {
+                    const launch = { ...command, ...(yield* currentLocalLaunch) };
+                    yield* Ref.update(commandsRef, (list) => [...list, launch]);
+                    return {
+                      sequence: 1,
+                      storedEvents: [
+                        {
+                          event: {
+                            type: "subagent.updated",
+                            payload: {
+                              id: task2Id,
+                              threadId: testParentThreadId,
+                              origin: "app_owned",
+                              childThreadId: child2Id,
+                              providerInstanceId: codexInstanceId,
+                              driver: "codex",
+                              model: "gpt-5.4",
+                              prompt: command.task,
+                              ...(command.resumedFromTaskId === undefined
+                                ? {}
+                                : { resumedFromTaskId: command.resumedFromTaskId }),
+                              status: "running",
+                              result: null,
+                            },
+                          },
+                        },
+                      ],
+                    } as never;
+                  }
+                  return { sequence: 99, storedEvents: [] } as never;
+                }),
+            },
+          );
+
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            configLayer,
+            threadManagementLayer,
+            ServerSettings.layerTest({}),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([readyCodexProvider()]),
+              refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+            }),
+            singleCodexAdapterLayer(),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () =>
+                Effect.succeedSome({
+                  id: testProjectId,
+                  title: "Shared Resume Override Project",
+                  workspaceRoot,
+                } as Project),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolveCommit: ({ revision }) =>
+                Effect.succeed({
+                  commitSha: revision === originalBaseSha ? originalBaseSha : midSha,
+                }),
+              execute: (input) => {
+                if (input.args[0] === "worktree" && input.args[1] === "list") {
+                  return Effect.succeed({
+                    exitCode: 0,
+                    stdout: [
+                      `worktree ${workspaceRoot}`,
+                      `HEAD ${originalBaseSha}`,
+                      "branch refs/heads/main",
+                      "",
+                      `worktree ${isolatedWorktreePath}`,
+                      `HEAD ${midSha}`,
+                      `branch refs/heads/${isolatedBranch}`,
+                      "",
+                      "",
+                    ].join("\0"),
+                    stderr: "",
+                  } as never);
+                }
+                if (input.args[0] === "rev-parse") {
+                  const commonGitDir = path.join(workspaceRoot, ".git");
+                  return Effect.succeed({
+                    exitCode: 0,
+                    stdout:
+                      input.cwd === workspaceRoot
+                        ? `${commonGitDir}\n`
+                        : `${isolatedWorktreePath}\n${path.join(commonGitDir, "worktrees", "isolated-worker")}\n${commonGitDir}\n`,
+                    stderr: "",
+                    stdoutTruncated: false,
+                    stderrTruncated: false,
+                  } as never);
+                }
+                return Ref.update(gitCwdsRef, (cwds) => [...cwds, input.cwd]).pipe(
+                  Effect.as({
+                    exitCode: 0,
+                    stdout: input.args.includes("--numstat")
+                      ? "2\t1\tsrc/shared.ts\n"
+                      : "M  src/shared.ts\n",
+                    stderr: "",
+                  } as never),
+                );
+              },
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const scratchpadScope = yield* teamScratchpadScope(testParentThreadId);
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              taskId: task1Id,
+              childThreadId: child1Id,
+              registrationState: "bound",
+              baseSha: originalBaseSha,
+              root: isolatedWorktreePath,
+            });
+
+            const resumed = yield* service.delegateTask(resumeScope, {
+              resumeFromTaskId: task1Id,
+              isolation: "shared",
+              task: "Continue in the parent shared checkout.",
+              mode: "async",
+              clientRequestId: "wt-resume-explicit-shared",
+            });
+            assert.equal(resumed.taskId, task2Id);
+            assert.equal(resumed.resumedFromTaskId, task1Id);
+
+            const commands = yield* Ref.get(commandsRef);
+            assert.equal(commands.length, 1);
+            const command = commands[0]!;
+            assert.isUndefined(command.workspaceStrategy);
+            assert.include(
+              command.childMessage,
+              `<preinjected_workspace_context root="${workspaceRoot}">`,
+            );
+            assert.include(command.childMessage, "# Parent Rules");
+            assert.notInclude(command.childMessage, "# Isolated Worktree Rules");
+            assert.notInclude(command.childMessage, "- worktreeReused: true");
+            const cwds = yield* Ref.get(gitCwdsRef);
+            assert.isTrue(cwds.length >= 1);
+            assert.isTrue(cwds.every((cwd) => cwd === workspaceRoot));
+          }).pipe(
+            Effect.provide(
+              Layer.merge(
+                OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies)),
+                seedFilesystem(baseFs, isolatedWorktreePath, workspaceRoot),
+              ),
+            ),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "reuses surviving dirty worktree across one-shot HEAD read failure and unborn-branch worktrees",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const workspaceRoot = yield* baseFs.makeTempDirectoryScoped({
+            prefix: "ec-resume-survive-ws-",
+          });
+          const dirtyWorktreePath = yield* baseFs.makeTempDirectoryScoped({
+            prefix: "ec-resume-survive-dirty-",
+          });
+          const unbornWorktreePath = yield* baseFs.makeTempDirectoryScoped({
+            prefix: "ec-resume-survive-unborn-",
+          });
+          const dirtyFilePath = path.join(dirtyWorktreePath, "dirty.ts");
+          yield* baseFs.writeFileString(dirtyFilePath, "export const pending = true;\n");
+          for (const wtPath of [dirtyWorktreePath, unbornWorktreePath]) {
+            const adminDir = path.join(workspaceRoot, ".git", "worktrees", path.basename(wtPath));
+            yield* baseFs.makeDirectory(adminDir, { recursive: true });
+            yield* baseFs.writeFileString(
+              path.join(adminDir, "gitdir"),
+              `${path.join(wtPath, ".git")}\n`,
+            );
+          }
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-resume-survive-state-" }),
+            ),
+          );
+          const testProjectId = ProjectId.make("project:resume-survive");
+          const testParentThreadId = ThreadId.make("thread:resume-survive-parent");
+          const dirtyTaskId = NodeId.make("node:resume-survive-dirty-1");
+          const unbornTaskId = NodeId.make("node:resume-survive-unborn-1");
+          const dirtyChildId = ThreadId.make("thread:resume-survive-dirty-child");
+          const unbornChildId = ThreadId.make("thread:resume-survive-unborn-child");
+          const originalBaseSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+          const dirtyBranch = "ec/dirty-worker";
+          const unbornBranch = "ec/unborn-worker";
+          const resumeScope = makeResumeScope(testParentThreadId, "survive");
+          const commandsRef = yield* Ref.make<Array<ObservedLocalLaunch>>([]);
+          const dirtyHeadCallsRef = yield* Ref.make(0);
+
+          const makeShell = (threadId: ThreadId): OrchestrationV2ThreadShell => ({
+            ...liveThreadShell(threadId),
+            projectId: testProjectId,
+            worktreePath:
+              threadId === testParentThreadId
+                ? workspaceRoot
+                : threadId === dirtyChildId
+                  ? dirtyWorktreePath
+                  : unbornWorktreePath,
+            branch:
+              threadId === testParentThreadId
+                ? "main"
+                : threadId === dirtyChildId
+                  ? dirtyBranch
+                  : unbornBranch,
+            ...(threadId !== testParentThreadId
+              ? {
+                  lineage: {
+                    rootThreadId: testParentThreadId,
+                    parentThreadId: testParentThreadId,
+                    relationshipToParent: "subagent" as const,
+                  },
+                }
+              : {}),
+          });
+
+          const porcelainList = [
+            `worktree ${workspaceRoot}`,
+            `HEAD ${originalBaseSha}`,
+            "branch refs/heads/main",
+            "",
+            `worktree ${dirtyWorktreePath}`,
+            `HEAD ${originalBaseSha}`,
+            `branch refs/heads/${dirtyBranch}`,
+            "",
+            `worktree ${unbornWorktreePath}`,
+            "HEAD 0000000000000000000000000000000000000000",
+            `branch refs/heads/${unbornBranch}`,
+            "",
+            "",
+          ].join("\0");
+
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            configLayer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              getThreadShell: (threadId) => Effect.succeed(makeShell(threadId)),
+              getThreadRecords: (threadId) =>
+                Effect.gen(function* () {
+                  const dispatched = yield* Ref.get(commandsRef);
+                  if (threadId === testParentThreadId) {
+                    return {
+                      ...idleThreadProjection(makeShell(testParentThreadId)),
+                      runs: [
+                        {
+                          id: RunId.make("run:resume-survive-parent"),
+                          ordinal: 1,
+                          status: "running",
+                          rootNodeId: NodeId.make("node:resume-survive-parent"),
+                          providerInstanceId: codexInstanceId,
+                          modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                        },
+                      ],
+                      subagents: [
+                        {
+                          id: dirtyTaskId,
+                          threadId: testParentThreadId,
+                          origin: "app_owned",
+                          childThreadId: dirtyChildId,
+                          providerInstanceId: codexInstanceId,
+                          driver: "codex",
+                          model: "gpt-5.4",
+                          prompt: "Initial dirty worktree task",
+                          status: "failed",
+                          result: "Interrupted with uncommitted edits",
+                          completedAt: DateTime.makeUnsafe(100),
+                        },
+                        {
+                          id: unbornTaskId,
+                          threadId: testParentThreadId,
+                          origin: "app_owned",
+                          childThreadId: unbornChildId,
+                          providerInstanceId: codexInstanceId,
+                          driver: "codex",
+                          model: "gpt-5.4",
+                          prompt: "Initial unborn branch task",
+                          status: "failed",
+                          result: "Failed before first commit",
+                          completedAt: DateTime.makeUnsafe(110),
+                        },
+                        ...dispatched.map((cmd, index) => ({
+                          id: NodeId.make(`node:resume-survive-next-${index + 1}`),
+                          threadId: testParentThreadId,
+                          origin: "app_owned",
+                          childThreadId: ThreadId.make(`thread:resume-survive-next-${index + 1}`),
+                          providerInstanceId: codexInstanceId,
+                          driver: "codex",
+                          model: "gpt-5.4",
+                          prompt: cmd.task,
+                          resumedFromTaskId: cmd.resumedFromTaskId,
+                          status: "running",
+                          result: null,
+                        })),
+                      ],
+                    } as unknown as OrchestrationV2ThreadProjection;
+                  }
+                  const isInitialChild = threadId === dirtyChildId || threadId === unbornChildId;
+                  return {
+                    ...idleThreadProjection(makeShell(threadId)),
+                    runs: [
+                      {
+                        id: RunId.make(`run:${threadId}`),
+                        ordinal: 1,
+                        status: isInitialChild ? "failed" : "running",
+                        delegatedTaskId:
+                          threadId === dirtyChildId
+                            ? dirtyTaskId
+                            : threadId === unbornChildId
+                              ? unbornTaskId
+                              : NodeId.make("node:resume-survive-next-1"),
+                        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                      },
+                    ],
+                  } as unknown as OrchestrationV2ThreadProjection;
+                }),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type === "delegated_task.request") {
+                    const current = yield* Ref.get(commandsRef);
+                    const launch = { ...command, ...(yield* currentLocalLaunch) };
+                    yield* Ref.set(commandsRef, [...current, launch]);
+                    const nextIndex = current.length + 1;
+                    return {
+                      sequence: nextIndex,
+                      storedEvents: [
+                        {
+                          event: {
+                            type: "subagent.updated",
+                            payload: {
+                              id: NodeId.make(`node:resume-survive-next-${nextIndex}`),
+                              threadId: testParentThreadId,
+                              origin: "app_owned",
+                              childThreadId: ThreadId.make(
+                                `thread:resume-survive-next-${nextIndex}`,
+                              ),
+                              providerInstanceId: codexInstanceId,
+                              driver: "codex",
+                              model: "gpt-5.4",
+                              prompt: command.task,
+                              resumedFromTaskId: command.resumedFromTaskId,
+                              status: "running",
+                              result: null,
+                            },
+                          },
+                        },
+                      ],
+                    } as never;
+                  }
+                  return { sequence: 99, storedEvents: [] } as never;
+                }),
+            }),
+            ServerSettings.layerTest({}),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([readyCodexProvider()]),
+              refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+            }),
+            singleCodexAdapterLayer(),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () =>
+                Effect.succeedSome({
+                  id: testProjectId,
+                  title: "Worktree Survival Project",
+                  workspaceRoot,
+                } as Project),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolveCommit: ({ cwd, revision }) =>
+                Effect.gen(function* () {
+                  if (cwd === dirtyWorktreePath && revision === "HEAD") {
+                    const attempt = yield* Ref.updateAndGet(dirtyHeadCallsRef, (n) => n + 1);
+                    if (attempt === 1) {
+                      return yield* new GitCommandError({
+                        operation: "resolveCommit",
+                        command: "git rev-parse HEAD",
+                        cwd,
+                        detail: "transient lock while reading HEAD",
+                      });
+                    }
+                  }
+                  if (cwd === unbornWorktreePath && revision === "HEAD") {
+                    return yield* new GitCommandError({
+                      operation: "resolveCommit",
+                      command: "git rev-parse HEAD",
+                      cwd,
+                      detail: "ambiguous argument 'HEAD': unknown revision",
+                    });
+                  }
+                  return { commitSha: originalBaseSha };
+                }),
+              execute: ({ cwd, args }) => {
+                if (args[0] === "rev-parse") {
+                  const commonGitDir = path.join(workspaceRoot, ".git");
+                  return Effect.succeed({
+                    exitCode: 0,
+                    stdout:
+                      cwd === workspaceRoot
+                        ? `${commonGitDir}\n`
+                        : `${cwd}\n${path.join(commonGitDir, "worktrees", path.basename(cwd))}\n${commonGitDir}\n`,
+                    stderr: "",
+                    stdoutTruncated: false,
+                    stderrTruncated: false,
+                  } as never);
+                }
+                return Effect.succeed({
+                  exitCode: 0,
+                  stdout:
+                    args[0] === "worktree" && args[1] === "list"
+                      ? porcelainList
+                      : args.includes("--numstat")
+                        ? "1\t0\tdirty.ts\n"
+                        : "?? dirty.ts\n",
+                  stderr: "",
+                } as never);
+              },
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const scratchpadScope = yield* teamScratchpadScope(testParentThreadId);
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              taskId: dirtyTaskId,
+              childThreadId: dirtyChildId,
+              registrationState: "bound",
+              baseSha: originalBaseSha,
+              root: dirtyWorktreePath,
+            });
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              taskId: unbornTaskId,
+              childThreadId: unbornChildId,
+              registrationState: "bound",
+              baseSha: originalBaseSha,
+              root: unbornWorktreePath,
+            });
+
+            yield* service.delegateTask(resumeScope, {
+              resumeFromTaskId: dirtyTaskId,
+              task: "Continue uncommitted edits in dirty worktree.",
+              mode: "async",
+              clientRequestId: "wt-survive-dirty",
+            });
+            yield* service.delegateTask(resumeScope, {
+              resumeFromTaskId: unbornTaskId,
+              isolation: "worktree",
+              task: "Continue work on unborn branch.",
+              mode: "async",
+              clientRequestId: "wt-survive-unborn",
+            });
+
+            const commands = yield* Ref.get(commandsRef);
+            assert.equal(commands.length, 2);
+            assert.deepEqual(commands[0]?.workspaceStrategy, {
+              type: "existing_worktree",
+              worktreePath: dirtyWorktreePath,
+              branch: dirtyBranch,
+            });
+            assert.include(commands[0]?.childMessage ?? "", "- worktreeReused: true");
+            assert.include(
+              commands[0]?.childMessage ?? "",
+              `- originalBaseSha: ${originalBaseSha}`,
+            );
+            assert.deepEqual(commands[1]?.workspaceStrategy, {
+              type: "existing_worktree",
+              worktreePath: unbornWorktreePath,
+              branch: unbornBranch,
+            });
+            assert.include(commands[1]?.childMessage ?? "", "- worktreeReused: true");
+            assert.equal(
+              yield* baseFs.readFileString(dirtyFilePath),
+              "export const pending = true;\n",
+            );
+          }).pipe(
+            Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "fails before dispatch when prior worktree inspection errors instead of creating a fresh worktree",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const workspaceRoot = yield* baseFs.makeTempDirectoryScoped({
+            prefix: "ec-resume-inspect-err-ws-",
+          });
+          const survivingWorktreePath = yield* baseFs.makeTempDirectoryScoped({
+            prefix: "ec-resume-inspect-err-wt-",
+          });
+          const fileConflictPath = path.join(workspaceRoot, "not-a-directory");
+          yield* baseFs.writeFileString(fileConflictPath, "file-conflict\n");
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-resume-inspect-err-state-" }),
+            ),
+          );
+          const testProjectId = ProjectId.make("project:resume-inspect-err");
+          const testParentThreadId = ThreadId.make("thread:resume-inspect-err-parent");
+          const listFailTaskId = NodeId.make("node:resume-inspect-list-fail");
+          const statFailTaskId = NodeId.make("node:resume-inspect-stat-fail");
+          const conflictTaskId = NodeId.make("node:resume-inspect-conflict");
+          const listFailChildId = ThreadId.make("thread:resume-inspect-list-fail-child");
+          const statFailChildId = ThreadId.make("thread:resume-inspect-stat-fail-child");
+          const conflictChildId = ThreadId.make("thread:resume-inspect-conflict-child");
+          const blockedStatPath = path.join(workspaceRoot, "permission-denied-wt");
+          const originalBaseSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+          const resumeScope = makeResumeScope(testParentThreadId, "inspect-err");
+          const commandsRef = yield* Ref.make<Array<DelegatedTaskRequestCommand>>([]);
+          const worktreeListShouldFailRef = yield* Ref.make(true);
+
+          const makeShell = (threadId: ThreadId): OrchestrationV2ThreadShell => ({
+            ...liveThreadShell(threadId),
+            projectId: testProjectId,
+            worktreePath:
+              threadId === testParentThreadId
+                ? workspaceRoot
+                : threadId === listFailChildId
+                  ? survivingWorktreePath
+                  : threadId === statFailChildId
+                    ? blockedStatPath
+                    : fileConflictPath,
+            branch: threadId === testParentThreadId ? "main" : "ec/inspect-err",
+            ...(threadId !== testParentThreadId
+              ? {
+                  lineage: {
+                    rootThreadId: testParentThreadId,
+                    parentThreadId: testParentThreadId,
+                    relationshipToParent: "subagent" as const,
+                  },
+                }
+              : {}),
+          });
+
+          const customFsLayer = Layer.succeed(
+            FileSystem.FileSystem,
+            FileSystem.FileSystem.of({
+              ...baseFs,
+              stat: (target) =>
+                target === blockedStatPath
+                  ? Effect.fail(
+                      PlatformError.systemError({
+                        _tag: "PermissionDenied",
+                        module: "FileSystem",
+                        method: "stat",
+                        pathOrDescriptor: target,
+                      }),
+                    )
+                  : baseFs.stat(target),
+            }),
+          );
+
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            configLayer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              getThreadShell: (threadId) => Effect.succeed(makeShell(threadId)),
+              getThreadRecords: (threadId) =>
+                Effect.succeed(
+                  threadId === testParentThreadId
+                    ? ({
+                        ...idleThreadProjection(makeShell(testParentThreadId)),
+                        runs: [
+                          {
+                            id: RunId.make("run:resume-inspect-err-parent"),
+                            ordinal: 1,
+                            status: "running",
+                            rootNodeId: NodeId.make("node:resume-inspect-err-parent"),
+                            providerInstanceId: codexInstanceId,
+                            modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                          },
+                        ],
+                        subagents: [
+                          {
+                            id: listFailTaskId,
+                            threadId: testParentThreadId,
+                            origin: "app_owned",
+                            childThreadId: listFailChildId,
+                            providerInstanceId: codexInstanceId,
+                            driver: "codex",
+                            model: "gpt-5.4",
+                            prompt: "Prior list-fail task",
+                            status: "failed",
+                            result: "Failed earlier",
+                            completedAt: DateTime.makeUnsafe(100),
+                          },
+                          {
+                            id: statFailTaskId,
+                            threadId: testParentThreadId,
+                            origin: "app_owned",
+                            childThreadId: statFailChildId,
+                            providerInstanceId: codexInstanceId,
+                            driver: "codex",
+                            model: "gpt-5.4",
+                            prompt: "Prior stat-fail task",
+                            status: "failed",
+                            result: "Failed earlier",
+                            completedAt: DateTime.makeUnsafe(110),
+                          },
+                          {
+                            id: conflictTaskId,
+                            threadId: testParentThreadId,
+                            origin: "app_owned",
+                            childThreadId: conflictChildId,
+                            providerInstanceId: codexInstanceId,
+                            driver: "codex",
+                            model: "gpt-5.4",
+                            prompt: "Prior file-conflict task",
+                            status: "failed",
+                            result: "Failed earlier",
+                            completedAt: DateTime.makeUnsafe(120),
+                          },
+                        ],
+                      } as unknown as OrchestrationV2ThreadProjection)
+                    : ({
+                        ...idleThreadProjection(makeShell(threadId)),
+                        runs: [
+                          {
+                            id: RunId.make(`run:${threadId}`),
+                            ordinal: 1,
+                            status: "failed",
+                            delegatedTaskId:
+                              threadId === listFailChildId
+                                ? listFailTaskId
+                                : threadId === statFailChildId
+                                  ? statFailTaskId
+                                  : conflictTaskId,
+                            modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                          },
+                        ],
+                      } as unknown as OrchestrationV2ThreadProjection),
+                ),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type === "delegated_task.request") {
+                    yield* Ref.update(commandsRef, (prev) => [...prev, command]);
+                  }
+                  return { sequence: 1, storedEvents: [] } as never;
+                }),
+            }),
+            ServerSettings.layerTest({}),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([readyCodexProvider()]),
+              refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+            }),
+            singleCodexAdapterLayer(),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () =>
+                Effect.succeedSome({
+                  id: testProjectId,
+                  title: "Worktree Inspection Error Project",
+                  workspaceRoot,
+                } as Project),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolveCommit: () => Effect.succeed({ commitSha: originalBaseSha }),
+              execute: ({ args }) =>
+                Effect.gen(function* () {
+                  if (args[0] === "worktree" && args[1] === "list") {
+                    const failList = yield* Ref.get(worktreeListShouldFailRef);
+                    if (failList) {
+                      return {
+                        exitCode: 128,
+                        stdout: "",
+                        stderr: "fatal: unable to read worktree metadata",
+                      } as never;
+                    }
+                    return {
+                      exitCode: 0,
+                      stdout: `worktree ${workspaceRoot}\0HEAD ${originalBaseSha}\0branch refs/heads/main\0\0`,
+                      stderr: "",
+                    } as never;
+                  }
+                  return { exitCode: 0, stdout: "", stderr: "" } as never;
+                }),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const scratchpadScope = yield* teamScratchpadScope(testParentThreadId);
+            for (const [taskId, childId, rootPath] of [
+              [listFailTaskId, listFailChildId, survivingWorktreePath],
+              [statFailTaskId, statFailChildId, blockedStatPath],
+              [conflictTaskId, conflictChildId, fileConflictPath],
+            ] as const) {
+              yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+                taskId,
+                childThreadId: childId,
+                registrationState: "bound",
+                baseSha: originalBaseSha,
+                root: rootPath,
+              });
+            }
+
+            const listFailure = yield* service
+              .delegateTask(resumeScope, {
+                resumeFromTaskId: listFailTaskId,
+                task: "Resume while git worktree list fails.",
+                mode: "async",
+                clientRequestId: "wt-inspect-list-fail",
+              })
+              .pipe(Effect.flip);
+            assert.lengthOf(yield* Ref.get(commandsRef), 0);
+            assert.equal(listFailure.code, "orchestration_error");
+
+            yield* Ref.set(worktreeListShouldFailRef, false);
+
+            const statFailure = yield* service
+              .delegateTask(resumeScope, {
+                resumeFromTaskId: statFailTaskId,
+                task: "Resume while stat returns PermissionDenied.",
+                mode: "async",
+                clientRequestId: "wt-inspect-stat-fail",
+              })
+              .pipe(Effect.flip);
+            assert.lengthOf(yield* Ref.get(commandsRef), 0);
+            assert.equal(statFailure.code, "orchestration_error");
+
+            const conflictFailure = yield* service
+              .delegateTask(resumeScope, {
+                resumeFromTaskId: conflictTaskId,
+                task: "Resume while prior worktree path is a regular file.",
+                mode: "async",
+                clientRequestId: "wt-inspect-conflict-fail",
+              })
+              .pipe(Effect.flip);
+            assert.lengthOf(yield* Ref.get(commandsRef), 0);
+            assert.equal(conflictFailure.code, "invalid_request");
+          }).pipe(
+            Effect.provide(
+              Layer.merge(
+                OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies)),
+                customFsLayer,
+              ),
+            ),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "rejects resume before dispatch for a replacement clone directory and truncated git worktree list output",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const workspaceRoot = yield* baseFs.makeTempDirectoryScoped({
+            prefix: "ec-resume-r13-ws-",
+          });
+          const replacementClonePath = yield* baseFs.makeTempDirectoryScoped({
+            prefix: "ec-resume-r13-clone-",
+          });
+          const missingLockedPath = path.join(workspaceRoot, "missing-locked-wt");
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-resume-r13-state-" }),
+            ),
+          );
+          const testProjectId = ProjectId.make("project:resume-r13");
+          const testParentThreadId = ThreadId.make("thread:resume-r13-parent");
+          const cloneTaskId = NodeId.make("node:resume-r13-clone");
+          const truncatedTaskId = NodeId.make("node:resume-r13-truncated");
+          const cloneChildId = ThreadId.make("thread:resume-r13-clone-child");
+          const truncatedChildId = ThreadId.make("thread:resume-r13-truncated-child");
+          const originalBaseSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+          const resumeScope = makeResumeScope(testParentThreadId, "r13-recovery");
+          const commandsRef = yield* Ref.make<Array<DelegatedTaskRequestCommand>>([]);
+          const truncateListRef = yield* Ref.make(false);
+
+          const makeShell = (threadId: ThreadId): OrchestrationV2ThreadShell => ({
+            ...liveThreadShell(threadId),
+            projectId: testProjectId,
+            worktreePath:
+              threadId === testParentThreadId
+                ? workspaceRoot
+                : threadId === cloneChildId
+                  ? replacementClonePath
+                  : missingLockedPath,
+            branch: threadId === testParentThreadId ? "main" : "ec/r13-recovery",
+            ...(threadId !== testParentThreadId
+              ? {
+                  lineage: {
+                    rootThreadId: testParentThreadId,
+                    parentThreadId: testParentThreadId,
+                    relationshipToParent: "subagent" as const,
+                  },
+                }
+              : {}),
+          });
+
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            configLayer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              getThreadShell: (threadId) => Effect.succeed(makeShell(threadId)),
+              getThreadRecords: (threadId) =>
+                Effect.succeed(
+                  threadId === testParentThreadId
+                    ? ({
+                        ...idleThreadProjection(makeShell(testParentThreadId)),
+                        runs: [
+                          {
+                            id: RunId.make("run:resume-r13-parent"),
+                            ordinal: 1,
+                            status: "running",
+                            rootNodeId: NodeId.make("node:resume-r13-parent"),
+                            providerInstanceId: codexInstanceId,
+                            modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                          },
+                        ],
+                        subagents: [
+                          {
+                            id: cloneTaskId,
+                            threadId: testParentThreadId,
+                            origin: "app_owned",
+                            childThreadId: cloneChildId,
+                            providerInstanceId: codexInstanceId,
+                            driver: "codex",
+                            model: "gpt-5.4",
+                            prompt: "Prior clone-conflict task",
+                            status: "failed",
+                            result: "Failed before replacement clone occupied path",
+                            completedAt: DateTime.makeUnsafe(100),
+                          },
+                          {
+                            id: truncatedTaskId,
+                            threadId: testParentThreadId,
+                            origin: "app_owned",
+                            childThreadId: truncatedChildId,
+                            providerInstanceId: codexInstanceId,
+                            driver: "codex",
+                            model: "gpt-5.4",
+                            prompt: "Prior locked-unavailable task",
+                            status: "failed",
+                            result: "Failed before worktree list truncation",
+                            completedAt: DateTime.makeUnsafe(110),
+                          },
+                        ],
+                      } as unknown as OrchestrationV2ThreadProjection)
+                    : ({
+                        ...idleThreadProjection(makeShell(threadId)),
+                        runs: [
+                          {
+                            id: RunId.make(`run:${threadId}`),
+                            ordinal: 1,
+                            status: "failed",
+                            delegatedTaskId:
+                              threadId === cloneChildId ? cloneTaskId : truncatedTaskId,
+                            modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                          },
+                        ],
+                      } as unknown as OrchestrationV2ThreadProjection),
+                ),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type === "delegated_task.request") {
+                    yield* Ref.update(commandsRef, (prev) => [...prev, command]);
+                  }
+                  return { sequence: 1, storedEvents: [] } as never;
+                }),
+            }),
+            ServerSettings.layerTest({}),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([readyCodexProvider()]),
+              refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+            }),
+            singleCodexAdapterLayer(),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () =>
+                Effect.succeedSome({
+                  id: testProjectId,
+                  title: "R13 Recovery Project",
+                  workspaceRoot,
+                } as Project),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              // Replacement clone contains the recorded base SHA; HEAD failure must not hide the conflict.
+              resolveCommit: ({ cwd, revision }) =>
+                revision === "HEAD" && cwd === replacementClonePath
+                  ? Effect.fail(
+                      new GitCommandError({
+                        operation: "resolveCommit",
+                        command: "git rev-parse HEAD",
+                        cwd,
+                        detail: "HEAD unreadable",
+                      }),
+                    )
+                  : Effect.succeed({ commitSha: originalBaseSha }),
+              execute: ({ args }) =>
+                Effect.gen(function* () {
+                  if (args[0] === "worktree" && args[1] === "list") {
+                    const stdoutTruncated = yield* Ref.get(truncateListRef);
+                    return {
+                      exitCode: 0,
+                      stdout: `worktree ${workspaceRoot}\0HEAD ${originalBaseSha}\0branch refs/heads/main\0\0`,
+                      stderr: "",
+                      stdoutTruncated,
+                      stderrTruncated: false,
+                    } as never;
+                  }
+                  return {
+                    exitCode: 0,
+                    stdout: "",
+                    stderr: "",
+                    stdoutTruncated: false,
+                    stderrTruncated: false,
+                  } as never;
+                }),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const scratchpadScope = yield* teamScratchpadScope(testParentThreadId);
+            for (const [taskId, childId, rootPath] of [
+              [cloneTaskId, cloneChildId, replacementClonePath],
+              [truncatedTaskId, truncatedChildId, missingLockedPath],
+            ] as const) {
+              yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+                taskId,
+                childThreadId: childId,
+                registrationState: "bound",
+                baseSha: originalBaseSha,
+                root: rootPath,
+              });
+            }
+
+            const cloneFailure = yield* service
+              .delegateTask(resumeScope, {
+                resumeFromTaskId: cloneTaskId,
+                task: "Resume into replacement clone directory.",
+                mode: "async",
+                clientRequestId: "wt-r13-clone-conflict",
+              })
+              .pipe(Effect.flip);
+            assert.lengthOf(yield* Ref.get(commandsRef), 0);
+            assert.equal(cloneFailure.code, "invalid_request");
+
+            yield* Ref.set(truncateListRef, true);
+
+            const truncatedFailure = yield* service
+              .delegateTask(resumeScope, {
+                resumeFromTaskId: truncatedTaskId,
+                task: "Resume while git worktree list stdout is truncated.",
+                mode: "async",
+                clientRequestId: "wt-r13-truncated-list",
+              })
+              .pipe(Effect.flip);
+            assert.lengthOf(yield* Ref.get(commandsRef), 0);
+            assert.equal(truncatedFailure.code, "orchestration_error");
+          }).pipe(
+            Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "rejects resume before dispatch when a locked worktree registration is occupied by a replacement clone",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const workspaceRoot = yield* baseFs.makeTempDirectoryScoped({
+            prefix: "ec-resume-r14-ws-",
+          });
+          const lockedClonePath = yield* baseFs.makeTempDirectoryScoped({
+            prefix: "ec-resume-r14-locked-clone-",
+          });
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-resume-r14-state-" }),
+            ),
+          );
+          const testProjectId = ProjectId.make("project:resume-r14-locked");
+          const testParentThreadId = ThreadId.make("thread:resume-r14-locked-parent");
+          const lockedCloneTaskId = NodeId.make("node:resume-r14-locked-clone");
+          const lockedCloneChildId = ThreadId.make("thread:resume-r14-locked-clone-child");
+          const originalBaseSha = "cccccccccccccccccccccccccccccccccccccccc";
+          const resumeScope = makeResumeScope(testParentThreadId, "r14-locked-clone");
+          const commandsRef = yield* Ref.make<Array<DelegatedTaskRequestCommand>>([]);
+
+          const makeShell = (threadId: ThreadId): OrchestrationV2ThreadShell => ({
+            ...liveThreadShell(threadId),
+            projectId: testProjectId,
+            worktreePath: threadId === testParentThreadId ? workspaceRoot : lockedClonePath,
+            branch: threadId === testParentThreadId ? "main" : "ec/r14-locked-clone",
+            ...(threadId !== testParentThreadId
+              ? {
+                  lineage: {
+                    rootThreadId: testParentThreadId,
+                    parentThreadId: testParentThreadId,
+                    relationshipToParent: "subagent" as const,
+                  },
+                }
+              : {}),
+          });
+
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            configLayer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              getThreadShell: (threadId) => Effect.succeed(makeShell(threadId)),
+              getThreadRecords: (threadId) =>
+                Effect.succeed(
+                  threadId === testParentThreadId
+                    ? ({
+                        ...idleThreadProjection(makeShell(threadId)),
+                        runs: [
+                          {
+                            id: RunId.make("run:resume-r14-locked-parent"),
+                            ordinal: 1,
+                            status: "running",
+                            rootNodeId: NodeId.make("node:resume-r14-locked-parent"),
+                            providerInstanceId: codexInstanceId,
+                            modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                          },
+                        ],
+                        subagents: [
+                          {
+                            id: lockedCloneTaskId,
+                            threadId: testParentThreadId,
+                            origin: "app_owned",
+                            childThreadId: lockedCloneChildId,
+                            providerInstanceId: codexInstanceId,
+                            driver: "codex",
+                            model: "gpt-5.4",
+                            prompt: "Prior locked worktree task",
+                            status: "failed",
+                            result: "Failed before locked worktree path was replaced by a clone",
+                            completedAt: DateTime.makeUnsafe(100),
+                          },
+                        ],
+                      } as unknown as OrchestrationV2ThreadProjection)
+                    : ({
+                        ...idleThreadProjection(makeShell(threadId)),
+                        runs: [
+                          {
+                            id: RunId.make(`run:${threadId}`),
+                            ordinal: 1,
+                            status: "failed",
+                            delegatedTaskId: lockedCloneTaskId,
+                            modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                          },
+                        ],
+                      } as unknown as OrchestrationV2ThreadProjection),
+                ),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type === "delegated_task.request") {
+                    yield* Ref.update(commandsRef, (prev) => [...prev, command]);
+                  }
+                  return { sequence: 1, storedEvents: [] } as never;
+                }),
+            }),
+            ServerSettings.layerTest({}),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([readyCodexProvider()]),
+              refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+            }),
+            singleCodexAdapterLayer(),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () =>
+                Effect.succeedSome({
+                  id: testProjectId,
+                  title: "R14 Locked Clone Project",
+                  workspaceRoot,
+                } as Project),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              // Replacement clone contains the recorded base SHA; locked registration must still reject.
+              resolveCommit: () => Effect.succeed({ commitSha: originalBaseSha }),
+              execute: ({ cwd, args }) => {
+                if (args[0] === "worktree" && args[1] === "list") {
+                  return Effect.succeed({
+                    exitCode: 0,
+                    stdout: [
+                      `worktree ${workspaceRoot}`,
+                      `HEAD ${originalBaseSha}`,
+                      "branch refs/heads/main",
+                      "",
+                      `worktree ${lockedClonePath}`,
+                      `HEAD ${originalBaseSha}`,
+                      "branch refs/heads/ec/r14-locked-clone",
+                      "locked",
+                      "",
+                      "",
+                    ].join("\0"),
+                    stderr: "",
+                    stdoutTruncated: false,
+                    stderrTruncated: false,
+                  } as never);
+                }
+                if (args[0] === "rev-parse") {
+                  if (cwd === workspaceRoot) {
+                    return Effect.succeed({
+                      exitCode: 0,
+                      stdout: `${path.join(workspaceRoot, ".git")}\n`,
+                      stderr: "",
+                      stdoutTruncated: false,
+                      stderrTruncated: false,
+                    } as never);
+                  }
+                  const cloneGitDir = path.join(lockedClonePath, ".git");
+                  return Effect.succeed({
+                    exitCode: 0,
+                    stdout: `${lockedClonePath}\n${cloneGitDir}\n${cloneGitDir}\n`,
+                    stderr: "",
+                    stdoutTruncated: false,
+                    stderrTruncated: false,
+                  } as never);
+                }
+                return Effect.succeed({
+                  exitCode: 0,
+                  stdout: "",
+                  stderr: "",
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                } as never);
+              },
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const scratchpadScope = yield* teamScratchpadScope(testParentThreadId);
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              taskId: lockedCloneTaskId,
+              childThreadId: lockedCloneChildId,
+              registrationState: "bound",
+              baseSha: originalBaseSha,
+              root: lockedClonePath,
+            });
+
+            const lockedCloneFailure = yield* service
+              .delegateTask(resumeScope, {
+                resumeFromTaskId: lockedCloneTaskId,
+                task: "Resume into locked registration occupied by replacement clone.",
+                mode: "async",
+                clientRequestId: "wt-r14-locked-clone-conflict",
+              })
+              .pipe(Effect.flip);
+            assert.lengthOf(yield* Ref.get(commandsRef), 0);
+            assert.equal(lockedCloneFailure.code, "invalid_request");
+          }).pipe(
+            Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "rejects resume before dispatch when prior isolated worktree was removed and replaced with a directory junction/symlink to workspaceRoot",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const tempRoot = yield* baseFs.makeTempDirectoryScoped({
+            prefix: "ec-resume-r15-junction-",
+          });
+          const workspaceRoot = path.join(tempRoot, "workspace");
+          yield* baseFs.makeDirectory(workspaceRoot, { recursive: true });
+          const junctionWorktreePath = path.join(tempRoot, "prior-isolated-wt");
+          const platform = yield* HostProcess.Platform;
+          if (platform === "win32") {
+            const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+            const exitCode = yield* spawner.exitCode(
+              ChildProcess.make("cmd.exe", [
+                "/c",
+                "mklink",
+                "/J",
+                junctionWorktreePath,
+                workspaceRoot,
+              ]),
+            );
+            assert.equal(Number(exitCode), 0);
+          } else {
+            yield* baseFs.symlink(workspaceRoot, junctionWorktreePath);
+          }
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-resume-r15-state-" }),
+            ),
+          );
+          const testProjectId = ProjectId.make("project:resume-r15-junction");
+          const testParentThreadId = ThreadId.make("thread:resume-r15-junction-parent");
+          const junctionTaskId = NodeId.make("node:resume-r15-junction-task");
+          const junctionChildId = ThreadId.make("thread:resume-r15-junction-child");
+          const originalBaseSha = "dddddddddddddddddddddddddddddddddddddddd";
+          const resumeScope = makeResumeScope(testParentThreadId, "r15-junction");
+          const commandsRef = yield* Ref.make<Array<DelegatedTaskRequestCommand>>([]);
+
+          const makeShell = (threadId: ThreadId): OrchestrationV2ThreadShell => ({
+            ...liveThreadShell(threadId),
+            projectId: testProjectId,
+            worktreePath: threadId === testParentThreadId ? workspaceRoot : junctionWorktreePath,
+            branch: threadId === testParentThreadId ? "main" : "ec/r15-junction-wt",
+            ...(threadId !== testParentThreadId
+              ? {
+                  lineage: {
+                    rootThreadId: testParentThreadId,
+                    parentThreadId: testParentThreadId,
+                    relationshipToParent: "subagent" as const,
+                  },
+                }
+              : {}),
+          });
+
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            configLayer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              getThreadShell: (threadId) => Effect.succeed(makeShell(threadId)),
+              getThreadRecords: (threadId) =>
+                Effect.succeed(
+                  threadId === testParentThreadId
+                    ? ({
+                        ...idleThreadProjection(makeShell(threadId)),
+                        runs: [
+                          {
+                            id: RunId.make("run:resume-r15-junction-parent"),
+                            ordinal: 1,
+                            status: "running",
+                            rootNodeId: NodeId.make("node:resume-r15-junction-parent"),
+                            providerInstanceId: codexInstanceId,
+                            modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                          },
+                        ],
+                        subagents: [
+                          {
+                            id: junctionTaskId,
+                            threadId: testParentThreadId,
+                            origin: "app_owned",
+                            childThreadId: junctionChildId,
+                            providerInstanceId: codexInstanceId,
+                            driver: "codex",
+                            model: "gpt-5.4",
+                            prompt: "Prior isolated worktree replaced by junction",
+                            status: "failed",
+                            result:
+                              "Failed before worktree was replaced by junction to workspaceRoot",
+                            completedAt: DateTime.makeUnsafe(100),
+                          },
+                        ],
+                      } as unknown as OrchestrationV2ThreadProjection)
+                    : ({
+                        ...idleThreadProjection(makeShell(threadId)),
+                        runs: [
+                          {
+                            id: RunId.make(`run:${threadId}`),
+                            ordinal: 1,
+                            status: "failed",
+                            delegatedTaskId: junctionTaskId,
+                            modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                          },
+                        ],
+                      } as unknown as OrchestrationV2ThreadProjection),
+                ),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type === "delegated_task.request") {
+                    yield* Ref.update(commandsRef, (prev) => [...prev, command]);
+                  }
+                  return { sequence: 1, storedEvents: [] } as never;
+                }),
+            }),
+            ServerSettings.layerTest({}),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([readyCodexProvider()]),
+              refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+            }),
+            singleCodexAdapterLayer(),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () =>
+                Effect.succeedSome({
+                  id: testProjectId,
+                  title: "R15 Junction Project",
+                  workspaceRoot,
+                } as Project),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolveCommit: () => Effect.succeed({ commitSha: originalBaseSha }),
+              execute: ({ cwd, args }) => {
+                if (args[0] === "worktree" && args[1] === "list") {
+                  return Effect.succeed({
+                    exitCode: 0,
+                    stdout: [
+                      `worktree ${workspaceRoot}`,
+                      `HEAD ${originalBaseSha}`,
+                      "branch refs/heads/main",
+                      "",
+                      "",
+                    ].join("\0"),
+                    stderr: "",
+                    stdoutTruncated: false,
+                    stderrTruncated: false,
+                  } as never);
+                }
+                if (args[0] === "rev-parse") {
+                  const mainGitDir = path.join(workspaceRoot, ".git");
+                  return Effect.succeed({
+                    exitCode: 0,
+                    stdout:
+                      cwd === workspaceRoot
+                        ? `${mainGitDir}\n`
+                        : `${workspaceRoot}\n${mainGitDir}\n${mainGitDir}\n`,
+                    stderr: "",
+                    stdoutTruncated: false,
+                    stderrTruncated: false,
+                  } as never);
+                }
+                return Effect.succeed({
+                  exitCode: 0,
+                  stdout: "",
+                  stderr: "",
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                } as never);
+              },
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const scratchpadScope = yield* teamScratchpadScope(testParentThreadId);
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              taskId: junctionTaskId,
+              childThreadId: junctionChildId,
+              registrationState: "bound",
+              baseSha: originalBaseSha,
+              root: junctionWorktreePath,
+            });
+
+            const junctionFailure = yield* service
+              .delegateTask(resumeScope, {
+                resumeFromTaskId: junctionTaskId,
+                task: "Resume into path replaced by junction to workspaceRoot.",
+                mode: "async",
+                clientRequestId: "wt-r15-junction-conflict",
+              })
+              .pipe(Effect.flip);
+            assert.lengthOf(yield* Ref.get(commandsRef), 0);
+            assert.equal(junctionFailure.code, "invalid_request");
+          }).pipe(
+            Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "validates linked-worktree identity before resolving HEAD for handoff dependency base without durable receipt",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const tempRoot = yield* baseFs.makeTempDirectoryScoped({
+            prefix: "ec-stacked-linked-wt-",
+          });
+          const workspaceRoot = path.join(tempRoot, "workspace");
+          const mainGitDir = path.join(workspaceRoot, ".git");
+          const validWt = path.join(tempRoot, "handoff-valid-wt");
+          const validWtGitDir = path.join(mainGitDir, "worktrees", "handoff-valid-wt");
+          const unrelatedRepo = path.join(tempRoot, "handoff-unrelated-repo");
+          const unrelatedGitDir = path.join(unrelatedRepo, ".git");
+          const missingWt = path.join(tempRoot, "handoff-removed-wt");
+          const junctionWt = path.join(tempRoot, "handoff-junction-wt");
+
+          yield* baseFs.makeDirectory(validWtGitDir, { recursive: true });
+          yield* baseFs.makeDirectory(validWt, { recursive: true });
+          yield* baseFs.writeFileString(path.join(validWt, ".git"), `gitdir: ${validWtGitDir}\n`);
+          yield* baseFs.writeFileString(
+            path.join(validWtGitDir, "gitdir"),
+            `${path.join(validWt, ".git")}\n`,
+          );
+          yield* baseFs.makeDirectory(unrelatedGitDir, { recursive: true });
+
+          const platform = yield* HostProcess.Platform;
+          if (platform === "win32") {
+            const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+            const exitCode = yield* spawner.exitCode(
+              ChildProcess.make("cmd.exe", ["/c", "mklink", "/J", junctionWt, workspaceRoot]),
+            );
+            assert.equal(Number(exitCode), 0);
+          } else {
+            yield* baseFs.symlink(workspaceRoot, junctionWt);
+          }
+
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-stacked-linked-wt-state-" }),
+            ),
+          );
+          const testProjectId = ProjectId.make("project:stacked-linked-wt");
+          const testParentThreadId = ThreadId.make("thread:stacked-linked-wt-parent");
+          const junctionDepTaskId = NodeId.make("node:stacked-junction-dep");
+          const junctionDepChildId = ThreadId.make("thread:stacked-junction-dep-child");
+          const unrelatedDepTaskId = NodeId.make("node:stacked-unrelated-dep");
+          const unrelatedDepChildId = ThreadId.make("thread:stacked-unrelated-dep-child");
+          const missingDepTaskId = NodeId.make("node:stacked-missing-dep");
+          const missingDepChildId = ThreadId.make("thread:stacked-missing-dep-child");
+          const validDepTaskId = NodeId.make("node:stacked-valid-dep");
+          const validDepChildId = ThreadId.make("thread:stacked-valid-dep-child");
+          const mainHeadSha = "1111111111111111111111111111111111111111";
+          const validDepHeadSha = "2222222222222222222222222222222222222222";
+          const scope = makeResumeScope(testParentThreadId, "stacked-linked-wt");
+          const commandsRef = yield* Ref.make<Array<DelegatedTaskRequestCommand>>([]);
+          const resolveCommitCallsRef = yield* Ref.make<
+            Array<{ readonly cwd: string; readonly revision: string }>
+          >([]);
+
+          const worktreeByThreadId = new Map<ThreadId, { path: string; branch: string }>([
+            [testParentThreadId, { path: workspaceRoot, branch: "main" }],
+            [junctionDepChildId, { path: junctionWt, branch: "ec/junction-dep" }],
+            [unrelatedDepChildId, { path: unrelatedRepo, branch: "ec/unrelated-dep" }],
+            [missingDepChildId, { path: missingWt, branch: "ec/missing-dep" }],
+            [validDepChildId, { path: validWt, branch: "ec/valid-dep" }],
+          ]);
+
+          const makeShell = (threadId: ThreadId): OrchestrationV2ThreadShell => {
+            const entry = worktreeByThreadId.get(threadId);
+            return {
+              ...liveThreadShell(threadId),
+              projectId: testProjectId,
+              worktreePath: entry?.path ?? workspaceRoot,
+              branch: entry?.branch ?? "main",
+              ...(threadId !== testParentThreadId
+                ? {
+                    lineage: {
+                      rootThreadId: testParentThreadId,
+                      parentThreadId: testParentThreadId,
+                      relationshipToParent: "subagent" as const,
+                    },
+                  }
+                : {}),
+            };
+          };
+
+          const makeSubagent = (id: NodeId, childThreadId: ThreadId, prompt: string) => ({
+            id,
+            threadId: testParentThreadId,
+            origin: "app_owned" as const,
+            childThreadId,
+            providerInstanceId: codexInstanceId,
+            driver: "codex" as const,
+            model: "gpt-5.4",
+            prompt,
+            status: "completed" as const,
+            result: "Completed without durable receipt",
+            completedAt: DateTime.makeUnsafe(100),
+          });
+
+          const okExec = (stdout: string) =>
+            Effect.succeed({
+              exitCode: 0,
+              stdout,
+              stderr: "",
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            } as never);
+
+          const subagentsRef = yield* Ref.make([
+            makeSubagent(junctionDepTaskId, junctionDepChildId, "Junction dep"),
+            makeSubagent(unrelatedDepTaskId, unrelatedDepChildId, "Unrelated dep"),
+            makeSubagent(missingDepTaskId, missingDepChildId, "Missing dep"),
+            makeSubagent(validDepTaskId, validDepChildId, "Valid dep"),
+          ]);
+
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            configLayer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              getThreadShell: (threadId) => Effect.succeed(makeShell(threadId)),
+              getThreadRecords: (threadId) =>
+                Ref.get(subagentsRef).pipe(
+                  Effect.map((subagents) =>
+                    threadId === testParentThreadId
+                      ? ({
+                          ...idleThreadProjection(makeShell(threadId)),
+                          runs: [
+                            {
+                              id: RunId.make("run:stacked-linked-wt-parent"),
+                              ordinal: 1,
+                              status: "running",
+                              rootNodeId: NodeId.make("node:stacked-linked-wt-parent"),
+                              providerInstanceId: codexInstanceId,
+                              modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                            },
+                          ],
+                          subagents,
+                        } as unknown as OrchestrationV2ThreadProjection)
+                      : ({
+                          ...idleThreadProjection(makeShell(threadId)),
+                          runs: [
+                            {
+                              id: RunId.make(`run:${threadId}`),
+                              ordinal: 1,
+                              status: "completed",
+                              modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                            },
+                          ],
+                        } as unknown as OrchestrationV2ThreadProjection),
+                  ),
+                ),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type === "delegated_task.request") {
+                    const prev = yield* Ref.get(commandsRef);
+                    const nextIndex = prev.length + 1;
+                    yield* Ref.set(commandsRef, [...prev, command]);
+                    const created = {
+                      id: NodeId.make(`node:stacked-created-${nextIndex}`),
+                      threadId: testParentThreadId,
+                      origin: "app_owned" as const,
+                      childThreadId: ThreadId.make(`thread:stacked-created-child-${nextIndex}`),
+                      providerInstanceId: codexInstanceId,
+                      driver: "codex" as const,
+                      model: "gpt-5.4",
+                      prompt: command.task,
+                      status: "running" as const,
+                      result: null,
+                    };
+                    yield* Ref.update(subagentsRef, (list) => [...list, created as never]);
+                    return {
+                      sequence: nextIndex,
+                      storedEvents: [{ event: { type: "subagent.updated", payload: created } }],
+                    } as never;
+                  }
+                  return { sequence: 1, storedEvents: [] } as never;
+                }),
+            }),
+            ServerSettings.layerTest({
+              agentRoleAssignments: {
+                coder: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              },
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([readyCodexProvider()]),
+              refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+            }),
+            singleCodexAdapterLayer(),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () =>
+                Effect.succeedSome({
+                  id: testProjectId,
+                  title: "Stacked Linked Worktree Project",
+                  workspaceRoot,
+                } as Project),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolveCommit: ({ cwd, revision }) =>
+                Effect.gen(function* () {
+                  yield* Ref.update(resolveCommitCallsRef, (prev) => [...prev, { cwd, revision }]);
+                  if (cwd === validWt && revision === "HEAD") {
+                    return { commitSha: validDepHeadSha };
+                  }
+                  if (cwd === workspaceRoot && revision === validDepHeadSha) {
+                    return { commitSha: validDepHeadSha };
+                  }
+                  return { commitSha: mainHeadSha };
+                }),
+              execute: ({ cwd, args }) => {
+                if (args[0] === "worktree" && args[1] === "list") {
+                  return okExec(
+                    [
+                      `worktree ${workspaceRoot}`,
+                      `HEAD ${mainHeadSha}`,
+                      "branch refs/heads/main",
+                      "",
+                      `worktree ${validWt}`,
+                      `HEAD ${validDepHeadSha}`,
+                      "branch refs/heads/ec/valid-dep",
+                      "",
+                      "",
+                    ].join("\0"),
+                  );
+                }
+                if (args[0] === "rev-parse") {
+                  if (cwd === workspaceRoot) return okExec(`${mainGitDir}\n`);
+                  if (cwd === validWt) {
+                    return okExec(`${validWt}\n${validWtGitDir}\n${mainGitDir}\n`);
+                  }
+                  if (cwd === unrelatedRepo) {
+                    return okExec(`${unrelatedRepo}\n${unrelatedGitDir}\n${unrelatedGitDir}\n`);
+                  }
+                  return okExec(`${workspaceRoot}\n${mainGitDir}\n${mainGitDir}\n`);
+                }
+                return okExec("");
+              },
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+
+            const junctionFailure = yield* service
+              .delegateTask(scope, {
+                role: "implementation",
+                isolation: "worktree",
+                handoffTaskIds: [junctionDepTaskId],
+                task: "Build on junction-replaced dependency.",
+                mode: "async",
+                clientRequestId: "stacked-dep-junction-conflict",
+              })
+              .pipe(Effect.flip);
+            assert.equal(junctionFailure.code, "invalid_request");
+            assert.lengthOf(yield* Ref.get(commandsRef), 0);
+            assert.lengthOf(yield* Ref.get(resolveCommitCallsRef), 0);
+
+            const unrelatedFailure = yield* service
+              .delegateTask(scope, {
+                role: "implementation",
+                isolation: "worktree",
+                handoffTaskIds: [unrelatedDepTaskId],
+                task: "Build on unrelated repo dependency.",
+                mode: "async",
+                clientRequestId: "stacked-dep-unrelated-conflict",
+              })
+              .pipe(Effect.flip);
+            assert.equal(unrelatedFailure.code, "invalid_request");
+            assert.lengthOf(yield* Ref.get(commandsRef), 0);
+            assert.lengthOf(yield* Ref.get(resolveCommitCallsRef), 0);
+
+            const missingFailure = yield* service
+              .delegateTask(scope, {
+                role: "implementation",
+                isolation: "worktree",
+                handoffTaskIds: [missingDepTaskId],
+                task: "Build on removed dependency worktree.",
+                mode: "async",
+                clientRequestId: "stacked-dep-missing",
+              })
+              .pipe(Effect.flip);
+            assert.equal(missingFailure.code, "invalid_request");
+            assert.include(missingFailure.message, "no longer survives");
+            assert.lengthOf(yield* Ref.get(commandsRef), 0);
+            assert.lengthOf(yield* Ref.get(resolveCommitCallsRef), 0);
+
+            const validResult = yield* service.delegateTask(scope, {
+              role: "implementation",
+              isolation: "worktree",
+              handoffTaskIds: [validDepTaskId],
+              task: "Build on valid linked dependency worktree.",
+              mode: "async",
+              clientRequestId: "stacked-dep-valid",
+            });
+            assert.equal(validResult.baseSha, validDepHeadSha);
+            const dispatched = yield* Ref.get(commandsRef);
+            assert.lengthOf(dispatched, 1);
+            assert.deepEqual(dispatched[0]?.workspaceStrategy, {
+              type: "worktree",
+              baseRef: validDepHeadSha,
+              branch: "ec/build-on-valid-linked-dependency-worktree",
+              startFromOrigin: false,
+            });
+            const resolveCalls = yield* Ref.get(resolveCommitCallsRef);
+            assert.isTrue(
+              resolveCalls.some((call) => call.cwd === validWt && call.revision === "HEAD"),
+            );
+          }).pipe(
+            Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "rejects fresh worktrees for resumed reviewers with explicit or inherited roles and isolation",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const workspaceRoot = yield* baseFs.makeTempDirectoryScoped({
+            prefix: "ec-resume-reviewer-ws-",
+          });
+          const removedWorktreePath = path.join(workspaceRoot, "removed-impl-wt");
+          const prunableWorktreePath = path.join(workspaceRoot, "prunable-impl-wt");
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-resume-reviewer-state-" }),
+            ),
+          );
+          const testProjectId = ProjectId.make("project:resume-reviewer");
+          const testParentThreadId = ThreadId.make("thread:resume-reviewer-parent");
+          const removedTaskId = NodeId.make("node:resume-reviewer-removed-1");
+          const prunableTaskId = NodeId.make("node:resume-reviewer-prunable-1");
+          const removedChildId = ThreadId.make("thread:resume-reviewer-removed-child");
+          const prunableChildId = ThreadId.make("thread:resume-reviewer-prunable-child");
+          const sharedTaskId = NodeId.make("node:resume-reviewer-shared");
+          const sharedChildId = ThreadId.make("thread:resume-reviewer-shared");
+          const originalBaseSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+          const resumeScope = makeResumeScope(testParentThreadId, "reviewer-removed");
+          const dispatches = yield* Ref.make(0);
+
+          const sessionReady = yield* Ref.make(true);
+
+          const makeShell = (threadId: ThreadId): OrchestrationV2ThreadShell => ({
+            ...liveThreadShell(threadId),
+            projectId: testProjectId,
+            worktreePath:
+              threadId === testParentThreadId || threadId === sharedChildId
+                ? workspaceRoot
+                : threadId === removedChildId
+                  ? removedWorktreePath
+                  : prunableWorktreePath,
+            branch: threadId === testParentThreadId ? "main" : "ec/removed-impl",
+            ...(threadId !== testParentThreadId
+              ? {
+                  lineage: {
+                    rootThreadId: testParentThreadId,
+                    parentThreadId: testParentThreadId,
+                    relationshipToParent: "subagent" as const,
+                  },
+                }
+              : {}),
+          });
+
+          const porcelainList = [
+            `worktree ${workspaceRoot}`,
+            `HEAD ${originalBaseSha}`,
+            "branch refs/heads/main",
+            "",
+            `worktree ${prunableWorktreePath}`,
+            `HEAD ${originalBaseSha}`,
+            "branch refs/heads/ec/removed-impl",
+            "prunable gitdir file points to non-existent location",
+            "",
+            "",
+          ].join("\0");
+
+          const dependencies = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            configLayer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              getThreadShell: (threadId) => Effect.succeed(makeShell(threadId)),
+              getThreadRecords: (threadId) =>
+                Effect.succeed(
+                  threadId === testParentThreadId
+                    ? ({
+                        ...idleThreadProjection(makeShell(testParentThreadId)),
+                        runs: [
+                          {
+                            id: RunId.make("run:resume-reviewer-parent"),
+                            ordinal: 1,
+                            status: "running",
+                            rootNodeId: NodeId.make("node:resume-reviewer-parent"),
+                            providerInstanceId: codexInstanceId,
+                            modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                          },
+                        ],
+                        subagents: [
+                          {
+                            id: removedTaskId,
+                            threadId: testParentThreadId,
+                            origin: "app_owned",
+                            childThreadId: removedChildId,
+                            providerInstanceId: codexInstanceId,
+                            driver: "codex",
+                            model: "gpt-5.4",
+                            prompt: "Failed isolated implementation",
+                            status: "failed",
+                            result: "Worktree removed",
+                            completedAt: DateTime.makeUnsafe(100),
+                          },
+                          {
+                            id: prunableTaskId,
+                            threadId: testParentThreadId,
+                            origin: "app_owned",
+                            childThreadId: prunableChildId,
+                            providerInstanceId: codexInstanceId,
+                            driver: "codex",
+                            model: "gpt-5.4",
+                            prompt: "Failed isolated implementation (prunable)",
+                            status: "failed",
+                            result: "Worktree directory deleted",
+                            completedAt: DateTime.makeUnsafe(110),
+                          },
+                          {
+                            id: sharedTaskId,
+                            threadId: testParentThreadId,
+                            origin: "app_owned",
+                            childThreadId: sharedChildId,
+                            providerInstanceId: codexInstanceId,
+                            driver: "codex",
+                            model: "gpt-5.4",
+                            prompt: "Inspect the target checkout.",
+                            status: "failed",
+                            result: "Review interrupted",
+                            completedAt: DateTime.makeUnsafe(120),
+                          },
+                        ],
+                      } as unknown as OrchestrationV2ThreadProjection)
+                    : ({
+                        ...idleThreadProjection(makeShell(threadId)),
+                        runs: [
+                          {
+                            id: RunId.make(`run:${threadId}`),
+                            ordinal: 1,
+                            status: "failed",
+                            delegatedTaskId:
+                              threadId === sharedChildId
+                                ? sharedTaskId
+                                : threadId === removedChildId
+                                  ? removedTaskId
+                                  : prunableTaskId,
+                            modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+                          },
+                        ],
+                      } as unknown as OrchestrationV2ThreadProjection),
+                ),
+              dispatch: () =>
+                Ref.update(dispatches, (count) => count + 1).pipe(
+                  Effect.as({ sequence: 1, storedEvents: [] } as never),
+                ),
+            }),
+            ServerSettings.layerTest({}),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([readyCodexProvider()]),
+              refreshInstance: () => Effect.succeed([readyCodexProvider()]),
+            }),
+            singleCodexAdapterLayer(() =>
+              Ref.get(sessionReady).pipe(
+                Effect.map((isSessionReady) => ({
+                  isSessionReady,
+                  effectiveContextWindowTokens: null,
+                  validatedAtRuntime: true,
+                  capabilities: CodexProviderCapabilitiesV2,
+                  degradationReasons: isSessionReady ? [] : ["session unavailable"],
+                })),
+              ),
+            ),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () =>
+                Effect.succeedSome({
+                  id: testProjectId,
+                  title: "Reviewer Omitted Isolation Project",
+                  workspaceRoot,
+                } as Project),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolveCommit: ({ cwd, revision }) =>
+                cwd === workspaceRoot && revision === originalBaseSha
+                  ? Effect.succeed({ commitSha: originalBaseSha })
+                  : Effect.fail(
+                      new GitCommandError({
+                        operation: "resolveCommit",
+                        command: `git rev-parse ${revision}`,
+                        cwd,
+                        detail: "worktree removed",
+                      }),
+                    ),
+              execute: ({ args }) =>
+                Effect.succeed({
+                  exitCode: 0,
+                  stdout: args[0] === "worktree" && args[1] === "list" ? porcelainList : "",
+                  stderr: "",
+                } as never),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const scratchpadScope = yield* teamScratchpadScope(testParentThreadId);
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              taskId: removedTaskId,
+              childThreadId: removedChildId,
+              registrationState: "bound",
+              ownerRole: "reviewer",
+              baseSha: originalBaseSha,
+              root: removedWorktreePath,
+            });
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              taskId: prunableTaskId,
+              childThreadId: prunableChildId,
+              registrationState: "bound",
+              baseSha: originalBaseSha,
+              root: prunableWorktreePath,
+            });
+
+            const reviewRoleFailure = yield* service
+              .delegateTask(resumeScope, {
+                role: "review",
+                resumeFromTaskId: removedTaskId,
+                task: "Review the failed implementation changes.",
+                mode: "async",
+                clientRequestId: "wt-reviewer-omitted-iso-1",
+              })
+              .pipe(Effect.flip);
+            assert.equal(yield* Ref.get(dispatches), 0);
+            assert.equal(reviewRoleFailure.code, "invalid_request");
+
+            const independentReviewerFailure = yield* service
+              .delegateTask(resumeScope, {
+                title: "Reviewer: Check failed implementation",
+                resumeFromTaskId: prunableTaskId,
+                task: "Review the failed implementation changes.",
+                mode: "async",
+                clientRequestId: "wt-reviewer-omitted-iso-2",
+              })
+              .pipe(Effect.flip);
+            assert.equal(yield* Ref.get(dispatches), 0);
+            assert.equal(independentReviewerFailure.code, "invalid_request");
+
+            yield* recordTeamDelegatedTaskContext(scratchpadScope, {
+              taskId: sharedTaskId,
+              childThreadId: sharedChildId,
+              registrationState: "bound",
+              ownerRole: "reviewer",
+              baseSha: originalBaseSha,
+              root: workspaceRoot,
+            });
+            yield* Ref.set(sessionReady, false);
+            const inheritedReviewer = yield* service
+              .delegateTask(resumeScope, {
+                resumeFromTaskId: sharedTaskId,
+                isolation: "worktree",
+                task: "Continue",
+                mode: "async",
+                clientRequestId: "wt-inherited-reviewer",
+              })
+              .pipe(Effect.flip);
+            assert.equal(yield* Ref.get(dispatches), 0);
+            assert.equal(inheritedReviewer.code, "invalid_request");
+            assert.include(inheritedReviewer.message, "Independent Reviewer");
+
+            const missingWorktree = yield* service
+              .delegateTask(resumeScope, {
+                resumeFromTaskId: removedTaskId,
+                task: "Continue",
+                mode: "async",
+                clientRequestId: "wt-inherited-reviewer-missing",
+              })
+              .pipe(Effect.flip);
+            assert.equal(yield* Ref.get(dispatches), 0);
+            assert.equal(missingWorktree.code, "invalid_request");
+            assert.include(missingWorktree.message, "Independent Reviewer");
+          }).pipe(
+            Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
           );
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
@@ -23790,7 +26070,6 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             const reviewerRequest = {
               role: "review",
               teammateId: "reviewer",
-              isolation: "worktree",
               task: "Second independent task.",
               mode: "async",
               clientRequestId: "disconnect-retry-new-key",
@@ -23817,7 +26096,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             assert.equal(item?.type === "subagent" && item.prompt, reviewerRequest.task);
             assert.equal(item?.title, reviewerRequest.task);
             const child = yield* orchestrator.getThreadProjection(distinct.childThreadId!);
-            assert.isDefined(child.runs[0]?.workspacePreparation);
+            assert.isUndefined(child.runs[0]?.workspacePreparation);
             const opening = child.messages.filter((message) => message.role === "user");
             assert.lengthOf(opening, 1);
             assert.lengthOf(opening[0]!.text.split(childBrief), 2);
@@ -23878,6 +26157,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             assert.equal(legacy?.prompt, legacyTask);
             assert.isUndefined(legacy?.assignedRole);
             const legacyChild = yield* orchestrator.getThreadProjection(legacy!.childThreadId!);
+            assert.isDefined(legacyChild.runs[0]?.workspacePreparation);
             assert.equal(legacyChild.messages[0]?.text, legacyTask);
           }).pipe(Effect.provide(layerTest));
         }),

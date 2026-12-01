@@ -490,6 +490,11 @@ const EC_MCP_TOOLS: Readonly<Record<string, EcMcpToolDefinition>> = {
   ec_lesson_read: tool(["Read", "Reading", "Read", "workspace lessons"], "read"),
   ec_lesson_search: tool(["Search", "Searching", "Searched", "workspace lessons"], "search"),
   ec_lesson_add: tool(["Record", "Recording", "Recorded", "a workspace lesson"], "edit"),
+  ec_lesson_revise: tool(["Revise", "Revising", "Revised", "a workspace lesson"], "edit"),
+  ec_lesson_record_observation: tool(
+    ["Record", "Recording", "Recorded", "a lesson observation"],
+    "edit",
+  ),
   ec_build_hint: tool(["Check", "Checking", "Checked", "workspace build hints"], "other"),
   ec_verify_diff: tool(["Verify", "Verifying", "Verified", "the diff"], "other"),
   ec_candidate_evidence: tool(["Read", "Reading", "Read", "candidate evidence"], "other"),
@@ -567,6 +572,10 @@ const EC_MCP_TOOLS: Readonly<Record<string, EcMcpToolDefinition>> = {
   ec_theme_read: tool(["Read", "Reading", "Read", "themes"], "theme-read"),
   ec_theme_set: tool(["Set", "Setting", "Set", "the theme"], "theme-set"),
   ec_thread_launch: tool(["Launch", "Launching", "Launched", "a project thread"], "thread-create"),
+  ec_thread_launch_lookup: tool(
+    ["Look up", "Looking up", "Looked up", "a project thread"],
+    "thread-read",
+  ),
   ec_project_list: tool(["List", "Listing", "Listed", "projects"], "project-list"),
   ec_project_read: tool(["Read", "Reading", "Read", "a project"], "project-read"),
   ec_project_create: tool(["Register", "Registering", "Registered", "a project"], "project-create"),

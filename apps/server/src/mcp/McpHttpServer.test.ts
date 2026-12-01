@@ -2407,7 +2407,10 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         "ec_verify_diff",
         "ec_candidate_evidence",
       ].sort();
-      const directDeferred = [...orchestratorCore, "tool_search"].sort();
+      const directDeferred = [
+        ...orchestratorCore.filter((name) => name !== "ec_candidate_evidence"),
+        "tool_search",
+      ].sort();
       const plannerCore = [
         "delegate_task",
         "ec_build_hint",
@@ -2429,14 +2432,14 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         "tool_search",
       ].sort();
       const coderCore = [
-        ...inspectorTools,
+        ...inspectorTools.filter((name) => name !== "ec_ws_map" && name !== "ec_ws_recent"),
         "ec_build_hint",
         "ec_diff",
         "ec_verify",
         "ec_verify_diff",
       ].sort();
       const coderDeferred = [
-        ...coderCore.filter((name) => name !== "ec_ws_recent"),
+        ...coderCore.filter((name) => name !== "ec_build_hint"),
         "tool_search",
       ].sort();
       const fullEager = [
@@ -3468,6 +3471,10 @@ const checkLessonRootSpelling = (
         },
         exists: (value) => fs.exists(guarded(value)),
         readLink: (value) => fs.readLink(guarded(value)),
+        stat: (value) => fs.stat(guarded(value)),
+        lstat: (value) => fs.lstat(guarded(value)),
+        readDirectory: (value, options) => fs.readDirectory(guarded(value), options),
+        open: (value, options) => fs.open(guarded(value), options),
         makeDirectory: (value, options) => fs.makeDirectory(guarded(value), options),
         makeTempFileScoped: (options) =>
           fs.makeTempFileScoped(
@@ -3477,6 +3484,16 @@ const checkLessonRootSpelling = (
           ),
         rename: (from, to) => fs.rename(guarded(from), guarded(to)),
         remove: (value, options) => fs.remove(guarded(value), options),
+        writeFile: (value, data, options) => fs.writeFile(guarded(value), data, options),
+        writeFileString: (value, data, options) =>
+          fs.writeFileString(guarded(value), data, options),
+        readFile: (value) => {
+          if (value.endsWith("lessons.md")) lessonReads++;
+          const lesson = virtualSeeds.get(value);
+          return lesson === undefined
+            ? fs.readFile(guarded(value))
+            : Effect.succeed(new TextEncoder().encode(`## 2026-11-10\n\n- [seed] ${lesson}\n`));
+        },
         readFileString: (value, encoding) => {
           if (value.endsWith("lessons.md")) lessonReads++;
           const lesson = virtualSeeds.get(value);
