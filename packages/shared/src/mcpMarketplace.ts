@@ -41,22 +41,6 @@ export interface OpenCodeMarketplaceMcpServer {
 /** Curated stdio servers. Egress Code did not inherit a marketplace from upstream. */
 export const MCP_MARKETPLACE_SERVERS: readonly McpMarketplaceServer[] = [
   {
-    id: "filesystem",
-    name: "Filesystem",
-    description: "Read and write files in the thread folder.",
-    command: "npx",
-    args: ["-y", "@modelcontextprotocol/server-filesystem"],
-    runtime: "npx",
-  },
-  {
-    id: "memory",
-    name: "Memory",
-    description: "A knowledge graph the agent can keep across turns.",
-    command: "npx",
-    args: ["-y", "@modelcontextprotocol/server-memory"],
-    runtime: "npx",
-  },
-  {
     id: "postgres",
     name: "Postgres",
     description:
@@ -88,13 +72,12 @@ const MCP_MARKETPLACE_SERVER_BY_ID = new Map<string, McpMarketplaceServer>(
   MCP_MARKETPLACE_SERVERS.map((server) => [server.id, server]),
 );
 
-export const CORE_DEV_MCP_MARKETPLACE_IDS: readonly McpMarketplaceServerId[] = ["filesystem"];
+export const CORE_DEV_MCP_MARKETPLACE_IDS: readonly McpMarketplaceServerId[] = [];
 
 export const HEAVY_SPECIALIZED_MCP_MARKETPLACE_IDS: readonly McpMarketplaceServerId[] = [
   "playwright",
   "postgres",
   "deepwiki",
-  "memory",
 ];
 
 export interface McpMarketplaceScopeInput {
@@ -278,8 +261,8 @@ function buildSpawnEnv(
 
 /**
  * Stdio servers a turn should start. Unknown ids are ignored. When `npxAvailable` is false,
- * npx-backed entries are skipped while embedded entries remain available. Also skips `filesystem`
- * without a directory and `postgres` without a credential from settings or environment.
+ * npx-backed entries are skipped while embedded entries remain available. Postgres requires a
+ * credential from settings or environment.
  */
 export function marketplaceStdioServers(
   input: {
@@ -294,23 +277,12 @@ export function marketplaceStdioServers(
   // Pure/browser-safe default; Effect callers inject `yield* HostProcess.Platform`.
   const platform: NodeJS.Platform = input.platform ?? "linux";
   const env: MarketplaceEnv = input.env ?? {};
-  const directory = input.cwd?.trim() ?? "";
   const servers: MarketplaceStdioServer[] = [];
   for (const id of scopeEnabledMcpMarketplaceIds(input.enabledIds, input)) {
     const server = MCP_MARKETPLACE_SERVER_BY_ID.get(id);
     if (server === undefined) continue;
     if (server.runtime === "npx" && input.npxAvailable === false) continue;
     const command = resolveMarketplaceCommand(server.command, platform);
-    if (id === "filesystem") {
-      if (directory.length === 0) continue;
-      servers.push({
-        id,
-        command,
-        args: [...server.args, directory],
-        runtime: server.runtime,
-      });
-      continue;
-    }
     if (id === "postgres") {
       const url = resolvePostgresUrl(env, platform, input.credentials);
       if (url === undefined) continue;

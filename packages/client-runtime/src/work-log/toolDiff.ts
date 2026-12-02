@@ -15,7 +15,8 @@ interface ToolIdentity {
 
 const GENERIC_NAME = /^(?:tool|running tool|tool call|terminal)$/i;
 const DIFF_LABEL = /^(?:diff|diffing|diffed) the workspace$/i;
-const REPLACE_LABEL = /^(?:edit|editing|edited) workspace files$/i;
+const REPLACE_LABEL =
+  /^(?:edit|editing|edited|stopped editing|declined to edit|failed to edit) workspace files$/i;
 
 function isNamedTool(name: string | null | undefined): name is string {
   return !!name?.trim() && !GENERIC_NAME.test(name.trim());
@@ -41,7 +42,12 @@ export function isEcWsReplaceToolCall(input: ToolIdentity): boolean {
 type ToolWorkEntry = Pick<
   WorkLogPresentationEntry,
   "label" | "toolTitle" | "toolData" | "structuredPayload" | "detail"
->;
+> & { readonly itemType?: WorkLogPresentationEntry["itemType"] };
+
+export function isEcWsReplaceWorkEntry(entry: ToolWorkEntry): boolean {
+  if (entry.itemType !== undefined && entry.itemType !== "dynamic_tool") return false;
+  return matchesEcWorkEntry(entry, "ec_ws_replace", REPLACE_LABEL);
+}
 
 export function isEcDiffWorkEntry(entry: ToolWorkEntry): boolean {
   return matchesEcWorkEntry(entry, "ec_diff", DIFF_LABEL);

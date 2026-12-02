@@ -56,8 +56,6 @@ interface PendingToggleState {
 const ICON_SIZE = Platform.OS === "android" ? 20 : 18;
 
 const SERVER_SYMBOLS: Readonly<Record<McpMarketplaceServerId, AppSymbolName>> = {
-  filesystem: "folder",
-  memory: "brain",
   postgres: "internaldrive",
   playwright: "play",
   deepwiki: "globe",

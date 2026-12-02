@@ -905,15 +905,15 @@ describe("ClaudeAdapterV2 native protocol logging", () => {
       },
       readOnlySandbox: false,
       extraMcpServers: {
-        memory: {
+        playwright: {
           type: "stdio",
           command: "npx",
-          args: ["-y", "@modelcontextprotocol/server-memory"],
+          args: ["-y", "@playwright/mcp@0.0.86"],
         },
       },
     });
     assert.equal(overrides.mcpServers?.eccode?.type, "http");
-    assert.include(JSON.stringify(overrides.mcpServers), "server-memory");
+    assert.include(JSON.stringify(overrides.mcpServers), "@playwright/mcp");
   });
 
   it("logs --settings key names without their values", () => {
@@ -25495,7 +25495,7 @@ describe("ClaudeAdapterV2 adaptive instructions and marketplace MCP scoping", ()
         browserToolsAvailable: true,
         subagent: true,
         delegatedRole: "coder",
-        allowedMarketplaceIds: ["filesystem", "memory"],
+        allowedMarketplaceIds: ["postgres", "deepwiki"],
       });
 
       const sdkMessages = yield* Queue.unbounded<SDKMessage>();
@@ -25588,7 +25588,7 @@ describe("ClaudeAdapterV2 adaptive instructions and marketplace MCP scoping", ()
       assert.equal(seenMarketplaceInputs[0]?.threadId, threadId);
       assert.isTrue(seenMarketplaceInputs[0]?.subagent);
       assert.equal(seenMarketplaceInputs[0]?.role, "coder");
-      assert.deepEqual(seenMarketplaceInputs[0]?.allowedMarketplaceIds, ["filesystem", "memory"]);
+      assert.deepEqual(seenMarketplaceInputs[0]?.allowedMarketplaceIds, ["postgres", "deepwiki"]);
 
       const promptAppend =
         typeof seenOptions[0]?.systemPrompt === "object" && "append" in seenOptions[0].systemPrompt

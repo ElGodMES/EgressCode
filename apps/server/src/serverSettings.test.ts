@@ -3162,20 +3162,21 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
             "unknown-id",
             "github",
             "filesystem",
+            "memory",
             "postgres",
-            "filesystem",
+            "postgres",
             "bogus",
           ];
 
-          yield* fileSystem.writeFileString(
-            config.settingsPath,
-            JSON.stringify({ enabledMcpMarketplaceIds }),
-          );
+          const raw = JSON.stringify({ enabledMcpMarketplaceIds });
+          yield* fileSystem.writeFileString(config.settingsPath, raw);
           const loaded = yield* serverSettings.getSettings;
-          assert.deepEqual(loaded.enabledMcpMarketplaceIds, ["filesystem", "postgres"]);
+          assert.deepEqual(loaded.enabledMcpMarketplaceIds, ["postgres"]);
+          assert.equal(yield* fileSystem.readFileString(config.settingsPath), raw);
 
           const updated = yield* serverSettings.updateSettings({ enabledMcpMarketplaceIds });
-          assert.deepEqual(updated.enabledMcpMarketplaceIds, ["filesystem", "postgres"]);
+          assert.deepEqual(updated.enabledMcpMarketplaceIds, ["postgres"]);
+          assert.equal(yield* fileSystem.readFileString(config.settingsPath), raw);
         }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
     );
 

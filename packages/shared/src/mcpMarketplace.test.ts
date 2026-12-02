@@ -29,44 +29,54 @@ import { applyServerSettingsPatch } from "./serverSettings.ts";
 const decodeServerSettings = Schema.decodeSync(ServerSettings);
 
 describe("marketplaceStdioServers", () => {
-  it("starts filesystem in the thread directory and memory as cataloged", () => {
+  it("starts active servers as cataloged and ignores retired IDs", () => {
     const servers = marketplaceStdioServers({
-      enabledIds: ["filesystem", "memory", "filesystem", "missing"],
-      cwd: "C:/work",
+      enabledIds: [
+        "filesystem",
+        "playwright",
+        "memory",
+        "deepwiki",
+        "ponytail",
+        "superpowers",
+        "playwright",
+        "missing",
+      ],
+      cwd: "/workspace",
       platform: "linux",
     });
-    expect(servers.map((server) => server.id)).toEqual(["filesystem", "memory"]);
-    expect(servers[0]?.args).toEqual(["-y", "@modelcontextprotocol/server-filesystem", "C:/work"]);
-    expect(claudeMarketplaceMcpServers(servers).filesystem).toMatchObject({
+    expect(servers.map((server) => server.id)).toEqual(["playwright", "deepwiki"]);
+    expect(servers[0]?.args).toEqual(["-y", "@playwright/mcp@0.0.86"]);
+    expect(claudeMarketplaceMcpServers(servers).playwright).toMatchObject({
       type: "stdio",
       command: "npx",
     });
-    expect(cursorMarketplaceMcpServers(servers).memory?.command).toBe("npx");
-    expect(codexMarketplaceConfig(servers)["mcp_servers.memory"]?.args).toEqual([
+    expect(cursorMarketplaceMcpServers(servers).deepwiki?.command).toBe("npx");
+    expect(codexMarketplaceConfig(servers)["mcp_servers.deepwiki"]?.args).toEqual([
       "-y",
-      "@modelcontextprotocol/server-memory",
+      "mcp-remote@0.17.2",
+      "https://mcp.deepwiki.com/mcp",
     ]);
     expect(acpMarketplaceMcpServers(servers)[1]).toEqual({
       type: "stdio",
-      name: "memory",
+      name: "deepwiki",
       command: "npx",
-      args: ["-y", "@modelcontextprotocol/server-memory"],
+      args: ["-y", "mcp-remote@0.17.2", "https://mcp.deepwiki.com/mcp"],
       env: [],
     });
     expect(openCodeMarketplaceMcpServers(servers)).toEqual([
       {
-        name: "filesystem",
+        name: "playwright",
         config: {
           type: "local",
-          command: ["npx", "-y", "@modelcontextprotocol/server-filesystem", "C:/work"],
+          command: ["npx", "-y", "@playwright/mcp@0.0.86"],
           enabled: true,
         },
       },
       {
-        name: "memory",
+        name: "deepwiki",
         config: {
           type: "local",
-          command: ["npx", "-y", "@modelcontextprotocol/server-memory"],
+          command: ["npx", "-y", "mcp-remote@0.17.2", "https://mcp.deepwiki.com/mcp"],
           enabled: true,
         },
       },
@@ -75,14 +85,14 @@ describe("marketplaceStdioServers", () => {
 
   it("emits npx.cmd on win32 and npx on POSIX across all provider helpers", () => {
     const winServers = marketplaceStdioServers({
-      enabledIds: ["memory", "postgres"],
+      enabledIds: ["deepwiki", "postgres"],
       cwd: null,
       platform: "win32",
       credentials: { postgresDatabaseUrl: "postgres://win/db" },
       env: { Path: "C:\\Program Files\\nodejs" },
     });
     expect(winServers.map((server) => server.command)).toEqual(["npx.cmd", "npx.cmd"]);
-    expect(claudeMarketplaceMcpServers(winServers).memory?.command).toBe("npx.cmd");
+    expect(claudeMarketplaceMcpServers(winServers).deepwiki?.command).toBe("npx.cmd");
     expect(cursorMarketplaceMcpServers(winServers).postgres?.command).toBe("npx.cmd");
     expect(codexMarketplaceConfig(winServers)["mcp_servers.postgres"]?.command).toBe("npx.cmd");
     expect(acpMarketplaceMcpServers(winServers)[0]?.command).toBe("npx.cmd");
@@ -101,7 +111,7 @@ describe("marketplaceStdioServers", () => {
     });
 
     const darwinServers = marketplaceStdioServers({
-      enabledIds: ["memory"],
+      enabledIds: ["deepwiki"],
       cwd: null,
       platform: "darwin",
     });
@@ -110,7 +120,7 @@ describe("marketplaceStdioServers", () => {
 
   it("returns no npx-backed servers and empty provider configs when npxAvailable is false", () => {
     const servers = marketplaceStdioServers({
-      enabledIds: ["filesystem", "memory", "postgres"],
+      enabledIds: ["playwright", "deepwiki", "postgres"],
       cwd: "/repo",
       platform: "linux",
       npxAvailable: false,
@@ -128,7 +138,7 @@ describe("marketplaceStdioServers", () => {
 
   it("skips retired marketplace IDs and requires npx for the remaining servers", () => {
     const input = {
-      enabledIds: ["ponytail", "superpowers", "playwright", "deepwiki"],
+      enabledIds: ["ponytail", "playwright", "superpowers", "deepwiki"],
       cwd: null,
       platform: "linux",
     } as const;
@@ -140,35 +150,18 @@ describe("marketplaceStdioServers", () => {
     ]);
   });
 
-  it("keeps embedded servers in provider config when npx is unavailable", () => {
-    const embeddedServer = {
-      id: "filesystem",
-      command: "ec",
-      args: ["embedded-server"],
-      runtime: "embedded",
-    } as const;
-
-    expect(claudeMarketplaceMcpServers([embeddedServer], { npxAvailable: false })).toEqual({
-      filesystem: { type: "stdio", command: "ec", args: ["embedded-server"] },
-    });
-  });
-
-  it("skips filesystem without cwd and strictly gates postgres without credentials", () => {
+  it("gates postgres without credentials without affecting other servers", () => {
     expect(
       marketplaceStdioServers({
-        enabledIds: ["filesystem", "postgres", "memory"],
-        cwd: "   ",
+        enabledIds: ["postgres", "deepwiki"],
+        cwd: null,
         platform: "linux",
         env: {},
         credentials: {
           postgresDatabaseUrl: "",
         },
       }).map((server) => server.id),
-    ).toEqual(["memory"]);
-
-    expect(
-      marketplaceStdioServers({ enabledIds: ["filesystem"], cwd: null, platform: "linux" }),
-    ).toEqual([]);
+    ).toEqual(["deepwiki"]);
   });
 
   it("uses @bytebase/dbhub with --readonly and passes DSN/DATABASE_URL via env rather than args", () => {
@@ -192,8 +185,6 @@ describe("marketplaceStdioServers", () => {
     });
     expect(servers[0]?.args.join(" ")).not.toContain(url);
     expect(MCP_MARKETPLACE_SERVERS.map((server) => server.id)).toEqual([
-      "filesystem",
-      "memory",
       "postgres",
       "playwright",
       "deepwiki",
@@ -333,7 +324,7 @@ describe("marketplaceStdioServers", () => {
       | { readonly type: "stdio"; readonly name: string; readonly command: string }
       | { readonly type: "http"; readonly name: string };
     const bridge: AcpServer = { name: "eccode", command: "node" };
-    const marketplace: AcpServer = { type: "stdio", name: "memory", command: "npx" };
+    const marketplace: AcpServer = { type: "stdio", name: "deepwiki", command: "npx" };
     const stdioServers: readonly AcpServer[] = [bridge, marketplace];
     expect(
       acpSessionServersWithMarketplace({
@@ -352,38 +343,18 @@ describe("marketplaceStdioServers", () => {
   });
 
   it("normalizes and toggles enabled MCP marketplace IDs", () => {
+    const retired = ["filesystem", "memory", "ponytail", "superpowers"];
     expect(normalizeEnabledMcpMarketplaceIds(undefined)).toEqual([]);
-    expect(
-      normalizeEnabledMcpMarketplaceIds([
-        "github",
-        "ponytail",
-        "superpowers",
-        "filesystem",
-        "memory",
-      ]),
-    ).toEqual(["filesystem", "memory"]);
-    expect(
-      normalizeEnabledMcpMarketplaceIds([
-        "postgres",
-        "unknown",
-        "memory",
-        "postgres",
-        "github",
-        "filesystem",
-        "memory",
-      ]),
-    ).toEqual(["postgres", "memory", "filesystem"]);
-    expect(toggleMcpMarketplaceServer(["memory"], "filesystem", true)).toEqual([
-      "memory",
-      "filesystem",
+    expect(normalizeEnabledMcpMarketplaceIds([...retired, "github"])).toEqual([]);
+    expect(normalizeEnabledMcpMarketplaceIds(["postgres", ...retired, "postgres"])).toEqual([
+      "postgres",
     ]);
-    expect(toggleMcpMarketplaceServer([], "not-a-server", true)).toEqual([]);
-    for (const id of ["github", "ponytail", "superpowers"]) {
-      expect(toggleMcpMarketplaceServer([], id, true)).toEqual([]);
+    for (const id of [...retired, "github", "not-a-server"]) {
+      expect(toggleMcpMarketplaceServer([...retired, "postgres"], id, true)).toEqual(["postgres"]);
     }
-    expect(toggleMcpMarketplaceServer(["memory", "filesystem"], "memory", false)).toEqual([
-      "filesystem",
-    ]);
+    expect(
+      toggleMcpMarketplaceServer([...retired, "postgres", "deepwiki"], "deepwiki", false),
+    ).toEqual(["postgres"]);
   });
 });
 
@@ -404,7 +375,7 @@ describe("McpMarketplaceCredentials schema & ServerSettingsPatch merge", () => {
 
   it("partially merges mcpMarketplaceCredentials while preserving empty-string clears", () => {
     const base = decodeServerSettings({
-      enabledMcpMarketplaceIds: ["filesystem", "postgres"],
+      enabledMcpMarketplaceIds: ["deepwiki", "postgres"],
       mcpMarketplaceCredentials: {
         postgresDatabaseUrl: "postgres://initial/db",
       },
@@ -457,10 +428,10 @@ describe("scopeEnabledMcpMarketplaceIds", () => {
       allIds.filter((id) => id !== "playwright"),
     );
     expect(
-      scopeEnabledMcpMarketplaceIds(allIds, {
-        allowedMarketplaceIds: ["filesystem", "postgres"],
+      scopeEnabledMcpMarketplaceIds(["filesystem", "memory", ...allIds], {
+        allowedMarketplaceIds: ["filesystem", "memory", "postgres"],
       }),
-    ).toEqual(["filesystem", "postgres"]);
+    ).toEqual(["postgres"]);
   });
 
   it("restricts delegated dev, review, planning, and generic subagent roles to core dev servers", () => {
@@ -498,30 +469,23 @@ describe("scopeEnabledMcpMarketplaceIds", () => {
   });
 
   it("allows playwright for designer/design unless browserToolsAvailable is false and deepwiki for researcher", () => {
-    expect(scopeEnabledMcpMarketplaceIds(allIds, { role: "designer" })).toEqual([
-      "filesystem",
-      "playwright",
-    ]);
+    expect(scopeEnabledMcpMarketplaceIds(allIds, { role: "designer" })).toEqual(["playwright"]);
     expect(
       scopeEnabledMcpMarketplaceIds(allIds, { role: "design", browserToolsAvailable: true }),
-    ).toEqual(["filesystem", "playwright"]);
+    ).toEqual(["playwright"]);
     expect(
       scopeEnabledMcpMarketplaceIds(allIds, { role: "designer", browserToolsAvailable: false }),
     ).toEqual(CORE_DEV_MCP_MARKETPLACE_IDS);
-    expect(scopeEnabledMcpMarketplaceIds(allIds, { role: "researcher" })).toEqual([
-      "filesystem",
-      "deepwiki",
-    ]);
-    expect(scopeEnabledMcpMarketplaceIds(allIds, { role: "research" })).toEqual([
-      "filesystem",
-      "deepwiki",
-    ]);
+    expect(scopeEnabledMcpMarketplaceIds(allIds, { role: "researcher" })).toEqual(["deepwiki"]);
+    expect(scopeEnabledMcpMarketplaceIds(allIds, { role: "research" })).toEqual(["deepwiki"]);
   });
 
   it("ignores retired marketplace IDs when applying role scope", () => {
     expect(
-      scopeEnabledMcpMarketplaceIds(["filesystem", "ponytail", "superpowers"], { role: "coder" }),
-    ).toEqual(["filesystem"]);
+      scopeEnabledMcpMarketplaceIds(["filesystem", "memory", "ponytail", "superpowers"], {
+        role: "coder",
+      }),
+    ).toEqual([]);
   });
 
   it("allows explicit allowedMarketplaceIds to attach heavy servers on demand for delegated roles", () => {
@@ -529,16 +493,16 @@ describe("scopeEnabledMcpMarketplaceIds", () => {
       scopeEnabledMcpMarketplaceIds(allIds, {
         subagent: true,
         role: "coder",
-        allowedMarketplaceIds: ["filesystem", "postgres"],
+        allowedMarketplaceIds: ["deepwiki", "postgres"],
       }),
-    ).toEqual(["filesystem", "postgres"]);
+    ).toEqual(["postgres", "deepwiki"]);
     expect(
-      scopeEnabledMcpMarketplaceIds(["filesystem", "memory"], {
+      scopeEnabledMcpMarketplaceIds(["deepwiki", "ponytail"], {
         subagent: true,
         role: "coder",
-        allowedMarketplaceIds: ["filesystem", "postgres"],
+        allowedMarketplaceIds: ["deepwiki", "postgres"],
       }),
-    ).toEqual(["filesystem"]);
+    ).toEqual(["deepwiki"]);
     expect(
       scopeEnabledMcpMarketplaceIds(allIds, {
         subagent: true,
@@ -564,8 +528,8 @@ describe("scopeEnabledMcpMarketplaceIds", () => {
       env: { DATABASE_URL: "postgres://ro:pw@localhost/app" },
       subagent: true,
       role: "coder",
-      allowedMarketplaceIds: ["filesystem", "postgres"],
+      allowedMarketplaceIds: ["deepwiki", "postgres"],
     });
-    expect(servers.map((server) => server.id)).toEqual(["filesystem", "postgres"]);
+    expect(servers.map((server) => server.id)).toEqual(["postgres", "deepwiki"]);
   });
 });

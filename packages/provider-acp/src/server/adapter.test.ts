@@ -256,7 +256,7 @@ describe("AcpAdapterV2 marketplace MCP context", () => {
           browserToolsAvailable: true,
           subagent: true,
           delegatedRole: "coder",
-          allowedMarketplaceIds: ["filesystem", "memory"],
+          allowedMarketplaceIds: ["postgres", "deepwiki"],
         });
 
         const adapter = yield* makeAcpAdapterV2({
@@ -294,7 +294,7 @@ describe("AcpAdapterV2 marketplace MCP context", () => {
         assert.equal(scopedInput?.threadId, threadId);
         assert.isTrue(scopedInput?.subagent);
         assert.equal(scopedInput?.role, "coder");
-        assert.deepEqual(scopedInput?.allowedMarketplaceIds, ["filesystem", "memory"]);
+        assert.deepEqual(scopedInput?.allowedMarketplaceIds, ["postgres", "deepwiki"]);
 
         const now = yield* DateTime.now;
         const appThread = {

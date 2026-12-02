@@ -35,6 +35,72 @@ import {
 import { threadShellFromProjection } from "./ProjectionStore.ts";
 import { MAX_TOOL_OUTPUT_IMAGES, toolOutputImages } from "@egresscode/shared/toolOutput";
 
+it("keeps workspace edit totals when projecting an omitted diff more than once", () => {
+  const projected = projectTurnItemForWire({
+    ...base,
+    toolName: "ec_ws_replace",
+    output: [
+      {
+        type: "text",
+        text: "OK src/file.ts (1 replacement, L1-1, +2 -1)\n" + "+ line\n".repeat(3000),
+      },
+    ],
+  });
+  expect(projected).toMatchObject({
+    outputOmitted: true,
+    output: { ecWsReplace: { path: "src/file.ts", additions: 2, deletions: 1 } },
+  });
+  expect(projectTurnItemForWire(projected)).toEqual(projected);
+});
+
+it.each([false, true])(
+  "keeps workspace roots after truncating large inputs (wrapped: %s)",
+  (wrapped) => {
+    const projected = ["/repo-a", "/repo-b"].map((root) => {
+      const args = { root, path: "src/a.ts", old: "x".repeat(40_000), new: "y".repeat(40_000) };
+      return projectTurnItemForWire({
+        ...base,
+        toolName: wrapped ? "McpTool" : "ec_ws_replace",
+        input: wrapped
+          ? { ServerName: "eccode", ToolName: "ec_ws_replace", Arguments: args }
+          : args,
+        output: [{ type: "text", text: "OK src/a.ts (1 replacement, L1-1, +2 -1)" }],
+      });
+    });
+    for (const [index, root] of ["/repo-a", "/repo-b"].entries()) {
+      const item = projected[index]!;
+      expect(item).toMatchObject({
+        input: { summary: expect.any(String), truncated: true },
+        outputOmitted: true,
+        output: { ecWsReplace: { path: "src/a.ts", root, additions: 2, deletions: 1 } },
+      });
+      expect(projectTurnItemForWire(item)).toEqual(item);
+    }
+  },
+);
+
+it("preserves the root from an arguments-only workspace edit wrapper", () => {
+  const projected = projectTurnItemForWire({
+    ...base,
+    toolName: "ec_ws_replace",
+    input: {
+      arguments: {
+        root: "/repo-a",
+        path: "src/a.ts",
+        old: "a".repeat(20_000),
+        new: "b".repeat(20_000),
+      },
+    },
+    output: [{ type: "text", text: "OK src/a.ts (1 replacement, L1-1, +2 -1)" }],
+  });
+
+  expect(projected).toMatchObject({
+    input: { summary: expect.any(String), truncated: true },
+    output: { ecWsReplace: { root: "/repo-a" } },
+  });
+  expect(projectTurnItemForWire(projected)).toEqual(projected);
+});
+
 const decodeTurnItem = Schema.decodeUnknownSync(OrchestrationV2TurnItem);
 const encodeTurnItemJson = Schema.encodeSync(OrchestrationV2TurnItemJson);
 const decodeTurnItemJson = Schema.decodeUnknownSync(OrchestrationV2TurnItemJson);

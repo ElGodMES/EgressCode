@@ -9,8 +9,6 @@ the device in front of you when you use a remote environment.
 
 ## Available servers
 
-- **Filesystem** reads and writes files in the thread folder.
-- **Memory** keeps a knowledge graph across turns.
 - **Postgres** gives read-only query access through `@bytebase/dbhub`. Set a connection string in
   its settings page or provide `DATABASE_URL` on the server machine.
 - **Playwright** provides browser automation through `@playwright/mcp`.

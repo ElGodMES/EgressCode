@@ -5433,9 +5433,9 @@ it.effect(
                 seenMarketplaceInputs.push(input);
                 return Effect.succeed([
                   {
-                    id: "filesystem",
+                    id: "playwright",
                     command: "npx",
-                    args: ["-y", "@modelcontextprotocol/server-filesystem", input.cwd ?? "/"],
+                    args: ["-y", "@playwright/mcp@0.0.86"],
                     runtime: "npx" as const,
                   },
                   {
@@ -5472,15 +5472,10 @@ it.effect(
       ]);
       assert.deepEqual(managed.added, [
         {
-          name: "filesystem",
+          name: "playwright",
           config: {
             type: "local",
-            command: [
-              "npx",
-              "-y",
-              "@modelcontextprotocol/server-filesystem",
-              "/workspace/opencode",
-            ],
+            command: ["npx", "-y", "@playwright/mcp@0.0.86"],
             enabled: true,
           },
         },
@@ -5535,7 +5530,7 @@ it.effect(
               status: async () => ({ data: {} }),
               add: async (input: { readonly name: string; readonly config: unknown }) => {
                 attempted.push(input.name);
-                if (input.name === "filesystem") {
+                if (input.name === "playwright") {
                   throw new Error("name collision with user MCP config");
                 }
                 succeeded.push(input.name);
@@ -5554,12 +5549,12 @@ it.effect(
           resolveAttachmentPath: () => null,
         } as unknown as ProviderHost.ProviderHost["Service"]),
         Effect.provideService(MarketplaceMcp.MarketplaceMcp, {
-          servers: (input) =>
+          servers: () =>
             Effect.succeed([
               {
-                id: "filesystem",
+                id: "playwright",
                 command: "npx",
-                args: ["-y", "@modelcontextprotocol/server-filesystem", input.cwd ?? "/"],
+                args: ["-y", "@playwright/mcp@0.0.86"],
                 runtime: "npx" as const,
               },
               {
@@ -5581,7 +5576,7 @@ it.effect(
       });
 
       assert.equal(session.providerSession.status, "ready");
-      assert.deepEqual(attempted, ["filesystem", "postgres"]);
+      assert.deepEqual(attempted, ["playwright", "postgres"]);
       assert.deepEqual(succeeded, ["postgres"]);
     }).pipe(
       Effect.scoped,
@@ -5609,7 +5604,7 @@ it.effect(
         capabilities: new Set(["device"]),
         subagent: true,
         delegatedRole: "coder",
-        allowedMarketplaceIds: ["filesystem", "postgres"],
+        allowedMarketplaceIds: ["playwright", "postgres"],
       });
 
       const adapter = yield* makeOpenCodeAdapterV2({
@@ -5670,7 +5665,7 @@ it.effect(
           threadId,
           role: "coder",
           subagent: true,
-          allowedMarketplaceIds: ["filesystem", "postgres"],
+          allowedMarketplaceIds: ["playwright", "postgres"],
           browserToolsAvailable: false,
           deviceToolsAvailable: true,
         },

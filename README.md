@@ -176,14 +176,14 @@ Manage every local and remote harness from one place without token markups:
 
 Keep tools, secrets, checkpoints, and pull requests tightly integrated:
 
-- **Built-in MCP servers marketplace:** One-click toggles for **Filesystem**, **Memory**, **Postgres**, **Playwright**, and **DeepWiki** ([MCP marketplace](./docs/user/mcp-marketplace.md)).
+- **Built-in MCP servers marketplace:** One-click toggles for **Postgres**, **Playwright**, and **DeepWiki** ([MCP marketplace](./docs/user/mcp-marketplace.md)).
 - **Per-turn hidden Git checkpoints:** Every turn captures an automatic checkpoint for instant diff inspection and rollback.
 - **6-forge source control, Linear, and 1Password:** Commit, push, open PRs, and watch PR checks across **GitHub**, **GitLab**, **Bitbucket**, **Azure DevOps**, **Forgejo**, and **GitCafe** ([source control](./docs/user/source-control.md)), link **Linear** issues, resolve secrets via **1Password** ([secrets](./docs/user/secrets.md)), and enforce granular [permission modes](./docs/user/permission-modes.md).
 
 <p align="center">
-  <img src="./.github/readme/mcp-and-source-control.webp" width="100%" alt="Egress Code Settings > Source control & issues panel showing Issue trackers (Linear) and all 5 built-in MCP servers (Filesystem, Memory, Postgres, Playwright, DeepWiki)" />
+  <img src="./.github/readme/mcp-and-source-control.webp" width="100%" alt="Egress Code Settings showing the Source control & issues panel with Linear and the built-in MCP servers marketplace" />
   <br />
-  <sub><code>Settings → Source control &amp; issues</code>: <code>Issue trackers</code> (<code>Linear</code>) and all 5 built-in <code>MCP servers</code> (Filesystem, Memory, Postgres, Playwright, DeepWiki).</sub>
+  <sub>The <code>Settings → Source control &amp; issues</code> panel shows Linear under <code>Issue trackers</code> alongside the built-in MCP servers marketplace.</sub>
 </p>
 
 ### Visual Surfaces, Devices, and Remote Access
@@ -239,7 +239,6 @@ Small, focused fixes are the easiest to review and merge. Larger features start 
 
 See the [MCP marketplace](./docs/user/mcp-marketplace.md) for configuration and usage details:
 
-- **[Model Context Protocol Reference Servers](https://github.com/modelcontextprotocol/servers)** (`@modelcontextprotocol/server-filesystem` and `@modelcontextprotocol/server-memory`, Model Context Protocol / LF Projects, LLC, MIT / Apache-2.0) — Filesystem and Memory knowledge-graph servers.
 - **[DBHub](https://github.com/bytebase/dbhub)** (`@bytebase/dbhub`, Bytebase, MIT) — read-only Postgres database MCP server.
 - **[Playwright MCP](https://github.com/microsoft/playwright-mcp)** (`@playwright/mcp`, Microsoft Corporation, Apache-2.0) — browser automation through accessibility snapshots.
 - **[DeepWiki](https://deepwiki.com)** (`https://mcp.deepwiki.com/mcp`) and **[mcp-remote](https://github.com/punkpeye/mcp-remote)** (`mcp-remote`, Glen Maddern, MIT) — public repository documentation and Q&A over remote MCP.

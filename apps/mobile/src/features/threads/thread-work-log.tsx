@@ -1,3 +1,12 @@
+import { formatDiffCount } from "@egresscode/client-runtime/diff-count";
+import {
+  formatEcWsReplaceGroupFileCount,
+  formatEcWsReplaceGroupLabel,
+  groupConsecutiveEcWsReplaceEntries,
+  summarizeEcWsReplaceGroup,
+  withFetchedEcWsReplaceTurnItem,
+  type EcWsReplaceWorkLogSegment,
+} from "@egresscode/client-runtime/work-log/ec-ws-replace-groups";
 import { Button } from "../../components/ui/Button";
 import { ThreadSubagentGroup } from "./thread-subagent-group";
 import { ProposedPlanCard } from "./ProposedPlanCard";
@@ -50,6 +59,8 @@ import {
   type ThreadId,
   type ToolActivityIcon,
 } from "@egresscode/contracts";
+import { AsyncResult, Atom } from "effect/reactivity";
+import { orchestrationEnvironment } from "../../state/orchestration";
 import { useAtomValue } from "@effect/atom-react";
 import { ecToolResultIndicatesFailure } from "@egresscode/client-runtime/ecToolSummary";
 import { scopeThreadRef } from "@egresscode/client-runtime/environment";
@@ -83,6 +94,8 @@ import {
 import {
   isJsonToolText,
   toolCallLines,
+  turnItemDetailRevision,
+  turnItemNeedsDetailFetch,
   turnItemOutputImages,
   turnItemOutputText,
 } from "@egresscode/client-runtime/work-log/item-detail";
@@ -448,11 +461,10 @@ const WORK_GROUP_EDGE_FADE_HEIGHT = 12;
 
 export const WORK_GROUP_TOGGLE_HEIGHT = THREAD_WORK_ROW_MIN_HEIGHT;
 
-function workLogRowsHeight(
-  activities: ReadonlyArray<ThreadFeedActivity>,
-  rowHeight = WORK_ROW_HEIGHT,
-): number {
-  return activities.length * rowHeight + Math.max(0, activities.length - 1) * WORK_ROW_GAP;
+type WorkLogSegment = EcWsReplaceWorkLogSegment<ThreadFeedActivity>;
+
+function workLogRowsHeight(count: number, rowHeight = WORK_ROW_HEIGHT): number {
+  return count * rowHeight + Math.max(0, count - 1) * WORK_ROW_GAP;
 }
 
 export function collapsedWorkLogHeight(
@@ -466,7 +478,9 @@ export function collapsedWorkLogHeight(
   if (activities[0]?.projectedItem.item.type === "subagent") {
     return bottomMargin + WORK_ROW_HEIGHT;
   }
-  const height = workLogRowsHeight(activities);
+  const height = workLogRowsHeight(
+    groupConsecutiveEcWsReplaceEntries(activities, (row) => row.workEntry).length,
+  );
   return (
     bottomMargin +
     (activities[0]?.groupedToolDetail ? Math.min(height, WORK_GROUP_MAX_HEIGHT) : height)
@@ -505,13 +519,23 @@ export function ThreadWorkLog(props: ThreadWorkLogProps) {
       return next;
     });
   };
-  const renderRow = (row: ThreadFeedActivity) => (
+  const segments = useMemo(
+    () =>
+      groupConsecutiveEcWsReplaceEntries(
+        props.activities,
+        (row) => row.workEntry,
+        props.workspaceRoot,
+      ),
+    [props.activities, props.workspaceRoot],
+  );
+  const renderRow = (row: ThreadFeedActivity, groupDetail = false) => (
     <ThreadWorkLogRow
       key={row.id}
       row={row}
       anchorKey={props.anchorKey}
       copied={props.copiedRowId === row.id}
-      expanded={props.expandedRows[row.id] ?? false}
+      expanded={groupDetail || (props.expandedRows[row.id] ?? false)}
+      groupDetail={groupDetail}
       environmentId={props.environmentId}
       workspaceRoot={props.workspaceRoot}
       iconSubtleColor={props.iconSubtleColor}
@@ -524,6 +548,24 @@ export function ThreadWorkLog(props: ThreadWorkLogProps) {
       themeAppearance={props.themeAppearance}
     />
   );
+
+  // The feed measures disclosed rows using the underlying activity IDs.
+  const renderSegment = (segment: WorkLogSegment) =>
+    segment.kind === "entry" ? (
+      renderRow(segment.item)
+    ) : (
+      <ThreadEcWsReplaceGroupRow
+        key={segment.id}
+        environmentId={props.environmentId}
+        workspaceRoot={props.workspaceRoot}
+        segment={segment}
+        expanded={props.expandedRows[segment.items[0].id] ?? false}
+        iconSubtleColor={props.iconSubtleColor}
+        rowSizing={props.rowSizing}
+        onToggle={() => props.onToggleRow(segment.items[0].id, props.anchorKey)}
+        renderDetail={(row) => renderRow(row, true)}
+      />
+    );
 
   if (props.activities.length === 0) {
     return null;
@@ -564,7 +606,7 @@ export function ThreadWorkLog(props: ThreadWorkLogProps) {
     <WorkLogBlock continues={props.continuesWorkLog}>
       {props.activities[0]?.groupedToolDetail ? (
         <ThreadWorkGroupList
-          activities={props.activities}
+          segments={segments}
           edgeFadeColor={props.edgeFadeColor}
           expandedRows={props.expandedRows}
           openSliceRows={openSliceRows}
@@ -572,12 +614,130 @@ export function ThreadWorkLog(props: ThreadWorkLogProps) {
           groupId={props.anchorKey}
           rowSizing={props.rowSizing}
           scrollPositions={props.scrollPositions}
-          renderRow={renderRow}
+          renderRow={renderSegment}
         />
       ) : (
-        <WorkLogRows>{props.activities.map(renderRow)}</WorkLogRows>
+        <WorkLogRows>{segments.map(renderSegment)}</WorkLogRows>
       )}
     </WorkLogBlock>
+  );
+}
+
+type ThreadGroupProps = Pick<ThreadWorkLogProps, "environmentId" | "workspaceRoot"> & {
+  readonly segment: Extract<WorkLogSegment, { kind: "ec-ws-replace-group" }>;
+  readonly expanded: boolean;
+  readonly iconSubtleColor: ColorValue;
+  readonly rowSizing: ThreadWorkLogProps["rowSizing"];
+  readonly onToggle: () => void;
+  readonly renderDetail: (row: ThreadFeedActivity) => ReactNode;
+};
+
+function ThreadEcWsReplaceGroupRow(props: ThreadGroupProps) {
+  const { summary, items } = props.segment;
+  const [hasExpanded, setHasExpanded] = useState(props.expanded);
+  if (props.expanded && !hasExpanded) setHasExpanded(true);
+  const needsHydration =
+    (props.expanded || hasExpanded) &&
+    (!summary.allHaveFilePaths || !summary.allHaveDiffStats) &&
+    items.some((row) => turnItemNeedsDetailFetch(row.projectedItem.item));
+  return needsHydration ? (
+    <HydratedThreadEcWsReplaceGroupRow {...props} />
+  ) : (
+    <ThreadEcWsReplaceGroupRowView {...props} />
+  );
+}
+
+function HydratedThreadEcWsReplaceGroupRow(props: ThreadGroupProps) {
+  const {
+    environmentId,
+    workspaceRoot,
+    segment: { items },
+  } = props;
+  const atom = useMemo(
+    () =>
+      Atom.make((get) =>
+        summarizeEcWsReplaceGroup(
+          items.map((row) => {
+            const { item, sourceItemId, sourceThreadId } = row.projectedItem;
+            if (!turnItemNeedsDetailFetch(item)) return row.workEntry;
+            const detail = get(
+              orchestrationEnvironment.turnItem({
+                environmentId,
+                input: {
+                  threadId: sourceThreadId,
+                  itemId: sourceItemId,
+                  revision: turnItemDetailRevision(item),
+                },
+              }),
+            );
+            return AsyncResult.isSuccess(detail) && detail.value.item
+              ? withFetchedEcWsReplaceTurnItem(row.workEntry, detail.value.item)
+              : row.workEntry;
+          }),
+          workspaceRoot,
+        ),
+      ),
+    [items, environmentId, workspaceRoot],
+  );
+  const summary = useAtomValue(atom);
+  return <ThreadEcWsReplaceGroupRowView {...props} segment={{ ...props.segment, summary }} />;
+}
+
+function ThreadEcWsReplaceGroupRowView(props: ThreadGroupProps) {
+  const m = useMessages();
+  const gt = useGT();
+  const { summary, items } = props.segment;
+  const fileCount = formatEcWsReplaceGroupFileCount(summary.fileCount, m);
+  return (
+    <Animated.View layout={WORK_LOG_LAYOUT_TRANSITION}>
+      <WorkLogPressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded: props.expanded }}
+        rowSizing={props.rowSizing}
+        onPress={() => {
+          void Haptics.selectionAsync();
+          props.onToggle();
+        }}
+      >
+        <WorkLogIconSlot>
+          <WorkLogIcon icon="pencil" color={props.iconSubtleColor} />
+        </WorkLogIconSlot>
+        <View className="min-w-0 flex-1">
+          <WorkLogLabel>{formatEcWsReplaceGroupLabel(summary, m)}</WorkLogLabel>
+        </View>
+        {fileCount ? <Text className="text-xs text-foreground-subtle">{fileCount}</Text> : null}
+        {summary.hasDiffStats ? (
+          <>
+            <Text className="text-xs text-diff-addition-foreground">
+              +{formatDiffCount(summary.additions)}
+            </Text>
+            <Text className="text-xs text-diff-deletion-foreground">
+              -{formatDiffCount(summary.deletions)}
+            </Text>
+          </>
+        ) : null}
+        {summary.hasFailure && summary.failedCount < summary.editCount ? (
+          <Text className="text-xs text-danger-foreground">
+            {gt("{count} failed", { count: summary.failedCount })}
+          </Text>
+        ) : null}
+        <ThreadDisclosureChevron
+          expanded={props.expanded}
+          collapsedDirection="down"
+          size={11}
+          tintColor={props.iconSubtleColor}
+        />
+      </WorkLogPressable>
+      {props.expanded ? (
+        <View className="gap-2 pb-1">
+          {items.map((row, index) => (
+            <View key={row.id} className={index > 0 ? "border-t border-border pt-2" : undefined}>
+              {props.renderDetail(row)}
+            </View>
+          ))}
+        </View>
+      ) : null}
+    </Animated.View>
   );
 }
 
@@ -636,7 +796,7 @@ const WORK_GROUP_MAINTAIN_SCROLL_AT_END = {
 } as const;
 
 function ThreadWorkGroupList(props: {
-  readonly activities: ReadonlyArray<ThreadFeedActivity>;
+  readonly segments: ReadonlyArray<WorkLogSegment>;
   readonly edgeFadeColor: string;
   readonly expandedRows: Readonly<Record<string, boolean>>;
   readonly openSliceRows: Readonly<Record<string, boolean>>;
@@ -644,17 +804,17 @@ function ThreadWorkGroupList(props: {
   readonly groupId: string;
   readonly rowSizing: ReturnType<typeof deriveThreadWorkLogSizing>;
   readonly scrollPositions: Map<string, ThreadWorkGroupScrollPosition>;
-  readonly renderRow: (row: ThreadFeedActivity) => ReactNode;
+  readonly renderRow: (row: WorkLogSegment) => ReactNode;
 }) {
   const estimatedRowsHeight = workLogRowsHeight(
-    props.activities,
+    props.segments.length,
     props.rowSizing.estimatedRowHeight,
   );
   const savedPosition = props.scrollPositions.get(props.groupId);
-  const initialPosition = props.activities.some((row) => row.id === savedPosition?.rowId)
+  const initialPosition = props.segments.some((row) => row.id === savedPosition?.rowId)
     ? savedPosition
     : undefined;
-  const initialScrollIndex = resolveThreadWorkGroupInitialScroll(props.activities, initialPosition);
+  const initialScrollIndex = resolveThreadWorkGroupInitialScroll(props.segments, initialPosition);
   const listRef = useRef<LegendListRef>(null);
   const previousTextSize = useRef(props.rowSizing.textSizeKey);
   // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- clears the list's cached row sizes when the text size changes
@@ -714,19 +874,21 @@ function ThreadWorkGroupList(props: {
       for (const stop of stops) stop();
     };
   }, [handleMetricsChange]);
-  const getFixedItemSize = (row: ThreadFeedActivity, index: number) =>
-    resolveThreadWorkGroupFixedItemSize({
-      row,
-      index,
-      activityCount: props.activities.length,
-      expandedRows: props.expandedRows,
-      openSliceRows: props.openSliceRows,
-      fixedRowHeight: props.rowSizing.fixedRowHeight,
-      rowGap: WORK_ROW_GAP,
-      workspaceRoot: props.workspaceRoot,
-    });
-  const renderItem = ({ item, index }: { item: ThreadFeedActivity; index: number }) => (
-    <View className={index < props.activities.length - 1 ? "pb-px" : undefined}>
+  const getFixedItemSize = (segment: WorkLogSegment, index: number) =>
+    segment.kind === "ec-ws-replace-group"
+      ? undefined
+      : resolveThreadWorkGroupFixedItemSize({
+          row: segment.item,
+          index,
+          activityCount: props.segments.length,
+          expandedRows: props.expandedRows,
+          openSliceRows: props.openSliceRows,
+          fixedRowHeight: props.rowSizing.fixedRowHeight,
+          rowGap: WORK_ROW_GAP,
+          workspaceRoot: props.workspaceRoot,
+        });
+  const renderItem = ({ item, index }: { item: WorkLogSegment; index: number }) => (
+    <View className={index < props.segments.length - 1 ? "pb-px" : undefined}>
       {props.renderRow(item)}
     </View>
   );
@@ -736,7 +898,7 @@ function ThreadWorkGroupList(props: {
       {/* oxlint-disable-next-line eccode/require-registered-list-scroll -- Nested in a fixed-height card inside the thread feed, which owns the header's scroll view. */}
       <AnimatedLegendList
         ref={listRef}
-        data={props.activities}
+        data={props.segments}
         dataKey={props.groupId}
         keyExtractor={workLogRowKey}
         estimatedItemSize={props.rowSizing.estimatedRowHeight + WORK_ROW_GAP}
@@ -802,7 +964,7 @@ function EdgeFade(props: { readonly color: string; readonly direction: "up" | "d
   );
 }
 
-function workLogRowKey(row: ThreadFeedActivity): string {
+function workLogRowKey(row: WorkLogSegment): string {
   return row.id;
 }
 
@@ -917,6 +1079,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
     readonly row: ThreadFeedActivity;
     readonly copied: boolean;
     readonly expanded: boolean;
+    readonly groupDetail: boolean;
     readonly onSliceOpenChange?: ((rowId: string, open: boolean) => void) | undefined;
   },
 ) {
@@ -1129,128 +1292,142 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
       className="overflow-hidden"
       {...(isFreshRow(row.createdAt) ? { entering: FadeIn.duration(200) } : {})}
     >
-      <WorkLogPressable
-        accessibilityRole={
-          notifiedSubagentThreadId !== undefined ? "link" : canExpand ? "button" : undefined
-        }
-        accessibilityLabel={
-          failed
-            ? gt("{preview}, tool call failed", { preview: accessiblePreview })
-            : accessiblePreview
-        }
-        accessibilityHint={
-          notifiedSubagentThreadId !== undefined
-            ? gt("Opens this agent's thread. Long press to copy.")
-            : canExpand
-              ? expanded
-                ? gt("Double tap to hide full details. Long press to copy.")
-                : gt("Double tap to show full details. Long press to copy.")
-              : gt("Long press to copy.")
-        }
-        accessibilityState={canExpand ? { expanded } : undefined}
-        onPress={() => {
-          if (notifiedSubagentThreadId !== undefined) {
-            openLinkedThread({
-              environmentId: String(props.environmentId),
-              threadId: String(notifiedSubagentThreadId),
-            });
-            return;
+      {!props.groupDetail ? (
+        <WorkLogPressable
+          accessibilityRole={
+            notifiedSubagentThreadId !== undefined ? "link" : canExpand ? "button" : undefined
           }
-          if (canExpand) {
-            void Haptics.selectionAsync();
-            props.onToggleRow(row.id, props.anchorKey, row.groupStandIn?.groupId);
+          accessibilityLabel={
+            failed
+              ? gt("{preview}, tool call failed", { preview: accessiblePreview })
+              : accessiblePreview
           }
-        }}
-        onLongPress={() => props.onCopyRow(row.id, row.getCopyText())}
-      >
-        {row.live && !expanded ? (
-          <ShimmeringWorkContent
-            environmentId={props.environmentId}
-            icon={icon}
-            iconSubtleColor={props.iconSubtleColor}
-            label={displayText}
-            showIcon
-            themeAppearance={props.themeAppearance}
-            toolIcon={toolIcon}
-          />
-        ) : (
-          <>
-            <WorkLogIconSlot>
-              {toolIcon ? (
-                <ToolActivityIconView
-                  environmentId={props.environmentId}
-                  icon={toolIcon}
-                  fallback={icon}
-                  fallbackColor={props.iconSubtleColor}
-                  themeAppearance={props.themeAppearance}
-                />
-              ) : (
-                <WorkLogIcon
-                  icon={icon}
-                  color={props.iconSubtleColor}
-                  colorClassName={
-                    isUsageLimit
-                      ? "accent-warning-foreground"
-                      : iconIsDestructive
-                        ? "accent-adaptive-rose-600-400"
-                        : failed
-                          ? "accent-danger-foreground/40"
-                          : undefined
-                  }
-                />
-              )}
-            </WorkLogIconSlot>
-            <WorkLogLabel
-              tone={isUsageLimit ? "warning" : iconIsDestructive ? "danger" : "default"}
-            >
-              {displayText}
-              {answerPreview ? (
-                <Text
-                  className={
-                    !expanded &&
-                    row.workEntry.questionAnswer &&
-                    hasQuestionAnswer(row.workEntry.questionAnswer)
-                      ? "text-foreground"
-                      : "text-foreground-subtle"
-                  }
-                >{`  ${answerPreview}`}</Text>
-              ) : null}
-            </WorkLogLabel>
-          </>
-        )}
+          accessibilityHint={
+            notifiedSubagentThreadId !== undefined
+              ? gt("Opens this agent's thread. Long press to copy.")
+              : canExpand
+                ? expanded
+                  ? gt("Double tap to hide full details. Long press to copy.")
+                  : gt("Double tap to show full details. Long press to copy.")
+                : gt("Long press to copy.")
+          }
+          accessibilityState={canExpand ? { expanded } : undefined}
+          onPress={() => {
+            if (notifiedSubagentThreadId !== undefined) {
+              openLinkedThread({
+                environmentId: String(props.environmentId),
+                threadId: String(notifiedSubagentThreadId),
+              });
+              return;
+            }
+            if (canExpand) {
+              void Haptics.selectionAsync();
+              props.onToggleRow(row.id, props.anchorKey, row.groupStandIn?.groupId);
+            }
+          }}
+          onLongPress={() => props.onCopyRow(row.id, row.getCopyText())}
+        >
+          {row.live && !expanded ? (
+            <ShimmeringWorkContent
+              environmentId={props.environmentId}
+              icon={icon}
+              iconSubtleColor={props.iconSubtleColor}
+              label={displayText}
+              showIcon
+              themeAppearance={props.themeAppearance}
+              toolIcon={toolIcon}
+            />
+          ) : (
+            <>
+              <WorkLogIconSlot>
+                {toolIcon ? (
+                  <ToolActivityIconView
+                    environmentId={props.environmentId}
+                    icon={toolIcon}
+                    fallback={icon}
+                    fallbackColor={props.iconSubtleColor}
+                    themeAppearance={props.themeAppearance}
+                  />
+                ) : (
+                  <WorkLogIcon
+                    icon={icon}
+                    color={props.iconSubtleColor}
+                    colorClassName={
+                      isUsageLimit
+                        ? "accent-warning-foreground"
+                        : iconIsDestructive
+                          ? "accent-adaptive-rose-600-400"
+                          : failed
+                            ? "accent-danger-foreground/40"
+                            : undefined
+                    }
+                  />
+                )}
+              </WorkLogIconSlot>
+              <WorkLogLabel
+                tone={isUsageLimit ? "warning" : iconIsDestructive ? "danger" : "default"}
+              >
+                {displayText}
+                {answerPreview ? (
+                  <Text
+                    className={
+                      !expanded &&
+                      row.workEntry.questionAnswer &&
+                      hasQuestionAnswer(row.workEntry.questionAnswer)
+                        ? "text-foreground"
+                        : "text-foreground-subtle"
+                    }
+                  >{`  ${answerPreview}`}</Text>
+                ) : null}
+              </WorkLogLabel>
+            </>
+          )}
 
-        <View className="shrink-0 flex-row items-center gap-px">
-          {props.copied ? (
-            <Text className="pr-1 font-ec-medium text-3xs text-adaptive-emerald-600-400">
-              <T>Copied</T>
-            </Text>
-          ) : null}
-          {failed && toolIcon !== undefined ? (
-            <View
-              className="h-4 w-4 items-center justify-center"
-              accessibilityElementsHidden
-              importantForAccessibility="no-hide-descendants"
-            >
-              <SymbolView
-                name="xmark"
-                size={11}
-                tintColorClassName="accent-danger-foreground/40"
-                type="monochrome"
-              />
-            </View>
-          ) : null}
-          <View className="h-4 w-4 items-center justify-center">
-            {canExpand ? (
-              <ThreadDisclosureChevron
-                expanded={expanded}
-                collapsedDirection="down"
-                size={11}
-                tintColor={props.iconSubtleColor}
-              />
+          <View className="shrink-0 flex-row items-center gap-px">
+            {props.copied ? (
+              <Text className="pr-1 font-ec-medium text-3xs text-adaptive-emerald-600-400">
+                <T>Copied</T>
+              </Text>
             ) : null}
+            {failed && toolIcon !== undefined ? (
+              <View
+                className="h-4 w-4 items-center justify-center"
+                accessibilityElementsHidden
+                importantForAccessibility="no-hide-descendants"
+              >
+                <SymbolView
+                  name="xmark"
+                  size={11}
+                  tintColorClassName="accent-danger-foreground/40"
+                  type="monochrome"
+                />
+              </View>
+            ) : null}
+            <View className="h-4 w-4 items-center justify-center">
+              {canExpand ? (
+                <ThreadDisclosureChevron
+                  expanded={expanded}
+                  collapsedDirection="down"
+                  size={11}
+                  tintColor={props.iconSubtleColor}
+                />
+              ) : null}
+            </View>
           </View>
-        </View>
-      </WorkLogPressable>
+        </WorkLogPressable>
+      ) : (
+        <WorkLogPressable
+          accessibilityRole="button"
+          accessibilityLabel={accessiblePreview}
+          accessibilityHint={gt("Long press to copy.")}
+          onPress={() => props.onCopyRow(row.id, row.getCopyText())}
+          onLongPress={() => props.onCopyRow(row.id, row.getCopyText())}
+        >
+          <Text className="font-ec-medium text-3xs text-foreground-subtle">
+            {props.copied ? <T>Copied</T> : gt("Copy details")}
+          </Text>
+        </WorkLogPressable>
+      )}
 
       {ecWsReadSlices !== null ? (
         <EcWsReadSlicePreview

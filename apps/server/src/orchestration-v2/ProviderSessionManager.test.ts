@@ -6020,7 +6020,7 @@ it.effect(
         recordThreadMarketplaceScope(recordedThreadId, {
           role: "coder",
           subagent: true,
-          allowedMarketplaceIds: ["filesystem", "memory"],
+          allowedMarketplaceIds: ["postgres", "deepwiki"],
         });
         yield* eventSink.write({
           events: [
@@ -6041,13 +6041,13 @@ it.effect(
         const initialSession = yield* mcpSessions.read(recordedThreadId);
         assert.isTrue(initialSession?.subagent);
         assert.equal(initialSession?.delegatedRole, "coder");
-        assert.deepEqual(initialSession?.allowedMarketplaceIds, ["filesystem", "memory"]);
+        assert.deepEqual(initialSession?.allowedMarketplaceIds, ["postgres", "deepwiki"]);
 
         // (c) Changing recorded scope refreshes the cached MCP session config.
         recordThreadMarketplaceScope(recordedThreadId, {
           role: "reviewer",
           subagent: true,
-          allowedMarketplaceIds: ["filesystem"],
+          allowedMarketplaceIds: ["deepwiki"],
         });
         yield* manager.open({
           threadId: recordedThreadId,
@@ -6060,7 +6060,7 @@ it.effect(
         assert.notEqual(refreshedSession?.providerSessionId, initialSession?.providerSessionId);
         assert.isTrue(refreshedSession?.subagent);
         assert.equal(refreshedSession?.delegatedRole, "reviewer");
-        assert.deepEqual(refreshedSession?.allowedMarketplaceIds, ["filesystem"]);
+        assert.deepEqual(refreshedSession?.allowedMarketplaceIds, ["deepwiki"]);
 
         // (b) When in-memory scope is empty, persisted parent subagents fallback resolves delegatedRole.
         const parentRunId = idAllocator.derive.run({ threadId: persistedParentId, ordinal: 1 });

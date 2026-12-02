@@ -8,6 +8,7 @@ import {
   isEcDiffWorkEntry,
   isEcLessonReadWorkEntry,
   isEcWsReplaceToolCall,
+  isEcWsReplaceWorkEntry,
   parseToolDiffOutput,
   tokenizeDiffCodeLine,
 } from "./toolDiff.ts";
@@ -25,6 +26,16 @@ it("identifies lesson reads without treating a foreign wrapper as an EC tool", (
   expect(isEcLessonReadWorkEntry(wrapped("eccode"))).toBe(true);
   expect(isEcLessonReadWorkEntry(wrapped("example"))).toBe(false);
   expect(isEcLessonReadWorkEntry({ label: "Read file" })).toBe(false);
+});
+
+it("only identifies edits when the entry is a tool or has no item type", () => {
+  expect(isEcWsReplaceWorkEntry({ label: "Edited workspace files" })).toBe(true);
+  expect(isEcWsReplaceWorkEntry({ label: "Edited workspace files", itemType: "reasoning" })).toBe(
+    false,
+  );
+  expect(
+    isEcWsReplaceWorkEntry({ label: "Tool", toolTitle: "ec_ws_replace", itemType: "dynamic_tool" }),
+  ).toBe(true);
 });
 
 describe("workspace replace tool identity", () => {

@@ -15,7 +15,7 @@ import {
   readMcpAppReference,
   type McpAppReference,
 } from "./mcpApp.ts";
-import { resolveEcMcpToolId } from "./ecMcpToolPresentation.ts";
+import { resolveEcMcpToolId, unwrapMcpWrapperToolCall } from "./ecMcpToolPresentation.ts";
 
 export const SEND_TO_USER_TOOL_NAME = "send_to_user";
 // 4,000 UTF-16 units stay inside MAX_PARSED_BYTES even as 3-byte characters.
@@ -41,10 +41,19 @@ interface ResultReadBudget {
 
 interface ResultEnvelope {
   data?: Record<PropertyKey, unknown>;
+  ecWsReplace?: EcWsReplaceStats;
   failed: boolean;
 }
 
+interface EcWsReplaceStats {
+  readonly path: string;
+  readonly root?: string;
+  readonly additions: number;
+  readonly deletions: number;
+}
+
 interface CompactToolOutput {
+  ecWsReplace?: EcWsReplaceStats;
   isError?: true;
   threadId?: string;
   messageId?: string;
@@ -88,12 +97,70 @@ export function unwrapAcpToolContentText(value: unknown): string | null {
   return unwrap(value, 0);
 }
 
+function boundedWorkspaceRoot(value: unknown): string | undefined {
+  return typeof value === "string" && value.length <= 1024 && !/[\r\n]/.test(value)
+    ? value.trim() || undefined
+    : undefined;
+}
+
+function readEcWsReplaceStats(value: unknown): EcWsReplaceStats | undefined {
+  if (!Predicate.isObject(value)) return undefined;
+  const { path, additions, deletions } = value;
+  if (
+    typeof path !== "string" ||
+    path.length > 1024 ||
+    path.trim() === "" ||
+    /[\r\n]/.test(path) ||
+    typeof additions !== "number" ||
+    !Number.isSafeInteger(additions) ||
+    additions < 0 ||
+    typeof deletions !== "number" ||
+    !Number.isSafeInteger(deletions) ||
+    deletions < 0
+  )
+    return undefined;
+  const root = boundedWorkspaceRoot(value.root);
+  if (value.root !== undefined && root === undefined) return undefined;
+  return { path, additions, deletions, ...(root === undefined ? {} : { root }) };
+}
+
+function readEcWsReplaceHeader(value: string): EcWsReplaceStats | undefined {
+  if (!value.startsWith("OK ")) return undefined;
+  const prefix = value.slice(0, 1200);
+  const newline = prefix.indexOf("\n");
+  if (newline === -1 && value.length > prefix.length) return undefined;
+  const line = (newline === -1 ? prefix : prefix.slice(0, newline)).trimEnd();
+  const match = /^OK (.+) \((\d+ replacements?), (L\d+-\d+), \+(\d+) -(\d+)(, unchanged)?\)$/.exec(
+    line,
+  );
+  return (
+    (match &&
+      readEcWsReplaceStats({
+        path: match[1],
+        additions: Number(match[4]),
+        deletions: Number(match[5]),
+      })) ||
+    undefined
+  );
+}
+
+function isFailedEnvelope(value: Record<PropertyKey, unknown>): boolean {
+  return (
+    value.isError === true ||
+    value.is_error === true ||
+    value._tag === "OrchestratorMcpFailure" ||
+    value.error != null
+  );
+}
+
 function readResult(value: unknown, budget: ResultReadBudget, depth = 0): ResultEnvelope {
   if (depth > MAX_ENVELOPE_DEPTH || budget.remainingNodes-- <= 0) {
     budget.exceeded = true;
     return { failed: false };
   }
   if (typeof value === "string") {
+    const ecWsReplace = readEcWsReplaceHeader(value);
+    if (ecWsReplace !== undefined) return { ecWsReplace, failed: false };
     if (value.length > budget.remainingBytes) {
       budget.exceeded = true;
       return { failed: false };
@@ -116,29 +183,35 @@ function readResult(value: unknown, budget: ResultReadBudget, depth = 0): Result
       return { failed: false };
     }
     let data: ResultEnvelope["data"];
+    let ecWsReplace: EcWsReplaceStats | undefined;
     let failed = false;
     for (const block of value) {
       if (!Predicate.isObject(block)) continue;
+      failed ||= isFailedEnvelope(block);
       const text = block.text;
       const payload =
-        block.type === "content" || block.type === "text"
+        block.type === "content" ||
+        block.type === "text" ||
+        block.content !== undefined ||
+        block.structuredContent !== undefined
           ? block
           : Predicate.isObject(text)
             ? (text.text ?? text)
             : text;
+      if (payload === undefined) continue;
       const result = readResult(payload, budget, depth + 1);
       data ??= result.data;
+      ecWsReplace ??= result.ecWsReplace;
       failed ||= result.failed;
-      if (budget.exceeded) break;
     }
-    return { ...(data === undefined ? {} : { data }), failed };
+    return {
+      ...(data === undefined ? {} : { data }),
+      ...(ecWsReplace === undefined ? {} : { ecWsReplace }),
+      failed,
+    };
   }
   if (!Predicate.isObject(value)) return { failed: false };
-  const failed =
-    value.isError === true ||
-    value.is_error === true ||
-    value._tag === "OrchestratorMcpFailure" ||
-    value.error != null;
+  const failed = isFailedEnvelope(value);
   const terminal = typeof value.output === "string" ? value.output : "";
   const marker = terminal.indexOf(TERMINAL_OUTPUT_MARKER);
   const content =
@@ -154,6 +227,7 @@ function readResult(value: unknown, budget: ResultReadBudget, depth = 0): Result
     const nested = readResult(Predicate.isObject(text) ? (text.text ?? text) : text, budget, depth);
     return { ...nested, failed: failed || nested.failed };
   }
+  if (value.type === "image" || value.type === "audio") return { failed };
   return { data: value, failed };
 }
 
@@ -164,7 +238,14 @@ function boundedId(value: unknown): string | undefined {
   return Array.from(value).join("");
 }
 
-export function compactDynamicToolOutput(value: unknown): CompactToolOutput | undefined {
+export function compactDynamicToolOutput(
+  value: unknown,
+  input?: unknown,
+  context?: {
+    readonly toolName?: string | null | undefined;
+    readonly title?: string | null | undefined;
+  },
+): CompactToolOutput | undefined {
   const budget: ResultReadBudget = {
     remainingBytes: MAX_PARSED_BYTES,
     remainingNodes: MAX_ENVELOPE_NODES,
@@ -173,6 +254,34 @@ export function compactDynamicToolOutput(value: unknown): CompactToolOutput | un
   const result = readResult(value, budget);
   const output: CompactToolOutput = result.failed ? { isError: true } : {};
   const data = budget.exceeded ? undefined : result.data;
+  if (!result.failed) {
+    const ecWsReplace = readEcWsReplaceStats(result.data?.ecWsReplace) ?? result.ecWsReplace;
+    if (ecWsReplace?.root !== undefined) {
+      output.ecWsReplace = ecWsReplace;
+    } else if (ecWsReplace !== undefined) {
+      const args =
+        unwrapMcpWrapperToolCall({
+          toolName: context?.toolName,
+          title: context?.title,
+          args: input,
+        })?.argumentsRecord ??
+        unwrapMcpWrapperToolCall({ args: input })?.argumentsRecord ??
+        input;
+      const inputRoot = Predicate.isObject(args) ? args.root : undefined;
+      const root = boundedWorkspaceRoot(inputRoot);
+      if (root !== undefined) {
+        output.ecWsReplace = { ...ecWsReplace, root };
+      } else if (
+        inputRoot == null ||
+        (typeof inputRoot === "string" &&
+          inputRoot.length <= 1024 &&
+          !/[\r\n]/.test(inputRoot) &&
+          inputRoot.trim() === "")
+      ) {
+        output.ecWsReplace = ecWsReplace;
+      }
+    }
+  }
   if (data !== undefined) {
     for (const key of ["threadId", "messageId", "taskId", "scheduledTaskId"] as const) {
       const id = boundedId(data[key]);
@@ -239,6 +348,7 @@ export function compactDynamicToolOutput(value: unknown): CompactToolOutput | un
     const { csp: _csp, ...rest } = app;
     output[MCP_APP_OUTPUT_KEY] = rest;
   }
+  if (oversized()) delete output.ecWsReplace;
   if (oversized()) delete output[MCP_APP_OUTPUT_KEY];
   return Object.keys(output).length === 0 ? undefined : output;
 }

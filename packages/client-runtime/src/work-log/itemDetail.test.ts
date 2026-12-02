@@ -43,7 +43,8 @@ describe("ec_ws_replace toolCallLines deduplication", () => {
   it.each([
     ["packages/a/b.ts", "packages\\a\\b.ts", "/repo"],
     ["src/a.ts", "./src/a.ts", "/repo"],
-    ["src/a.ts", "c:\\github\\EGRESSCODE\\SRC\\A.ts", "C:\\Github\\EgressCode"],
+    ["src/a.ts", "c:\\work\\APP\\SRC\\A.ts", "C:\\work\\app"],
+    ["src/a.ts", "\\\\server\\SHARE\\app\\SRC\\A.ts", "//SERVER/share/app/"],
     ["src/a.ts", "/repo/src/a.ts", "/repo"],
   ])("matches %s against %s with root %s", (headerPath, path, root) => {
     expect(

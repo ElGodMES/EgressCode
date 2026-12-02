@@ -13,14 +13,7 @@ import {
   type SettingsSecretValue,
 } from "@egresscode/contracts";
 import { T, useGT, useMessages } from "gt-react";
-import {
-  BrainIcon,
-  ChevronDownIcon,
-  DatabaseIcon,
-  FolderIcon,
-  GlobeIcon,
-  PlayIcon,
-} from "lucide-react";
+import { ChevronDownIcon, DatabaseIcon, GlobeIcon, PlayIcon } from "lucide-react";
 import { useContext, useRef, useState, type ElementType } from "react";
 
 import { useEnvironmentSettings } from "../../hooks/useSettings";
@@ -68,8 +61,6 @@ interface PendingToggleState {
 }
 
 const SERVER_ICONS: Readonly<Record<McpMarketplaceServerId, ServerIconComponent>> = {
-  filesystem: FolderIcon,
-  memory: BrainIcon,
   postgres: DatabaseIcon,
   playwright: PlayIcon,
   deepwiki: GlobeIcon,

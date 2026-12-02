@@ -662,7 +662,7 @@ it.effect("records marketplaceScope and delegatedFrom scope on thread launch", (
       marketplaceScope: {
         subagent: true,
         role: "coder",
-        allowedMarketplaceIds: ["filesystem", "postgres"],
+        allowedMarketplaceIds: ["deepwiki", "postgres"],
       },
     });
     const delegatedThread = yield* launches.launch({
@@ -683,7 +683,7 @@ it.effect("records marketplaceScope and delegatedFrom scope on thread launch", (
       assert.deepEqual(readThreadMarketplaceScope(explicitThread.threadId), {
         subagent: true,
         role: "coder",
-        allowedMarketplaceIds: ["filesystem", "postgres"],
+        allowedMarketplaceIds: ["deepwiki", "postgres"],
       });
       assert.deepEqual(readThreadMarketplaceScope(delegatedThread.threadId), {
         subagent: true,

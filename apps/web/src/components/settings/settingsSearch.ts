@@ -1266,7 +1266,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/source-control",
     scope: "environment-defaults",
     searchTerms: [
-      "mcp server marketplace install tools stdio npx catalog filesystem memory postgres dbhub playwright deepwiki browser docs",
+      "mcp server marketplace install tools stdio npx catalog postgres dbhub playwright deepwiki browser docs",
     ],
   },
   {

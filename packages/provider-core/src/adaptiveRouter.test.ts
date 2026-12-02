@@ -745,7 +745,9 @@ describe("orchestrationInstructions: adaptive Mode A/B/C/D and independent revie
     assert.include(nativePrompt, "ec_scratchpad");
     assert.notInclude(nativePrompt, "ponytail");
     assert.notInclude(nativePrompt, "superpowers");
-    assert.include(nativePrompt, "filesystem");
+    assert.notInclude(nativePrompt, "filesystem");
+    assert.include(nativePrompt, "ec_ws_search");
+    assert.include(nativePrompt, "ec_ws_read");
     assert.include(nativePrompt, "ec_build_hint");
     assert.include(nativePrompt, "## Egress Code browser");
     assert.include(nativePrompt, "## Egress Code devices");
