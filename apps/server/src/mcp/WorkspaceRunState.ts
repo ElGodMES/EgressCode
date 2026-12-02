@@ -535,17 +535,20 @@ function parseRunKeyThreadId(runKey: string): string | undefined {
   if (runKey.startsWith(ENCODED_RUN_KEY_PREFIX)) {
     try {
       const tuple: unknown = JSON.parse(runKey.slice(ENCODED_RUN_KEY_PREFIX.length));
-      if (!Array.isArray(tuple) || tuple.length !== 3) return undefined;
-      const [threadId, kind, identifier] = tuple;
-      return typeof threadId === "string" &&
-        threadId.length > 0 &&
-        (kind === "run" || kind === "session") &&
-        typeof identifier === "string" &&
-        identifier.length > 0
-        ? threadId
-        : undefined;
+      if (Array.isArray(tuple) && tuple.length === 3) {
+        const [threadId, kind, identifier] = tuple;
+        if (
+          typeof threadId === "string" &&
+          threadId.length > 0 &&
+          (kind === "run" || kind === "session") &&
+          typeof identifier === "string" &&
+          identifier.length > 0
+        ) {
+          return threadId;
+        }
+      }
     } catch {
-      return undefined;
+      // A legacy thread ID can produce a key that starts with the encoded prefix.
     }
   }
   const match = /^(.*)::(?:run|session):(.+)$/s.exec(runKey);

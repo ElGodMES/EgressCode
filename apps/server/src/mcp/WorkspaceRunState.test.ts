@@ -75,6 +75,8 @@ describe("WorkspaceRunState store", () => {
             "formatted session with newline",
             "legacy session with newline",
             "versioned prefix thread",
+            "legacy versioned prefix run",
+            "legacy versioned prefix session",
           ] as const
         ).map((order) => ({ reset, order })),
     ),
@@ -175,6 +177,12 @@ describe("WorkspaceRunState store", () => {
         targetThread = "ec-runkey:v1";
         targetRunKey = yield* resolveRunKey(targetThread, "", makeRun("r1", 1, "running"));
         expect(targetRunKey).toBe(formatWorkspaceRunKey(targetThread, "run", "r1"));
+      } else if (order === "legacy versioned prefix run") {
+        targetThread = "ec-runkey:v1";
+        targetRunKey = "ec-runkey:v1::run:r1";
+      } else if (order === "legacy versioned prefix session") {
+        targetThread = "ec-runkey:v1";
+        targetRunKey = "ec-runkey:v1::session:s\nr";
       } else if (order !== "legacy") {
         const sessionKey = yield* resolveRunKey(sessionThread, "s::run:r");
         const runKey = yield* resolveRunKey(runThread, "", makeRun("r", 1, "running"));
