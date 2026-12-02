@@ -1000,10 +1000,13 @@ export function localTaskLaunch(
   }
   const teammateSpecialist =
     input.teammateId !== undefined ? resolveTeammateSpecialistRoleId(input.teammateId) : undefined;
-  const headerSpecialist =
-    input.teammateId !== undefined
-      ? undefined
-      : inferSpecialistRoleFromHeader(input.task, input.title);
+  const suppressHeaderInference =
+    input.teammateId !== undefined || input.resolvedSpecialistRole !== undefined;
+  const headerPrompt = suppressHeaderInference ? undefined : input.task;
+  const headerTitle = suppressHeaderInference ? undefined : input.title;
+  const headerSpecialist = suppressHeaderInference
+    ? undefined
+    : inferSpecialistRoleFromHeader(input.task, input.title);
   const explicitPerformanceInspection =
     (input.resolvedSpecialistRole ?? teammateSpecialist) === "performance-specialist";
   const performanceInspection =
@@ -1035,7 +1038,7 @@ export function localTaskLaunch(
     (explicitRole === undefined || explicitRole === "general") &&
     effectiveSpecialist === undefined
   ) {
-    const genericReadOnly = usesReadOnlyStandingPreamble(explicitRole, input.task, input.title);
+    const genericReadOnly = usesReadOnlyStandingPreamble(explicitRole, headerPrompt, headerTitle);
     const genericStandingPreamble = genericReadOnly
       ? READ_ONLY_STANDING_CHILD_PREAMBLE
       : STANDING_CHILD_PREAMBLE;
@@ -1080,7 +1083,7 @@ export function localTaskLaunch(
   const toolMap = roleToolMap(effectiveSpecialist ?? roleLabel);
   const toolMapSection = toolMap === undefined ? "" : `\n\n${toolMap}`;
   const isReadOnlyRolePrompt =
-    isReadOnlySpecialist || usesReadOnlyStandingPreamble(promptRole, input.task, input.title);
+    isReadOnlySpecialist || usesReadOnlyStandingPreamble(promptRole, headerPrompt, headerTitle);
   const standingPreamble = isReadOnlyRolePrompt
     ? READ_ONLY_STANDING_CHILD_PREAMBLE
     : STANDING_CHILD_PREAMBLE;

@@ -44,6 +44,7 @@ import {
   leafInspectorDelegationRefused,
   leafInspectorTaskPrompt,
   LEAF_INSPECTOR_PROMPT_MARKER,
+  localTaskLaunch,
   PREINJECTED_ROOT_CONTEXT_GUIDANCE,
   PREINJECTED_STANDING_CHILD_PREAMBLE,
   PLANNER_PROMPT_MARKER,
@@ -1606,6 +1607,8 @@ describe("specialist agent roles and read-only guardrails", () => {
       },
     );
     expect(generalPrompt).toContain(`<role_brief>\n${generalBrief}\n</role_brief>`);
+    expect(generalPrompt).toContain(STANDING_CHILD_PREAMBLE);
+    expect(generalPrompt).not.toContain(READ_ONLY_STANDING_CHILD_PREAMBLE);
     expect(generalPrompt).not.toContain("Act as the reviewer");
     expect(generalPrompt).not.toContain(reviewerDefaultBrief);
     expect(generalPrompt).not.toContain(
@@ -1620,6 +1623,93 @@ describe("specialist agent roles and read-only guardrails", () => {
     expect(perfPrompt).toContain("Act as the performance-specialist sub-agent");
     expect(perfPrompt).toContain("Read-only specialist role.");
     expect(perfPrompt).not.toContain("ec_ws_replace");
+  });
+
+  it.each([
+    {
+      assignedRole: "implementer",
+      input: {
+        teammateId: "coder",
+        role: "implementation",
+        title: "Reviewer: fix null guard",
+        task: "Fix the bug.",
+      },
+      readOnly: false,
+    },
+    {
+      assignedRole: "debugger",
+      input: { teammateId: "debugger", role: "implementation", task: "[architect] Patch parser." },
+      readOnly: false,
+    },
+    {
+      assignedRole: "general",
+      input: {
+        teammateId: "general",
+        role: "general",
+        title: "Performance Inspector: queue",
+        task: "Check config.",
+      },
+      readOnly: false,
+    },
+    {
+      assignedRole: "implementer",
+      input: {
+        role: "implementation",
+        resolvedSpecialistRole: "implementer",
+        title: "Performance Inspector: fix queue",
+        task: "Patch queue.",
+      },
+      readOnly: false,
+    },
+    {
+      assignedRole: "design",
+      input: { teammateId: "designer", role: "design", task: "Implementer: polish layout." },
+      readOnly: true,
+    },
+    {
+      assignedRole: "reviewer",
+      input: { teammateId: "reviewer", role: "review", task: "Implementer: check diff." },
+      readOnly: true,
+    },
+    {
+      assignedRole: "performance-specialist",
+      input: {
+        teammateId: "performance-specialist",
+        role: "inspector",
+        task: "Implementer: check queue.",
+      },
+      readOnly: true,
+    },
+    {
+      assignedRole: "reviewer",
+      input: { role: "general", task: "Reviewer: check diff." },
+      readOnly: true,
+    },
+  ] as const)("uses the $assignedRole standing preamble for $input.task", (row) => {
+    const cold = localTaskLaunch(row.input);
+    const preinjected = localTaskLaunch(row.input, {
+      preinjectedRootContext:
+        '<preinjected_workspace_context root="/repo">rules</preinjected_workspace_context>',
+    });
+
+    expect(cold.assignedRole).toBe(row.assignedRole);
+    expect(preinjected.assignedRole).toBe(row.assignedRole);
+    expect(cold.childMessage).toContain(
+      row.readOnly ? READ_ONLY_STANDING_CHILD_PREAMBLE : STANDING_CHILD_PREAMBLE,
+    );
+    expect(cold.childMessage).not.toContain(
+      row.readOnly ? STANDING_CHILD_PREAMBLE : READ_ONLY_STANDING_CHILD_PREAMBLE,
+    );
+    expect(preinjected.childMessage).toContain(
+      row.readOnly
+        ? READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE
+        : PREINJECTED_STANDING_CHILD_PREAMBLE,
+    );
+    expect(preinjected.childMessage).not.toContain(
+      row.readOnly
+        ? PREINJECTED_STANDING_CHILD_PREAMBLE
+        : READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE,
+    );
   });
 
   it("keeps the planner prompt wrapper when role is planner even with a Performance Inspector title", () => {
