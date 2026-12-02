@@ -4,6 +4,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   applyGitStatusStreamEvent,
+  buildWorktreeDirectoryName,
   formatGeneratedBranchName,
   buildTemporaryWorktreeBranchName,
   flattenTemporaryWorktreeBranchName,
@@ -14,7 +15,52 @@ import {
   resolveAutoFeatureBranchName,
   sanitizeFeatureBranchName,
   WORKTREE_BRANCH_PREFIX,
+  WORKTREE_DIRECTORY_NAME_MAX_BYTES,
 } from "./git.ts";
+
+describe("buildWorktreeDirectoryName", () => {
+  const hash = "0123ABCD456789ef";
+
+  it("keeps a long delegated branch and nested Windows checkout path within budget", () => {
+    const directory = buildWorktreeDirectoryName(
+      "ec/fix-orchestration-and-verification-friction-points",
+      hash,
+    );
+    expect(directory).toBe("ec-fix-0123abcd");
+    expect(new TextEncoder().encode(directory)).toHaveLength(15);
+    const nestedWindowsPath = [
+      String.raw`C:\Users\AaronYumul\.ec\worktrees\EgressCode`,
+      directory,
+      String.raw`.repos\alchemy-effect\packages\integration-tests\test\Cloudflare\Workers\fixtures\prisma-orm\migrations\snapshots\03524e20386e10a155733715778d8ff1bb8d54ad14d4d11110c0a4de5e4864d6\contract.json`,
+    ].join("\\");
+    expect(nestedWindowsPath.length).toBeLessThan(260);
+  });
+
+  it("retains a readable prefix for ordinary branches", () => {
+    const directory = buildWorktreeDirectoryName("feature/custom-dir", hash);
+    expect(directory).toBe("feature-0123abcd");
+    expect(new TextEncoder().encode(directory)).toHaveLength(WORKTREE_DIRECTORY_NAME_MAX_BYTES);
+  });
+
+  it("does not split multi-byte characters to fit the byte budget", () => {
+    for (const [branch, prefix] of [
+      ["😀".repeat(60), "😀"],
+      ["界".repeat(80), "界界"],
+    ] as const) {
+      const directory = buildWorktreeDirectoryName(branch, hash);
+      expect(directory).toBe(`${prefix}-0123abcd`);
+      expect(new TextEncoder().encode(directory).length).toBeLessThanOrEqual(
+        WORKTREE_DIRECTORY_NAME_MAX_BYTES,
+      );
+    }
+  });
+
+  it("uses only the hash when the branch does not supply a prefix", () => {
+    for (const branch of ["", "////////", "--------"]) {
+      expect(buildWorktreeDirectoryName(branch, hash)).toBe("0123abcd");
+    }
+  });
+});
 
 describe("normalizeGitRemoteUrl", () => {
   it("canonicalizes equivalent GitHub remotes across protocol variants", () => {

@@ -54,6 +54,66 @@ import {
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
+const nonShellVerifyCommands = [
+  'ec_verify(mode="test", files=["a.test.ts"])',
+  'ec_verify({ mode: "test", files: ["a.test.ts"], testName: "handles (parens) && ops" })',
+  'eccode.ec_verify(mode="lint") && mcp_eccode_ec_verify(mode="typecheck")',
+  '`ec_verify(mode="test"); ec_verify_diff()`',
+  'ec_verify {"mode":"test"}',
+];
+const shellCommandsMentioningVerify = [
+  `node -e "console.log('ec_verify(mode=test)')"`,
+  'echo "ec_verify()"',
+];
+
+describe("normalizeVerifyCmdForShell", () => {
+  const normalize = ReviewVerificationService.normalizeVerifyCmdForShell;
+
+  it("skips standalone and grouped verify tool descriptors", () => {
+    for (const descriptor of [
+      ...nonShellVerifyCommands,
+      "`ec_verify()` + `mcp_eccode.ec_verify_diff{}` AND eccode_ec_verify(), ec_verify()",
+      String.raw`ec_verify({ testName: "escaped \"quote\"; []", files: ["a.ts"] })`,
+      "ec_verify();",
+    ]) {
+      assert.strictEqual(normalize(descriptor).kind, "skip", descriptor);
+    }
+  });
+
+  it("preserves original separators between retained shell segments", () => {
+    assert.deepStrictEqual(
+      normalize('ec_verify() && echo "(one); &&" || ec_verify_diff()\r\necho two; ec_verify()'),
+      {
+        kind: "run",
+        command: 'echo "(one); &&" \r\necho two',
+        strippedToolCalls: true,
+      },
+    );
+    assert.deepStrictEqual(normalize(String.raw`echo one\;ec_verify() && ec_verify()`), {
+      kind: "run",
+      command: String.raw`echo one\;ec_verify()`,
+      strippedToolCalls: true,
+    });
+  });
+
+  it("leaves shell text and malformed descriptors unchanged", () => {
+    for (const command of [
+      ...shellCommandsMentioningVerify,
+      "  `echo ec_verify()`  ",
+      "ec_verify() > log.txt",
+      "ec_verify({files: [})",
+      "ec_verify() and",
+      "ec_verify() | echo ok",
+    ]) {
+      assert.deepStrictEqual(normalize(command), {
+        kind: "run",
+        command,
+        strippedToolCalls: false,
+      });
+    }
+  });
+});
+
 type InspectableChildCommand = {
   readonly command: string;
   readonly args: ReadonlyArray<unknown>;
@@ -4197,7 +4257,38 @@ describe("ReviewVerificationService", () => {
             return { result, spawns };
           });
 
+        for (const descriptor of nonShellVerifyCommands) {
+          const { result, spawns } = yield* runWithCmd(descriptor);
+          assert.strictEqual(result.status, "passed");
+          assert.deepInclude(result.checks, {
+            source: "verify_cmd",
+            status: "skipped",
+            exitCode: null,
+            durationMs: 0,
+            errorCount: 0,
+            warningCount: 0,
+            logTail:
+              "Skipped non-shell ec_verify tool descriptor; covered by ec_verify_diff checks.",
+          });
+          assert.lengthOf(spawns, 0);
+        }
+
+        const nodeCommand = 'node -e "process.exit(0)"';
+        for (const mixed of [
+          `${nonShellVerifyCommands[0]} && ${nodeCommand}`,
+          `${nodeCommand} && ec_verify(mode="lint")`,
+        ]) {
+          const { result, spawns } = yield* runWithCmd(mixed);
+          assert.strictEqual(result.status, "passed");
+          assert.lengthOf(spawns, 1);
+          assert.strictEqual(
+            spawns[0]!.args[4],
+            `${WINDOWS_POWERSHELL_UTF8_PREAMBLE}; ${nodeCommand}`,
+          );
+        }
+
         for (const psCmd of [
+          ...shellCommandsMentioningVerify,
           'powershell -Command "Write-Output ok"',
           '$env:FOO="bar" && node -e "process.exit(0)"',
           'Get-Content logo.svg | Select-String "svg" && Write-Output done',

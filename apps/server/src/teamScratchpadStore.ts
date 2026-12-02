@@ -4032,6 +4032,8 @@ export const claimChecklistItemForDelegation = Effect.fn(
           ),
         };
       }
+      const canClaimUnclaimedInProgress =
+        !input.repairOnly && item.status === "in_progress" && item.claim === undefined;
       const canTransferClaim =
         !input.repairOnly &&
         input.expectedPreviousClaimToken !== undefined &&
@@ -4048,7 +4050,7 @@ export const claimChecklistItemForDelegation = Effect.fn(
             ),
           };
         }
-      } else if (item.status !== "pending" && !canTransferClaim) {
+      } else if (item.status !== "pending" && !canClaimUnclaimedInProgress && !canTransferClaim) {
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",
           message:

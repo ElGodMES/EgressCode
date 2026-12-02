@@ -146,6 +146,126 @@ const COMMAND_NOT_FOUND_MESSAGE_RE =
 const VP_NOT_FOUND_OUTPUT_RE =
   /(?:'vp'|"vp"|\bvp(?:\.cmd|\.exe)?)\s*(?:is not recognized as an internal or external command|:\s*(?:command )?not found|was not found|cannot be found)|\bThe term ['"]?vp(?:\.cmd|\.exe)?['"]? is not recognized|\bcommand not found:\s*vp\b/i;
 
+export type NormalizedVerifyCmd =
+  | { readonly kind: "skip"; readonly reason: string }
+  | {
+      readonly kind: "run";
+      readonly command: string;
+      readonly strippedToolCalls: boolean;
+    };
+
+type VerifyScanState = { quote: string | undefined; closers: string[] };
+
+function isAtVerifyTopLevel(state: VerifyScanState): boolean {
+  return state.quote === undefined && state.closers.length === 0;
+}
+
+function advanceVerifyScan(text: string, index: number, state: VerifyScanState): number {
+  const character = text[index];
+  if (character === "\\" && state.quote !== "'") return index + 2;
+  if (state.quote !== undefined) {
+    if (character === state.quote) state.quote = undefined;
+  } else if (character === "'" || character === '"' || character === "`") {
+    state.quote = character;
+  } else if (character === "(" || character === "[" || character === "{") {
+    state.closers.push(character === "(" ? ")" : character === "[" ? "]" : "}");
+  } else if (
+    state.closers.length > 0 &&
+    (character === ")" || character === "]" || character === "}")
+  ) {
+    if (state.closers.pop() !== character) return -1;
+  }
+  return index + 1;
+}
+
+const VERIFY_TOOL_HEAD = /^(?:(?:mcp_)?eccode[._])?(?:ec_verify_diff|ec_verify)\s*(?=[({])/u;
+const VERIFY_TOOL_JOIN = /^(?:[,+]|\band\b)\s*/iu;
+
+function isNonShellVerifyToolSegment(segment: string): boolean {
+  let remaining = segment.trim();
+  while (remaining.length > 0) {
+    const wrapped = remaining.startsWith("`");
+    const call = wrapped ? remaining.slice(1).trimStart() : remaining;
+    const head = VERIFY_TOOL_HEAD.exec(call);
+    if (head === null) return false;
+
+    const state: VerifyScanState = { quote: undefined, closers: [] };
+    let end = head[0].length;
+    do {
+      end = advanceVerifyScan(call, end, state);
+      if (end < 0) return false;
+    } while (end < call.length && !isAtVerifyTopLevel(state));
+    if (!isAtVerifyTopLevel(state)) return false;
+
+    remaining = call.slice(end).trimStart();
+    if (wrapped) {
+      if (!remaining.startsWith("`")) return false;
+      remaining = remaining.slice(1).trimStart();
+    }
+    if (remaining.length === 0) return true;
+    const join = VERIFY_TOOL_JOIN.exec(remaining);
+    if (join === null) return false;
+    remaining = remaining.slice(join[0].length);
+  }
+  return false;
+}
+
+export function normalizeVerifyCmdForShell(verifyCmd: string): NormalizedVerifyCmd {
+  const unchanged: NormalizedVerifyCmd = {
+    kind: "run",
+    command: verifyCmd,
+    strippedToolCalls: false,
+  };
+  const trimmed = verifyCmd.trim();
+  const command =
+    trimmed.length >= 2 && trimmed.startsWith("`") && trimmed.indexOf("`", 1) === trimmed.length - 1
+      ? trimmed.slice(1, -1)
+      : trimmed;
+  const state: VerifyScanState = { quote: undefined, closers: [] };
+  const segments: Array<{ text: string; separatorBefore: string }> = [];
+  let start = 0;
+  let separatorBefore = "";
+  for (let index = 0; index < command.length;) {
+    const character = command[index];
+    const pair = command.slice(index, index + 2);
+    const separator = !isAtVerifyTopLevel(state)
+      ? undefined
+      : pair === "&&" || pair === "||" || pair === "\r\n"
+        ? pair
+        : character === ";" || character === "\n"
+          ? character
+          : undefined;
+    if (separator !== undefined) {
+      segments.push({ text: command.slice(start, index), separatorBefore });
+      index += separator.length;
+      start = index;
+      separatorBefore = separator;
+    } else {
+      index = advanceVerifyScan(command, index, state);
+      if (index < 0) return unchanged;
+    }
+  }
+  segments.push({ text: command.slice(start), separatorBefore });
+
+  const shellSegments = segments.filter(({ text }) => !isNonShellVerifyToolSegment(text));
+  if (shellSegments.length === segments.length) return unchanged;
+  const kept = shellSegments.filter(({ text }) => text.trim().length > 0);
+  if (kept.length === 0) {
+    return {
+      kind: "skip",
+      reason: "Skipped non-shell ec_verify tool descriptor; covered by ec_verify_diff checks.",
+    };
+  }
+  return {
+    kind: "run",
+    command: kept
+      .map(({ text, separatorBefore }, index) => (index === 0 ? text : separatorBefore + text))
+      .join("")
+      .trim(),
+    strippedToolCalls: true,
+  };
+}
+
 function usesWindowsCmdChainShell(verifyCmd: string): boolean {
   return (
     WINDOWS_CMD_CHAIN_OPERATOR_RE.test(verifyCmd) &&
@@ -3484,15 +3604,28 @@ export const make = Effect.gen(function* () {
         currentSource = null;
       }
 
-      if (input.verifyCmd !== undefined) {
+      const normalizedVerifyCmd =
+        input.verifyCmd !== undefined ? normalizeVerifyCmdForShell(input.verifyCmd) : undefined;
+      if (normalizedVerifyCmd?.kind === "skip") {
+        completedChecks.push({
+          source: "verify_cmd",
+          status: "skipped",
+          exitCode: null,
+          durationMs: 0,
+          errorCount: 0,
+          warningCount: 0,
+          logTail: normalizedVerifyCmd.reason,
+        });
+      } else if (normalizedVerifyCmd?.kind === "run") {
+        const command = normalizedVerifyCmd.command;
         currentSource = "verify_cmd";
         currentStepStartMs = yield* Clock.currentTimeMillis;
         const isWin32 = (yield* HostProcess.Platform) === "win32";
         const shellStep = isWin32
-          ? usesWindowsCmdChainShell(input.verifyCmd)
+          ? usesWindowsCmdChainShell(command)
             ? yield* runSpawnedStep({
                 source: "verify_cmd",
-                command: `chcp 65001 >nul 2>nul & ${input.verifyCmd}`,
+                command: `chcp 65001 >nul 2>nul & ${command}`,
                 args: [],
                 cwd: effectiveRoot,
                 env: sanitizedEnv,
@@ -3506,7 +3639,7 @@ export const make = Effect.gen(function* () {
                   "-NoProfile",
                   "-NonInteractive",
                   "-Command",
-                  `${WINDOWS_POWERSHELL_UTF8_PREFIX}${input.verifyCmd}`,
+                  `${WINDOWS_POWERSHELL_UTF8_PREFIX}${command}`,
                 ],
                 cwd: effectiveRoot,
                 env: sanitizedEnv,
@@ -3514,7 +3647,7 @@ export const make = Effect.gen(function* () {
           : yield* runSpawnedStep({
               source: "verify_cmd",
               command: "/bin/sh",
-              args: ["-c", input.verifyCmd],
+              args: ["-c", command],
               cwd: effectiveRoot,
               env: sanitizedEnv,
             });
@@ -3605,7 +3738,8 @@ export const make = Effect.gen(function* () {
         summary: anyFailed
           ? rootErrorSignature || "verifyDiff failed"
           : `verifyDiff passed (${completedChecks.length} checks)`,
-        command: input.verifyCmd ?? "ec_verify_diff",
+        command:
+          normalizedVerifyCmd?.kind === "run" ? normalizedVerifyCmd.command : "ec_verify_diff",
       });
       if (
         anyFailed &&

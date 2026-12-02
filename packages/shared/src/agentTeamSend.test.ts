@@ -570,6 +570,32 @@ describe("buildAgentTeamLeadPrompt", () => {
     expect(distinctPlannerOnly).toContain('Use for: read-only planning. teammateId "planner".');
   });
 
+  it("names every assigned teammate in a lane even when selections differ", () => {
+    const orchestrator = { instanceId: claudeId, model: "claude-opus-4-6" };
+    const coder = { instanceId: codexId, model: "gpt-5.4" };
+    const debuggerSelection = { instanceId: claudeId, model: "claude-sonnet-4-6" };
+    const prompt = (roleAssignments: Record<string, ModelSelection>) =>
+      buildAgentTeamLeadPrompt({
+        selections: Object.values(roleAssignments),
+        roleAssignments,
+        roles: ALL_BUILT_IN_AGENT_ROLES,
+        isFollowUp: false,
+        providerFor,
+      })!.leadPrompt;
+
+    const roster = prompt({
+      orchestrator,
+      coder,
+      debugger: debuggerSelection,
+      reviewer: debuggerSelection,
+      "security-reviewer": coder,
+    });
+    for (const id of ["coder", "debugger", "reviewer", "security-reviewer"]) {
+      expect(roster).toContain(`teammateId "${id}".`);
+    }
+    expect(prompt({ orchestrator, coder })).not.toContain('teammateId "coder".');
+  });
+
   it("preserves updated orchestratorSelection and concise follow-up instructions on existing team threads", () => {
     const initialOrchestrator: ModelSelection = {
       instanceId: claudeId,

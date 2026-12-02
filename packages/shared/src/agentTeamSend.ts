@@ -425,17 +425,11 @@ export function formatAgentTeamLeadPrompt(input: {
   readonly sanitizeSelection?: (selection: ModelSelection) => ModelSelection;
   readonly isFollowUp: boolean;
 }): string {
-  const assignedSelectionKey = (lane: OrchestratorMcpTaskRole, selection: ModelSelection) =>
-    `${lane}\0${selection.instanceId}\0${selection.model}`;
-  const laneSelectionCounts = new Map<string, number>();
-  for (const role of input.roles) {
-    if (role.id === "orchestrator") continue;
-    const assigned = input.roleAssignments.get(role.id);
-    if (!assigned) continue;
-    const selection = input.sanitizeSelection?.(assigned) ?? assigned;
-    const lane = agentTeamTeammateLane(role.id);
-    const key = assignedSelectionKey(lane, selection);
-    laneSelectionCounts.set(key, (laneSelectionCounts.get(key) ?? 0) + 1);
+  const laneCounts = new Map<OrchestratorMcpTaskRole, number>();
+  for (const [roleId, assigned] of input.roleAssignments) {
+    if (roleId === "orchestrator" || !assigned) continue;
+    const lane = agentTeamTeammateLane(roleId);
+    laneCounts.set(lane, (laneCounts.get(lane) ?? 0) + 1);
   }
   const rosterLine = (assigned: ModelSelection, role?: AgentRole) => {
     const selection = input.sanitizeSelection?.(assigned) ?? assigned;
@@ -451,8 +445,7 @@ export function formatAgentTeamLeadPrompt(input: {
     const summary = BUILTIN_TEAMMATE_CAPABILITIES.get(id)?.[1] ?? "general support";
     const teammateHint =
       role !== undefined &&
-      (role.id !== IMPLICIT_TEAMMATE_IDS[lane] ||
-        (laneSelectionCounts.get(assignedSelectionKey(lane, selection)) ?? 0) > 1)
+      (role.id !== IMPLICIT_TEAMMATE_IDS[lane] || (laneCounts.get(lane) ?? 0) > 1)
         ? ` teammateId ${JSON.stringify(role.id)}.`
         : "";
     const optionsHint =

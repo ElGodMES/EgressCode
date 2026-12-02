@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { WORKTREE_DIRECTORY_NAME_MAX_BYTES } from "@egresscode/shared/git";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import { assert, it, describe } from "@effect/vitest";
 import { afterAll, vi } from "vite-plus/test";
@@ -7545,10 +7546,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           pathService.dirname(created.worktree.path),
           pathService.join(worktreesDirectory, pathService.basename(cwd)),
         );
-        assert.match(
-          pathService.basename(created.worktree.path),
-          /^feature-custom-dir-[0-9a-f]{16}$/,
-        );
+        assert.match(pathService.basename(created.worktree.path), /^feature-[0-9a-f]{8}$/);
         assert.equal(yield* fileSystem.exists(created.worktree.path), true);
 
         yield* git(cwd, ["worktree", "remove", "--force", created.worktree.path]);
@@ -7630,6 +7628,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           "界".repeat(80),
           "z".repeat(40),
           "z".repeat(41),
+          "ec/fix-orchestration-and-verification-friction-points",
         ];
         for (const branch of branches) {
           const created = yield* driver.createWorktree(
@@ -7637,11 +7636,17 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             { worktreesDirectory },
           );
           const folder = pathService.basename(created.worktree.path);
-          assert.isAtMost(Buffer.byteLength(folder), 40);
+          assert.isAtMost(Buffer.byteLength(folder), WORKTREE_DIRECTORY_NAME_MAX_BYTES);
+          const nestedWindowsPath = [
+            String.raw`C:\Users\AaronYumul\.ec\worktrees\EgressCode`,
+            folder,
+            String.raw`.repos\alchemy-effect\packages\integration-tests\test\Cloudflare\Workers\fixtures\prisma-orm\migrations\snapshots\03524e20386e10a155733715778d8ff1bb8d54ad14d4d11110c0a4de5e4864d6\contract.json`,
+          ].join("\\");
+          assert.isBelow(nestedWindowsPath.length, 260);
           assert.equal(yield* git(created.worktree.path, ["branch", "--show-current"]), branch);
           assert.include(
             yield* git(cwd, ["-c", "core.quotePath=false", "worktree", "list", "--porcelain"]),
-            `worktree ${created.worktree.path}`,
+            `worktree ${created.worktree.path.replace(/\\/g, "/")}`,
           );
           folders.add(folder);
         }

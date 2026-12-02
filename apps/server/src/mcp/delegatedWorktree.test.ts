@@ -26,6 +26,7 @@ import {
   sanitizeBranchFragment,
   sanitizeDelegatedTaskSlug,
   sanitizeFeatureBranchName,
+  WORKTREE_DIRECTORY_NAME_MAX_BYTES,
 } from "@egresscode/shared/git";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import * as Cause from "effect/Cause";
@@ -578,6 +579,35 @@ describe("delegatedWorktree slug sanitization and branch naming", () => {
 });
 
 describe("delegatedWorktree base ref resolution and worktree creation in real git repos", () => {
+  it.live("keeps the generated directory short while preserving a readable delegated branch", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const git = yield* GitVcsDriver.GitVcsDriver;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-wt-name-" });
+        const repo = path.join(root, "repo");
+        yield* initRepoWithCommit(repo, "main", "app.txt", "v1\n", "initial main");
+
+        const provisioned = yield* provisionDelegatedWorktree(git, {
+          cwd: repo,
+          title: "Fix orchestration and verification friction points for long delegated worktrees",
+          createOptions: () => ({ worktreesDirectory: path.join(root, "worktrees") }),
+        });
+        assert.match(provisioned.branch, /^ec\/fix-orchestration-and-verification/);
+        assert.isAtMost(provisioned.branch.slice(3).length, DELEGATED_WORKTREE_SLUG_MAX_LENGTH);
+        const directory = path.basename(provisioned.worktree.worktree.path);
+        assert.isAtMost(Buffer.byteLength(directory), WORKTREE_DIRECTORY_NAME_MAX_BYTES);
+        const nestedWindowsPath = [
+          String.raw`C:\Users\AaronYumul\.ec\worktrees\EgressCode`,
+          directory,
+          String.raw`.repos\alchemy-effect\packages\integration-tests\test\Cloudflare\Workers\fixtures\prisma-orm\migrations\snapshots\03524e20386e10a155733715778d8ff1bb8d54ad14d4d11110c0a4de5e4864d6\contract.json`,
+        ].join("\\");
+        assert.isBelow(nestedWindowsPath.length, 260);
+      }),
+    ).pipe(Effect.provide(realGitLayer("delegated-wt-name-"))),
+  );
+
   it.live(
     "fetches latest remote default main tip even when local main is stale and parent checkout is dirty",
     () =>

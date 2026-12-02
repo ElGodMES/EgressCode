@@ -14395,6 +14395,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           );
 
           interface MockClaimTask {
+            readonly commandId: CommandId;
             readonly id: NodeId;
             readonly childThreadId: ThreadId;
             readonly prompt: string;
@@ -14514,6 +14515,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                       id,
                       childThreadId: derivedChildId,
                       prompt: command.task,
+                      commandId: command.commandId,
                       status: "running",
                       summary: null,
                     });
@@ -14588,14 +14590,19 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               action: "set",
               items: [
                 { id: "item-done", text: "Already done", status: "completed" },
-                { id: "item-busy", text: "Already busy", status: "in_progress" },
+                { id: "item-busy", text: "Already busy", status: "pending" },
                 { id: "item-child-touch", text: "Child touches in_progress", status: "pending" },
                 { id: "item-recreate", text: "Deleted and recreated", status: "pending" },
                 { id: "item-replace", text: "Overlapping replacement", status: "pending" },
               ],
             });
 
-            // Reject already-completed and already-in_progress checklist items.
+            yield* claimChecklistItemForDelegation(scratchpadScope, {
+              id: "item-busy",
+              claimToken: "active-busy-claim",
+            });
+
+            // Reject completed items and items with an active claim.
             const errDone = yield* service
               .delegateTask(scope, { task: "Done", checklistItemId: "item-done" })
               .pipe(Effect.flip);
@@ -14607,6 +14614,37 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               .pipe(Effect.flip);
             assert.equal(errBusy.code, "invalid_request");
             assert.include(errBusy.message, "already in progress");
+
+            for (const owner of [undefined, "coder"]) {
+              const id = `item-new-${owner ?? "unowned"}`;
+              yield* mutateTeamChecklist(scratchpadScope, {
+                action: "add",
+                items: [{ id, text: "New work in progress", status: "in_progress", owner }],
+              });
+              const request = {
+                role: "implementation" as const,
+                task: "Implement the new item",
+                checklistItemId: id,
+                mode: "async" as const,
+              };
+              const task = yield* service.delegateTask(scope, {
+                ...request,
+                clientRequestId: `claim-${id}`,
+              });
+              const dispatched = (yield* Ref.get(tasksRef)).get(task.taskId);
+              assert.isDefined(dispatched);
+              const item = (yield* readTeamChecklist(scratchpadScope)).items.find(
+                (entry) => entry.id === id,
+              );
+              assert.equal(item?.claim, dispatched!.commandId);
+              const competing = yield* service
+                .delegateTask(scope, { ...request, clientRequestId: `compete-${id}` })
+                .pipe(Effect.flip);
+              assert.equal(competing.code, "invalid_request");
+              assert.include(competing.message, "already in progress");
+              yield* finishTask(task.taskId, "completed", "New item implemented.");
+              yield* service.taskStatus(scope, task.taskId);
+            }
 
             // Redundant child update_item(status: "in_progress") preserves claim so settlement completes.
             const childTouchTask = yield* service.delegateTask(scope, {
@@ -14628,6 +14666,22 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             );
             assert.equal(touchedItem?.status, "in_progress");
             assert.isUndefined(touchedItem?.claim);
+            const fixTask = yield* service.delegateTask(scope, {
+              role: "implementation",
+              checklistItemId: "item-child-touch",
+              task: "Apply a follow-up fix to the same item",
+              mode: "async",
+              clientRequestId: "req-f3-child-touch-fix",
+            });
+            const fixDispatch = (yield* Ref.get(tasksRef)).get(fixTask.taskId);
+            assert.isDefined(fixDispatch);
+            const fixedItem = (yield* readTeamChecklist(scratchpadScope)).items.find(
+              (item) => item.id === "item-child-touch",
+            );
+            assert.equal(fixedItem?.status, "in_progress");
+            assert.equal(fixedItem?.claim, fixDispatch!.commandId);
+            yield* finishTask(fixTask.taskId, "completed", "Follow-up fix implemented.");
+            yield* service.taskStatus(scope, fixTask.taskId);
 
             // Same-ID remove_item + add recreation is NOT overwritten by stale delegate settlement.
             const recreateTask = yield* service.delegateTask(scope, {
@@ -20653,6 +20707,90 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           ),
         );
       }),
+  );
+
+  it.effect("delegates and resumes using roster hints in ambiguous team-slot lanes", () =>
+    Effect.gen(function* () {
+      const second = { ...briefSelection, model: "gpt-5.4-mini" };
+      const lead = { instanceId: codexInstanceId, model: "lead" };
+      const assignments = {
+        orchestrator: lead,
+        coder: briefSelection,
+        debugger: second,
+        reviewer: second,
+        "security-reviewer": briefSelection,
+      };
+      const roles = [
+        { id: "coder", label: "Coder" },
+        { id: "debugger", label: "Debugger" },
+        { id: "reviewer", label: "Reviewer" },
+        { id: "security-reviewer", label: "Security Reviewer" },
+      ].map((role) => ({ ...role, fallbackModelSelection: briefSelection }));
+      const fixture = yield* makePlanDelegationFixture(undefined, {
+        openingMessages: () => [
+          {
+            id: MessageId.make("message:plan-opening"),
+            runId: RunId.make("run:plan-parent-matrix"),
+            role: "user",
+            teamSlot: "team1",
+          },
+        ],
+        agentRoleAssignments: assignments,
+        remoteProviders: [],
+      });
+      yield* Ref.set(fixture.rolesRef, roles);
+      const roster = buildAgentTeamLeadPrompt({
+        selections: Object.values(assignments),
+        roleAssignments: assignments,
+        roles,
+        isFollowUp: false,
+        providerFor: (instanceId) => ({
+          instanceId,
+          displayName: "Codex",
+          enabled: true,
+          isAvailable: true,
+          status: "ready",
+        }),
+      })!.leadPrompt;
+      const requestFromRow = (label: string, lane: "implementation" | "review") => {
+        const row = roster.split("\n").find((line) => line.startsWith(`- ${label} (`)) ?? "";
+        const role = /role "(implementation|review)"/.exec(row)?.[1];
+        const teammateId = /teammateId "([^"]+)"/.exec(row)?.[1];
+        const provider = /providerInstanceId "([^"]+)"/.exec(row)?.[1];
+        const model = /model "([^"]+)"/.exec(row)?.[1];
+        assert.equal(role, lane);
+        assert.isDefined(teammateId);
+        assert.isDefined(provider);
+        assert.isDefined(model);
+        return {
+          role: lane,
+          teammateId,
+          target: { providerInstanceId: ProviderInstanceId.make(provider!), model: model! },
+          task: `Run ${label} work.`,
+        };
+      };
+
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const coder = requestFromRow("Coder", "implementation");
+        const ambiguous = yield* service
+          .delegateTask(fixture.planScope, { ...coder, teammateId: undefined })
+          .pipe(Effect.flip);
+        assert.equal(ambiguous.code, "invalid_request");
+        assert.include(ambiguous.message, "pass teammateId: coder, debugger");
+        const coding = yield* service.delegateTask(fixture.planScope, coder);
+        yield* service.delegateTask(fixture.planScope, requestFromRow("Reviewer", "review"));
+        yield* fixture.markFailed(coding.taskId);
+        yield* service.delegateTask(fixture.planScope, {
+          role: "implementation",
+          resumeFromTaskId: coding.taskId,
+          task: "Resume coding with the same teammate.",
+        });
+        assert.lengthOf(yield* Ref.get(fixture.dispatchedRef), 3);
+      }).pipe(
+        Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(fixture.dependencies))),
+      );
+    }),
   );
 
   it.effect.each(["local", "linked"] as const)(
@@ -27091,7 +27229,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               })
               .pipe(Effect.flip);
             assert.equal(duplicate.code, "invalid_request");
-            assert.include(duplicate.message, "already assigned to active task");
+            assert.include(duplicate.message, "already in progress on active task");
 
             // 3. Second concurrent agent (review round #1) succeeds and preserves verification budget.
             const review1 = yield* service.delegateTask(scope, {

@@ -155,6 +155,28 @@ export function isTemporaryWorktreeBranch(refName: string): boolean {
   return TEMP_WORKTREE_BRANCH_PATTERN.test(refName.trim().toLowerCase());
 }
 
+export const WORKTREE_DIRECTORY_PREFIX_MAX_BYTES = 7;
+export const WORKTREE_DIRECTORY_HASH_LENGTH = 8;
+export const WORKTREE_DIRECTORY_NAME_MAX_BYTES =
+  WORKTREE_DIRECTORY_PREFIX_MAX_BYTES + 1 + WORKTREE_DIRECTORY_HASH_LENGTH;
+
+const worktreeDirUtf8Encoder = new TextEncoder();
+
+export function buildWorktreeDirectoryName(targetBranch: string, hashHex: string): string {
+  const shortHash = hashHex.slice(0, WORKTREE_DIRECTORY_HASH_LENGTH).toLowerCase();
+  let prefix = "";
+  for (const character of targetBranch.replace(/\//g, "-")) {
+    if (
+      worktreeDirUtf8Encoder.encode(prefix + character).length > WORKTREE_DIRECTORY_PREFIX_MAX_BYTES
+    ) {
+      break;
+    }
+    prefix += character;
+  }
+  const trimmedPrefix = prefix.replace(/^-+|-+$/g, "");
+  return trimmedPrefix.length > 0 ? `${trimmedPrefix}-${shortHash}` : shortHash;
+}
+
 export const DELEGATED_WORKTREE_SLUG_MAX_LENGTH = 48;
 export const DELEGATED_WORKTREE_BRANCH_MAX_ATTEMPTS = 20;
 

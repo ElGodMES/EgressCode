@@ -36,7 +36,10 @@ import {
   type ReviewDiffPreviewSource,
   type VcsRef,
 } from "@egresscode/contracts";
-import { dedupeRemoteBranchesWithLocalMatches } from "@egresscode/shared/git";
+import {
+  buildWorktreeDirectoryName,
+  dedupeRemoteBranchesWithLocalMatches,
+} from "@egresscode/shared/git";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import { compactTraceAttributes } from "@egresscode/shared/observability";
 import { decodeJsonResult } from "@egresscode/shared/schemaJson";
@@ -5593,13 +5596,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }
       const identity = `${yield* readGitCommonDir(input.cwd)}\0${targetBranch}`;
       const hash = yield* digest.digest(Digest.sha256, new TextEncoder().encode(identity));
-      // UTF-8 bytes bound UTF-16 length too, leaving room for files on Windows.
-      let prefix = "";
-      for (const character of targetBranch.replace(/\//g, "-")) {
-        if (Buffer.byteLength(prefix + character) > 23) break;
-        prefix += character;
-      }
-      const basePath = path.join(parentDir, repoName, `${prefix}-${Hex.encode(hash).slice(0, 16)}`);
+      const basePath = path.join(
+        parentDir,
+        repoName,
+        buildWorktreeDirectoryName(targetBranch, Hex.encode(hash)),
+      );
       // The name is stable per branch, so a folder left by an earlier worktree must not block it.
       worktreePath = basePath;
       for (

@@ -2064,6 +2064,41 @@ it.effect(
         (entry) => entry.id === "item-zerodep-coder-fail",
       );
       expect(coderItemAfterFail?.verificationRetryCount).toBe(1);
+
+      yield* Effect.gen(function* () {
+        const scope = yield* teamScratchpadScope(orchestratorThreadId);
+        yield* mutateTeamChecklist(scope, {
+          action: "set",
+          expectedRevision: checklistAfterCoderFail.revision,
+          items: checklistAfterCoderFail.items.map((item) =>
+            item.id === "item-zerodep-win"
+              ? { ...item, verifyCmd: 'ec_verify(mode="test", files=["logo.svg"])' }
+              : item,
+          ),
+        });
+      }).pipe(Effect.provide(configLayer.pipe(Layer.provideMerge(NodeServices.layer))));
+
+      const spawnCount = spawns.length;
+      const descriptorOutcome = yield* Effect.gen(function* () {
+        const built = yield* ReviewToolkit;
+        return yield* built
+          .handle("ec_verify_diff", {})
+          .pipe(Stream.unwrap, Stream.run(Sink.last()), Effect.flatMap(Effect.fromOption));
+      }).pipe(
+        Effect.provide(layer),
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provideService(
+          McpInvocationContext.McpInvocationContext,
+          scopeFor(reviewerThreadId),
+        ),
+      );
+
+      const descriptorResult = yield* decodeReviewVerifyDiffResult(descriptorOutcome.result);
+      expect(descriptorResult.status).toBe("passed");
+      expect(descriptorResult.checks).toContainEqual(
+        expect.objectContaining({ source: "verify_cmd", status: "skipped", exitCode: null }),
+      );
+      expect(spawns).toHaveLength(spawnCount);
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 

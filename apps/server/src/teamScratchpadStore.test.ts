@@ -4019,6 +4019,43 @@ it.effect(
     ).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect("claims an unclaimed in-progress item only for a fresh delegation", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const repoDir = yield* fs.makeTempDirectoryScoped({ prefix: "team-pad-unclaimed-" });
+      const configLayer = ServerConfig.ServerConfig.layerTest(repoDir, path.join(repoDir, "state"));
+      yield* Effect.gen(function* () {
+        const scope = yield* teamScratchpadScope(ThreadId.make("thread:team-unclaimed"));
+        const id = "item-unclaimed";
+        yield* mutateTeamChecklist(scope, {
+          action: "set",
+          items: [{ id, text: "Ready to claim", status: "in_progress" }],
+        });
+
+        yield* claimChecklistItemForDelegation(scope, {
+          id,
+          claimToken: "repair",
+          repairOnly: true,
+        });
+        const [unclaimed] = (yield* readTeamChecklist(scope)).items;
+        expect(unclaimed?.status).toBe("in_progress");
+        expect(unclaimed?.claim).toBeUndefined();
+
+        yield* claimChecklistItemForDelegation(scope, { id, claimToken: "first" });
+        expect((yield* readTeamChecklist(scope)).items[0]?.claim).toBe("first");
+        const error = yield* claimChecklistItemForDelegation(scope, {
+          id,
+          claimToken: "second",
+        }).pipe(Effect.flip);
+        expect(error.code).toBe("invalid_request");
+        expect(error.message).toContain("already in progress");
+      }).pipe(Effect.provide(configLayer));
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect(
   "does not auto-complete a reopened checklist item on Coder settlement using a stale historical independent_review",
   () =>

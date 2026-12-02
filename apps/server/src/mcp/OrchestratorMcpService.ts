@@ -9135,7 +9135,12 @@ const make = Effect.gen(function* () {
         );
         effectiveRoles = roster.roles;
         const teammateId =
-          req.teammateId ?? (req.role === undefined ? preloadedResumeBrief?.teammateId : undefined);
+          req.teammateId ??
+          (preloadedResumeBrief?.teammateId !== undefined &&
+          (req.role === undefined ||
+            matchesInheritedResumeRole(req.role, preloadedResumeBrief.teammateId))
+            ? preloadedResumeBrief.teammateId
+            : undefined);
         const matches = roster.roles.filter(
           (role) =>
             role.id !== "orchestrator" &&
@@ -9146,11 +9151,15 @@ const make = Effect.gen(function* () {
                 ownRoleAssignment(roster.assignments, role.id) !== undefined),
         );
         selectedTeammate = matches.length === 1 ? matches[0] : undefined;
-        if (!selectedTeammate)
+        if (!selectedTeammate) {
+          const candidateIds = matches.map((role) => role.id);
           return yield* failure(
             "invalid_request",
-            "Name one configured teammate from the selected team.",
+            candidateIds.length > 1
+              ? `Name one configured teammate from the selected team (pass teammateId: ${candidateIds.join(", ")}).`
+              : "Name one configured teammate from the selected team.",
           );
+        }
         pinned = ownRoleAssignment(roster.assignments, selectedTeammate.id);
         if (!pinned || !roster.available(pinned))
           return yield* failure(
@@ -9500,7 +9509,12 @@ const make = Effect.gen(function* () {
           }
           return;
         }
-        if (item.status === "in_progress" && item.claim === options.claimToken) return;
+        if (
+          item.status === "in_progress" &&
+          (item.claim === undefined || item.claim === options.claimToken)
+        ) {
+          return;
+        }
         if (
           options.expectedPreviousClaimToken !== undefined &&
           item.status === "in_progress" &&
@@ -11009,7 +11023,7 @@ const make = Effect.gen(function* () {
                     if (activeContext?.checklistItemId === effectiveChecklistItemId) {
                       return yield* failure(
                         "invalid_request",
-                        `Checklist item ${effectiveChecklistItemId} is already assigned to active task ${activeCandidate.id}. Wait for it to finish or cancel it before reassigning.`,
+                        `Checklist item ${effectiveChecklistItemId} is already in progress on active task ${activeCandidate.id}. Wait for it to finish or cancel it before reassigning.`,
                       );
                     }
                   }
