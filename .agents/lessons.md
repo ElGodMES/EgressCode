@@ -31,7 +31,7 @@
   <!-- ec_lesson: {"updatedAt":"2026-11-19T00:00:00.000Z","occurrences":1,"roles":["coder","reviewer"],"paths":["packages/shared/src/agentTeamSend.ts","apps/web/src/components/chat"],"severity":"medium"} -->
 - 61c42511 When changing a scratchpad limit stated in MiB, verify the unit and scope explicitly. Effect Schema.isMaxLength uses UTF-16 code units, and a per-call append limit does not bound the stored file or the full MCP and WebSocket read responses.
   <!-- ec_lesson: {"updatedAt":"2026-11-19T00:00:00.000Z","occurrences":1,"roles":["planner","coder","reviewer","inspector"],"paths":["apps/server/src/teamScratchpadStore.ts","apps/server/src/mcp/toolkits/scratchpad","packages/shared/src/scratchpad.ts","packages/contracts/src/orchestrationV2.ts"],"severity":"high"} -->
-- ccbd7a0c On this machine `vp run dist:desktop:win:x64` fails with BundleNotSelfContainedError because C:\Users\elgod\node_modules is visible from the default temp dir. Set TEMP and TMP to a folder outside C:\Users\elgod (not inside the repo) for the build; `vp` is not on PATH in agent shells, use node_modules\.bin\vp.cmd.
+- ccbd7a0c On this machine `vp run dist:desktop:win:x64` fails with BundleNotSelfContainedError because C:\Users\<user>\node_modules is visible from the default temp dir. Set TEMP and TMP to a folder outside C:\Users\<user> (not inside the repo) for the build; `vp` is not on PATH in agent shells, use node_modules\.bin\vp.cmd.
   <!-- ec_lesson: {"updatedAt":"2026-11-19T00:00:00.000Z","occurrences":1,"roles":["orchestrator","coder","reviewer"],"paths":["apps/desktop","scripts"],"severity":"high"} -->
 
 ## 2026-11-20
@@ -164,14 +164,14 @@
   <!-- ec_lesson: {"updatedAt":"2026-11-22T16:25:08.056Z","occurrences":1,"roles":["coder","reviewer"],"paths":["apps/server/src/teamScratchpadStore.ts","apps/server/src/mcp/OrchestratorMcpService.ts"],"severity":"high"} -->
 - ca68674a When the default lead roster is compressed, resolve the effective delegated role and put its full brief in the child prompt. Frame sibling reports by exact length so text inside a report cannot influence fallback role inference.
   <!-- ec_lesson: {"updatedAt":"2026-11-22T16:29:29.948Z","occurrences":1,"paths":["apps/server/src/mcp/delegatedTaskModes.ts"]} -->
-- 7017932e On this Windows checkout, `node scripts/build-desktop-artifact.ts --platform win --target nsis --arch x64` fails in two env ways: (1) `spawn vp ENOENT` — prepend `node_modules\.bin` to PATH; (2) `BundleNotSelfContainedError` because `C:\Users\elgod\node_modules` shadows the extracted sidecar probe — set TMPDIR/TEMP/TMP to a path with no node_modules ancestry (e.g. `C:\ecbuild-tmp`).
+- 7017932e On this Windows checkout, `node scripts/build-desktop-artifact.ts --platform win --target nsis --arch x64` fails in two env ways: (1) `spawn vp ENOENT` — prepend `node_modules\.bin` to PATH; (2) `BundleNotSelfContainedError` because `C:\Users\<user>\node_modules` shadows the extracted sidecar probe — set TMPDIR/TEMP/TMP to a path with no node_modules ancestry (e.g. `C:\ecbuild-tmp`).
   <!-- ec_lesson: {"updatedAt":"2026-11-22T23:38:26.742Z","occurrences":1,"roles":["orchestrator","coder"],"paths":["scripts/build-desktop-artifact.ts"],"severity":"medium"} -->
 
 ## 2026-11-23
 
 - 65305ab8 When inspecting Effect v4 Schema check annotations for custom error formatting: Schema.isMinLength/isMaxLength store bounds under representation.payload.minLength/maxLength (not minimum/maximum), Schema.isBetween uses representation.id 'effect/schema/isBetween' ({minimum, maximum}), custom filters like TrimmedNonEmptyString only set annotations.expected, and Predicate.isObject(arr) is false for arrays when traversing Pointer paths.
   <!-- ec_lesson: {"updatedAt":"2026-11-23T04:23:44.576Z","occurrences":1,"roles":["coder","reviewer"],"paths":["apps/server/src/mcp/McpHttpServer.ts"],"severity":"medium"} -->
-- 80bf794f In ec worktrees, node_modules workspace links (@egresscode/provider-acp etc.) resolve to the MAIN checkout (C:\Github\EgressCode), so apps/server tests do not exercise worktree edits to packages/_. Cover package changes with tests inside that package using relative imports (e.g. packages/provider-acp/src/server/_.test.ts importing ./adapter.ts).
+- 80bf794f In ec worktrees, node_modules workspace links (@egresscode/provider-acp etc.) resolve to the MAIN checkout (<main-checkout>), so apps/server tests do not exercise worktree edits to packages/_. Cover package changes with tests inside that package using relative imports (e.g. packages/provider-acp/src/server/_.test.ts importing ./adapter.ts).
   <!-- ec_lesson: {"updatedAt":"2026-11-23T14:14:03.062Z","occurrences":1,"roles":["coder","reviewer"],"paths":["packages/provider-acp/src/server/adapter.ts","apps/server/src/provider/Layers/AcpAdapterV2.test.ts"],"severity":"medium"} -->
 - 791a109a In ec_verify_diff verifyCmd on Windows, commands run through PowerShell: use `& .\node_modules\.bin\vp.cmd ...` syntax. A bare `vp test run ...` fails with "Unexpected token 'vp'" (the built-in typecheck/lint/test checks still run and cover the scoped files regardless).
   <!-- ec_lesson: {"updatedAt":"2026-11-23T21:12:59.530Z","occurrences":1,"roles":["coder","reviewer"],"paths":["apps/server/src/mcp/McpHttpServer.test.ts"],"severity":"low"} -->
@@ -195,7 +195,7 @@
 
 ## 2026-11-25
 
-- f5802810 In C:\Github\EgressCode, .vite-hooks/pre-commit runs vp staged, whose '*' task (vite.config.ts) runs tree-wide `vp fmt --no-error-on-unmatched-pattern` and auto-stages unstaged concurrent files that get formatted. When committing a strict subset alongside concurrent edits, run fmt/lint/knip explicitly, commit with --no-verify, and verify `git show --name-only --format="" HEAD` before pushing.
+- f5802810 In <main-checkout>, .vite-hooks/pre-commit runs vp staged, whose '*' task (vite.config.ts) runs tree-wide `vp fmt --no-error-on-unmatched-pattern` and auto-stages unstaged concurrent files that get formatted. When committing a strict subset alongside concurrent edits, run fmt/lint/knip explicitly, commit with --no-verify, and verify `git show --name-only --format="" HEAD` before pushing.
   <!-- ec_lesson: {"updatedAt":"2026-11-25T00:43:21.441Z","occurrences":1,"roles":["orchestrator","coder"],"paths":["vite.config.ts",".vite-hooks/pre-commit"],"severity":"high"} -->
 - 326bc6ef When unlinking junctions in a worktree before vp.cmd i, also unlink scripts/node_modules, evals/node_modules, infra/_/node_modules, and oxlint-plugin-eccode/node_modules (not just apps/_ and packages/*). Otherwise pnpm writes through them and points the main checkout back into the worktree, poisoning node_modules/.vitest-cache with cross-worktree imports (--no-cache does not clear it; delete node_modules/.vitest-cache after refreshing links).
   <!-- ec_lesson: {"updatedAt":"2026-11-25T04:45:10.354Z","occurrences":1,"roles":["orchestrator","coder"],"severity":"medium"} -->

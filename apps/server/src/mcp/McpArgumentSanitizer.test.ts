@@ -871,39 +871,39 @@ describe("sanitizeToolArguments", () => {
   it("infers ec_build_hint path from single-root absolute files and canonicalizes aliases while leaving ambiguous calls for handler diagnostics", () => {
     const resolveMappedDrive = (candidatePath: string): string | undefined => {
       const lower = candidatePath.toLowerCase();
-      if (lower === "z:\\web") return "\\\\server\\Egress\\HWSCH\\Web";
+      if (lower === "z:\\web") return "\\\\server\\Share\\Project\\Web";
       if (lower.startsWith("z:\\web\\")) {
-        return `\\\\server\\Egress\\HWSCH\\Web\\${candidatePath.slice("z:\\web\\".length)}`;
+        return `\\\\server\\Share\\Project\\Web\\${candidatePath.slice("z:\\web\\".length)}`;
       }
       return undefined;
     };
 
     const multiRootContext: McpSanitizerRootContext = {
-      defaultRoot: "C:\\RustWeb",
-      allowedRoots: ["C:\\RustWeb", "\\\\server\\Egress\\HWSCH\\Web"],
+      defaultRoot: "C:\\WorkspaceApi",
+      allowedRoots: ["C:\\WorkspaceApi", "\\\\server\\Share\\Project\\Web"],
       resolveNativeIdentity: resolveMappedDrive,
       platform: "win32",
     };
 
     const inferredWin = sanitizeToolArguments(
       "ec_build_hint",
-      { files: ["c:/rustweb/src/lib.rs", "C:\\RustWeb\\Cargo.toml"] },
+      { files: ["c:/workspaceapi/src/lib.rs", "C:\\WorkspaceApi\\Cargo.toml"] },
       multiRootContext,
     );
     expect(inferredWin.args).toEqual({
-      path: "C:\\RustWeb",
-      files: ["C:\\RustWeb\\src\\lib.rs", "C:\\RustWeb\\Cargo.toml"],
+      path: "C:\\WorkspaceApi",
+      files: ["C:\\WorkspaceApi\\src\\lib.rs", "C:\\WorkspaceApi\\Cargo.toml"],
     });
     expect(inferredWin.coercions).toContain("root_inferred_from_abs_path");
 
     const inferredBlankPath = sanitizeToolArguments(
       "ec_build_hint",
-      { path: "   ", files: ["c:/rustweb/src/lib.rs"] },
+      { path: "   ", files: ["c:/workspaceapi/src/lib.rs"] },
       multiRootContext,
     );
     expect(inferredBlankPath.args).toEqual({
-      path: "C:\\RustWeb",
-      files: ["C:\\RustWeb\\src\\lib.rs"],
+      path: "C:\\WorkspaceApi",
+      files: ["C:\\WorkspaceApi\\src\\lib.rs"],
     });
     expect(inferredBlankPath.coercions).toContain("root_inferred_from_abs_path");
 
@@ -913,10 +913,10 @@ describe("sanitizeToolArguments", () => {
       multiRootContext,
     );
     expect(inferredMappedDrive.args).toEqual({
-      path: "\\\\server\\Egress\\HWSCH\\Web",
+      path: "\\\\server\\Share\\Project\\Web",
       files: [
-        "\\\\server\\Egress\\HWSCH\\Web\\app.js",
-        "\\\\server\\Egress\\HWSCH\\Web\\index.html",
+        "\\\\server\\Share\\Project\\Web\\app.js",
+        "\\\\server\\Share\\Project\\Web\\index.html",
       ],
     });
     expect(inferredMappedDrive.coercions).toContain("root_inferred_from_abs_path");
@@ -924,12 +924,12 @@ describe("sanitizeToolArguments", () => {
 
     const inferredForwardUnc = sanitizeToolArguments(
       "ec_build_hint",
-      { files: ["//server/Egress/HWSCH/Web/app.js"] },
+      { files: ["//server/Share/Project/Web/app.js"] },
       multiRootContext,
     );
     expect(inferredForwardUnc.args).toEqual({
-      path: "\\\\server\\Egress\\HWSCH\\Web",
-      files: ["\\\\server\\Egress\\HWSCH\\Web\\app.js"],
+      path: "\\\\server\\Share\\Project\\Web",
+      files: ["\\\\server\\Share\\Project\\Web\\app.js"],
     });
     expect(inferredForwardUnc.coercions).toContain("root_inferred_from_abs_path");
     expect(inferredForwardUnc.coercions).toContain("path_normalized");
@@ -937,16 +937,16 @@ describe("sanitizeToolArguments", () => {
     const explicitPathWithAliasedFiles = sanitizeToolArguments(
       "ec_build_hint",
       {
-        path: "//server/Egress/HWSCH/Web",
-        files: ["Z:/Web/app.js", "//server/Egress/HWSCH/Web/index.html", "src\\main.ts"],
+        path: "//server/Share/Project/Web",
+        files: ["Z:/Web/app.js", "//server/Share/Project/Web/index.html", "src\\main.ts"],
       },
       multiRootContext,
     );
     expect(explicitPathWithAliasedFiles.args).toEqual({
-      path: "\\\\server\\Egress\\HWSCH\\Web",
+      path: "\\\\server\\Share\\Project\\Web",
       files: [
-        "\\\\server\\Egress\\HWSCH\\Web\\app.js",
-        "\\\\server\\Egress\\HWSCH\\Web\\index.html",
+        "\\\\server\\Share\\Project\\Web\\app.js",
+        "\\\\server\\Share\\Project\\Web\\index.html",
         "src/main.ts",
       ],
     });
@@ -954,7 +954,7 @@ describe("sanitizeToolArguments", () => {
 
     const multiRootFiles = sanitizeToolArguments(
       "ec_build_hint",
-      { files: ["C:\\RustWeb\\src\\lib.rs", "Z:/Web/app.js"] },
+      { files: ["C:\\WorkspaceApi\\src\\lib.rs", "Z:/Web/app.js"] },
       multiRootContext,
     );
     expect(multiRootFiles.args.path).toBeUndefined();
@@ -970,13 +970,13 @@ describe("sanitizeToolArguments", () => {
 
     const worktreeConfined: McpSanitizerRootContext = {
       defaultRoot: "C:\\Worktree",
-      allowedRoots: ["C:\\RustWeb"],
+      allowedRoots: ["C:\\WorkspaceApi"],
       worktreeConfinementRoot: "C:\\Worktree",
       platform: "win32",
     };
     const outsideWorktree = sanitizeToolArguments(
       "ec_build_hint",
-      { files: ["C:\\RustWeb\\src\\lib.rs"] },
+      { files: ["C:\\WorkspaceApi\\src\\lib.rs"] },
       worktreeConfined,
     );
     expect(outsideWorktree.args.path).toBeUndefined();
@@ -987,7 +987,7 @@ describe("sanitizeToolArguments", () => {
       {
         action: "release",
         reservationId: "res-1",
-        files: ["C:\\RustWeb\\src\\lib.rs"],
+        files: ["C:\\WorkspaceApi\\src\\lib.rs"],
       },
       multiRootContext,
     );

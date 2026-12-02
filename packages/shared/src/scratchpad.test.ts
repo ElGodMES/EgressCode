@@ -25,7 +25,7 @@ describe("scratchpad", () => {
         { id: "chk_c", text: "Style details card", status: "in_progress", owner: "Designer" },
         { id: "chk_d", text: "[Brackets] task without owner", status: "pending" },
       ],
-      notes: "### [Planner] Findings\nRoot is C:\\EgressHS.",
+      notes: "### [Planner] Findings\nRoot is C:\\WorkspaceApp.",
     });
 
     const parsed = parseScratchpad(serialized);
@@ -36,7 +36,7 @@ describe("scratchpad", () => {
       { id: "chk_d", text: "[Brackets] task without owner", status: "pending" },
     ]);
     expect(verifyChecklistRoundTrip(serialized, parsed.checklist)).toBe(true);
-    expect(parsed.notes).toBe("### [Planner] Findings\nRoot is C:\\EgressHS.");
+    expect(parsed.notes).toBe("### [Planner] Findings\nRoot is C:\\WorkspaceApp.");
   });
 
   it("preserves legacy positional ids and avoids renumbering survivors on atomic item ops", () => {

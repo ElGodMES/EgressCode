@@ -1440,4 +1440,49 @@ describe("DesktopUpdates under a managed policy", () => {
       }),
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });
+
+  it.effect(
+    "falls back to GitHub Releases on win32 unless EGRESS_CODE_UPDATE_FEED_URL is set",
+    () => {
+      const previousFeedUrl = process.env.EGRESS_CODE_UPDATE_FEED_URL;
+      const setFeedUrlEnv = (value: string | undefined) => {
+        if (value === undefined) {
+          delete process.env.EGRESS_CODE_UPDATE_FEED_URL;
+        } else {
+          process.env.EGRESS_CODE_UPDATE_FEED_URL = value;
+        }
+      };
+
+      const unsetHarness = makeHarness({
+        platform: "win32",
+        env: { ECCODE_DESKTOP_MOCK_UPDATES: "false" },
+      });
+      const configuredHarness = makeHarness({
+        platform: "win32",
+        env: { ECCODE_DESKTOP_MOCK_UPDATES: "false" },
+      });
+
+      return Effect.gen(function* () {
+        yield* Effect.sync(() => setFeedUrlEnv(undefined));
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const updates = yield* DesktopUpdates.DesktopUpdates;
+            yield* updates.configure;
+            assert.deepEqual(unsetHarness.feedUrls(), []);
+          }),
+        ).pipe(Effect.provide(Layer.merge(TestClock.layer(), unsetHarness.layer)));
+
+        yield* Effect.sync(() => setFeedUrlEnv("  https://updates.example.com/egresscode/  "));
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const updates = yield* DesktopUpdates.DesktopUpdates;
+            yield* updates.configure;
+            assert.deepEqual(configuredHarness.feedUrls(), [
+              { provider: "generic", url: "https://updates.example.com/egresscode/" },
+            ]);
+          }),
+        ).pipe(Effect.provide(Layer.merge(TestClock.layer(), configuredHarness.layer)));
+      }).pipe(Effect.ensuring(Effect.sync(() => setFeedUrlEnv(previousFeedUrl))));
+    },
+  );
 });

@@ -2875,8 +2875,8 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
           url: resolveMockUpdateServerUrl(mockUpdateServerPort),
         },
       ];
-    } else if (platform === "win") {
-      // This fork updates from the LAN feed, not GitHub.
+    } else if (platform === "win" && EGRESS_CODE_UPDATE_FEED_URL !== undefined) {
+      // Use a generic feed on Windows only when EGRESS_CODE_UPDATE_FEED_URL is configured; otherwise fall through to GitHub Releases.
       buildConfig.publish = [
         {
           provider: "generic",

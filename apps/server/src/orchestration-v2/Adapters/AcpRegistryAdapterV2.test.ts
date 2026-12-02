@@ -5339,7 +5339,7 @@ describe("AcpRegistryAdapterV2", () => {
               }),
               claudeFrames.update(sessionId, {
                 sessionUpdate: "config_option_update",
-                configOptions: [workspaceDirsOption('["C:\\\\EgressHS"]')],
+                configOptions: [workspaceDirsOption('["C:\\\\WorkspaceApp"]')],
               }),
               claudeFrames.update(sessionId, {
                 sessionUpdate: "available_commands_update",
@@ -5425,7 +5425,7 @@ describe("AcpRegistryAdapterV2", () => {
               },
               claudeFrames.update(sessionId, {
                 sessionUpdate: "config_option_update",
-                configOptions: [workspaceDirsOption('["C:\\\\EgressHS","C:\\\\RustWeb"]')],
+                configOptions: [workspaceDirsOption('["C:\\\\WorkspaceApp","C:\\\\WorkspaceApi"]')],
               }),
               {
                 type: "emit_inbound",

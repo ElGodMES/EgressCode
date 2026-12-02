@@ -146,7 +146,7 @@ const buildHintCallItem = (
 ) => dynamicToolItem(runId, ordinal, "mcp__eccode__ec_build_hint", { path, files });
 
 const hsToolsFiles = ["tools/src", "tools/Cargo.toml", "target/release/print_report.exe"];
-const egresshsDataFiles = ["tools/egresshs-data", "target/release/egresshs-data.exe"];
+const sampleToolDataFiles = ["tools/sample-tool", "target/release/sample-tool.exe"];
 
 interface ThreadRecords {
   readonly runs: ReadonlyArray<Partial<OrchestrationV2Run>>;
@@ -565,7 +565,7 @@ it.effect("ec_build_hint is clear for a sibling package with distinct sources an
           latestRunId: peerRunId,
         }),
       };
-      const result = yield* call("ec_build_hint", { path: root, files: egresshsDataFiles }).pipe(
+      const result = yield* call("ec_build_hint", { path: root, files: sampleToolDataFiles }).pipe(
         Effect.provide(
           makeLayer({
             workspaceRoot: root,
@@ -1322,9 +1322,9 @@ it.effect(
 
 const resolveTestMappedDrive = (candidatePath: string): string | undefined => {
   const lower = candidatePath.toLowerCase();
-  if (lower === "z:\\web") return "\\\\server\\Egress\\HWSCH\\Web";
+  if (lower === "z:\\web") return "\\\\server\\Share\\Project\\Web";
   if (lower.startsWith("z:\\web\\")) {
-    return `\\\\server\\Egress\\HWSCH\\Web\\${candidatePath.slice("z:\\web\\".length)}`;
+    return `\\\\server\\Share\\Project\\Web\\${candidatePath.slice("z:\\web\\".length)}`;
   }
   return undefined;
 };
@@ -1334,8 +1334,8 @@ it.effect(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const rustRoot = "C:\\RustWeb";
-        const webRoot = "\\\\server\\Egress\\HWSCH\\Web";
+        const rustRoot = "C:\\WorkspaceApi";
+        const webRoot = "\\\\server\\Share\\Project\\Web";
         const shells = {
           [callerThreadId]: makeShell(callerThreadId, { title: "Caller" }),
         };
@@ -1365,7 +1365,7 @@ it.effect(
         }).pipe(Effect.provide(withRoots));
         expect(relWithRoots.code).toBe("invalid_request");
         expect(relWithRoots.message).toBe(
-          "Missing required 'path' folder argument for relative 'files' entries. Pass one workspace root in 'path' per call (known roots: 'C:\\RustWeb', '\\\\server\\Egress\\HWSCH\\Web').",
+          "Missing required 'path' folder argument for relative 'files' entries. Pass one workspace root in 'path' per call (known roots: 'C:\\WorkspaceApi', '\\\\server\\Share\\Project\\Web').",
         );
 
         const relWithoutRoots = yield* expectCallFailure("ec_build_hint", {
@@ -1381,15 +1381,15 @@ it.effect(
         }).pipe(Effect.provide(withRoots));
         expect(outsideWithRoots.code).toBe("invalid_request");
         expect(outsideWithRoots.message).toBe(
-          "Missing required 'path' folder argument: 'files' is outside known workspace roots ('C:\\RustWeb', '\\\\server\\Egress\\HWSCH\\Web'). Pass an explicit absolute folder in 'path' per root.",
+          "Missing required 'path' folder argument: 'files' is outside known workspace roots ('C:\\WorkspaceApi', '\\\\server\\Share\\Project\\Web'). Pass an explicit absolute folder in 'path' per root.",
         );
 
         const escapingWithRoots = yield* expectCallFailure("ec_build_hint", {
-          files: ["C:/RustWeb/../Outside/main.rs"],
+          files: ["C:/WorkspaceApi/../Outside/main.rs"],
         }).pipe(Effect.provide(withRoots));
         expect(escapingWithRoots.code).toBe("invalid_request");
         expect(escapingWithRoots.message).toBe(
-          "Missing required 'path' folder argument: 'files' is outside known workspace roots ('C:\\RustWeb', '\\\\server\\Egress\\HWSCH\\Web'). Pass an explicit absolute folder in 'path' per root.",
+          "Missing required 'path' folder argument: 'files' is outside known workspace roots ('C:\\WorkspaceApi', '\\\\server\\Share\\Project\\Web'). Pass an explicit absolute folder in 'path' per root.",
         );
 
         const outsideWithoutRoots = yield* expectCallFailure("ec_build_hint", {
@@ -1424,7 +1424,7 @@ it.effect(
         expect(tildeFile.message).toBe("Build hint files must be file or folder paths.");
 
         const nulFile = yield* expectCallFailure("ec_build_hint", {
-          files: ["C:/RustWeb/a\0b.rs"],
+          files: ["C:/WorkspaceApi/a\0b.rs"],
         }).pipe(Effect.provide(withRoots));
         expect(nulFile.code).toBe("invalid_request");
         expect(nulFile.message).toBe("Build hint files must be file or folder paths.");
@@ -1469,12 +1469,12 @@ it.effect(
           "/repo",
         );
 
-        const rustRoot = "C:\\RustWeb";
-        const webRoot = "\\\\server\\Egress\\HWSCH\\Web";
+        const rustRoot = "C:\\WorkspaceApi";
+        const webRoot = "\\\\server\\Share\\Project\\Web";
 
         const winDriveResult = yield* call("ec_build_hint", {
           path: "",
-          files: ["C:\\RustWeb\\src\\lib.rs", "c:/rustweb/Cargo.toml"],
+          files: ["C:\\WorkspaceApi\\src\\lib.rs", "c:/workspaceapi/Cargo.toml"],
         }).pipe(
           Effect.provide(
             makeLayer({
@@ -1484,7 +1484,7 @@ it.effect(
               records: {
                 [peerId]: {
                   runs: [makeRun(peerRunId, 1, "running")],
-                  turnItems: [fileChangeItem(peerRunId, 1, "C:\\RustWeb\\src\\lib.rs")],
+                  turnItems: [fileChangeItem(peerRunId, 1, "C:\\WorkspaceApi\\src\\lib.rs")],
                 },
               },
             }),
@@ -1496,7 +1496,10 @@ it.effect(
         );
 
         const uncPeerDeclaredResult = yield* call("ec_build_hint", {
-          files: ["\\\\server\\Egress\\HWSCH\\Web\\app.js", "//server/Egress/HWSCH/Web/index.html"],
+          files: [
+            "\\\\server\\Share\\Project\\Web\\app.js",
+            "//server/Share/Project/Web/index.html",
+          ],
         }).pipe(
           Effect.provide(
             makeLayer({
@@ -1509,7 +1512,7 @@ it.effect(
                   runs: [makeRun(peerRunId, 1, "running")],
                   turnItems: [
                     dynamicToolItem(peerRunId, 1, "mcp__eccode__ec_build_hint", {
-                      files: ["//server/Egress/HWSCH/Web/app.js"],
+                      files: ["//server/Share/Project/Web/app.js"],
                     }),
                     commandItem(peerRunId, 2, "node release.js", "running"),
                   ],
@@ -1536,7 +1539,7 @@ it.effect(
                 [peerId]: {
                   runs: [makeRun(peerRunId, 1, "running")],
                   turnItems: [
-                    fileChangeItem(peerRunId, 1, "\\\\server\\Egress\\HWSCH\\Web\\app.js"),
+                    fileChangeItem(peerRunId, 1, "\\\\server\\Share\\Project\\Web\\app.js"),
                   ],
                 },
               },
@@ -1589,7 +1592,7 @@ it.effect(
         expect(reservation?.files).toEqual(["app.js", "index.html"]);
 
         const siblingCheck = yield* call("ec_build_hint", {
-          path: "//server/Egress/HWSCH/Web",
+          path: "//server/Share/Project/Web",
           files: ["Z:/Web/app.js"],
         }).pipe(Effect.provide(forTeamCaller(coderBId)));
         expect(siblingCheck?.clear).toBe(false);
@@ -1613,8 +1616,8 @@ it.effect(
 it.effect("ec_build_hint rejects omitted path when files spans multiple roots", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const rustRoot = "C:\\RustWeb";
-      const webRoot = "\\\\server\\Egress\\HWSCH\\Web";
+      const rustRoot = "C:\\WorkspaceApi";
+      const webRoot = "\\\\server\\Share\\Project\\Web";
       const shells = {
         [callerThreadId]: makeShell(callerThreadId, { title: "Caller" }),
       };
@@ -1631,27 +1634,27 @@ it.effect("ec_build_hint rejects omitted path when files spans multiple roots", 
       });
 
       const directMulti = yield* expectCallFailure("ec_build_hint", {
-        files: ["C:/RustWeb/src/lib.rs", "\\\\server\\Egress\\HWSCH\\Web\\app.js"],
+        files: ["C:/WorkspaceApi/src/lib.rs", "\\\\server\\Share\\Project\\Web\\app.js"],
       }).pipe(Effect.provide(withRoots));
       expect(directMulti.code).toBe("invalid_request");
       expect(directMulti.message).toBe(
-        "Build hint 'files' spans multiple roots ('C:\\RustWeb', '\\\\server\\Egress\\HWSCH\\Web') while 'path' was omitted. Call ec_build_hint once per root folder with an explicit 'path' and that root's 'files'.",
+        "Build hint 'files' spans multiple roots ('C:\\WorkspaceApi', '\\\\server\\Share\\Project\\Web') while 'path' was omitted. Call ec_build_hint once per root folder with an explicit 'path' and that root's 'files'.",
       );
 
       const mappedMulti = yield* expectCallFailure("ec_build_hint", {
-        files: ["C:/RustWeb/src/lib.rs", "Z:/Web/app.js"],
+        files: ["C:/WorkspaceApi/src/lib.rs", "Z:/Web/app.js"],
       }).pipe(Effect.provide(withRoots));
       expect(mappedMulti.code).toBe("invalid_request");
       expect(mappedMulti.message).toBe(
-        "Build hint 'files' spans multiple roots ('C:\\RustWeb', '\\\\server\\Egress\\HWSCH\\Web') while 'path' was omitted. Call ec_build_hint once per root folder with an explicit 'path' and that root's 'files'.",
+        "Build hint 'files' spans multiple roots ('C:\\WorkspaceApi', '\\\\server\\Share\\Project\\Web') while 'path' was omitted. Call ec_build_hint once per root folder with an explicit 'path' and that root's 'files'.",
       );
 
       const matchedPlusUnmatched = yield* expectCallFailure("ec_build_hint", {
-        files: ["C:/RustWeb/src/lib.rs", "D:/Other/main.rs"],
+        files: ["C:/WorkspaceApi/src/lib.rs", "D:/Other/main.rs"],
       }).pipe(Effect.provide(withRoots));
       expect(matchedPlusUnmatched.code).toBe("invalid_request");
       expect(matchedPlusUnmatched.message).toBe(
-        "Build hint 'files' spans multiple roots ('C:\\RustWeb', 'D:\\') while 'path' was omitted. Call ec_build_hint once per root folder with an explicit 'path' and that root's 'files'.",
+        "Build hint 'files' spans multiple roots ('C:\\WorkspaceApi', 'D:\\') while 'path' was omitted. Call ec_build_hint once per root folder with an explicit 'path' and that root's 'files'.",
       );
 
       const unmatchedDistinctAnchors = yield* expectCallFailure("ec_build_hint", {
@@ -1670,8 +1673,8 @@ it.effect(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const rustRoot = "C:\\RustWeb";
-        const webRoot = "\\\\server\\Egress\\HWSCH\\Web";
+        const rustRoot = "C:\\WorkspaceApi";
+        const webRoot = "\\\\server\\Share\\Project\\Web";
         const configLayer = Layer.succeedContext(
           yield* Layer.build(
             ServerConfig.layerTest(process.cwd(), { prefix: "ec-build-hint-rel-" }),
@@ -1717,7 +1720,7 @@ it.effect(
 
         const multiRootRelease = yield* expectCallFailure("ec_build_hint", {
           action: "release",
-          files: ["C:/RustWeb/src/lib.rs", "Z:/Web/app.js"],
+          files: ["C:/WorkspaceApi/src/lib.rs", "Z:/Web/app.js"],
         }).pipe(Effect.provide(layer));
         expect(multiRootRelease.code).toBe("invalid_request");
         expect(multiRootRelease.message).toContain("spans multiple roots");

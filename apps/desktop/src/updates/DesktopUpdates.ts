@@ -32,7 +32,7 @@ import * as DesktopBackendPool from "../backend/DesktopBackendPool.ts";
 import * as DesktopConfig from "../app/DesktopConfig.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopObservability from "../app/DesktopObservability.ts";
-import { EGRESS_CODE_UPDATE_FEED_URL } from "./egressUpdateFeed.ts";
+import { resolveEgressUpdateFeedUrl } from "./egressUpdateFeed.ts";
 import * as DesktopState from "../app/DesktopState.ts";
 import * as ElectronUpdater from "../electron/ElectronUpdater.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
@@ -1273,6 +1273,7 @@ export const make = Effect.gen(function* () {
         });
       }
 
+      const configuredFeedUrl = resolveEgressUpdateFeedUrl();
       if (mockUpdates) {
         yield* electronUpdater.setFeedURL({
           provider: "generic",
@@ -1284,10 +1285,10 @@ export const make = Effect.gen(function* () {
           provider: "generic",
           url: policy.feedUrl,
         } as ElectronUpdater.ElectronUpdaterFeedUrl);
-      } else if (environment.platform === "win32") {
+      } else if (environment.platform === "win32" && configuredFeedUrl !== undefined) {
         yield* electronUpdater.setFeedURL({
           provider: "generic",
-          url: EGRESS_CODE_UPDATE_FEED_URL,
+          url: configuredFeedUrl,
         } as ElectronUpdater.ElectronUpdaterFeedUrl);
       }
 

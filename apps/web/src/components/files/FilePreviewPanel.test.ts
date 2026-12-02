@@ -94,8 +94,8 @@ describe("isMarkdownPreviewFile", () => {
 
 describe("shouldShowFileExplorer", () => {
   it("lets an absolute path inside a workspace root hide the tree", () => {
-    const root = "Z:/HWSCH/Web";
-    const file = "Z:\\HWSCH\\Web\\vba-sql.log";
+    const root = "Z:/Projects/Web";
+    const file = "Z:\\Projects\\Web\\app.log";
     const input = {
       relativePath: file,
       attachmentOpen: false,
@@ -111,7 +111,7 @@ describe("shouldShowFileExplorer", () => {
         relativePath: "C:/temp/notes.txt",
         explorerOpen: true,
         attachmentOpen: false,
-        workspaceRoots: ["Z:/HWSCH/Web"],
+        workspaceRoots: ["Z:/Projects/Web"],
       }),
     ).toBe(false);
   });

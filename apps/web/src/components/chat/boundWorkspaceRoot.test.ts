@@ -39,10 +39,10 @@ describe("diffWorkspaceCwd", () => {
     expect(
       diffWorkspaceCwd({
         worktreePath: null,
-        boundWorkspaceRoot: "Z:\\HWSCH\\Web",
-        projectWorkspaceRoot: "C:/EgressHS",
+        boundWorkspaceRoot: "Z:\\Projects\\Web",
+        projectWorkspaceRoot: "C:/WorkspaceApp",
       }),
-    ).toBe("Z:\\HWSCH\\Web");
+    ).toBe("Z:\\Projects\\Web");
     expect(
       diffWorkspaceCwd({
         worktreePath: null,
@@ -55,7 +55,7 @@ describe("diffWorkspaceCwd", () => {
 
 describe("sameWorkspaceRoot", () => {
   it("treats Windows slash and case differences as the same folder", () => {
-    expect(sameWorkspaceRoot("Z:/HWSCH/Web", "z:\\hwsch\\web")).toBe(true);
-    expect(sameWorkspaceRoot("Z:/HWSCH/Web", "C:/EgressHS")).toBe(false);
+    expect(sameWorkspaceRoot("Z:/Projects/Web", "z:\\projects\\web")).toBe(true);
+    expect(sameWorkspaceRoot("Z:/Projects/Web", "C:/WorkspaceApp")).toBe(false);
   });
 });

@@ -2036,7 +2036,7 @@ describe("mergeAcpConfigOptionUpdate", () => {
   });
 
   it("identifies metadata-only config options and updates", () => {
-    const dirs = workspaceDirsOption('["C:\\\\EgressHS"]');
+    const dirs = workspaceDirsOption('["C:\\\\WorkspaceApp"]');
     expect(isMetadataOnlyConfigOption(dirs)).toBe(true);
     expect(isMetadataOnlyConfigOption(modelOption)).toBe(false);
     expect(
@@ -2054,11 +2054,11 @@ describe("mergeAcpConfigOptionUpdate", () => {
 
   it("preserves existing catalog options when a metadata-only update arrives and updates in place", () => {
     const current = [modeOption, modelOption, thoughtOption];
-    const initialDirs = workspaceDirsOption('["C:\\\\EgressHS"]');
+    const initialDirs = workspaceDirsOption('["C:\\\\WorkspaceApp"]');
     const mergedFirst = mergeAcpConfigOptionUpdate(current, [initialDirs]);
     expect(mergedFirst).toEqual([modeOption, modelOption, thoughtOption, initialDirs]);
 
-    const updatedDirs = workspaceDirsOption('["C:\\\\EgressHS","C:\\\\RustWeb"]');
+    const updatedDirs = workspaceDirsOption('["C:\\\\WorkspaceApp","C:\\\\WorkspaceApi"]');
     const mergedSecond = mergeAcpConfigOptionUpdate(mergedFirst, [updatedDirs]);
     expect(mergedSecond).toEqual([modeOption, modelOption, thoughtOption, updatedDirs]);
   });
@@ -2073,7 +2073,7 @@ describe("mergeAcpConfigOptionUpdate", () => {
   });
 
   it("accepts a metadata-only update when current options are empty", () => {
-    const dirs = workspaceDirsOption('["C:\\\\EgressHS"]');
+    const dirs = workspaceDirsOption('["C:\\\\WorkspaceApp"]');
     expect(mergeAcpConfigOptionUpdate([], [dirs])).toEqual([dirs]);
   });
 });
