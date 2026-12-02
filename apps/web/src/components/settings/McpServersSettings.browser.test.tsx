@@ -139,18 +139,6 @@ const READY_DISCOVERY: McpServersDiscoveryResult = {
       credentialSource: "none",
     },
     {
-      id: "ponytail",
-      runtimeAvailable: true,
-      configStatus: "ready",
-      credentialSource: "none",
-    },
-    {
-      id: "superpowers",
-      runtimeAvailable: true,
-      configStatus: "ready",
-      credentialSource: "none",
-    },
-    {
       id: "playwright",
       runtimeAvailable: true,
       configStatus: "ready",
@@ -198,8 +186,8 @@ describe("McpServersSettings", () => {
     await expect.element(screen.getByText("Filesystem")).toBeVisible();
     await expect.element(screen.getByText("Memory")).toBeVisible();
     await expect.element(screen.getByText("Postgres")).toBeVisible();
-    await expect.element(screen.getByText("Ponytail")).toBeVisible();
-    await expect.element(screen.getByText("Superpowers")).toBeVisible();
+    expect(screen.getByText("Ponytail").query()).toBeNull();
+    expect(screen.getByText("Superpowers").query()).toBeNull();
     await expect.element(screen.getByText("Playwright")).toBeVisible();
     await expect.element(screen.getByText("DeepWiki")).toBeVisible();
     expect(screen.getByText("GitHub").query()).toBeNull();
@@ -228,11 +216,6 @@ describe("McpServersSettings", () => {
     await expect
       .element(screen.getByText("A knowledge graph the agent can keep across turns."))
       .toBeVisible();
-    await expect
-      .element(
-        screen.getByText("Embedded lazy senior dev instructions as a prompt and read-only tool."),
-      )
-      .toBeVisible();
     const memoryRowText =
       screen.getByText("Memory").element().closest("div.space-y-1")?.textContent ?? "";
     expect(memoryRowText).toBe("MemoryA knowledge graph the agent can keep across turns.");
@@ -250,7 +233,7 @@ describe("McpServersSettings", () => {
     const dots = [...screen.container.querySelectorAll("span.rounded-full.size-2")].map(
       (el) => el.className,
     );
-    expect(dots).toHaveLength(7);
+    expect(dots).toHaveLength(5);
     expect(dots[0]).toContain("bg-success");
     expect(dots[1]).toContain("bg-muted-foreground/35");
     expect(dots[2]).toContain("bg-warning");
@@ -414,22 +397,18 @@ describe("McpServersSettings", () => {
     state.discovery.data = {
       npxAvailable: false,
       installHint: "Install Node.js 20+ on the server host to enable npx.",
-      servers: READY_DISCOVERY.servers.map((item) =>
-        item.id === "ponytail"
-          ? item
-          : {
-              ...item,
-              runtimeAvailable: false,
-              configStatus: "unavailable",
-              credentialSource: "none",
-            },
-      ),
+      servers: READY_DISCOVERY.servers.map((item) => ({
+        ...item,
+        runtimeAvailable: false,
+        configStatus: "unavailable",
+        credentialSource: "none",
+      })),
     };
 
     await using screen = await renderSection();
 
     const badges = screen.container.querySelectorAll('[data-slot="badge"]');
-    expect(badges.length).toBe(6);
+    expect(badges.length).toBe(5);
     for (const badge of badges) {
       expect(badge.textContent).toBe("Unavailable");
     }
@@ -439,19 +418,11 @@ describe("McpServersSettings", () => {
     await expect
       .element(screen.getByText("Read and write files in the thread folder."))
       .toBeVisible();
-    const ponytailRowText =
-      screen.getByText("Ponytail").element().closest("div.space-y-1")?.textContent ?? "";
-    expect(ponytailRowText).toBe(
-      "PonytailEmbedded lazy senior dev instructions as a prompt and read-only tool.",
-    );
-    expect(ponytailRowText).not.toContain("Install Node.js 20+");
-
     const dots = [...screen.container.querySelectorAll("span.rounded-full.size-2")];
-    expect(dots).toHaveLength(7);
-    for (const dot of dots.filter((_, index) => index !== 3)) {
+    expect(dots).toHaveLength(5);
+    for (const dot of dots) {
       expect(dot.className).toContain("bg-warning");
     }
-    expect(dots[3]?.className).toContain("bg-muted-foreground/35");
 
     // Both already-enabled and disabled servers stay toggleable even when npx is unavailable.
     await expect

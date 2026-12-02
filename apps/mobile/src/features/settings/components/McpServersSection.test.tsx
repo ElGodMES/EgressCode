@@ -252,18 +252,6 @@ beforeEach(() => {
         credentialSource: "none",
       },
       {
-        id: "ponytail",
-        runtimeAvailable: true,
-        configStatus: "ready",
-        credentialSource: "none",
-      },
-      {
-        id: "superpowers",
-        runtimeAvailable: true,
-        configStatus: "ready",
-        credentialSource: "none",
-      },
-      {
         id: "playwright",
         runtimeAvailable: true,
         configStatus: "ready",
@@ -286,7 +274,7 @@ afterEach(() => {
 describe("McpServersSection", () => {
   it("renders all catalog servers and only attaches navigation to configurable rows", () => {
     const target = makeTarget("env-1", "Local", {
-      enabledMcpMarketplaceIds: ["filesystem", "postgres", "ponytail"],
+      enabledMcpMarketplaceIds: ["filesystem", "postgres"],
     });
     act(() => root.render(<McpServersSection environments={[target]} canWrite={() => true} />));
 
@@ -300,19 +288,16 @@ describe("McpServersSection", () => {
     expect(row("Filesystem").getAttribute("data-has-press")).toBe("false");
     expect(row("Filesystem").getAttribute("data-ready")).toBe("true");
     expect(row("Filesystem").getAttribute("data-separated")).toBe("false");
+    expect(container.querySelector('[data-row="Ponytail"]')).toBeNull();
+    expect(container.querySelector('[data-row="Superpowers"]')).toBeNull();
     expect(row("Memory").getAttribute("data-has-press")).toBe("false");
     expect(row("Memory").getAttribute("data-ready")).toBe("false");
     expect(row("Memory").getAttribute("data-separated")).toBe("true");
     expect(container.querySelector('[data-row="GitHub"]')).toBeNull();
     expect(row("Postgres").getAttribute("data-has-press")).toBe("true");
     expect(row("Postgres").getAttribute("data-ready")).toBe("false");
-    expect(row("Ponytail").getAttribute("data-has-press")).toBe("false");
-    expect(row("Ponytail").getAttribute("data-ready")).toBe("true");
-    expect(row("Superpowers").getAttribute("data-has-press")).toBe("false");
     expect(row("Playwright").getAttribute("data-has-press")).toBe("false");
     expect(row("DeepWiki").getAttribute("data-has-press")).toBe("false");
-    expect(row("Ponytail").querySelector('[data-symbol="bolt"]')).not.toBeNull();
-    expect(row("Superpowers").querySelector('[data-symbol="star"]')).not.toBeNull();
     expect(row("Playwright").querySelector('[data-symbol="play"]')).not.toBeNull();
     expect(row("DeepWiki").querySelector('[data-symbol="globe"]')).not.toBeNull();
 
@@ -321,12 +306,6 @@ describe("McpServersSection", () => {
       "Read and write files in the thread folder.",
     );
     expect(container.querySelector('[data-status="Filesystem"]')?.textContent).toBe(
-      "Enabled · starts with agent sessions",
-    );
-    expect(container.querySelector('[data-description="Ponytail"]')?.textContent).toBe(
-      "Embedded lazy senior dev instructions as a prompt and read-only tool.",
-    );
-    expect(container.querySelector('[data-status="Ponytail"]')?.textContent).toBe(
       "Enabled · starts with agent sessions",
     );
     expect(container.querySelector('[data-description="Postgres"]')?.textContent).toBe(
@@ -341,7 +320,6 @@ describe("McpServersSection", () => {
       "A knowledge graph the agent can keep across turns.",
     );
     expect(container.querySelector('[data-status="Memory"]')).toBeNull();
-    expect(container.querySelector('[data-status="Superpowers"]')).toBeNull();
 
     act(() => container.querySelector<HTMLButtonElement>('[data-press="Postgres"]')?.click());
     expect(mocks.navigate).toHaveBeenCalledWith("SettingsMcpServer", {
@@ -419,47 +397,6 @@ describe("McpServersSection", () => {
         },
       },
     });
-  });
-
-  it("keeps embedded Ponytail ready when npx is unavailable", () => {
-    mocks.discovery.data = {
-      npxAvailable: false,
-      installHint: "Install Node.js to provide npx.",
-      servers: [
-        {
-          id: "filesystem",
-          runtimeAvailable: false,
-          configStatus: "unavailable",
-          credentialSource: "none",
-        },
-        {
-          id: "ponytail",
-          runtimeAvailable: true,
-          configStatus: "ready",
-          credentialSource: "none",
-        },
-      ],
-    };
-    const target = makeTarget("env-1", "Local", {
-      enabledMcpMarketplaceIds: ["ponytail"],
-    });
-    act(() => root.render(<McpServersSection environments={[target]} canWrite={() => true} />));
-
-    expect(container.querySelector('[data-row="Ponytail"]')?.getAttribute("data-ready")).toBe(
-      "true",
-    );
-    expect(container.querySelector('[data-description="Ponytail"]')?.textContent).toBe(
-      "Embedded lazy senior dev instructions as a prompt and read-only tool.",
-    );
-    expect(container.querySelector('[data-status="Ponytail"]')?.textContent).toBe(
-      "Enabled · starts with agent sessions",
-    );
-    expect(container.querySelector('[data-description="Filesystem"]')?.textContent).toBe(
-      "Read and write files in the thread folder.",
-    );
-    expect(container.querySelector('[data-status="Filesystem"]')?.textContent).toContain(
-      "Install Node.js to provide npx.",
-    );
   });
 
   it("flips switches optimistically, composes rapid back-to-back toggles, and rolls back on failure", async () => {

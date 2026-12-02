@@ -835,6 +835,12 @@ const make = Effect.gen(function* () {
     // it to `idleCompaction`, so that switch goes to clients as a boolean. The
     // defaults gain the field too, which tells clients this server reads modes.
     settings = withIdleCompaction(settings, globalIdleCompaction(settings));
+    settings = {
+      ...settings,
+      enabledMcpMarketplaceIds: normalizeEnabledMcpMarketplaceIds(
+        settings.enabledMcpMarketplaceIds,
+      ),
+    };
 
     // A file that failed to decode must stay on disk for the user to repair.
     const settingsFileTrusted = Option.isNone(parseFailure);

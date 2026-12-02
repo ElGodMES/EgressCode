@@ -694,8 +694,6 @@
   "3ad262670fb9c4b2": "读取和写入线程文件夹中的文件。",
   "d9cc5f26f84a84a5": "智能体可跨轮次保留的知识图谱。",
   "0cc9bff24ec07545": "通过 @bytebase/dbhub 进行只读 Postgres 查询访问。使用 DATABASE_URL 作为连接字符串。",
-  "67bba2ca262279ec": "以提示和只读工具形式提供的嵌入式高效高级开发者指令。",
-  "9ff6c8be72ecf58a": "通过 Superpowers MCP 提供规范的工程技能和工作流。",
   "e26329d95dab2ddb": "通过 Playwright MCP 使用无障碍快照进行浏览器自动化。",
   "22a316bb19b4a3b8": "询问有关 DeepWiki 索引的公共仓库的问题并阅读文档。",
   "879273b7388f8a9f": "服务器主机上不可用 npx。请安装 Node.js 以运行此服务器。",

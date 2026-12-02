@@ -88,22 +88,6 @@
       ]
     },
     {
-      "bundles": ["server"],
-      "includeInBundles": ["mobile", "web"],
-      "license": "MIT",
-      "name": "Ponytail",
-      "sourceUrl": "https://github.com/dietrichgebert/ponytail",
-      "generatedNotices": [
-        {
-          "licenseId": "MIT",
-          "copyrights": ["Copyright (c) 2026 DietrichGebert"],
-          "preamble": [
-            "The embedded Ponytail MCP server adapts the prompt text and mode selection behavior from Ponytail v4.13.0, the last upstream release with an MCP server."
-          ]
-        }
-      ]
-    },
-    {
       "bundles": ["device-tools"],
       "includeInBundles": ["mobile", "web"],
       "license": "MIT",

@@ -374,8 +374,8 @@ describe("EC orchestration instructions", () => {
     assert.include(text, "## Egress Code execution (native)");
     assert.include(text, "ec_checklist");
     assert.include(text, "ec_scratchpad");
-    assert.include(text, "ponytail");
-    assert.include(text, "superpowers");
+    assert.notInclude(text, "ponytail");
+    assert.notInclude(text, "superpowers");
     assert.include(text, "filesystem");
     assert.include(text, "SIM memory");
     assert.include(text, "Branch & Worktree Isolation");

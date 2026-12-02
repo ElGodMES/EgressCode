@@ -15,7 +15,6 @@ import {
   type McpMarketplaceResolvedCredentials,
   type McpMarketplaceScopeInput,
 } from "@egresscode/shared/mcpMarketplace";
-import { resolveSelfInvocation, selfInvocationArgs } from "@egresscode/shared/nodeRuntime";
 import { isCommandAvailable, mergePathEntries, setWindowsPath } from "@egresscode/shared/shell";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -230,7 +229,7 @@ const makeMarketplaceMcp = Effect.gen(function* () {
         return true;
       });
 
-      const servers = marketplaceStdioServers({
+      return marketplaceStdioServers({
         enabledIds: resolvedEnabledIds,
         cwd: input.cwd,
         env: effectiveEnv,
@@ -239,17 +238,6 @@ const makeMarketplaceMcp = Effect.gen(function* () {
         credentials,
         ...mergedScope,
       });
-      if (!servers.some((server) => server.id === "ponytail")) return servers;
-      const selfInvocation = yield* provideFsPath(resolveSelfInvocation());
-      return servers.map((server) =>
-        server.id === "ponytail"
-          ? {
-              ...server,
-              command: selfInvocation.command,
-              args: selfInvocationArgs(selfInvocation, ["__mcp-ponytail"]),
-            }
-          : server,
-      );
     }),
   });
 });

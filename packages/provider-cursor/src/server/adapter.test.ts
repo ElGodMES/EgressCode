@@ -3117,7 +3117,7 @@ describe("CursorAdapterV2", () => {
           browserToolsAvailable: true,
           subagent: true,
           delegatedRole: "coder",
-          allowedMarketplaceIds: ["filesystem", "ponytail"],
+          allowedMarketplaceIds: ["filesystem", "memory"],
         });
         const sentMessages: Array<string> = [];
         const modelSelection = { instanceId, model: "composer-2.5" };
@@ -3249,7 +3249,7 @@ describe("CursorAdapterV2", () => {
           assert.equal(entry.threadId, threadId);
           assert.isTrue(entry.subagent);
           assert.equal(entry.role, "coder");
-          assert.deepEqual(entry.allowedMarketplaceIds, ["filesystem", "ponytail"]);
+          assert.deepEqual(entry.allowedMarketplaceIds, ["filesystem", "memory"]);
         }
       }).pipe(
         Effect.scoped,

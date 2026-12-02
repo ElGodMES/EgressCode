@@ -59,8 +59,6 @@ const SERVER_SYMBOLS: Readonly<Record<McpMarketplaceServerId, AppSymbolName>> = 
   filesystem: "folder",
   memory: "brain",
   postgres: "internaldrive",
-  ponytail: "bolt",
-  superpowers: "star",
   playwright: "play",
   deepwiki: "globe",
 };

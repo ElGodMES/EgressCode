@@ -23,14 +23,19 @@ describe("toggleMcpMarketplaceServer", () => {
   it("ignores an id that is not in the catalog", () => {
     expect(toggleMcpMarketplaceServer([], "not-a-server", true)).toEqual([]);
     expect(
-      normalizeEnabledMcpMarketplaceIds(["github", "postgres", "unknown", "postgres"]),
+      normalizeEnabledMcpMarketplaceIds([
+        "github",
+        "ponytail",
+        "superpowers",
+        "postgres",
+        "unknown",
+        "postgres",
+      ]),
     ).toEqual(["postgres"]);
     expect(MCP_MARKETPLACE_SERVERS.map((server) => server.id)).toEqual([
       "filesystem",
       "memory",
       "postgres",
-      "ponytail",
-      "superpowers",
       "playwright",
       "deepwiki",
     ]);

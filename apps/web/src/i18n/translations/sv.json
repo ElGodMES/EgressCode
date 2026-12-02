@@ -694,8 +694,6 @@
   "3ad262670fb9c4b2": "Läs och skriv filer i trådmappen.",
   "d9cc5f26f84a84a5": "En kunskapsgraf som agenten kan behålla mellan vändor.",
   "0cc9bff24ec07545": "Skrivskyddad Postgres-frågeåtkomst via @bytebase/dbhub. Använder DATABASE_URL som anslutningssträng.",
-  "67bba2ca262279ec": "Inbäddade instruktioner för effektiva seniora utvecklare som prompt och skrivskyddat verktyg.",
-  "9ff6c8be72ecf58a": "Disciplinerade ingenjörsfärdigheter och arbetsflöden via Superpowers MCP.",
   "e26329d95dab2ddb": "Webbläsarautomatisering via tillgänglighetsögonblicksbilder med Playwright MCP.",
   "22a316bb19b4a3b8": "Ställ frågor och läs dokumentation om publika repositorier indexerade på DeepWiki.",
   "879273b7388f8a9f": "npx är inte tillgängligt på servervärden. Installera Node.js för att köra denna server.",

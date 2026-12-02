@@ -12560,7 +12560,7 @@ describe("CodexAdapterV2 adaptive instructions and marketplace MCP scoping", () 
           browserToolsAvailable: true,
           subagent: true,
           delegatedRole: "coder",
-          allowedMarketplaceIds: ["filesystem", "ponytail"],
+          allowedMarketplaceIds: ["filesystem", "memory"],
         });
 
         const driver = yield* CodexReplay.makeReplayDriver(
@@ -12618,10 +12618,7 @@ describe("CodexAdapterV2 adaptive instructions and marketplace MCP scoping", () 
         assert.equal(seenMarketplaceInputs[0]?.threadId, threadId);
         assert.isTrue(seenMarketplaceInputs[0]?.subagent);
         assert.equal(seenMarketplaceInputs[0]?.role, "coder");
-        assert.deepEqual(seenMarketplaceInputs[0]?.allowedMarketplaceIds, [
-          "filesystem",
-          "ponytail",
-        ]);
+        assert.deepEqual(seenMarketplaceInputs[0]?.allowedMarketplaceIds, ["filesystem", "memory"]);
       }).pipe(
         Effect.scoped,
         Effect.provide(

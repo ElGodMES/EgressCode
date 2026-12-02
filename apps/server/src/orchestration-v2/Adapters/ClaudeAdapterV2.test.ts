@@ -25495,7 +25495,7 @@ describe("ClaudeAdapterV2 adaptive instructions and marketplace MCP scoping", ()
         browserToolsAvailable: true,
         subagent: true,
         delegatedRole: "coder",
-        allowedMarketplaceIds: ["filesystem", "ponytail"],
+        allowedMarketplaceIds: ["filesystem", "memory"],
       });
 
       const sdkMessages = yield* Queue.unbounded<SDKMessage>();
@@ -25588,7 +25588,7 @@ describe("ClaudeAdapterV2 adaptive instructions and marketplace MCP scoping", ()
       assert.equal(seenMarketplaceInputs[0]?.threadId, threadId);
       assert.isTrue(seenMarketplaceInputs[0]?.subagent);
       assert.equal(seenMarketplaceInputs[0]?.role, "coder");
-      assert.deepEqual(seenMarketplaceInputs[0]?.allowedMarketplaceIds, ["filesystem", "ponytail"]);
+      assert.deepEqual(seenMarketplaceInputs[0]?.allowedMarketplaceIds, ["filesystem", "memory"]);
 
       const promptAppend =
         typeof seenOptions[0]?.systemPrompt === "object" && "append" in seenOptions[0].systemPrompt

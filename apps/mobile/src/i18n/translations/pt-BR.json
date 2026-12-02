@@ -694,8 +694,6 @@
   "3ad262670fb9c4b2": "Lê e grava arquivos na pasta da thread.",
   "d9cc5f26f84a84a5": "Um grafo de conhecimento que o agente pode manter entre turnos.",
   "0cc9bff24ec07545": "Acesso de consulta somente leitura ao Postgres via @bytebase/dbhub. Usa DATABASE_URL como string de conexão.",
-  "67bba2ca262279ec": "Instruções integradas de desenvolvedor sênior eficiente como prompt e ferramenta somente leitura.",
-  "9ff6c8be72ecf58a": "Habilidades e fluxos de trabalho de engenharia disciplinada por meio do Superpowers MCP.",
   "e26329d95dab2ddb": "Automação de navegador por meio de snapshots de acessibilidade com o Playwright MCP.",
   "22a316bb19b4a3b8": "Faça perguntas e leia documentação sobre repositórios públicos indexados no DeepWiki.",
   "879273b7388f8a9f": "npx não está disponível no host do servidor. Instale o Node.js para executar este servidor.",

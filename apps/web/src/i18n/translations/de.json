@@ -694,8 +694,6 @@
   "3ad262670fb9c4b2": "Dateien im Thread-Ordner lesen und schreiben.",
   "d9cc5f26f84a84a5": "Ein Wissensgraph, den der Agent über Durchgänge hinweg behalten kann.",
   "0cc9bff24ec07545": "Schreibgeschützter Postgres-Abfragezugriff über @bytebase/dbhub. Verwendet DATABASE_URL als Verbindungszeichenfolge.",
-  "67bba2ca262279ec": "Eingebettete Anweisungen für effiziente Senior-Entwickler als Prompt und schreibgeschütztes Tool.",
-  "9ff6c8be72ecf58a": "Disziplinierte Engineering-Skills und Workflows über Superpowers MCP.",
   "e26329d95dab2ddb": "Browserautomatisierung über Barrierefreiheits-Snapshots mit Playwright MCP.",
   "22a316bb19b4a3b8": "Fragen zu öffentlichen, auf DeepWiki indizierten Repositorys stellen und deren Dokumentation lesen.",
   "879273b7388f8a9f": "npx ist auf dem Server-Host nicht verfügbar. Installiere Node.js, um diesen Server auszuführen.",

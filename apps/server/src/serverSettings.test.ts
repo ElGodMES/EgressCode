@@ -3153,21 +3153,29 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
       () =>
         Effect.gen(function* () {
           const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
-          const updated = yield* serverSettings.updateSettings({
-            enabledMcpMarketplaceIds: [
-              "github",
-              "unknown-id",
-              "github",
-              "filesystem",
-              "postgres",
-              "filesystem",
-              "bogus",
-            ],
-          });
-          assert.deepEqual(updated.enabledMcpMarketplaceIds, ["filesystem", "postgres"]);
+          const fileSystem = yield* FileSystem.FileSystem;
+          const config = yield* ServerConfig.ServerConfig;
+          const enabledMcpMarketplaceIds = [
+            "github",
+            "ponytail",
+            "superpowers",
+            "unknown-id",
+            "github",
+            "filesystem",
+            "postgres",
+            "filesystem",
+            "bogus",
+          ];
 
+          yield* fileSystem.writeFileString(
+            config.settingsPath,
+            JSON.stringify({ enabledMcpMarketplaceIds }),
+          );
           const loaded = yield* serverSettings.getSettings;
           assert.deepEqual(loaded.enabledMcpMarketplaceIds, ["filesystem", "postgres"]);
+
+          const updated = yield* serverSettings.updateSettings({ enabledMcpMarketplaceIds });
+          assert.deepEqual(updated.enabledMcpMarketplaceIds, ["filesystem", "postgres"]);
         }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
     );
 

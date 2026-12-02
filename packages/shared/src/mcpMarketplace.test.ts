@@ -126,95 +126,31 @@ describe("marketplaceStdioServers", () => {
     expect(openCodeMarketplaceMcpServers(servers)).toEqual([]);
   });
 
-  it("keeps embedded servers when npx is unavailable and catalogs the requested MCP servers", () => {
-    const servers = marketplaceStdioServers({
+  it("skips retired marketplace IDs and requires npx for the remaining servers", () => {
+    const input = {
       enabledIds: ["ponytail", "superpowers", "playwright", "deepwiki"],
       cwd: null,
       platform: "linux",
-      npxAvailable: false,
-    });
-    expect(servers).toEqual([
-      {
-        id: "ponytail",
-        command: "ec",
-        args: ["__mcp-ponytail"],
-        runtime: "embedded",
-        env: { ELECTRON_RUN_AS_NODE: "1" },
-      },
-    ]);
-    expect(claudeMarketplaceMcpServers(servers, { npxAvailable: false }).ponytail).toMatchObject({
-      type: "stdio",
-      command: "ec",
-      args: ["__mcp-ponytail"],
-      env: { ELECTRON_RUN_AS_NODE: "1" },
-    });
+    } as const;
 
-    const ponytailWithEnv = marketplaceStdioServers({
-      enabledIds: ["ponytail"],
-      cwd: null,
-      platform: "win32",
-      env: {
-        Path: "C:\\Windows\\System32",
-        APPDATA: "C:\\Users\\dev\\AppData\\Roaming",
-        ponytail_default_mode: "ultra",
-        UNRELATED_SECRET: "do-not-leak",
-      },
-    });
-    expect(ponytailWithEnv).toEqual([
-      {
-        id: "ponytail",
-        command: "ec",
-        args: ["__mcp-ponytail"],
-        runtime: "embedded",
-        env: {
-          Path: "C:\\Windows\\System32",
-          APPDATA: "C:\\Users\\dev\\AppData\\Roaming",
-          ELECTRON_RUN_AS_NODE: "1",
-          PONYTAIL_DEFAULT_MODE: "ultra",
-        },
-      },
-    ]);
-    expect(claudeMarketplaceMcpServers(ponytailWithEnv).ponytail?.env).toEqual({
-      Path: "C:\\Windows\\System32",
-      APPDATA: "C:\\Users\\dev\\AppData\\Roaming",
-      ELECTRON_RUN_AS_NODE: "1",
-      PONYTAIL_DEFAULT_MODE: "ultra",
-    });
-    expect(cursorMarketplaceMcpServers(ponytailWithEnv).ponytail?.env).toEqual({
-      Path: "C:\\Windows\\System32",
-      APPDATA: "C:\\Users\\dev\\AppData\\Roaming",
-      ELECTRON_RUN_AS_NODE: "1",
-      PONYTAIL_DEFAULT_MODE: "ultra",
-    });
-    expect(codexMarketplaceConfig(ponytailWithEnv)["mcp_servers.ponytail"]?.env).toEqual({
-      Path: "C:\\Windows\\System32",
-      APPDATA: "C:\\Users\\dev\\AppData\\Roaming",
-      ELECTRON_RUN_AS_NODE: "1",
-      PONYTAIL_DEFAULT_MODE: "ultra",
-    });
-    expect(acpMarketplaceMcpServers(ponytailWithEnv)[0]?.env).toEqual([
-      { name: "Path", value: "C:\\Windows\\System32" },
-      { name: "APPDATA", value: "C:\\Users\\dev\\AppData\\Roaming" },
-      { name: "ELECTRON_RUN_AS_NODE", value: "1" },
-      { name: "PONYTAIL_DEFAULT_MODE", value: "ultra" },
-    ]);
-    expect(openCodeMarketplaceMcpServers(ponytailWithEnv)[0]?.config.environment).toEqual({
-      Path: "C:\\Windows\\System32",
-      APPDATA: "C:\\Users\\dev\\AppData\\Roaming",
-      ELECTRON_RUN_AS_NODE: "1",
-      PONYTAIL_DEFAULT_MODE: "ultra",
-    });
-
-    const withNpx = marketplaceStdioServers({
-      enabledIds: ["superpowers", "playwright", "deepwiki"],
-      cwd: null,
-      platform: "linux",
-    });
-    expect(withNpx.map((server) => [server.id, server.args])).toEqual([
-      ["superpowers", ["-y", "superpowers-mcp@6.5.1"]],
+    expect(marketplaceStdioServers({ ...input, npxAvailable: false })).toEqual([]);
+    expect(marketplaceStdioServers(input).map((server) => [server.id, server.args])).toEqual([
       ["playwright", ["-y", "@playwright/mcp@0.0.86"]],
       ["deepwiki", ["-y", "mcp-remote@0.17.2", "https://mcp.deepwiki.com/mcp"]],
     ]);
+  });
+
+  it("keeps embedded servers in provider config when npx is unavailable", () => {
+    const embeddedServer = {
+      id: "filesystem",
+      command: "ec",
+      args: ["embedded-server"],
+      runtime: "embedded",
+    } as const;
+
+    expect(claudeMarketplaceMcpServers([embeddedServer], { npxAvailable: false })).toEqual({
+      filesystem: { type: "stdio", command: "ec", args: ["embedded-server"] },
+    });
   });
 
   it("skips filesystem without cwd and strictly gates postgres without credentials", () => {
@@ -259,8 +195,6 @@ describe("marketplaceStdioServers", () => {
       "filesystem",
       "memory",
       "postgres",
-      "ponytail",
-      "superpowers",
       "playwright",
       "deepwiki",
     ]);
@@ -419,10 +353,15 @@ describe("marketplaceStdioServers", () => {
 
   it("normalizes and toggles enabled MCP marketplace IDs", () => {
     expect(normalizeEnabledMcpMarketplaceIds(undefined)).toEqual([]);
-    expect(normalizeEnabledMcpMarketplaceIds(["github", "filesystem", "memory"])).toEqual([
-      "filesystem",
-      "memory",
-    ]);
+    expect(
+      normalizeEnabledMcpMarketplaceIds([
+        "github",
+        "ponytail",
+        "superpowers",
+        "filesystem",
+        "memory",
+      ]),
+    ).toEqual(["filesystem", "memory"]);
     expect(
       normalizeEnabledMcpMarketplaceIds([
         "postgres",
@@ -439,7 +378,9 @@ describe("marketplaceStdioServers", () => {
       "filesystem",
     ]);
     expect(toggleMcpMarketplaceServer([], "not-a-server", true)).toEqual([]);
-    expect(toggleMcpMarketplaceServer([], "github", true)).toEqual([]);
+    for (const id of ["github", "ponytail", "superpowers"]) {
+      expect(toggleMcpMarketplaceServer([], id, true)).toEqual([]);
+    }
     expect(toggleMcpMarketplaceServer(["memory", "filesystem"], "memory", false)).toEqual([
       "filesystem",
     ]);
@@ -559,28 +500,28 @@ describe("scopeEnabledMcpMarketplaceIds", () => {
   it("allows playwright for designer/design unless browserToolsAvailable is false and deepwiki for researcher", () => {
     expect(scopeEnabledMcpMarketplaceIds(allIds, { role: "designer" })).toEqual([
       "filesystem",
-      "ponytail",
-      "superpowers",
       "playwright",
     ]);
     expect(
       scopeEnabledMcpMarketplaceIds(allIds, { role: "design", browserToolsAvailable: true }),
-    ).toEqual(["filesystem", "ponytail", "superpowers", "playwright"]);
+    ).toEqual(["filesystem", "playwright"]);
     expect(
       scopeEnabledMcpMarketplaceIds(allIds, { role: "designer", browserToolsAvailable: false }),
     ).toEqual(CORE_DEV_MCP_MARKETPLACE_IDS);
     expect(scopeEnabledMcpMarketplaceIds(allIds, { role: "researcher" })).toEqual([
       "filesystem",
-      "ponytail",
-      "superpowers",
       "deepwiki",
     ]);
     expect(scopeEnabledMcpMarketplaceIds(allIds, { role: "research" })).toEqual([
       "filesystem",
-      "ponytail",
-      "superpowers",
       "deepwiki",
     ]);
+  });
+
+  it("ignores retired marketplace IDs when applying role scope", () => {
+    expect(
+      scopeEnabledMcpMarketplaceIds(["filesystem", "ponytail", "superpowers"], { role: "coder" }),
+    ).toEqual(["filesystem"]);
   });
 
   it("allows explicit allowedMarketplaceIds to attach heavy servers on demand for delegated roles", () => {
@@ -592,7 +533,7 @@ describe("scopeEnabledMcpMarketplaceIds", () => {
       }),
     ).toEqual(["filesystem", "postgres"]);
     expect(
-      scopeEnabledMcpMarketplaceIds(["filesystem", "ponytail"], {
+      scopeEnabledMcpMarketplaceIds(["filesystem", "memory"], {
         subagent: true,
         role: "coder",
         allowedMarketplaceIds: ["filesystem", "postgres"],

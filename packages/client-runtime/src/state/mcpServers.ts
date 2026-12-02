@@ -34,8 +34,6 @@ const KNOWN_CATALOG_DESCRIPTIONS = [
   msg(
     "Read-only Postgres query access via @bytebase/dbhub. Uses DATABASE_URL as the connection string.",
   ),
-  msg("Embedded lazy senior dev instructions as a prompt and read-only tool."),
-  msg("Disciplined engineering skills and workflows through Superpowers MCP."),
   msg("Browser automation through accessibility snapshots with Playwright MCP."),
   msg("Ask questions and read documentation for public repositories indexed on DeepWiki."),
 ] as const;

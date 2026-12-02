@@ -176,14 +176,14 @@ Manage every local and remote harness from one place without token markups:
 
 Keep tools, secrets, checkpoints, and pull requests tightly integrated:
 
-- **Built-in MCP servers marketplace:** One-click toggles for **Filesystem**, **Memory**, **Postgres**, **Ponytail** (embedded), **Superpowers**, **Playwright**, and **DeepWiki** ([MCP marketplace](./docs/user/mcp-marketplace.md)).
+- **Built-in MCP servers marketplace:** One-click toggles for **Filesystem**, **Memory**, **Postgres**, **Playwright**, and **DeepWiki** ([MCP marketplace](./docs/user/mcp-marketplace.md)).
 - **Per-turn hidden Git checkpoints:** Every turn captures an automatic checkpoint for instant diff inspection and rollback.
 - **6-forge source control, Linear, and 1Password:** Commit, push, open PRs, and watch PR checks across **GitHub**, **GitLab**, **Bitbucket**, **Azure DevOps**, **Forgejo**, and **GitCafe** ([source control](./docs/user/source-control.md)), link **Linear** issues, resolve secrets via **1Password** ([secrets](./docs/user/secrets.md)), and enforce granular [permission modes](./docs/user/permission-modes.md).
 
 <p align="center">
-  <img src="./.github/readme/mcp-and-source-control.webp" width="100%" alt="Egress Code Settings > Source control & issues panel showing Issue trackers (Linear) and all 7 built-in MCP servers (Filesystem, Memory, Postgres, Ponytail, Superpowers, Playwright, DeepWiki)" />
+  <img src="./.github/readme/mcp-and-source-control.webp" width="100%" alt="Egress Code Settings > Source control & issues panel showing Issue trackers (Linear) and all 5 built-in MCP servers (Filesystem, Memory, Postgres, Playwright, DeepWiki)" />
   <br />
-  <sub><code>Settings → Source control &amp; issues</code>: <code>Issue trackers</code> (<code>Linear</code>) and all 7 built-in <code>MCP servers</code>.</sub>
+  <sub><code>Settings → Source control &amp; issues</code>: <code>Issue trackers</code> (<code>Linear</code>) and all 5 built-in <code>MCP servers</code> (Filesystem, Memory, Postgres, Playwright, DeepWiki).</sub>
 </p>
 
 ### Visual Surfaces, Devices, and Remote Access
@@ -235,14 +235,12 @@ Small, focused fixes are the easiest to review and merge. Larger features start 
 
 - **[T3 Code](https://github.com/pingdotgg/t3code)** ([t3.codes](https://t3.codes), MIT License, Copyright (c) 2026 T3 Tools Inc.) — the open-source coding-agent control plane codebase that Egress Code was forked from and builds upon. Egress Code is an independent, unofficial project and is not affiliated with or endorsed by T3 Tools, Inc.
 
-### Curated & Embedded MCP Servers
+### Curated MCP Servers
 
 See the [MCP marketplace](./docs/user/mcp-marketplace.md) for configuration and usage details:
 
 - **[Model Context Protocol Reference Servers](https://github.com/modelcontextprotocol/servers)** (`@modelcontextprotocol/server-filesystem` and `@modelcontextprotocol/server-memory`, Model Context Protocol / LF Projects, LLC, MIT / Apache-2.0) — Filesystem and Memory knowledge-graph servers.
 - **[DBHub](https://github.com/bytebase/dbhub)** (`@bytebase/dbhub`, Bytebase, MIT) — read-only Postgres database MCP server.
-- **[Ponytail](https://github.com/dietrichgebert/ponytail)** (DietrichGebert, MIT) — embedded Ponytail MCP server adapted from `DietrichGebert/ponytail` v4.13.0.
-- **[Superpowers MCP](https://github.com/Poseidoncode/superpowers-mcp)** (`superpowers-mcp`, Poseidoncode, MIT), adapted from **[Superpowers](https://github.com/obra/superpowers)** by [obra](https://github.com/obra) (MIT) — disciplined engineering skills and workflows over MCP.
 - **[Playwright MCP](https://github.com/microsoft/playwright-mcp)** (`@playwright/mcp`, Microsoft Corporation, Apache-2.0) — browser automation through accessibility snapshots.
 - **[DeepWiki](https://deepwiki.com)** (`https://mcp.deepwiki.com/mcp`) and **[mcp-remote](https://github.com/punkpeye/mcp-remote)** (`mcp-remote`, Glen Maddern, MIT) — public repository documentation and Q&A over remote MCP.
 

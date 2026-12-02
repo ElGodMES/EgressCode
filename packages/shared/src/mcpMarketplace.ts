@@ -66,22 +66,6 @@ export const MCP_MARKETPLACE_SERVERS: readonly McpMarketplaceServer[] = [
     runtime: "npx",
   },
   {
-    id: "ponytail",
-    name: "Ponytail",
-    description: "Embedded lazy senior dev instructions as a prompt and read-only tool.",
-    command: "ec",
-    args: ["__mcp-ponytail"],
-    runtime: "embedded",
-  },
-  {
-    id: "superpowers",
-    name: "Superpowers",
-    description: "Disciplined engineering skills and workflows through Superpowers MCP.",
-    command: "npx",
-    args: ["-y", "superpowers-mcp@6.5.1"],
-    runtime: "npx",
-  },
-  {
     id: "playwright",
     name: "Playwright",
     description: "Browser automation through accessibility snapshots with Playwright MCP.",
@@ -104,11 +88,7 @@ const MCP_MARKETPLACE_SERVER_BY_ID = new Map<string, McpMarketplaceServer>(
   MCP_MARKETPLACE_SERVERS.map((server) => [server.id, server]),
 );
 
-export const CORE_DEV_MCP_MARKETPLACE_IDS: readonly McpMarketplaceServerId[] = [
-  "filesystem",
-  "ponytail",
-  "superpowers",
-];
+export const CORE_DEV_MCP_MARKETPLACE_IDS: readonly McpMarketplaceServerId[] = ["filesystem"];
 
 export const HEAVY_SPECIALIZED_MCP_MARKETPLACE_IDS: readonly McpMarketplaceServerId[] = [
   "playwright",
@@ -340,20 +320,6 @@ export function marketplaceStdioServers(
         args: [...server.args],
         runtime: server.runtime,
         env: buildSpawnEnv(env, platform, { DSN: url, DATABASE_URL: url }),
-      });
-      continue;
-    }
-    if (id === "ponytail") {
-      const defaultMode = readTrimmedEnv(env, "PONYTAIL_DEFAULT_MODE", platform);
-      servers.push({
-        id,
-        command,
-        args: [...server.args],
-        runtime: server.runtime,
-        env: buildSpawnEnv(env, platform, {
-          ELECTRON_RUN_AS_NODE: "1",
-          ...(defaultMode === undefined ? {} : { PONYTAIL_DEFAULT_MODE: defaultMode }),
-        }),
       });
       continue;
     }

@@ -20,8 +20,6 @@ import {
   FolderIcon,
   GlobeIcon,
   PlayIcon,
-  StarIcon,
-  ZapIcon,
 } from "lucide-react";
 import { useContext, useRef, useState, type ElementType } from "react";
 
@@ -73,8 +71,6 @@ const SERVER_ICONS: Readonly<Record<McpMarketplaceServerId, ServerIconComponent>
   filesystem: FolderIcon,
   memory: BrainIcon,
   postgres: DatabaseIcon,
-  ponytail: ZapIcon,
-  superpowers: StarIcon,
   playwright: PlayIcon,
   deepwiki: GlobeIcon,
 };

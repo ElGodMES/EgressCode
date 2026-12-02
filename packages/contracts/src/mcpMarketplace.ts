@@ -7,8 +7,6 @@ export const McpMarketplaceServerId = Schema.Literals([
   "filesystem",
   "memory",
   "postgres",
-  "ponytail",
-  "superpowers",
   "playwright",
   "deepwiki",
 ]);

@@ -6020,7 +6020,7 @@ it.effect(
         recordThreadMarketplaceScope(recordedThreadId, {
           role: "coder",
           subagent: true,
-          allowedMarketplaceIds: ["filesystem", "ponytail"],
+          allowedMarketplaceIds: ["filesystem", "memory"],
         });
         yield* eventSink.write({
           events: [
@@ -6041,7 +6041,7 @@ it.effect(
         const initialSession = yield* mcpSessions.read(recordedThreadId);
         assert.isTrue(initialSession?.subagent);
         assert.equal(initialSession?.delegatedRole, "coder");
-        assert.deepEqual(initialSession?.allowedMarketplaceIds, ["filesystem", "ponytail"]);
+        assert.deepEqual(initialSession?.allowedMarketplaceIds, ["filesystem", "memory"]);
 
         // (c) Changing recorded scope refreshes the cached MCP session config.
         recordThreadMarketplaceScope(recordedThreadId, {

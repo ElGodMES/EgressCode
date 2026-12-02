@@ -386,8 +386,6 @@ describe("MCP server search items", () => {
       "filesystem",
       "memory",
       "postgres",
-      "ponytail",
-      "superpowers",
       "playwright",
       "deepwiki",
     ]) {
@@ -413,6 +411,14 @@ describe("MCP server search items", () => {
       scope: "environment-defaults",
       environmentOnly: true,
     });
+  });
+
+  it("does not match retired marketplace servers", () => {
+    for (const query of ["ponytail", "superpowers"]) {
+      expect(searchSettings(query)).not.toContainEqual(
+        expect.objectContaining({ id: "mcp-servers" }),
+      );
+    }
   });
 });
 

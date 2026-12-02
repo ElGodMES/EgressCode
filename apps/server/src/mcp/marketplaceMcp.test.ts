@@ -33,8 +33,6 @@ const withHarness = Effect.fn("marketplaceMcp.test.withHarness")(function* <A, E
     readonly platform?: NodeJS.Platform;
     readonly extraEnv?: NodeJS.ProcessEnv;
     readonly binFiles?: ReadonlyArray<string>;
-    readonly execPath?: string;
-    readonly isExecutable?: boolean;
     readonly secretValues?: Readonly<Record<string, string>>;
   },
   body: (ctx: {
@@ -72,12 +70,7 @@ const withHarness = Effect.fn("marketplaceMcp.test.withHarness")(function* <A, E
     Effect.provide(serviceLayer),
     Effect.provideService(HostProcess.Platform, platform),
     Effect.provideService(HostProcess.Environment, env),
-    Effect.provideService(HostProcess.ExecutablePath, input.execPath ?? path.join(binDir, "node")),
-    Effect.provideService(HostProcess.Arguments, [
-      input.execPath ?? path.join(binDir, "node"),
-      path.join(binDir, "ec"),
-    ]),
-    Effect.provideService(HostProcess.IsExecutable, input.isExecutable ?? false),
+    Effect.provideService(HostProcess.ExecutablePath, path.join(binDir, "node")),
     Effect.provideService(CommandResolutionCache, new Map()),
   );
 });
@@ -162,8 +155,6 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
                 { id: "filesystem", runtimeAvailable: false, configStatus: "unavailable" },
                 { id: "memory", runtimeAvailable: false, configStatus: "unavailable" },
                 { id: "postgres", runtimeAvailable: false, configStatus: "unavailable" },
-                { id: "ponytail", runtimeAvailable: true, configStatus: "ready" },
-                { id: "superpowers", runtimeAvailable: false, configStatus: "unavailable" },
                 { id: "playwright", runtimeAvailable: false, configStatus: "unavailable" },
                 { id: "deepwiki", runtimeAvailable: false, configStatus: "unavailable" },
               ],
@@ -173,86 +164,26 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
       ),
   );
 
-  it.effect(
-    "launches embedded Ponytail through the current Egress Code entrypoint without npx",
-    () =>
-      withHarness(
-        {
-          platform: "linux",
-          binFiles: [],
-          extraEnv: {
-            XDG_CONFIG_HOME: "/tmp/xdg-config",
-            PONYTAIL_DEFAULT_MODE: "lite",
-            UNRELATED_SECRET: "do-not-leak",
-          },
-          settings: {
-            enabledMcpMarketplaceIds: ["ponytail"],
-          },
-        },
-        ({ env, marketplace, discovery }) =>
-          Effect.gen(function* () {
-            const servers = yield* marketplace.servers({
-              cwd: "/workspace",
-              env,
-            });
-            assert.equal(servers.length, 1);
-            const ponytail = servers[0];
-            assert.equal(ponytail?.id, "ponytail");
-            assert.equal(ponytail?.runtime, "embedded");
-            assert.match(ponytail?.command ?? "", /node$/);
-            assert.match(ponytail?.args[0] ?? "", /ec$/);
-            assert.equal(ponytail?.args[1], "__mcp-ponytail");
-            assert.deepEqual(ponytail?.env, {
-              PATH: env.PATH ?? "",
-              XDG_CONFIG_HOME: "/tmp/xdg-config",
-              ELECTRON_RUN_AS_NODE: "1",
-              PONYTAIL_DEFAULT_MODE: "lite",
-            });
-
-            const result = yield* discovery.discover;
-            const item = result.servers.find((server) => server.id === "ponytail");
-            assert.deepEqual(item, {
-              id: "ponytail",
-              runtimeAvailable: true,
-              configStatus: "ready",
-              credentialSource: "none",
-            });
-          }),
-      ),
-  );
-
-  it.effect("launches embedded Ponytail via packaged executable with ELECTRON_RUN_AS_NODE=1", () =>
+  it.effect("ignores retired marketplace IDs while resolving active servers", () =>
     withHarness(
       {
-        platform: "win32",
-        binFiles: [],
-        execPath: "C:\\Program Files\\EgressCode\\EgressCode.exe",
-        isExecutable: true,
-        extraEnv: {
-          APPDATA: "C:\\Users\\dev\\AppData\\Roaming",
-          UNRELATED_SECRET: "do-not-leak",
-        },
+        binFiles: ["npx"],
         settings: {
-          enabledMcpMarketplaceIds: ["ponytail"],
+          enabledMcpMarketplaceIds: ["filesystem", "ponytail", "superpowers", "playwright"],
         },
       },
-      ({ env, marketplace }) =>
+      ({ env, marketplace, discovery }) =>
         Effect.gen(function* () {
-          const servers = yield* marketplace.servers({
-            cwd: "C:\\workspace",
-            env,
-          });
-          assert.equal(servers.length, 1);
-          const ponytail = servers[0];
-          assert.equal(ponytail?.id, "ponytail");
-          assert.equal(ponytail?.runtime, "embedded");
-          assert.equal(ponytail?.command, "C:\\Program Files\\EgressCode\\EgressCode.exe");
-          assert.deepEqual(ponytail?.args, ["__mcp-ponytail"]);
-          assert.deepEqual(ponytail?.env, {
-            PATH: env.PATH ?? "",
-            APPDATA: "C:\\Users\\dev\\AppData\\Roaming",
-            ELECTRON_RUN_AS_NODE: "1",
-          });
+          const servers = yield* marketplace.servers({ cwd: "/workspace", env });
+          assert.deepEqual(
+            servers.map(({ id }) => id),
+            ["filesystem", "playwright"],
+          );
+          const result = yield* discovery.discover;
+          assert.deepEqual(
+            result.servers.map(({ id }) => id),
+            ["filesystem", "memory", "postgres", "playwright", "deepwiki"],
+          );
         }),
     ),
   );
@@ -441,15 +372,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
           assert.isTrue(result.npxAvailable);
           assert.deepEqual(
             result.servers.map((item) => item.id),
-            [
-              "filesystem",
-              "memory",
-              "postgres",
-              "ponytail",
-              "superpowers",
-              "playwright",
-              "deepwiki",
-            ],
+            ["filesystem", "memory", "postgres", "playwright", "deepwiki"],
           );
         }).pipe(
           Effect.provide(serviceLayer),
@@ -568,15 +491,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
         yield* fileSystem.chmod(path.join(binDir, "npx"), 0o755).pipe(Effect.ignore);
         yield* fileSystem.writeFileString(path.join(binDir, "npx.cmd"), "@echo off\r\n");
 
-        const allEnabled = [
-          "filesystem",
-          "memory",
-          "postgres",
-          "ponytail",
-          "superpowers",
-          "playwright",
-          "deepwiki",
-        ] as const;
+        const allEnabled = ["filesystem", "memory", "postgres", "playwright", "deepwiki"] as const;
         const postgresRef = {
           kind: "secret-ref" as const,
           provider: SecretProviderId.make("op-1"),
@@ -626,7 +541,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
             });
             assert.deepEqual(
               servers.map((server) => server.id),
-              ["filesystem", "ponytail", "superpowers"],
+              ["filesystem"],
             );
           }
           assert.equal(secretReadCount, 0);
@@ -640,7 +555,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
             });
             assert.deepEqual(
               recordedServers.map((server) => server.id),
-              ["filesystem", "ponytail", "superpowers"],
+              ["filesystem"],
             );
             assert.equal(secretReadCount, 0);
           }).pipe(Effect.ensuring(Effect.sync(() => clearThreadMarketplaceScope(threadId))));
@@ -695,7 +610,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
           platform: "linux",
           binFiles: ["npx"],
           settings: {
-            enabledMcpMarketplaceIds: ["filesystem", "ponytail", "superpowers"],
+            enabledMcpMarketplaceIds: ["filesystem", "memory"],
             mcpMarketplaceCredentials: {
               postgresDatabaseUrl: {
                 provider: SecretProviderId.make("op-1"),
@@ -736,8 +651,6 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
               "filesystem",
               "memory",
               "postgres",
-              "ponytail",
-              "superpowers",
               "playwright",
               "deepwiki",
             ],
@@ -755,7 +668,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
             });
             assert.deepEqual(
               designerServers.map((server) => server.id),
-              ["filesystem", "ponytail", "superpowers", "playwright"],
+              ["filesystem", "playwright"],
             );
 
             const designNoBrowserServers = yield* marketplace.servers({
@@ -766,7 +679,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
             });
             assert.deepEqual(
               designNoBrowserServers.map((server) => server.id),
-              ["filesystem", "ponytail", "superpowers"],
+              ["filesystem"],
             );
 
             const researcherServers = yield* marketplace.servers({
@@ -776,7 +689,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
             });
             assert.deepEqual(
               researcherServers.map((server) => server.id),
-              ["filesystem", "ponytail", "superpowers", "deepwiki"],
+              ["filesystem", "deepwiki"],
             );
 
             const researchServers = yield* marketplace.servers({
@@ -786,7 +699,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
             });
             assert.deepEqual(
               researchServers.map((server) => server.id),
-              ["filesystem", "ponytail", "superpowers", "deepwiki"],
+              ["filesystem", "deepwiki"],
             );
 
             const orchestratorNoBrowserServers = yield* marketplace.servers({
@@ -797,7 +710,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
             });
             assert.deepEqual(
               orchestratorNoBrowserServers.map((server) => server.id),
-              ["filesystem", "memory", "postgres", "ponytail", "superpowers", "deepwiki"],
+              ["filesystem", "memory", "postgres", "deepwiki"],
             );
 
             const subagentOrchestratorServers = yield* marketplace.servers({
@@ -808,7 +721,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
             });
             assert.deepEqual(
               subagentOrchestratorServers.map((server) => server.id),
-              ["filesystem", "ponytail", "superpowers"],
+              ["filesystem"],
             );
 
             const threadId = ThreadId.make("thread:role-scoped-overrides");
@@ -822,7 +735,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
               });
               assert.deepEqual(
                 threadResearchServers.map((server) => server.id),
-                ["filesystem", "ponytail", "superpowers", "deepwiki"],
+                ["filesystem", "deepwiki"],
               );
 
               const threadDesignerBrowserServers = yield* marketplace.servers({
@@ -834,7 +747,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
               });
               assert.deepEqual(
                 threadDesignerBrowserServers.map((server) => server.id),
-                ["filesystem", "ponytail", "superpowers", "playwright"],
+                ["filesystem", "playwright"],
               );
 
               const threadDesignerNoBrowserServers = yield* marketplace.servers({
@@ -846,7 +759,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
               });
               assert.deepEqual(
                 threadDesignerNoBrowserServers.map((server) => server.id),
-                ["filesystem", "ponytail", "superpowers"],
+                ["filesystem"],
               );
             }).pipe(Effect.ensuring(Effect.sync(() => clearThreadMarketplaceScope(threadId))));
           }),
