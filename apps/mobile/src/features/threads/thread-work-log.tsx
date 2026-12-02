@@ -51,6 +51,7 @@ import {
   type ToolActivityIcon,
 } from "@egresscode/contracts";
 import { useAtomValue } from "@effect/atom-react";
+import { ecToolResultIndicatesFailure } from "@egresscode/client-runtime/ecToolSummary";
 import { scopeThreadRef } from "@egresscode/client-runtime/environment";
 import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -1027,30 +1028,6 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
     !isEcDiffWorkEntry(row.workEntry) &&
     !isEcLessonReadWorkEntry(row.workEntry);
   const shownItem = fetchedItem ?? row.projectedItem.item;
-  const call =
-    expanded && !isRead && shownItem.type === "command_execution"
-      ? toolCallLines({ command: shownItem.input })
-      : expanded && !isRead && shownItem.type === "dynamic_tool"
-        ? toolCallLines({
-            args: shownItem.input,
-            toolName: shownItem.toolName,
-            title: shownItem.title,
-          })
-        : expanded && shownItem.type === "file_search"
-          ? toolCallLines({ args: { pattern: shownItem.pattern } })
-          : expanded && shownItem.type === "web_search"
-            ? toolCallLines({ args: { query: shownItem.patterns?.join(", ") } })
-            : null;
-  const failedExitCode =
-    call && shownItem.type === "command_execution" && shownItem.exitCode
-      ? shownItem.exitCode
-      : null;
-  const fullDetail =
-    expanded && !reasoning && !call && !row.workEntry.questionAnswer
-      ? fetchedItem && !isRead
-        ? formatItemFullDetail(row.projectedItem, fetchedItem)
-        : row.getFullDetail()
-      : null;
   const outputImages = expanded && fetchedItem ? turnItemOutputImages(fetchedItem) : [];
   const viewedImagePath = workEntryViewedImagePath(row.workEntry);
   const fetchedOutput =
@@ -1080,6 +1057,35 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
           : undefined,
       )
     : null;
+  const call =
+    expanded && !isRead && shownItem.type === "command_execution"
+      ? toolCallLines({ command: shownItem.input })
+      : expanded && !isRead && shownItem.type === "dynamic_tool"
+        ? toolCallLines({
+            args: shownItem.input,
+            toolName: shownItem.toolName,
+            title: shownItem.title,
+            output: diffOutput,
+            parsedDiff,
+            status: shownItem.status,
+            failed: row.status === "failure" || ecToolResultIndicatesFailure(shownItem.output),
+          })
+        : expanded && shownItem.type === "file_search"
+          ? toolCallLines({ args: { pattern: shownItem.pattern } })
+          : expanded && shownItem.type === "web_search"
+            ? toolCallLines({ args: { query: shownItem.patterns?.join(", ") } })
+            : null;
+  const callHasLines = Boolean(call && (call.command || call.args || call.argsText));
+  const failedExitCode =
+    call && shownItem.type === "command_execution" && shownItem.exitCode
+      ? shownItem.exitCode
+      : null;
+  const fullDetail =
+    expanded && !reasoning && !call && !row.workEntry.questionAnswer
+      ? fetchedItem && !isRead
+        ? formatItemFullDetail(row.projectedItem, fetchedItem)
+        : row.getFullDetail()
+      : null;
   const exitLine =
     failedExitCode === null ? null : (
       <Text className="mt-1.5 font-mono text-2xs leading-normal text-danger-foreground">
@@ -1259,8 +1265,10 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
       {expanded &&
       (reasoning ||
         fullDetail ||
-        call ||
+        callHasLines ||
+        parsedDiff ||
         fetchedOutput ||
+        (!streamsOutput && failedExitCode) ||
         viewedImagePath ||
         outputImages.length > 0 ||
         row.workEntry.questionAnswer) ? (
@@ -1308,7 +1316,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
           >
             {reasoning ? (
               props.renderReasoning(reasoning.text)
-            ) : call ? (
+            ) : callHasLines && call ? (
               <View className="gap-1.5">
                 {call.command ? (
                   <CommandCodeText command={call.command} theme={props.themeAppearance} />
@@ -1350,7 +1358,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
               </Text>
             ) : null}
             {parsedDiff ? (
-              <View className="mt-1.5">
+              <View className={cn((callHasLines || fullDetail) && "mt-1.5")}>
                 <ToolDiffOutputView diff={parsedDiff} />
               </View>
             ) : fetchedOutput ? (
@@ -1358,7 +1366,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
                 selectable
                 className={cn(
                   "font-mono text-2xs leading-normal text-foreground-muted",
-                  (!call || call.command || call.args || call.argsText) && "mt-1.5",
+                  (callHasLines || fullDetail) && "mt-1.5",
                 )}
               >
                 {isJsonToolText(fetchedOutput) ? (

@@ -14,6 +14,11 @@ import {
 } from "@egresscode/shared/toolOutput";
 import * as DateTime from "effect/DateTime";
 
+import { isJsonToolText, parseJson } from "./jsonText.ts";
+import { isEcWsReplaceToolCall, parseToolDiffOutput, type ParsedToolDiff } from "./toolDiff.ts";
+
+export { isJsonToolText };
+
 const MAX_TEXT_BLOCK_DEPTH = 4;
 
 function formatResourceUri(uri: string): string {
@@ -72,20 +77,6 @@ function textFromBlocks(
     return text?.trim() ? text : null;
   }
   return null;
-}
-
-function parseJson(text: string): unknown {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return undefined;
-  }
-}
-
-export function isJsonToolText(text: string): boolean {
-  if (parseJson(text) !== undefined) return true;
-  const documents = text.trim().split(/\n\s*\n/);
-  return documents.length > 1 && documents.every((document) => parseJson(document) !== undefined);
 }
 
 // Strings match whole so numbers inside them are skipped. Scan only parsed JSON: every string closes.
@@ -147,12 +138,74 @@ function formatToolValue(
   return json === null ? null : sanitizeToolSpillPaths(json);
 }
 
-export function toolCallLines(input: {
+interface ToolCallLinesInput {
   readonly command?: string | undefined;
   readonly args?: unknown;
   readonly toolName?: string | null | undefined;
   readonly title?: string | null | undefined;
-}): {
+  readonly output?: string | null | undefined;
+  readonly parsedDiff?: ParsedToolDiff | null | undefined;
+  readonly status?: OrchestrationV2TurnItem["status"] | undefined;
+  readonly failed?: boolean | undefined;
+}
+
+function normalizeComparablePath(value: string): string {
+  return value
+    .trim()
+    .replaceAll("\\", "/")
+    .replace(/^(?:\.\/)+/, "")
+    .replace(/\/+$/, "");
+}
+
+function isWindowsComparablePath(normalized: string): boolean {
+  return /^[A-Za-z]:\//.test(normalized) || normalized.startsWith("//");
+}
+
+function pathMatchesReplaceHeader(
+  rawPath: unknown,
+  rawRoot: unknown,
+  diff: ParsedToolDiff,
+): boolean {
+  if (diff.header?.kind !== "ec-replace" || typeof rawPath !== "string") return false;
+  const headerPath = normalizeComparablePath(diff.header.path);
+  const argPath = normalizeComparablePath(rawPath);
+  if (!headerPath || !argPath) return false;
+  if (argPath === headerPath) return true;
+  if (typeof rawRoot !== "string") return false;
+  const root = normalizeComparablePath(rawRoot);
+  if (!root) return false;
+  const joined = root + "/" + headerPath;
+  return isWindowsComparablePath(root)
+    ? argPath.toLowerCase() === joined.toLowerCase()
+    : argPath === joined;
+}
+
+function suppressedReplaceArgKeys(
+  input: ToolCallLinesInput,
+  args: Record<string, unknown>,
+): ReadonlySet<string> | null {
+  if (input.failed === true || (input.status !== undefined && input.status !== "completed")) {
+    return null;
+  }
+  if (!isEcWsReplaceToolCall(input)) return null;
+  const diff =
+    input.parsedDiff !== undefined
+      ? input.parsedDiff
+      : typeof input.output === "string" && input.output.trim().length > 0
+        ? parseToolDiffOutput(input.output, input)
+        : null;
+  if (
+    diff === null ||
+    !diff.lines.some((line) => line.kind === "addition" || line.kind === "deletion")
+  ) {
+    return null;
+  }
+  const suppressed = new Set(["old", "new"]);
+  if (pathMatchesReplaceHeader(args.path, args.root, diff)) suppressed.add("path");
+  return suppressed;
+}
+
+export function toolCallLines(input: ToolCallLinesInput): {
   readonly command: string | null;
   readonly args: ReadonlyArray<readonly [string, string]> | null;
   readonly argsText: string | null;
@@ -163,9 +216,10 @@ export function toolCallLines(input: {
   }
   const args = unwrapMcpWrapperToolCall(input)?.argumentsRecord ?? input.args;
   if (isRecord(args) && !isSummarizedValue(args)) {
+    const suppressed = suppressedReplaceArgKeys(input, args);
     const entries = Object.entries(args).flatMap(
       ([key, value]): Array<readonly [string, string]> => {
-        if (value === undefined) return [];
+        if (value === undefined || suppressed?.has(key)) return [];
         // An empty string or null can be the point of a call (a clear or reset), so show it.
         return [
           [

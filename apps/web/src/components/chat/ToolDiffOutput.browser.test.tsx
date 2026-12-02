@@ -41,7 +41,12 @@ const patch = [
 
 const environmentId = EnvironmentId.make("test");
 
-function toolItem(output: string, args: unknown = input, toolName = "ec_diff") {
+function toolItem(
+  output: unknown,
+  args: unknown = input,
+  toolName = "ec_diff",
+  status: OrchestrationV2ProjectedTurnItem["item"]["status"] = "completed",
+) {
   const threadId = ThreadId.make("thread");
   const itemId = TurnItemId.make("diff");
   const item: OrchestrationV2ProjectedTurnItem = {
@@ -59,7 +64,7 @@ function toolItem(output: string, args: unknown = input, toolName = "ec_diff") {
       nativeItemRef: null,
       parentItemId: null,
       ordinal: 0,
-      status: "completed",
+      status,
       title: null,
       startedAt: null,
       completedAt: null,
@@ -73,14 +78,77 @@ function toolItem(output: string, args: unknown = input, toolName = "ec_diff") {
   return item;
 }
 
-function inspector(output: string, args?: unknown, toolName?: string) {
+function inspector(
+  output: unknown,
+  args?: unknown,
+  toolName?: string,
+  status?: OrchestrationV2ProjectedTurnItem["item"]["status"],
+) {
   return (
     <V2ItemInspector
-      projectedItem={toolItem(output, args, toolName)}
+      projectedItem={toolItem(output, args, toolName, status)}
       environmentId={environmentId}
     />
   );
 }
+
+const replaceArgs = { path, old: "before", new: "after" };
+const replacePatch = "OK " + path + " (1 replacement, L1-1, +1 -1)\n- before\n+ after";
+
+it("keeps only root above an edit preview with highlighted changes", async () => {
+  await using screen = await render(
+    inspector(replacePatch, { root, ...replaceArgs }, "ec_ws_replace"),
+  );
+  const args = screen.container.querySelector("[data-tool-call-args]");
+  expect(Array.from(args?.querySelectorAll("dt") ?? [], (label) => label.textContent)).toEqual([
+    "root",
+  ]);
+  expect(args?.querySelector("dd")?.textContent).toBe(root);
+
+  const diff = screen.container.querySelector("[data-tool-diff-output]");
+  expect(diff?.querySelector("[data-tool-diff-header]")?.textContent).toContain(path);
+  const added = diff?.querySelector('[data-diff-line-kind="addition"]');
+  const removed = diff?.querySelector('[data-diff-line-kind="deletion"]');
+  expect(added?.textContent).toBe("+after");
+  expect(removed?.textContent).toBe("-before");
+  if (!added || !removed) throw new Error("Missing replacement diff lines");
+  expect(getComputedStyle(added).backgroundColor).not.toBe(
+    getComputedStyle(removed).backgroundColor,
+  );
+});
+
+it("shows just the edit preview when all arguments are redundant", async () => {
+  await using screen = await render(inspector(replacePatch, replaceArgs, "ec_ws_replace"));
+  expect(screen.container.querySelector("[data-tool-call-args]")).toBeNull();
+  expect(screen.container.querySelector("[data-tool-diff-output]")).not.toBeNull();
+});
+
+it.each([
+  { status: "running", output: null },
+  { status: "failed", output: "Match not found" },
+  {
+    status: "completed",
+    output: { isError: true, content: [{ type: "text", text: "Match not found" }] },
+  },
+  {
+    status: "completed",
+    output: { isError: true, content: [{ type: "text", text: replacePatch }] },
+  },
+] as const)(
+  "retains edit arguments when status is $status and output is $output",
+  async ({ status, output }) => {
+    await using screen = await render(
+      inspector(output, { root, ...replaceArgs }, "ec_ws_replace", status),
+    );
+    const args = screen.container.querySelector("[data-tool-call-args]");
+    expect(Array.from(args?.querySelectorAll("dt") ?? [], (label) => label.textContent)).toEqual([
+      "root",
+      "path",
+      "old",
+      "new",
+    ]);
+  },
+);
 
 it("keeps diff metadata inline and preserves syntax-highlighted patch text", async () => {
   await using screen = await render(inspector(patch));

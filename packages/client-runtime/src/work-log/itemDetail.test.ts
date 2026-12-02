@@ -28,6 +28,102 @@ it("formats spill references in tool output and args while retaining structured 
   ]);
 });
 
+describe("ec_ws_replace toolCallLines deduplication", () => {
+  const args = { root: "/repo", path: "src/a.ts", old: "before", new: "after" };
+  const output = "OK src/a.ts (1 replacement, L1-1, +1 -1)\n- before\n+ after";
+  const call = { toolName: "ec_ws_replace", args, output, status: "completed" } as const;
+
+  it("keeps only metadata not already shown by a completed replacement diff", () => {
+    expect(toolCallLines({ ...call, args: { ...args, line: 1 } }).args).toEqual([
+      ["root", "/repo"],
+      ["line", "1"],
+    ]);
+  });
+
+  it.each([
+    ["packages/a/b.ts", "packages\\a\\b.ts", "/repo"],
+    ["src/a.ts", "./src/a.ts", "/repo"],
+    ["src/a.ts", "c:\\github\\EGRESSCODE\\SRC\\A.ts", "C:\\Github\\EgressCode"],
+    ["src/a.ts", "/repo/src/a.ts", "/repo"],
+  ])("matches %s against %s with root %s", (headerPath, path, root) => {
+    expect(
+      toolCallLines({
+        ...call,
+        args: { ...args, path, root },
+        output: output.replace("src/a.ts", headerPath),
+      }).args,
+    ).toEqual([["root", root]]);
+  });
+
+  it("leaves only output when every argument is redundant", () => {
+    const minimal = { path: args.path, old: args.old, new: args.new };
+    expect(toolCallLines({ ...call, args: minimal })).toEqual({
+      command: null,
+      args: null,
+      argsText: null,
+    });
+    expect(
+      turnItemHasDetail({ ...toolItem(output), toolName: call.toolName, input: minimal }),
+    ).toBe(true);
+  });
+
+  it.each([
+    ["", "after\nmore", "+2 -0", "+ after\n+ more"],
+    ["before\nmore", "", "+0 -2", "- before\n- more"],
+  ])("deduplicates an addition or deletion with old=%j and new=%j", (old, next, counts, patch) => {
+    expect(
+      toolCallLines({
+        ...call,
+        args: { ...args, old, new: next },
+        output: "OK src/a.ts (1 replacement, L1-2, " + counts + ")\n" + patch,
+      }).args,
+    ).toEqual([["root", args.root]]);
+  });
+
+  it.each([
+    "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-before\n+after",
+    output.replace("src/a.ts", "src/other.ts"),
+    output.replace("src/a.ts", "src/A.ts"),
+  ])("keeps the path when the diff header does not match: %s", (output) => {
+    expect(toolCallLines({ ...call, output }).args).toEqual([
+      ["root", args.root],
+      ["path", args.path],
+    ]);
+  });
+
+  it.each([
+    {
+      toolName: "call_mcp_tool",
+      args: { ServerName: "eccode", ToolName: "ec_ws_replace", Arguments: args },
+    },
+    { toolName: "Running tool", title: "Edited workspace files", args },
+  ])("deduplicates a wrapped or label-only call: $toolName", (identity) => {
+    expect(toolCallLines({ ...call, ...identity }).args).toEqual([["root", args.root]]);
+  });
+
+  it.each([
+    { status: "running", output: null },
+    { status: "running", output: undefined },
+    { status: "running" },
+    { status: "failed", output: "Match not found" },
+    { status: "failed" },
+    { failed: true },
+    { status: "cancelled" },
+    { output: "Match not found" },
+    { output: "OK src/a.ts (0 replacements, L1-1, +0 -0, unchanged)" },
+    { parsedDiff: null },
+  ] as const)("retains arguments when no successful diff is displayed: %j", (state) => {
+    expect(toolCallLines({ ...call, ...state }).args).toEqual(Object.entries(args));
+  });
+
+  it.each(["custom_replace", "mcp__github__ec_ws_replace", "ec_diff"])(
+    "never suppresses arguments to %s",
+    (toolName) => {
+      expect(toolCallLines({ ...call, toolName }).args).toEqual(Object.entries(args));
+    },
+  );
+});
+
 describe("isJsonToolText", () => {
   it.each([
     ['{"screenshot":{"mimeType":"image/png"}}', true],

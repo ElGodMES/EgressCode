@@ -7,6 +7,7 @@ import {
   isEcDiffToolCall,
   isEcDiffWorkEntry,
   isEcLessonReadWorkEntry,
+  isEcWsReplaceToolCall,
   parseToolDiffOutput,
   tokenizeDiffCodeLine,
 } from "./toolDiff.ts";
@@ -24,6 +25,42 @@ it("identifies lesson reads without treating a foreign wrapper as an EC tool", (
   expect(isEcLessonReadWorkEntry(wrapped("eccode"))).toBe(true);
   expect(isEcLessonReadWorkEntry(wrapped("example"))).toBe(false);
   expect(isEcLessonReadWorkEntry({ label: "Read file" })).toBe(false);
+});
+
+describe("workspace replace tool identity", () => {
+  it.each([
+    "ec_ws_replace",
+    "eccode.ec_ws_replace",
+    "eccode-direct.ec_ws_replace",
+    "mcp__eccode__ec_ws_replace",
+    "mcp_eccode_ec_ws_replace",
+  ])("recognizes %s", (toolName) => {
+    expect(isEcWsReplaceToolCall({ toolName })).toBe(true);
+  });
+
+  it.each(["Edited workspace files", "Editing workspace files", "Edit workspace files"])(
+    "uses %s for a generic tool name",
+    (title) => {
+      expect(isEcWsReplaceToolCall({ toolName: "Running tool", title })).toBe(true);
+    },
+  );
+
+  it.each([
+    ["eccode", true],
+    ["github", false],
+  ])("checks the MCP wrapper server %s", (ServerName, expected) => {
+    expect(
+      isEcWsReplaceToolCall({
+        toolName: "call_mcp_tool",
+        title: "Edited workspace files",
+        args: { ServerName, ToolName: "ec_ws_replace", Arguments: {} },
+      }),
+    ).toBe(expected);
+  });
+
+  it.each(["mcp__github__ec_ws_replace", "ec_ws_read"])("does not recognize %s", (toolName) => {
+    expect(isEcWsReplaceToolCall({ toolName, title: "Edited workspace files" })).toBe(false);
+  });
 });
 
 describe("diff tool identity", () => {

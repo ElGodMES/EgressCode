@@ -4,7 +4,7 @@ import {
   unwrapMcpWrapperToolCall,
 } from "@egresscode/shared/ecMcpToolPresentation";
 
-import { isJsonToolText } from "./itemDetail.ts";
+import { isJsonToolText } from "./jsonText.ts";
 import { workEntryMcpWrapper, type WorkLogPresentationEntry } from "./presentation.ts";
 
 interface ToolIdentity {
@@ -15,20 +15,27 @@ interface ToolIdentity {
 
 const GENERIC_NAME = /^(?:tool|running tool|tool call|terminal)$/i;
 const DIFF_LABEL = /^(?:diff|diffing|diffed) the workspace$/i;
+const REPLACE_LABEL = /^(?:edit|editing|edited) workspace files$/i;
 
 function isNamedTool(name: string | null | undefined): name is string {
   return !!name?.trim() && !GENERIC_NAME.test(name.trim());
 }
 
-export function isEcDiffToolCall(input: ToolIdentity): boolean {
+function isEcToolCall(input: ToolIdentity, toolId: string, label: RegExp): boolean {
   const wrapper = unwrapMcpWrapperToolCall(input);
   if (wrapper) {
-    return (
-      isEcMcpServerName(wrapper.serverName) && resolveEcMcpToolId(wrapper.toolName) === "ec_diff"
-    );
+    return isEcMcpServerName(wrapper.serverName) && resolveEcMcpToolId(wrapper.toolName) === toolId;
   }
   const identity = isNamedTool(input.toolName) ? input.toolName.trim() : input.title?.trim();
-  return resolveEcMcpToolId(identity) === "ec_diff" || DIFF_LABEL.test(identity ?? "");
+  return resolveEcMcpToolId(identity) === toolId || label.test(identity ?? "");
+}
+
+export function isEcDiffToolCall(input: ToolIdentity): boolean {
+  return isEcToolCall(input, "ec_diff", DIFF_LABEL);
+}
+
+export function isEcWsReplaceToolCall(input: ToolIdentity): boolean {
+  return isEcToolCall(input, "ec_ws_replace", REPLACE_LABEL);
 }
 
 type ToolWorkEntry = Pick<

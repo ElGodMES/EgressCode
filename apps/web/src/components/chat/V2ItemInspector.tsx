@@ -1,6 +1,11 @@
 import { T, Var, useGT } from "gt-react";
 import type { ToolCallDiffTarget } from "../../diffPanelStore";
-import type { EnvironmentId, OrchestrationV2ProjectedTurnItem } from "@egresscode/contracts";
+import type {
+  EnvironmentId,
+  OrchestrationV2ProjectedTurnItem,
+  OrchestrationV2TurnItem,
+} from "@egresscode/contracts";
+import { ecToolResultIndicatesFailure } from "@egresscode/client-runtime/ecToolSummary";
 import {
   isJsonToolText,
   toolCallLines,
@@ -10,7 +15,10 @@ import {
   turnItemOutputText,
 } from "@egresscode/client-runtime/work-log/item-detail";
 import { formatDiffCount } from "@egresscode/client-runtime/diff-count";
-import { parseToolDiffOutput } from "@egresscode/client-runtime/work-log/tool-diff";
+import {
+  parseToolDiffOutput,
+  type ParsedToolDiff,
+} from "@egresscode/client-runtime/work-log/tool-diff";
 import { ExternalLinkIcon } from "lucide-react";
 import { memo, type ReactNode, Suspense, use } from "react";
 
@@ -140,6 +148,9 @@ interface ToolOutputState {
   readonly toolName?: string | null | undefined;
   readonly title?: string | null | undefined;
   readonly args?: unknown;
+  readonly status?: OrchestrationV2TurnItem["status"] | undefined;
+  readonly failed?: boolean | undefined;
+  readonly parsedDiff?: ParsedToolDiff | null | undefined;
   readonly images: ReturnType<typeof turnItemOutputImages>;
   readonly environmentId: EnvironmentId;
   readonly pending: boolean;
@@ -164,7 +175,8 @@ function ToolOutputImages(props: ToolOutputState) {
 
 function ToolOutput(props: ToolOutputState) {
   if (props.output) {
-    const diff = parseToolDiffOutput(props.output, props);
+    const diff =
+      props.parsedDiff !== undefined ? props.parsedDiff : parseToolDiffOutput(props.output, props);
     return diff ? (
       <ToolDiffOutput diff={diff} />
     ) : (
@@ -223,7 +235,11 @@ function ToolCallBody(
     readonly outputSlot?: ReactNode;
   },
 ) {
-  const call = toolCallLines(props);
+  const parsedDiff =
+    props.outputSlot === undefined && props.output
+      ? parseToolDiffOutput(props.output, props)
+      : null;
+  const call = toolCallLines({ ...props, parsedDiff });
   return (
     <div className={cn("space-y-1.5", monoClassName)}>
       <ToolOutputImages {...props} />
@@ -238,7 +254,7 @@ function ToolCallBody(
         />
       ) : null}
       {call.argsText ? <StructuredValue value={call.argsText} highlightJson /> : null}
-      {props.outputSlot ?? <ToolOutput {...props} />}
+      {props.outputSlot ?? <ToolOutput {...props} parsedDiff={parsedDiff} />}
       {props.exitCode !== undefined && props.exitCode !== 0 ? (
         <div className="text-destructive">
           <T>
@@ -407,6 +423,8 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
           toolName={item.toolName}
           title={item.title}
           args={item.input}
+          status={item.status}
+          failed={ecToolResultIndicatesFailure(item.output)}
           {...outputState}
           onImageExpand={props.onImageExpand}
         />
