@@ -7,8 +7,13 @@ import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
 import "~/index.css";
+import { useUiStateStore } from "~/uiStateStore";
 import { render } from "../../../../test/render";
 import { MissionControlChecklistDag } from "./MissionControlChecklistDag";
+
+function resetChecklistCompactState() {
+  useUiStateStore.setState({ checklistCompact: true });
+}
 
 const { decide } = vi.hoisted(() => ({ decide: vi.fn() }));
 vi.mock("~/state/orchestration", async () => {
@@ -45,6 +50,7 @@ function makeHierarchicalChecklist(
 }
 
 it("transitions from empty null render to populated checklist without hook violations and resets collapsed state across threads", async () => {
+  resetChecklistCompactState();
   const threadOne = ThreadId.make("thread-mc-browser-1");
   const threadTwo = ThreadId.make("thread-mc-browser-2");
 
@@ -207,5 +213,118 @@ it.each([
     await expect
       .element(screen.getByRole("button", { name: "Decline", exact: true }))
       .not.toBeInTheDocument();
+  },
+);
+
+it.each([220, 280])(
+  "renders slim compact rows with zero overflow at %dpx, expands/collapses items, persists density, and keeps cap approvals visible when collapsed",
+  async (widthPx) => {
+    resetChecklistCompactState();
+    const container = document.createElement("div");
+    container.style.width = `${widthPx}px`;
+    container.style.overflow = "hidden";
+    document.body.append(container);
+
+    try {
+      const threadOne = ThreadId.make(`thread-compact-1-${widthPx}`);
+      const threadTwo = ThreadId.make(`thread-compact-2-${widthPx}`);
+      const checklist: ReadonlyArray<OrchestrationV2ThreadScratchpadItem> = [
+        {
+          id: "item-1",
+          text: "Implement narrow collapsible checklist layout without horizontal overflow",
+          status: "in_progress",
+          owner: "Coder",
+          acceptanceCriteria: "Zero horizontal overflow at 220px",
+          capRequest: {
+            requestId: "cap-compact-1",
+            threadId: threadOne,
+            checklistItemId: "item-1",
+            originRevision: "r1",
+            stateDigest: "test",
+            grant: {
+              recordedAt: "2026-11-25T12:00:00.000Z",
+              reason: "Need one extra fix",
+              reviewIncrement: 0,
+              fixIncrement: 1,
+            },
+            status: "pending",
+          },
+        },
+      ];
+
+      await using screen = await render(
+        <MissionControlChecklistDag
+          environmentId={environmentId}
+          threadId={threadOne}
+          checklist={checklist}
+          receipts={[]}
+        />,
+        { container, router: false },
+      );
+
+      // Default compact mode: single-line row, zero overflow.
+      const row = container.querySelector('[data-checklist-item-id="item-1"]');
+      expect(row?.getAttribute("data-item-expanded")).toBe("false");
+      expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth);
+      expect((row as HTMLElement).scrollWidth).toBeLessThanOrEqual(
+        (row as HTMLElement).clientWidth,
+      );
+      expect(container.textContent).not.toContain("Coder");
+
+      // Clicking compact row expands details; collapse button collapses back.
+      await screen
+        .getByRole("button", {
+          name: /Implement narrow collapsible checklist layout/,
+        })
+        .click();
+      expect(row?.getAttribute("data-item-expanded")).toBe("true");
+      await expect.element(screen.getByText("Coder", { exact: true })).toBeVisible();
+
+      await screen
+        .getByRole("button", {
+          name: "Collapse details for Implement narrow collapsible checklist layout without horizontal overflow",
+        })
+        .click();
+      expect(row?.getAttribute("data-item-expanded")).toBe("false");
+      expect(container.textContent).not.toContain("Coder");
+
+      // Header Details/Compact toggle persists checklistCompact in useUiStateStore.
+      await screen.getByRole("button", { name: "Details" }).click();
+      expect(useUiStateStore.getState().checklistCompact).toBe(false);
+      expect(row?.getAttribute("data-item-expanded")).toBe("true");
+      await expect.element(screen.getByRole("button", { name: "Compact" })).toBeVisible();
+
+      // Collapsing Checklist header hides list while keeping pending ChecklistCapDecision visible.
+      await screen.getByRole("button", { name: "Checklist" }).click();
+      expect(container.querySelector("ul[aria-label='Thread checklist']")).toBeNull();
+      await expect
+        .element(screen.getByRole("button", { name: "Approve", exact: true }))
+        .toBeVisible();
+
+      // Switching threads resets per-thread collapsed state while preserving persisted checklistCompact.
+      await screen.rerender(
+        <MissionControlChecklistDag
+          environmentId={environmentId}
+          threadId={threadTwo}
+          checklist={[
+            {
+              id: "item-2",
+              text: "Second thread task",
+              status: "pending",
+              owner: "Reviewer",
+            },
+          ]}
+          receipts={[]}
+        />,
+      );
+
+      expect(useUiStateStore.getState().checklistCompact).toBe(false);
+      expect(container.querySelector("ul[aria-label='Thread checklist']")).not.toBeNull();
+      const rowTwo = container.querySelector('[data-checklist-item-id="item-2"]');
+      expect(rowTwo?.getAttribute("data-item-expanded")).toBe("true");
+      await expect.element(screen.getByText("Reviewer", { exact: true })).toBeVisible();
+    } finally {
+      container.remove();
+    }
   },
 );

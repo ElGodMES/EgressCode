@@ -24,6 +24,7 @@ function makeUiState(overrides: Partial<UiState> = {}): UiState {
     threadChangedFilesExpandedById: {},
     defaultAdvertisedEndpointKey: null,
     pullRequestMergeMethod: "merge",
+    checklistCompact: true,
     ...overrides,
   };
 }
@@ -127,6 +128,7 @@ describe("parsePersistedState", () => {
       defaultAdvertisedEndpointKey: "desktop-core:lan:http",
       sidebarProjectScopeKeys: [],
       pullRequestMergeMethod: "merge",
+      checklistCompact: true,
       threadChangedFilesExpandedById: {
         "environment:thread-1": {
           "turn-1": false,
@@ -246,6 +248,7 @@ describe("uiStateStore persistence", () => {
         },
       },
       pullRequestMergeMethod: "merge",
+      checklistCompact: true,
     });
     expect(parsePersistedState(persisted)).toEqual({
       ...state,
@@ -293,5 +296,18 @@ describe("uiStateStore persistence", () => {
       parsePersistedState({ sidebarProjectScopeKey: "github.com/ElGodMES/EgressCode" })
         .sidebarProjectScopeKeys,
     ).toEqual(["github.com/ElGodMES/EgressCode"]);
+  });
+
+  it("defaults checklistCompact to true and round-trips explicit false", () => {
+    expect(parsePersistedState({}).checklistCompact).toBe(true);
+    expect(parsePersistedState({ checklistCompact: false }).checklistCompact).toBe(false);
+
+    persistState(makeUiState({ checklistCompact: false }));
+    const persisted = JSON.parse(
+      localStorageStub.getItem(PERSISTED_STATE_KEY) ?? "{}",
+    ) as PersistedUiState;
+
+    expect(persisted.checklistCompact).toBe(false);
+    expect(parsePersistedState(persisted).checklistCompact).toBe(false);
   });
 });

@@ -144,7 +144,7 @@ export function AgentModeSelect(props: {
           />
         </TooltipTrigger>
         {activeSelectedTeam ? (
-          <TooltipPopup side="top" align="start" className="max-w-72">
+          <TooltipPopup side="top" align="start" className="max-w-92">
             <TeamRosterHoverCard
               teamLabel={activeSelectedTeam.team.label}
               entries={activeSelectedTeam.entries}
@@ -220,7 +220,7 @@ export function AgentModeSelect(props: {
                 ) : null}
               </SelectItem>
             </TooltipTrigger>
-            <TooltipPopup side="right" align="start" sideOffset={8} className="max-w-72">
+            <TooltipPopup side="right" align="start" sideOffset={8} className="max-w-92">
               <TeamRosterHoverCard
                 teamLabel={team.label}
                 entries={entries}

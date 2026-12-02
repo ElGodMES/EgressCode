@@ -267,6 +267,7 @@ describe("MissionControlChecklistDag", () => {
         threadId={threadId}
         checklist={checklist}
         receipts={[]}
+        defaultCompact={false}
       />,
     );
 
@@ -296,6 +297,47 @@ describe("MissionControlChecklistDag", () => {
     expect(html).toContain("Unverified");
     expect(html).toContain("1 verified");
     expect(html).toContain("3 unverified");
+  });
+
+  it("renders compact single-line rows by default and hides list when defaultChecklistExpanded is false", () => {
+    const checklist: ReadonlyArray<OrchestrationV2ThreadScratchpadItem> = [
+      {
+        id: "t1",
+        text: "Verify compact checklist layout",
+        status: "in_progress",
+        owner: "Coder",
+        acceptanceCriteria: "Single-line row when compact",
+      },
+    ];
+
+    const compactHtml = renderToStaticMarkup(
+      <MissionControlChecklistDag
+        environmentId={environmentId}
+        threadId={threadId}
+        checklist={checklist}
+        receipts={[]}
+      />,
+    );
+
+    expect(compactHtml).toContain('data-item-expanded="false"');
+    expect(compactHtml).toContain("Verify compact checklist layout");
+    expect(compactHtml).not.toContain("Coder");
+    expect(compactHtml).toContain("Details");
+
+    const collapsedHtml = renderToStaticMarkup(
+      <MissionControlChecklistDag
+        environmentId={environmentId}
+        threadId={threadId}
+        checklist={checklist}
+        receipts={[]}
+        defaultChecklistExpanded={false}
+      />,
+    );
+
+    expect(collapsedHtml).toContain("Checklist");
+    expect(collapsedHtml).toContain("0/1");
+    expect(collapsedHtml).not.toContain("Thread checklist");
+    expect(collapsedHtml).not.toContain("Verify compact checklist layout");
   });
 
   it("renders ExecutionTelemetrySnapshot overhead summary strip from scratchpad", () => {
@@ -560,6 +602,7 @@ describe("Mission Control companion components and usage providers", () => {
         threadId={threadId}
         checklist={checklist}
         receipts={[]}
+        defaultCompact={false}
       />,
     );
 
@@ -629,6 +672,7 @@ describe("Mission Control companion components and usage providers", () => {
         threadId={threadId}
         checklist={checklist}
         receipts={[]}
+        defaultCompact={false}
       />,
     );
 
@@ -702,6 +746,7 @@ describe("Mission Control companion components and usage providers", () => {
         threadId={threadId}
         checklist={checklist}
         receipts={[]}
+        defaultCompact={false}
       />,
     );
 

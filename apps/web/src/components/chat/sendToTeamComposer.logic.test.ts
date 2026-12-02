@@ -7,6 +7,7 @@ import {
   formatTeamRosterTriggerLabel,
   resolveSendToTeamBlockReason,
   resolveSendToTeamControlVisibility,
+  resolveTeamRosterEffortLabel,
   resolveTeamRosterTooltipEntries,
   sendToTeamDisabledTooltip,
   shouldClearSendToTeamOnEligibilityLoss,
@@ -363,5 +364,263 @@ describe("resolveTeamRosterTooltipEntries", () => {
     expect(entries[0]?.isUnavailable).toBe(true);
     expect(entries[0]?.shortModelLabel).toBe("retired-model");
     expect(entries[0]?.fullModelLabel).toBe("retired-model");
+    expect(entries[0]?.effortLabel).toBeNull();
+  });
+
+  it("resolves compact effort labels for thought_level, reasoningEffort, effort, and thinkingLevel", () => {
+    const agId = ProviderInstanceId.make("antigravity");
+    const claudeId = ProviderInstanceId.make("claude");
+    const codexId = ProviderInstanceId.make("codex");
+    const thoughtLevelDescriptors = {
+      optionDescriptors: [
+        {
+          id: "thought_level",
+          label: "Thinking",
+          type: "select" as const,
+          role: "reasoning" as const,
+          currentValue: "high",
+          options: [
+            { id: "low", label: "Low" },
+            { id: "medium", label: "Medium" },
+            { id: "high", label: "High" },
+            { id: "xhigh", label: "Extra High" },
+          ],
+        },
+      ],
+    };
+
+    const withDescriptors = (value: string) =>
+      resolveTeamRosterEffortLabel(
+        createModelSelection(agId, "gemini-4-hydrogen", [{ id: "thought_level", value }]),
+        {
+          slug: "gemini-4-hydrogen",
+          name: "Gemini 4 Hydrogen",
+          isCustom: false,
+          capabilities: thoughtLevelDescriptors,
+        },
+      );
+
+    expect(withDescriptors("low")).toBe("Low");
+    expect(withDescriptors("medium")).toBe("Medium");
+    expect(withDescriptors("high")).toBe("High");
+    expect(withDescriptors("xhigh")).toBe("XHigh");
+
+    const withoutDescriptors = (value: string) =>
+      resolveTeamRosterEffortLabel(
+        createModelSelection(agId, "gemini-4-hydrogen", [{ id: "thought_level", value }]),
+        undefined,
+      );
+
+    expect(withoutDescriptors("low")).toBe("Low");
+    expect(withoutDescriptors("medium")).toBe("Medium");
+    expect(withoutDescriptors("high")).toBe("High");
+    expect(withoutDescriptors("xhigh")).toBe("XHigh");
+
+    expect(
+      resolveTeamRosterEffortLabel(
+        createModelSelection(codexId, "gpt-5.4", [{ id: "reasoningEffort", value: "xhigh" }]),
+        undefined,
+      ),
+    ).toBe("XHigh");
+
+    expect(
+      resolveTeamRosterEffortLabel(
+        createModelSelection(claudeId, "claude-opus-5-5", [{ id: "effort", value: "high" }]),
+        undefined,
+      ),
+    ).toBe("High");
+    expect(
+      resolveTeamRosterEffortLabel(
+        createModelSelection(claudeId, "claude-opus-5-5", [{ id: "effort", value: "max" }]),
+        undefined,
+      ),
+    ).toBe("Max");
+    expect(
+      resolveTeamRosterEffortLabel(
+        createModelSelection(claudeId, "claude-opus-5-5", [{ id: "effort", value: "auto" }]),
+        undefined,
+      ),
+    ).toBe("Auto");
+    expect(
+      resolveTeamRosterEffortLabel(
+        createModelSelection(claudeId, "claude-opus-5-5", [{ id: "effort", value: "ultracode" }]),
+        {
+          slug: "claude-opus-5-5",
+          name: "Claude Opus 5.5",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "effort",
+                label: "Effort",
+                type: "select",
+                role: "reasoning",
+                options: [
+                  { id: "low", label: "Low" },
+                  { id: "high", label: "High" },
+                  { id: "xhigh", label: "Extra High" },
+                ],
+              },
+              {
+                id: "ultracode",
+                label: "Ultracode",
+                type: "boolean",
+              },
+            ],
+          },
+        },
+      ),
+    ).toBe("XHigh");
+
+    expect(
+      resolveTeamRosterEffortLabel(
+        createModelSelection(agId, "gemini-3", [{ id: "thinkingLevel", value: "med" }]),
+        undefined,
+      ),
+    ).toBe("Medium");
+    expect(
+      resolveTeamRosterEffortLabel(
+        createModelSelection(agId, "gemini-3", [{ id: "thinking_level", value: "extra-high" }]),
+        undefined,
+      ),
+    ).toBe("XHigh");
+  });
+
+  it("omits effortLabel when options are unset, set to default, or only contain non-reasoning options", () => {
+    const codexId = ProviderInstanceId.make("codex");
+    const modelWithDescriptorDefault = {
+      slug: "gpt-5.4",
+      name: "GPT-5.4",
+      isCustom: false,
+      capabilities: {
+        optionDescriptors: [
+          {
+            id: "reasoningEffort",
+            label: "Reasoning effort",
+            type: "select" as const,
+            role: "reasoning" as const,
+            currentValue: "high",
+            options: [
+              { id: "low", label: "Low" },
+              { id: "high", label: "High", isDefault: true },
+            ],
+          },
+          {
+            id: "fastMode",
+            label: "Fast mode",
+            type: "boolean" as const,
+            currentValue: true,
+          },
+          {
+            id: "serviceTier",
+            label: "Service tier",
+            type: "select" as const,
+            options: [{ id: "flex", label: "Flex" }],
+          },
+        ],
+      },
+    };
+
+    expect(
+      resolveTeamRosterEffortLabel(
+        createModelSelection(codexId, "gpt-5.4"),
+        modelWithDescriptorDefault,
+      ),
+    ).toBeNull();
+    expect(
+      resolveTeamRosterEffortLabel(
+        createModelSelection(codexId, "gpt-5.4", [{ id: "reasoningEffort", value: "default" }]),
+        modelWithDescriptorDefault,
+      ),
+    ).toBeNull();
+    expect(
+      resolveTeamRosterEffortLabel(
+        createModelSelection(codexId, "gpt-5.4", [
+          { id: "fastMode", value: true },
+          { id: "serviceTier", value: "flex" },
+        ]),
+        modelWithDescriptorDefault,
+      ),
+    ).toBeNull();
+
+    const tooltipEntries = resolveTeamRosterTooltipEntries({
+      roleAssignments: {
+        orchestrator: createModelSelection(codexId, "gpt-5.4", [
+          { id: "reasoningEffort", value: "high" },
+        ]),
+        coder: createModelSelection(codexId, "gpt-5.4"),
+      },
+      agentRoles: roles,
+      instanceEntries: [
+        {
+          ...readyProvider("codex"),
+          models: [modelWithDescriptorDefault],
+        },
+      ],
+      modelOptionsByInstance: new Map([
+        [codexId, [{ slug: "gpt-5.4", name: "GPT-5.4", isCustom: false }]],
+      ]),
+    });
+
+    expect(tooltipEntries.map((entry) => [entry.roleId, entry.effortLabel])).toEqual([
+      ["orchestrator", "High"],
+      ["coder", null],
+    ]);
+  });
+
+  it("extracts effort via descriptor role, fallback option IDs, and Extra High choice label", () => {
+    const customId = ProviderInstanceId.make("custom");
+    const customRoleModel = {
+      slug: "custom-reasoner",
+      name: "Custom Reasoner",
+      isCustom: true,
+      capabilities: {
+        optionDescriptors: [
+          {
+            id: "custom_think_budget",
+            label: "Think budget",
+            type: "select" as const,
+            role: "reasoning" as const,
+            options: [{ id: "tier_4", label: "Extra High" }],
+          },
+        ],
+      },
+    };
+
+    expect(
+      resolveTeamRosterEffortLabel(
+        createModelSelection(customId, "custom-reasoner", [
+          { id: "custom_think_budget", value: "tier_4" },
+        ]),
+        customRoleModel,
+      ),
+    ).toBe("XHigh");
+
+    expect(
+      resolveTeamRosterEffortLabel(
+        createModelSelection(customId, "custom-reasoner", [{ id: "variant", value: "high" }]),
+        undefined,
+      ),
+    ).toBe("High");
+    expect(
+      resolveTeamRosterEffortLabel(
+        createModelSelection(customId, "custom-reasoner", [{ id: "reasoning", value: "medium" }]),
+        undefined,
+      ),
+    ).toBe("Medium");
+    expect(
+      resolveTeamRosterEffortLabel(
+        createModelSelection(customId, "custom-reasoner", [{ id: "thinking", value: "low" }]),
+        undefined,
+      ),
+    ).toBe("Low");
+    expect(
+      resolveTeamRosterEffortLabel(
+        createModelSelection(customId, "custom-reasoner", [
+          { id: "reasoning_effort", value: "max" },
+        ]),
+        undefined,
+      ),
+    ).toBe("Max");
   });
 });

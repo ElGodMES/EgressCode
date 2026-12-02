@@ -1,5 +1,12 @@
+import { isReasoningControl } from "@egresscode/client-runtime/model-traits";
 import { getAntigravityProviderSendBlockReason } from "@egresscode/client-runtime/team-send-plan";
-import type { AgentRole, AgentRoleAssignments, ModelSelection } from "@egresscode/contracts";
+import { withLegacyUltracodeEffort } from "@egresscode/shared/model";
+import type {
+  AgentRole,
+  AgentRoleAssignments,
+  ModelSelection,
+  ServerProvider,
+} from "@egresscode/contracts";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import type { AppModelOption } from "../../modelSelection";
 import { getTriggerDisplayModelName, getDisplayModelName } from "./providerIconUtils";
@@ -96,6 +103,111 @@ export function shouldClearSendToTeamOnMultiSelect(
   return (multipleModelSelections?.length ?? 0) > 1;
 }
 
+const TEAM_EFFORT_OPTION_IDS = [
+  "reasoningEffort",
+  "effort",
+  "thought_level",
+  "thinkingLevel",
+  "thinking_level",
+  "reasoning_effort",
+  "reasoning",
+  "thinking",
+  "variant",
+] as const;
+
+const TEAM_EFFORT_OPTION_ID_SET: ReadonlySet<string> = new Set(TEAM_EFFORT_OPTION_IDS);
+const TEAM_EFFORT_FALLBACK_KEY_RE =
+  /^(?:effort|reasoning[-_]?effort|thinking[-_]?level|thought[-_]?level)$/i;
+
+const COMPACT_EFFORT_LABELS: Readonly<Record<string, string>> = {
+  none: "None",
+  off: "Off",
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  med: "Medium",
+  high: "High",
+  xhigh: "XHigh",
+  extra_high: "XHigh",
+  ultracode: "XHigh",
+  max: "Max",
+  auto: "Auto",
+  ultrathink: "Ultrathink",
+};
+
+function formatCompactEffortLabel(rawValue: string, descriptorChoiceLabel?: string): string | null {
+  const trimmed = rawValue.trim();
+  if (!trimmed || trimmed.toLowerCase() === "default") {
+    return null;
+  }
+  const normalizedKey = trimmed.toLowerCase().replace(/[\s-]+/g, "_");
+  const mapped = COMPACT_EFFORT_LABELS[normalizedKey];
+  if (mapped) {
+    return mapped;
+  }
+  const trimmedLabel = descriptorChoiceLabel?.trim();
+  if (trimmedLabel) {
+    const normalizedChoice = trimmedLabel.toLowerCase().replace(/[\s-]+/g, "_");
+    if (normalizedChoice === "extra_high") {
+      return "XHigh";
+    }
+    return trimmedLabel;
+  }
+  return trimmed
+    .split(/[\s_-]+/)
+    .filter((part) => part.length > 0)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join(" ");
+}
+
+export function resolveTeamRosterEffortLabel(
+  selection: ModelSelection,
+  resolvedModel: ServerProvider["models"][number] | undefined,
+): string | null {
+  if (!selection.options || selection.options.length === 0) {
+    return null;
+  }
+  const optionDescriptors = resolvedModel?.capabilities?.optionDescriptors ?? [];
+  const normalizedOptions = withLegacyUltracodeEffort(optionDescriptors, selection.options) ?? [];
+
+  for (const descriptor of optionDescriptors) {
+    if (
+      descriptor.type !== "select" ||
+      (!isReasoningControl(descriptor) && !TEAM_EFFORT_OPTION_ID_SET.has(descriptor.id))
+    ) {
+      continue;
+    }
+    const matched = normalizedOptions.find(
+      (option) => option.id === descriptor.id && typeof option.value === "string",
+    );
+    if (matched && typeof matched.value === "string") {
+      const choiceLabel = descriptor.options.find((opt) => opt.id === matched.value)?.label;
+      return formatCompactEffortLabel(matched.value, choiceLabel);
+    }
+  }
+
+  for (const optionId of TEAM_EFFORT_OPTION_IDS) {
+    const matched = normalizedOptions.find(
+      (option) => option.id === optionId && typeof option.value === "string",
+    );
+    if (matched && typeof matched.value === "string" && matched.value.trim().length > 0) {
+      return formatCompactEffortLabel(matched.value);
+    }
+  }
+
+  for (const option of normalizedOptions) {
+    if (
+      TEAM_EFFORT_FALLBACK_KEY_RE.test(option.id) &&
+      typeof option.value === "string" &&
+      option.value.trim().length > 0
+    ) {
+      return formatCompactEffortLabel(option.value);
+    }
+  }
+
+  return null;
+}
+
 export interface TeamRosterTooltipEntry {
   readonly roleId: string;
   readonly roleLabel: string;
@@ -105,6 +217,7 @@ export interface TeamRosterTooltipEntry {
   readonly providerEntry: ProviderInstanceEntry | undefined;
   readonly shortModelLabel: string;
   readonly fullModelLabel: string;
+  readonly effortLabel: string | null;
   readonly isUnavailable: boolean;
 }
 
@@ -156,6 +269,9 @@ export function resolveTeamRosterTooltipEntries(input: {
       model: selection.model,
       options: input.modelOptionsByInstance.get(selection.instanceId) ?? [],
     });
+    const serverModel = providerEntry?.models.find(
+      (candidate) => candidate.slug === (resolvedModel?.slug ?? selection.model),
+    );
     const isProviderUnavailable =
       !providerEntry ||
       !providerEntry.enabled ||
@@ -173,6 +289,7 @@ export function resolveTeamRosterTooltipEntries(input: {
         ? getTriggerDisplayModelName(resolvedModel, providerEntry?.driverKind)
         : selection.model,
       fullModelLabel: resolvedModel ? getDisplayModelName(resolvedModel) : selection.model,
+      effortLabel: resolveTeamRosterEffortLabel(selection, serverModel),
       isUnavailable: isProviderUnavailable || resolvedModel?.isUnavailable === true,
     });
   }

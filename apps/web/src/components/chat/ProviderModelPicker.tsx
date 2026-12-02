@@ -480,7 +480,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
           <TooltipTrigger render={<PopoverTrigger render={triggerControl} />}>
             {triggerInner}
           </TooltipTrigger>
-          <TooltipPopup side="top" align="start" className="max-w-72">
+          <TooltipPopup side="top" align="start" className="max-w-92">
             {props.triggerTooltipContent}
           </TooltipPopup>
         </Tooltip>

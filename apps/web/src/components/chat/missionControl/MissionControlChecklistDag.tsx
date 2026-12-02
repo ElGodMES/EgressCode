@@ -60,6 +60,7 @@ import { useDiffPanelSessionStore, useDiffPanelStore } from "~/diffPanelStore";
 import { namedClipboardTarget, useCopyToClipboard } from "~/hooks/useCopyToClipboard";
 import { cn } from "~/lib/utils";
 import { useRightPanelStore } from "~/rightPanelStore";
+import { useUiStateStore } from "~/uiStateStore";
 import { useThreadShell } from "~/state/entities";
 import { useEnvironmentQuery } from "~/state/query";
 import { simMemoryEnvironment } from "~/state/simMemory";
@@ -211,6 +212,8 @@ export interface MissionControlChecklistDagProps {
     | null
     | undefined;
   readonly defaultStrategyExpanded?: boolean;
+  readonly defaultChecklistExpanded?: boolean;
+  readonly defaultCompact?: boolean;
   readonly timestampFormat?: TimestampFormat;
   readonly onOpenFile?: (filePath: string) => void;
   readonly onOpenThread?: (childThreadId: ThreadId) => void;
@@ -612,8 +615,10 @@ function ChecklistDagItemRow({
   treeNode,
   threadRef,
   isHighlighted,
+  isExpanded,
   registerRow,
   onToggleCollapse,
+  onToggleItemExpanded,
   onJumpToDependency,
   onOpenFile,
   onVerifyDiff,
@@ -622,8 +627,10 @@ function ChecklistDagItemRow({
   readonly treeNode: DerivedChecklistTreeNode;
   readonly threadRef: ScopedThreadRef;
   readonly isHighlighted: boolean;
+  readonly isExpanded: boolean;
   readonly registerRow: (id: string, node: HTMLLIElement | null) => void;
   readonly onToggleCollapse: (id: string) => void;
+  readonly onToggleItemExpanded: (id: string) => void;
   readonly onJumpToDependency: (dependencyId: string) => void;
   readonly onOpenFile: (filePath: string) => void;
   readonly onVerifyDiff: (dagItem: DerivedChecklistDagItem) => void;
@@ -777,36 +784,55 @@ function ChecklistDagItemRow({
         lessonDistillationStatus !== "not_required" ? lessonDistillationStatus : undefined
       }
       data-highlighted={isHighlighted ? "true" : undefined}
+      data-item-expanded={isExpanded ? "true" : "false"}
       className={cn(
-        "min-w-0 max-w-full rounded-md border border-transparent px-1.5 py-1 transition-colors motion-reduce:transition-none",
+        "min-w-0 max-w-full rounded-md border border-transparent px-1.5 transition-colors motion-reduce:transition-none",
+        isExpanded ? "py-1" : "py-0.5",
         visualDepth === 1 && "ml-3 border-l border-l-border/60 pl-2",
         visualDepth === 2 && "ml-6 border-l border-l-border/60 pl-2",
         visualDepth >= 3 && "ml-9 border-l border-l-border/60 pl-2",
         isHighlighted && "border-primary/50 bg-primary/8 ring-1 ring-inset ring-primary/40",
       )}
     >
-      <div className="flex min-w-0 items-start gap-1.5 text-xs leading-snug">
+      <div
+        className={cn(
+          "flex min-w-0 gap-1.5 text-xs leading-snug",
+          isExpanded ? "items-start" : "items-center",
+        )}
+      >
         {circuitBreakerTripped ? (
           <ShieldAlertIcon
-            className="mt-0.5 size-3.5 shrink-0 text-destructive"
+            className={cn("size-3.5 shrink-0 text-destructive", isExpanded && "mt-0.5")}
             aria-hidden="true"
           />
         ) : executionStatus === "completed" ? (
-          <CheckCircle2Icon className="mt-0.5 size-3.5 shrink-0 text-success" aria-hidden="true" />
+          <CheckCircle2Icon
+            className={cn("size-3.5 shrink-0 text-success", isExpanded && "mt-0.5")}
+            aria-hidden="true"
+          />
         ) : executionStatus === "failed" ? (
-          <XCircleIcon className="mt-0.5 size-3.5 shrink-0 text-destructive" aria-hidden="true" />
+          <XCircleIcon
+            className={cn("size-3.5 shrink-0 text-destructive", isExpanded && "mt-0.5")}
+            aria-hidden="true"
+          />
         ) : executionStatus === "blocked" ? (
-          <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0 text-warning" aria-hidden="true" />
+          <AlertTriangleIcon
+            className={cn("size-3.5 shrink-0 text-warning", isExpanded && "mt-0.5")}
+            aria-hidden="true"
+          />
         ) : executionStatus === "in_progress" ? (
-          <CircleDotIcon className="mt-0.5 size-3.5 shrink-0 text-warning" aria-hidden="true" />
+          <CircleDotIcon
+            className={cn("size-3.5 shrink-0 text-warning", isExpanded && "mt-0.5")}
+            aria-hidden="true"
+          />
         ) : (
           <CircleIcon
-            className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/70"
+            className={cn("size-3.5 shrink-0 text-muted-foreground/70", isExpanded && "mt-0.5")}
             aria-hidden="true"
           />
         )}
-        <div className="min-w-0 flex-1 space-y-1">
-          <div className="flex min-w-0 flex-wrap items-center gap-1">
+        {!isExpanded ? (
+          <div className="flex min-w-0 flex-1 items-center gap-1">
             {hasChildren ? (
               <Button
                 variant="ghost-muted"
@@ -831,405 +857,490 @@ function ChecklistDagItemRow({
                 </span>
               </Button>
             ) : null}
-            <Badge size="sm" variant={statusVariant(executionStatus)}>
-              {currentStatusLabel}
-            </Badge>
-            {circuitBreakerTripped ? (
-              <Badge size="sm" variant="error" data-slot="checklist-circuit-breaker-badge">
-                <ShieldAlertIcon aria-hidden="true" />
-                <span>{gt("Stopped")}</span>
-                <code className="font-mono">
-                  {consecutiveSameRootErrorCount > 0
-                    ? `circuit_breaker(${consecutiveSameRootErrorCount}×)`
-                    : "circuit_breaker"}
-                </code>
-              </Badge>
-            ) : null}
-            {item.owner ? (
-              <Badge size="sm" variant="secondary">
-                {item.owner}
-              </Badge>
-            ) : null}
-            {hasChildren && (rollup.blocked > 0 || rollup.failed > 0) ? (
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <Badge
-                      size="sm"
-                      variant={rollup.failed > 0 ? "error" : "warning"}
-                      data-slot="checklist-child-rollup"
-                    />
-                  }
-                >
-                  <span className="tabular-nums">
-                    {rollup.failed > 0
-                      ? gt("{count} failed", { count: String(rollup.failed) })
-                      : gt("{count} blocked", { count: String(rollup.blocked) })}
-                  </span>
-                </TooltipTrigger>
-                <TooltipPopup side="top">
-                  {gt(
-                    "Subtasks: {completed} done · {inProgress} active · {blocked} blocked · {failed} failed",
-                    {
-                      completed: String(rollup.completed),
-                      inProgress: String(rollup.inProgress),
-                      blocked: String(rollup.blocked),
-                      failed: String(rollup.failed),
-                    },
-                  )}
-                </TooltipPopup>
-              </Tooltip>
-            ) : null}
-          </div>
-
-          <span
-            className={cn(
-              "block min-w-0 break-words [overflow-wrap:anywhere]",
-              executionStatus === "completed" && "text-foreground/80",
-              executionStatus === "in_progress" && "font-medium text-foreground",
-              executionStatus === "failed" && "text-destructive-foreground",
-            )}
-          >
-            <span className="sr-only">{currentStatusLabel}: </span>
-            {item.text}
-          </span>
-
-          {circuitBreakerTripped && visibleBreakerSummary !== null ? (
-            <div className="min-w-0 max-w-full space-y-1">
-              <div
-                role="note"
-                data-slot="checklist-circuit-breaker-summary"
-                className="min-w-0 max-w-full rounded bg-destructive/8 px-1.5 py-1 font-mono text-2xs leading-snug break-words [overflow-wrap:anywhere] whitespace-pre-line text-destructive-foreground"
+            <button
+              type="button"
+              aria-expanded={false}
+              onClick={() => onToggleItemExpanded(item.id)}
+              className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-sm text-left text-xs leading-snug hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            >
+              <span
+                className={cn(
+                  "min-w-0 flex-1 truncate",
+                  executionStatus === "completed" && "text-foreground/80",
+                  executionStatus === "in_progress" && "font-medium text-foreground",
+                  executionStatus === "failed" && "text-destructive-foreground",
+                )}
               >
-                {visibleBreakerSummary}
-              </div>
-              {hasOverflowBreakerLines ? (
+                <span className="sr-only">{currentStatusLabel}: </span>
+                {item.text}
+              </span>
+              <span className="flex shrink-0 items-center gap-1">
+                {circuitBreakerTripped || verificationSummary.status === "failed" ? (
+                  <ShieldAlertIcon className="size-3 text-destructive" aria-hidden="true" />
+                ) : verificationSummary.status === "verified" ? (
+                  <ShieldCheckIcon className="size-3 text-success" aria-hidden="true" />
+                ) : null}
+                {hasChildren && (rollup.failed > 0 || rollup.blocked > 0) ? (
+                  <AlertTriangleIcon
+                    className={cn(
+                      "size-3",
+                      rollup.failed > 0 ? "text-destructive" : "text-warning",
+                    )}
+                    aria-hidden="true"
+                  />
+                ) : null}
+                <ChevronDownIcon
+                  aria-hidden="true"
+                  className="size-3 shrink-0 -rotate-90 text-muted-foreground/70"
+                />
+              </span>
+            </button>
+          </div>
+        ) : (
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex min-w-0 flex-wrap items-center gap-1">
+              {hasChildren ? (
                 <Button
                   variant="ghost-muted"
                   size="micro"
-                  aria-expanded={breakerExpanded}
-                  onClick={() => setBreakerExpanded((prev) => !prev)}
+                  aria-expanded={!isCollapsed}
+                  aria-label={
+                    isCollapsed
+                      ? gt("Expand subtasks for {task}", { task: item.text })
+                      : gt("Collapse subtasks for {task}", { task: item.text })
+                  }
+                  onClick={() => onToggleCollapse(item.id)}
                 >
-                  <span>{gt("Show")}</span>
                   <ChevronDownIcon
                     aria-hidden="true"
                     className={cn(
                       "transition-transform motion-reduce:transition-none",
-                      !breakerExpanded && "-rotate-90",
+                      isCollapsed && "-rotate-90",
                     )}
                   />
+                  <span className="tabular-nums">
+                    {rollup.completed}/{rollup.total}
+                  </span>
                 </Button>
               ) : null}
-            </div>
-          ) : null}
-
-          {failureReason !== null ? (
-            <p
-              data-slot="checklist-failure-reason"
-              className="min-w-0 break-words [overflow-wrap:anywhere] rounded bg-destructive/8 px-1.5 py-0.5 text-2xs text-destructive-foreground"
-            >
-              <span className="font-medium">{gt("Failed:")} </span>
-              {failureReason}
-            </p>
-          ) : null}
-
-          {distinctBlockedReason !== null ? (
-            <p
-              data-slot="checklist-blocked-reason"
-              className="min-w-0 break-words [overflow-wrap:anywhere] rounded bg-warning/8 px-1.5 py-0.5 text-2xs text-warning-foreground"
-            >
-              <span className="font-medium">{gt("Blocked:")} </span>
-              {distinctBlockedReason}
-            </p>
-          ) : null}
-
-          {showVerificationRow ? (
-            <div
-              data-slot="checklist-verification-row"
-              className="flex min-w-0 max-w-full flex-wrap items-center gap-1"
-            >
-              {showVerificationBadge ? (
-                <>
-                  <Badge
-                    size="sm"
-                    variant={
-                      verificationSummary.status === "verified"
-                        ? "success"
-                        : verificationSummary.status === "failed"
-                          ? "error"
-                          : "outline"
-                    }
-                    data-slot="checklist-verification-badge"
-                    data-verification-status={verificationSummary.status}
-                  >
-                    {verificationSummary.status === "verified" ? (
-                      <ShieldCheckIcon aria-hidden="true" />
-                    ) : verificationSummary.status === "failed" ? (
-                      <ShieldAlertIcon aria-hidden="true" />
-                    ) : null}
-                    <span>
-                      {verificationSummary.status === "unverified"
-                        ? gt("Unverified")
-                        : verificationSummary.label}
-                    </span>
-                  </Badge>
-                  {verificationSummary.kinds.map((kind) => (
-                    <Badge key={kind} size="sm" variant="outline" data-verification-kind={kind}>
-                      {evidenceKindLabel(kind)}
-                    </Badge>
-                  ))}
-                </>
-              ) : null}
-              {verificationRetryCount > 0 ? (
-                <Badge
-                  size="sm"
-                  variant={
-                    circuitBreakerTripped
-                      ? "error"
-                      : verificationRetryCount >= 2
-                        ? "warning"
-                        : "outline"
-                  }
-                  data-slot="checklist-retry-chip"
-                  data-retry-count={String(verificationRetryCount)}
-                >
-                  <span className="tabular-nums">{`${gt("Retry")} ×${verificationRetryCount}`}</span>
+              <Badge size="sm" variant={statusVariant(executionStatus)}>
+                {currentStatusLabel}
+              </Badge>
+              {circuitBreakerTripped ? (
+                <Badge size="sm" variant="error" data-slot="checklist-circuit-breaker-badge">
+                  <ShieldAlertIcon aria-hidden="true" />
+                  <span>{gt("Stopped")}</span>
+                  <code className="font-mono">
+                    {consecutiveSameRootErrorCount > 0
+                      ? `circuit_breaker(${consecutiveSameRootErrorCount}×)`
+                      : "circuit_breaker"}
+                  </code>
                 </Badge>
               ) : null}
-              {lessonDistillationStatus === "required" ? (
-                <Badge
-                  size="sm"
-                  variant="warning"
-                  data-slot="checklist-lesson-badge"
-                  data-lesson-status="required"
-                >
-                  <code className="font-mono">{"ec_lesson_add"}</code>
-                  <span>{gt("Required")}</span>
+              {item.owner ? (
+                <Badge size="sm" variant="secondary">
+                  {item.owner}
                 </Badge>
-              ) : lessonDistillationStatus === "distilled" ? (
-                distilledLessonId !== null ? (
-                  <Tooltip>
-                    <TooltipTrigger
-                      data-slot="checklist-lesson-badge"
-                      render={
-                        <Badge
-                          size="sm"
-                          variant="success"
-                          data-slot="checklist-lesson-badge"
-                          data-lesson-status="distilled"
-                          data-lesson-id={distilledLessonId}
-                        />
-                      }
-                    >
-                      <CheckIcon aria-hidden="true" />
-                      <code className="font-mono">
-                        {shortLessonId ? `lesson:${shortLessonId}` : "lesson:distilled"}
-                      </code>
-                    </TooltipTrigger>
-                    <TooltipPopup side="top">
-                      <code className="font-mono text-2xs">{distilledLessonId}</code>
-                    </TooltipPopup>
-                  </Tooltip>
-                ) : (
-                  <Badge
-                    size="sm"
-                    variant="success"
-                    data-slot="checklist-lesson-badge"
-                    data-lesson-status="distilled"
-                  >
-                    <CheckIcon aria-hidden="true" />
-                    <code className="font-mono">{"lesson:distilled"}</code>
-                  </Badge>
-                )
               ) : null}
-            </div>
-          ) : null}
-
-          {dependsOn.length > 0 ? (
-            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
-              {dependsOn.map((depId) => {
-                const isBlocking = blockingSet.has(depId);
-                return (
-                  <Tooltip key={depId}>
-                    <TooltipTrigger
-                      render={
-                        <Badge
-                          size="sm"
-                          variant={isBlocking ? "warning" : "outline"}
-                          render={
-                            <button
-                              type="button"
-                              aria-label={gt("Jump to dependency {depId}", { depId })}
-                              onClick={() => onJumpToDependency(depId)}
-                            />
-                          }
-                        />
-                      }
-                    >
-                      <ArrowLeftIcon aria-hidden="true" />
-                      <span className="font-mono">{depId}</span>
-                    </TooltipTrigger>
-                    <TooltipPopup side="top">
-                      {isBlocking
-                        ? gt("Blocked by {depId}. Click to highlight.", { depId })
-                        : gt("Depends on {depId} (completed). Click to highlight.", { depId })}
-                    </TooltipPopup>
-                  </Tooltip>
-                );
-              })}
-            </div>
-          ) : null}
-
-          {item.root || item.baseSha || files.length > 0 || hasDetails ? (
-            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
-              {item.root ? (
+              {hasChildren && (rollup.blocked > 0 || rollup.failed > 0) ? (
                 <Tooltip>
                   <TooltipTrigger
                     render={
-                      <span className="inline-flex min-w-0 max-w-full items-center gap-1 rounded bg-muted px-1.5 py-0.5 font-mono text-2xs text-muted-foreground" />
-                    }
-                  >
-                    <FolderIcon className="size-3 shrink-0" aria-hidden="true" />
-                    <MiddleTruncate value={item.root} showTitle={false} className="min-w-0" />
-                  </TooltipTrigger>
-                  <TooltipPopup side="top">{item.root}</TooltipPopup>
-                </Tooltip>
-              ) : null}
-
-              {item.baseSha ? <CopyableBaseShaChip baseSha={item.baseSha} /> : null}
-
-              {files.length > 0 ? (
-                <Button
-                  variant="ghost-muted"
-                  size="micro"
-                  aria-expanded={filesExpanded}
-                  onClick={() => setFilesExpanded(!filesExpanded)}
-                >
-                  <FileCodeIcon aria-hidden="true" />
-                  <span>{gt("Files ({count})", { count: String(files.length) })}</span>
-                  <ChevronDownIcon
-                    aria-hidden="true"
-                    className={cn(
-                      "transition-transform motion-reduce:transition-none",
-                      !filesExpanded && "-rotate-90",
-                    )}
-                  />
-                </Button>
-              ) : null}
-
-              {hasDetails ? (
-                <Button
-                  variant="ghost-muted"
-                  size="micro"
-                  aria-expanded={detailsExpanded}
-                  onClick={() => setDetailsExpanded(!detailsExpanded)}
-                >
-                  <span>{hasCriteria ? gt("Criteria") : gt("Details")}</span>
-                  <ChevronDownIcon
-                    aria-hidden="true"
-                    className={cn(
-                      "transition-transform motion-reduce:transition-none",
-                      !detailsExpanded && "-rotate-90",
-                    )}
-                  />
-                </Button>
-              ) : null}
-            </div>
-          ) : null}
-
-          {filesExpanded && files.length > 0 ? (
-            <div className="flex min-w-0 max-w-full flex-wrap gap-1 pt-0.5">
-              {files.map((filePath) => (
-                <Tooltip key={filePath}>
-                  <TooltipTrigger
-                    render={
-                      <button
-                        type="button"
-                        onClick={() => onOpenFile(filePath)}
-                        className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1 rounded border border-border/60 bg-background/70 px-1.5 py-0.5 font-mono text-2xs text-foreground hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      <Badge
+                        size="sm"
+                        variant={rollup.failed > 0 ? "error" : "warning"}
+                        data-slot="checklist-child-rollup"
                       />
                     }
                   >
-                    <FileCodeIcon
-                      className="size-3 shrink-0 text-muted-foreground"
-                      aria-hidden="true"
-                    />
-                    <MiddleTruncate value={filePath} showTitle={false} className="min-w-0" />
+                    <span className="tabular-nums">
+                      {rollup.failed > 0
+                        ? gt("{count} failed", { count: String(rollup.failed) })
+                        : gt("{count} blocked", { count: String(rollup.blocked) })}
+                    </span>
                   </TooltipTrigger>
-                  <TooltipPopup side="top">{filePath}</TooltipPopup>
+                  <TooltipPopup side="top">
+                    {gt(
+                      "Subtasks: {completed} done · {inProgress} active · {blocked} blocked · {failed} failed",
+                      {
+                        completed: String(rollup.completed),
+                        inProgress: String(rollup.inProgress),
+                        blocked: String(rollup.blocked),
+                        failed: String(rollup.failed),
+                      },
+                    )}
+                  </TooltipPopup>
                 </Tooltip>
-              ))}
-            </div>
-          ) : null}
-
-          {detailsExpanded && hasDetails ? (
-            <div className="min-w-0 max-w-full space-y-1 rounded border border-border/60 bg-muted/25 p-1.5 text-2xs">
-              {detailLessonId !== null ? (
-                <DistilledMemoryLink
-                  threadRef={threadRef}
-                  distilledLessonId={detailLessonId}
-                  root={item.root}
-                />
               ) : null}
-              {item.verifyCmd ? (
-                <div className="min-w-0 space-y-0.5">
-                  <div className="font-medium text-muted-foreground">{gt("Verify command")}</div>
-                  <code className="block max-w-full font-mono text-2xs break-words [overflow-wrap:anywhere] whitespace-pre-wrap text-foreground">
-                    {item.verifyCmd}
-                  </code>
-                </div>
-              ) : null}
-              {item.acceptanceCriteria ? (
-                <div className="min-w-0 space-y-0.5">
-                  <div className="font-medium text-muted-foreground">
-                    {gt("Acceptance criteria")}
-                  </div>
-                  <p className="max-w-full break-words whitespace-pre-wrap text-foreground">
-                    {item.acceptanceCriteria}
-                  </p>
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-
-          {receipt !== null ? (
-            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1 pt-0.5">
-              <Badge size="sm" variant={receiptVariant(receipt.status)}>
-                {gt("Receipt: {status}", { status: receiptStatusLabel(receipt.status) })}
-              </Badge>
-              {pinnableBaseSha !== null ? (
-                <Button variant="outline" size="micro" onClick={() => onVerifyDiff(dagItem)}>
-                  <ShieldCheckIcon aria-hidden="true" />
-                  <span>{gt("Verify This Diff")}</span>
-                </Button>
-              ) : null}
-              <Button variant="ghost-muted" size="micro" onClick={() => onOpenReceipt(dagItem)}>
-                <ReceiptTextIcon aria-hidden="true" />
-                <span>{gt("Receipt")}</span>
+              <Button
+                variant="ghost-muted"
+                size="micro"
+                className="ml-auto"
+                aria-expanded={true}
+                aria-label={gt("Collapse details for {task}", { task: item.text })}
+                onClick={() => onToggleItemExpanded(item.id)}
+              >
+                <ChevronDownIcon aria-hidden="true" />
               </Button>
             </div>
-          ) : null}
-        </div>
+
+            <span
+              className={cn(
+                "block min-w-0 break-words [overflow-wrap:anywhere]",
+                executionStatus === "completed" && "text-foreground/80",
+                executionStatus === "in_progress" && "font-medium text-foreground",
+                executionStatus === "failed" && "text-destructive-foreground",
+              )}
+            >
+              <span className="sr-only">{currentStatusLabel}: </span>
+              {item.text}
+            </span>
+
+            {circuitBreakerTripped && visibleBreakerSummary !== null ? (
+              <div className="min-w-0 max-w-full space-y-1">
+                <div
+                  role="note"
+                  data-slot="checklist-circuit-breaker-summary"
+                  className="min-w-0 max-w-full rounded bg-destructive/8 px-1.5 py-1 font-mono text-2xs leading-snug break-words [overflow-wrap:anywhere] whitespace-pre-line text-destructive-foreground"
+                >
+                  {visibleBreakerSummary}
+                </div>
+                {hasOverflowBreakerLines ? (
+                  <Button
+                    variant="ghost-muted"
+                    size="micro"
+                    aria-expanded={breakerExpanded}
+                    onClick={() => setBreakerExpanded((prev) => !prev)}
+                  >
+                    <span>{gt("Show")}</span>
+                    <ChevronDownIcon
+                      aria-hidden="true"
+                      className={cn(
+                        "transition-transform motion-reduce:transition-none",
+                        !breakerExpanded && "-rotate-90",
+                      )}
+                    />
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
+
+            {failureReason !== null ? (
+              <p
+                data-slot="checklist-failure-reason"
+                className="min-w-0 break-words [overflow-wrap:anywhere] rounded bg-destructive/8 px-1.5 py-0.5 text-2xs text-destructive-foreground"
+              >
+                <span className="font-medium">{gt("Failed:")} </span>
+                {failureReason}
+              </p>
+            ) : null}
+
+            {distinctBlockedReason !== null ? (
+              <p
+                data-slot="checklist-blocked-reason"
+                className="min-w-0 break-words [overflow-wrap:anywhere] rounded bg-warning/8 px-1.5 py-0.5 text-2xs text-warning-foreground"
+              >
+                <span className="font-medium">{gt("Blocked:")} </span>
+                {distinctBlockedReason}
+              </p>
+            ) : null}
+
+            {showVerificationRow ? (
+              <div
+                data-slot="checklist-verification-row"
+                className="flex min-w-0 max-w-full flex-wrap items-center gap-1"
+              >
+                {showVerificationBadge ? (
+                  <>
+                    <Badge
+                      size="sm"
+                      variant={
+                        verificationSummary.status === "verified"
+                          ? "success"
+                          : verificationSummary.status === "failed"
+                            ? "error"
+                            : "outline"
+                      }
+                      data-slot="checklist-verification-badge"
+                      data-verification-status={verificationSummary.status}
+                    >
+                      {verificationSummary.status === "verified" ? (
+                        <ShieldCheckIcon aria-hidden="true" />
+                      ) : verificationSummary.status === "failed" ? (
+                        <ShieldAlertIcon aria-hidden="true" />
+                      ) : null}
+                      <span>
+                        {verificationSummary.status === "unverified"
+                          ? gt("Unverified")
+                          : verificationSummary.label}
+                      </span>
+                    </Badge>
+                    {verificationSummary.kinds.map((kind) => (
+                      <Badge key={kind} size="sm" variant="outline" data-verification-kind={kind}>
+                        {evidenceKindLabel(kind)}
+                      </Badge>
+                    ))}
+                  </>
+                ) : null}
+                {verificationRetryCount > 0 ? (
+                  <Badge
+                    size="sm"
+                    variant={
+                      circuitBreakerTripped
+                        ? "error"
+                        : verificationRetryCount >= 2
+                          ? "warning"
+                          : "outline"
+                    }
+                    data-slot="checklist-retry-chip"
+                    data-retry-count={String(verificationRetryCount)}
+                  >
+                    <span className="tabular-nums">{`${gt("Retry")} ×${verificationRetryCount}`}</span>
+                  </Badge>
+                ) : null}
+                {lessonDistillationStatus === "required" ? (
+                  <Badge
+                    size="sm"
+                    variant="warning"
+                    data-slot="checklist-lesson-badge"
+                    data-lesson-status="required"
+                  >
+                    <code className="font-mono">{"ec_lesson_add"}</code>
+                    <span>{gt("Required")}</span>
+                  </Badge>
+                ) : lessonDistillationStatus === "distilled" ? (
+                  distilledLessonId !== null ? (
+                    <Tooltip>
+                      <TooltipTrigger
+                        data-slot="checklist-lesson-badge"
+                        render={
+                          <Badge
+                            size="sm"
+                            variant="success"
+                            data-slot="checklist-lesson-badge"
+                            data-lesson-status="distilled"
+                            data-lesson-id={distilledLessonId}
+                          />
+                        }
+                      >
+                        <CheckIcon aria-hidden="true" />
+                        <code className="font-mono">
+                          {shortLessonId ? `lesson:${shortLessonId}` : "lesson:distilled"}
+                        </code>
+                      </TooltipTrigger>
+                      <TooltipPopup side="top">
+                        <code className="font-mono text-2xs">{distilledLessonId}</code>
+                      </TooltipPopup>
+                    </Tooltip>
+                  ) : (
+                    <Badge
+                      size="sm"
+                      variant="success"
+                      data-slot="checklist-lesson-badge"
+                      data-lesson-status="distilled"
+                    >
+                      <CheckIcon aria-hidden="true" />
+                      <code className="font-mono">{"lesson:distilled"}</code>
+                    </Badge>
+                  )
+                ) : null}
+              </div>
+            ) : null}
+
+            {dependsOn.length > 0 ? (
+              <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
+                {dependsOn.map((depId) => {
+                  const isBlocking = blockingSet.has(depId);
+                  return (
+                    <Tooltip key={depId}>
+                      <TooltipTrigger
+                        render={
+                          <Badge
+                            size="sm"
+                            variant={isBlocking ? "warning" : "outline"}
+                            render={
+                              <button
+                                type="button"
+                                aria-label={gt("Jump to dependency {depId}", { depId })}
+                                onClick={() => onJumpToDependency(depId)}
+                              />
+                            }
+                          />
+                        }
+                      >
+                        <ArrowLeftIcon aria-hidden="true" />
+                        <span className="font-mono">{depId}</span>
+                      </TooltipTrigger>
+                      <TooltipPopup side="top">
+                        {isBlocking
+                          ? gt("Blocked by {depId}. Click to highlight.", { depId })
+                          : gt("Depends on {depId} (completed). Click to highlight.", { depId })}
+                      </TooltipPopup>
+                    </Tooltip>
+                  );
+                })}
+              </div>
+            ) : null}
+
+            {item.root || item.baseSha || files.length > 0 || hasDetails ? (
+              <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
+                {item.root ? (
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <span className="inline-flex min-w-0 max-w-full items-center gap-1 rounded bg-muted px-1.5 py-0.5 font-mono text-2xs text-muted-foreground" />
+                      }
+                    >
+                      <FolderIcon className="size-3 shrink-0" aria-hidden="true" />
+                      <MiddleTruncate value={item.root} showTitle={false} className="min-w-0" />
+                    </TooltipTrigger>
+                    <TooltipPopup side="top">{item.root}</TooltipPopup>
+                  </Tooltip>
+                ) : null}
+
+                {item.baseSha ? <CopyableBaseShaChip baseSha={item.baseSha} /> : null}
+
+                {files.length > 0 ? (
+                  <Button
+                    variant="ghost-muted"
+                    size="micro"
+                    aria-expanded={filesExpanded}
+                    onClick={() => setFilesExpanded(!filesExpanded)}
+                  >
+                    <FileCodeIcon aria-hidden="true" />
+                    <span>{gt("Files ({count})", { count: String(files.length) })}</span>
+                    <ChevronDownIcon
+                      aria-hidden="true"
+                      className={cn(
+                        "transition-transform motion-reduce:transition-none",
+                        !filesExpanded && "-rotate-90",
+                      )}
+                    />
+                  </Button>
+                ) : null}
+
+                {hasDetails ? (
+                  <Button
+                    variant="ghost-muted"
+                    size="micro"
+                    aria-expanded={detailsExpanded}
+                    onClick={() => setDetailsExpanded(!detailsExpanded)}
+                  >
+                    <span>{hasCriteria ? gt("Criteria") : gt("Details")}</span>
+                    <ChevronDownIcon
+                      aria-hidden="true"
+                      className={cn(
+                        "transition-transform motion-reduce:transition-none",
+                        !detailsExpanded && "-rotate-90",
+                      )}
+                    />
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
+
+            {filesExpanded && files.length > 0 ? (
+              <div className="flex min-w-0 max-w-full flex-wrap gap-1 pt-0.5">
+                {files.map((filePath) => (
+                  <Tooltip key={filePath}>
+                    <TooltipTrigger
+                      render={
+                        <button
+                          type="button"
+                          onClick={() => onOpenFile(filePath)}
+                          className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1 rounded border border-border/60 bg-background/70 px-1.5 py-0.5 font-mono text-2xs text-foreground hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                        />
+                      }
+                    >
+                      <FileCodeIcon
+                        className="size-3 shrink-0 text-muted-foreground"
+                        aria-hidden="true"
+                      />
+                      <MiddleTruncate value={filePath} showTitle={false} className="min-w-0" />
+                    </TooltipTrigger>
+                    <TooltipPopup side="top">{filePath}</TooltipPopup>
+                  </Tooltip>
+                ))}
+              </div>
+            ) : null}
+
+            {detailsExpanded && hasDetails ? (
+              <div className="min-w-0 max-w-full space-y-1 rounded border border-border/60 bg-muted/25 p-1.5 text-2xs">
+                {detailLessonId !== null ? (
+                  <DistilledMemoryLink
+                    threadRef={threadRef}
+                    distilledLessonId={detailLessonId}
+                    root={item.root}
+                  />
+                ) : null}
+                {item.verifyCmd ? (
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="font-medium text-muted-foreground">{gt("Verify command")}</div>
+                    <code className="block max-w-full font-mono text-2xs break-words [overflow-wrap:anywhere] whitespace-pre-wrap text-foreground">
+                      {item.verifyCmd}
+                    </code>
+                  </div>
+                ) : null}
+                {item.acceptanceCriteria ? (
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="font-medium text-muted-foreground">
+                      {gt("Acceptance criteria")}
+                    </div>
+                    <p className="max-w-full break-words whitespace-pre-wrap text-foreground">
+                      {item.acceptanceCriteria}
+                    </p>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            {receipt !== null ? (
+              <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1 pt-0.5">
+                <Badge size="sm" variant={receiptVariant(receipt.status)}>
+                  {gt("Receipt: {status}", { status: receiptStatusLabel(receipt.status) })}
+                </Badge>
+                {pinnableBaseSha !== null ? (
+                  <Button variant="outline" size="micro" onClick={() => onVerifyDiff(dagItem)}>
+                    <ShieldCheckIcon aria-hidden="true" />
+                    <span>{gt("Verify This Diff")}</span>
+                  </Button>
+                ) : null}
+                <Button variant="ghost-muted" size="micro" onClick={() => onOpenReceipt(dagItem)}>
+                  <ReceiptTextIcon aria-hidden="true" />
+                  <span>{gt("Receipt")}</span>
+                </Button>
+              </div>
+            ) : null}
+          </div>
+        )}
       </div>
     </li>
   );
 }
 
 const EMPTY_COLLAPSED_PARENTS: ReadonlySet<string> = new Set();
+const EMPTY_TOGGLED_ITEMS: ReadonlySet<string> = new Set();
 
 interface ChecklistDagUiState {
   readonly scopeKey: string;
   readonly highlightedId: string | null;
   readonly activeReceiptItem: DerivedChecklistDagItem | null;
   readonly collapsedParentIds: ReadonlySet<string>;
+  readonly checklistExpanded: boolean;
+  readonly toggledItemIds: ReadonlySet<string>;
 }
 
-function createChecklistDagUiState(scopeKey: string): ChecklistDagUiState {
+function createChecklistDagUiState(
+  scopeKey: string,
+  defaultChecklistExpanded: boolean,
+): ChecklistDagUiState {
   return {
     scopeKey,
     highlightedId: null,
     activeReceiptItem: null,
     collapsedParentIds: EMPTY_COLLAPSED_PARENTS,
+    checklistExpanded: defaultChecklistExpanded,
+    toggledItemIds: EMPTY_TOGGLED_ITEMS,
   };
 }
 
@@ -1244,15 +1355,20 @@ export function MissionControlChecklistDag({
   reservationConflictMode,
   scratchpad,
   defaultStrategyExpanded = false,
+  defaultChecklistExpanded = true,
+  defaultCompact,
   timestampFormat = "locale",
   onOpenFile,
   onOpenThread,
 }: MissionControlChecklistDagProps) {
   const gt = useGT();
+  const persistedCompact = useUiStateStore((s) => s.checklistCompact);
+  const setPersistedCompact = useUiStateStore((s) => s.setChecklistCompact);
+  const [localCompact, setLocalCompact] = useState(() => defaultCompact ?? true);
   const rowRefs = useRef<Map<string, HTMLLIElement>>(new Map());
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [uiState, setUiState] = useState<ChecklistDagUiState>(() =>
-    createChecklistDagUiState(`${environmentId}:${threadId}`),
+    createChecklistDagUiState(`${environmentId}:${threadId}`, defaultChecklistExpanded),
   );
 
   // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- clear pending highlight timer on unmount
@@ -1265,15 +1381,36 @@ export function MissionControlChecklistDag({
     };
   }, []);
 
+  const isCompact = defaultCompact !== undefined ? localCompact : persistedCompact;
+  const setIsCompact = (nextCompact: boolean) => {
+    if (defaultCompact !== undefined) {
+      setLocalCompact(nextCompact);
+    } else {
+      setPersistedCompact(nextCompact);
+    }
+  };
+
   const scopeKey = `${environmentId}:${threadId}`;
   const threadRef = scopeThreadRef(environmentId, threadId);
   const activeUiState =
-    uiState.scopeKey === scopeKey ? uiState : createChecklistDagUiState(scopeKey);
-  const { highlightedId, activeReceiptItem, collapsedParentIds } = activeUiState;
+    uiState.scopeKey === scopeKey
+      ? uiState
+      : createChecklistDagUiState(scopeKey, defaultChecklistExpanded);
+  const {
+    highlightedId,
+    activeReceiptItem,
+    collapsedParentIds,
+    checklistExpanded,
+    toggledItemIds,
+  } = activeUiState;
 
   const updateScopedUiState = (updater: (current: ChecklistDagUiState) => ChecklistDagUiState) => {
     setUiState((current) =>
-      updater(current.scopeKey === scopeKey ? current : createChecklistDagUiState(scopeKey)),
+      updater(
+        current.scopeKey === scopeKey
+          ? current
+          : createChecklistDagUiState(scopeKey, defaultChecklistExpanded),
+      ),
     );
   };
 
@@ -1322,6 +1459,34 @@ export function MissionControlChecklistDag({
     });
   };
 
+  const toggleChecklistExpanded = () => {
+    updateScopedUiState((current) => ({
+      ...current,
+      checklistExpanded: !current.checklistExpanded,
+    }));
+  };
+
+  const toggleItemExpanded = (itemId: string) => {
+    updateScopedUiState((current) => {
+      const next = new Set(current.toggledItemIds);
+      if (next.has(itemId)) {
+        next.delete(itemId);
+      } else {
+        next.add(itemId);
+      }
+      return { ...current, toggledItemIds: next };
+    });
+  };
+
+  const toggleDensity = () => {
+    setIsCompact(!isCompact);
+    updateScopedUiState((current) =>
+      current.toggledItemIds.size === 0
+        ? current
+        : { ...current, toggledItemIds: EMPTY_TOGGLED_ITEMS },
+    );
+  };
+
   const registerRow = (id: string, node: HTMLLIElement | null) => {
     if (node) {
       rowRefs.current.set(id, node);
@@ -1355,7 +1520,23 @@ export function MissionControlChecklistDag({
         }
         nextCollapsed = updated;
       }
-      return { ...current, collapsedParentIds: nextCollapsed, highlightedId: dependencyId };
+      let nextToggled = current.toggledItemIds;
+      if (isCompact && !current.toggledItemIds.has(dependencyId)) {
+        const updatedToggled = new Set(current.toggledItemIds);
+        updatedToggled.add(dependencyId);
+        nextToggled = updatedToggled;
+      } else if (!isCompact && current.toggledItemIds.has(dependencyId)) {
+        const updatedToggled = new Set(current.toggledItemIds);
+        updatedToggled.delete(dependencyId);
+        nextToggled = updatedToggled;
+      }
+      return {
+        ...current,
+        checklistExpanded: true,
+        collapsedParentIds: nextCollapsed,
+        toggledItemIds: nextToggled,
+        highlightedId: dependencyId,
+      };
     });
     if (highlightTimerRef.current !== null) {
       clearTimeout(highlightTimerRef.current);
@@ -1413,8 +1594,22 @@ export function MissionControlChecklistDag({
       {checklist.length > 0 ? (
         <div className="min-w-0 max-w-full space-y-1">
           <div className="flex min-w-0 flex-wrap items-center justify-between gap-1 text-xs font-medium text-foreground/90">
-            <span className="truncate">{gt("Checklist")}</span>
-            <div className="flex shrink-0 flex-wrap items-center gap-1">
+            <button
+              type="button"
+              aria-expanded={checklistExpanded}
+              onClick={toggleChecklistExpanded}
+              className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 rounded-sm py-0.5 text-left text-xs font-medium text-foreground/90 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            >
+              <ChevronDownIcon
+                aria-hidden="true"
+                className={cn(
+                  "size-3.5 shrink-0 text-muted-foreground transition-transform motion-reduce:transition-none",
+                  !checklistExpanded && "-rotate-90",
+                )}
+              />
+              <span className="truncate">{gt("Checklist")}</span>
+            </button>
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
               {hasVerificationSignals ? (
                 <div
                   data-slot="checklist-verification-summary"
@@ -1446,6 +1641,24 @@ export function MissionControlChecklistDag({
               <span className="shrink-0 tabular-nums text-muted-foreground">
                 {completedCount}/{checklist.length}
               </span>
+              {checklistExpanded ? (
+                <Tooltip>
+                  <TooltipTrigger
+                    render={<Button variant="ghost-muted" size="micro" onClick={toggleDensity} />}
+                  >
+                    <span>
+                      {isCompact
+                        ? gt("Details", { $context: "checklist density toggle" })
+                        : gt("Compact", { $context: "checklist density toggle" })}
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipPopup side="top">
+                    {isCompact
+                      ? gt("Show full details for all checklist items")
+                      : gt("Show compact checklist rows")}
+                  </TooltipPopup>
+                </Tooltip>
+              ) : null}
             </div>
           </div>
 
@@ -1461,24 +1674,34 @@ export function MissionControlChecklistDag({
                 />
               ),
           )}
-          <ul aria-label={gt("Thread checklist")} className="min-w-0 max-w-full space-y-1">
-            {visibleNodes.map((treeNode) => (
-              <ChecklistDagItemRow
-                key={treeNode.dagItem.item.id}
-                treeNode={treeNode}
-                threadRef={threadRef}
-                isHighlighted={highlightedId === treeNode.dagItem.item.id}
-                registerRow={registerRow}
-                onToggleCollapse={toggleParentCollapse}
-                onJumpToDependency={handleJumpToDependency}
-                onOpenFile={handleOpenFile}
-                onVerifyDiff={handleVerifyDiff}
-                onOpenReceipt={(item) =>
-                  updateScopedUiState((current) => ({ ...current, activeReceiptItem: item }))
-                }
-              />
-            ))}
-          </ul>
+          {checklistExpanded ? (
+            <ul aria-label={gt("Thread checklist")} className="min-w-0 max-w-full space-y-1">
+              {visibleNodes.map((treeNode) => {
+                const itemId = treeNode.dagItem.item.id;
+                const isItemExpanded = isCompact
+                  ? toggledItemIds.has(itemId)
+                  : !toggledItemIds.has(itemId);
+                return (
+                  <ChecklistDagItemRow
+                    key={itemId}
+                    treeNode={treeNode}
+                    threadRef={threadRef}
+                    isHighlighted={highlightedId === itemId}
+                    isExpanded={isItemExpanded}
+                    registerRow={registerRow}
+                    onToggleCollapse={toggleParentCollapse}
+                    onToggleItemExpanded={toggleItemExpanded}
+                    onJumpToDependency={handleJumpToDependency}
+                    onOpenFile={handleOpenFile}
+                    onVerifyDiff={handleVerifyDiff}
+                    onOpenReceipt={(item) =>
+                      updateScopedUiState((current) => ({ ...current, activeReceiptItem: item }))
+                    }
+                  />
+                );
+              })}
+            </ul>
+          ) : null}
         </div>
       ) : null}
 

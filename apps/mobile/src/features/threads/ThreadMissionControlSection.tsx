@@ -203,6 +203,7 @@ export function ThreadMissionControlSection(props: ThreadMissionControlSectionPr
   const [selectedAuthor, setSelectedAuthor] = useState<string | null>(null);
   const [epistemicFilter, setEpistemicFilter] = useState<ScratchpadEpistemicFilterKey>("all");
   const [showAllNotes, setShowAllNotes] = useState(false);
+  const [checklistExpanded, setChecklistExpanded] = useState(true);
   const [collapsedParentIds, setCollapsedParentIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -390,11 +391,30 @@ export function ThreadMissionControlSection(props: ThreadMissionControlSectionPr
 
       {visibleChecklistNodes.length > 0 ? (
         <View className="overflow-hidden rounded-2xl border border-border bg-card">
-          <View className="border-b border-border px-3.5 py-2">
-            <Text className="text-2xs font-ec-bold uppercase text-foreground-muted">
-              <T>Plan checklist</T>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded: checklistExpanded }}
+            onPress={() => setChecklistExpanded((prev) => !prev)}
+            className={
+              checklistExpanded || checklist.some((item) => Boolean(item.capRequest))
+                ? "min-h-[44px] flex-row items-center justify-between gap-2 border-b border-border px-3.5 py-2 active:opacity-70"
+                : "min-h-[44px] flex-row items-center justify-between gap-2 px-3.5 py-2 active:opacity-70"
+            }
+          >
+            <View className="flex-row items-center gap-1.5">
+              <SymbolView
+                name={checklistExpanded ? "chevron.down" : "chevron.right"}
+                size={12}
+                tintColorClassName="accent-icon-subtle"
+              />
+              <Text className="text-2xs font-ec-bold uppercase text-foreground-muted">
+                <T>Plan checklist</T>
+              </Text>
+            </View>
+            <Text className="text-2xs font-ec-bold tabular-nums text-foreground-muted">
+              {completedCount}/{dagItems.length}
             </Text>
-          </View>
+          </Pressable>
           {checklist.map(
             (item) =>
               item.capRequest && (
@@ -407,16 +427,18 @@ export function ThreadMissionControlSection(props: ThreadMissionControlSectionPr
                 />
               ),
           )}
-          {visibleChecklistNodes.map((node, index) => (
-            <ChecklistDagRow
-              key={node.dagItem.item.id}
-              node={node}
-              workspaceCwd={workspaceCwd}
-              isLast={index === visibleChecklistNodes.length - 1}
-              onToggleCollapse={toggleChecklistParent}
-              onOpenPinnedTaskDiff={onOpenPinnedTaskDiff}
-            />
-          ))}
+          {checklistExpanded
+            ? visibleChecklistNodes.map((node, index) => (
+                <ChecklistDagRow
+                  key={node.dagItem.item.id}
+                  node={node}
+                  workspaceCwd={workspaceCwd}
+                  isLast={index === visibleChecklistNodes.length - 1}
+                  onToggleCollapse={toggleChecklistParent}
+                  onOpenPinnedTaskDiff={onOpenPinnedTaskDiff}
+                />
+              ))
+            : null}
         </View>
       ) : null}
 

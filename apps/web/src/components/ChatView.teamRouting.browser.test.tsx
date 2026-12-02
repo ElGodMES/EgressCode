@@ -13,6 +13,7 @@ import "~/components/ChatView";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import { getRouter } from "~/router";
 import {
+  CLAUDE_PROVIDER,
   CODEX_PROVIDER,
   ENVIRONMENT_ID,
   threadLaunchRequests,
@@ -24,6 +25,8 @@ import {
   type FakeDriver,
 } from "../../test/fakeEnvironment";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
+import { connectionAtomRuntime } from "~/connection/runtime";
+import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { scopeProjectRef, scopeThreadRef } from "@egresscode/client-runtime/environment";
 import { render } from "../../test/render";
 
@@ -418,5 +421,387 @@ it("shows TeamRosterHoverCard tooltips on mode options, closed trigger, and team
   await userEvent.click(teamBadge);
   await vi.waitFor(() => {
     expect(document.querySelector('[data-slot="tooltip-popup"]')).toBeNull();
+  });
+});
+
+it("renders compact reasoning-effort suffixes on single-line 10-role team hover cards", async () => {
+  await page.viewport(1440, 960);
+  const codexId = ProviderInstanceId.make("codex");
+  const claudeId = ProviderInstanceId.make("claudeAgent");
+  const agId = ProviderInstanceId.make("antigravity");
+
+  const tenRoles = [
+    { id: "orchestrator", label: "Orchestrator" },
+    { id: "perf", label: "Performance Inspector" },
+    { id: "integration", label: "Integration Specialist" },
+    { id: "security", label: "Security Reviewer" },
+    { id: "architect", label: "Architect" },
+    { id: "coder", label: "Coder" },
+    { id: "tester", label: "Tester" },
+    { id: "docs", label: "Docs Writer" },
+    { id: "ux", label: "UX Reviewer" },
+    { id: "release", label: "Release Lead" },
+  ];
+
+  const antigravityProvider = {
+    instanceId: agId,
+    driver: "antigravity",
+    enabled: true,
+    installed: true,
+    version: "1.0.0",
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-03-17T19:12:28.000Z",
+    models: [
+      {
+        slug: "gemini-4-hydrogen",
+        name: "Gemini 4 Hydrogen",
+        isCustom: false,
+        capabilities: {
+          optionDescriptors: [
+            {
+              id: "thought_level",
+              label: "Thinking",
+              type: "select" as const,
+              role: "reasoning" as const,
+              currentValue: "high",
+              options: [
+                { id: "low", label: "Low" },
+                { id: "medium", label: "Medium" },
+                { id: "high", label: "High" },
+                { id: "xhigh", label: "Extra High" },
+              ],
+            },
+          ],
+        },
+      },
+      {
+        slug: "gemini-4-neon",
+        name: "Gemini 4 Neon",
+        isCustom: false,
+        capabilities: {
+          optionDescriptors: [
+            {
+              id: "thought_level",
+              label: "Thinking",
+              type: "select" as const,
+              role: "reasoning" as const,
+              options: [
+                { id: "low", label: "Low" },
+                { id: "high", label: "High" },
+                { id: "xhigh", label: "Extra High" },
+              ],
+            },
+          ],
+        },
+      },
+    ],
+  };
+
+  const claudeProvider = {
+    ...CLAUDE_PROVIDER,
+    models: [
+      {
+        slug: "claude-opus-5-5",
+        name: "Claude Opus 5.5",
+        isCustom: false,
+        capabilities: {
+          optionDescriptors: [
+            {
+              id: "effort",
+              label: "Effort",
+              type: "select" as const,
+              role: "reasoning" as const,
+              options: [
+                { id: "high", label: "High" },
+                { id: "max", label: "Max" },
+                { id: "auto", label: "Auto" },
+              ],
+            },
+          ],
+        },
+      },
+    ],
+  };
+
+  const codexProvider = {
+    ...CODEX_PROVIDER,
+    models: CODEX_PROVIDER.models.map((model) => ({
+      ...model,
+      capabilities: {
+        optionDescriptors: [
+          {
+            id: "reasoningEffort",
+            label: "Reasoning effort",
+            type: "select" as const,
+            role: "reasoning" as const,
+            options: [
+              { id: "low", label: "Low" },
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+              { id: "xhigh", label: "Extra High" },
+            ],
+          },
+        ],
+      },
+    })),
+  };
+
+  const geminiRoles = {
+    orchestrator: {
+      instanceId: agId,
+      model: "gemini-4-hydrogen",
+      options: [{ id: "thought_level", value: "low" }],
+    },
+    perf: {
+      instanceId: agId,
+      model: "gemini-4-neon",
+      options: [{ id: "thought_level", value: "xhigh" }],
+    },
+    integration: { instanceId: agId, model: "gemini-4-hydrogen" },
+    security: {
+      instanceId: agId,
+      model: "gemini-4-hydrogen",
+      options: [{ id: "thought_level", value: "high" }],
+    },
+    architect: {
+      instanceId: agId,
+      model: "gemini-4-hydrogen",
+      options: [{ id: "thought_level", value: "medium" }],
+    },
+    coder: { instanceId: agId, model: "gemini-4-hydrogen" },
+    tester: {
+      instanceId: agId,
+      model: "gemini-4-hydrogen",
+      options: [{ id: "thought_level", value: "low" }],
+    },
+    docs: { instanceId: agId, model: "gemini-4-hydrogen" },
+    ux: {
+      instanceId: agId,
+      model: "gemini-4-hydrogen",
+      options: [{ id: "thought_level", value: "medium" }],
+    },
+    release: {
+      instanceId: agId,
+      model: "gemini-4-neon",
+      options: [{ id: "thought_level", value: "high" }],
+    },
+  };
+
+  const gcdRoles = {
+    orchestrator: {
+      instanceId: claudeId,
+      model: "claude-opus-5-5",
+      options: [{ id: "effort", value: "high" }],
+    },
+    perf: {
+      instanceId: codexId,
+      model: "gpt-5.4",
+      options: [{ id: "reasoningEffort", value: "xhigh" }],
+    },
+    integration: {
+      instanceId: agId,
+      model: "gemini-4-hydrogen",
+      options: [{ id: "thinkingLevel", value: "medium" }],
+    },
+    security: {
+      instanceId: claudeId,
+      model: "claude-opus-5-5",
+      options: [{ id: "effort", value: "max" }],
+    },
+    architect: { instanceId: codexId, model: "gpt-5.5" },
+    coder: {
+      instanceId: agId,
+      model: "gemini-4-neon",
+      options: [{ id: "thought_level", value: "high" }],
+    },
+    tester: {
+      instanceId: codexId,
+      model: "gpt-5.4",
+      options: [{ id: "reasoningEffort", value: "low" }],
+    },
+    docs: { instanceId: claudeId, model: "claude-opus-5-5" },
+    ux: {
+      instanceId: agId,
+      model: "gemini-4-hydrogen",
+      options: [{ id: "thought_level", value: "low" }],
+    },
+    release: {
+      instanceId: codexId,
+      model: "gpt-5.5",
+      options: [{ id: "reasoningEffort", value: "medium" }],
+    },
+  };
+
+  const bestRoles = {
+    orchestrator: {
+      instanceId: claudeId,
+      model: "claude-opus-5-5",
+      options: [{ id: "effort", value: "max" }],
+    },
+    perf: {
+      instanceId: agId,
+      model: "gemini-4-neon",
+      options: [{ id: "thought_level", value: "xhigh" }],
+    },
+    integration: {
+      instanceId: claudeId,
+      model: "claude-opus-5-5",
+      options: [{ id: "effort", value: "auto" }],
+    },
+    security: {
+      instanceId: codexId,
+      model: "gpt-5.5",
+      options: [{ id: "reasoningEffort", value: "high" }],
+    },
+    architect: { instanceId: codexId, model: "gpt-5.4" },
+    coder: {
+      instanceId: agId,
+      model: "gemini-4-hydrogen",
+      options: [{ id: "thought_level", value: "high" }],
+    },
+    tester: {
+      instanceId: claudeId,
+      model: "claude-opus-5-5",
+      options: [{ id: "effort", value: "high" }],
+    },
+    docs: { instanceId: agId, model: "gemini-4-hydrogen" },
+    ux: {
+      instanceId: codexId,
+      model: "gpt-5.4",
+      options: [{ id: "reasoningEffort", value: "xhigh" }],
+    },
+    release: {
+      instanceId: claudeId,
+      model: "claude-opus-5-5",
+      options: [{ id: "effort", value: "auto" }],
+    },
+  };
+
+  // Refresh the shared connection runtime before and after so this test's ServerConfig stays isolated.
+  using _resetConnectionAfter = {
+    [Symbol.dispose]: () => appAtomRegistry.refresh(connectionAtomRuntime),
+  };
+  using _environment = installFakeEnvironment([], {
+    acceptCommands: true,
+    providers: [codexProvider, claudeProvider, antigravityProvider],
+    requiredWorktreeBootstrap: true,
+    settings: {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      providerInstances: {
+        ...DEFAULT_UNIFIED_SETTINGS.providerInstances,
+        [agId]: { driver: "antigravity", enabled: true },
+      },
+      agentRoles: tenRoles,
+      agentTeams: [
+        { id: "team1", label: "T.Gemini", assignments: geminiRoles },
+        { id: "team2", label: "T.GCD", assignments: gcdRoles },
+        { id: "team3", label: "T.Best", assignments: bestRoles },
+      ],
+    },
+  });
+  appAtomRegistry.refresh(connectionAtomRuntime);
+
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+
+  const draftId = DraftId.make("draft-team-effort-hover");
+  const drafts = useComposerDraftStore.getState();
+  drafts.setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId, {
+    branch: "main",
+  });
+  using _draft = { [Symbol.dispose]: () => drafts.clearDraftThread(draftId) };
+
+  const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
+  await router.load();
+  await using _screen = await render(<AppRoot router={router} />, { router: false });
+
+  const mode = page.getByRole("combobox", { name: "Agent mode" });
+  await expect.element(mode).toHaveTextContent("Single agent");
+  await expect.element(page.getByRole("button", { name: "New thread in render" })).toBeVisible();
+  await expect
+    .element(page.getByRole("button", { name: /GPT-5\.4|GPT-5\.5|Claude Opus 5\.5|Gemini 4/ }))
+    .toBeVisible();
+  // Wait for the draft shell + serverConfig providers to hydrate, then open Agent mode (retrying if initial window-focus restoration steals focus back to the composer).
+  await vi.waitFor(async () => {
+    if (mode.element().getAttribute("aria-expanded") !== "true") {
+      await userEvent.click(mode);
+    }
+    const optionTexts = Array.from(document.querySelectorAll<HTMLElement>('[role="option"]')).map(
+      (el) => ({ text: el.textContent, h: el.getBoundingClientRect().height }),
+    );
+    expect(optionTexts).toEqual(
+      expect.arrayContaining([expect.objectContaining({ text: "T.Gemini" })]),
+    );
+    expect(optionTexts.find((o) => o.text === "T.Gemini")?.h).toBeGreaterThan(0);
+  });
+  await expect.element(page.getByRole("option", { name: "T.Gemini", exact: true })).toBeVisible();
+
+  const assertHoverCardSingleLine = (expectedTeamLabel: string) => {
+    const tip = document.querySelector('[data-slot="tooltip-popup"]');
+    expect(tip).not.toBeNull();
+    expect(tip?.textContent).toContain(expectedTeamLabel);
+    expect(tip?.textContent).toContain("10 roles");
+    const modelEffortEls = tip!.querySelectorAll<HTMLElement>(
+      '[data-slot="team-roster-model-effort"]',
+    );
+    expect(modelEffortEls.length).toBe(10);
+    for (const modelEffortEl of modelEffortEls) {
+      expect(modelEffortEl.getBoundingClientRect().height).toBeLessThanOrEqual(22);
+      const rowEl = modelEffortEl.closest("div.flex.items-center.justify-between");
+      expect(rowEl).not.toBeNull();
+      expect(rowEl!.getBoundingClientRect().height).toBeLessThanOrEqual(26);
+    }
+    return tip!;
+  };
+
+  // T.Gemini: Antigravity thought_level overrides + unset roles
+  const geminiOption = document.querySelector<HTMLElement>('[data-team-option="team1"]')!;
+  await userEvent.hover(geminiOption);
+  await vi.waitFor(() => {
+    const tip = assertHoverCardSingleLine("T.Gemini");
+    const modelEffortEls = Array.from(
+      tip.querySelectorAll<HTMLElement>('[data-slot="team-roster-model-effort"]'),
+    );
+    expect(modelEffortEls[0]?.textContent).toBe("Gemini 4 Hydrogen \u00b7 Low");
+    expect(modelEffortEls[0]?.getAttribute("aria-label")).toBe("Gemini 4 Hydrogen \u00b7 Low");
+    expect(modelEffortEls[1]?.textContent).toBe("Gemini 4 Neon \u00b7 XHigh");
+    expect(modelEffortEls[2]?.textContent).toBe("Gemini 4 Hydrogen");
+    expect(modelEffortEls[2]?.getAttribute("aria-label")).toBe("Gemini 4 Hydrogen");
+    expect(modelEffortEls[2]?.querySelector('[data-slot="team-roster-effort"]')).toBeNull();
+  });
+
+  // T.GCD: mixed Claude / Codex / Gemini effort, reasoningEffort, thinkingLevel + unset roles
+  const gcdOption = document.querySelector<HTMLElement>('[data-team-option="team2"]')!;
+  await userEvent.hover(gcdOption);
+  await vi.waitFor(() => {
+    const tip = assertHoverCardSingleLine("T.GCD");
+    const modelEffortEls = Array.from(
+      tip.querySelectorAll<HTMLElement>('[data-slot="team-roster-model-effort"]'),
+    );
+    expect(modelEffortEls[0]?.textContent).toBe("Claude Opus 5.5 \u00b7 High");
+    expect(modelEffortEls[1]?.textContent).toBe("GPT-5.4 \u00b7 XHigh");
+    expect(modelEffortEls[2]?.textContent).toBe("Gemini 4 Hydrogen \u00b7 Medium");
+    expect(modelEffortEls[3]?.textContent).toBe("Claude Opus 5.5 \u00b7 Max");
+    expect(modelEffortEls[4]?.textContent).toBe("GPT-5.5");
+    expect(modelEffortEls[4]?.querySelector('[data-slot="team-roster-effort"]')).toBeNull();
+  });
+
+  // T.Best: High, Max, XHigh, Auto, and unset roles
+  const bestOption = document.querySelector<HTMLElement>('[data-team-option="team3"]')!;
+  await userEvent.hover(bestOption);
+  await vi.waitFor(() => {
+    const tip = assertHoverCardSingleLine("T.Best");
+    const modelEffortEls = Array.from(
+      tip.querySelectorAll<HTMLElement>('[data-slot="team-roster-model-effort"]'),
+    );
+    expect(modelEffortEls[0]?.textContent).toBe("Claude Opus 5.5 \u00b7 Max");
+    expect(modelEffortEls[1]?.textContent).toBe("Gemini 4 Neon \u00b7 XHigh");
+    expect(modelEffortEls[2]?.textContent).toBe("Claude Opus 5.5 \u00b7 Auto");
+    expect(modelEffortEls[3]?.textContent).toBe("GPT-5.5 \u00b7 High");
+    expect(modelEffortEls[4]?.textContent).toBe("GPT-5.4");
+    expect(modelEffortEls[4]?.querySelector('[data-slot="team-roster-effort"]')).toBeNull();
   });
 });

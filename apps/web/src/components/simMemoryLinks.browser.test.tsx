@@ -214,6 +214,7 @@ function checklist(root?: string) {
     <MissionControlChecklistDag
       environmentId={remote}
       threadId={threadId}
+      defaultCompact={false}
       receipts={[]}
       checklist={[
         {

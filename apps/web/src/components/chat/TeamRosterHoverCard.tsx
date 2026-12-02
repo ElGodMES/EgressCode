@@ -27,7 +27,7 @@ export function TeamRosterHoverCard(props: {
         : gt("Assign an orchestrator and a teammate in Settings");
 
   return (
-    <div className="min-w-52 max-w-68 text-left">
+    <div className="w-full min-w-60 max-w-88 text-left">
       <div className="mb-1 flex items-center justify-between gap-3 border-b border-border/60 pb-1">
         <span className="min-w-0 truncate text-xs font-medium text-foreground">
           {props.teamLabel || gt("Team")}
@@ -50,53 +50,72 @@ export function TeamRosterHoverCard(props: {
         </div>
       ) : null}
       {visibleEntries.length > 0 ? (
-        <div className="grid gap-1">
-          {visibleEntries.map((entry) => (
-            <div
-              key={entry.roleId}
-              className="flex items-center justify-between gap-3 text-xs leading-snug"
-            >
-              <div className="flex min-w-0 max-w-[55%] items-center gap-1">
-                <span
-                  className={cn(
-                    "truncate",
-                    entry.isLead ? "font-medium text-foreground" : "text-muted-foreground",
-                  )}
-                >
-                  {entry.roleLabel}
-                </span>
-                {entry.isLead && entry.roleLabel.toLowerCase() !== "lead" ? (
-                  <Badge variant="secondary" size="sm">
-                    {gt("Lead", { $context: "team lead role badge" })}
-                  </Badge>
-                ) : null}
+        <div className="grid grid-cols-1 gap-1">
+          {visibleEntries.map((entry) => {
+            const modelEffortTitle = entry.effortLabel
+              ? `${entry.fullModelLabel} \u00b7 ${entry.effortLabel}`
+              : entry.fullModelLabel;
+            return (
+              <div
+                key={entry.roleId}
+                className="flex min-w-0 items-center justify-between gap-3 text-xs leading-snug"
+              >
+                <div className="flex min-w-0 max-w-[48%] items-center gap-1">
+                  <span
+                    className={cn(
+                      "truncate",
+                      entry.isLead ? "font-medium text-foreground" : "text-muted-foreground",
+                    )}
+                  >
+                    {entry.roleLabel}
+                  </span>
+                  {entry.isLead && entry.roleLabel.toLowerCase() !== "lead" ? (
+                    <Badge variant="secondary" size="sm">
+                      {gt("Lead", { $context: "team lead role badge" })}
+                    </Badge>
+                  ) : null}
+                </div>
+                <div className="flex min-w-0 items-center gap-1.5 whitespace-nowrap">
+                  {entry.providerEntry ? (
+                    <ProviderInstanceIcon
+                      driverKind={entry.providerEntry.driverKind}
+                      displayName={entry.providerEntry.displayName}
+                      accentColor={entry.providerEntry.accentColor}
+                      acpRegistryAgentId={entry.providerEntry.acpRegistryAgentId}
+                      acpRegistryIconUrl={entry.providerEntry.acpRegistryIconUrl}
+                      className="size-3.5 shrink-0"
+                      iconClassName="size-3.5"
+                    />
+                  ) : null}
+                  <span
+                    data-slot="team-roster-model-effort"
+                    aria-label={modelEffortTitle}
+                    className="flex min-w-0 items-baseline whitespace-nowrap"
+                  >
+                    <span
+                      className={cn(
+                        "min-w-0 truncate",
+                        entry.isUnavailable ? "text-destructive" : "text-foreground",
+                      )}
+                    >
+                      {entry.fullModelLabel}
+                    </span>
+                    {entry.effortLabel ? (
+                      <span
+                        data-slot="team-roster-effort"
+                        className="shrink-0 whitespace-pre text-muted-foreground"
+                      >
+                        {` \u00b7 ${entry.effortLabel}`}
+                      </span>
+                    ) : null}
+                  </span>
+                  {entry.isUnavailable ? (
+                    <span className="shrink-0 text-3xs text-destructive">{gt("Unavailable")}</span>
+                  ) : null}
+                </div>
               </div>
-              <div className="flex min-w-0 items-center gap-1.5">
-                {entry.providerEntry ? (
-                  <ProviderInstanceIcon
-                    driverKind={entry.providerEntry.driverKind}
-                    displayName={entry.providerEntry.displayName}
-                    accentColor={entry.providerEntry.accentColor}
-                    acpRegistryAgentId={entry.providerEntry.acpRegistryAgentId}
-                    acpRegistryIconUrl={entry.providerEntry.acpRegistryIconUrl}
-                    className="size-3.5 shrink-0"
-                    iconClassName="size-3.5"
-                  />
-                ) : null}
-                <span
-                  className={cn(
-                    "min-w-0 truncate",
-                    entry.isUnavailable ? "text-destructive" : "text-foreground",
-                  )}
-                >
-                  {entry.fullModelLabel}
-                </span>
-                {entry.isUnavailable ? (
-                  <span className="shrink-0 text-3xs text-destructive">{gt("Unavailable")}</span>
-                ) : null}
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       ) : null}
       {hiddenCount > 0 ? (

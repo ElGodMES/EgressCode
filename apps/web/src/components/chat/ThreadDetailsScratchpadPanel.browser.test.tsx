@@ -28,6 +28,7 @@ import { selectThreadDiffPanelSelection, useDiffPanelStore } from "~/diffPanelSt
 import "~/index.css";
 import { selectActiveRightPanel, useRightPanelStore } from "~/rightPanelStore";
 import { makeThreadFixture } from "~/test-fixtures";
+import { useUiStateStore } from "~/uiStateStore";
 import { render } from "../../../test/render";
 import { ThreadDetailsScratchpadPanel } from "./ThreadDetailsScratchpadPanel";
 
@@ -266,6 +267,7 @@ function resetTestState() {
     userActionRevisionByThreadKey: {},
     closeRevisionByThreadKey: {},
   });
+  useUiStateStore.setState({ checklistCompact: true });
 }
 
 it("loads thread scratchpad via RPC with owners, wrapping, pagination, and thread switches", async () => {
@@ -297,6 +299,9 @@ it("loads thread scratchpad via RPC with owners, wrapping, pagination, and threa
     />,
     { container: mount.container },
   );
+
+  expect(mount.container.scrollWidth).toBeLessThanOrEqual(mount.container.clientWidth);
+  await page.getByRole("button", { name: "Details" }).click();
 
   await expect.element(page.getByText("Planner", { exact: true })).toBeVisible();
   await expect.element(page.getByText("Coder", { exact: true })).toBeVisible();
@@ -494,6 +499,12 @@ it.each([220, 280])(
       { container: mount.container },
     );
 
+    expect(mount.container.scrollWidth).toBeLessThanOrEqual(mount.container.clientWidth);
+    for (const item of mount.container.querySelectorAll("li")) {
+      expect(item.scrollWidth).toBeLessThanOrEqual(item.clientWidth);
+    }
+
+    await screen.getByRole("button", { name: "Details" }).click();
     await screen.getByRole("button", { name: /Files \(2\)/ }).click();
     await screen.getByRole("button", { name: "Criteria" }).click();
     await screen.getByRole("button", { name: "Scratchpad Show" }).click();
@@ -650,6 +661,7 @@ it("computes Plan DAG readiness, jumps to dependencies, deep-links Verify This D
     { container: mount.container },
   );
 
+  await screen.getByRole("button", { name: "Details" }).click();
   await expect.element(screen.getByText("Ready", { exact: true })).toBeVisible();
   await expect.element(screen.getByText("Blocked", { exact: true })).toBeVisible();
 
