@@ -29,6 +29,7 @@ import {
   mutateTeamScratchpad,
   readTeamChecklist,
   readTeamScratchpadNotes,
+  sha256Hex,
   resolveTeamThreadId,
   teamScratchpadScope,
   type TeamScratchpadScope,
@@ -389,6 +390,9 @@ function scratchpadFilterSignature(filters: Record<string, unknown>): string {
   return JSON.stringify(filters);
 }
 
+const scratchpadReadDigest = (response: ScratchpadReadInlineResponse<{ readonly text: string }>) =>
+  sha256Hex(JSON.stringify(response));
+
 const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
   input: Tool.Parameters<typeof ScratchpadToolkit.tools.ec_scratchpad>,
 ) {
@@ -446,6 +450,20 @@ const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
       tail: input.tail,
       author: input.author,
     });
+    const response = {
+      byteLength: result.byteLength,
+      revision: result.revision,
+      exists: result.exists,
+      notes: result.notes,
+      truncated: result.truncated,
+      ...(hasStructuredRead && result.entries !== undefined ? { entries: result.entries } : {}),
+    };
+    const candidate = capScratchpadReadForInline(
+      response,
+      inlineCapBytes,
+      hasRelevanceQuery ? "head" : "tail",
+    );
+    const digest = scratchpadReadDigest(candidate);
     const runState = yield* resolveWorkspaceRunState();
     const caller = yield* resolveWorkspaceCallerIdentity(runState);
     const read = {
@@ -454,7 +472,7 @@ const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
       sessionKey: caller.sessionKey,
       teamThreadId: scope.teamThreadId,
       filterSignature: scratchpadFilterSignature({ ...filters, hasStructuredRead }),
-      revision: result.revision,
+      revision: `${result.revision}:${digest}`,
     };
     if (runState.checkScratchpadRead({ ...read, force: input.force === true }).deduplicated) {
       return { unchanged: true, revision: result.revision, byteLength: result.byteLength };
@@ -464,19 +482,7 @@ const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
       byteLength: result.byteLength,
       exists: result.exists,
     });
-    const response = {
-      byteLength: result.byteLength,
-      revision: result.revision,
-      exists: result.exists,
-      notes: result.notes,
-      truncated: result.truncated,
-      ...(hasStructuredRead && result.entries !== undefined ? { entries: result.entries } : {}),
-    };
-    return capScratchpadReadForInline(
-      response,
-      inlineCapBytes,
-      hasRelevanceQuery ? "head" : "tail",
-    );
+    return candidate;
   }
 
   yield* requireMutatingScratchpadCaller();
@@ -697,7 +703,10 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
     return capChecklistForInline(
       response,
       capBytes,
-      new Set([input.checklistItemId?.trim() ?? ""]),
+      new Set([
+        input.checklistItemId?.trim() ?? "",
+        ...response.items.filter((item) => item.status === "in_progress").map((item) => item.id),
+      ]),
     );
   }
 
@@ -824,6 +833,9 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
             )
             .map((item) => item.id),
   );
+  for (const item of updated.items) {
+    if (item.status === "in_progress") activeIds.add(item.id);
+  }
   return capChecklistForInline(updated, capBytes, activeIds);
 });
 

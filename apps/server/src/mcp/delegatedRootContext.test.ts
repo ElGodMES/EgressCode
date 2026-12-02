@@ -466,6 +466,54 @@ describe("delegatedRootContext", () => {
     }).pipe(Effect.scoped, Effect.provide(configuredRootContextLayer)),
   );
 
+  it.effect("ties startup lesson signatures to the rendered overlay during a write", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const projectId = ProjectId.make("overlay-race");
+      const registry = Layer.mock(ProjectStore.ProjectStoreV2)({
+        list: () => Effect.succeed([{ projectId, workspaceRoot: root } as ProjectStore.ProjectRow]),
+      });
+      const overlayPath = (yield* resolveRegisteredProjectLessonPath(
+        root,
+        stateDir,
+        projectId,
+      ).pipe(Effect.provide(registry)))!;
+      yield* fs.makeDirectory(path.dirname(overlayPath), { recursive: true });
+      const before = "Validate workspace paths using the earlier procedure.";
+      const after = "Validate workspace paths using the updated procedure.";
+      const markdown = (text: string) => `## 2026-11-18\n- [deadbeef] ${text}\n`;
+      yield* fs.writeFileString(overlayPath, markdown(before));
+      const select = createDelegatedRootContextLoader()
+        .loadWithSelection({
+          root,
+          task: "Validate workspace paths",
+          role: "coder",
+          lessonRootBinding: { root, projectId },
+        })
+        .pipe(Effect.provide(registry));
+      const initial = yield* select;
+      expect(initial.preinjectedLessons?.block).toContain(before);
+      const editAfterRead = (target: string) =>
+        target === overlayPath ? fs.writeFileString(overlayPath, markdown(after)) : Effect.void;
+      const raced = yield* select.pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          readFile: (target) => fs.readFile(target).pipe(Effect.tap(() => editAfterRead(target))),
+          readFileString: (target, encoding) =>
+            fs.readFileString(target, encoding).pipe(Effect.tap(() => editAfterRead(target))),
+        }),
+      );
+      expect(raced.text).toContain(before);
+      expect(raced.preinjectedLessons?.signature).toBe(initial.preinjectedLessons?.signature);
+      const latest = yield* select;
+      expect(latest.preinjectedLessons?.block).toContain(after);
+      expect(latest.preinjectedLessons?.signature).not.toBe(raced.preinjectedLessons?.signature);
+    }).pipe(Effect.scoped, Effect.provide(configuredRootContextLayer)),
+  );
+
   it.effect("resolves lesson overlay IDs before deduplicating cached seed text", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -1449,6 +1497,42 @@ describe("delegatedRootContext", () => {
           expect(bothEmpty).toBeUndefined();
         }),
       ).pipe(Effect.provide(configuredRootContextLayer)),
+  );
+
+  it.effect.each(["ample", "tight"] as const)(
+    "renders active checklist files within the byte budget (%s)",
+    (budget) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped();
+        const teamScope = yield* teamScratchpadScope(ThreadId.make("thread:checklist-files"));
+        const files = Array.from(
+          { length: budget === "ample" ? 10 : 30 },
+          (_, index) => `src/${budget === "tight" ? "nested/".repeat(24) : ""}file-${index}.ts`,
+        );
+        yield* mutateTeamChecklist(teamScope, {
+          action: "set",
+          items: [{ id: "active", text: "Check the files", status: "in_progress", files }],
+        });
+        const context = yield* loadPreinjectedRootContext(createDelegatedRootContextLoader(), {
+          root,
+          teamScope,
+          role: "coder",
+          activeChecklistItemId: "active",
+          task: "Check the files",
+        });
+        const list = context?.match(/files=\[([^\]\n]*)\]/)?.[1];
+        expect(list).toContain(files[0]);
+        if (budget === "ample") {
+          expect(list).toBe(files.join(", "));
+        } else {
+          const kept = files.filter((file) => list?.includes(file)).length;
+          expect(kept).toBeGreaterThan(0);
+          expect(kept).toBeLessThan(files.length);
+          expect(list).toContain(`(+${files.length - kept} more)`);
+          expect(utf8ByteLength(list!)).toBeLessThanOrEqual(4_096);
+        }
+      }).pipe(Effect.scoped, Effect.provide(configuredRootContextLayer)),
   );
 
   it.effect(

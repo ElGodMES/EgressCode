@@ -78,6 +78,7 @@ import {
   inferSimMemoryDomain,
   loadPreinjectedRootContextWithSelection,
   type PreinjectedLessons,
+  rememberPendingPreinjectedLessonSeed,
   resolveWorkspaceTargetRoot,
   takePendingPreinjectedLessonSeed,
 } from "../mcp/delegatedRootContext.ts";
@@ -3651,8 +3652,11 @@ export const layer: Layer.Layer<
           : [];
       const hasPendingSimMemorySelection =
         teamContextSimMemory.length > 0 || delegatedSimMemory.length > 0;
-      const effectivePreinjectedLessons =
-        preinjectedLessons ?? takePendingPreinjectedLessonSeed(projection.thread.id, run.id);
+      const pendingPreinjectedLessons = takePendingPreinjectedLessonSeed(
+        projection.thread.id,
+        run.id,
+      );
+      const effectivePreinjectedLessons = preinjectedLessons ?? pendingPreinjectedLessons;
       const startWithHandoffs = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
         function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
           const delivery = yield* deliverContextHandoffs({
@@ -3741,21 +3745,10 @@ export const layer: Layer.Layer<
               ? RESUME_PROMPT
               : effectiveUserText;
           const text = goalCommand ? userText : withInlineContext(context, requestText);
-          if (
-            !compact &&
-            !goalCommand &&
-            effectivePreinjectedLessons !== undefined &&
-            text.includes(effectivePreinjectedLessons.block)
-          ) {
-            workspaceRunState.seedPreinjectedLessonRead({
-              ...effectivePreinjectedLessons,
-              threadId: projection.thread.id,
-              sessionKey: `provider-thread:${providerThread.id}`,
-            });
-          }
+          const resumeTurn = turnInput.resume && !prompted ? session.resumeTurn : undefined;
           const operation =
-            turnInput.resume && !prompted && session.resumeTurn !== undefined
-              ? session.resumeTurn({ ...resumeInput, messageId: resumeMessage.messageId })
+            resumeTurn !== undefined
+              ? resumeTurn({ ...resumeInput, messageId: resumeMessage.messageId })
               : start({
                   ...(prompted ? contextInput : startInput),
                   message: {
@@ -3772,21 +3765,43 @@ export const layer: Layer.Layer<
           yield* operation.pipe(
             // Clear pending handoff markers for refused prompts so the next turn retains the native session.
             Effect.tapError((error) =>
-              refusedBeforePrompt(error)
-                ? delivery.unsent.pipe(
-                    Effect.catchCause(() =>
-                      Effect.logWarning("Failed to restore unsent context handoffs", {
-                        runId: run.id,
-                      }),
-                    ),
-                  )
-                : Effect.void,
+              Effect.gen(function* () {
+                if (!refusedBeforePrompt(error)) return;
+                if (pendingPreinjectedLessons !== undefined) {
+                  rememberPendingPreinjectedLessonSeed(
+                    projection.thread.id,
+                    run.id,
+                    pendingPreinjectedLessons,
+                  );
+                }
+                yield* delivery.unsent.pipe(
+                  Effect.catchCause(() =>
+                    Effect.logWarning("Failed to restore unsent context handoffs", {
+                      runId: run.id,
+                    }),
+                  ),
+                );
+              }),
             ),
           );
+          if (pendingPreinjectedLessons !== undefined) {
+            takePendingPreinjectedLessonSeed(projection.thread.id, run.id);
+          }
+          if (
+            !compact &&
+            !goalCommand &&
+            resumeTurn === undefined &&
+            effectivePreinjectedLessons !== undefined &&
+            text.includes(effectivePreinjectedLessons.block)
+          ) {
+            workspaceRunState.seedPreinjectedLessonRead({
+              ...effectivePreinjectedLessons,
+              threadId: projection.thread.id,
+              sessionKey: `provider-thread:${providerThread.id}`,
+            });
+          }
           const acceptedSimMemoryRefs =
-            compact ||
-            goalCommand ||
-            (turnInput.resume && !prompted && session.resumeTurn !== undefined)
+            compact || goalCommand || resumeTurn !== undefined
               ? []
               : teamContextSimMemory.length > 0 && !deliveredWorkspaceContext
                 ? teamContextSimMemory

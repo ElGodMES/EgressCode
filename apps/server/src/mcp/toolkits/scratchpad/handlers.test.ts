@@ -3088,6 +3088,107 @@ it.effect(
     ).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect.each(["expiry", "file edit"] as const)(
+  "refreshes ec_scratchpad reads after %s without a markdown revision change",
+  (change) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const file = path.join(root, "tracked.ts");
+      yield* fs.writeFileString(file, "export const value = 1;\n");
+      const configLayer = Layer.succeedContext(
+        yield* Layer.build(ServerConfig.layerTest(root, { prefix: "scratchpad-refresh-" })),
+      );
+      const teamThreadId = ThreadId.make("thread:scratchpad-refresh");
+      const makeLayer = makeCallerLayer(
+        { [teamThreadId]: liveThreadShell(teamThreadId) },
+        configLayer,
+      );
+      yield* pinClock;
+      yield* Effect.gen(function* () {
+        const toolkit = yield* ScratchpadToolkit;
+        const added = yield* lastResult(
+          toolkit.handle("ec_scratchpad", {
+            action: "append",
+            note: "The tracked value is one.",
+            kind: "verified_fact",
+            scope: "project",
+            root,
+            ...(change === "expiry" ? { ttlMinutes: 5 } : { files: ["tracked.ts"] }),
+          }),
+        );
+        const read = () =>
+          lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "read",
+              id: added!.entryId!,
+              root,
+              includeStale: true,
+            }),
+          );
+        const before = yield* read();
+        expect(before?.entries?.[0]?.metadata?.id).toBe(added?.entryId);
+        expect(yield* read()).toMatchObject({ unchanged: true });
+        if (change === "expiry") {
+          yield* TestClock.adjust(Duration.minutes(6));
+        } else {
+          yield* fs.writeFileString(file, "export const value = 2;\n");
+        }
+        const after = yield* read();
+        expect(after).not.toHaveProperty("unchanged");
+        expect(after?.revision).toBe(before?.revision);
+        if (change === "expiry") {
+          expect(after?.entries?.map((entry) => entry.metadata?.id) ?? []).not.toContain(
+            added?.entryId,
+          );
+        } else {
+          expect(after?.entries?.[0]?.metadata).toMatchObject({
+            id: added?.entryId,
+            stale: true,
+            staleReason: expect.stringContaining("tracked.ts"),
+          });
+        }
+        expect(yield* read()).toMatchObject({ unchanged: true });
+      }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("preserves in-progress checklist details when adding a pending item", () =>
+  Effect.gen(function* () {
+    const configLayer = Layer.succeedContext(
+      yield* Layer.build(ServerConfig.layerTest(process.cwd(), { prefix: "checklist-active-" })),
+    );
+    const teamThreadId = ThreadId.make("thread:checklist-active");
+    const makeLayer = makeCallerLayer(
+      { [teamThreadId]: liveThreadShell(teamThreadId) },
+      configLayer,
+    );
+    yield* Effect.gen(function* () {
+      const toolkit = yield* ScratchpadToolkit;
+      const details = {
+        files: ["tracked.ts"],
+        verifyCmd: "vp test run tracked.test.ts",
+        acceptanceCriteria: "The tracked value stays current.",
+      };
+      const completed = { id: "done", text: "Done", status: "completed" } as const;
+      const active = { id: "active", text: "Active", status: "in_progress", ...details } as const;
+      yield* lastResult(
+        toolkit.handle("ec_checklist", {
+          action: "set",
+          items: [{ ...completed, ...details }, active],
+        }),
+      );
+      const added = yield* lastResult(
+        toolkit.handle("ec_checklist", { action: "add_item", text: "Pending" }),
+      );
+      expect(added?.items.find((item) => item.id === active.id)).toMatchObject(active);
+      expect(added?.items.find((item) => item.id === completed.id)).toEqual(completed);
+      expect(added?.items.at(-1)).toMatchObject({ text: "Pending", status: "pending" });
+    }).pipe(Effect.provide(makeLayer(teamThreadId, false)));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect(
   "exposes evidence-based ec_checklist statuses, DAG gates, evidence enforcement, and reassign_item through MCP",
   () =>

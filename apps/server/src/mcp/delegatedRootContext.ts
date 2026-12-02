@@ -1929,14 +1929,12 @@ function formatChecklistItemLine(
   item: OrchestrationV2ThreadScratchpadItem,
   independentReviewer: boolean,
   active: boolean,
+  maxBytes = Infinity,
 ): string {
   const ownerPart = !independentReviewer && item.owner ? ` (${item.owner})` : "";
   const summary = `- [${item.status}] ${item.id}${ownerPart} ${item.text}`;
   if (!active) return summary;
   const details: Array<string> = [];
-  if (item.files !== undefined && item.files.length > 0) {
-    details.push(`files=[${item.files.slice(0, independentReviewer ? 16 : 8).join(", ")}]`);
-  }
   if (item.verifyCmd !== undefined && item.verifyCmd.trim().length > 0) {
     details.push(`verifyCmd=${item.verifyCmd.trim()}`);
   }
@@ -1958,7 +1956,28 @@ function formatChecklistItemLine(
     details.push(`evidence=[${evidenceSummary}]`);
   }
   const suffix = details.length === 0 ? "" : ` | ${details.join("; ")}`;
-  return `${summary}${suffix}`;
+  const files = item.files;
+  if (!files?.length) return `${summary}${suffix}`;
+
+  const prefix = `${summary} | files=[`;
+  const end = details.length === 0 ? "]" : `]; ${details.join("; ")}`;
+  const full = `${prefix}${files.join(", ")}${end}`;
+  if (utf8ByteLength(full) <= maxBytes) return full;
+
+  const omitted = (count: number) => `... (+${files.length - count} more)`;
+  const available = maxBytes - utf8ByteLength(prefix) - utf8ByteLength(end);
+  const kept: string[] = [];
+  let used = 0;
+  for (const file of files) {
+    const nextUsed = used + utf8ByteLength(file) + 2;
+    if (nextUsed + utf8ByteLength(omitted(kept.length + 1)) > available) break;
+    kept.push(file);
+    used = nextUsed;
+  }
+  if (kept.length === 0 && utf8ByteLength(omitted(0)) > available) {
+    return `${prefix}${omitted(0)}]; [...more item details via ec_checklist]`;
+  }
+  return `${prefix}${[...kept, omitted(kept.length)].join(", ")}${end}`;
 }
 
 function formatVerificationReceiptsSection(
@@ -2076,9 +2095,36 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
   const activeId = input.activeChecklistItemId?.trim();
   const isActive = (item: OrchestrationV2ThreadScratchpadItem) =>
     activeId === undefined ? item.status === "in_progress" : item.id === activeId;
-  const items = checklist.items
-    .toSorted((a, b) => Number(isActive(b)) - Number(isActive(a)))
-    .map((item) => formatChecklistItemLine(item, independentReviewer, isActive(item)));
+  const ordered = checklist.items.toSorted((a, b) => Number(isActive(b)) - Number(isActive(a)));
+  const checklistMarker = "[...more checklist items via ec_checklist]";
+  const fullItems = ordered.map((item) =>
+    formatChecklistItemLine(item, independentReviewer, isActive(item)),
+  );
+  let checklistText = fullItems.join("\n");
+  if (utf8ByteLength(checklistText) > sectionBudget) {
+    let remaining = sectionBudget;
+    const items: string[] = [];
+    for (const [index, item] of ordered.entries()) {
+      const reserve = index < ordered.length - 1 ? 1 + utf8ByteLength(checklistMarker) : 0;
+      const line = formatChecklistItemLine(
+        item,
+        independentReviewer,
+        isActive(item),
+        remaining - reserve,
+      );
+      if (utf8ByteLength(line) > remaining - reserve) {
+        if (index === 0) {
+          items.push(truncateUtf8OnLineBoundary(line, remaining, checklistMarker).text);
+        } else {
+          items.push(checklistMarker);
+        }
+        break;
+      }
+      items.push(line);
+      remaining -= utf8ByteLength(line) + 1;
+    }
+    checklistText = items.join("\n");
+  }
   // Strict zero-chat-context isolation: never inject any ec_scratchpad entries into independent reviewers.
   const scratchpadNotes = independentReviewer ? "" : scratchpad.notes;
   const receiptsSection = independentReviewer
@@ -2086,9 +2132,7 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
     : "";
 
   const sections = [
-    items.length === 0
-      ? ""
-      : `Checklist:\n${truncateUtf8OnLineBoundary(items.join("\n"), sectionBudget, "[...more checklist items via ec_checklist]").text}`,
+    checklistText.length === 0 ? "" : `Checklist:\n${checklistText}`,
     scratchpadNotes.trim().length === 0 ? "" : `Scratchpad:\n${scratchpadNotes}`,
     receiptsSection,
   ].filter(Boolean);
@@ -2292,28 +2336,34 @@ export function createDelegatedRootContextLoader(options?: {
     return snapshot;
   });
 
-  const loadStoredLessons = Effect.fn("DelegatedRootContext.loadStoredLessons")(function* (
-    root: string,
-    projectId: NonNullable<OrchestrationV2Run["lessonRootBinding"]>["projectId"],
-  ) {
-    const config = yield* Effect.serviceOption(ServerConfig.ServerConfig);
-    const store = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
-    if (Option.isNone(config) || Option.isNone(store)) return null;
-    const storedPath = yield* resolveRegisteredProjectLessonPath(
-      root,
-      config.value.stateDir,
-      projectId,
-    ).pipe(Effect.provideService(ProjectStore.ProjectStoreV2, store.value));
-    if (storedPath === undefined) return [];
-    const fileSystem = yield* FileSystem.FileSystem;
-    const raw = yield* fileSystem.readFileString(storedPath).pipe(
-      Effect.catchIf(
-        (error) => error.reason._tag === "NotFound",
-        () => Effect.succeed(""),
-      ),
-    );
-    return parseLessonsDocument(raw).lessons.map(({ entry }) => entry);
-  });
+  const loadProjectLessonSnapshot = Effect.fn("DelegatedRootContext.loadProjectLessonSnapshot")(
+    function* (
+      root: string,
+      projectId: NonNullable<OrchestrationV2Run["lessonRootBinding"]>["projectId"],
+    ) {
+      const config = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+      const store = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
+      if (Option.isNone(config) || Option.isNone(store)) return undefined;
+      const canonicalRoot = yield* (yield* FileSystem.FileSystem).realPath(root);
+      const overlayPath = yield* resolveRegisteredProjectLessonPath(
+        root,
+        config.value.stateDir,
+        projectId,
+      ).pipe(Effect.provideService(ProjectStore.ProjectStoreV2, store.value));
+      const lessons = yield* readProjectLessonsSnapshot({
+        workspaceRoot: canonicalRoot,
+        overlayPath,
+        stateDir: config.value.stateDir,
+        authorizedProjectId: projectId,
+      });
+      return {
+        ...lessons,
+        lessonCanonicalRoot: canonicalRoot,
+        lessonSignature: `${lessons.seed.contentHash}:${lessons.overlay.contentHash}`,
+      };
+    },
+    Effect.catchCause(() => Effect.undefined),
+  );
 
   const loadWithSelection = Effect.fn("DelegatedRootContext.loadWithSelection")(function* (
     input: DelegatedRootContextLoadInput,
@@ -2324,10 +2374,12 @@ export function createDelegatedRootContextLoader(options?: {
     const fallback = input.fallbackRoot;
     return yield* Effect.gen(function* () {
       const primary = yield* loadSnapshot(root);
-      const snapshot =
+      const fallbackSnapshot =
         fallback && exactLessonRootPath(fallback, path.sep) !== exactLessonRootPath(root, path.sep)
-          ? mergeRootSnapshots(primary, yield* loadSnapshot(fallback))
-          : primary;
+          ? yield* loadSnapshot(fallback)
+          : undefined;
+      const snapshot =
+        fallbackSnapshot === undefined ? primary : mergeRootSnapshots(primary, fallbackSnapshot);
       const binding = input.lessonRootBinding;
       const authorizedProjectId =
         binding === undefined
@@ -2336,7 +2388,15 @@ export function createDelegatedRootContextLoader(options?: {
             ? binding.projectId
             : undefined;
 
+      const readProjectSnapshot =
+        authorizedProjectId === undefined
+          ? Effect.undefined
+          : loadProjectLessonSnapshot(root, authorizedProjectId);
+      const before = yield* readProjectSnapshot;
       const simMemoryOption = yield* Effect.serviceOption(SimMemoryService.SimMemoryService);
+      let lessonSnapshot:
+        | Pick<NonNullable<typeof before>, "lessonCanonicalRoot" | "lessonSignature">
+        | undefined;
       let entries: ReadonlyArray<LessonEntry>;
       if (Option.isSome(simMemoryOption)) {
         const projectIds = authorizedProjectId === undefined ? [] : [authorizedProjectId];
@@ -2352,38 +2412,59 @@ export function createDelegatedRootContextLoader(options?: {
                 ? (snapshot.lessons ?? []).map(unboundLesson)
                 : []),
             ];
+        if (before !== undefined && entries.length > 0) {
+          const after = yield* readProjectSnapshot;
+          if (before.lessonSignature === after?.lessonSignature) lessonSnapshot = before;
+        }
       } else {
-        const stored =
-          authorizedProjectId === undefined
-            ? []
-            : yield* loadStoredLessons(root, authorizedProjectId).pipe(
-                Effect.catchCause(() => Effect.succeed(null)),
-              );
-        entries =
-          snapshot.lessons === null || stored === null
-            ? []
-            : mergeProjectLessons(
-                snapshot.lessons,
-                stored,
-                (lesson) => lesson.id,
-                (lesson) => lesson.text,
-                (lesson) => {
-                  const status = metadataString(lesson.extraMetadata?.status);
-                  return status === "superseded" || status === "retired";
-                },
-              ).map((lesson) => {
-                if (authorizedProjectId === undefined) return unboundLesson(lesson);
-                if (lesson.extraMetadata?.simId !== undefined || !lesson.id.trim()) return lesson;
-                return {
-                  ...lesson,
-                  extraMetadata: {
-                    ...lesson.extraMetadata,
-                    simId: simLegacyRecordKey(authorizedProjectId, lesson.id),
-                    revision: metadataNumber(lesson.extraMetadata?.revision) ?? 1,
-                    scope: "project",
-                  },
-                };
-              });
+        const fallbackLessons = fallbackSnapshot === undefined ? [] : fallbackSnapshot.lessons;
+        let selected: ReadonlyArray<LessonEntry> = [];
+        if (authorizedProjectId === undefined) {
+          selected = mergeProjectLessons(
+            snapshot.lessons ?? [],
+            [],
+            (lesson) => lesson.id,
+            (lesson) => lesson.text,
+          );
+        } else if (before !== undefined && fallbackLessons !== null) {
+          if (fallbackLessons.length === 0) {
+            selected = before.lessons;
+            lessonSnapshot = before;
+          } else if (snapshot.lessons !== null) {
+            // Fallback seeds are not part of the bound project's lesson signature.
+            const suppressed = new Set(
+              before.overlay.document.lessons
+                .filter((lesson) => lesson.rawMetadata?.suppressed === true)
+                .map(({ entry }) => entry.id),
+            );
+            selected = mergeProjectLessons(
+              [
+                ...before.seed.document.lessons.map(({ entry }) => entry),
+                ...fallbackLessons,
+              ].filter((lesson) => !suppressed.has(lesson.id)),
+              before.visibleStored.map(({ entry }) => entry),
+              (lesson) => lesson.id,
+              (lesson) => lesson.text,
+              (lesson) => {
+                const status = metadataString(lesson.extraMetadata?.status);
+                return status === "superseded" || status === "retired";
+              },
+            );
+          }
+        }
+        entries = selected.map((lesson) => {
+          if (authorizedProjectId === undefined) return unboundLesson(lesson);
+          if (lesson.extraMetadata?.simId !== undefined || !lesson.id.trim()) return lesson;
+          return {
+            ...lesson,
+            extraMetadata: {
+              ...lesson.extraMetadata,
+              simId: simLegacyRecordKey(authorizedProjectId, lesson.id),
+              revision: metadataNumber(lesson.extraMetadata?.revision) ?? 1,
+              scope: "project",
+            },
+          };
+        });
       }
       const lessons = entries.map((lesson, index) => ({
         ...lesson,
@@ -2391,36 +2472,16 @@ export function createDelegatedRootContextLoader(options?: {
         signals: extractTextSignals(lesson.text),
         updatedAtMs: Date.parse(lesson.updatedAt) || 0,
       }));
-      const config = yield* Effect.serviceOption(ServerConfig.ServerConfig);
-      const projectStore = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
-      const lessonSnapshot =
-        lessons.length > 0 &&
-        authorizedProjectId !== undefined &&
-        Option.isSome(config) &&
-        Option.isSome(projectStore)
-          ? yield* Effect.gen(function* () {
-              const canonicalRoot = yield* (yield* FileSystem.FileSystem).realPath(root);
-              const overlayPath = yield* resolveRegisteredProjectLessonPath(
-                root,
-                config.value.stateDir,
-                authorizedProjectId,
-              );
-              const hashes = yield* readProjectLessonsSnapshot({
-                workspaceRoot: canonicalRoot,
-                overlayPath,
-                stateDir: config.value.stateDir,
-                authorizedProjectId,
-              });
-              return {
-                lessonCanonicalRoot: canonicalRoot,
-                lessonSignature: `${hashes.seed.contentHash}:${hashes.overlay.contentHash}`,
-              };
-            }).pipe(
-              Effect.provideService(ProjectStore.ProjectStoreV2, projectStore.value),
-              Effect.catchCause(() => Effect.undefined),
-            )
-          : undefined;
-      return renderPreinjectedContext(root, { ...snapshot, ...lessonSnapshot, lessons }, input);
+      return renderPreinjectedContext(
+        root,
+        {
+          ...snapshot,
+          lessonCanonicalRoot: lessonSnapshot?.lessonCanonicalRoot,
+          lessonSignature: lessonSnapshot?.lessonSignature,
+          lessons,
+        },
+        input,
+      );
     }).pipe(Effect.catchCause(() => Effect.succeed(emptyRootContext)));
   });
 

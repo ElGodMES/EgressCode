@@ -1286,7 +1286,11 @@ function makeLocalCommandHarness(input: {
       ),
     ensureThread: fallbackEnsureThread,
   };
-  const startTurn = vi.fn((_turn: ProviderAdapter.ProviderAdapterV2TurnInput) => Effect.void);
+  const startTurn = vi.fn(
+    (
+      _turn: ProviderAdapter.ProviderAdapterV2TurnInput,
+    ): Effect.Effect<void, ProviderAdapter.ProviderAdapterTurnStartError> => Effect.void,
+  );
   const sideChatThread = {
     ...providerThread,
     nativeThreadRef: {
@@ -1810,7 +1814,7 @@ effectIt.effect.each(["injected", "already supplied"] as const)(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-effectIt.effect.each(["direct", "pending"] as const)(
+effectIt.effect.each(["direct", "pending", "refused pending"] as const)(
   "seeds startup lessons under the provider-thread cache key (%s)",
   (scenario) =>
     Effect.gen(function* () {
@@ -1842,7 +1846,7 @@ effectIt.effect.each(["direct", "pending"] as const)(
 
       const harness = makeLocalCommandHarness({
         ...fixture,
-        text: scenario === "pending" ? `${task}\n\n${selection.text}` : task,
+        text: scenario === "direct" ? task : `${task}\n\n${selection.text}`,
       });
       const projection = harness.projection();
       const threadId = projection.thread.id;
@@ -1862,12 +1866,9 @@ effectIt.effect.each(["direct", "pending"] as const)(
           { ...run, workspacePreparation: { type: "root", root }, lessonRootBinding: binding },
         ],
       });
-      if (scenario === "pending") rememberPendingPreinjectedLessonSeed(threadId, run.id, lessons);
-      yield* harness.start.pipe(Effect.provide(registry));
-      expect(harness.startTurn.mock.calls[0]?.[0]?.message.text).toContain(lessons.block);
-      expect(takePendingPreinjectedLessonSeed(threadId, run.id)).toBeUndefined();
+      if (scenario !== "direct") rememberPendingPreinjectedLessonSeed(threadId, run.id, lessons);
       const store = yield* resolveWorkspaceRunState({ fallbackStateDir: stateDir });
-      expect(
+      const checkLessonRead = () =>
         store.checkLessonRead({
           runKey: undefined,
           threadId,
@@ -1884,8 +1885,29 @@ effectIt.effect.each(["direct", "pending"] as const)(
           model: undefined,
           limit: 60,
           maxBytes: 32_768,
-        }),
-      ).toMatchObject({ deduplicated: true, priorLessonCount: 1 });
+        });
+      if (scenario === "refused pending") {
+        const ready = harness.projection();
+        harness.startTurn.mockImplementationOnce(() =>
+          Effect.fail(
+            new ProviderAdapter.ProviderAdapterTurnStartError({
+              driver: ProviderDriverKind.make("codex"),
+              threadId,
+              providerThreadId: projection.providerThreads[0]!.id,
+              runId: run.id,
+              cause: { _tag: "ClaudeSettingsLaunchArgError" },
+            }),
+          ),
+        );
+        yield* harness.startWithRetry.pipe(Effect.provide(registry));
+        expect(harness.startTurn.mock.calls[0]?.[0]?.message.text).toContain(lessons.block);
+        expect(checkLessonRead()).toMatchObject({ deduplicated: false });
+        harness.setProjection(ready);
+      }
+      yield* harness.start.pipe(Effect.provide(registry));
+      expect(harness.startTurn.mock.lastCall?.[0]?.message.text).toContain(lessons.block);
+      expect(takePendingPreinjectedLessonSeed(threadId, run.id)).toBeUndefined();
+      expect(checkLessonRead()).toMatchObject({ deduplicated: true, priorLessonCount: 1 });
     }).pipe(
       Effect.scoped,
       Effect.provide(

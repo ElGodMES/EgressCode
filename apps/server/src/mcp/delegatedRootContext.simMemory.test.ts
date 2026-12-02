@@ -196,6 +196,31 @@ effectIt.live(
           { recordId: shared.id, revision: shared.revision },
         ]);
         expect(mismatched.text).not.toMatch(/corrected advice|private second|active advice/);
+
+        const raced = yield* loader.loadWithSelection(request).pipe(
+          Effect.provideService(Sim.SimMemoryService, {
+            ...sim,
+            list: (caller, input) =>
+              sim.list(caller, input).pipe(
+                Effect.tap(() =>
+                  sim.revise(operator, {
+                    requestId: "race-overlay",
+                    id: activeOverlay.id,
+                    expectedRevision: activeOverlay.revision,
+                    mode: "update_in_place",
+                    fields: { text: "websocket refreshed advice" },
+                  }),
+                ),
+              ),
+          }),
+        );
+        expect(raced.text).toContain("websocket active advice");
+        expect(raced.preinjectedLessons).toBeUndefined();
+        const refreshed = yield* loader.loadWithSelection(request);
+        expect(refreshed.preinjectedLessons?.block).toContain("websocket refreshed advice");
+        expect(refreshed.preinjectedLessons?.signature).not.toBe(
+          selected.preinjectedLessons?.signature,
+        );
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );

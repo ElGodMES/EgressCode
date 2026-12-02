@@ -198,7 +198,6 @@ import {
 import * as Metrics from "../observability/Metrics.ts";
 import * as ServerConfig from "../config.ts";
 import { acpCallerInlineCapBytes, acpCallerWaitCapMs } from "./acpCallers.ts";
-import { resolveWorkspaceRunState, WorkspaceRunState } from "./WorkspaceRunState.ts";
 import {
   earliestRootRun,
   earliestWorkspacePreparedRun,
@@ -2843,7 +2842,6 @@ const make = Effect.gen(function* () {
   const layerFileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
   const layerPath = yield* Effect.serviceOption(Path.Path);
   const layerServerConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
-  const layerWorkspaceRunState = yield* Effect.serviceOption(WorkspaceRunState);
   const layerProjectStore = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
   const layerSimMemory = yield* Effect.serviceOption(SimMemoryService.SimMemoryService);
   const provideSimSelectionStorage = <A, E>(effect: Effect.Effect<A, E>) =>
@@ -12499,22 +12497,16 @@ const make = Effect.gen(function* () {
                   if (
                     childThreadId !== null &&
                     childRunEvent?.type === "run.created" &&
+                    childRunEvent.payload.id !== initialChildRunId &&
                     lessons !== undefined &&
                     boundedPreinjectedRootContext?.includes(lessons.block)
                   ) {
-                    const run = childRunEvent.payload;
-                    const fallbackStateDir = Option.getOrUndefined(layerServerConfig)?.stateDir;
-                    const state = yield* resolveWorkspaceRunState({
-                      layerService: layerWorkspaceRunState,
-                      ...(fallbackStateDir === undefined ? {} : { fallbackStateDir }),
-                    });
-                    state.seedPreinjectedLessonRead({
-                      ...lessons,
-                      threadId: childThreadId,
-                      sessionKey: run.providerThreadId
-                        ? `provider-thread:${run.providerThreadId}`
-                        : `run:${run.id}`,
-                    });
+                    takePendingPreinjectedLessonSeed(plannedChildThreadId, initialChildRunId);
+                    rememberPendingPreinjectedLessonSeed(
+                      childThreadId,
+                      childRunEvent.payload.id,
+                      lessons,
+                    );
                   }
                   const agentId = childThreadId ?? undefined;
                   yield* recordMcpToolTelemetry(scope.thread.threadId, "delegate_task", agentId);
