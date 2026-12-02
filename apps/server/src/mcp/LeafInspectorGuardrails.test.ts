@@ -522,13 +522,42 @@ describe("LeafInspectorGuardrails", () => {
     }
   });
 
+  it("preserves index alignment with a conversation dedup stub in a mixed batch", () => {
+    const guardrails = new LeafInspectorGuardrails();
+    const runKey = buildInspectorRunKey("thread-mixed-dedup", "run-1");
+    const batch = guardrails.beforeCall({
+      runKey,
+      toolName: "ec_ws_read",
+      args: {
+        reads: [
+          { path: "src/seen.ts", start_line: 1, end_line: 1 },
+          { path: "src/alias.ts", start_line: 1, end_line: 1 },
+        ],
+      },
+      canonicalRoot: "/repo",
+    });
+    assert.equal(batch.action, "proceed");
+    if (batch.action !== "proceed") return;
+    assert.equal(batch.plan.forwardedCount, 2);
+    guardrails.afterCall(
+      batch.plan,
+      [
+        "src/seen.ts: already read earlier in this conversation at L1-L1; pass force: true to re-read",
+        makeReadBlock("src/target.ts", 1, 1, 5),
+      ].join("\n\n"),
+    );
+
+    assert.deepEqual(guardrails.getReadIntervals(runKey, "/repo", "src/seen.ts"), []);
+    assert.deepEqual(guardrails.getReadIntervals(runKey, "/repo", "src/alias.ts"), [
+      { start: 1, end: 1 },
+    ]);
+  });
+
   it("aligns default/max read windows, explicit 1501 passthrough, batch cap, actual intervals, and symbol headers", () => {
     const guardrails = new LeafInspectorGuardrails();
     const runKey = buildInspectorRunKey("thread-limits", "run-1");
 
-    // Default read uses DEFAULT_READ_LINES (500): after reading L1-200 of a 1000-line file,
-    // a default read trims [1, 200] and fetches [201, 500].
-    guardrails.recordReadInterval(runKey, "/repo", "src/med.ts", 1, 200, 1_000);
+    guardrails.recordReadInterval(runKey, "/repo", "src/med.ts", 1, 100, 1_000);
     const defaultAfterPartial = guardrails.beforeCall({
       runKey,
       toolName: "ec_ws_read",
@@ -539,17 +568,16 @@ describe("LeafInspectorGuardrails", () => {
     if (defaultAfterPartial.action === "proceed") {
       assert.deepEqual(defaultAfterPartial.args, {
         path: "src/med.ts",
-        start_line: 201,
+        start_line: 101,
         end_line: DEFAULT_READ_LINES,
-        max_lines: DEFAULT_READ_LINES - 200,
+        max_lines: DEFAULT_READ_LINES - 100,
       });
-      // Actual returned interval may be shorter than requested (e.g. byte cap stops at L350).
       guardrails.afterCall(
         defaultAfterPartial.plan,
-        makeReadBlock("src/med.ts", 201, 350, 1_000, "truncated, next_start_line=351"),
+        makeReadBlock("src/med.ts", 101, 150, 1_000, "truncated, next_start_line=151"),
       );
       assert.deepEqual(guardrails.getReadIntervals(runKey, "/repo", "src/med.ts"), [
-        { start: 1, end: 350 },
+        { start: 1, end: 150 },
       ]);
     }
 
@@ -565,9 +593,9 @@ describe("LeafInspectorGuardrails", () => {
     if (explicit1500.action === "proceed") {
       assert.deepEqual(explicit1500.args, {
         path: "src/med.ts",
-        start_line: 351,
+        start_line: 151,
         end_line: 1_000,
-        max_lines: 650,
+        max_lines: 850,
       });
     }
 
@@ -646,7 +674,7 @@ describe("LeafInspectorGuardrails", () => {
         "src/med.ts [fn laterFn L700-L850] L700-799/1000 (typescript, 2000B, truncated, symbol_truncated, next_start_line=800)\n700| export function laterFn() {",
       );
       assert.deepEqual(guardrails.getReadIntervals(runKey, "/repo", "src/med.ts"), [
-        { start: 1, end: 350 },
+        { start: 1, end: 150 },
         { start: 700, end: 799 },
       ]);
     }

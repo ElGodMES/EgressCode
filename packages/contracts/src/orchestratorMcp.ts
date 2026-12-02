@@ -275,6 +275,7 @@ export type OrchestratorMcpDelegateTaskResult = typeof OrchestratorMcpDelegateTa
 
 export const OrchestratorMcpTaskStatusInput = Schema.Struct({
   taskId: NodeId,
+  includeFullTranscript: Schema.optional(Schema.Boolean),
 });
 export type OrchestratorMcpTaskStatusInput = typeof OrchestratorMcpTaskStatusInput.Type;
 

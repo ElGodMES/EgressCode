@@ -14,7 +14,32 @@ import {
   ACP_WAIT_CAP_MS,
   acpCallerInlineCapBytes,
   acpCallerWaitCapMs,
+  callerInlineCapBytes,
 } from "./acpCallers.ts";
+
+describe("callerInlineCapBytes", () => {
+  it.each([
+    ["antigravity", 10_240],
+    ["acpRegistry", 7_680],
+    ["codex", 16_384],
+    ["claudeAgent", 16_384],
+    ["unknown-provider", 16_384],
+    [undefined, 16_384],
+  ] as const)("returns the cap for %s", (caller, expected) => {
+    expect(
+      callerInlineCapBytes({
+        providerInstanceId: caller === undefined ? undefined : ProviderInstanceId.make(caller),
+      }),
+    ).toBe(expected);
+  });
+
+  it("uses a custom fallback only for callers without an ACP cap", () => {
+    expect(callerInlineCapBytes({ providerInstanceId: undefined }, 8000)).toBe(8000);
+    expect(
+      callerInlineCapBytes({ providerInstanceId: ProviderInstanceId.make("antigravity") }, 8000),
+    ).toBe(10_240);
+  });
+});
 
 describe("acpCallerInlineCapBytes", () => {
   const providers: ReadonlyArray<Pick<ServerProvider, "instanceId" | "driver">> = [

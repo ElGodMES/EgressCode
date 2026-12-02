@@ -63,6 +63,301 @@ describe("computeWorkspaceFileSignature", () => {
 });
 
 describe("WorkspaceRunState store", () => {
+  effectIt.effect.each([
+    "compaction",
+    "first boundary",
+    "advanced boundary",
+    "explicit clear",
+  ] as const)("invalidates only the target thread's run-only caches on %s", (reset) =>
+    Effect.gen(function* () {
+      const store = yield* WorkspaceRunState;
+      if (reset === "advanced boundary") store.syncThreadContextBoundary("thread-a", 1);
+
+      const cacheFor = (runKey: string) => {
+        const identity = { threadId: undefined, runKey, canonicalRoot: "/repo" };
+        const slice = {
+          ...identity,
+          relPath: "a.ts",
+          displayPath: "a.ts",
+          startLine: 1,
+          endLine: 20,
+          fileSignature: "v1",
+        };
+        const lesson = {
+          ...identity,
+          displayRoot: "/repo",
+          signature: "seed",
+          role: undefined,
+          paths: [],
+          status: "active",
+          domain: undefined,
+          problemGroup: undefined,
+          model: undefined,
+          limit: 10,
+          maxBytes: 4096,
+          truncated: false,
+          lessonCount: 1,
+        };
+        const scratch = {
+          ...identity,
+          teamThreadId: "team",
+          filterSignature: "all",
+          revision: "r1",
+          byteLength: 64,
+          exists: true,
+        };
+        const diff = {
+          ...identity,
+          scopeKey: "staged",
+          treeFingerprint: "tree-1",
+          totalLines: 4,
+          lineCount: 4,
+          byteLength: 64,
+        };
+        store.recordReadSlice(slice);
+        store.recordLessonRead(lesson);
+        store.recordScratchpadRead(scratch);
+        store.recordDiffRead(diff);
+        return () => ({
+          slice: store.checkReadSlice(slice).deduplicated,
+          lesson: store.checkLessonRead(lesson).deduplicated,
+          scratch: store.checkScratchpadRead(scratch).deduplicated,
+          diff: store.checkDiffRead(diff).deduplicated,
+        });
+      };
+      const checkTarget = cacheFor("thread-a::run:r1");
+      const checkOther = cacheFor("thread-b::run:r1");
+      const hits = { slice: true, lesson: true, scratch: true, diff: true };
+      expect(checkTarget()).toEqual(hits);
+      expect(checkOther()).toEqual(hits);
+      expect.soft(store.hasThreadState("thread-a")).toBe(true);
+
+      switch (reset) {
+        case "compaction":
+          store.consumeCompactionLedger("thread-a", "compact");
+          break;
+        case "first boundary":
+          store.syncThreadContextBoundary("thread-a", 1);
+          break;
+        case "advanced boundary":
+          store.syncThreadContextBoundary("thread-a", 2);
+          break;
+        case "explicit clear":
+          store.clearThreadLedger("thread-a");
+          break;
+      }
+
+      expect(checkTarget()).toEqual({ slice: false, lesson: false, scratch: false, diff: false });
+      expect(store.hasThreadState("thread-a")).toBe(false);
+      expect(checkOther()).toEqual(hits);
+      expect(store.hasThreadState("thread-b")).toBe(true);
+    }).pipe(Effect.provide(WorkspaceRunState.layerTest())),
+  );
+
+  effectIt.effect("deduplicates file slices across runs in a thread until compaction", () =>
+    Effect.gen(function* () {
+      const store = yield* WorkspaceRunState;
+      const threadId = ThreadId.make("thread-cross-run");
+      const slice = {
+        threadId,
+        runKey: `${threadId}::run:run-1`,
+        canonicalRoot: "/repo",
+        relPath: "a.ts",
+        displayPath: "a.ts",
+        startLine: 1,
+        endLine: 20,
+        fileSignature: "v1",
+      };
+      store.recordReadSlice(slice);
+      expect(store.checkReadSlice(slice)).toMatchObject({
+        deduplicated: true,
+        stub: expect.stringContaining("earlier in this run"),
+      });
+      expect(store.checkReadSlice({ ...slice, runKey: "other-run" }).deduplicated).toBe(false);
+
+      const first = { ...slice, sessionKey: "provider-thread:pt-1" };
+      store.recordReadSlice(first);
+      expect(store.checkReadSlice(first)).toMatchObject({
+        deduplicated: true,
+        stub: expect.stringContaining("earlier in this run"),
+      });
+      const next = { ...first, runKey: `${threadId}::run:run-2`, startLine: 2 };
+      expect(store.checkReadSlice(next)).toMatchObject({
+        deduplicated: true,
+        stub: expect.stringContaining("earlier in this conversation"),
+      });
+      const side = { ...next, sessionKey: "provider-thread:pt-2" };
+      expect(store.checkReadSlice(side).deduplicated).toBe(false);
+      store.recordReadSlice({ ...side, fileSignature: "v2" });
+      expect(store.checkReadSlice({ ...next, runKey: `${threadId}::run:run-3` }).deduplicated).toBe(
+        true,
+      );
+      expect(store.getRunStallStatus(next.runKey).totalDeduplicatedReads).toBe(1);
+      expect(store.checkReadSlice({ ...next, force: true }).deduplicated).toBe(false);
+      expect(store.checkReadSlice({ ...next, threadId: "other-thread" }).deduplicated).toBe(false);
+      store.consumeCompactionLedger(threadId, "compact");
+      store.recordReadSlice({ ...next, startLine: 10 });
+      expect(store.checkReadSlice(next).deduplicated).toBe(false);
+
+      const combined = { ...next, runKey: "run-4", startLine: 5, endLine: 15 };
+      store.recordReadSlice(combined);
+      expect(store.checkReadSlice({ ...combined, endLine: 20 })).toMatchObject({
+        stub: expect.stringContaining("earlier in this conversation"),
+      });
+      const reread = { ...combined, startLine: 1, endLine: 20 };
+      store.recordReadSlice(reread);
+      expect(store.checkReadSlice(reread)).toMatchObject({
+        stub: expect.stringContaining("earlier in this run"),
+      });
+    }).pipe(Effect.provide(WorkspaceRunState.layerTest())),
+  );
+
+  effectIt.effect("reuses startup lessons only for an unchanged bare query", () =>
+    Effect.gen(function* () {
+      const store = yield* WorkspaceRunState;
+      const seed = {
+        threadId: "thread-startup",
+        canonicalRoot: "/repo",
+        signature: "seed:overlay",
+        role: "coder",
+        truncated: true,
+        lessonCount: 6,
+      };
+      const query = {
+        ...seed,
+        runKey: undefined,
+        displayRoot: "/repo",
+        paths: [],
+        status: "active",
+        includeRevised: true,
+        domain: undefined,
+        problemGroup: undefined,
+        model: undefined,
+        limit: 60,
+        maxBytes: 32_768,
+      };
+      store.seedPreinjectedLessonRead(seed);
+      expect(store.checkLessonRead(query)).toMatchObject({
+        deduplicated: true,
+        priorLessonCount: 6,
+        note: expect.stringContaining(
+          "6 top-ranked lessons were included in startup context (truncated)",
+        ),
+      });
+      expect(store.checkLessonRead(query)).toMatchObject({
+        note: expect.stringMatching(/paths.*domain.*ec_lesson_search.*force: true/),
+      });
+      for (const change of [
+        { threadId: "other-thread" },
+        { paths: ["src/a.ts"] },
+        { role: "reviewer" },
+        { includeRevised: false },
+        { limit: 1 },
+        { limit: 61 },
+        { maxBytes: 40_000 },
+        { force: true },
+      ]) {
+        expect(store.checkLessonRead({ ...query, ...change }).deduplicated).toBe(false);
+      }
+      store.invalidateLessonReads("/repo");
+      expect(store.checkLessonRead(query).deduplicated).toBe(false);
+    }).pipe(Effect.provide(WorkspaceRunState.layerTest())),
+  );
+
+  effectIt.effect(
+    "keys scratchpad and diff reads by thread and invalidates them on context changes",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* WorkspaceRunState;
+        const threadId = "thread-cache";
+        const scratch = {
+          threadId,
+          sessionKey: "provider-thread:pt-1",
+          runKey: "run-1",
+          teamThreadId: "team",
+          filterSignature: "verified",
+          revision: "r1",
+          byteLength: 64,
+          exists: true,
+        };
+        const diff = {
+          threadId,
+          sessionKey: "provider-thread:pt-1",
+          runKey: "run-1",
+          canonicalRoot: "/repo",
+          scopeKey: "staged",
+          treeFingerprint: "tree-1",
+          totalLines: 4,
+          lineCount: 4,
+          byteLength: 64,
+        };
+        store.recordScratchpadRead(scratch);
+        store.recordDiffRead(diff);
+        const nextScratch = { ...scratch, runKey: "run-2" };
+        const nextDiff = { ...diff, runKey: "run-2" };
+        expect(store.checkScratchpadRead(nextScratch).deduplicated).toBe(true);
+        expect(
+          store.checkScratchpadRead({ ...nextScratch, filterSignature: "all" }).deduplicated,
+        ).toBe(false);
+        expect(store.checkScratchpadRead({ ...nextScratch, revision: "r2" }).deduplicated).toBe(
+          false,
+        );
+        expect(store.checkDiffRead(nextDiff).deduplicated).toBe(true);
+        const sideScratch = { ...nextScratch, sessionKey: "run:fresh" };
+        const sideDiff = { ...nextDiff, sessionKey: "run:fresh" };
+        expect(store.checkScratchpadRead(sideScratch).deduplicated).toBe(false);
+        expect(store.checkDiffRead(sideDiff).deduplicated).toBe(false);
+        store.recordScratchpadRead({ ...sideScratch, revision: "side" });
+        store.recordDiffRead({ ...sideDiff, treeFingerprint: "side" });
+        expect(store.checkScratchpadRead({ ...nextScratch, runKey: "run-3" }).deduplicated).toBe(
+          true,
+        );
+        expect(store.checkDiffRead({ ...nextDiff, runKey: "run-3" }).deduplicated).toBe(true);
+        expect(store.checkDiffRead({ ...nextDiff, canonicalRoot: "/other" }).deduplicated).toBe(
+          false,
+        );
+        expect(store.checkDiffRead({ ...nextDiff, scopeKey: "unstaged" }).deduplicated).toBe(false);
+        expect(store.checkDiffRead({ ...nextDiff, treeFingerprint: "tree-2" }).deduplicated).toBe(
+          false,
+        );
+        expect(store.checkDiffRead({ ...nextDiff, force: true }).deduplicated).toBe(false);
+
+        const runScratch = { ...scratch, sessionKey: undefined };
+        const runDiff = { ...diff, sessionKey: undefined };
+        store.recordScratchpadRead(runScratch);
+        store.recordDiffRead(runDiff);
+        expect(store.checkScratchpadRead(runScratch).deduplicated).toBe(true);
+        expect(store.checkDiffRead(runDiff).deduplicated).toBe(true);
+        expect(store.checkScratchpadRead({ ...runScratch, runKey: "run-2" }).deduplicated).toBe(
+          false,
+        );
+        expect(store.checkDiffRead({ ...runDiff, runKey: "run-2" }).deduplicated).toBe(false);
+
+        const fallbackScratch = { ...scratch, threadId: undefined };
+        store.recordScratchpadRead(fallbackScratch);
+        expect(store.checkScratchpadRead(fallbackScratch).deduplicated).toBe(true);
+        store.invalidateScratchpadReads("team");
+        expect(store.checkScratchpadRead(nextScratch).deduplicated).toBe(false);
+        expect(store.checkScratchpadRead(fallbackScratch).deduplicated).toBe(false);
+        expect(store.checkScratchpadRead({ ...sideScratch, revision: "side" }).deduplicated).toBe(
+          false,
+        );
+        expect(store.checkDiffRead(nextDiff).deduplicated).toBe(true);
+
+        for (const reset of [
+          () => store.consumeCompactionLedger(threadId, "compact"),
+          () => store.syncThreadContextBoundary(threadId, 1),
+          () => store.clearThreadLedger(threadId),
+        ]) {
+          store.recordScratchpadRead(scratch);
+          store.recordDiffRead(diff);
+          reset();
+          expect(store.checkScratchpadRead(nextScratch).deduplicated).toBe(false);
+          expect(store.checkDiffRead(nextDiff).deduplicated).toBe(false);
+        }
+      }).pipe(Effect.provide(WorkspaceRunState.layerTest())),
+  );
+
   effectIt.effect("deduplicates unchanged lesson reads and respects their invalidation", () =>
     Effect.gen(function* () {
       const store = yield* WorkspaceRunState;
@@ -70,6 +365,7 @@ describe("WorkspaceRunState store", () => {
       const query = {
         runKey: `${threadId}::run:run-1`,
         threadId,
+        sessionKey: "provider-thread:pt-1",
         canonicalRoot: "C:/Example/Repo",
         displayRoot: "C:/Example/Repo",
         signature: "seed:overlay",
@@ -87,6 +383,27 @@ describe("WorkspaceRunState store", () => {
       const miss = { deduplicated: false };
       expect(store.checkLessonRead(query)).toEqual(miss);
       record();
+      expect(store.checkLessonRead(query)).toMatchObject({
+        note: expect.stringContaining("read earlier in this run"),
+      });
+      const next = { ...query, runKey: `${threadId}::run:run-2` };
+      expect(store.checkLessonRead(next)).toMatchObject({
+        note: expect.stringContaining("read earlier in this conversation"),
+      });
+      const runQuery = { ...query, sessionKey: undefined };
+      store.recordLessonRead({ ...runQuery, truncated: false, lessonCount: 1 });
+      expect(store.checkLessonRead(runQuery)).toMatchObject({
+        deduplicated: true,
+        note: expect.stringContaining("earlier in this run"),
+      });
+      expect(store.checkLessonRead({ ...runQuery, runKey: next.runKey })).toEqual(miss);
+
+      const side = { ...next, sessionKey: "provider-thread:pt-2" };
+      expect(store.checkLessonRead(side)).toEqual(miss);
+      store.recordLessonRead({ ...side, truncated: false, lessonCount: 2 });
+      expect(store.checkLessonRead({ ...next, runKey: `${threadId}::run:run-3` })).toMatchObject({
+        priorLessonCount: 1,
+      });
       expect(
         store.checkLessonRead({
           ...query,
@@ -105,7 +422,7 @@ describe("WorkspaceRunState store", () => {
         { model: undefined },
         { limit: 9 },
         { maxBytes: 2048 },
-        { runKey: undefined },
+        { threadId: undefined, runKey: undefined },
         { canonicalRoot: "C:/Example/Other" },
       ]) {
         expect(store.checkLessonRead({ ...query, ...filter })).toEqual(miss);
@@ -125,8 +442,9 @@ describe("WorkspaceRunState store", () => {
       expect(store.checkLessonRead({ ...query, signature: "seed:edited" })).toEqual(miss);
       expect(store.checkLessonRead(query)).toEqual(miss);
 
-      store.recordLessonRead({ ...query, runKey: undefined, truncated: false, lessonCount: 1 });
-      expect(store.checkLessonRead({ ...query, runKey: undefined })).toEqual(miss);
+      const noIdentity = { ...query, threadId: undefined, runKey: undefined };
+      store.recordLessonRead({ ...noIdentity, truncated: false, lessonCount: 1 });
+      expect(store.checkLessonRead(noIdentity)).toEqual(miss);
       record();
       store.invalidateLessonReads("c:/example/repo/");
       expect(store.checkLessonRead(query)).toEqual(miss);
@@ -648,6 +966,44 @@ describe("WorkspaceRunState store", () => {
       }),
   );
 
+  effectIt.effect("selects a cache identity from the run and provider session", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread-session");
+      const run = makeRun("fresh", 2, "running");
+      for (const [selectedRun, providerSessionId, sessionKey] of [
+        [{ ...run, providerThreadId: "pt-1", freshContext: true }, "sess", "provider-thread:pt-1"],
+        [{ ...run, providerThreadId: "", freshContext: true }, "sess", "run:fresh"],
+        [run, "sess", "provider-session:sess"],
+        [run, "", "run:fresh"],
+        [undefined, "", undefined],
+      ] as const) {
+        const identity = yield* resolveWorkspaceCallerIdentity().pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              WorkspaceRunState.layerTest(),
+              Layer.succeed(
+                McpInvocationContext.McpInvocationContext,
+                makeScope({
+                  threadId,
+                  providerSessionId,
+                  providerInstanceId: ProviderInstanceId.make("codex-personal"),
+                }),
+              ),
+              Layer.mock(ThreadManagementService.ThreadManagementService)({
+                getThreadRecords: () =>
+                  Effect.succeed({
+                    thread: { id: threadId },
+                    runs: selectedRun === undefined ? [] : [selectedRun],
+                  } as never),
+              }),
+            ),
+          ),
+        );
+        expect(identity.sessionKey).toBe(sessionKey);
+      }
+    }).pipe(Effect.provide(WorkspaceRunState.layerTest())),
+  );
+
   effectIt.effect(
     "resolves active runKey and caches caller delegated role per (threadId, runKey), gracefully falling back when unthreaded or unmocked",
     () =>
@@ -660,6 +1016,7 @@ describe("WorkspaceRunState store", () => {
           threadId: undefined,
           runId: undefined,
           runKey: undefined,
+          sessionKey: undefined,
           delegatedRole: undefined,
         });
 
@@ -683,6 +1040,7 @@ describe("WorkspaceRunState store", () => {
           threadId: threadA,
           runId: undefined,
           runKey: `${threadA}::session:sess-1`,
+          sessionKey: "provider-session:sess-1",
           delegatedRole: undefined,
         });
 
@@ -753,6 +1111,7 @@ describe("WorkspaceRunState store", () => {
           threadId: childThreadId,
           runId: RunId.make("run-active"),
           runKey: `${childThreadId}::run:run-active`,
+          sessionKey: "provider-session:sess-insp",
           delegatedRole: "inspector",
         });
         expect(second).toEqual(first);

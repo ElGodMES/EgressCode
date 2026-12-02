@@ -21,10 +21,12 @@ const STALL_REPEAT_BLOCK_THRESHOLD = 6;
 const MAX_STATE_DIRS = 16;
 const MAX_RUN_STATES = 256;
 const MAX_THREAD_LEDGERS = 128;
+const MAX_SESSIONS_PER_THREAD = 8;
 const MAX_LEDGER_FILES_PER_THREAD = 48;
 const MAX_LEDGER_UTF8_BYTES = 1_600;
 const MAX_SYMBOLS_PER_INTERVAL = 3;
 const DEFAULT_STATE_DIR_BUCKET = "__default__";
+const DEFAULT_SESSION_BUCKET = "__default__";
 
 const ACTIVE_RUN_STATUSES = [
   "preparing",
@@ -42,6 +44,7 @@ const LEDGER_FOOTER = "\n</workspace_read_ledger>";
 const utf8Encoder = new TextEncoder();
 
 export interface WorkspaceCallerIdentity {
+  readonly sessionKey?: string | undefined;
   readonly threadId: ThreadId | undefined;
   readonly runId: RunId | undefined;
   readonly runKey: string | undefined;
@@ -49,6 +52,7 @@ export interface WorkspaceCallerIdentity {
 }
 
 export interface CheckReadSliceInput {
+  readonly sessionKey?: string | undefined;
   readonly runKey: string | undefined;
   readonly threadId: ThreadId | string | undefined;
   readonly canonicalRoot: string;
@@ -70,6 +74,7 @@ export type CheckReadSliceResult =
     };
 
 export interface RecordReadSliceInput {
+  readonly sessionKey?: string | undefined;
   readonly runKey: string | undefined;
   readonly threadId: ThreadId | string | undefined;
   readonly canonicalRoot: string;
@@ -94,6 +99,7 @@ interface LessonReadQuery {
 }
 
 export interface CheckLessonReadInput extends LessonReadQuery {
+  readonly sessionKey?: string | undefined;
   readonly runKey: string | undefined;
   readonly threadId: ThreadId | string | undefined;
   readonly canonicalRoot: string;
@@ -107,12 +113,59 @@ export type CheckLessonReadResult =
   | { readonly deduplicated: true; readonly priorLessonCount: number; readonly note: string };
 
 interface RunLessonReadRecord extends LessonReadQuery {
+  readonly recordedRunKey?: string | undefined;
   readonly signature: string;
   readonly truncated: boolean;
   readonly lessonCount: number;
 }
 
+interface SeedPreinjectedLessonReadInput {
+  readonly sessionKey?: string | undefined;
+  readonly threadId: ThreadId | string;
+  readonly canonicalRoot: string;
+  readonly signature: string;
+  readonly role: string | undefined;
+  readonly lessonCount: number;
+  readonly truncated: boolean;
+}
+
+interface ReadCacheIdentity {
+  readonly sessionKey?: string | undefined;
+  readonly runKey: string | undefined;
+  readonly threadId: ThreadId | string | undefined;
+}
+
+interface CheckScratchpadReadInput extends ReadCacheIdentity {
+  readonly teamThreadId: ThreadId | string;
+  readonly filterSignature: string;
+  readonly revision: string;
+  readonly force?: boolean;
+}
+
+interface RecordScratchpadReadInput extends Omit<CheckScratchpadReadInput, "force"> {
+  readonly byteLength: number;
+  readonly exists: boolean;
+}
+
+interface CheckDiffReadInput extends ReadCacheIdentity {
+  readonly canonicalRoot: string;
+  readonly scopeKey: string;
+  readonly treeFingerprint: string;
+  readonly force?: boolean;
+}
+
+interface RecordDiffReadInput extends Omit<CheckDiffReadInput, "force"> {
+  readonly totalLines: number;
+  readonly lineCount: number;
+  readonly byteLength: number;
+}
+
+type CachedReadResult =
+  | { readonly deduplicated: false }
+  | { readonly deduplicated: true; readonly stub: string };
+
 export interface RecordLessonReadInput extends RunLessonReadRecord {
+  readonly sessionKey?: string | undefined;
   readonly runKey: string | undefined;
   readonly threadId: ThreadId | string | undefined;
   readonly canonicalRoot: string;
@@ -175,6 +228,12 @@ export interface WorkspaceRunStateShape {
   readonly checkLessonRead: (input: CheckLessonReadInput) => CheckLessonReadResult;
   readonly recordLessonRead: (input: RecordLessonReadInput) => void;
   readonly invalidateLessonReads: (canonicalRoot: string) => void;
+  readonly seedPreinjectedLessonRead: (input: SeedPreinjectedLessonReadInput) => void;
+  readonly checkScratchpadRead: (input: CheckScratchpadReadInput) => CachedReadResult;
+  readonly recordScratchpadRead: (input: RecordScratchpadReadInput) => void;
+  readonly invalidateScratchpadReads: (teamThreadId: ThreadId | string) => void;
+  readonly checkDiffRead: (input: CheckDiffReadInput) => CachedReadResult;
+  readonly recordDiffRead: (input: RecordDiffReadInput) => void;
   readonly recordSearchAction: (input: RecordSearchActionInput) => RunStallStatus;
   readonly recordRunProgress: (runKey: string | undefined) => void;
   readonly getRunStallStatus: (runKey: string | undefined) => RunStallStatus;
@@ -203,6 +262,7 @@ export interface WorkspaceRunStateShape {
 interface ReadLineInterval {
   startLine: number;
   endLine: number;
+  recordedRunKey?: string | undefined;
 }
 
 interface RunFileReadState {
@@ -210,10 +270,20 @@ interface RunFileReadState {
   intervals: Array<ReadLineInterval>;
 }
 
-interface RunStateEntry {
-  compactionEpoch: number;
-  files: Map<string, RunFileReadState>;
-  lessonReads: Map<string, Array<RunLessonReadRecord>>;
+interface ReadCaches {
+  readSlices: BoundedLruMap<string, RunFileReadState>;
+  lessonReads: BoundedLruMap<string, Array<RunLessonReadRecord & { preinjected?: true }>>;
+  scratchpadReads: BoundedLruMap<
+    string,
+    Pick<RecordScratchpadReadInput, "revision" | "byteLength" | "exists">
+  >;
+  diffReads: BoundedLruMap<
+    string,
+    Pick<RecordDiffReadInput, "treeFingerprint" | "totalLines" | "lineCount" | "byteLength">
+  >;
+}
+
+interface RunStateEntry extends ReadCaches {
   inspectorCalls: number;
   inspectorLines: number;
   delegatedRoleResolved: boolean;
@@ -240,7 +310,7 @@ interface ThreadLedgerFileEntry {
 }
 
 interface ThreadLedgerEntry {
-  compactionEpoch: number;
+  sessionCaches: BoundedLruMap<string, ReadCaches>;
   lastConsumedCompactionMarkerKey: string | undefined;
   lastContextBoundaryOrdinal: number;
   files: BoundedLruMap<string, ThreadLedgerFileEntry>;
@@ -339,17 +409,32 @@ function coalesceIntervals(
   existing: ReadonlyArray<ReadLineInterval>,
   next: ReadLineInterval,
 ): Array<ReadLineInterval> {
-  const sorted = [...existing, { startLine: next.startLine, endLine: next.endLine }].sort(
+  const retained =
+    next.recordedRunKey === undefined
+      ? existing
+      : existing.filter(
+          (interval) => interval.startLine < next.startLine || interval.endLine > next.endLine,
+        );
+  const sorted = [...retained, next].sort(
     (a, b) => a.startLine - b.startLine || a.endLine - b.endLine,
   );
   const merged: Array<ReadLineInterval> = [];
   for (const interval of sorted) {
     const previous = merged.at(-1);
     if (previous === undefined || interval.startLine > previous.endLine + 1) {
-      merged.push({ startLine: interval.startLine, endLine: interval.endLine });
-    } else if (interval.endLine > previous.endLine) {
-      previous.endLine = interval.endLine;
+      merged.push({ ...interval });
+      continue;
     }
+    if (
+      interval.startLine <= previous.startLine &&
+      interval.endLine >= previous.endLine &&
+      interval.recordedRunKey !== undefined
+    ) {
+      previous.recordedRunKey = interval.recordedRunKey;
+    } else if (previous.recordedRunKey !== interval.recordedRunKey) {
+      previous.recordedRunKey = undefined;
+    }
+    previous.endLine = Math.max(previous.endLine, interval.endLine);
   }
   return merged;
 }
@@ -427,12 +512,18 @@ function renderCompactionLedger(
 function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
   const runStates = new BoundedLruMap<string, RunStateEntry>(MAX_RUN_STATES);
   const threadLedgers = new BoundedLruMap<string, ThreadLedgerEntry>(MAX_THREAD_LEDGERS);
+  const createReadCaches = (): ReadCaches => ({
+    readSlices: new BoundedLruMap(MAX_LEDGER_FILES_PER_THREAD),
+    lessonReads: new BoundedLruMap(MAX_LEDGER_FILES_PER_THREAD),
+    scratchpadReads: new BoundedLruMap(MAX_LEDGER_FILES_PER_THREAD),
+    diffReads: new BoundedLruMap(MAX_LEDGER_FILES_PER_THREAD),
+  });
 
   const getOrCreateThreadLedger = (threadId: string): ThreadLedgerEntry => {
     const existing = threadLedgers.get(threadId);
     if (existing !== undefined) return existing;
     const created: ThreadLedgerEntry = {
-      compactionEpoch: 0,
+      sessionCaches: new BoundedLruMap(MAX_SESSIONS_PER_THREAD),
       lastConsumedCompactionMarkerKey: undefined,
       lastContextBoundaryOrdinal: 0,
       files: new BoundedLruMap<string, ThreadLedgerFileEntry>(MAX_LEDGER_FILES_PER_THREAD),
@@ -441,25 +532,11 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
     return created;
   };
 
-  const currentCompactionEpoch = (threadId: string | undefined): number => {
-    if (threadId === undefined) return 0;
-    return threadLedgers.peek(threadId)?.compactionEpoch ?? 0;
-  };
-
-  const getOrCreateRunState = (runKey: string, epoch: number): RunStateEntry => {
+  const getOrCreateRunState = (runKey: string): RunStateEntry => {
     const existing = runStates.get(runKey);
-    if (existing !== undefined) {
-      if (existing.compactionEpoch !== epoch) {
-        existing.files.clear();
-        existing.lessonReads.clear();
-        existing.compactionEpoch = epoch;
-      }
-      return existing;
-    }
+    if (existing !== undefined) return existing;
     const created: RunStateEntry = {
-      compactionEpoch: epoch,
-      files: new Map<string, RunFileReadState>(),
-      lessonReads: new Map(),
+      ...createReadCaches(),
       inspectorCalls: 0,
       inspectorLines: 0,
       delegatedRoleResolved: false,
@@ -515,78 +592,113 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
     };
   };
 
-  const clearRunDedupForThread = (threadId: string): void => {
-    const prefix = `${threadId}::`;
-    for (const [key, entry] of runStates.entries()) {
-      if (key.startsWith(prefix)) {
-        entry.files.clear();
-        entry.lessonReads.clear();
-      }
+  const sessionBucketKey = (input: ReadCacheIdentity): string =>
+    input.sessionKey ?? (input.runKey !== undefined ? `run:${input.runKey}` : DEFAULT_SESSION_BUCKET);
+
+  const readCaches = (input: ReadCacheIdentity): ReadCaches | undefined =>
+    input.threadId !== undefined
+      ? threadLedgers.get(input.threadId)?.sessionCaches.get(sessionBucketKey(input))
+      : input.runKey === undefined
+        ? undefined
+        : runStates.get(input.runKey);
+
+  const writableReadCaches = (input: ReadCacheIdentity): ReadCaches | undefined => {
+    if (input.threadId === undefined) {
+      return input.runKey === undefined ? undefined : getOrCreateRunState(input.runKey);
     }
+    const { sessionCaches } = getOrCreateThreadLedger(input.threadId);
+    const key = sessionBucketKey(input);
+    const existing = sessionCaches.get(key);
+    if (existing !== undefined) return existing;
+    const created = createReadCaches();
+    sessionCaches.set(key, created);
+    return created;
+  };
+
+  const allReadCaches = function* () {
+    for (const ledger of threadLedgers.values()) yield* ledger.sessionCaches.values();
+    yield* runStates.values();
+  };
+
+  const noteRepeatedRead = (
+    runKey: string | undefined,
+    force: boolean | undefined,
+    action: string,
+  ): string => {
+    if (runKey === undefined) return "";
+    const runState = getOrCreateRunState(runKey);
+    runState.totalRepeatedReads += 1;
+    if (!force) runState.totalDeduplicatedReads += 1;
+    noteUnproductiveAction(runState, action);
+    return runState.consecutiveUnproductiveActions >= STALL_REPEAT_WARN_THRESHOLD
+      ? ` [stall_warning: ${runState.consecutiveUnproductiveActions} repeated reads/searches without progress]`
+      : "";
   };
 
   const checkLessonRead = (input: CheckLessonReadInput): CheckLessonReadResult => {
-    if (input.runKey === undefined) return { deduplicated: false };
-    const runState = runStates.get(input.runKey);
-    if (runState === undefined) return { deduplicated: false };
-
-    const epoch = currentCompactionEpoch(input.threadId);
-    if (runState.compactionEpoch !== epoch) {
-      runState.files.clear();
-      runState.lessonReads.clear();
-      runState.compactionEpoch = epoch;
-      return { deduplicated: false };
-    }
+    const lessonReads = readCaches(input)?.lessonReads;
+    if (lessonReads === undefined) return { deduplicated: false };
 
     const rootKey = normalizeProjectPathForComparison(input.canonicalRoot);
-    const records = runState.lessonReads.get(rootKey);
+    const records = lessonReads.get(rootKey);
     if (records === undefined) return { deduplicated: false };
     const current = records.filter((record) => record.signature === input.signature);
     if (current.length === 0) {
-      runState.lessonReads.delete(rootKey);
+      lessonReads.delete(rootKey);
       return { deduplicated: false };
     }
-    if (current.length !== records.length) runState.lessonReads.set(rootKey, current);
+    if (current.length !== records.length) lessonReads.set(rootKey, current);
 
     const paths = [...input.paths].sort();
     const prior = current.find(
       (record) =>
         sameLessonReadFilters(record, input, paths) &&
         ((record.limit === input.limit && record.maxBytes === input.maxBytes) ||
-          (!record.truncated && input.limit >= record.limit && input.maxBytes >= record.maxBytes)),
+          (record.preinjected !== true &&
+            !record.truncated &&
+            input.limit >= record.limit &&
+            input.maxBytes >= record.maxBytes)),
     );
     if (prior === undefined) return { deduplicated: false };
 
-    runState.totalRepeatedReads += 1;
-    if (input.force === true) {
-      noteUnproductiveAction(runState, `forced re-read of lessons for ${input.displayRoot}`);
-      return { deduplicated: false };
-    }
+    const warning = noteRepeatedRead(
+      input.runKey,
+      input.force,
+      input.force
+        ? `forced re-read of lessons for ${input.displayRoot}`
+        : `repeated ec_lesson_read for ${input.displayRoot}`,
+    );
+    if (input.force === true) return { deduplicated: false };
 
-    runState.totalDeduplicatedReads += 1;
-    noteUnproductiveAction(runState, `repeated ec_lesson_read for ${input.displayRoot}`);
     const count = prior.lessonCount;
-    const warning =
-      runState.consecutiveUnproductiveActions >= STALL_REPEAT_WARN_THRESHOLD
-        ? ` [stall_warning: ${runState.consecutiveUnproductiveActions} repeated reads/searches without progress]`
-        : "";
+    if (prior.preinjected && prior.truncated) {
+      return {
+        deduplicated: true,
+        priorLessonCount: count,
+        note: `The ${count} top-ranked lessons were included in startup context (truncated) for ${input.displayRoot}. Reuse those lessons, narrow with paths, domain, or ec_lesson_search, or pass force: true to read the full store under the usual limits.${warning}`,
+      };
+    }
+    const source = prior.preinjected
+      ? "included in startup context"
+      : input.runKey === undefined || prior.recordedRunKey === input.runKey
+        ? "read earlier in this run"
+        : "read earlier in this conversation";
     return {
       deduplicated: true,
       priorLessonCount: count,
-      note: `Lessons for ${input.displayRoot} were already read earlier in this run (${count} ${count === 1 ? "lesson" : "lessons"}, unchanged); reuse the prior result or pass force: true to re-read.${warning}`,
+      note: `Lessons for ${input.displayRoot} were already ${source} (${count} ${count === 1 ? "lesson" : "lessons"}, unchanged); reuse the prior result or pass force: true to re-read.${warning}`,
     };
   };
 
-  const recordLessonRead = (input: RecordLessonReadInput): void => {
-    const { runKey, threadId, canonicalRoot, ...record } = input;
-    if (runKey === undefined) return;
-    const epoch = currentCompactionEpoch(threadId);
-    const runState = getOrCreateRunState(runKey, epoch);
-    resetStallProgress(runState);
+  const recordLessonRead = (input: RecordLessonReadInput, preinjected?: true): void => {
+    const { runKey, threadId, sessionKey, canonicalRoot, ...record } = input;
+    const cache = writableReadCaches({ runKey, threadId, sessionKey });
+    if (cache === undefined) return;
+    if (runKey !== undefined) resetStallProgress(getOrCreateRunState(runKey));
 
     const rootKey = normalizeProjectPathForComparison(canonicalRoot);
     const paths = [...record.paths].sort();
-    const current = (runState.lessonReads.get(rootKey) ?? []).filter(
+    const current = (cache.lessonReads.get(rootKey) ?? []).filter(
       (prior) =>
         prior.signature === record.signature &&
         !(
@@ -595,88 +707,80 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
           prior.maxBytes === record.maxBytes
         ),
     );
-    current.push({ ...record, paths });
-    runState.lessonReads.set(rootKey, current.slice(-16));
+    current.push({
+      ...record,
+      paths,
+      recordedRunKey: runKey,
+      ...(preinjected === true ? { preinjected } : {}),
+    });
+    cache.lessonReads.set(rootKey, current.slice(-16));
+  };
+
+  const seedPreinjectedLessonRead = (input: SeedPreinjectedLessonReadInput): void => {
+    recordLessonRead(
+      {
+        ...input,
+        runKey: undefined,
+        paths: [],
+        status: "active",
+        includeRevised: true,
+        domain: undefined,
+        problemGroup: undefined,
+        model: undefined,
+        // Match the bare ec_lesson_read query, not explicit pagination.
+        limit: 60,
+        maxBytes: 32_768,
+      },
+      true,
+    );
   };
 
   const invalidateLessonReads = (canonicalRoot: string): void => {
     const rootKey = normalizeProjectPathForComparison(canonicalRoot);
-    for (const entry of runStates.values()) entry.lessonReads.delete(rootKey);
+    for (const entry of allReadCaches()) entry.lessonReads.delete(rootKey);
   };
 
   const checkReadSlice = (input: CheckReadSliceInput): CheckReadSliceResult => {
     if (input.startLine < 1 || input.endLine < input.startLine) {
       return { deduplicated: false };
     }
-    const threadId = input.threadId;
     const fileKey = normalizeFileKey(input.canonicalRoot, input.relPath);
-    const epoch = currentCompactionEpoch(threadId);
-
-    // Check and invalidate stale thread ledger signature if file changed.
-    if (threadId !== undefined) {
-      const ledger = threadLedgers.peek(threadId);
-      const ledgerFile = ledger?.files.peek(fileKey);
-      if (ledgerFile !== undefined && ledgerFile.fileSignature !== input.fileSignature) {
-        ledger?.files.delete(fileKey);
-      }
+    const cache = readCaches(input);
+    const ledger = input.threadId === undefined ? undefined : threadLedgers.peek(input.threadId);
+    const ledgerFile = ledger?.files.peek(fileKey);
+    if (ledgerFile !== undefined && ledgerFile.fileSignature !== input.fileSignature) {
+      ledger?.files.delete(fileKey);
     }
 
-    if (input.runKey === undefined) {
-      return { deduplicated: false };
-    }
-
-    const runState = runStates.get(input.runKey);
-    if (runState === undefined) {
-      return { deduplicated: false };
-    }
-    if (runState.compactionEpoch !== epoch) {
-      runState.files.clear();
-      runState.lessonReads.clear();
-      runState.compactionEpoch = epoch;
-      return { deduplicated: false };
-    }
-
-    const fileState = runState.files.get(fileKey);
-    if (fileState === undefined) {
-      return { deduplicated: false };
-    }
+    const fileState = cache?.readSlices.get(fileKey);
+    if (fileState === undefined) return { deduplicated: false };
     if (fileState.fileSignature !== input.fileSignature) {
-      runState.files.delete(fileKey);
+      cache?.readSlices.delete(fileKey);
       return { deduplicated: false };
     }
 
     const coveringInterval = fileState.intervals.find(
       (interval) => interval.startLine <= input.startLine && input.endLine <= interval.endLine,
     );
-    if (coveringInterval === undefined) {
-      return { deduplicated: false };
-    }
+    if (coveringInterval === undefined) return { deduplicated: false };
 
-    if (input.force === true) {
-      runState.totalRepeatedReads += 1;
-      noteUnproductiveAction(
-        runState,
-        `forced re-read of ${input.displayPath}:L${input.startLine}-L${input.endLine}`,
-      );
-      return { deduplicated: false };
-    }
-
-    runState.totalDeduplicatedReads += 1;
-    runState.totalRepeatedReads += 1;
-    noteUnproductiveAction(
-      runState,
-      `repeated read of ${input.displayPath}:L${input.startLine}-L${input.endLine}`,
+    const action = input.force ? "forced re-read" : "repeated read";
+    const warning = noteRepeatedRead(
+      input.runKey,
+      input.force,
+      `${action} of ${input.displayPath}:L${input.startLine}-L${input.endLine}`,
     );
-    const baseStub = `${input.displayPath}: already read earlier in this run at L${coveringInterval.startLine}-L${coveringInterval.endLine}; pass force: true to re-read`;
-    const stallWarning =
-      runState.consecutiveUnproductiveActions >= STALL_REPEAT_WARN_THRESHOLD
-        ? ` [stall_warning: ${runState.consecutiveUnproductiveActions} repeated reads/searches without progress]`
-        : "";
+    if (input.force === true) return { deduplicated: false };
+
+    const source =
+      input.runKey === undefined || coveringInterval.recordedRunKey === input.runKey
+        ? "earlier in this run"
+        : "earlier in this conversation";
     return {
       deduplicated: true,
       coveredStartLine: coveringInterval.startLine,
       coveredEndLine: coveringInterval.endLine,
-      stub: `${baseStub}${stallWarning}`,
+      stub: `${input.displayPath}: already read ${source} at L${coveringInterval.startLine}-L${coveringInterval.endLine}; pass force: true to re-read${warning}`,
     };
   };
 
@@ -686,29 +790,27 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
     }
     const threadId = input.threadId;
     const fileKey = normalizeFileKey(input.canonicalRoot, input.relPath);
-    const epoch = currentCompactionEpoch(threadId);
 
-    if (input.runKey !== undefined) {
-      const runState = getOrCreateRunState(input.runKey, epoch);
-      const existingFile = runState.files.get(fileKey);
-      if (existingFile === undefined || existingFile.fileSignature !== input.fileSignature) {
-        resetStallProgress(runState);
-        runState.files.set(fileKey, {
-          fileSignature: input.fileSignature,
-          intervals: [{ startLine: input.startLine, endLine: input.endLine }],
-        });
-      } else {
-        const alreadyCovered = existingFile.intervals.some(
-          (interval) => interval.startLine <= input.startLine && input.endLine <= interval.endLine,
-        );
-        if (!alreadyCovered) {
-          resetStallProgress(runState);
-        }
-        existingFile.intervals = coalesceIntervals(existingFile.intervals, {
+    const cache = writableReadCaches(input);
+    if (cache !== undefined) {
+      const existing = cache.readSlices.get(fileKey);
+      const intervals = existing?.fileSignature === input.fileSignature ? existing.intervals : [];
+      if (
+        input.runKey !== undefined &&
+        !intervals.some(
+          (range) => range.startLine <= input.startLine && input.endLine <= range.endLine,
+        )
+      ) {
+        resetStallProgress(getOrCreateRunState(input.runKey));
+      }
+      cache.readSlices.set(fileKey, {
+        fileSignature: input.fileSignature,
+        intervals: coalesceIntervals(intervals, {
           startLine: input.startLine,
           endLine: input.endLine,
-        });
-      }
+          recordedRunKey: input.runKey,
+        }),
+      });
     }
 
     if (threadId !== undefined) {
@@ -753,6 +855,67 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
       }
     }
   };
+  const scratchpadKeyPrefix = (teamThreadId: string): string => `${JSON.stringify(teamThreadId)}:`;
+
+  const checkScratchpadRead = (input: CheckScratchpadReadInput): CachedReadResult => {
+    if (input.force === true) return { deduplicated: false };
+    const key = scratchpadKeyPrefix(input.teamThreadId) + input.filterSignature;
+    const prior = readCaches(input)?.scratchpadReads.get(key);
+    if (prior?.revision !== input.revision) return { deduplicated: false };
+    return {
+      deduplicated: true,
+      stub: "Scratchpad result is unchanged. Reuse the prior result or pass force: true to re-read.",
+    };
+  };
+
+  const recordScratchpadRead = (input: RecordScratchpadReadInput): void => {
+    const { teamThreadId, filterSignature, revision, byteLength, exists } = input;
+    const key = scratchpadKeyPrefix(teamThreadId) + filterSignature;
+    writableReadCaches(input)?.scratchpadReads.set(key, { revision, byteLength, exists });
+  };
+
+  const invalidateScratchpadReads = (teamThreadId: ThreadId | string): void => {
+    const prefix = scratchpadKeyPrefix(teamThreadId);
+    for (const cache of allReadCaches()) {
+      for (const [key] of cache.scratchpadReads.entries()) {
+        if (key.startsWith(prefix)) cache.scratchpadReads.delete(key);
+      }
+    }
+  };
+
+  const diffReadKey = (input: CheckDiffReadInput): string =>
+    JSON.stringify([normalizeProjectPathForComparison(input.canonicalRoot), input.scopeKey]);
+
+  const checkDiffRead = (input: CheckDiffReadInput): CachedReadResult => {
+    if (input.force === true) return { deduplicated: false };
+    const prior = readCaches(input)?.diffReads.get(diffReadKey(input));
+    if (prior?.treeFingerprint !== input.treeFingerprint) return { deduplicated: false };
+    return {
+      deduplicated: true,
+      stub: "Diff is unchanged. Reuse the prior result or pass force: true to re-read.",
+    };
+  };
+
+  const recordDiffRead = (input: RecordDiffReadInput): void => {
+    const { treeFingerprint, totalLines, lineCount, byteLength } = input;
+    writableReadCaches(input)?.diffReads.set(diffReadKey(input), {
+      treeFingerprint,
+      totalLines,
+      lineCount,
+      byteLength,
+    });
+  };
+
+  const clearRunDedupForThread = (threadId: ThreadId | string): void => {
+    const prefix = `${threadId}::`;
+    for (const [key, entry] of runStates.entries()) {
+      if (!key.startsWith(prefix)) continue;
+      entry.readSlices.clear();
+      entry.lessonReads.clear();
+      entry.scratchpadReads.clear();
+      entry.diffReads.clear();
+    }
+  };
 
   const consumeCompactionLedger = (
     threadId: ThreadId | string,
@@ -764,7 +927,7 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
       return undefined;
     }
     ledger.lastConsumedCompactionMarkerKey = compactionMarkerKey;
-    ledger.compactionEpoch += 1;
+    ledger.sessionCaches.clear();
     clearRunDedupForThread(threadId);
     return renderCompactionLedger(ledger.files);
   };
@@ -774,7 +937,7 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
     if (ledger !== undefined) {
       ledger.files.clear();
       ledger.lastConsumedCompactionMarkerKey = undefined;
-      ledger.compactionEpoch += 1;
+      ledger.sessionCaches.clear();
     }
     clearRunDedupForThread(threadId);
   };
@@ -794,18 +957,29 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
     if (boundaryOrdinal > ledger.lastContextBoundaryOrdinal) {
       ledger.files.clear();
       ledger.lastConsumedCompactionMarkerKey = undefined;
-      ledger.compactionEpoch += 1;
+      ledger.sessionCaches.clear();
       ledger.lastContextBoundaryOrdinal = boundaryOrdinal;
       clearRunDedupForThread(threadId);
     }
   };
 
+  const hasCachedReads = (cache: ReadCaches): boolean =>
+    cache.readSlices.size > 0 ||
+    cache.lessonReads.size > 0 ||
+    cache.scratchpadReads.size > 0 ||
+    cache.diffReads.size > 0;
+
   const hasThreadState = (threadId: ThreadId | string): boolean => {
     const ledger = threadLedgers.peek(threadId);
-    if (ledger !== undefined && ledger.files.size > 0) return true;
+    if (ledger !== undefined) {
+      if (ledger.files.size > 0) return true;
+      for (const cache of ledger.sessionCaches.values()) {
+        if (hasCachedReads(cache)) return true;
+      }
+    }
     const prefix = `${threadId}::`;
     for (const [key, entry] of runStates.entries()) {
-      if (key.startsWith(prefix) && entry.lessonReads.size > 0) return true;
+      if (key.startsWith(prefix) && hasCachedReads(entry)) return true;
     }
     return false;
   };
@@ -836,7 +1010,7 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
       return { calls: 0, lines: 0, softWarning: undefined };
     }
     const existing = runStates.get(runKey);
-    const runState = existing ?? getOrCreateRunState(runKey, 0);
+    const runState = existing ?? getOrCreateRunState(runKey);
     runState.inspectorCalls += 1;
     const addedLines = Number.isFinite(returnedLines) ? Math.max(0, Math.trunc(returnedLines)) : 0;
     runState.inspectorLines += addedLines;
@@ -859,7 +1033,7 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
 
   const setCachedDelegatedRole = (runKey: string, role: DelegatedLineageRole | undefined): void => {
     const existing = runStates.get(runKey);
-    const runState = existing ?? getOrCreateRunState(runKey, 0);
+    const runState = existing ?? getOrCreateRunState(runKey);
     runState.delegatedRoleResolved = true;
     runState.delegatedRole = role;
   };
@@ -868,8 +1042,7 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
     if (input.runKey === undefined) {
       return formatRunStallStatus(undefined);
     }
-    const epoch = currentCompactionEpoch(input.threadId);
-    const runState = getOrCreateRunState(input.runKey, epoch);
+    const runState = getOrCreateRunState(input.runKey);
     const signature = [
       normalizeProjectPathForComparison(input.canonicalRoot),
       input.query.trim(),
@@ -905,6 +1078,12 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
     checkLessonRead,
     recordLessonRead,
     invalidateLessonReads,
+    seedPreinjectedLessonRead,
+    checkScratchpadRead,
+    recordScratchpadRead,
+    invalidateScratchpadReads,
+    checkDiffRead,
+    recordDiffRead,
     recordSearchAction,
     recordRunProgress,
     getRunStallStatus,
@@ -1025,7 +1204,9 @@ export const resolveWorkspaceRunState = Effect.fn("WorkspaceRunState.resolve")(
   },
 );
 
-function selectActiveOrLatestRunId(runs: ReadonlyArray<OrchestrationV2Run>): RunId | undefined {
+function selectActiveOrLatestRun(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+): OrchestrationV2Run | undefined {
   let latestActive: OrchestrationV2Run | undefined;
   let latestAny: OrchestrationV2Run | undefined;
   for (const candidate of runs) {
@@ -1039,7 +1220,7 @@ function selectActiveOrLatestRunId(runs: ReadonlyArray<OrchestrationV2Run>): Run
       latestActive = candidate;
     }
   }
-  return latestActive?.id ?? latestAny?.id;
+  return latestActive ?? latestAny;
 }
 
 export const resolveWorkspaceCallerIdentity = Effect.fn("WorkspaceRunState.resolveCallerIdentity")(
@@ -1069,7 +1250,7 @@ export const resolveWorkspaceCallerIdentity = Effect.fn("WorkspaceRunState.resol
       ThreadManagementService.ThreadManagementService,
     );
 
-    let runId: RunId | undefined;
+    let selectedRun: OrchestrationV2Run | undefined;
     let callerThreadRecord: Parameters<typeof resolveCallerDelegatedRole>[2] | undefined;
 
     if (Option.isSome(threadsOption)) {
@@ -1081,11 +1262,22 @@ export const resolveWorkspaceCallerIdentity = Effect.fn("WorkspaceRunState.resol
         }),
       ).pipe(Effect.catchCause(() => Effect.undefined));
       if (records !== undefined) {
-        runId = selectActiveOrLatestRunId(records.runs);
+        selectedRun = selectActiveOrLatestRun(records.runs);
         callerThreadRecord = records.thread;
       }
     }
 
+    const runId = selectedRun?.id;
+    const providerThreadId = selectedRun?.providerThreadId;
+    const sessionKey = providerThreadId
+      ? `provider-thread:${providerThreadId}`
+      : selectedRun?.freshContext === true
+        ? `run:${selectedRun.id}`
+        : providerSessionId
+          ? `provider-session:${providerSessionId}`
+          : runId !== undefined
+            ? `run:${runId}`
+            : undefined;
     const runKey =
       runId !== undefined
         ? `${threadId}::run:${runId}`
@@ -1098,6 +1290,7 @@ export const resolveWorkspaceCallerIdentity = Effect.fn("WorkspaceRunState.resol
         threadId,
         runId,
         runKey,
+        sessionKey,
         delegatedRole: cachedRole.role,
       };
     }
@@ -1121,6 +1314,7 @@ export const resolveWorkspaceCallerIdentity = Effect.fn("WorkspaceRunState.resol
       threadId,
       runId,
       runKey,
+      sessionKey,
       delegatedRole,
     };
   },
