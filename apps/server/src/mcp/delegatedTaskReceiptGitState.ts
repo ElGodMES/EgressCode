@@ -7,7 +7,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect Path does not expose synchronous Windows and POSIX implementations for pure Git path validation.
 import * as NodePath from "node:path";
-import { formatPatch, structuredPatch } from "diff";
+import { applyPatch, formatPatch, structuredPatch } from "diff";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { parse as parseYaml } from "yaml";
@@ -51,6 +51,8 @@ export const DelegatedTaskGitBaseline = Schema.Struct({
       fingerprint: sha256Hex,
       contentDigest: Schema.optionalKey(Schema.NullOr(sha256Hex)),
       preimage: Schema.optionalKey(Schema.NullOr(Schema.String)),
+      preimagePatch: Schema.optionalKey(Schema.String),
+      preimageDigest: Schema.optionalKey(sha256Hex),
       indexEntry: Schema.optionalKey(
         Schema.NullOr(Schema.String.check(Schema.isPattern(indexEntryPattern))),
       ),
@@ -62,6 +64,7 @@ export type DelegatedTaskGitBaseline = typeof DelegatedTaskGitBaseline.Type;
 
 type Execute = GitVcsDriver.GitVcsDriver["Service"]["execute"];
 const MAX_PREIMAGE_BYTES = 256 * 1024;
+const MAX_TRACKED_TEXT_DIFF_BYTES = 4 * 1024 * 1024;
 // Receipts use their own JSON store, separate from the Markdown scratchpad cap.
 const MAX_SAVED_PATCH_BYTES = 2 * 1024 * 1024;
 const MAX_INDEX_METADATA_BYTES = 16 * 1024 * 1024;
@@ -778,6 +781,7 @@ async function fileState(
   trackedMode: RegularMode | "120000" | undefined,
   allowDirectoryAsDeleted: boolean,
   verifyHardLinks?: HardLinkVerifier,
+  maxTextBytes = MAX_PREIMAGE_BYTES,
 ) {
   const absolute = confinedReceiptPath(root, file);
   const relative = NodePath.relative(root, absolute);
@@ -827,7 +831,8 @@ async function fileState(
   const digest = NodeCrypto.createHash("sha256");
   const blobDigest = gitBlobHash(blobHash, info.size);
   let binary = false;
-  let chunks: Buffer[] | undefined = info.size <= BigInt(MAX_PREIMAGE_BYTES) ? [] : undefined;
+  let chunks: Buffer[] | undefined = info.size <= BigInt(maxTextBytes) ? [] : undefined;
+  let readBytes = 0;
   await readVerifiedReceiptFile(
     file,
     absolute,
@@ -836,7 +841,8 @@ async function fileState(
     (bytes, length) => {
       digest.update(bytes);
       blobDigest.update(bytes);
-      if (length > MAX_PREIMAGE_BYTES) chunks = undefined;
+      readBytes = length;
+      if (length > maxTextBytes) chunks = undefined;
       chunks?.push(Buffer.from(bytes));
       binary ||= bytes.includes(0);
     },
@@ -846,13 +852,22 @@ async function fileState(
   const executableBits =
     trackedMode === undefined ? (info.mode & 0o111n).toString(8) : mode === "100755" ? "100" : "0";
   const contentDigest = digest.digest("hex");
+  let text: string | null | undefined;
+  if (chunks === undefined) {
+    text = undefined;
+  } else if (binary) {
+    text = readBytes <= MAX_PREIMAGE_BYTES ? null : undefined;
+  } else {
+    const decoded = receiptText(Buffer.concat(chunks));
+    text = decoded === null && readBytes > MAX_PREIMAGE_BYTES ? undefined : decoded;
+  }
   return {
     state:
       mode === "120000" ? `symlink:${contentDigest}` : `file:${executableBits}:${contentDigest}`,
     contentDigest,
     mode,
     oid: blobDigest.digest("hex"),
-    text: chunks === undefined ? undefined : binary ? null : receiptText(Buffer.concat(chunks)),
+    text,
   };
 }
 
@@ -874,6 +889,7 @@ const readFileState = Effect.fn("DelegatedTaskReceiptGitState.readFileState")(
     trackedMode: RegularMode | "120000" | undefined,
     allowDirectoryAsDeleted: boolean,
     verifyHardLinks?: HardLinkVerifier,
+    maxTextBytes = MAX_PREIMAGE_BYTES,
   ) =>
     Effect.tryPromise({
       try: () =>
@@ -885,6 +901,7 @@ const readFileState = Effect.fn("DelegatedTaskReceiptGitState.readFileState")(
           trackedMode,
           allowDirectoryAsDeleted,
           verifyHardLinks,
+          maxTextBytes,
         ),
       catch: (cause) =>
         isGitReceiptError(cause)
@@ -2085,6 +2102,7 @@ export const captureDelegatedTaskGitBaseline = Effect.fn(
       discovery,
       undefined,
       verifyHardLinks,
+      !discovery.filtered.has(file),
     );
     if (
       !discovery.filtered.has(file) &&
@@ -2093,13 +2111,59 @@ export const captureDelegatedTaskGitBaseline = Effect.fn(
       state.mode === original.mode
     ) {
       if (state.oid === original.oid) continue;
-      const { before, after } = yield* readHeadComparison(execute, root, file, original, state);
+      const allowLargeHeadDiff =
+        typeof state.text === "string" &&
+        original.oid !== undefined &&
+        isRegularMode(original.mode) &&
+        isRegularMode(state.mode);
+      const { before, after } = yield* readHeadComparison(
+        execute,
+        root,
+        file,
+        original,
+        state,
+        allowLargeHeadDiff ? MAX_TRACKED_TEXT_DIFF_BYTES : MAX_PREIMAGE_BYTES,
+      );
       if (typeof before === "string" && before === after) continue;
     }
     const text = state.text;
     const bytes = typeof text === "string" ? Buffer.byteLength(text) : 0;
     const preimage = bytes <= remaining ? text : undefined;
     if (preimage !== undefined) remaining -= bytes;
+    let preimagePatch: string | undefined;
+    let preimageDigest: string | undefined;
+    if (
+      preimage === undefined &&
+      typeof text === "string" &&
+      !discovery.filtered.has(file) &&
+      original.oid !== undefined &&
+      isRegularMode(original.mode) &&
+      isRegularMode(state.mode) &&
+      remaining > 0
+    ) {
+      const headText = yield* readHeadText(execute, root, original, MAX_TRACKED_TEXT_DIFF_BYTES);
+      if (typeof headText === "string") {
+        const cleanedLaunch = yield* cleanReceiptEol(execute, root, file, headText, text);
+        const launchDiff = patchForPreimage(file, headText, cleanedLaunch, {
+          before: original.mode,
+          after: original.mode,
+        });
+        const reconstructed =
+          launchDiff === undefined
+            ? undefined
+            : launchDiff.patch === ""
+              ? headText
+              : applyPatch(headText, launchDiff.patch);
+        if (launchDiff !== undefined && reconstructed === cleanedLaunch) {
+          const patchBytes = Buffer.byteLength(launchDiff.patch);
+          if (patchBytes <= remaining) {
+            remaining -= patchBytes;
+            preimagePatch = launchDiff.patch;
+            preimageDigest = hash(Buffer.from(cleanedLaunch));
+          }
+        }
+      }
+    }
     entries.push({
       path: file,
       fingerprint,
@@ -2107,6 +2171,9 @@ export const captureDelegatedTaskGitBaseline = Effect.fn(
       mode: state.mode ?? null,
       indexEntry: indexEntry ?? null,
       ...(preimage !== undefined ? { preimage } : {}),
+      ...(preimagePatch !== undefined && preimageDigest !== undefined
+        ? { preimagePatch, preimageDigest }
+        : {}),
     });
   }
   const ignoredState = captureFiltered
@@ -2163,22 +2230,24 @@ const readHeadText = Effect.fn("DelegatedTaskReceiptGitState.readHeadText")(func
   execute: Execute,
   root: string,
   { mode, oid }: HeadEntry,
+  maxTextBytes = MAX_PREIMAGE_BYTES,
 ) {
   if (oid === undefined) return "";
   if (!isRegularMode(mode) && mode !== "120000") return null;
+  const effectiveMax = isRegularMode(mode) ? maxTextBytes : MAX_PREIMAGE_BYTES;
   const size = Number((yield* readGit(execute, root, ["cat-file", "-s", oid])).trim());
   if (!Number.isSafeInteger(size) || size < 0) {
     return yield* new GitReceiptError({ message: "Git returned an invalid receipt blob size." });
   }
-  if (size > MAX_PREIMAGE_BYTES) return undefined;
-  const text = yield* readGit(execute, root, ["cat-file", "blob", oid], MAX_PREIMAGE_BYTES + 1);
+  if (size > effectiveMax) return undefined;
+  const text = yield* readGit(execute, root, ["cat-file", "blob", oid], effectiveMax + 1);
   const bytes = Buffer.from(text);
-  return bytes.includes(0) ||
+  const isBinary =
+    bytes.includes(0) ||
     gitBlobHash(oid.length === 40 ? "sha1" : "sha256", size)
       .update(bytes)
-      .digest("hex") !== oid
-    ? null
-    : text;
+      .digest("hex") !== oid;
+  return isBinary ? (size <= MAX_PREIMAGE_BYTES ? null : undefined) : text;
 });
 
 type HeadEntry = Effect.Success<ReturnType<typeof readHeadEntry>>;
@@ -2202,6 +2271,7 @@ const inspectReceiptFile = Effect.fn("DelegatedTaskReceiptGitState.inspectReceip
   discovery: Discovery,
   launch?: Pick<DelegatedTaskGitBaseline["entries"][number], "mode">,
   verifyHardLinks?: HardLinkVerifier,
+  allowLargeTrackedText = false,
 ) {
   const indexEntry = discovery.index.get(file);
   const isUntracked = discovery.untracked.has(file);
@@ -2223,6 +2293,14 @@ const inspectReceiptFile = Effect.fn("DelegatedTaskReceiptGitState.inspectReceip
           : "100644";
   const allowDirectoryAsDeleted =
     original.mode !== "160000" && indexMode !== "160000" && !isUntracked;
+  const maxTextBytes =
+    allowLargeTrackedText &&
+    !isUntracked &&
+    original.oid !== undefined &&
+    isRegularMode(original.mode) &&
+    trackedMode !== "120000"
+      ? MAX_TRACKED_TEXT_DIFF_BYTES
+      : MAX_PREIMAGE_BYTES;
   const state = yield* readFileState(
     root,
     rootIdentity,
@@ -2231,6 +2309,7 @@ const inspectReceiptFile = Effect.fn("DelegatedTaskReceiptGitState.inspectReceip
     trackedMode,
     allowDirectoryAsDeleted,
     verifyHardLinks,
+    maxTextBytes,
   );
   return {
     original,
@@ -2319,6 +2398,7 @@ const readHeadComparison = Effect.fn("DelegatedTaskReceiptGitState.readHeadCompa
   file: string,
   original: HeadEntry,
   state: ReceiptFileState,
+  maxTextBytes = MAX_PREIMAGE_BYTES,
 ) {
   if (
     original.oid === state.oid &&
@@ -2327,7 +2407,7 @@ const readHeadComparison = Effect.fn("DelegatedTaskReceiptGitState.readHeadCompa
   ) {
     return { before: "", after: "" };
   }
-  const before = yield* readHeadText(execute, root, original);
+  const before = yield* readHeadText(execute, root, original, maxTextBytes);
   const after =
     isRegularMode(original.mode) &&
     isRegularMode(state.mode) &&
@@ -2381,7 +2461,14 @@ const readStagedReceiptChange = Effect.fn("DelegatedTaskReceiptGitState.readStag
     }
     const snapshotLimitMessage =
       "The delegated worktree receipt cannot diff staged content within its snapshot limits.";
-    const before = yield* readHeadText(execute, root, previous);
+    const stagedMaxTextBytes =
+      previous.oid !== undefined &&
+      isRegularMode(previous.mode) &&
+      staged.oid !== undefined &&
+      isRegularMode(staged.mode)
+        ? MAX_TRACKED_TEXT_DIFF_BYTES
+        : MAX_PREIMAGE_BYTES;
+    const before = yield* readHeadText(execute, root, previous, stagedMaxTextBytes);
     if (staged.oid === undefined) {
       if (workingUnchanged && (!requireWorkingMatchesStaged || working.mode === undefined)) {
         if (before === undefined) {
@@ -2407,7 +2494,7 @@ const readStagedReceiptChange = Effect.fn("DelegatedTaskReceiptGitState.readStag
           : launch.text;
       return patchForPreimage(file, deletedBefore, "", { before: launch.mode, after: undefined });
     }
-    const after = yield* readHeadText(execute, root, staged);
+    const after = yield* readHeadText(execute, root, staged, stagedMaxTextBytes);
     if (after === undefined) {
       return yield* new GitReceiptError({ message: snapshotLimitMessage });
     }
@@ -2727,6 +2814,7 @@ export const compareDelegatedTaskGitBaseline = Effect.fn(
       discovery,
       launch,
       verifyHardLinks,
+      launch === undefined || launch.preimagePatch !== undefined,
     );
     if (launch?.fingerprint === fingerprint) continue;
     if (
@@ -2768,10 +2856,56 @@ export const compareDelegatedTaskGitBaseline = Effect.fn(
         message: "The delegated worktree receipt has no launch snapshot for a filtered file.",
       });
     }
-    const { before, after } =
-      launch === undefined
-        ? yield* readHeadComparison(execute, actual.root, file, original, state)
-        : { before: launch.preimage, after: state.text };
+    let before: string | null | undefined;
+    let after: string | null | undefined;
+    let reconstructedFromPatch = false;
+    if (launch === undefined) {
+      const allowLargeHeadDiff =
+        typeof state.text === "string" &&
+        original.oid !== undefined &&
+        isRegularMode(original.mode) &&
+        isRegularMode(state.mode);
+      ({ before, after } = yield* readHeadComparison(
+        execute,
+        actual.root,
+        file,
+        original,
+        state,
+        allowLargeHeadDiff ? MAX_TRACKED_TEXT_DIFF_BYTES : MAX_PREIMAGE_BYTES,
+      ));
+    } else if (
+      launch.preimage === undefined &&
+      launch.preimagePatch !== undefined &&
+      launch.preimageDigest !== undefined &&
+      original.oid !== undefined &&
+      isRegularMode(original.mode) &&
+      isRegularMode(state.mode) &&
+      typeof state.text === "string"
+    ) {
+      const headText = yield* readHeadText(
+        execute,
+        actual.root,
+        original,
+        MAX_TRACKED_TEXT_DIFF_BYTES,
+      );
+      if (typeof headText === "string") {
+        const reconstructed =
+          launch.preimagePatch === "" ? headText : applyPatch(headText, launch.preimagePatch);
+        if (
+          typeof reconstructed === "string" &&
+          hash(Buffer.from(reconstructed)) === launch.preimageDigest
+        ) {
+          before = reconstructed;
+          after = isRegularMode(state.mode)
+            ? yield* cleanReceiptEol(execute, actual.root, file, headText, state.text)
+            : state.text;
+          reconstructedFromPatch = true;
+        }
+      }
+    } else {
+      before = launch.preimage;
+      after = state.text;
+    }
     if (compareToCleanHead && typeof before === "string" && before === after) continue;
     const modes =
       launch === undefined
@@ -2785,6 +2919,7 @@ export const compareDelegatedTaskGitBaseline = Effect.fn(
     const sameContentAsLaunch =
       launchPresent === workingPresent &&
       (!launchPresent ||
+        (reconstructedFromPatch && typeof before === "string" && before === after) ||
         (launch?.contentDigest != null
           ? launch.contentDigest === state.contentDigest
           : (launch === undefined && original.oid !== undefined && original.oid === state.oid) ||
