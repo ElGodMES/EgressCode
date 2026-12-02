@@ -1,0 +1,351 @@
+import { ThreadId, TurnItemId } from "@egresscode/contracts";
+import * as DateTime from "effect/DateTime";
+import { describe, expect, it } from "vite-plus/test";
+
+import {
+  classifyToolArgValue,
+  isEcDiffToolCall,
+  isEcDiffWorkEntry,
+  parseToolDiffOutput,
+  tokenizeDiffCodeLine,
+} from "./toolDiff.ts";
+
+describe("diff tool identity", () => {
+  it.each([
+    "ec_diff",
+    "eccode.ec_diff",
+    "eccode-direct.ec_diff",
+    "mcp__eccode__ec_diff",
+    "mcp_eccode_ec_diff",
+  ])("recognizes %s", (toolName) => {
+    expect(isEcDiffToolCall({ toolName })).toBe(true);
+  });
+
+  it("resolves generic names and wrapped tools without matching other servers", () => {
+    const args = { ServerName: "eccode-direct", ToolName: "ec_diff", Arguments: "{}" };
+    expect(isEcDiffToolCall({ toolName: "call_mcp_tool", args })).toBe(true);
+    expect(isEcDiffToolCall({ toolName: "Running tool", title: "eccode.ec_diff" })).toBe(true);
+    expect(isEcDiffToolCall({ toolName: "Tool call", title: "Diffed the workspace" })).toBe(true);
+    expect(isEcDiffToolCall({ toolName: "mcp__github__ec_diff", title: "ec_diff" })).toBe(false);
+    expect(
+      isEcDiffToolCall({ toolName: "call_mcp_tool", args: { ...args, ServerName: "github" } }),
+    ).toBe(false);
+    expect(isEcDiffToolCall({ toolName: "ec_ws_read", title: "ec_diff" })).toBe(false);
+  });
+
+  it("recognizes a diff wrapped in a dynamic tool payload", () => {
+    const now = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
+    expect(
+      isEcDiffWorkEntry({
+        label: "Tool",
+        structuredPayload: {
+          id: TurnItemId.make("diff"),
+          threadId: ThreadId.make("thread"),
+          runId: null,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 0,
+          type: "dynamic_tool",
+          toolName: "call_mcp_tool",
+          title: "call_mcp_tool",
+          status: "completed",
+          input: { ServerName: "eccode-direct", ToolName: "ec_diff" },
+          output: null,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+        },
+      }),
+    ).toBe(true);
+  });
+
+  it("finds entries by tool data, label, title, or serialized MCP wrapper", () => {
+    expect(isEcDiffWorkEntry({ label: "Diffed the workspace" })).toBe(true);
+    expect(isEcDiffWorkEntry({ label: "Tool", toolTitle: "eccode-direct.ec_diff" })).toBe(true);
+    expect(
+      isEcDiffWorkEntry({ label: "Tool", toolData: { server: "eccode", tool: "ec_diff" } }),
+    ).toBe(true);
+    expect(
+      isEcDiffWorkEntry({
+        label: "Tool",
+        toolTitle: "call_mcp_tool",
+        detail: '{"ServerName":"eccode","ToolName":"ec_diff"}',
+      }),
+    ).toBe(true);
+    expect(
+      isEcDiffWorkEntry({
+        label: "Diffed the workspace",
+        toolData: { server: "github", tool: "ec_diff" },
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("classifyToolArgValue", () => {
+  it.each([
+    ["paths", '["src/a.ts", "src/b.ts"]', { kind: "path-list", items: ["src/a.ts", "src/b.ts"] }],
+    ["files", '["a"]', { kind: "path-list", items: ["a"] }],
+    ["paths", '["a",""]', { kind: "json-block" }],
+    ["paths", "[]", { kind: "json-block" }],
+    ["other", '  {"k": 2}', { kind: "json-block" }],
+    ["other", "{oops", { kind: "text" }],
+    ["offset", "0", { kind: "number" }],
+    ["other", "200", { kind: "number" }],
+    ["other", "-2.5", { kind: "number" }],
+    ["cursor", "12:34", { kind: "number" }],
+    ["other", "12:34", { kind: "text" }],
+    ["staged", "true", { kind: "boolean" }],
+    ["staged", "false", { kind: "boolean" }],
+    ["baseRef", "null", { kind: "null" }],
+    ["path", '""', { kind: "null" }],
+    ["baseSha", "68f3b7ddedc608a4d15c7bae13a3051c1aa81950", { kind: "sha" }],
+    ["commit", "1234567", { kind: "sha" }],
+    ["other", "1234567", { kind: "number" }],
+    ["other", "abc1234", { kind: "sha" }],
+    ["baseRef", "HEAD~1", { kind: "ref" }],
+    ["receiptId", "receipt-1", { kind: "ref" }],
+    ["oldPath", "src/a.ts", { kind: "path" }],
+    ["other", "/src/a.ts", { kind: "path" }],
+    ["other", "C:\\src\\a.ts", { kind: "path" }],
+    ["other", "\\\\host\\share", { kind: "path" }],
+  ] as const)("classifies %s = %s", (key, value, expected) => {
+    expect(classifyToolArgValue(key, value)).toEqual(
+      expected.kind === "path-list" ? expected : { ...expected, text: value },
+    );
+  });
+});
+
+describe("parseToolDiffOutput", () => {
+  it("keeps a paginated patch in hunk mode and preserves indentation", () => {
+    const text = [
+      "diff L31-36/70 (base=HEAD~1, receipt=abc, offset=30, truncated, output_truncated, line_truncated, invalid_utf8, next_cursor=36)",
+      "-    old",
+      "+    new",
+      "     context",
+      "+++count",
+      "---flag",
+      "\\ No newline at end of file",
+    ].join("\r\n");
+    const parsed = parseToolDiffOutput(text);
+    expect(parsed?.header).toEqual({
+      kind: "ec-diff",
+      rangeLabel: "L31-36/70",
+      emptyLabel: null,
+      flags: [
+        { key: "base", value: "HEAD~1", kind: "ref" },
+        { key: "receipt", value: "abc", kind: "ref" },
+        { key: "offset", value: "30", kind: "number" },
+        ...["truncated", "output_truncated", "line_truncated", "invalid_utf8"].map((value) => ({
+          key: null,
+          value,
+          kind: "warning",
+        })),
+        { key: "next_cursor", value: "36", kind: "number" },
+      ],
+    });
+    expect(parsed?.lines).toMatchObject([
+      { kind: "deletion", marker: "-", content: "    old" },
+      { kind: "addition", marker: "+", content: "    new" },
+      { kind: "context", marker: " ", content: "    context" },
+      { kind: "addition", content: "++count" },
+      { kind: "deletion", content: "--flag" },
+      { kind: "meta-note", text: "\\ No newline at end of file" },
+    ]);
+    expect(parsed?.lines[0]?.id).toBe(text.indexOf("-    old") + ":deletion");
+    expect(parseToolDiffOutput(text)).toEqual(parsed);
+  });
+
+  it("handles file boundaries, hunk ranges, and truncation notes", () => {
+    const parsed = parseToolDiffOutput(
+      [
+        "diff L1-10/10 (working)",
+        "diff --git a/a b/a",
+        "index 1234567..abcdef0 100644",
+        "--- a/a",
+        "+++ b/a",
+        "@@ -1 +1 @@ function f()",
+        "-before",
+        "+after",
+        "--- a/b",
+        "+++ b/b",
+        "@@@ -1 -1 +1 @@@",
+        "[truncated]",
+        "[... delegated receipt patch truncated ...]",
+      ].join("\n"),
+    );
+    expect(parsed?.lines).toMatchObject([
+      { kind: "file-header" },
+      { kind: "file-meta" },
+      { kind: "file-meta" },
+      { kind: "file-meta" },
+      { kind: "hunk-header", range: "@@ -1 +1 @@", context: "function f()" },
+      { kind: "deletion" },
+      { kind: "addition" },
+      { kind: "file-meta" },
+      { kind: "file-meta" },
+      { kind: "hunk-header", range: "@@@ -1 -1 +1 @@@", context: "" },
+      { kind: "meta-note" },
+      { kind: "meta-note" },
+    ]);
+  });
+
+  it.each(["0 diff lines", "0/42 diff lines"])("keeps %s as an empty header", (emptyLabel) => {
+    expect(parseToolDiffOutput(emptyLabel + " (not a git repository)")).toEqual({
+      header: {
+        kind: "ec-diff",
+        rangeLabel: null,
+        emptyLabel,
+        flags: [{ key: null, value: "not a git repository", kind: "muted" }],
+      },
+      lines: [],
+    });
+  });
+
+  it("parses normal, short and binary stat rows and the summary", () => {
+    const parsed = parseToolDiffOutput(
+      [
+        "diff L1-4/4 (staged, stat)",
+        " src/a.ts | 10 +++---",
+        " src/b.ts | +4 -2",
+        " img.png | Bin 0 -> 120 bytes",
+        " 3 files changed, 4 insertions(+), 2 deletions(-)",
+      ].join("\n"),
+    );
+    expect(parsed?.lines).toMatchObject([
+      { kind: "stat-file", path: "src/a.ts", count: 10, plusPart: "+++", minusPart: "---" },
+      { kind: "stat-file", path: "src/b.ts", plusPart: "+4", minusPart: "-2" },
+      { kind: "stat-file", path: "img.png", detail: "Bin 0 -> 120 bytes" },
+      {
+        kind: "stat-summary",
+        filesText: "3 files changed",
+        insertionsText: "4 insertions(+)",
+        deletionsText: "2 deletions(-)",
+      },
+    ]);
+  });
+
+  it("strips the replace preview separator without losing code indentation", () => {
+    const parsed = parseToolDiffOutput(
+      "OK src/a (copy).ts (1 replacement, L4-9, +3 -2)\n-   before\n  ... (8 lines omitted)\n+   after\n",
+    );
+    expect(parsed?.header).toEqual({
+      kind: "ec-replace",
+      path: "src/a (copy).ts",
+      summaryLabel: "1 replacement",
+      rangeLabel: "L4-9",
+      additions: 3,
+      deletions: 2,
+      unchanged: false,
+    });
+    expect(parsed?.lines).toMatchObject([
+      { kind: "deletion", content: "  before" },
+      { kind: "meta-note", text: "  ... (8 lines omitted)" },
+      { kind: "addition", content: "  after" },
+    ]);
+    expect(
+      parseToolDiffOutput("OK a (0 replacements, L1-1, +0 -0, unchanged)")?.header,
+    ).toMatchObject({ unchanged: true });
+  });
+
+  it.each([
+    "diff --git a/a b/a\nBinary files a/a and b/a differ",
+    "diff --git a/a b/a\n--- a/a\n+++ b/a",
+    "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new",
+    "--- a/a\n+++ b/a\n@@@ -1 -1 +1 @@@\n+new",
+  ])("recognizes a standalone unified diff: %s", (text) => {
+    expect(parseToolDiffOutput(text)?.header).toBeNull();
+  });
+
+  it.each([
+    "Plain prose",
+    "- first\n+ second",
+    '{"diff":"--- file"}',
+    "Invalid git baseRef: main",
+    "git diff failed: unable to resolve revision",
+    "diff --git a/a b/a",
+    "--- a\n+++ b",
+    "@@ -1 +1 @@\n+ lone hunk",
+  ])("does not infer a diff from %s", (text) => {
+    expect(parseToolDiffOutput(text, { toolName: "ec_diff" })).toBeNull();
+  });
+});
+
+describe("tokenizeDiffCodeLine", () => {
+  it("preserves text and offsets while distinguishing code categories", () => {
+    const code =
+      '  const my2: Readable = ["a\\"b", 0xff, 0b10, 0o7, 1.2e-3ms, .5rem, 3n, 20%] // end';
+    const tokens = tokenizeDiffCodeLine(code);
+    expect(tokens.map((token) => token.text).join("")).toBe(code);
+    for (const token of tokens) {
+      expect(code.slice(token.offset, token.offset + token.text.length)).toBe(token.text);
+    }
+    expect(
+      tokens.filter(({ kind }) => kind !== "plain").map(({ kind, text }) => [kind, text]),
+    ).toEqual([
+      ["keyword", "const"],
+      ["punctuation", ":"],
+      ["type", "Readable"],
+      ["punctuation", "="],
+      ["punctuation", "["],
+      ["string", '"a\\"b"'],
+      ["punctuation", ","],
+      ["number", "0xff"],
+      ["punctuation", ","],
+      ["number", "0b10"],
+      ["punctuation", ","],
+      ["number", "0o7"],
+      ["punctuation", ","],
+      ["number", "1.2e-3ms"],
+      ["punctuation", ","],
+      ["number", ".5rem"],
+      ["punctuation", ","],
+      ["number", "3n"],
+      ["punctuation", ","],
+      ["number", "20%"],
+      ["punctuation", "]"],
+      ["comment", "// end"],
+    ]);
+  });
+
+  it.each([
+    ["#!/usr/bin/env python", "comment", "#!/usr/bin/env python"],
+    ["  # comment", "comment", "# comment"],
+    ["  #", "comment", "#"],
+    ["x /* open", "comment", "/* open"],
+    ["x /* closed */ y", "comment", "/* closed */"],
+    ["x 'unfinished", "string", "'unfinished"],
+    ["x " + String.fromCharCode(96) + "template", "string", String.fromCharCode(96) + "template"],
+  ])("handles comments and truncated strings in %s", (code, kind, text) => {
+    expect(tokenizeDiffCodeLine(code)).toContainEqual({ kind, text, offset: code.indexOf(text) });
+  });
+
+  it("does not highlight CSS hash values or identifier digits and coalesces plain text", () => {
+    expect(tokenizeDiffCodeLine("#fff #id name123")).toEqual([
+      { kind: "plain", text: "#fff #id name123", offset: 0 },
+    ]);
+    expect(tokenizeDiffCodeLine("x# bad")).toEqual([{ kind: "plain", text: "x# bad", offset: 0 }]);
+  });
+
+  it("groups multi-character operators and classifies common literal words", () => {
+    const code =
+      "=> === !== == != <= >= && || ?? ?. :: -> ... true false null undefined None True False string";
+    expect(
+      tokenizeDiffCodeLine(code)
+        .filter(({ kind }) => kind !== "plain")
+        .map(({ kind }) => kind),
+    ).toEqual([
+      ...Array.from({ length: 14 }, () => "punctuation"),
+      ...Array.from({ length: 7 }, () => "keyword"),
+      "type",
+    ]);
+  });
+
+  it("returns long lines whole and leaves empty input empty", () => {
+    const long = "const x = ".padEnd(1_001, "a");
+    expect(tokenizeDiffCodeLine(long)).toEqual([{ kind: "plain", text: long, offset: 0 }]);
+    expect(tokenizeDiffCodeLine("")).toEqual([]);
+  });
+});

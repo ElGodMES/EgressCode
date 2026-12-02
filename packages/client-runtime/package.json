@@ -491,6 +491,10 @@
       "types": "./src/work-log/ecWsReadSlices.ts",
       "default": "./src/work-log/ecWsReadSlices.ts"
     },
+    "./work-log/tool-diff": {
+      "types": "./src/work-log/toolDiff.ts",
+      "default": "./src/work-log/toolDiff.ts"
+    },
     "./pull-request-link-input": {
       "types": "./src/pullRequestLinkInput.ts",
       "default": "./src/pullRequestLinkInput.ts"

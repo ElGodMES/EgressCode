@@ -1,0 +1,654 @@
+import {
+  isEcMcpServerName,
+  resolveEcMcpToolId,
+  unwrapMcpWrapperToolCall,
+} from "@egresscode/shared/ecMcpToolPresentation";
+
+import { isJsonToolText } from "./itemDetail.ts";
+import { workEntryMcpWrapper, type WorkLogPresentationEntry } from "./presentation.ts";
+
+interface ToolIdentity {
+  readonly toolName?: string | null | undefined;
+  readonly title?: string | null | undefined;
+  readonly args?: unknown;
+}
+
+const GENERIC_NAME = /^(?:tool|running tool|tool call|terminal)$/i;
+const DIFF_LABEL = /^(?:diff|diffing|diffed) the workspace$/i;
+
+function isNamedTool(name: string | null | undefined): name is string {
+  return !!name?.trim() && !GENERIC_NAME.test(name.trim());
+}
+
+export function isEcDiffToolCall(input: ToolIdentity): boolean {
+  const wrapper = unwrapMcpWrapperToolCall(input);
+  if (wrapper) {
+    return (
+      isEcMcpServerName(wrapper.serverName) && resolveEcMcpToolId(wrapper.toolName) === "ec_diff"
+    );
+  }
+  const identity = isNamedTool(input.toolName) ? input.toolName.trim() : input.title?.trim();
+  return resolveEcMcpToolId(identity) === "ec_diff" || DIFF_LABEL.test(identity ?? "");
+}
+
+export function isEcDiffWorkEntry(
+  entry: Pick<
+    WorkLogPresentationEntry,
+    "label" | "toolTitle" | "toolData" | "structuredPayload" | "detail"
+  >,
+): boolean {
+  const wrapper = workEntryMcpWrapper(entry);
+  if (wrapper) {
+    return (
+      isEcMcpServerName(wrapper.serverName) && resolveEcMcpToolId(wrapper.toolName) === "ec_diff"
+    );
+  }
+  const payload = entry.structuredPayload;
+  const data =
+    entry.toolData !== null && typeof entry.toolData === "object"
+      ? (entry.toolData as Record<string, unknown>)
+      : undefined;
+  const dataName =
+    typeof data?.server === "string" && typeof data.tool === "string"
+      ? data.server + "." + data.tool
+      : typeof data?.toolName === "string"
+        ? data.toolName
+        : undefined;
+  const payloadName = payload?.type === "dynamic_tool" ? payload.toolName : undefined;
+  const toolName = isNamedTool(payloadName) ? payloadName : dataName;
+  const title = [payload?.title, entry.toolTitle, entry.label].find(isNamedTool);
+  return isEcDiffToolCall({ toolName, title });
+}
+
+export type ToolArgValueKind =
+  | "path-list"
+  | "json-block"
+  | "number"
+  | "boolean"
+  | "null"
+  | "sha"
+  | "ref"
+  | "path"
+  | "text";
+
+type TextArgKind = Exclude<ToolArgValueKind, "path-list" | "boolean">;
+
+export type FormattedToolArgValue =
+  | { readonly kind: "path-list"; readonly items: ReadonlyArray<string> }
+  | { readonly kind: "boolean"; readonly text: "true" | "false" }
+  | { [Kind in TextArgKind]: { readonly kind: Kind; readonly text: string } }[TextArgKind];
+
+const SHA_KEYS = new Set(["baseSha", "baseRef", "sha", "commit", "head", "base"]);
+const REF_KEYS = new Set(["baseRef", "baseSha", "ref", "branch", "receiptId", "scope"]);
+const PATH_KEYS = new Set([
+  "root",
+  "path",
+  "cwd",
+  "filePath",
+  "file_path",
+  "directory",
+  "dir",
+  "oldPath",
+  "newPath",
+]);
+
+function parsePathList(value: string): ReadonlyArray<string> | null {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) &&
+      parsed.length > 0 &&
+      parsed.every((item: unknown) => typeof item === "string" && item.length > 0)
+      ? parsed
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function classifyToolArgValue(key: string, value: string): FormattedToolArgValue {
+  const start = value.trimStart()[0];
+  if (start === "[" && (key === "paths" || key === "files")) {
+    const items = parsePathList(value);
+    if (items) return { kind: "path-list", items };
+  }
+  if ((start === "{" || start === "[") && isJsonToolText(value)) {
+    return { kind: "json-block", text: value };
+  }
+  if (/^[0-9a-f]{7,40}$/i.test(value) && (/[a-f]/i.test(value) || SHA_KEYS.has(key))) {
+    return { kind: "sha", text: value };
+  }
+  if (/^-?\d+(?:\.\d+)?$/.test(value) || (key === "cursor" && /^\d+:\d+$/.test(value))) {
+    return { kind: "number", text: value };
+  }
+  if (value === "true" || value === "false") return { kind: "boolean", text: value };
+  if (value === "null" || value === '""') return { kind: "null", text: value };
+  if (REF_KEYS.has(key)) return { kind: "ref", text: value };
+  if (PATH_KEYS.has(key) || /^(?:[A-Za-z]:[\\/]|\\\\|\/[^\s])/.test(value)) {
+    return { kind: "path", text: value };
+  }
+  return { kind: "text", text: value };
+}
+
+export interface ToolDiffHeaderFlag {
+  readonly key: string | null;
+  readonly value: string;
+  readonly kind: "number" | "ref" | "warning" | "muted";
+}
+
+export type ToolDiffHeader =
+  | {
+      readonly kind: "ec-diff";
+      readonly rangeLabel: string | null;
+      readonly emptyLabel: string | null;
+      readonly flags: ReadonlyArray<ToolDiffHeaderFlag>;
+    }
+  | {
+      readonly kind: "ec-replace";
+      readonly path: string;
+      readonly summaryLabel: string;
+      readonly rangeLabel: string;
+      readonly additions: number;
+      readonly deletions: number;
+      readonly unchanged: boolean;
+    };
+
+export type ToolDiffLine = { readonly id: string } & (
+  | { readonly kind: "file-header"; readonly text: string }
+  | { readonly kind: "file-meta"; readonly text: string }
+  | { readonly kind: "meta-note"; readonly text: string }
+  | { readonly kind: "hunk-header"; readonly range: string; readonly context: string }
+  | ({ readonly content: string } & (
+      | { readonly kind: "addition"; readonly marker: "+" }
+      | { readonly kind: "deletion"; readonly marker: "-" }
+      | { readonly kind: "context"; readonly marker: " " }
+    ))
+  | {
+      readonly kind: "stat-file";
+      readonly path: string;
+      readonly count?: number;
+      readonly plusPart?: string;
+      readonly minusPart?: string;
+      readonly detail?: string;
+    }
+  | {
+      readonly kind: "stat-summary";
+      readonly filesText: string;
+      readonly insertionsText?: string;
+      readonly deletionsText?: string;
+    }
+);
+
+export interface ParsedToolDiff {
+  readonly header: ToolDiffHeader | null;
+  readonly lines: ReadonlyArray<ToolDiffLine>;
+}
+
+type WithoutId<Line> = Line extends { readonly id: string } ? Omit<Line, "id"> : never;
+type DiffRow = WithoutId<ToolDiffLine>;
+
+const EC_DIFF_HEADER = /^(?:diff (L\d+-\d+\/\d+)|(0(?:\/\d+)? diff lines)) \((.+)\)$/;
+const EC_REPLACE_HEADER =
+  /^OK (.+) \((\d+ replacements?), (L\d+-\d+), \+(\d+) -(\d+)(, unchanged)?\)$/;
+const WARNING_FLAGS = new Set(["truncated", "output_truncated", "line_truncated", "invalid_utf8"]);
+
+function parseHeaderFlag(flag: string): ToolDiffHeaderFlag {
+  const equals = flag.indexOf("=");
+  const key = equals === -1 ? null : flag.slice(0, equals).trim();
+  const value = equals === -1 ? flag : flag.slice(equals + 1).trim();
+  const kind =
+    key === "offset" || key === "next_cursor"
+      ? "number"
+      : key === "base" || key === "receipt"
+        ? "ref"
+        : key === null && WARNING_FLAGS.has(value)
+          ? "warning"
+          : "muted";
+  return { key, value, kind };
+}
+
+function parseHeader(line: string): ToolDiffHeader | null {
+  const diff = EC_DIFF_HEADER.exec(line);
+  if (diff?.[3] !== undefined) {
+    return {
+      kind: "ec-diff",
+      rangeLabel: diff[1] ?? null,
+      emptyLabel: diff[2] ?? null,
+      flags: diff[3].split(",").map((flag) => parseHeaderFlag(flag.trim())),
+    };
+  }
+  const replace = EC_REPLACE_HEADER.exec(line);
+  if (!replace) return null;
+  const [, path = "", summaryLabel = "", rangeLabel = "", additions, deletions, unchanged] =
+    replace;
+  return {
+    kind: "ec-replace",
+    path,
+    summaryLabel,
+    rangeLabel,
+    additions: Number(additions),
+    deletions: Number(deletions),
+    unchanged: unchanged !== undefined,
+  };
+}
+
+const GIT_FILE_HEADER = "diff --git ";
+const GIT_FILE_META =
+  /^(?:index|new file mode|deleted file mode|old mode|new mode|similarity index|dissimilarity index|rename from|rename to|copy from|copy to|Binary files|---|\+\+\+) /;
+const HUNK_HEADER = /^((@@@?) -\d+(?:,\d+)?(?: -\d+(?:,\d+)?)* \+\d+(?:,\d+)? \2)(?:[ \t](.*))?$/;
+const META_NOTE =
+  /^(?:\\ No newline at end of file|\[truncated\]|\[\.\.\. delegated receipt patch truncated \.\.\.\]| {2}\.\.\. \(\d+ lines omitted\))$/;
+
+function hasUnifiedDiffStructure(rows: ReadonlyArray<string>): boolean {
+  const first = rows[0];
+  if (first?.startsWith(GIT_FILE_HEADER)) {
+    return rows.some((row) => /^(?:@@@?|---|\+\+\+|Binary files) /.test(row));
+  }
+  return (
+    first?.startsWith("--- ") === true &&
+    rows[1]?.startsWith("+++ ") === true &&
+    rows.some((row) => HUNK_HEADER.test(row.replace(/\r$/, "")))
+  );
+}
+
+function parseStatRow(text: string): DiffRow {
+  const summary =
+    /^(\d+ files? changed)(?:, (\d+ insertions?\(\+\)))?(?:, (\d+ deletions?\(-\)))?$/.exec(
+      text.trim(),
+    );
+  if (summary?.[1] !== undefined) {
+    const [, filesText, insertionsText, deletionsText] = summary;
+    return {
+      kind: "stat-summary",
+      filesText,
+      ...(insertionsText === undefined ? {} : { insertionsText }),
+      ...(deletionsText === undefined ? {} : { deletionsText }),
+    };
+  }
+  const separator = text.lastIndexOf("|");
+  const path = text.slice(0, separator).trim();
+  if (separator === -1 || !path) return { kind: "meta-note", text };
+  const detail = text.slice(separator + 1).trim();
+  const graph = /^(\d+)(?:\s+(\+*)(-*))?$/.exec(detail);
+  const short = /^(?:(\+\d+)(?:\s+(-\d+))?|(-\d+))$/.exec(detail);
+  if (!graph && !short) return { kind: "stat-file", path, detail };
+  const plusPart = graph?.[2] ?? short?.[1];
+  const minusPart = graph?.[3] ?? short?.[2] ?? short?.[3];
+  return {
+    kind: "stat-file",
+    path,
+    ...(graph ? { count: Number(graph[1]) } : {}),
+    ...(plusPart ? { plusPart } : {}),
+    ...(minusPart ? { minusPart } : {}),
+  };
+}
+
+function parseCodeRow(text: string, prefixLength: 1 | 2): DiffRow {
+  const content = text.slice(prefixLength);
+  if (text.startsWith("+")) return { kind: "addition", marker: "+", content };
+  if (text.startsWith("-")) return { kind: "deletion", marker: "-", content };
+  return { kind: "context", marker: " ", content };
+}
+
+export function parseToolDiffOutput(text: string, _options?: ToolIdentity): ParsedToolDiff | null {
+  const rows = text.split("\n");
+  const header = parseHeader(rows[0]?.replace(/\r$/, "") ?? "");
+  if (header === null && !hasUnifiedDiffStructure(rows)) return null;
+
+  const stat =
+    header?.kind === "ec-diff" &&
+    header.flags.some((flag) => flag.key === null && flag.value === "stat");
+  // A paginated workspace patch can begin inside a hunk without repeating its header.
+  let inHunk = header?.kind === "ec-diff" && !stat;
+  let offset = header === null ? 0 : (rows[0]?.length ?? 0) + 1;
+  const lines: ToolDiffLine[] = [];
+  for (let index = header === null ? 0 : 1; index < rows.length; index += 1) {
+    const raw = rows[index] ?? "";
+    if (index === rows.length - 1 && raw === "") break;
+    const row = raw.replace(/\r$/, "");
+    let parsed: DiffRow;
+    if (META_NOTE.test(row)) {
+      parsed = { kind: "meta-note", text: row };
+    } else if (stat) {
+      parsed = parseStatRow(row);
+    } else if (header?.kind === "ec-replace") {
+      parsed = /^[+-] /.test(row) ? parseCodeRow(row, 2) : { kind: "meta-note", text: row };
+    } else if (row.startsWith(GIT_FILE_HEADER)) {
+      inHunk = false;
+      parsed = { kind: "file-header", text: row };
+    } else if (row.startsWith("--- ") && rows[index + 1]?.startsWith("+++ ")) {
+      inHunk = false;
+      parsed = { kind: "file-meta", text: row };
+    } else {
+      const hunk = HUNK_HEADER.exec(row);
+      if (hunk?.[1] !== undefined) {
+        inHunk = true;
+        parsed = { kind: "hunk-header", range: hunk[1], context: hunk[3] ?? "" };
+      } else if (inHunk && /^[ +-]/.test(row)) {
+        parsed = parseCodeRow(row, 1);
+      } else {
+        parsed = { kind: GIT_FILE_META.test(row) ? "file-meta" : "meta-note", text: row };
+      }
+    }
+    lines.push({ ...parsed, id: offset + ":" + parsed.kind });
+    offset += raw.length + 1;
+  }
+  return { header, lines };
+}
+
+export type ToolDiffCodeTokenKind =
+  | "comment"
+  | "string"
+  | "keyword"
+  | "type"
+  | "number"
+  | "punctuation"
+  | "plain";
+
+export interface ToolDiffCodeToken {
+  readonly kind: ToolDiffCodeTokenKind;
+  readonly text: string;
+  readonly offset: number;
+}
+
+const KEYWORDS = new Set([
+  "abstract",
+  "and",
+  "as",
+  "assert",
+  "async",
+  "await",
+  "break",
+  "case",
+  "catch",
+  "class",
+  "const",
+  "continue",
+  "def",
+  "default",
+  "defer",
+  "del",
+  "do",
+  "else",
+  "elif",
+  "enum",
+  "except",
+  "export",
+  "extends",
+  "fallthrough",
+  "final",
+  "finally",
+  "fn",
+  "for",
+  "from",
+  "func",
+  "go",
+  "goto",
+  "if",
+  "impl",
+  "implements",
+  "import",
+  "in",
+  "instanceof",
+  "interface",
+  "is",
+  "lambda",
+  "let",
+  "loop",
+  "match",
+  "mod",
+  "move",
+  "mut",
+  "new",
+  "nonlocal",
+  "not",
+  "or",
+  "package",
+  "pass",
+  "private",
+  "protected",
+  "pub",
+  "public",
+  "raise",
+  "readonly",
+  "ref",
+  "return",
+  "select",
+  "self",
+  "static",
+  "struct",
+  "super",
+  "switch",
+  "throw",
+  "trait",
+  "try",
+  "type",
+  "typeof",
+  "unsafe",
+  "use",
+  "var",
+  "where",
+  "while",
+  "with",
+  "yield",
+  "true",
+  "false",
+  "null",
+  "undefined",
+  "None",
+  "True",
+  "False",
+  "nil",
+  "inherit",
+  "initial",
+  "important",
+  "revert",
+  "unset",
+  "SELECT",
+  "FROM",
+  "WHERE",
+  "INSERT",
+  "INTO",
+  "VALUES",
+  "UPDATE",
+  "SET",
+  "DELETE",
+  "JOIN",
+  "ON",
+  "GROUP",
+  "ORDER",
+  "BY",
+  "HAVING",
+  "LIMIT",
+  "CREATE",
+  "ALTER",
+  "DROP",
+  "TABLE",
+  "AS",
+  "AND",
+  "OR",
+  "NOT",
+]);
+const BUILTIN_TYPES = new Set([
+  "any",
+  "bool",
+  "boolean",
+  "byte",
+  "bytes",
+  "char",
+  "complex64",
+  "complex128",
+  "dict",
+  "f32",
+  "f64",
+  "float",
+  "float32",
+  "float64",
+  "i8",
+  "i16",
+  "i32",
+  "i64",
+  "i128",
+  "int",
+  "int8",
+  "int16",
+  "int32",
+  "int64",
+  "isize",
+  "list",
+  "never",
+  "number",
+  "object",
+  "rune",
+  "set",
+  "str",
+  "string",
+  "symbol",
+  "bigint",
+  "tuple",
+  "u8",
+  "u16",
+  "u32",
+  "u64",
+  "u128",
+  "uint",
+  "uint8",
+  "uint16",
+  "uint32",
+  "uint64",
+  "uintptr",
+  "unknown",
+  "usize",
+  "void",
+  "JSON",
+  "URL",
+  "UUID",
+]);
+const IDENTIFIER_START = /^[A-Za-z_$]$/;
+const IDENTIFIER_CHAR = /^[A-Za-z0-9_$]$/;
+const WHITESPACE = /^\s$/;
+const LOWERCASE = /^[a-z]$/;
+const TYPE_CHAR = /^[A-Za-z0-9_]$/;
+const DECIMAL = /^[0-9]$/;
+const RADIX_DIGITS: Readonly<Record<string, RegExp>> = {
+  x: /^[0-9a-f]$/i,
+  b: /^[01]$/,
+  o: /^[0-7]$/,
+};
+const NUMBER_UNITS = ["rem", "px", "em", "ms", "n", "%", "s"];
+const OPERATORS_3 = new Set(["===", "!==", "..."]);
+const OPERATORS_2 = new Set(["=>", "==", "!=", "<=", ">=", "&&", "||", "??", "?.", "::", "->"]);
+const OPERATORS_1 = "{}()[]<>;,.:=?!+-*/%&|^~@";
+
+function matchesAt(pattern: RegExp, text: string, offset: number): boolean {
+  return pattern.test(text[offset] ?? "");
+}
+
+function scanDigits(text: string, offset: number, pattern: RegExp): number {
+  while (matchesAt(pattern, text, offset)) offset += 1;
+  return offset;
+}
+
+function scanNumber(text: string, start: number): number {
+  let end = start;
+  if (text[start] === "0") {
+    const radix = RADIX_DIGITS[text[start + 1]?.toLowerCase() ?? ""];
+    if (radix && matchesAt(radix, text, start + 2)) end = scanDigits(text, start + 2, radix);
+  }
+  if (end === start) {
+    end = scanDigits(text, start, DECIMAL);
+    if (text[end] === "." && text[end + 1] !== ".") {
+      end = scanDigits(text, end + 1, DECIMAL);
+    }
+    if (text[end] === "e" || text[end] === "E") {
+      const afterE = end + 1;
+      const digits = text[afterE] === "+" || text[afterE] === "-" ? afterE + 1 : afterE;
+      if (matchesAt(DECIMAL, text, digits)) end = scanDigits(text, digits, DECIMAL);
+    }
+  }
+  for (const unit of NUMBER_UNITS) {
+    if (
+      text.startsWith(unit, end) &&
+      (unit === "%" || !matchesAt(IDENTIFIER_CHAR, text, end + unit.length))
+    ) {
+      return end + unit.length;
+    }
+  }
+  return end;
+}
+
+function scanString(text: string, start: number, quote: string): number {
+  let end = start + 1;
+  while (end < text.length) {
+    const next = text[end];
+    end += 1;
+    if (next === quote) break;
+    if (next === "\\" && end < text.length) end += 1;
+  }
+  return end;
+}
+
+function identifierKind(word: string): ToolDiffCodeTokenKind {
+  if (KEYWORDS.has(word)) return "keyword";
+  if (BUILTIN_TYPES.has(word)) return "type";
+  if (!/^[A-Z]/.test(word)) return "plain";
+  let hasLowercase = false;
+  for (let index = 1; index < word.length; index += 1) {
+    if (!matchesAt(TYPE_CHAR, word, index)) return "plain";
+    if (matchesAt(LOWERCASE, word, index)) hasLowercase = true;
+  }
+  return hasLowercase ? "type" : "plain";
+}
+
+export function tokenizeDiffCodeLine(content: string): ReadonlyArray<ToolDiffCodeToken> {
+  if (content.length > 1_000) return [{ kind: "plain", text: content, offset: 0 }];
+  const tokens: ToolDiffCodeToken[] = [];
+  let plainStart = 0;
+  let start = 0;
+  while (start < content.length) {
+    const char = content[start] ?? "";
+    const next = content[start + 1];
+    let end = start + 1;
+    let kind: ToolDiffCodeTokenKind = "plain";
+    if (
+      (char === "/" && next === "/") ||
+      (char === "#" &&
+        (start === 0 || matchesAt(WHITESPACE, content, start - 1)) &&
+        (next === undefined || next === "!" || matchesAt(WHITESPACE, content, start + 1)))
+    ) {
+      kind = "comment";
+      end = content.length;
+    } else if (char === "/" && next === "*") {
+      kind = "comment";
+      const close = content.indexOf("*/", start + 2);
+      end = close === -1 ? content.length : close + 2;
+    } else if (char === '"' || char === "'" || char === "`") {
+      kind = "string";
+      end = scanString(content, start, char);
+    } else if (
+      !matchesAt(IDENTIFIER_CHAR, content, start - 1) &&
+      (DECIMAL.test(char) || (char === "." && matchesAt(DECIMAL, content, start + 1)))
+    ) {
+      kind = "number";
+      end = scanNumber(content, start);
+    } else if (IDENTIFIER_START.test(char)) {
+      end = scanDigits(content, end, IDENTIFIER_CHAR);
+      kind = identifierKind(content.slice(start, end));
+    } else if (OPERATORS_1.includes(char)) {
+      kind = "punctuation";
+      if (OPERATORS_3.has(content.slice(start, start + 3))) end = start + 3;
+      else if (OPERATORS_2.has(content.slice(start, start + 2))) end = start + 2;
+    }
+    if (kind !== "plain") {
+      if (plainStart < start) {
+        tokens.push({ kind: "plain", text: content.slice(plainStart, start), offset: plainStart });
+      }
+      tokens.push({ kind, text: content.slice(start, end), offset: start });
+      plainStart = end;
+    }
+    start = end;
+  }
+  if (plainStart < content.length) {
+    tokens.push({ kind: "plain", text: content.slice(plainStart), offset: plainStart });
+  }
+  return tokens;
+}
