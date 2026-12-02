@@ -54,6 +54,10 @@ import {
   type LessonSimMetadata,
   type ParsedLesson,
 } from "../../projectLessonStorage.ts";
+import {
+  resolveWorkspaceCallerIdentity,
+  resolveWorkspaceRunState,
+} from "../../WorkspaceRunState.ts";
 import { resolveLessonFile, resolveWorkspaceRootsContext } from "../workspace/handlers.ts";
 import {
   type LessonRole,
@@ -838,9 +842,35 @@ const handlers = {
         const paths = yield* normalizeInputPaths(input.paths);
         const role: LessonRole | undefined =
           input.includeAll || input.all ? undefined : (input.role ?? (yield* callerLessonRole()));
-        const { lessons } = yield* readLessonsAtRoot(location);
+        const snapshot = yield* readLessonsAtRoot(location);
+        const runState = yield* resolveWorkspaceRunState();
+        const caller = yield* resolveWorkspaceCallerIdentity(runState);
+        const query = {
+          runKey: caller.runKey,
+          threadId: caller.threadId,
+          canonicalRoot: location.root,
+          signature: `${snapshot.seed.contentHash}:${snapshot.overlay.contentHash}`,
+          role,
+          paths,
+          status: input.status ?? "active",
+          includeRevised: input.status === undefined,
+          domain: input.domain,
+          problemGroup: input.problemGroup,
+          model: input.model,
+          limit,
+          maxBytes,
+        };
+        // Check and record without yielding so concurrent calls cannot both miss.
+        const dedup = runState.checkLessonRead({
+          ...query,
+          displayRoot: location.root,
+          force: input.force === true,
+        });
+        if (dedup.deduplicated) {
+          return { lessons: [], truncated: false, deduplicated: true, note: dedup.note };
+        }
         const page = selectLessonsPage(
-          lessons.filter(
+          snapshot.lessons.filter(
             (lesson) =>
               lessonMatchesRole(lesson, role) && matchesSimMemoryReadFilters(lesson, input),
           ),
@@ -848,6 +878,11 @@ const handlers = {
           maxBytes,
           paths,
         );
+        runState.recordLessonRead({
+          ...query,
+          truncated: page.truncated,
+          lessonCount: page.lessons.length,
+        });
         return { lessons: page.lessons, truncated: page.truncated };
       }),
   ),
@@ -1083,6 +1118,8 @@ const handlers = {
           }),
         );
 
+        const runState = yield* resolveWorkspaceRunState();
+        runState.invalidateLessonReads(root);
         const linkedChecklistItemId =
           checklistLink !== undefined
             ? yield* linkLessonToChecklistItem(checklistLink, mutation.result.lesson.id)
@@ -1146,6 +1183,8 @@ const handlers = {
         const record = yield* service
           .revise(caller, revisionInput)
           .pipe(Effect.mapError(simMemoryFailure));
+        const runState = yield* resolveWorkspaceRunState();
+        runState.invalidateLessonReads(location.root);
         return { root: location.root, lesson: lessonFromSimMemoryRecord(record) };
       }),
   ),
@@ -1184,6 +1223,8 @@ const handlers = {
         const record = yield* service
           .recordObservation(caller, observationInput)
           .pipe(Effect.mapError(simMemoryFailure));
+        const runState = yield* resolveWorkspaceRunState();
+        runState.invalidateLessonReads(location.root);
         return { root: location.root, lesson: lessonFromSimMemoryRecord(record) };
       }),
   ),

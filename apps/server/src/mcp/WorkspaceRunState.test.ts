@@ -63,6 +63,84 @@ describe("computeWorkspaceFileSignature", () => {
 });
 
 describe("WorkspaceRunState store", () => {
+  effectIt.effect("deduplicates unchanged lesson reads and respects their invalidation", () =>
+    Effect.gen(function* () {
+      const store = yield* WorkspaceRunState;
+      const threadId = ThreadId.make("thread-lesson-reads");
+      const query = {
+        runKey: `${threadId}::run:run-1`,
+        threadId,
+        canonicalRoot: "C:/Example/Repo",
+        displayRoot: "C:/Example/Repo",
+        signature: "seed:overlay",
+        role: "coder",
+        paths: ["src/b.ts", "src/a.ts"],
+        status: "active",
+        domain: "runtime",
+        problemGroup: "context",
+        model: "example",
+        limit: 10,
+        maxBytes: 4096,
+      };
+      const record = (truncated = false) =>
+        store.recordLessonRead({ ...query, truncated, lessonCount: 1 });
+      const miss = { deduplicated: false };
+      expect(store.checkLessonRead(query)).toEqual(miss);
+      record();
+      expect(
+        store.checkLessonRead({
+          ...query,
+          canonicalRoot: "c:\\example\\repo\\",
+          paths: [...query.paths].reverse(),
+          limit: 20,
+          maxBytes: 8192,
+        }),
+      ).toMatchObject({ deduplicated: true, priorLessonCount: 1 });
+      for (const filter of [
+        { role: "reviewer" },
+        { paths: [] },
+        { status: "all" },
+        { domain: undefined },
+        { problemGroup: undefined },
+        { model: undefined },
+        { limit: 9 },
+        { maxBytes: 2048 },
+        { runKey: undefined },
+        { canonicalRoot: "C:/Example/Other" },
+      ]) {
+        expect(store.checkLessonRead({ ...query, ...filter })).toEqual(miss);
+      }
+      expect(store.checkLessonRead({ ...query, force: true })).toEqual(miss);
+      for (let count = 0; count < 10; count++) {
+        store.checkLessonRead(query);
+      }
+      expect(store.checkLessonRead(query)).toMatchObject({
+        note: expect.stringContaining("[stall_warning:"),
+      });
+
+      record(true);
+      expect(store.checkLessonRead(query)).toMatchObject({ deduplicated: true });
+      expect(store.checkLessonRead({ ...query, limit: 20 })).toEqual(miss);
+      expect(store.checkLessonRead({ ...query, maxBytes: 8192 })).toEqual(miss);
+      expect(store.checkLessonRead({ ...query, signature: "seed:edited" })).toEqual(miss);
+      expect(store.checkLessonRead(query)).toEqual(miss);
+
+      store.recordLessonRead({ ...query, runKey: undefined, truncated: false, lessonCount: 1 });
+      expect(store.checkLessonRead({ ...query, runKey: undefined })).toEqual(miss);
+      record();
+      store.invalidateLessonReads("c:/example/repo/");
+      expect(store.checkLessonRead(query)).toEqual(miss);
+      record();
+      expect(store.hasThreadState(threadId)).toBe(true);
+      store.consumeCompactionLedger(threadId, "compaction-1");
+      expect(store.checkLessonRead(query)).toEqual(miss);
+      record();
+      store.syncThreadContextBoundary(threadId, 1);
+      store.syncThreadContextBoundary(threadId, 2);
+      expect(store.checkLessonRead(query)).toEqual(miss);
+    }).pipe(Effect.provide(WorkspaceRunState.layerTest())),
+  );
+
   effectIt.effect(
     "deduplicates exact and subset slices, coalesces adjacent ranges, and does not deduplicate partial overlaps",
     () =>

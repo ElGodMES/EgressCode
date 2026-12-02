@@ -475,7 +475,7 @@ it.effect("parses all migrated workspace lessons with valid metadata", () =>
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it("advertises lesson roles and severities as strings and hides the all alias", () => {
+it("advertises lesson roles and severities as strings and hides all and force", () => {
   expect(MAX_READ_LIMIT).toBe(100);
   expect(MIN_READ_MAX_BYTES).toBe(2);
   expect(MAX_READ_MAX_BYTES).toBe(65_536);
@@ -491,6 +491,9 @@ it("advertises lesson roles and severities as strings and hides the all alias", 
   expect(advertisedJsonSchema(LessonToolkit.tools.ec_lesson_read).properties).not.toHaveProperty(
     "all",
   );
+  expect(advertisedJsonSchema(LessonToolkit.tools.ec_lesson_read).properties).not.toHaveProperty(
+    "force",
+  );
   expect(advertisedJsonSchema(LessonToolkit.tools.ec_lesson_search).properties).toMatchObject({
     query: { type: "string", minLength: 1, maxLength: 500 },
   });
@@ -499,6 +502,71 @@ it("advertises lesson roles and severities as strings and hides the all alias", 
     severity: { type: "string", enum: ["high", "medium", "low"] },
   });
 });
+
+it.effect("deduplicates unchanged lesson reads across equivalent roots and concurrent calls", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const seed = path.join(root, ".agents", "lessons.md");
+      yield* fs.makeDirectory(path.dirname(seed), { recursive: true });
+      yield* fs.writeFileString(
+        seed,
+        [
+          "## 2026-11-18",
+          "- 00000001 Keep the first lesson.",
+          "- 00000002 Revisit an updated recommendation.",
+          '  <!-- ec_lesson: {"status":"revised"} -->',
+        ].join("\n"),
+      );
+      yield* pinClock;
+      yield* Effect.gen(function* () {
+        const read = (params: Record<string, unknown> = {}) => call("ec_lesson_read", params);
+        const fresh = yield* read();
+        expect(fresh).toEqual({ lessons: expect.any(Array), truncated: false });
+        expect(fresh?.lessons).toHaveLength(2);
+        const duplicate = {
+          lessons: [],
+          truncated: false,
+          deduplicated: true,
+          note: expect.stringContaining("(2 lessons, unchanged)"),
+        };
+        expect(yield* read({ root })).toEqual(duplicate);
+        expect(yield* read({ root, force: true })).toEqual(fresh);
+        expect((yield* read({ status: "active" }))?.lessons).toHaveLength(1);
+        expect((yield* read({ status: "revised" }))?.lessons).toHaveLength(1);
+        expect(yield* read({ maxBytes: 2 })).toEqual({ lessons: [], truncated: true });
+        expect(yield* read({ maxBytes: 4096 })).toEqual(fresh);
+        expect((yield* read({ limit: 1 }))?.truncated).toBe(true);
+        expect(yield* read({ limit: 2 })).toEqual(fresh);
+
+        const results = yield* Effect.all(
+          [read({ role: "reviewer", paths: ["src"] }), read({ role: "reviewer", paths: ["src"] })],
+          { concurrency: "unbounded" },
+        );
+        expect(results).toEqual(expect.arrayContaining([fresh, duplicate]));
+
+        const text = "Keep the new recommendation in view.";
+        expect(yield* call("ec_lesson_add", { text })).toMatchObject({ deduplicated: false });
+        expect((yield* read())?.lessons).toHaveLength(3);
+        expect(yield* call("ec_lesson_add", { text })).toMatchObject({
+          deduplicated: true,
+          lesson: { text, occurrences: 2 },
+        });
+        expect((yield* read())?.lessons).toHaveLength(3);
+
+        yield* fs.writeFileString(
+          seed,
+          "## 2026-11-18\n- 00000003 External edit replaces the seed.\n",
+        );
+        expect((yield* read())?.lessons).toContainEqual(
+          expect.objectContaining({ id: "00000003" }),
+        );
+      }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: root })));
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
 
 it.effect("merges scoped lesson metadata and searches by ID, path, role, and severity", () =>
   Effect.scoped(
@@ -671,10 +739,11 @@ it.effect(
             "00000005",
             "00000006",
           ]);
-          expect(ids(yield* call("ec_lesson_read", { includeAll: true })).sort()).toEqual(
-            ids(yield* call("ec_lesson_read", { all: true })).sort(),
+          const allLessons = ids(yield* call("ec_lesson_read", { includeAll: true })).sort();
+          expect(allLessons).toHaveLength(6);
+          expect(ids(yield* call("ec_lesson_read", { all: true, force: true })).sort()).toEqual(
+            allLessons,
           );
-          expect(ids(yield* call("ec_lesson_read", { all: true }))).toHaveLength(6);
         }).pipe(
           Effect.provide(
             makeLayer({
@@ -2180,7 +2249,7 @@ it.effect(
           expect(one?.lessons).toHaveLength(1);
           expect(one?.truncated).toBe(true);
 
-          const sixty = yield* call("ec_lesson_read", { limit: 60 });
+          const sixty = yield* call("ec_lesson_read", { limit: 60, force: true });
           expect(sixty?.lessons).toHaveLength(60);
           expect(sixty?.truncated).toBe(true);
 
