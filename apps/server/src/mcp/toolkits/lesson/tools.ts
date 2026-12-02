@@ -138,6 +138,7 @@ export const LessonToolkit = Toolkit.make(
       paths: Schema.optional(LessonPaths),
       includeAll: Schema.optional(Schema.Boolean),
       all: Schema.optional(Schema.Boolean),
+      force: Schema.optional(Schema.Boolean),
       limit: Schema.optional(
         Schema.Int.check(
           Schema.isGreaterThanOrEqualTo(1),
@@ -155,11 +156,13 @@ export const LessonToolkit = Toolkit.make(
     success: Schema.Struct({
       lessons: Schema.Array(LessonReadSchema),
       truncated: Schema.Boolean,
+      deduplicated: Schema.optional(Schema.Boolean),
+      note: Schema.optional(Schema.String),
     }),
     failure: OrchestratorMcpFailure,
     dependencies,
   })
-    .annotate(UnadvertisedAliases, new Set(["all"]))
+    .annotate(UnadvertisedAliases, new Set(["all", "force"]))
     .annotate(Tool.Title, "Read workspace lessons")
     .annotate(Tool.Readonly, true)
     .annotate(Tool.Destructive, false)
