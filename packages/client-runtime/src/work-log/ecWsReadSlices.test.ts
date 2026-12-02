@@ -9,6 +9,19 @@ import {
 } from "./ecWsReadSlices.ts";
 
 describe("parseEcWsReadSlicesFromToolCall", () => {
+  it("masks a provider spill in the chip but retains the original slice target", () => {
+    const path = "/home/dev/.system_generated/steps/17/output.txt";
+    const slices = parseEcWsReadSlicesFromToolCall({
+      toolName: "ec_ws_read",
+      args: { path, start_line: 1, end_line: 20 },
+    });
+    expect(slices?.[0]).toMatchObject({
+      rawPath: path,
+      displayPath: "truncated output (step 17)",
+      chipLabel: "truncated output (step 17):1-20",
+    });
+  });
+
   it("matches direct, qualified, and MCP-wrapped ec_ws_read calls", () => {
     const toolVariants = [
       { toolName: "ec_ws_read", args: { path: "src/app.ts", start_line: 10, end_line: 40 } },

@@ -9,6 +9,7 @@ import {
   unwrapMcpWrapperToolDetail,
 } from "@egresscode/shared/ecMcpToolPresentation";
 import { workspaceRelativeFilePath } from "@egresscode/shared/path";
+import { formatInternalSpillOutputLabel } from "@egresscode/shared/toolActivity";
 import {
   workEntryMcpWrapper,
   workEntryToolInput,
@@ -115,6 +116,8 @@ function isEcWsReadToolIdentity(input: {
 }
 
 function formatDisplayPath(rawPath: string, cwd: string | null): string {
+  const spill = formatInternalSpillOutputLabel(rawPath, cwd);
+  if (spill !== null) return spill;
   const relative = workspaceRelativeFilePath(rawPath, cwd);
   if (relative !== null) {
     const cleaned = relative.replace(/^\/+/, "");

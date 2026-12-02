@@ -25,7 +25,10 @@ import {
   turnItemHasDetail,
   turnItemNeedsDetailFetch,
 } from "@egresscode/client-runtime/work-log/item-detail";
-import { isEcDiffWorkEntry } from "@egresscode/client-runtime/work-log/tool-diff";
+import {
+  isEcDiffWorkEntry,
+  isEcLessonReadWorkEntry,
+} from "@egresscode/client-runtime/work-log/tool-diff";
 import {
   parseEcWsReadSlicesFromWorkEntry,
   resolveEcWsReadTimestampMs,
@@ -463,7 +466,9 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       ? claudeSkillInvocation(payload.toolName, payload.input)
       : undefined;
   const plainOutput =
-    toolGroupAction(workEntry) === "read" && !isEcDiffWorkEntry(workEntry)
+    toolGroupAction(workEntry) === "read" &&
+    !isEcDiffWorkEntry(workEntry) &&
+    !isEcLessonReadWorkEntry(workEntry)
       ? workEntryReadOutput(workEntry, workspaceRoot)
       : skill
         ? (skill.args ?? null)

@@ -1,4 +1,8 @@
 import type { AssetResource, OrchestrationV2TurnItem } from "@egresscode/contracts";
+import {
+  formatInternalSpillOutputLabel,
+  sanitizeToolSpillPaths,
+} from "@egresscode/shared/toolActivity";
 import { commandItemOutput } from "@egresscode/shared/commandOutput";
 import { MCP_APP_OUTPUT_KEY } from "@egresscode/shared/mcpApp";
 import { unwrapMcpWrapperToolCall } from "@egresscode/shared/ecMcpToolPresentation";
@@ -11,6 +15,11 @@ import {
 import * as DateTime from "effect/DateTime";
 
 const MAX_TEXT_BLOCK_DEPTH = 4;
+
+function formatResourceUri(uri: string): string {
+  const label = formatInternalSpillOutputLabel(uri);
+  return label ? "[" + label + "]" : uri;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -39,11 +48,13 @@ function textFromBlocks(
     return unwrapAcpToolContentText(value.text) ?? value.text;
   }
   if (value.type === "image") return imageBlocks.includes(value) ? "" : "[image]";
-  if (value.type === "resource_link" && typeof value.uri === "string") return value.uri;
+  if (value.type === "resource_link" && typeof value.uri === "string") {
+    return formatResourceUri(value.uri);
+  }
   if (value.type === "resource" && isRecord(value.resource)) {
     const resource = value.resource;
     if (typeof resource.text === "string") return resource.text;
-    if (typeof resource.uri === "string") return resource.uri;
+    if (typeof resource.uri === "string") return formatResourceUri(resource.uri);
   }
   const keys = Object.keys(value).filter((key) => key !== "isError" && key !== "is_error");
   if (keys.length === 1 && keys[0] === "content")
@@ -128,8 +139,12 @@ function formatToolValue(
   if (value === undefined || value === null) return null;
   if (hasImagePreview && isRecord(value) && value.type === "image") return null;
   const text = textFromBlocks(value, 0, previewedImageBlocks);
-  if (text !== null) return text.trim() ? prettyJsonText(text) : null;
-  return formatJsonValue(value);
+  if (text !== null) {
+    const sanitized = sanitizeToolSpillPaths(text);
+    return sanitized.trim() ? prettyJsonText(sanitized) : null;
+  }
+  const json = formatJsonValue(value);
+  return json === null ? null : sanitizeToolSpillPaths(json);
 }
 
 export function toolCallLines(input: {
@@ -156,8 +171,8 @@ export function toolCallLines(input: {
           [
             key,
             typeof value === "string" && value !== ""
-              ? value
-              : (JSON.stringify(value) ?? String(value)),
+              ? (formatInternalSpillOutputLabel(value) ?? sanitizeToolSpillPaths(value))
+              : sanitizeToolSpillPaths(JSON.stringify(value) ?? String(value)),
           ],
         ];
       },
@@ -213,7 +228,7 @@ export function turnItemOutputText(item: OrchestrationV2TurnItem): string | null
   switch (item.type) {
     case "command_execution": {
       const output = commandItemOutput(item);
-      return output?.trim() ? output : null;
+      return output?.trim() ? sanitizeToolSpillPaths(output) : null;
     }
     case "dynamic_tool":
       return item.outputOmitted === true ? null : dynamicToolOutputText(item);

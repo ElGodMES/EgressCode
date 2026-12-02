@@ -8,7 +8,11 @@ import {
   workEntryToolInput,
 } from "@egresscode/client-runtime/work-log/presentation";
 import { unwrapMcpWrapperToolDetail } from "@egresscode/shared/ecMcpToolPresentation";
-import { isJavaScriptReplTool } from "@egresscode/shared/toolActivity";
+import {
+  formatInternalSpillOutputLabel,
+  isJavaScriptReplTool,
+  sanitizeToolSpillPaths,
+} from "@egresscode/shared/toolActivity";
 import { formatWorkspaceRelativePath } from "../../filePathDisplay";
 import { m, type MessageResolver } from "../../i18n/messages";
 import { type TimelineWorkEntry, type TimelineRow } from "./timelineRowContext";
@@ -105,7 +109,7 @@ export function buildToolCallExpandedBody(
   const blocks: string[] = [];
   const seen = new Set<string>([visibleLabel.trim()]);
   const addBlock = (value: string | null | undefined) => {
-    const text = value?.trim();
+    const text = sanitizeToolSpillPaths(value ?? "", workspaceRoot).trim();
     if (!text || seen.has(text)) return;
     seen.add(text);
     blocks.push(text);
@@ -139,7 +143,9 @@ export function buildToolCallExpandedBody(
       : [],
   );
   const changedFiles = (workEntry.changedFiles ?? []).flatMap((filePath) => {
-    const formattedPath = formatWorkspaceRelativePath(filePath, workspaceRoot);
+    const formattedPath =
+      formatInternalSpillOutputLabel(filePath, workspaceRoot) ??
+      formatWorkspaceRelativePath(filePath, workspaceRoot);
     return viewedImagePaths.has(filePath) ||
       viewedImagePaths.has(formattedPath) ||
       filePath.trim() === detail ||

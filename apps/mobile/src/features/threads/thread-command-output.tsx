@@ -1,6 +1,7 @@
 import { T, useGT } from "gt-react-native";
 import type { EnvironmentId, ThreadId, TurnItemId } from "@egresscode/contracts";
 import { TERMINAL_PALETTES, terminalOutputSpans } from "@egresscode/shared/terminalOutput";
+import { sanitizeToolSpillPaths } from "@egresscode/shared/toolActivity";
 import type React from "react";
 import { useMemo, useRef } from "react";
 import { ScrollView, View } from "react-native";
@@ -34,7 +35,7 @@ export function ThreadCommandOutput(props: {
   );
   const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const followRef = useRef(true);
-  const text = data?.output.text ?? "";
+  const text = sanitizeToolSpillPaths(data?.output.text ?? "");
   const spans = useMemo(
     () => terminalOutputSpans(text, TERMINAL_PALETTES[props.themeAppearance]),
     [text, props.themeAppearance],

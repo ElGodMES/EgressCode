@@ -31,17 +31,23 @@ export function isEcDiffToolCall(input: ToolIdentity): boolean {
   return resolveEcMcpToolId(identity) === "ec_diff" || DIFF_LABEL.test(identity ?? "");
 }
 
-export function isEcDiffWorkEntry(
-  entry: Pick<
-    WorkLogPresentationEntry,
-    "label" | "toolTitle" | "toolData" | "structuredPayload" | "detail"
-  >,
-): boolean {
+type ToolWorkEntry = Pick<
+  WorkLogPresentationEntry,
+  "label" | "toolTitle" | "toolData" | "structuredPayload" | "detail"
+>;
+
+export function isEcDiffWorkEntry(entry: ToolWorkEntry): boolean {
+  return matchesEcWorkEntry(entry, "ec_diff", DIFF_LABEL);
+}
+
+export function isEcLessonReadWorkEntry(entry: ToolWorkEntry): boolean {
+  return matchesEcWorkEntry(entry, "ec_lesson_read", /^(?:read|reading) workspace lessons$/i);
+}
+
+function matchesEcWorkEntry(entry: ToolWorkEntry, toolId: string, label: RegExp): boolean {
   const wrapper = workEntryMcpWrapper(entry);
   if (wrapper) {
-    return (
-      isEcMcpServerName(wrapper.serverName) && resolveEcMcpToolId(wrapper.toolName) === "ec_diff"
-    );
+    return isEcMcpServerName(wrapper.serverName) && resolveEcMcpToolId(wrapper.toolName) === toolId;
   }
   const payload = entry.structuredPayload;
   const data =
@@ -57,7 +63,8 @@ export function isEcDiffWorkEntry(
   const payloadName = payload?.type === "dynamic_tool" ? payload.toolName : undefined;
   const toolName = isNamedTool(payloadName) ? payloadName : dataName;
   const title = [payload?.title, entry.toolTitle, entry.label].find(isNamedTool);
-  return isEcDiffToolCall({ toolName, title });
+  const identity = isNamedTool(toolName) ? toolName.trim() : title?.trim();
+  return resolveEcMcpToolId(identity) === toolId || label.test(identity ?? "");
 }
 
 export type ToolArgValueKind =

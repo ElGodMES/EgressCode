@@ -10,6 +10,24 @@ import {
   turnItemOutputText,
 } from "./itemDetail.ts";
 
+it("formats spill references in tool output and args while retaining structured JSON", () => {
+  const uri = "file://localhost/home/dev/.system_generated/steps/8/output.txt";
+  const path = "C:\\Users\\Jane Doe\\.system_generated\\steps\\8\\output.txt";
+  expect(turnItemOutputText(toolItem({ content: [{ type: "resource_link", uri }] }))).toBe(
+    "[truncated output (step 8)]",
+  );
+  expect(turnItemOutputText(toolItem({ content: [{ type: "resource", resource: { uri } }] }))).toBe(
+    "[truncated output (step 8)]",
+  );
+  expect(
+    turnItemOutputText(toolItem({ content: [{ type: "text", text: JSON.stringify({ path }) }] })),
+  ).toBe(JSON.stringify({ path: "[truncated output (step 8)]" }, null, 2));
+  expect(toolCallLines({ args: { path, nested: [path] } }).args).toEqual([
+    ["path", "truncated output (step 8)"],
+    ["nested", '["[truncated output (step 8)]"]'],
+  ]);
+});
+
 describe("isJsonToolText", () => {
   it.each([
     ['{"screenshot":{"mimeType":"image/png"}}', true],

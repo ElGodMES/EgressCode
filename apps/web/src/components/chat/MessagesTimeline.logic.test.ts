@@ -38,6 +38,7 @@ import {
   type MessagesTimelineRow,
   threadReadTargetId,
   workEntryDisplayLabel,
+  workEntryReadOutput,
 } from "./MessagesTimeline.logic";
 import { buildToolCallExpandedBody, workEntryIconName } from "./TimelineWorkEntryRow.logic";
 
@@ -5503,6 +5504,14 @@ describe("turn actor timeline rows", () => {
 });
 
 describe("Scope 1 MCP normalization and internal schema-read filtering", () => {
+  it("masks internal read paths without changing normal workspace output paths", () => {
+    const path = "/home/dev/.system_generated/steps/3/output.txt";
+    expect(workEntryReadOutput({ changedFiles: [path, "src/output.txt"] }, "/workspace/app")).toBe(
+      "truncated output (step 3)\n/workspace/app/src/output.txt",
+    );
+    expect(workEntryReadOutput({ changedFiles: [path] }, "/home/dev/.system_generated")).toBe(path);
+  });
+
   it("unwraps call_mcp_tool labels, target thread ids, and expanded bodies without wrapper duplication", () => {
     const fixture = makeStreamingTimelineFixture();
     const source = fixture.visibleTurnItems.find((row) => row.item.type === "dynamic_tool")!;

@@ -57,6 +57,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { toolActivityFaviconUrl } from "@egresscode/shared/favicon";
 import {
   isEcDiffWorkEntry,
+  isEcLessonReadWorkEntry,
   parseToolDiffOutput,
 } from "@egresscode/client-runtime/work-log/tool-diff";
 import { ToolCallArgsView, ToolDiffOutputView } from "./tool-diff-output";
@@ -1021,7 +1022,10 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
   const canExpand = row.canExpand && notifiedSubagentThreadId === undefined;
   const reasoning = row.projectedItem.item.type === "reasoning" ? row.projectedItem.item : null;
   const fetchedItem = fetchedDetail.data?.item ?? null;
-  const isRead = toolGroupAction(row.workEntry) === "read" && !isEcDiffWorkEntry(row.workEntry);
+  const isRead =
+    toolGroupAction(row.workEntry) === "read" &&
+    !isEcDiffWorkEntry(row.workEntry) &&
+    !isEcLessonReadWorkEntry(row.workEntry);
   const shownItem = fetchedItem ?? row.projectedItem.item;
   const call =
     expanded && !isRead && shownItem.type === "command_execution"

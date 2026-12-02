@@ -6,9 +6,25 @@ import {
   classifyToolArgValue,
   isEcDiffToolCall,
   isEcDiffWorkEntry,
+  isEcLessonReadWorkEntry,
   parseToolDiffOutput,
   tokenizeDiffCodeLine,
 } from "./toolDiff.ts";
+
+it("identifies lesson reads without treating a foreign wrapper as an EC tool", () => {
+  expect(isEcLessonReadWorkEntry({ label: "Reading workspace lessons" })).toBe(true);
+  expect(isEcLessonReadWorkEntry({ label: "Tool", toolTitle: "mcp__eccode__ec_lesson_read" })).toBe(
+    true,
+  );
+  const wrapped = (ServerName: string) => ({
+    label: "Read workspace lessons",
+    toolTitle: "call_mcp_tool",
+    toolData: { input: { ServerName, ToolName: "ec_lesson_read", Arguments: {} } },
+  });
+  expect(isEcLessonReadWorkEntry(wrapped("eccode"))).toBe(true);
+  expect(isEcLessonReadWorkEntry(wrapped("example"))).toBe(false);
+  expect(isEcLessonReadWorkEntry({ label: "Read file" })).toBe(false);
+});
 
 describe("diff tool identity", () => {
   it.each([

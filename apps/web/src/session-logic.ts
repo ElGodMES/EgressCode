@@ -17,7 +17,11 @@ import {
   type TurnItemId,
 } from "@egresscode/contracts";
 import { extractToolActivityPresentation } from "@egresscode/client-runtime/work-log/tool-presentation";
-import { classifyToolActivity, collectToolFilePaths } from "@egresscode/shared/toolActivity";
+import {
+  classifyToolActivity,
+  collectToolFilePaths,
+  formatInternalSpillOutputLabel,
+} from "@egresscode/shared/toolActivity";
 import { formatReadToolLabel, formatSearchToolLabel } from "@egresscode/shared/toolActivityCopy";
 import type { HtmlRenderReference } from "@egresscode/shared/htmlRender";
 import { turnItemDetailRevision } from "@egresscode/client-runtime/work-log/item-detail";
@@ -483,7 +487,11 @@ function projectedWorkEntry(
         label:
           title ??
           (classified === "read"
-            ? formatReadToolLabel(readPath ?? "", 0, resolve)
+            ? formatReadToolLabel(
+                formatInternalSpillOutputLabel(readPath ?? "") ?? readPath ?? "",
+                0,
+                resolve,
+              )
             : classified === "search"
               ? (formatSearchToolLabel({ input: item.input }, resolve) ??
                 item.toolName ??

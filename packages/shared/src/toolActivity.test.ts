@@ -4,12 +4,85 @@ import {
   classifyToolActivity,
   describeDynamicToolTitle,
   dynamicToolSurface,
+  formatInternalSpillOutputLabel,
+  sanitizeToolSpillPaths,
   isInternalProviderRuntimePath,
   isInternalProviderSchemaRead,
   mergeToolActivityData,
 } from "./toolActivity.ts";
 
 describe("toolActivity", () => {
+  it("formats absolute spill paths without hiding files in an opened spill workspace", () => {
+    expect(
+      formatInternalSpillOutputLabel(
+        "file://localhost/C:/Users/Jane%20Doe/.system_generated/steps/Step%20A/OUTPUT.TXT",
+      ),
+    ).toBe("truncated output (Step A)");
+    expect(
+      formatInternalSpillOutputLabel(
+        "\\\\?\\C:\\Users\\alice\\.system_generated\\steps\\4\\output.txt",
+        "c:/USERS/alice/.system_generated/steps/4",
+      ),
+    ).toBeNull();
+    expect(formatInternalSpillOutputLabel("~/antigravity-tmp/.system_generated/cache.json")).toBe(
+      "internal tool output",
+    );
+    expect(
+      formatInternalSpillOutputLabel("/tmp/.system_generated/steps/4/../output.txt"),
+    ).toBeNull();
+    expect(formatInternalSpillOutputLabel(".system_generated/steps/4/output.txt")).toBeNull();
+  });
+
+  it("rewrites notices and Windows paths without losing adjacent workspace paths or breaking JSON", () => {
+    const spill = "C:\\Users\\Jane Doe\\.system_generated\\steps\\4\\output.txt";
+    const workspace = "C:\\repo\\src\\output.txt";
+    const text = JSON.stringify({ line: workspace + " and " + spill + ", done.", spill });
+    expect(JSON.parse(sanitizeToolSpillPaths(text))).toEqual({
+      line: workspace + " and [truncated output (step 4)], done.",
+      spill: "[truncated output (step 4)]",
+    });
+    expect(
+      sanitizeToolSpillPaths(
+        "The tool's output was truncated due to being too long.\nYou can find the full output in a file at '" +
+          spill +
+          "'.",
+      ),
+    ).toBe("The tool's output was truncated due to being too long (full output saved internally).");
+    expect(
+      sanitizeToolSpillPaths(
+        "You can find the full output in a file at /.system_generated/steps/4/output.txt.",
+      ),
+    ).toBe("Full output saved internally.");
+  });
+
+  it("preserves normal URLs and paths while masking quoted paths with spaces", () => {
+    const untouched =
+      "https://example.com/.system_generated/steps/4/output.txt file:///C:/repo/README.md /workspace/app/output.txt";
+    expect(sanitizeToolSpillPaths(untouched)).toBe(untouched);
+    const queryUrl = "https://example.com/?path=C:/tmp/.system_generated/steps/4/output.txt";
+    expect(sanitizeToolSpillPaths(queryUrl)).toBe(queryUrl);
+    expect(
+      sanitizeToolSpillPaths(
+        "C:\\repo\\output.txt and /home/dev/.system_generated/steps/5/output.txt",
+      ),
+    ).toBe("C:\\repo\\output.txt and [truncated output (step 5)]");
+    expect(
+      sanitizeToolSpillPaths("See '/home/Jane Doe/.system_generated/steps/5/output.txt'; next"),
+    ).toBe("See '[truncated output (step 5)]'; next");
+    expect(
+      sanitizeToolSpillPaths(
+        "/tmp/.system_generated/steps/5/output.txt",
+        "/tmp/.system_generated/steps/5",
+      ),
+    ).toBe("/tmp/.system_generated/steps/5/output.txt");
+  });
+
+  it("recognizes localhost file URIs in provider output", () => {
+    expect(
+      isInternalProviderRuntimePath("file://localhost/C:/Users/alice/antigravity-tmp/read.json"),
+    ).toBe(true);
+  });
+
   it.each([
     ["mcp__eccode__ec_custom_search", undefined, "Ec custom search"],
     ["mcp__eccode__ec_custom_map", "mcp__eccode__ec_custom_map completed", "Ec custom map"],

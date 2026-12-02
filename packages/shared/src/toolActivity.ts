@@ -428,13 +428,20 @@ const INTERNAL_PROVIDER_DIRECTORY =
   /\/(?:userdata\/providers|antigravity-tmp|antigravity-acp\/brain\/[^/]+\/(?:mcp|\.system_generated))(?=\/|$)/u;
 
 function stripLocalFileUri(value: string): string {
-  return value
-    .trim()
-    .replace(/^file:\/\/\/?(?=[a-z]:[\\/])/iu, "")
-    .replace(/^file:\/\//iu, "");
+  let path = value.trim();
+  if (/^file:\/\//i.test(path)) {
+    path = path.replace(/^file:\/\/(?:localhost(?=\/))?/i, "");
+    try {
+      path = decodeURIComponent(path);
+    } catch {
+      // Keep malformed URI escapes literal.
+    }
+    path = path.replace(/^\/(?=[a-z]:[\\/]|\\\\\?\\)/i, "");
+  }
+  return path.replace(/^\\\\\?\\(?=[a-z]:[\\/])/i, "");
 }
 
-function normalizeRuntimePath(value: string): string {
+function normalizeRuntimePath(value: string, preserveCase = false): string {
   const path = stripLocalFileUri(value).replaceAll("\\", "/");
   const segments: string[] = [];
   for (const segment of path.split("/")) {
@@ -442,7 +449,7 @@ function normalizeRuntimePath(value: string): string {
     else if (segment && segment !== ".") segments.push(segment);
   }
   const normalized = `/${segments.join("/")}`;
-  return /^(?:[a-z]:\/|\/\/)/i.test(path) ? normalized.toLowerCase() : normalized;
+  return !preserveCase && /^(?:[a-z]:\/|\/\/)/i.test(path) ? normalized.toLowerCase() : normalized;
 }
 
 export function isInternalProviderRuntimePath(rawPath: string, workspaceRoot?: string | null) {
@@ -455,6 +462,103 @@ export function isInternalProviderRuntimePath(rawPath: string, workspaceRoot?: s
   const directory = path.slice(0, match.index + match[0].length);
   const root = normalizeRuntimePath(workspaceRoot);
   return root !== directory && !root.startsWith(`${directory}/`);
+}
+
+function parseInternalSpillOutputPath(
+  rawPath: string,
+  workspaceRoot?: string | null,
+): { readonly stepId?: string } | null {
+  const stripped = stripLocalFileUri(rawPath);
+  if (!/^(?:[a-z]:[\\/]|~[\\/]|[\\/])/i.test(stripped)) return null;
+
+  const path = normalizeRuntimePath(rawPath, true);
+  const step = /\/\.system_generated\/steps\/([^/]+)\/output\.txt$/i.exec(path);
+  const marker = step ?? /\/\.system_generated\//i.exec(path);
+  if (!marker || (!step && !isInternalProviderRuntimePath(rawPath, workspaceRoot))) return null;
+
+  if (workspaceRoot) {
+    const directory = normalizeRuntimePath(rawPath).slice(
+      0,
+      marker.index + "/.system_generated".length,
+    );
+    const root = normalizeRuntimePath(workspaceRoot);
+    if (root === directory || root.startsWith(directory + "/")) return null;
+  }
+
+  return step?.[1] ? { stepId: step[1] } : {};
+}
+
+export function formatInternalSpillOutputLabel(
+  rawPath: string,
+  workspaceRoot?: string | null,
+): string | null {
+  const spill = parseInternalSpillOutputPath(rawPath, workspaceRoot);
+  if (!spill) return null;
+  const step = spill.stepId;
+  if (!step) return "internal tool output";
+  return /^step[-_\s]/i.test(step)
+    ? "truncated output (" + step + ")"
+    : "truncated output (step " + step + ")";
+}
+
+const SPILL_SEPARATOR = /(?:\\\\|[\\/])/.source;
+const SPILL_QUOTE = /["'`]/.source;
+const SPILL_QUOTED_BODY = /[^\r\n"'`<>]*?/.source;
+const SPILL_CHAR = /[^\s"'`<>,;:()[\]{}]/.source;
+const SPILL_DRIVE_PREFIX = /(?:\\{2,4}\?\\{1,2})?[a-z]:/.source;
+const SPILL_URI_PREFIX = /file:\/\/(?:localhost)?/.source;
+const SPILL_START = `(?:${SPILL_URI_PREFIX}|(?:${SPILL_DRIVE_PREFIX}|~?)(?=${SPILL_SEPARATOR}))`;
+const SPILL_DIRECTORY = String.raw`${SPILL_SEPARATOR}\.system_generated${SPILL_SEPARATOR}`;
+const SPILL_STEP_ID = /[^\\/\s"'`<>]+/.source;
+const SPILL_STEP = String.raw`${SPILL_DIRECTORY}steps${SPILL_SEPARATOR}${SPILL_STEP_ID}${SPILL_SEPARATOR}output\.txt`;
+const SPILL_TOKEN_END = /(?=\.?(?:$|[\s"'`<>,;)\]}:(]))/.source;
+const SPILL_NOTICE_INTRO =
+  /(The tool's output was truncated due to being too long\.\s*)?You can find the full output in a file at\s+/
+    .source;
+const SPILL_NOTICE = new RegExp(
+  String.raw`${SPILL_NOTICE_INTRO}(${SPILL_QUOTE}?)(${SPILL_START}${SPILL_QUOTED_BODY}${SPILL_STEP})\2\.?${SPILL_TOKEN_END}`,
+  "gi",
+);
+
+const SPILL_OTHER_END = /[^\s"'`<>,;:().[\]{}]/.source;
+const SPILL_WINDOWS_BODY = /(?:(?![ \t]+~?[\\/])[^\r\n"'`<>:])*?/.source;
+const SPILL_HTTP_URL = /https?:\/\/[^\s"'`<>]+/.source;
+const SPILL_TOKEN_START = /(?<![\w\\/.:~%-])/.source;
+const SPILL_QUOTED = String.raw`(${SPILL_QUOTE})(${SPILL_START}${SPILL_QUOTED_BODY}(?:${SPILL_STEP}|${SPILL_DIRECTORY}${SPILL_QUOTED_BODY}))\1`;
+const SPILL_BARE = `(${SPILL_DRIVE_PREFIX}(?=${SPILL_SEPARATOR})${SPILL_WINDOWS_BODY}${SPILL_STEP}|${SPILL_START}${SPILL_CHAR}*?(?:${SPILL_STEP}|${SPILL_DIRECTORY}${SPILL_CHAR}*${SPILL_OTHER_END}))${SPILL_TOKEN_END}`;
+const SPILL_TOKENS = new RegExp(
+  `${SPILL_TOKEN_START}(?:${SPILL_HTTP_URL}|${SPILL_QUOTED}|${SPILL_BARE})`,
+  "gi",
+);
+
+function unescapeSpillPath(path: string): string {
+  const extendedPrefix = /^(?:file:\/\/(?:localhost)?\/?)?\\\\\?\\(?!\\)/i.exec(path)?.[0] ?? "";
+  return extendedPrefix + path.slice(extendedPrefix.length).replaceAll("\\\\", "\\");
+}
+
+export function sanitizeToolSpillPaths(text: string, workspaceRoot?: string | null): string {
+  if (!/\.system_generated|antigravity-tmp/i.test(text)) return text;
+  return text
+    .replace(SPILL_NOTICE, (match, intro: string | undefined, _quote: string, path: string) => {
+      if (!parseInternalSpillOutputPath(unescapeSpillPath(path), workspaceRoot)) return match;
+      return intro
+        ? "The tool's output was truncated due to being too long (full output saved internally)."
+        : "Full output saved internally.";
+    })
+    .replace(
+      SPILL_TOKENS,
+      (match, quote: string | undefined, quoted: string | undefined, bare: string | undefined) => {
+        const path = quoted ?? bare;
+        if (!path) return match;
+        const label = formatInternalSpillOutputLabel(unescapeSpillPath(path), workspaceRoot);
+        if (!label) return match;
+        const safeLabel = label.replace(/["\\\u0000-\u001f]/g, (character) =>
+          encodeURIComponent(character),
+        );
+        const boundary = quote ?? "";
+        return boundary + "[" + safeLabel + "]" + boundary;
+      },
+    );
 }
 
 const INSPECTION_TITLE =

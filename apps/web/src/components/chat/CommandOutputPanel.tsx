@@ -1,6 +1,7 @@
 import type { CommandOutputView } from "@egresscode/client-runtime/state/command-output";
 import type { EnvironmentId, ThreadId, TurnItemId } from "@egresscode/contracts";
 import { TERMINAL_PALETTES, terminalOutputSpans } from "@egresscode/shared/terminalOutput";
+import { sanitizeToolSpillPaths } from "@egresscode/shared/toolActivity";
 import { T, Var } from "gt-react";
 import { useLayoutEffect, useRef } from "react";
 
@@ -40,7 +41,7 @@ export function CommandOutputPanel(props: {
   useInitialOutputReady(data === null && !error, props.onInitialOutputReady);
   const scrollRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
-  const text = data?.output.text ?? "";
+  const text = sanitizeToolSpillPaths(data?.output.text ?? "");
   const { resolvedTheme } = useTheme();
 
   // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- pins the output scroller's scrollTop to the bottom after each commit while the user follows

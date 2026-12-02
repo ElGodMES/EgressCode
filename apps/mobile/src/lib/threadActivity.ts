@@ -42,7 +42,10 @@ import {
   type WorkLogToolLifecycleStatus,
   workEntryHiddenByToolCallVisibility,
 } from "@egresscode/client-runtime/work-log/presentation";
-import { isEcDiffWorkEntry } from "@egresscode/client-runtime/work-log/tool-diff";
+import {
+  isEcDiffWorkEntry,
+  isEcLessonReadWorkEntry,
+} from "@egresscode/client-runtime/work-log/tool-diff";
 import type { ToolCallVisibility } from "@egresscode/contracts/settings";
 import {
   isEcMcpServerName,
@@ -77,7 +80,9 @@ import {
 import {
   classifyToolActivity,
   collectToolFilePaths,
+  formatInternalSpillOutputLabel,
   isJavaScriptReplTool,
+  sanitizeToolSpillPaths,
 } from "@egresscode/shared/toolActivity";
 import {
   dynamicToolTitle,
@@ -333,7 +338,7 @@ export function workEntryRowLabel(
     const [firstPath] = entry.changedFiles ?? collectToolFilePaths(entry.toolData);
     if (firstPath) {
       return formatReadToolLabel(
-        firstPath,
+        formatInternalSpillOutputLabel(firstPath) ?? firstPath,
         Math.max(0, (entry.changedFiles?.length ?? 1) - 1),
         resolve,
       );
@@ -344,7 +349,7 @@ export function workEntryRowLabel(
     entry.command ??
     (isToolRead || (!expanded && (action === "code-search" || action === "search"))
       ? null
-      : entry.detail) ??
+      : entry.detail && sanitizeToolSpillPaths(entry.detail)) ??
     (entry.changedFiles?.length
       ? entry.changedFiles.length === 1
         ? entry.changedFiles[0]!
@@ -725,7 +730,11 @@ function itemSummary(
       });
       if (classified === "read") {
         const [path] = collectToolFilePaths({ input: item.input });
-        return formatReadToolLabel(path ?? "", 0, resolve);
+        return formatReadToolLabel(
+          formatInternalSpillOutputLabel(path ?? "") ?? path ?? "",
+          0,
+          resolve,
+        );
       }
       if (classified === "search") {
         return (
@@ -889,15 +898,17 @@ export function formatItemFullDetail(
   row: OrchestrationV2ProjectedTurnItem,
   item: OrchestrationV2TurnItem,
 ): string {
-  return JSON.stringify(
-    {
-      visibility: row.visibility,
-      sourceThreadId: row.sourceThreadId,
-      sourceItemId: row.sourceItemId,
-      item: toolItemForDisplay(item),
-    },
-    null,
-    2,
+  return sanitizeToolSpillPaths(
+    JSON.stringify(
+      {
+        visibility: row.visibility,
+        sourceThreadId: row.sourceThreadId,
+        sourceItemId: row.sourceItemId,
+        item: toolItemForDisplay(item),
+      },
+      null,
+      2,
+    ),
   );
 }
 
@@ -915,8 +926,9 @@ function toFeedActivity(
   const readPaths =
     item.type === "dynamic_tool" &&
     toolGroupAction(workEntry) === "read" &&
-    !isEcDiffWorkEntry(workEntry)
-      ? collectToolFilePaths(item)
+    !isEcDiffWorkEntry(workEntry) &&
+    !isEcLessonReadWorkEntry(workEntry)
+      ? collectToolFilePaths(item).map((path) => formatInternalSpillOutputLabel(path) ?? path)
       : null;
   const getFullDetail = memoizeValue(() =>
     item.type === "proposed_plan"

@@ -84,8 +84,10 @@ import { dynamicToolTitle } from "@egresscode/shared/toolActivity";
 import { formatWorkspaceRelativePath } from "../../filePathDisplay";
 import {
   collectToolFilePaths,
+  formatInternalSpillOutputLabel,
   formatReadToolLabel,
   formatSearchToolLabel,
+  sanitizeToolSpillPaths,
 } from "@egresscode/shared/toolActivity";
 import { isWindowsAbsolutePath } from "@egresscode/shared/path";
 
@@ -155,8 +157,10 @@ function workEntryReadRawPaths(entry: WorkLogEntry): readonly string[] {
 }
 
 function workEntryReadPaths(entry: WorkLogEntry, workspaceRoot: string | undefined): string[] {
-  return workEntryReadRawPaths(entry).map((filePath) =>
-    formatWorkspaceRelativePath(filePath, workspaceRoot),
+  return workEntryReadRawPaths(entry).map(
+    (filePath) =>
+      formatInternalSpillOutputLabel(filePath, workspaceRoot) ??
+      formatWorkspaceRelativePath(filePath, workspaceRoot),
   );
 }
 
@@ -185,7 +189,7 @@ export function workEntryDisplayLabel(entry: WorkLogEntry, workspaceRoot: string
     entry.projectedItem?.item.type === "error" && entry.projectedItem.item.retry !== undefined;
   const title = workEntryDynamicToolTitle(entry);
   if (title) return title;
-  const compactDetail = entry.detail?.trim();
+  const compactDetail = sanitizeToolSpillPaths(entry.detail ?? "", workspaceRoot).trim();
   const detailIsSearchOutput =
     (action === "code-search" || action === "search") && /[\r\n]/.test(compactDetail ?? "");
   if (compactDetail && !providerRetry && action !== "read" && !detailIsSearchOutput) {
@@ -193,7 +197,9 @@ export function workEntryDisplayLabel(entry: WorkLogEntry, workspaceRoot: string
   }
   const [firstPath] = entry.changedFiles ?? [];
   if (firstPath) {
-    const path = formatWorkspaceRelativePath(firstPath, workspaceRoot);
+    const path =
+      formatInternalSpillOutputLabel(firstPath, workspaceRoot) ??
+      formatWorkspaceRelativePath(firstPath, workspaceRoot);
     return entry.changedFiles!.length === 1
       ? path
       : `${path} +${entry.changedFiles!.length - 1} more`;
@@ -245,6 +251,8 @@ export function workEntryReadOutput(
     ...new Set(
       workEntryReadRawPaths(entry as WorkLogEntry)
         .map((path) => {
+          const spill = formatInternalSpillOutputLabel(path, workspaceRoot);
+          if (spill !== null) return spill;
           const trimmed = path.trim().replaceAll("\\", "/");
           if (!workspaceRoot || trimmed.startsWith("/") || isWindowsAbsolutePath(trimmed)) {
             return trimmed;

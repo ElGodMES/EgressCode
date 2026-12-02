@@ -688,6 +688,31 @@ describe("buildThreadFeed", () => {
     },
   );
 
+  it("masks spill paths in read cards and preserves lesson arguments in expanded details", () => {
+    const path = "/home/dev/.system_generated/steps/3/output.txt";
+    const makeActivity = (toolName: string, input: unknown) => {
+      const item: OrchestrationV2TurnItem = {
+        ...base("read", "2026-06-20T00:00:03.000Z", 2),
+        type: "dynamic_tool",
+        toolName,
+        input,
+        output: null,
+      };
+      return buildThreadFeed([projected(item, 0)]).flatMap((entry) =>
+        entry.type === "activity-group" ? entry.activities : [],
+      )[0]!;
+    };
+    const read = makeActivity("Read", { path });
+    expect(workEntryRowLabel(read.workEntry)).toBe("Read truncated output (step 3)");
+    expect(read.getFullDetail()).toBe("truncated output (step 3)");
+    const lesson = makeActivity("mcp__eccode__ec_lesson_read", {
+      root: path,
+      query: "retain query",
+    });
+    expect(lesson.getFullDetail()).toContain("retain query");
+    expect(lesson.getFullDetail()).not.toContain(".system_generated");
+  });
+
   it("omits cached tool output and patch bodies from expanded and copied activity", () => {
     const rawOutput = "RAW_TOOL_OUTPUT";
     const items: OrchestrationV2TurnItem[] = [
