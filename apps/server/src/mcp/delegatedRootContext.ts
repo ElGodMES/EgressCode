@@ -61,6 +61,7 @@ import {
   resolveRegisteredProjectLessonPath,
 } from "./projectLessonStorage.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import { readProjectLessonsSnapshot } from "./projectLessonOverlay.ts";
 import { ReviewToolkit } from "./toolkits/review/tools.ts";
 import { ScratchpadToolkit } from "./toolkits/scratchpad/tools.ts";
 import { WorkspaceToolkit } from "./toolkits/workspace/tools.ts";
@@ -1186,7 +1187,17 @@ interface LessonSectionSelection extends SimMemoryContextSelection {
   readonly spans: ReadonlyArray<SimMemorySpan>;
 }
 
+export interface PreinjectedLessons {
+  readonly canonicalRoot: string;
+  readonly signature: string;
+  readonly role: LessonRole | undefined;
+  readonly lessonCount: number;
+  readonly truncated: boolean;
+  readonly block: string;
+}
+
 export interface PreinjectedRootContextSelection {
+  readonly preinjectedLessons?: PreinjectedLessons;
   readonly text: string | undefined;
   readonly selectedSimMemory: ReadonlyArray<SimMemoryInjectedRef>;
   readonly selectedSimMemorySpans?: ReadonlyArray<SimMemorySpan>;
@@ -1666,7 +1677,10 @@ const ORCHESTRATOR_TOOL_MAP_SECTION = [
 
 function renderPreinjectedContext(
   root: string,
-  snapshot: CachedRootSnapshot<ReadonlyArray<ParsedRootLesson>>,
+  snapshot: CachedRootSnapshot<ReadonlyArray<ParsedRootLesson>> & {
+    readonly lessonSignature?: string | undefined;
+    readonly lessonCanonicalRoot?: string | undefined;
+  },
   {
     task,
     role,
@@ -1765,7 +1779,26 @@ function renderPreinjectedContext(
   }));
   const original = `${openTag}${originalInner}${closeTag}`;
   const selectedSimMemorySpans = filterSimMemorySpans(original, text, spans);
-  return { text, selectedSimMemory: selectedSimMemorySpans.map(simRef), selectedSimMemorySpans };
+  const lessonBlock = lessons.text;
+  return {
+    text,
+    selectedSimMemory: selectedSimMemorySpans.map(simRef),
+    selectedSimMemorySpans,
+    ...(snapshot.lessonSignature !== undefined &&
+    lessons.selected.length > 0 &&
+    inner.includes(lessonBlock)
+      ? {
+          preinjectedLessons: {
+            canonicalRoot: snapshot.lessonCanonicalRoot ?? root,
+            signature: snapshot.lessonSignature,
+            role,
+            lessonCount: lessons.selected.length,
+            truncated: lessons.selected.length < snapshot.lessons.length,
+            block: lessonBlock,
+          },
+        }
+      : {}),
+  };
 }
 
 const readFileStamp = (fileSystem: FileSystem.FileSystem, targetPath: string) =>
@@ -1871,8 +1904,11 @@ const readTeamAdaptiveDecision = Effect.fn("DelegatedRootContext.readTeamAdaptiv
 function formatChecklistItemLine(
   item: OrchestrationV2ThreadScratchpadItem,
   independentReviewer: boolean,
+  active: boolean,
 ): string {
   const ownerPart = !independentReviewer && item.owner ? ` (${item.owner})` : "";
+  const summary = `- [${item.status}] ${item.id}${ownerPart} ${item.text}`;
+  if (!active) return summary;
   const details: Array<string> = [];
   if (item.files !== undefined && item.files.length > 0) {
     details.push(`files=[${item.files.slice(0, independentReviewer ? 16 : 8).join(", ")}]`);
@@ -1898,7 +1934,7 @@ function formatChecklistItemLine(
     details.push(`evidence=[${evidenceSummary}]`);
   }
   const suffix = details.length === 0 ? "" : ` | ${details.join("; ")}`;
-  return `- [${item.status}] ${item.id}${ownerPart} ${item.text}${suffix}`;
+  return `${summary}${suffix}`;
 }
 
 function formatVerificationReceiptsSection(
@@ -1930,6 +1966,7 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
   input: Omit<DelegatedRootContextLoadInput, "root"> & {
     readonly root: string | undefined;
     readonly teamScope?: TeamScratchpadScope;
+    readonly activeChecklistItemId?: string | undefined;
     readonly adaptiveDecision?: AdaptiveExecutionDecision | undefined;
     readonly usageSaver?: UsageSaverSettings | undefined;
     readonly contextWindowTokens?: number | null | undefined;
@@ -2012,7 +2049,12 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
       : `<preinjected_workspace_context root="${escapeXmlAttribute(input.root)}" />`);
 
   const sectionBudget = Math.max(1_024, adaptiveBudgetBytes);
-  const items = checklist.items.map((item) => formatChecklistItemLine(item, independentReviewer));
+  const activeId = input.activeChecklistItemId?.trim();
+  const isActive = (item: OrchestrationV2ThreadScratchpadItem) =>
+    activeId === undefined ? item.status === "in_progress" : item.id === activeId;
+  const items = checklist.items
+    .toSorted((a, b) => Number(isActive(b)) - Number(isActive(a)))
+    .map((item) => formatChecklistItemLine(item, independentReviewer, isActive(item)));
   // Strict zero-chat-context isolation: never inject any ec_scratchpad entries into independent reviewers.
   const scratchpadNotes = independentReviewer ? "" : scratchpad.notes;
   const receiptsSection = independentReviewer
@@ -2325,7 +2367,36 @@ export function createDelegatedRootContextLoader(options?: {
         signals: extractTextSignals(lesson.text),
         updatedAtMs: Date.parse(lesson.updatedAt) || 0,
       }));
-      return renderPreinjectedContext(root, { ...snapshot, lessons }, input);
+      const config = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+      const projectStore = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
+      const lessonSnapshot =
+        lessons.length > 0 &&
+        authorizedProjectId !== undefined &&
+        Option.isSome(config) &&
+        Option.isSome(projectStore)
+          ? yield* Effect.gen(function* () {
+              const canonicalRoot = yield* (yield* FileSystem.FileSystem).realPath(root);
+              const overlayPath = yield* resolveRegisteredProjectLessonPath(
+                root,
+                config.value.stateDir,
+                authorizedProjectId,
+              );
+              const hashes = yield* readProjectLessonsSnapshot({
+                workspaceRoot: canonicalRoot,
+                overlayPath,
+                stateDir: config.value.stateDir,
+                authorizedProjectId,
+              });
+              return {
+                lessonCanonicalRoot: canonicalRoot,
+                lessonSignature: `${hashes.seed.contentHash}:${hashes.overlay.contentHash}`,
+              };
+            }).pipe(
+              Effect.provideService(ProjectStore.ProjectStoreV2, projectStore.value),
+              Effect.catchCause(() => Effect.undefined),
+            )
+          : undefined;
+      return renderPreinjectedContext(root, { ...snapshot, ...lessonSnapshot, lessons }, input);
     }).pipe(Effect.catchCause(() => Effect.succeed(emptyRootContext)));
   });
 

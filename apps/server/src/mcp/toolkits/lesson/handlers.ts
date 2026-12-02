@@ -847,6 +847,7 @@ const handlers = {
         const caller = yield* resolveWorkspaceCallerIdentity(runState);
         const query = {
           runKey: caller.runKey,
+          sessionKey: caller.sessionKey,
           threadId: caller.threadId,
           canonicalRoot: location.root,
           signature: `${snapshot.seed.contentHash}:${snapshot.overlay.contentHash}`,

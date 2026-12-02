@@ -10,6 +10,9 @@ import {
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
+  type OrchestrationV2Run,
+  ProviderThreadId,
+  RunId,
   type ServerSettings as ServerSettingsModel,
   ProjectId,
   ProviderDriverKind,
@@ -49,6 +52,8 @@ import {
 } from "../../../teamScratchpadStore.ts";
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
 import { advertisedJsonSchema } from "../../advertisedJsonSchema.ts";
+import { computeProjectLessonContentHash } from "../../projectLessonOverlay.ts";
+import { WorkspaceRunState } from "../../WorkspaceRunState.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { idleThreadProjection, liveThreadShell } from "../../McpToolAccess.testkit.ts";
@@ -257,6 +262,7 @@ const makeLayer = (input: {
   readonly onGetThreadShell?: (id: ThreadId) => void;
   readonly subagents?: ReadonlyArray<OrchestrationV2Subagent>;
   readonly messages?: ReadonlyArray<OrchestrationV2ConversationMessage>;
+  readonly runs?: () => ReadonlyArray<OrchestrationV2Run>;
   readonly configLayer?: Layer.Layer<ServerConfig.ServerConfig, PlatformError.PlatformError>;
 }) => {
   const shells = input.shells ?? {
@@ -327,6 +333,7 @@ const makeLayer = (input: {
       getThreadRecords: (id, _fields, filter) =>
         Effect.succeed({
           ...idleThreadProjection(shells[id] ?? liveThreadShell(id)),
+          runs: input.runs?.() ?? [],
           messages: input.messages?.filter((message) => message.threadId === id) ?? [],
           subagents: subagentRecords.filter(
             (task) =>
@@ -502,6 +509,64 @@ it("advertises lesson roles and severities as strings and hides all and force", 
     severity: { type: "string", enum: ["high", "medium", "low"] },
   });
 });
+
+it.effect("reuses startup and cross-run lessons only in the same provider conversation", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const seed = path.join(root, ".agents", "lessons.md");
+      const raw = "## 2026-11-18\n- 00000001 Keep a focused regression test.\n";
+      yield* fs.makeDirectory(path.dirname(seed), { recursive: true });
+      yield* fs.writeFileString(seed, raw);
+      yield* pinClock;
+      const state = yield* WorkspaceRunState;
+      let ordinal = 1;
+      let providerThreadId = ProviderThreadId.make("conversation-a");
+      const runs = () => [
+        {
+          id: RunId.make(`run-${ordinal}`),
+          providerThreadId,
+          status: "running",
+          ordinal,
+          requestedAt: PINNED_UTC,
+        } as OrchestrationV2Run,
+      ];
+      state.seedPreinjectedLessonRead({
+        threadId: parentThreadId,
+        sessionKey: `provider-thread:${providerThreadId}`,
+        canonicalRoot: root,
+        signature: `${computeProjectLessonContentHash(raw)}:${computeProjectLessonContentHash(null)}`,
+        role: undefined,
+        truncated: false,
+        lessonCount: 1,
+      });
+
+      const parent = makeLayer({ callerId: parentThreadId, workspaceRoot: root, runs });
+      const other = makeLayer({ callerId: childThreadId, workspaceRoot: root, runs });
+      const read = (params: Record<string, unknown> = {}) => call("ec_lesson_read", params);
+      expect(yield* read().pipe(Effect.provide(parent))).toMatchObject({
+        deduplicated: true,
+        note: expect.stringContaining("startup context"),
+      });
+      expect((yield* read({ force: true }).pipe(Effect.provide(parent)))?.lessons).toHaveLength(1);
+      ordinal++;
+      expect(yield* read().pipe(Effect.provide(parent))).toMatchObject({
+        deduplicated: true,
+        note: expect.stringContaining("earlier in this conversation"),
+      });
+      expect((yield* read().pipe(Effect.provide(other)))?.lessons).toHaveLength(1);
+      providerThreadId = ProviderThreadId.make("conversation-b");
+      expect((yield* read().pipe(Effect.provide(parent)))?.lessons).toHaveLength(1);
+      yield* Effect.gen(function* () {
+        yield* call("ec_lesson_add", { text: "Check the persisted receipt before returning." });
+        expect((yield* read())?.lessons).toHaveLength(2);
+        expect(yield* read()).toMatchObject({ deduplicated: true });
+      }).pipe(Effect.provide(parent));
+    }),
+  ).pipe(Effect.provide(Layer.merge(NodeServices.layer, WorkspaceRunState.layerTest()))),
+);
 
 it.effect("deduplicates unchanged lesson reads across equivalent roots and concurrent calls", () =>
   Effect.scoped(

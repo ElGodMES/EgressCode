@@ -2,6 +2,7 @@ import {
   isDelegatedAppThread,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
+  type OrchestrationV2ThreadScratchpadItem,
   OrchestratorMcpFailure,
   type ThreadId,
 } from "@egresscode/contracts";
@@ -32,7 +33,11 @@ import {
   teamScratchpadScope,
   type TeamScratchpadScope,
 } from "../../../teamScratchpadStore.ts";
-import { acpCallerInlineCapBytes } from "../../acpCallers.ts";
+import { callerInlineCapBytes } from "../../acpCallers.ts";
+import {
+  resolveWorkspaceCallerIdentity,
+  resolveWorkspaceRunState,
+} from "../../WorkspaceRunState.ts";
 import {
   delegatedRoleFromPrompt,
   isIndependentReviewerTask,
@@ -220,14 +225,13 @@ const resolveCallerInlineCapBytes = Effect.fn("ScratchpadHandlers.resolveCallerI
   function* () {
     const invocation = yield* McpInvocationContext.McpInvocationContext;
     const providerInstanceId = invocation.thread?.providerInstanceId;
-    if (providerInstanceId === undefined) return undefined;
     const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
     const providers = Option.isSome(registry) ? yield* registry.value.getProviders : undefined;
     const settingsService = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
     const settings = Option.isSome(settingsService)
       ? yield* settingsService.value.getSettings.pipe(Effect.orElseSucceed(() => undefined))
       : undefined;
-    return acpCallerInlineCapBytes({
+    return callerInlineCapBytes({
       providerInstanceId,
       providers,
       providerInstances: settings?.providerInstances,
@@ -277,7 +281,10 @@ function capScratchpadReadForInline<Entry extends { readonly text: string }>(
 ): ScratchpadReadInlineResponse<Entry> {
   const serializedBytes = (value: ScratchpadReadInlineResponse<Entry>) =>
     Buffer.byteLength(JSON.stringify(value), "utf8");
-  if (serializedBytes(response) <= capBytes) return response;
+  const compact = response.entries?.length
+    ? { ...response, notes: response.truncated ? scratchpadInlineHint(capBytes) : "" }
+    : response;
+  if (serializedBytes(compact) <= capBytes) return compact;
   const hint = scratchpadInlineHint(capBytes);
   const withNotes = (
     base: ScratchpadReadInlineResponse<Entry>,
@@ -313,7 +320,7 @@ function capScratchpadReadForInline<Entry extends { readonly text: string }>(
     keepMode === "head" ? entries.slice(0, count) : entries.slice(entries.length - count);
   const candidateForCount = (count: number): ScratchpadReadInlineResponse<Entry> => {
     const kept = takeEntries(count);
-    return withNotes({ ...response, entries: kept }, kept.map((entry) => entry.text).join("\n\n"));
+    return withNotes({ ...response, entries: kept }, "");
   };
 
   if (entries.length > 0 && serializedBytes(candidateForCount(1)) <= capBytes) {
@@ -344,10 +351,7 @@ function capScratchpadReadForInline<Entry extends { readonly text: string }>(
         const mid = Math.ceil((low + high) / 2);
         const sliced =
           keepMode === "head" ? utf8PrefixSlice(single.text, mid) : utf8TailSlice(single.text, mid);
-        const candidate = withNotes(
-          { ...response, entries: [{ ...single, text: sliced }] },
-          sliced,
-        );
+        const candidate = withNotes({ ...response, entries: [{ ...single, text: sliced }] }, "");
         if (serializedBytes(candidate) <= capBytes) {
           low = mid;
           best = candidate;
@@ -383,6 +387,10 @@ function capScratchpadReadForInline<Entry extends { readonly text: string }>(
   return best;
 }
 
+function scratchpadFilterSignature(filters: Record<string, unknown>): string {
+  return JSON.stringify(filters);
+}
+
 const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
   input: Tool.Parameters<typeof ScratchpadToolkit.tools.ec_scratchpad>,
 ) {
@@ -405,6 +413,7 @@ const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
       (input.query !== undefined && input.query.trim().length > 0) ||
       (input.files !== undefined && input.files.length > 0);
     const hasStructuredRead =
+      input.id !== undefined ||
       input.query !== undefined ||
       (input.files !== undefined && input.files.length > 0) ||
       input.root !== undefined ||
@@ -415,23 +424,47 @@ const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
       input.excludeHypotheses !== undefined;
     const inlineCapBytes = yield* resolveCallerInlineCapBytes();
     const effectiveMaxBytes =
-      inlineCapBytes !== undefined && (input.maxBytes !== undefined || hasStructuredRead)
+      input.maxBytes !== undefined || hasStructuredRead
         ? Math.min(input.maxBytes ?? inlineCapBytes, inlineCapBytes)
-        : input.maxBytes;
-    const result = yield* readTeamScratchpadNotes(scope, {
-      limit: input.limit,
-      tail: input.tail,
+        : undefined;
+    const filters = {
+      id: input.id?.trim(),
+      limit: input.limit ?? input.tail,
       since: input.since,
-      author: input.author,
+      author: input.author?.trim().toLowerCase(),
       maxBytes: effectiveMaxBytes,
-      query: input.query,
-      files: input.files,
+      query: input.query?.trim().toLowerCase(),
+      files: input.files?.toSorted(),
       root: canonicalRoot,
       scope: input.scope,
       kind: input.kind,
       verifiedOnly: input.verifiedOnly,
       includeStale: input.includeStale,
       excludeHypotheses: input.excludeHypotheses,
+    };
+    const result = yield* readTeamScratchpadNotes(scope, {
+      ...filters,
+      limit: input.limit,
+      tail: input.tail,
+      author: input.author,
+    });
+    const runState = yield* resolveWorkspaceRunState();
+    const caller = yield* resolveWorkspaceCallerIdentity(runState);
+    const read = {
+      threadId: caller.threadId,
+      runKey: caller.runKey,
+      sessionKey: caller.sessionKey,
+      teamThreadId: scope.teamThreadId,
+      filterSignature: scratchpadFilterSignature({ ...filters, hasStructuredRead }),
+      revision: result.revision,
+    };
+    if (runState.checkScratchpadRead({ ...read, force: input.force === true }).deduplicated) {
+      return { unchanged: true, revision: result.revision, byteLength: result.byteLength };
+    }
+    runState.recordScratchpadRead({
+      ...read,
+      byteLength: result.byteLength,
+      exists: result.exists,
     });
     const response = {
       byteLength: result.byteLength,
@@ -441,9 +474,11 @@ const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
       truncated: result.truncated,
       ...(hasStructuredRead && result.entries !== undefined ? { entries: result.entries } : {}),
     };
-    return inlineCapBytes === undefined
-      ? response
-      : capScratchpadReadForInline(response, inlineCapBytes, hasRelevanceQuery ? "head" : "tail");
+    return capScratchpadReadForInline(
+      response,
+      inlineCapBytes,
+      hasRelevanceQuery ? "head" : "tail",
+    );
   }
 
   yield* requireMutatingScratchpadCaller();
@@ -477,6 +512,7 @@ const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
     ttlMinutes: input.ttlMinutes,
     expiresAt: input.expiresAt,
   });
+  (yield* resolveWorkspaceRunState()).invalidateScratchpadReads(scope.teamThreadId);
   return {
     byteLength: result.byteLength,
     revision: result.revision,
@@ -610,18 +646,81 @@ const extendChecklistCap = Effect.fn("ScratchpadHandlers.extendChecklistCap")(fu
   return { revision, items, extension };
 });
 
+function slimChecklistItem({ id, text, status, owner }: OrchestrationV2ThreadScratchpadItem) {
+  return { id, text, status, ...(owner ? { owner } : {}) };
+}
+
+function capChecklistForInline<
+  Extra extends {
+    readonly revision: string;
+    readonly items: ReadonlyArray<OrchestrationV2ThreadScratchpadItem>;
+  },
+>(response: Extra, capBytes: number, activeIds: ReadonlySet<string>) {
+  const items: OrchestrationV2ThreadScratchpadItem[] = response.items.map((item) =>
+    activeIds.has(item.id) ? item : slimChecklistItem(item),
+  );
+  const result = { ...response, items };
+  const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value), "utf8");
+  let bytes = jsonBytes(result);
+  if (bytes <= capBytes) return result;
+
+  const discard = (active: boolean) => {
+    for (let i = items.length - 1; i >= 0 && bytes > capBytes; i--) {
+      if (activeIds.has(items[i]!.id) !== active) continue;
+      bytes -= jsonBytes(items[i]) + (items.length > 1 ? 1 : 0);
+      items.splice(i, 1);
+    }
+  };
+  const replaceItem = (index: number, item: OrchestrationV2ThreadScratchpadItem) => {
+    bytes += jsonBytes(item) - jsonBytes(items[index]);
+    items[index] = item;
+  };
+  discard(false);
+  for (let i = items.length - 1; i >= 0 && bytes > capBytes; i--) {
+    const {
+      files: _files,
+      dependsOn: _dependsOn,
+      verificationEvidence: _verificationEvidence,
+      ...rest
+    } = items[i]!;
+    replaceItem(i, rest);
+  }
+  for (let i = items.length - 1; i >= 0 && bytes > capBytes; i--) {
+    replaceItem(i, slimChecklistItem(items[i]!));
+  }
+  discard(true);
+  return result;
+}
+
 const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input: ChecklistInput) {
+  const capBytes = yield* resolveCallerInlineCapBytes();
   if (input.action === "extend_cap") {
-    return yield* extendChecklistCap({ ...input, action: input.action });
+    const response = yield* extendChecklistCap({ ...input, action: input.action });
+    return capChecklistForInline(
+      response,
+      capBytes,
+      new Set([input.checklistItemId?.trim() ?? ""]),
+    );
   }
 
   const scope = yield* resolveCallerTeamScope();
   if (input.action === "read") {
     const result = yield* readTeamChecklist(scope);
-    return {
-      revision: result.revision,
-      items: result.items,
-    };
+    const ids = [input.id?.trim(), input.checklistItemId?.trim()].filter((id) => id !== undefined);
+    const owner = input.owner?.trim();
+    const items = result.items.filter(
+      (item) =>
+        ids.every((id) => item.id === id) &&
+        (input.status === undefined || item.status === input.status) &&
+        (input.onlyCompleted !== true || item.status === "completed") &&
+        (owner === undefined || item.owner === owner),
+    );
+    const activeIds = new Set(
+      ids.length
+        ? ids
+        : items.filter((item) => item.status === "in_progress").map((item) => item.id),
+    );
+    return capChecklistForInline({ revision: result.revision, items }, capBytes, activeIds);
   }
 
   const context = yield* requireMutatingChecklistCaller();
@@ -708,7 +807,24 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
       });
     }
   }
-  return updated;
+  const activeIds = new Set(
+    input.action === "set"
+      ? updated.items.map((item) => item.id)
+      : input.action === "add" || input.action === "add_item"
+        ? updated.items
+            .slice(-(input.action === "add" ? input.items?.length || 1 : 1))
+            .map((item) => item.id)
+        : updated.items
+            .filter(
+              (item) =>
+                item.id === input.id?.trim() ||
+                (input.action === "update" &&
+                  !input.id?.trim() &&
+                  item.text.toLowerCase() === input.text?.trim().toLowerCase()),
+            )
+            .map((item) => item.id),
+  );
+  return capChecklistForInline(updated, capBytes, activeIds);
 });
 
 const handlers = {

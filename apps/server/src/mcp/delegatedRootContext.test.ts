@@ -1429,6 +1429,12 @@ describe("delegatedRootContext", () => {
             yield* mutateTeamChecklist(teamScope, {
               action: "set",
               items: [
+                ...Array.from({ length: 12 }, (_, index) => ({
+                  id: `completed-${index}`,
+                  text: "Previously completed work ".repeat(18).trim(),
+                  status: "completed" as const,
+                  verifyCmd: "not included for unrelated items",
+                })),
                 {
                   id: "p5-iso",
                   text: "Enforce zero-chat reviewer isolation",
@@ -1487,6 +1493,7 @@ describe("delegatedRootContext", () => {
               teamScope,
               role: "reviewer",
               delegatedRole: "review",
+              activeChecklistItemId: "p5-iso",
               task: "Audit p5-iso changes independently.",
             });
             expect(reviewerContext).toBeDefined();
@@ -1496,6 +1503,10 @@ describe("delegatedRootContext", () => {
             expect(reviewerContext!).toContain("apps/server/src/mcp/delegatedRootContext.ts");
             expect(reviewerContext!).toContain("Reviewer sees spec, diff, and verification only");
             expect(reviewerContext!).toContain(`baseSha=${fullBaseSha}`);
+            expect(reviewerContext!).not.toContain("not included for unrelated items");
+            expect(reviewerContext!.indexOf("p5-iso")).toBeLessThan(
+              reviewerContext!.indexOf("completed-0"),
+            );
             expect(reviewerContext!).toContain("Verification Receipts:");
             expect(reviewerContext!).toContain("test:exit=0,err=0");
             expect(reviewerContext!).not.toContain("Scratchpad:");

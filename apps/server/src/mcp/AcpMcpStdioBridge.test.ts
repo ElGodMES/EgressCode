@@ -176,6 +176,33 @@ describe("AcpMcpStdioBridge", () => {
     }),
   );
 
+  it.effect("omits duplicate structured result text over stdio", () =>
+    Effect.gen(function* () {
+      const structuredContent = { ok: false };
+      const content = [
+        { type: "text", text: "Explanation" },
+        { type: "image", data: "AA==", mimeType: "image/png" },
+      ];
+      const result = { structuredContent, content, isError: true };
+      const { input, written, bridge } = makeHarness(() =>
+        Response.json({
+          jsonrpc: "2.0",
+          id: 4,
+          result: {
+            ...result,
+            content: [{ type: "text", text: JSON.stringify(structuredContent) }, ...content],
+          },
+        }),
+      );
+      const fiber = yield* Effect.forkChild(bridge);
+      input.end(JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call" }) + "\n");
+      yield* Fiber.join(fiber);
+      expect(written.map((chunk) => JSON.parse(chunk))).toEqual([
+        { jsonrpc: "2.0", id: 4, result },
+      ]);
+    }),
+  );
+
   it.effect("emits parse errors for malformed JSON-RPC input", () =>
     Effect.gen(function* () {
       const { input, written, requests, bridge } = makeHarness(

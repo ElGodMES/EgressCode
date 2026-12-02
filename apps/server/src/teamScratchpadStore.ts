@@ -5260,6 +5260,7 @@ function scoreScratchpadEntry(input: {
 }
 
 interface TeamScratchpadReadInput {
+  readonly id?: string | undefined;
   readonly limit?: number | undefined;
   readonly tail?: number | undefined;
   readonly since?: string | undefined;
@@ -5291,6 +5292,7 @@ interface ScoredScratchpadEntry extends OrchestrationV2ScratchpadEntry {
 }
 
 interface QueryScratchpadRelevantInput {
+  readonly id?: string | undefined;
   readonly query?: string | undefined;
   readonly files?: ReadonlyArray<string> | undefined;
   readonly root?: string | undefined;
@@ -5337,6 +5339,7 @@ const loadEvaluatedScratchpadCandidates = Effect.fn(
     readonly excludeHypotheses?: boolean | undefined;
     readonly author?: string | undefined;
     readonly sinceMs?: number | null | undefined;
+    readonly id?: string | undefined;
   },
 ) {
   const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
@@ -5346,6 +5349,7 @@ const loadEvaluatedScratchpadCandidates = Effect.fn(
       ? normalizeProjectPathForComparison(queryRoot)
       : undefined;
   const normalizedAuthor = filters.author?.trim().toLowerCase();
+  const id = filters.id?.trim();
   const matchedIndexedEntries = matchIndexedScratchpadEntries(parsedEntries, index.entries);
   const fileHashCache = new Map<string, WorkspaceFileHashCacheEntry>();
   const candidates: Array<EvaluatedScratchpadCandidate> = [];
@@ -5360,6 +5364,7 @@ const loadEvaluatedScratchpadCandidates = Effect.fn(
       verified: false,
       version: 1,
     };
+    if (id !== undefined && baseMetadata.id !== id) continue;
     if (!matchesScratchpadRootIsolation(baseMetadata, queryRootKey)) continue;
     if (filters.scope !== undefined && baseMetadata.scope !== filters.scope) continue;
     if (filters.kind !== undefined && baseMetadata.kind !== filters.kind) continue;
@@ -5487,6 +5492,7 @@ export const queryScratchpadRelevant = Effect.fn("TeamScratchpadStore.queryScrat
         verifiedOnly: input.verifiedOnly,
         includeStale: input.includeStale,
         excludeHypotheses: input.excludeHypotheses,
+        id: input.id,
         author: input.author,
         sinceMs,
       },
@@ -5570,6 +5576,7 @@ export const readTeamScratchpadNotes = Effect.fn("TeamScratchpadStore.readTeamSc
       (input.files !== undefined && input.files.length > 0);
     const hasStructuredFilters =
       hasRelevanceQuery ||
+      input.id !== undefined ||
       input.root !== undefined ||
       input.scope !== undefined ||
       input.kind !== undefined ||
@@ -5579,6 +5586,7 @@ export const readTeamScratchpadNotes = Effect.fn("TeamScratchpadStore.readTeamSc
 
     if (hasRelevanceQuery) {
       const relevant = yield* queryScratchpadRelevant(scope, {
+        id: input.id,
         query: input.query,
         files: input.files,
         root: input.root,
@@ -5631,6 +5639,7 @@ export const readTeamScratchpadNotes = Effect.fn("TeamScratchpadStore.readTeamSc
     }
 
     const { candidates } = yield* loadEvaluatedScratchpadCandidates(parsed.entries, index, {
+      id: input.id,
       root: input.root,
       scope: input.scope,
       kind: input.kind,

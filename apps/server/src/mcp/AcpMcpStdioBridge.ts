@@ -268,7 +268,11 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
       ): Effect.fn.Return<void> {
         for (const entry of Array.isArray(payload) ? payload : [payload]) {
           protocolVersion = protocolVersionOf(entry) ?? protocolVersion;
-          yield* writeMessage(entry);
+          const response =
+            typeof entry === "object" && entry !== null && "result" in entry && "id" in entry
+              ? { ...entry, result: deduplicateStructuredToolResult(entry.result) }
+              : entry;
+          yield* writeMessage(response);
         }
       });
 
@@ -490,7 +494,7 @@ export async function runAcpMcpCliFastPath(
     process.exitCode = 2;
     return;
   }
-  let result = await Effect.runPromise(
+  const result = await Effect.runPromise(
     callAcpMcpTool({
       endpoint,
       authorization,
@@ -498,7 +502,10 @@ export async function runAcpMcpCliFastPath(
       arguments: parsed as Record<string, unknown>,
     }),
   );
-  // Terminal callers see both fields, unlike native MCP clients that choose one.
+  process.stdout.write(`${JSON.stringify(deduplicateStructuredToolResult(result))}\n`);
+}
+
+function deduplicateStructuredToolResult(result: unknown): unknown {
   if (
     typeof result === "object" &&
     result !== null &&
@@ -508,7 +515,7 @@ export async function runAcpMcpCliFastPath(
     Array.isArray(result.content)
   ) {
     const encoded = JSON.stringify(result.structuredContent);
-    result = {
+    return {
       ...result,
       content: result.content.filter(
         (part: unknown) =>
@@ -523,5 +530,5 @@ export async function runAcpMcpCliFastPath(
       ),
     };
   }
-  process.stdout.write(`${JSON.stringify(result)}\n`);
+  return result;
 }

@@ -9,6 +9,8 @@ import * as Path from "effect/Path";
 import { describe, expect, it } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
+import { computeProjectLessonContentHash } from "./projectLessonOverlay.ts";
+import { resolveRegisteredProjectLessonPath } from "./projectLessonStorage.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as Repository from "../persistence/SimMemoryRepository.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
@@ -163,6 +165,15 @@ effectIt.live(
         const loader = createDelegatedRootContextLoader();
         const request = { root, task: "websocket", projectId: projectA };
         const selected = yield* loader.loadWithSelection(request);
+        const seedBytes = yield* fs.readFile(path.join(root, ".agents", "lessons.md"));
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const overlayPath = yield* resolveRegisteredProjectLessonPath(root, stateDir, projectA);
+        expect(overlayPath).toBeDefined();
+        const overlayBytes = yield* fs.readFile(overlayPath!);
+        expect(selected.preinjectedLessons).toMatchObject({
+          signature: `${computeProjectLessonContentHash(seedBytes)}:${computeProjectLessonContentHash(overlayBytes)}`,
+          lessonCount: 3,
+        });
         expect(seed.revision).toBe(2);
         expect(selected.selectedSimMemory).toHaveLength(3);
         expect(selected.selectedSimMemory).toEqual(

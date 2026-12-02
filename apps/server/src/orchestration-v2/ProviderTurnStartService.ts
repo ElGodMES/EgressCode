@@ -77,6 +77,7 @@ import {
   earliestWorkspacePreparedRun,
   inferSimMemoryDomain,
   loadPreinjectedRootContextWithSelection,
+  type PreinjectedLessons,
   resolveWorkspaceTargetRoot,
 } from "../mcp/delegatedRootContext.ts";
 import {
@@ -1126,6 +1127,7 @@ export const layer: Layer.Layer<
           usageSaver: usageSaverSettings,
         });
         let teamContext: string | undefined;
+        let preinjectedLessons: PreinjectedLessons | undefined;
         let teamContextSimMemory: ReadonlyArray<SimMemoryInjectedRef> = [];
         if (decision.resolvedMode === "team") {
           const root = yield* input.resolveTargetRoot(providerMessage.text);
@@ -1144,6 +1146,7 @@ export const layer: Layer.Layer<
             teamScope,
           });
           teamContext = selection.text;
+          preinjectedLessons = selection.preinjectedLessons;
           teamContextSimMemory = selection.selectedSimMemory;
           if (teamContext !== undefined) {
             const postLoadTelemetry = yield* input.telemetryMonitor.recordContextInjection({
@@ -1160,6 +1163,7 @@ export const layer: Layer.Layer<
           instructionOptions,
           teamContext,
           teamContextSimMemory,
+          preinjectedLessons,
           adaptiveContextNote: undefined,
         };
       }
@@ -1452,16 +1456,19 @@ export const layer: Layer.Layer<
             telemetry: yield* input.telemetryMonitor.getSnapshot(scopeKey),
           }).pipe(Effect.catchCause(() => Effect.void));
           const task = teamRequest ?? providerMessage.text;
-          const { text: teamContext, selectedSimMemory: teamContextSimMemory } =
-            yield* loadSimContext({
-              root,
-              lessonRootBinding: lessonRootBindingForRoot(root),
-              model: run.modelSelection.model,
-              domain: inferSimMemoryDomain({ task, role: "orchestrator" }),
-              task,
-              role: "orchestrator",
-              teamScope,
-            });
+          const {
+            text: teamContext,
+            selectedSimMemory: teamContextSimMemory,
+            preinjectedLessons,
+          } = yield* loadSimContext({
+            root,
+            lessonRootBinding: lessonRootBindingForRoot(root),
+            model: run.modelSelection.model,
+            domain: inferSimMemoryDomain({ task, role: "orchestrator" }),
+            task,
+            role: "orchestrator",
+            teamScope,
+          });
           if (teamContext !== undefined) {
             const postLoadTelemetry = yield* input.telemetryMonitor.recordContextInjection({
               scopeKey,
@@ -1476,6 +1483,7 @@ export const layer: Layer.Layer<
             instructionOptions,
             teamContext,
             teamContextSimMemory,
+            preinjectedLessons,
             adaptiveContextNote: undefined,
           };
         }
@@ -2385,6 +2393,7 @@ export const layer: Layer.Layer<
         attempts: projection.attempts,
       });
       let teamContext: string | undefined;
+      let preinjectedLessons: PreinjectedLessons | undefined;
       let teamContextSimMemory: ReadonlyArray<SimMemoryInjectedRef> = [];
       let adaptiveContextNote: string | undefined;
       let adaptiveInstructionOptions:
@@ -2425,6 +2434,8 @@ export const layer: Layer.Layer<
           telemetryMonitor,
         });
         teamContext = adaptiveResult.teamContext;
+        preinjectedLessons =
+          "preinjectedLessons" in adaptiveResult ? adaptiveResult.preinjectedLessons : undefined;
         teamContextSimMemory =
           "teamContextSimMemory" in adaptiveResult
             ? (adaptiveResult.teamContextSimMemory ?? [])
@@ -2501,6 +2512,7 @@ export const layer: Layer.Layer<
         }).pipe(Effect.catchCause(() => Effect.undefined));
         if (selection?.text !== undefined && hasPreinjectedWorkspaceContextTag(selection.text)) {
           teamContextSimMemory = selection.selectedSimMemory;
+          preinjectedLessons = selection.preinjectedLessons;
           const rendered = `${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${selection.text}`;
           const parentScopeKey = String(
             projection.thread.lineage.parentThreadId ?? projection.thread.id,
@@ -3726,6 +3738,18 @@ export const layer: Layer.Layer<
               ? RESUME_PROMPT
               : effectiveUserText;
           const text = goalCommand ? userText : withInlineContext(context, requestText);
+          if (
+            !compact &&
+            !goalCommand &&
+            preinjectedLessons !== undefined &&
+            text.includes(preinjectedLessons.block)
+          ) {
+            workspaceRunState.seedPreinjectedLessonRead({
+              ...preinjectedLessons,
+              threadId: projection.thread.id,
+              sessionKey: `provider-thread:${providerThread.id}`,
+            });
+          }
           const operation =
             turnInput.resume && !prompted && session.resumeTurn !== undefined
               ? session.resumeTurn({ ...resumeInput, messageId: resumeMessage.messageId })

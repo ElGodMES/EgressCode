@@ -520,7 +520,7 @@ it.effect(
           const mediumNote = "a".repeat(16_384);
           yield* lastResult(toolkit.handle("ec_scratchpad", { action: "write", note: mediumNote }));
           const mediumRead = yield* lastResult(toolkit.handle("ec_scratchpad", { action: "read" }));
-          expect(mediumRead?.truncated).toBe(false);
+          expect(mediumRead?.truncated).toBe(true);
 
           const longNote = `HEAD-${"a".repeat(DEFAULT_SCRATCHPAD_READ_MAX_BYTES + 1_000)}-TAIL`;
           yield* lastResult(
@@ -534,8 +534,8 @@ it.effect(
             toolkit.handle("ec_scratchpad", { action: "read" }),
           );
           expect(defaultRead?.truncated).toBe(true);
-          expect(Buffer.byteLength(defaultRead?.notes ?? "", "utf8")).toBe(
-            DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
+          expect(Buffer.byteLength(JSON.stringify(defaultRead), "utf8")).toBeLessThanOrEqual(
+            16_384,
           );
           expect(defaultRead?.notes?.endsWith("-TAIL")).toBe(true);
 
@@ -1111,6 +1111,14 @@ it.effect("ec_checklist persists typed metadata and validates DAG mutations atom
         const id = added!.items[1]!.id;
         const typed = { id, text: "Implement", status: "pending" as const, ...metadata };
         expect(added?.items).toEqual([legacy, typed]);
+        const read = (filters: { owner?: string; onlyCompleted?: boolean; status?: "pending" }) =>
+          lastResult(toolkit.handle("ec_checklist", { action: "read", ...filters }));
+        expect((yield* read({ owner: " Planner " }))?.items).toEqual([legacy]);
+        expect((yield* read({ onlyCompleted: true }))?.items).toEqual([legacy]);
+        expect((yield* read({ onlyCompleted: true, status: "pending" }))?.items).toEqual([]);
+        expect((yield* read({ status: "pending" }))?.items).toEqual([
+          { id, text: "Implement", status: "pending" },
+        ]);
         expect(yield* fs.readFileString(scope.checklistPath)).toContain(legacyLine + "\n");
         expect((yield* readTeamScratchpad(threadId)).checklist).toEqual([legacy, typed]);
         expect((yield* readFullTeamScratchpad(threadId)).checklist).toEqual([legacy, typed]);
@@ -1228,7 +1236,18 @@ it.effect("ec_checklist persists typed metadata and validates DAG mutations atom
           }),
         );
         expect(longUpdated?.items.at(-1)?.acceptanceCriteria).toBe(criteria4000);
-        const longRead = yield* lastResult(toolkit.handle("ec_checklist", { action: "read" }));
+        const broad = yield* lastResult(
+          toolkit.handle("ec_checklist", { action: "read", status: "pending" }),
+        );
+        expect(broad?.items.at(-1)).toEqual({
+          id: longId,
+          text: "Long metadata item",
+          status: "pending",
+        });
+        const longRead = yield* lastResult(
+          toolkit.handle("ec_checklist", { action: "read", checklistItemId: ` ${longId} ` }),
+        );
+        expect(longRead?.items).toHaveLength(1);
         expect(longRead?.items.at(-1)?.verifyCmd).toBe(verify2000);
         expect(longRead?.items.at(-1)?.acceptanceCriteria).toBe(criteria4000);
 
@@ -2651,6 +2670,7 @@ it.effect(
             return (yield* lastResult(
               toolkit.handle("ec_scratchpad", {
                 action: "read",
+                force: true,
                 ...(maxBytes === undefined ? {} : { maxBytes }),
               }),
             ))!;
@@ -2659,10 +2679,9 @@ it.effect(
         const loneSurrogate =
           /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
-        // Non-ACP callers keep the uncapped default read.
         const full = yield* read(codexChildId);
-        expect(full.truncated).toBe(false);
-        expect(full.notes).toContain("### [Coder] Note 0");
+        expect(full.truncated).toBe(true);
+        expect(serialized(full)).toBeLessThanOrEqual(16_384);
         expect(serialized(full)).toBeGreaterThan(10_240);
 
         // ACP callers get the newest tail, bounded once serialized, with a narrowing hint.
@@ -2685,7 +2704,7 @@ it.effect(
         expect(serialized(small)).toBeLessThanOrEqual(10_240);
         expect(small.notes).not.toMatch(loneSurrogate);
 
-        // Large caller maxBytes values are clamped for ACP drivers while non-ACP callers stay uncapped.
+        // Explicit maxBytes cannot exceed the caller's inline budget.
         for (const requestedMaxBytes of [20_000, 32_768]) {
           const antigravityClamped = yield* read(acpChildId, requestedMaxBytes);
           expect(serialized(antigravityClamped)).toBeLessThanOrEqual(10_240);
@@ -2705,6 +2724,7 @@ it.effect(
 
         const codexLarge = yield* read(codexChildId, 20_000);
         expect(serialized(codexLarge)).toBeGreaterThan(10_240);
+        expect(serialized(codexLarge)).toBeLessThanOrEqual(16_384);
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
@@ -2790,6 +2810,7 @@ it.effect(
             return (yield* lastResult(
               toolkit.handle("ec_scratchpad", {
                 action: "read",
+                force: true,
                 ...extra,
               }),
             ))!;
@@ -2990,6 +3011,34 @@ it.effect(
             }),
           );
           expect(hyp?.entryId).toBeDefined();
+
+          const readById = (force?: boolean) =>
+            lastResult(
+              toolkit.handle("ec_scratchpad", {
+                action: "read",
+                id: hyp!.entryId!,
+                root: rootA,
+                ...(force ? { force } : {}),
+              }),
+            );
+          const byId = yield* readById();
+          expect(byId?.entries?.map((entry) => entry.metadata?.id)).toEqual([hyp?.entryId]);
+          expect(byId?.notes).not.toContain("Maybe session timeout");
+          expect(yield* readById()).toEqual({
+            unchanged: true,
+            revision: byId?.revision,
+            byteLength: byId?.byteLength,
+          });
+          expect(yield* readById(true)).toEqual(byId);
+          const relevantById = yield* lastResult(
+            toolkit.handle("ec_scratchpad", {
+              action: "read",
+              id: hyp!.entryId!,
+              root: rootA,
+              query: "session timeout",
+            }),
+          );
+          expect(relevantById?.entries?.map((entry) => entry.metadata?.id)).toEqual([hyp?.entryId]);
 
           yield* lastResult(
             toolkit.handle("ec_scratchpad", {
@@ -4101,9 +4150,8 @@ it.effect(
                 verificationEvidence: makeEvidence(count),
               }),
             );
-            expect(
-              updated?.items.find((item) => item.id === "evidence-item")?.verificationEvidence,
-            ).toHaveLength(count);
+            expect(Buffer.byteLength(JSON.stringify(updated), "utf8")).toBeLessThanOrEqual(16_384);
+            expect(updated?.items.some((item) => item.id === "evidence-item")).toBe(true);
 
             const persisted = yield* readTeamScratchpad(teamThreadId);
             const decodedWire = yield* decodeWireScratchpad(persisted);
@@ -4266,8 +4314,10 @@ it.effect(
           );
           expect(defaultRead).toEqual(explicitMaxRead);
           expect(explicitMaxRead?.truncated).toBe(true);
-          expect(Buffer.byteLength(explicitMaxRead?.notes ?? "", "utf8")).toBe(983_040 - 1);
-          expect(explicitMaxRead?.notes).toMatch(/^界+-MCP-END$/u);
+          expect(Buffer.byteLength(JSON.stringify(explicitMaxRead), "utf8")).toBeLessThanOrEqual(
+            16_384,
+          );
+          expect(explicitMaxRead?.notes?.split("\n\n").at(-1)).toMatch(/^界+-MCP-END$/u);
 
           // Exercise 100 files accepted on ec_scratchpad and multibyte overflow preserving prior bytes.
           yield* lastResult(
@@ -4510,7 +4560,7 @@ it.effect(
           expect(filtered?.entries?.[0]?.metadata?.id).toBe(appended?.entryId);
           expect(filtered?.entries?.[0]?.metadata?.kind).toBe("checkpoint");
           expect(filtered?.truncated).toBe(true);
-          expect(filtered?.notes).toContain("-CKPT-END");
+          expect(filtered?.entries?.[0]?.text).toContain("-CKPT-END");
           expect(Buffer.byteLength(filtered?.notes ?? "", "utf8")).toBeGreaterThan(0);
           expect(Buffer.byteLength(filtered?.notes ?? "", "utf8")).toBeLessThanOrEqual(
             DEFAULT_SCRATCHPAD_READ_MAX_BYTES,
@@ -4544,13 +4594,14 @@ it.effect(
             toolkit.handle("ec_scratchpad", {
               action: "read",
               kind: "checkpoint",
+              force: true,
             }),
           );
           expect(filteredAfterAdaptive?.entries).toHaveLength(1);
           expect(filteredAfterAdaptive?.entries?.[0]?.metadata?.id).toBe(appended?.entryId);
           expect(filteredAfterAdaptive?.entries?.[0]?.metadata?.kind).toBe("checkpoint");
           expect(filteredAfterAdaptive?.truncated).toBe(true);
-          expect(filteredAfterAdaptive?.notes).toContain("-CKPT-END");
+          expect(filteredAfterAdaptive?.entries?.[0]?.text).toContain("-CKPT-END");
 
           const wsReadAfterAdaptive = yield* readTeamScratchpad(teamThreadId);
           expect(wsReadAfterAdaptive.entries).toHaveLength(1);
@@ -4731,7 +4782,7 @@ it.effect(
           expect(filtered?.entries).toHaveLength(1);
           expect(filtered?.entries?.[0]?.metadata?.id).toBe(appended?.entryId);
           expect(filtered?.entries?.[0]?.metadata?.kind).toBe("checkpoint");
-          expect(filtered?.notes).toContain("-CKPT-END");
+          expect(filtered?.entries?.[0]?.text).toContain("-CKPT-END");
           expect(filtered?.truncated).toBe(true);
 
           const wsRead = yield* readTeamScratchpad(teamThreadId, { maxBytes: 1_310_720 });

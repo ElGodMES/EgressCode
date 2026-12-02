@@ -198,6 +198,7 @@ import {
 import * as Metrics from "../observability/Metrics.ts";
 import * as ServerConfig from "../config.ts";
 import { acpCallerInlineCapBytes, acpCallerWaitCapMs } from "./acpCallers.ts";
+import { resolveWorkspaceRunState, WorkspaceRunState } from "./WorkspaceRunState.ts";
 import {
   earliestRootRun,
   earliestWorkspacePreparedRun,
@@ -2840,6 +2841,7 @@ const make = Effect.gen(function* () {
   const layerFileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
   const layerPath = yield* Effect.serviceOption(Path.Path);
   const layerServerConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const layerWorkspaceRunState = yield* Effect.serviceOption(WorkspaceRunState);
   const layerProjectStore = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
   const layerSimMemory = yield* Effect.serviceOption(SimMemoryService.SimMemoryService);
   const provideSimSelectionStorage = <A, E>(effect: Effect.Effect<A, E>) =>
@@ -3399,6 +3401,7 @@ const make = Effect.gen(function* () {
       readonly model?: string | undefined;
       readonly domain?: SimMemoryDomain | undefined;
       readonly pinnedLessonRootBinding?: OrchestrationV2Run["lessonRootBinding"];
+      readonly activeChecklistItemId?: string | undefined;
     },
   ) {
     const callFileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
@@ -3433,6 +3436,7 @@ const make = Effect.gen(function* () {
     return yield* loadPreinjectedRootContextWithSelection(rootContextLoader, {
       root: pathService.value.isAbsolute(literalRoot) ? literalRoot : literalRoot.trim(),
       lessonRootBinding: effectiveBinding,
+      activeChecklistItemId: options?.activeChecklistItemId,
       model: options?.model,
       domain: options?.domain ?? inferSimMemoryDomain({ task: taskText, role: normalizedRole }),
       task: taskText,
@@ -12102,6 +12106,7 @@ const make = Effect.gen(function* () {
                         ? (resumeSource?.literalWorktreePath ?? workspaceStrategy.worktreePath)
                         : undefined,
                     pinnedLessonRootBinding,
+                    activeChecklistItemId: effectiveChecklistItemId,
                     model: target.modelSelection.model,
                     role: delegateInput.role ?? effectiveOwnerRole,
                     delegatedRole: specialistRole ?? delegateInput.role ?? effectiveOwnerRole,
@@ -12467,6 +12472,30 @@ const make = Effect.gen(function* () {
                   receiptWorktree,
                 });
                 if (!accepted) {
+                  const lessons = rootContext?.preinjectedLessons;
+                  const childRunEvent = dispatched.storedEvents.find(
+                    ({ event }) => event.type === "run.created" && event.threadId === childThreadId,
+                  )?.event;
+                  if (
+                    childThreadId !== null &&
+                    childRunEvent?.type === "run.created" &&
+                    lessons !== undefined &&
+                    boundedPreinjectedRootContext?.includes(lessons.block)
+                  ) {
+                    const run = childRunEvent.payload;
+                    const fallbackStateDir = Option.getOrUndefined(layerServerConfig)?.stateDir;
+                    const state = yield* resolveWorkspaceRunState({
+                      layerService: layerWorkspaceRunState,
+                      ...(fallbackStateDir === undefined ? {} : { fallbackStateDir }),
+                    });
+                    state.seedPreinjectedLessonRead({
+                      ...lessons,
+                      threadId: childThreadId,
+                      sessionKey: run.providerThreadId
+                        ? `provider-thread:${run.providerThreadId}`
+                        : `run:${run.id}`,
+                    });
+                  }
                   const agentId = childThreadId ?? undefined;
                   yield* recordMcpToolTelemetry(scope.thread.threadId, "delegate_task", agentId);
                   const preinjectedHasTeamState =
