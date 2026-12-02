@@ -68,12 +68,13 @@ import * as ServerConfig from "../config.ts";
 import { exactLessonRootPath } from "../mcp/projectLessonStorage.ts";
 import type { SimMemoryInjectedRef } from "../persistence/SimMemoryRepository.ts";
 import { readDelegatedSimSelection } from "../simMemory/delegatedSimSelectionStore.ts";
+import { effectiveDelegatedTaskId } from "../simMemory/simRunOutcomeHelpers.ts";
 import * as SimMemoryService from "../simMemory/SimMemoryService.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import {
   boundRunWorkspaceRoot,
   createDelegatedRootContextLoader,
-  earliestRootRun,
+  earliestWorkspacePreparedRun,
   inferSimMemoryDomain,
   loadPreinjectedRootContextWithSelection,
   resolveWorkspaceTargetRoot,
@@ -651,28 +652,19 @@ export const layer: Layer.Layer<
             ? Effect.provideService(operation, ProjectStore.ProjectStoreV2, layerProjectStore.value)
             : operation,
       );
-    const authorizedProjectIdForRoot = (
-      root: string | undefined,
-      {
-        projectId,
-        projectRoot,
-        worktreePath,
-        boundRoot,
-      }: {
-        readonly projectId: ProjectId;
-        readonly projectRoot: string | undefined;
-        readonly worktreePath: string | null;
-        readonly boundRoot: string | undefined;
-      },
-    ) =>
-      root !== undefined &&
-      [projectRoot, worktreePath, boundRoot].some(
-        (candidate) =>
-          candidate != null &&
-          exactLessonRootPath(root, path.sep) === exactLessonRootPath(candidate, path.sep),
-      )
-        ? projectId
+    const provenLessonRootBinding = (
+      runs: ReadonlyArray<OrchestrationV2Run>,
+      projectId: ProjectId,
+      targetRoot: string | undefined,
+    ) => {
+      const binding = earliestWorkspacePreparedRun(runs)?.lessonRootBinding;
+      return targetRoot !== undefined &&
+        binding !== undefined &&
+        binding.projectId === projectId &&
+        exactLessonRootPath(binding.root, path.sep) === exactLessonRootPath(targetRoot, path.sep)
+        ? binding
         : undefined;
+    };
     const loadSimContext = (input: Parameters<typeof loadPreinjectedRootContextWithSelection>[1]) =>
       provideSimContextEnv(loadPreinjectedRootContextWithSelection(rootContextLoader, input));
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
@@ -978,7 +970,9 @@ export const layer: Layer.Layer<
       readonly activeTeamSlot: string | null | undefined;
       readonly telemetryMonitor: ExecutionTelemetryMonitor.ExecutionTelemetryMonitor["Service"];
       readonly resolveTargetRoot: (taskText: string) => Effect.Effect<string | undefined>;
-      readonly authorizedProjectId: (root: string | undefined) => ProjectId | undefined;
+      readonly lessonRootBindingForRoot: (
+        root: string | undefined,
+      ) => OrchestrationV2Run["lessonRootBinding"];
     }) {
       const {
         projection,
@@ -1142,7 +1136,7 @@ export const layer: Layer.Layer<
           }).pipe(Effect.catchCause(() => Effect.void));
           const selection = yield* loadSimContext({
             root,
-            projectId: input.authorizedProjectId(root),
+            lessonRootBinding: input.lessonRootBindingForRoot(root),
             model: run.modelSelection.model,
             domain: inferSimMemoryDomain({ task: providerMessage.text, role: "orchestrator" }),
             task: providerMessage.text,
@@ -1352,14 +1346,8 @@ export const layer: Layer.Layer<
       }
 
       const boundRoot = boundRunWorkspaceRoot(projection.runs) ?? undefined;
-      const binding = earliestRootRun(projection.runs)?.lessonRootBinding;
-      const authorizedProjectId = (root: string | undefined) =>
-        authorizedProjectIdForRoot(root, {
-          projectId: projection.thread.projectId,
-          projectRoot: project?.workspaceRoot,
-          worktreePath: projection.thread.worktreePath,
-          boundRoot: binding?.projectId === projection.thread.projectId ? binding.root : undefined,
-        });
+      const lessonRootBindingForRoot = (root: string | undefined) =>
+        provenLessonRootBinding(projection.runs, projection.thread.projectId, root);
       const resolveTargetRoot = Effect.fn("ProviderTurnStartService.resolveTargetRoot")(function* (
         taskText: string,
       ) {
@@ -1467,7 +1455,7 @@ export const layer: Layer.Layer<
           const { text: teamContext, selectedSimMemory: teamContextSimMemory } =
             yield* loadSimContext({
               root,
-              projectId: authorizedProjectId(root),
+              lessonRootBinding: lessonRootBindingForRoot(root),
               model: run.modelSelection.model,
               domain: inferSimMemoryDomain({ task, role: "orchestrator" }),
               task,
@@ -1553,7 +1541,7 @@ export const layer: Layer.Layer<
         activeTeamSlot,
         telemetryMonitor: input.telemetryMonitor,
         resolveTargetRoot,
-        authorizedProjectId,
+        lessonRootBindingForRoot,
       });
     });
 
@@ -2497,19 +2485,17 @@ export const layer: Layer.Layer<
               )?.id.toLowerCase() ??
               findDelegatedRole(nonOrchestratorRoles, threadTitle.toLowerCase())?.id.toLowerCase())
             : undefined);
-        const binding = earliestRootRun(projection.runs)?.lessonRootBinding;
-        const projectId = authorizedProjectIdForRoot(primaryRoot, {
-          projectId: projection.thread.projectId,
-          projectRoot: project?.workspaceRoot,
-          worktreePath: projection.thread.worktreePath,
-          boundRoot: binding?.projectId === projection.thread.projectId ? binding.root : undefined,
-        });
+        const binding = provenLessonRootBinding(
+          projection.runs,
+          projection.thread.projectId,
+          primaryRoot,
+        );
         const selection = yield* loadSimContext({
           root: primaryRoot,
-          projectId,
+          lessonRootBinding: binding,
           model: run.modelSelection.model,
           domain: inferSimMemoryDomain({ task: contextTask, role: inferredDelegatedRole }),
-          fallbackRoot: projectId === undefined ? undefined : project?.workspaceRoot,
+          fallbackRoot: project?.workspaceRoot,
           task: contextTask,
           role: isLessonRole(inferredDelegatedRole) ? inferredDelegatedRole : undefined,
         }).pipe(Effect.catchCause(() => Effect.undefined));
@@ -3641,15 +3627,7 @@ export const layer: Layer.Layer<
           ],
         });
       });
-      // Initial local delegates link the owning task through the child fork rather than the run.
-      const childThread = projection.thread;
-      const delegatedTaskId =
-        run.delegatedTaskId ??
-        (childThread.creationSource === "mcp" &&
-        childThread.lineage.relationshipToParent === "subagent" &&
-        childThread.forkedFrom?.type === "node"
-          ? childThread.forkedFrom.nodeId
-          : undefined);
+      const delegatedTaskId = effectiveDelegatedTaskId(run, projection.thread);
       const delegatedSimMemory =
         teamContextSimMemory.length === 0 &&
         isDelegatedAppThread(projection.thread) &&

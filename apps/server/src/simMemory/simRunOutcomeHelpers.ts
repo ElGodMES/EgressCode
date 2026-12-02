@@ -3,6 +3,7 @@ import type {
   NodeId,
   OrchestrationV2Run,
   OrchestrationV2Subagent,
+  OrchestrationV2ThreadShell,
   RunId,
   ThreadId,
 } from "@egresscode/contracts";
@@ -21,6 +22,7 @@ import type { ThreadManagementService } from "../orchestration-v2/ThreadManageme
 import {
   listTeamCompletionReceiptRecords,
   readTeamDelegatedTaskBudgetHistory,
+  type TeamScratchpadChecklistItem,
   type TeamScratchpadScope,
 } from "../teamScratchpadStore.ts";
 import type { SimMemoryService, SimRunEvidence, SimRunRef } from "./SimMemoryService.ts";
@@ -68,10 +70,31 @@ export function isNonImplementationRole(
   );
 }
 
+type DelegatedTaskThread = Pick<
+  OrchestrationV2ThreadShell,
+  "creationSource" | "lineage" | "forkedFrom"
+>;
+
+export function effectiveDelegatedTaskId(
+  run: Pick<OrchestrationV2Run, "delegatedTaskId"> | undefined,
+  thread: DelegatedTaskThread | undefined,
+) {
+  if (run === undefined) return undefined;
+  return (
+    run.delegatedTaskId ??
+    (thread?.creationSource === "mcp" &&
+    thread.lineage.relationshipToParent === "subagent" &&
+    thread.forkedFrom?.type === "node"
+      ? thread.forkedFrom.nodeId
+      : undefined)
+  );
+}
+
 export function delegatedReceiptSimEvidence(
   task: Pick<OrchestrationV2Subagent, "id" | "assignedRole" | "prompt" | "title">,
   receipt: Pick<CompletionReceiptSummary, "id" | "status" | "childThreadId" | "completedAt">,
   terminalRun: OrchestrationV2Run | undefined,
+  childThread: DelegatedTaskThread | undefined,
   ownerRole?: string,
 ) {
   const { role, prompt, title } = delegatedRoleEvidence(task);
@@ -80,7 +103,7 @@ export function delegatedReceiptSimEvidence(
     run === undefined ||
     receipt.status === "partial" ||
     run.threadId !== receipt.childThreadId ||
-    terminalRun?.delegatedTaskId !== task.id ||
+    effectiveDelegatedTaskId(terminalRun, childThread) !== task.id ||
     isNonImplementationRole(task.assignedRole ?? ownerRole ?? role, prompt, title)
   )
     return undefined;
@@ -138,8 +161,9 @@ export const resolveThreadSimRun = Effect.fn("SimMemory.resolveThreadSimRun")(
       const { subagents } = yield* threads.getThreadRecords(parentId, ["subagents"], {
         subagentChildThreadIds: [threadId],
       });
+      const taskId = effectiveDelegatedTaskId(run, thread);
       const task = subagents.find(
-        (entry) => entry.origin === "app_owned" && entry.id === run.delegatedTaskId,
+        (entry) => entry.origin === "app_owned" && taskId !== undefined && entry.id === taskId,
       );
       if (task === undefined) return undefined;
       const { role, prompt, title } = delegatedRoleEvidence(task, thread.title);
@@ -148,6 +172,21 @@ export const resolveThreadSimRun = Effect.fn("SimMemory.resolveThreadSimRun")(
     return simRunRef(run);
   },
   Effect.catchCause(() => Effect.undefined),
+);
+
+export const hasDelegatedChecklistItemLineage = Effect.fn(
+  "SimMemory.hasDelegatedChecklistItemLineage",
+)(
+  function* (scope: TeamScratchpadScope, item: TeamScratchpadChecklistItem) {
+    const owner = item.owner?.trim().toLowerCase();
+    // Claims store opaque delegation command tokens, not caller thread IDs.
+    if ((owner && owner !== "orchestrator") || item.claim !== undefined) return true;
+    const history = yield* readTeamDelegatedTaskBudgetHistory(scope);
+    if (history.some((entry) => entry.checklistItemId === item.id)) return true;
+    const receipts = yield* listTeamCompletionReceiptRecords(scope, { strict: true });
+    return receipts.some(({ receipt }) => receipt.checklistItemId === item.id);
+  },
+  Effect.catchCause(() => Effect.succeed(true)),
 );
 
 export function selectLineageSimRun(runs: ReadonlyArray<SimRunRef>, preferLatest: boolean) {
@@ -189,13 +228,13 @@ export const resolveImplementationSimRunForLineage = Effect.fn(
         isNonImplementationRole(candidate.ownerRole)
       )
         return undefined;
-      const { runs } = yield* input.threads.getThreadRecords(childThreadId, ["runs"]);
+      const { runs, thread } = yield* input.threads.getThreadRecords(childThreadId, ["runs"]);
       const receiptRecord = receipts.find(
         ({ receipt }) => receipt.taskId === taskId && receipt.childThreadId === childThreadId,
       );
       const run = runs.findLast(
         (entry) =>
-          entry.delegatedTaskId === taskId &&
+          effectiveDelegatedTaskId(entry, thread) === taskId &&
           entry.modelSelection?.model &&
           (input.requestedBy === undefined ||
             DateTime.toEpochMillis(entry.requestedAt) <= input.requestedBy) &&

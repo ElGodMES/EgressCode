@@ -217,7 +217,8 @@ const makeCallerLayer = (
                           providerInstanceId: shell.providerInstanceId,
                           requestedAt: DateTime.makeUnsafe(0),
                           delegatedTaskId:
-                            shell.lineage.parentThreadId === null
+                            shell.lineage.parentThreadId === null ||
+                            shell.forkedFrom?.type === "node"
                               ? undefined
                               : NodeId.make(
                                   `subagent:${shell.lineage.parentThreadId}:${(effectiveSubagents[shell.lineage.parentThreadId] ?? []).findIndex((task) => task.childThreadId === id)}`,
@@ -713,6 +714,16 @@ it.effect("checklist telemetry requires a passing completion and ignores unchang
     const shell = liveThreadShell(threadId);
     const makeLayer = makeCallerLayer({ [threadId]: shell }, configLayer);
     const outcomes: SimMemoryService.SimRunEvidence[] = [];
+    const scope = yield* teamScratchpadScope(threadId).pipe(Effect.provide(configLayer));
+    for (const id of ["delegated-complete", "delegated-fail"]) {
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId: NodeId.make(id),
+        childThreadId: null,
+        ownerRole: "coder",
+        checklistItemId: id,
+        baseSha: null,
+      });
+    }
     yield* Effect.gen(function* () {
       const toolkit = yield* ScratchpadToolkit;
       yield* lastResult(
@@ -722,6 +733,8 @@ it.effect("checklist telemetry requires a passing completion and ignores unchang
             { id: "unverified", text: "No verification", status: "completed" },
             { id: "verified", text: "Pass a focused test", status: "pending" },
             { id: "failure", text: "Handle a failure", status: "pending" },
+            { id: "delegated-complete", text: "Complete delegated work", status: "pending" },
+            { id: "delegated-fail", text: "Fail delegated work", status: "pending" },
           ],
         }),
       );
@@ -750,6 +763,29 @@ it.effect("checklist telemetry requires a passing completion and ignores unchang
           }),
         );
       }
+      yield* lastResult(
+        toolkit.handle("ec_checklist", {
+          action: "update_item",
+          id: "delegated-complete",
+          status: "completed",
+          verificationEvidence: [
+            {
+              kind: "test",
+              passed: true,
+              summary: "Delegated test passed",
+              recordedAt: isoAtOffsetMs(0),
+            },
+          ],
+        }),
+      );
+      yield* lastResult(
+        toolkit.handle("ec_checklist", {
+          action: "update_item",
+          id: "delegated-fail",
+          status: "failed",
+          failureReason: "Delegated test failed",
+        }),
+      );
       expect(outcomes.map(({ key, result }) => [key, result])).toEqual([
         [`checklist:complete:verified:${shell.activeRunId}`, "pass"],
         [`checklist:fail:failure:${shell.activeRunId}`, "fail"],
@@ -3526,7 +3562,12 @@ const checklistCapFixture = Effect.fn("ScratchpadTest.checklistCapFixture")(func
     {
       [leadId]: liveThreadShell(leadId),
       [idleId]: liveThreadShell(idleId, { activeRunId: null }),
-      [coderId]: delegate(coderId, leadId),
+      [coderId]: {
+        ...delegate(coderId, leadId),
+        creationSource: "mcp",
+        forkedFrom: { type: "node", nodeId: NodeId.make(`subagent:${leadId}:0`) },
+        modelSelection: { ...liveThreadShell(coderId).modelSelection!, model: "gpt-6.2-sol" },
+      },
       [reviewerId]: delegate(reviewerId, leadId),
       [plannerId]: delegate(plannerId, leadId),
       [nestedId]: { ...delegate(nestedId, coderId), title: "Orchestrator" },
@@ -3597,13 +3638,18 @@ it.effect("attributes a granted cap replay and reassignment to their implementat
       checklistItemId: "target",
       baseSha: null,
     });
-    const outcomes: Array<{ threadId: ThreadId; key: string; result: string }> = [];
+    const outcomes: Array<{ threadId: ThreadId; model: string; key: string; result: string }> = [];
     const layer = Layer.merge(
       asLead,
       Layer.mock(SimMemoryService.SimMemoryService)({
         recordRunOutcome: (run, outcome) =>
           Effect.sync(() => {
-            outcomes.push({ threadId: run.threadId, key: outcome.key, result: outcome.result });
+            outcomes.push({
+              threadId: run.threadId,
+              model: run.model,
+              key: outcome.key,
+              result: outcome.result,
+            });
           }),
       }),
     );
@@ -3636,12 +3682,14 @@ it.effect("attributes a granted cap replay and reassignment to their implementat
       expect(outcomes).toHaveLength(3);
       expect(outcomes[0]).toEqual({
         threadId: coderId,
+        model: "gpt-6.2-sol",
         key: `checklist:extend_cap:target:${requestId}`,
         result: "retry",
       });
       expect(outcomes[1]).toEqual(outcomes[0]);
       expect(outcomes[2]).toEqual({
         threadId: coderId,
+        model: "gpt-6.2-sol",
         key: expect.stringMatching(/^checklist:retry:target:/),
         result: "retry",
       });

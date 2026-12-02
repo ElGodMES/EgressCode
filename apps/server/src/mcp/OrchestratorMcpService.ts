@@ -200,6 +200,7 @@ import * as ServerConfig from "../config.ts";
 import { acpCallerInlineCapBytes, acpCallerWaitCapMs } from "./acpCallers.ts";
 import {
   earliestRootRun,
+  earliestWorkspacePreparedRun,
   createDelegatedRootContextLoader,
   filterSelectedSimMemoryForBoundedContext,
   inferSimMemoryDomain,
@@ -213,6 +214,7 @@ import * as SimMemoryService from "../simMemory/SimMemoryService.ts";
 import {
   delegatedReceiptSimEvidence,
   delegatedReviewSimEvidence,
+  effectiveDelegatedTaskId,
   isNonImplementationRole,
   recordSimRunOutcomeBestEffort,
   resolveImplementationSimRunForLineage,
@@ -3261,12 +3263,36 @@ const make = Effect.gen(function* () {
       "id" | "projectId" | "worktreePath" | "lineage" | "delegatedFrom" | "deletedAt"
     >,
   ) {
+    const pathService = Option.orElse(yield* Effect.serviceOption(Path.Path), () => layerPath);
+    const pathSep = Option.getOrUndefined(pathService)?.sep;
     let shell = initialThread;
     const visited = new Set<ThreadId>([shell.id]);
     for (let depth = 0; depth <= MAX_LINEAGE_DEPTH; depth += 1) {
       if (shell.deletedAt != null) break;
       if (typeof shell.worktreePath === "string" && shell.worktreePath.length > 0) {
-        return { root: shell.worktreePath, lessonRootBinding: undefined };
+        const records =
+          depth === 0 && pathSep !== undefined
+            ? yield* threadManagement
+                .getProjectThreadRecords({ projectId: shell.projectId, threadId: shell.id }, [
+                  "runs",
+                ])
+                .pipe(Effect.catchCause(() => Effect.succeed(null)))
+            : null;
+        const run = Array.isArray(records?.runs)
+          ? earliestWorkspacePreparedRun(records.runs)
+          : undefined;
+        const binding = run?.lessonRootBinding;
+        return {
+          root: shell.worktreePath,
+          lessonRootBinding:
+            pathSep !== undefined &&
+            run?.workspacePreparation?.type === "worktree" &&
+            binding?.projectId === initialThread.projectId &&
+            exactLessonRootPath(binding.root, pathSep) ===
+              exactLessonRootPath(shell.worktreePath, pathSep)
+              ? binding
+              : undefined,
+        };
       }
       const records = yield* threadManagement
         .getProjectThreadRecords({ projectId: shell.projectId, threadId: shell.id }, ["runs"])
@@ -3276,7 +3302,8 @@ const make = Effect.gen(function* () {
         if (run?.workspacePreparation?.type === "root") {
           const literal = run.workspacePreparation.root;
           const root = literal?.trim();
-          const binding = run.lessonRootBinding;
+          const binding =
+            earliestWorkspacePreparedRun(records.runs) === run ? run.lessonRootBinding : undefined;
           return {
             root: root && isAbsolutePath(root) ? literal : undefined,
             lessonRootBinding:
@@ -3348,8 +3375,7 @@ const make = Effect.gen(function* () {
     });
     const proof = bound?.lessonRootBinding;
     const defaultRoot = bound?.root ?? project?.workspaceRoot;
-    const lessonRootBinding =
-      proof && literalRoot === defaultRoot && proof.root === literalRoot ? proof : undefined;
+    const lessonRootBinding = literalRoot === defaultRoot ? proof : undefined;
     return { root: literalRoot?.trim(), literalRoot, lessonRootBinding };
   });
 
@@ -3372,7 +3398,7 @@ const make = Effect.gen(function* () {
       readonly contextWindowTokens?: number | null | undefined;
       readonly model?: string | undefined;
       readonly domain?: SimMemoryDomain | undefined;
-      readonly authorizedPinnedRoot?: string | null | undefined;
+      readonly pinnedLessonRootBinding?: OrchestrationV2Run["lessonRootBinding"];
     },
   ) {
     const callFileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
@@ -3397,29 +3423,16 @@ const make = Effect.gen(function* () {
       },
     );
     if (literalRoot === undefined) return empty;
-    const project = yield* projects.getById(parentThread.projectId).pipe(
-      Effect.map(Option.getOrUndefined),
-      Effect.catchCause(() => Effect.undefined),
-    );
-    const separator = pathService.value.sep;
-    const matchesRoot = (candidate: string | null | undefined) =>
-      candidate != null &&
-      exactLessonRootPath(candidate, separator) === exactLessonRootPath(literalRoot, separator);
-    const authorizedProjectId =
-      lessonRootBinding?.projectId === parentThread.projectId ||
-      matchesRoot(project?.workspaceRoot) ||
-      matchesRoot(parentThread.worktreePath) ||
-      matchesRoot(options?.authorizedPinnedRoot)
-        ? parentThread.projectId
-        : undefined;
+    const effectiveBinding = options?.resumed
+      ? undefined
+      : (lessonRootBinding ?? options?.pinnedLessonRootBinding);
     const normalizedRole = normalizeDelegatedOwnerRole(
       options?.delegatedRole ?? options?.role,
       taskText,
     )?.toLowerCase();
     return yield* loadPreinjectedRootContextWithSelection(rootContextLoader, {
       root: pathService.value.isAbsolute(literalRoot) ? literalRoot : literalRoot.trim(),
-      lessonRootBinding: options?.resumed ? undefined : lessonRootBinding,
-      projectId: authorizedProjectId,
+      lessonRootBinding: effectiveBinding,
       model: options?.model,
       domain: options?.domain ?? inferSimMemoryDomain({ task: taskText, role: normalizedRole }),
       task: taskText,
@@ -3603,8 +3616,17 @@ const make = Effect.gen(function* () {
     terminalRun: OrchestrationV2Run | undefined,
     ownerRole?: string,
   ) {
-    if (Option.isNone(layerSimMemory)) return;
-    const outcome = delegatedReceiptSimEvidence(task, receipt, terminalRun, ownerRole);
+    if (Option.isNone(layerSimMemory) || receipt.childThreadId === null) return;
+    const childThread = yield* threadManagement
+      .getThreadShell(receipt.childThreadId)
+      .pipe(Effect.catchCause(() => Effect.undefined));
+    const outcome = delegatedReceiptSimEvidence(
+      task,
+      receipt,
+      terminalRun,
+      childThread ?? undefined,
+      ownerRole,
+    );
     if (outcome !== undefined) {
       yield* recordSimRunOutcomeBestEffort(layerSimMemory, outcome.run, outcome.evidence);
     }
@@ -3620,6 +3642,7 @@ const make = Effect.gen(function* () {
     summary?: string | null | undefined,
     task?: OrchestrationV2Subagent,
     terminalRun?: OrchestrationV2Run,
+    childThread?: Parameters<typeof effectiveDelegatedTaskId>[1],
   ) {
     if (owned === undefined || terminalStatus === "completed" || Option.isNone(store)) return;
     const failureReason = formatDelegatedChecklistFailureReason(taskId, terminalStatus, summary);
@@ -3647,12 +3670,18 @@ const make = Effect.gen(function* () {
       ) ||
       task === undefined ||
       run === undefined ||
-      run.threadId !== task.childThreadId ||
-      terminalRun?.delegatedTaskId !== task.id
+      terminalRun === undefined ||
+      run.threadId !== task.childThreadId
     )
       return;
     const { role, prompt, title } = delegatedRoleEvidence(task);
-    if (isNonImplementationRole(role, prompt, title)) return;
+    if (isNonImplementationRole(role, prompt, title) || Option.isNone(layerSimMemory)) return;
+    const shell =
+      childThread ??
+      (yield* threadManagement
+        .getThreadShell(run.threadId)
+        .pipe(Effect.catchCause(() => Effect.undefined)));
+    if (effectiveDelegatedTaskId(terminalRun, shell ?? undefined) !== task.id) return;
     yield* recordSimRunOutcomeBestEffort(layerSimMemory, run, {
       source: "checklist",
       key: `checklist:fail:${owned.checklistItemId}:${run.runId}`,
@@ -3675,6 +3704,7 @@ const make = Effect.gen(function* () {
   ): Effect.fn.Return<void, OrchestratorMcpFailure> {
     const terminalStatus = delegatedTaskTerminalStatus(task.status);
     if (task.origin !== "app_owned" || terminalStatus === undefined) return;
+    yield* removeDelegatedSimSelection(task.id).pipe(provideSimSelectionStorage);
     const store = yield* resolveTeamScopeOption(task.threadId);
     if (Option.isNone(store)) return;
     if (task.childThreadId !== null) {
@@ -3860,6 +3890,7 @@ const make = Effect.gen(function* () {
       effectiveSummary,
       task,
       terminalRun,
+      loadedChild?.thread,
     );
   });
 
@@ -7608,6 +7639,7 @@ const make = Effect.gen(function* () {
     return {
       branch: childThread.branch,
       receiptWorktree: { ...identity, kind: "reused" as const },
+      lessonRootBinding: earliestWorkspacePreparedRun(child.runs)?.lessonRootBinding,
     };
   });
 
@@ -11689,6 +11721,7 @@ const make = Effect.gen(function* () {
               return { project, resolvedBase } as const;
             });
             let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
+            let pinnedLessonRootBinding: OrchestrationV2Run["lessonRootBinding"];
             let capturedRoot: string | undefined;
             let capturedBaseSha: string | null = null;
             let receiptWorktree = resumeSource?.priorContext?.receiptWorktree;
@@ -11707,6 +11740,23 @@ const make = Effect.gen(function* () {
                 worktreePath: receiptWorktree.root,
                 ...(source.branch == null ? {} : { branch: source.branch }),
               };
+              if (
+                resumeSource === undefined &&
+                source.lessonRootBinding?.projectId === parent.thread.projectId
+              ) {
+                const pathService = Option.orElse(
+                  yield* Effect.serviceOption(Path.Path),
+                  () => layerPath,
+                );
+                const sep = Option.getOrUndefined(pathService)?.sep;
+                if (
+                  sep !== undefined &&
+                  exactLessonRootPath(source.lessonRootBinding.root, sep) ===
+                    exactLessonRootPath(workspaceStrategy.worktreePath, sep)
+                ) {
+                  pinnedLessonRootBinding = source.lessonRootBinding;
+                }
+              }
               const base = yield* dispatchGit
                 .resolveCommit({ cwd: capturedRoot, revision: "HEAD" })
                 .pipe(
@@ -12051,12 +12101,7 @@ const make = Effect.gen(function* () {
                       workspaceStrategy?.type === "existing_worktree"
                         ? (resumeSource?.literalWorktreePath ?? workspaceStrategy.worktreePath)
                         : undefined,
-                    authorizedPinnedRoot:
-                      workspaceStrategy?.type === "existing_worktree" &&
-                      (reuseWorktreeFromTaskId !== undefined ||
-                        resumeSource?.worktreeProjectId === parent.thread.projectId)
-                        ? workspaceStrategy.worktreePath
-                        : undefined,
+                    pinnedLessonRootBinding,
                     model: target.modelSelection.model,
                     role: delegateInput.role ?? effectiveOwnerRole,
                     delegatedRole: specialistRole ?? delegateInput.role ?? effectiveOwnerRole,

@@ -17,6 +17,7 @@ import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as SimMemoryService from "../../../simMemory/SimMemoryService.ts";
 import {
+  hasDelegatedChecklistItemLineage,
   recordSimRunOutcomeBestEffort,
   resolveImplementationSimRunForLineage,
   resolveThreadSimRun,
@@ -677,7 +678,10 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
           checklistItemId: after.id,
           preferLatest: true,
         })) ??
-        (retried || context.caller === undefined
+        (retried ||
+        context.caller === undefined ||
+        before?.claim !== undefined ||
+        (yield* hasDelegatedChecklistItemLineage(scope, after))
           ? undefined
           : yield* resolveThreadSimRun(
               context.threads,

@@ -485,9 +485,11 @@ const createParentAndDelegatedChild = (input: {
 it.live.each([
   "team",
   "worktree",
+  "proven worktree",
   "shared",
   "foreign root",
   "home fallback",
+  "retargeted worktree",
   "refused",
   "recording failure",
   "untrusted tag",
@@ -621,7 +623,7 @@ it.live.each([
           }
           threadId = delegated.childThreadId;
           runId = delegated.childRunId;
-        } else if (mode === "home fallback") {
+        } else if (mode === "home fallback" || mode === "retargeted worktree") {
           const threads = yield* ThreadManagement.ThreadManagementService;
           threadId = ThreadId.make("sim-home:thread");
           yield* threads.dispatch({
@@ -638,6 +640,14 @@ it.live.each([
             createdBy: "user",
             creationSource: "web",
           });
+          if (mode === "retargeted worktree") {
+            yield* threads.dispatch({
+              type: "thread.metadata.update",
+              commandId: CommandId.make("sim-home:retarget"),
+              threadId,
+              worktreePath: foreignRoot,
+            });
+          }
           yield* threads.dispatch({
             type: "message.dispatch",
             commandId: CommandId.make("sim-home:dispatch"),
@@ -660,7 +670,15 @@ it.live.each([
             modelSelection,
             runtimeMode: "full-access",
             interactionMode: "default",
-            workspaceStrategy: { type: "root", branch: "main", root: repoDir },
+            workspaceStrategy:
+              mode === "proven worktree"
+                ? {
+                    type: "worktree",
+                    baseRef: baseSha,
+                    branch: "sim-proven",
+                    startFromOrigin: false,
+                  }
+                : { type: "root", branch: "main", root: repoDir },
             initialMessage: {
               messageId: MessageId.make("sim-acceptance:message"),
               text:
@@ -675,7 +693,16 @@ it.live.each([
             creationSource: "web",
           });
           threadId = launch.threadId;
-          runId = (yield* preparationSettled(threadId)).runs[0]!.id;
+          const prepared = yield* preparationSettled(threadId);
+          const preparedRun = prepared.runs[0]!;
+          runId = preparedRun.id;
+          if (mode === "proven worktree") {
+            assert.equal(preparedRun.workspacePreparation?.type, "worktree");
+            assert.deepEqual(preparedRun.lessonRootBinding, {
+              projectId,
+              root: prepared.thread.worktreePath,
+            });
+          }
         }
         yield* mode === "home fallback"
           ? worker.drain().pipe(Effect.provideService(HostProcess.HomeDirectory, foreignRoot))
@@ -703,13 +730,18 @@ it.live.each([
             );
             assert.equal(run?.status, mode === "refused" ? "failed" : "running");
           } else {
-            const outsideProject = mode === "foreign root" || mode === "home fallback";
+            const outsideProject =
+              mode === "foreign root" || mode === "home fallback" || mode === "retargeted worktree";
             if (outsideProject) {
               assert.include(prompt!, "Foreign workspace guidance");
+            }
+            if (outsideProject || mode === "worktree") {
               assert.notMatch(prompt!, /retained legacy advice|retained overlay advice/);
             }
             const retained =
-              outsideProject || mode === "shared" ? [global] : [seed, global, overlay];
+              outsideProject || mode === "shared" || mode === "worktree"
+                ? [global]
+                : [seed, global, overlay];
             assert.sameDeepMembers(
               rows.map(({ recordId, revision }) => ({ id: recordId, revision })),
               retained.map(({ id, revision }) => ({ id, revision })),

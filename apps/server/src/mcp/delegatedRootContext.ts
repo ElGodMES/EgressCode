@@ -998,6 +998,18 @@ export function earliestRootRun<
   return earliest;
 }
 
+export function earliestWorkspacePreparedRun<
+  A extends Pick<OrchestrationV2Run, "ordinal" | "workspacePreparation">,
+>(runs: ReadonlyArray<A>) {
+  let earliest: A | undefined;
+  for (const run of runs) {
+    const type = run.workspacePreparation?.type;
+    if ((type === "root" || type === "worktree") && (!earliest || run.ordinal < earliest.ordinal))
+      earliest = run;
+  }
+  return earliest;
+}
+
 /** An unusable root on the earliest bound run stops the lineage walk. */
 export function boundRunWorkspaceRoot(
   runs: ReadonlyArray<Pick<OrchestrationV2Run, "ordinal" | "workspacePreparation">>,

@@ -33,6 +33,7 @@ import {
   delegatedReviewSimEvidence,
   recordSimRunOutcomeBestEffort,
   resolveImplementationSimRunForLineage,
+  resolveThreadSimRun,
   selectLineageSimRun,
 } from "./simRunOutcomeHelpers.ts";
 
@@ -91,17 +92,27 @@ describe("SIM outcome attribution", () => {
       threadId: coder.threadId,
       id: coder.runId,
       modelSelection: { model: coder.model },
-      delegatedTaskId: task.id,
     } as OrchestrationV2Run;
+    const childThread = {
+      creationSource: "mcp",
+      lineage: {
+        relationshipToParent: "subagent",
+        parentThreadId: ThreadId.make("lead"),
+        rootThreadId: ThreadId.make("lead"),
+      },
+      forkedFrom: { type: "node", nodeId: task.id },
+    } as const;
     const receipt = {
       id: "rcpt_coder-task",
       childThreadId: coder.threadId,
       completedAt: "2026-11-28T10:00:00.000Z",
     };
-    assert.isUndefined(delegatedReceiptSimEvidence(task, { ...receipt, status: "partial" }, run));
+    assert.isUndefined(
+      delegatedReceiptSimEvidence(task, { ...receipt, status: "partial" }, run, childThread),
+    );
     for (const role of ["reviewer", "inspector", "planner", "audit"]) {
       assert.isUndefined(
-        delegatedReceiptSimEvidence(task, { ...receipt, status: "passed" }, run, role),
+        delegatedReceiptSimEvidence(task, { ...receipt, status: "passed" }, run, childThread, role),
       );
     }
     assert.isUndefined(
@@ -112,13 +123,21 @@ describe("SIM outcome attribution", () => {
           status: "failed",
         },
         run,
+        childThread,
       ),
     );
     for (const [status, result] of [
       ["passed", "pass"],
       ["failed", "fail"],
     ] as const) {
-      const outcome = delegatedReceiptSimEvidence(task, { ...receipt, status }, run, "coder");
+      const outcome = delegatedReceiptSimEvidence(
+        task,
+        { ...receipt, status },
+        run,
+        childThread,
+        "coder",
+      );
+      assert.equal(outcome?.run.model, coder.model);
       assert.equal(outcome?.evidence.result, result);
       assert.equal(outcome?.evidence.key, "receipt:rcpt_coder-task:coder-run");
     }
@@ -165,14 +184,18 @@ describe("SIM outcome attribution", () => {
                   }
                 : {
                     thread: {
+                      creationSource: "mcp",
                       lineage: { relationshipToParent: "subagent", parentThreadId: teamThreadId },
+                      forkedFrom: {
+                        type: "node",
+                        nodeId: threadId === coder.threadId ? coderTask : reviewerTask,
+                      },
                     },
                     runs: [
                       {
                         id: run.runId,
                         threadId,
                         modelSelection: { model: run.model },
-                        delegatedTaskId: threadId === coder.threadId ? coderTask : reviewerTask,
                       },
                     ],
                   },
@@ -199,6 +222,12 @@ describe("SIM outcome attribution", () => {
         assert.isDefined(implementation);
         if (implementation === undefined) return;
         assert.equal(implementation.model, coder.model);
+        const verifiedRun = yield* resolveThreadSimRun(
+          lineage.threads,
+          coder.threadId,
+          coder.runId,
+        );
+        assert.deepEqual(verifiedRun, implementation);
         const inject = sim.recordInjection(coder, [record.id]).pipe(
           Effect.provideService(Sim.SimMemoryAcceptedSelection, {
             run: coder,
@@ -244,7 +273,11 @@ describe("SIM outcome attribution", () => {
           },
         ] as const;
         for (const [index, { expected, ...outcome }] of evidence.entries()) {
-          const recordOutcome = recordSimRunOutcomeBestEffort(Option.some(sim), implementation, {
+          const target: Sim.SimRunRef | undefined =
+            outcome.source === "verify" ? verifiedRun : implementation;
+          assert.isDefined(target);
+          if (target === undefined) return;
+          const recordOutcome = recordSimRunOutcomeBestEffort(Option.some(sim), target, {
             ...outcome,
             summary: outcome.key,
             at: `2026-11-28T10:00:0${index}.000Z`,
