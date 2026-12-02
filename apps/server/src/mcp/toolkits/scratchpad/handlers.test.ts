@@ -1326,11 +1326,12 @@ it.effect(
           const recoveredFromInitial = [...retainedFiles];
           let nextOffset: number | undefined = targeted.nextDetailOffset;
           for (let pageIndex = 0; pageIndex < 20 && nextOffset !== undefined; pageIndex++) {
+            const currentOffset: number = nextOffset;
             const page = (yield* lastResult(
               toolkit.handle("ec_checklist", {
                 action: "read",
                 id: "big",
-                offset: nextOffset,
+                offset: currentOffset,
               }),
             ))!;
             expect(Buffer.byteLength(JSON.stringify(page), "utf8")).toBeLessThanOrEqual(16_384);
@@ -1346,11 +1347,12 @@ it.effect(
           const recoveredFromZero: string[] = [];
           let offset: number | undefined = 0;
           for (let pageIndex = 0; pageIndex < 20 && offset !== undefined; pageIndex++) {
+            const currentOffset: number = offset;
             const page = (yield* lastResult(
               toolkit.handle("ec_checklist", {
                 action: "read",
                 id: "big",
-                offset,
+                offset: currentOffset,
               }),
             ))!;
             expect(Buffer.byteLength(JSON.stringify(page), "utf8")).toBeLessThanOrEqual(16_384);
@@ -1362,6 +1364,143 @@ it.effect(
           }
           expect(offset).toBeUndefined();
           expect(recoveredFromZero).toEqual(files);
+
+          // Blocker 3: mismatched filters apply before choosing detail paging even when cursor is present.
+          const mismatchedOnlyCompleted = (yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "read",
+              id: "big",
+              offset: 1,
+              onlyCompleted: true,
+            }),
+          ))!;
+          expect(mismatchedOnlyCompleted.items).toEqual([]);
+          const mismatchedStatus = (yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "read",
+              id: "big",
+              offset: 1,
+              status: "pending",
+            }),
+          ))!;
+          expect(mismatchedStatus.items).toEqual([]);
+        }).pipe(Effect.provide(makeLayer(threadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_checklist keeps detail cursors on long IDs / limit reads and bounds oversized single evidence entries",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-checklist-detail-edge-" }),
+          ),
+        );
+        const threadId = ThreadId.make("thread-checklist-detail-edge");
+        const makeLayer = makeCallerLayer({ [threadId]: liveThreadShell(threadId) }, configLayer);
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const scope = yield* teamScratchpadScope(threadId);
+          const longId = "i".repeat(64);
+          const exactBoundaryFiles = Array.from(
+            { length: 90 },
+            (_, index) =>
+              `src/b-${String(index).padStart(2, "0")}/${"x".repeat(167)}.ts`,
+          );
+          const oversizeItemId = "oversize-evidence";
+          const secondEvidence = {
+            kind: "lint" as const,
+            passed: true,
+            summary: "Lint clean",
+            recordedAt: isoAtOffsetMs(2000),
+          };
+          yield* mutateTeamChecklist(scope, {
+            action: "set",
+            items: [
+              {
+                id: longId,
+                text: "Boundary check",
+                status: "in_progress",
+                files: exactBoundaryFiles,
+              },
+              {
+                id: oversizeItemId,
+                text: "Evidence overflow",
+                status: "pending",
+                verificationEvidence: [
+                  {
+                    kind: "test",
+                    passed: true,
+                    summary: "Oversized test receipt",
+                    receiptId: "r".repeat(17_000),
+                    recordedAt: isoAtOffsetMs(1000),
+                  },
+                  secondEvidence,
+                ],
+              },
+            ],
+          });
+
+          // Blocker 2: both bare read and limit=1 preserve detailTotal + nextDetailOffset on tight long-ID read.
+          for (const params of [
+            { action: "read" as const, id: longId },
+            { action: "read" as const, id: longId, limit: 1 },
+          ]) {
+            const initial = (yield* lastResult(toolkit.handle("ec_checklist", params)))!;
+            expect(Buffer.byteLength(JSON.stringify(initial), "utf8")).toBeLessThanOrEqual(16_384);
+            expect(initial.detailTotal).toBe(exactBoundaryFiles.length);
+            expect(initial.nextDetailOffset).toBe(initial.items[0]?.files?.length);
+
+            const recovered = [...(initial.items[0]?.files ?? [])];
+            let cursor: number | undefined = initial.nextDetailOffset;
+            for (let step = 0; step < 20 && cursor !== undefined; step++) {
+              const offsetArg: number = cursor;
+              const page = (yield* lastResult(
+                toolkit.handle("ec_checklist", {
+                  action: "read",
+                  id: longId,
+                  offset: offsetArg,
+                }),
+              ))!;
+              expect(Buffer.byteLength(JSON.stringify(page), "utf8")).toBeLessThanOrEqual(16_384);
+              recovered.push(...(page.items[0]?.files ?? []));
+              cursor = page.nextDetailOffset;
+            }
+            expect(cursor).toBeUndefined();
+            expect(recovered).toEqual(exactBoundaryFiles);
+          }
+
+          // Blocker 1: oversized 17,000-char receiptId page stays <= 16_384 and advances to second entry.
+          const firstEvidencePage = (yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "read",
+              id: oversizeItemId,
+              offset: 0,
+            }),
+          ))!;
+          expect(Buffer.byteLength(JSON.stringify(firstEvidencePage), "utf8")).toBeLessThanOrEqual(
+            16_384,
+          );
+          expect(firstEvidencePage.detailTotal).toBe(2);
+          expect(firstEvidencePage.nextDetailOffset).toBe(1);
+          const boundedReceipt = firstEvidencePage.items[0]?.verificationEvidence?.[0]?.receiptId;
+          expect(boundedReceipt).toContain("...[truncated]");
+
+          const secondEvidencePage = (yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "read",
+              id: oversizeItemId,
+              offset: firstEvidencePage.nextDetailOffset!,
+            }),
+          ))!;
+          expect(Buffer.byteLength(JSON.stringify(secondEvidencePage), "utf8")).toBeLessThanOrEqual(
+            16_384,
+          );
+          expect(secondEvidencePage.nextDetailOffset).toBeUndefined();
+          expect(secondEvidencePage.items[0]?.verificationEvidence).toEqual([secondEvidence]);
         }).pipe(Effect.provide(makeLayer(threadId, false)));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
