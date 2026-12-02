@@ -1,3 +1,7 @@
+import {
+  BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS,
+  SIM_MEMORY_AGENT_INSTRUCTIONS,
+} from "@egresscode/contracts";
 import type {
   AdaptiveCapability,
   ProviderInteractionMode,
@@ -60,6 +64,9 @@ const INDEPENDENT_REVIEWER_ROLES: ReadonlySet<string> = new Set([
   "test",
   "test-engineer",
 ]);
+
+const simMemoryIsolationSection = (): string =>
+  `### SIM memory and branch isolation\n\n- ${SIM_MEMORY_AGENT_INSTRUCTIONS}\n- ${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS}`;
 
 const SPECIALIST_ROLE_SUMMARIES: Record<SpecialistAgentRoleId, string> = {
   architect: "architecture and interface boundaries",
@@ -145,6 +152,7 @@ const adaptiveOrchestrationSections = (
       "- Task tracking: for multi-step tasks, use `ec_checklist` to track ordered milestones and record verification evidence before completing.",
       '- Cross-turn notes: use `ec_scratchpad` (`action:"append"`) to record verified facts, decisions, and handoff notes across turns.',
       "- Enabled MCP tools: use `ponytail` for senior-dev guidance, `superpowers` for structured workflows, and `filesystem` for scoped workspace file operations when available.",
+      "- SIM memory & Branch & Worktree Isolation: reuse verified lessons via `ec_lesson_*`, never edit master/main in a shared checkout, and use an `ec/<slug>` worktree for code edits.",
       ...(independentReviewer ? [EC_CODE_INDEPENDENT_REVIEWER_BULLET] : []),
       ...commonUtilityBullets(subagent, delegatedRole),
     ];
@@ -164,6 +172,7 @@ const adaptiveOrchestrationSections = (
     ];
     return [
       `## Egress Code execution (augmented)\n\n${augmentedBullets.join("\n")}`,
+      simMemoryIsolationSection(),
       visualsSection(subagent),
     ];
   }
@@ -185,6 +194,7 @@ const adaptiveOrchestrationSections = (
     ];
     return [
       `## Egress Code execution (hybrid)\n\n${hybridBullets.join("\n")}`,
+      simMemoryIsolationSection(),
       visualsSection(subagent),
     ];
   }
@@ -229,6 +239,7 @@ const adaptiveOrchestrationSections = (
 
   return [
     teamLines.join("\n"),
+    simMemoryIsolationSection(),
     [
       ...(subagent
         ? []
@@ -274,6 +285,7 @@ ${rosterResolved ? EC_CODE_ORCHESTRATION_RESOLVED_ROSTER_BULLET : EC_CODE_ORCHES
 ${resolvedTeamLead ? EC_CODE_ORCHESTRATOR_RESOLVED_TEAM_LEAD_BULLET : EC_CODE_ORCHESTRATOR_TEAM_LEAD_BULLET}`
     }
 ${workspaceExplorationBullet(resolvedTeamLead)}`,
+    simMemoryIsolationSection(),
     [
       ...(subagent
         ? []

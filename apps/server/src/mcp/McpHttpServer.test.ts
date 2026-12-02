@@ -2407,7 +2407,10 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         "ec_verify_diff",
         "ec_candidate_evidence",
       ].sort();
-      const directDeferred = [...orchestratorCore, "tool_search"].sort();
+      const directDeferred = [
+        ...orchestratorCore.filter((name) => name !== "ec_candidate_evidence"),
+        "tool_search",
+      ].sort();
       const plannerCore = [
         "delegate_task",
         "ec_build_hint",
@@ -2429,14 +2432,14 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         "tool_search",
       ].sort();
       const coderCore = [
-        ...inspectorTools,
+        ...inspectorTools.filter((name) => name !== "ec_ws_map" && name !== "ec_ws_recent"),
         "ec_build_hint",
         "ec_diff",
         "ec_verify",
         "ec_verify_diff",
       ].sort();
       const coderDeferred = [
-        ...coderCore.filter((name) => name !== "ec_ws_recent"),
+        ...coderCore.filter((name) => name !== "ec_build_hint"),
         "tool_search",
       ].sort();
       const fullEager = [
@@ -3175,12 +3178,22 @@ it.effect(
           }
 
           const limitFilePath = path.join(workspaceA, "limit.txt");
-          const limitOriginal = `${"A".repeat(8_000)}\n`;
+          const limitOriginal = `${"A".repeat(WorkspaceFileSystem.WORKSPACE_REPLACE_MAX_OLD_CHARS)}\n`;
           yield* fs.writeFileString(limitFilePath, limitOriginal);
 
           for (const overLimitArgs of [
-            { path: "limit.txt", line: 1, old: "x".repeat(8_001), new: "ok" },
-            { path: "limit.txt", line: 1, old: "A", new: "y".repeat(16_001) },
+            {
+              path: "limit.txt",
+              line: 1,
+              old: "x".repeat(WorkspaceFileSystem.WORKSPACE_REPLACE_MAX_OLD_CHARS + 1),
+              new: "ok",
+            },
+            {
+              path: "limit.txt",
+              line: 1,
+              old: "A",
+              new: "y".repeat(WorkspaceFileSystem.WORKSPACE_REPLACE_MAX_NEW_CHARS + 1),
+            },
           ]) {
             const overLimitRes = yield* callA("tools/call", {
               name: "ec_ws_replace",
@@ -3199,8 +3212,12 @@ it.effect(
               expect(overLimitRes.body.result?.isError).toBe(true);
             }
             expect(overLimitMsg).toMatch(/^Invalid parameters for tool 'ec_ws_replace':/);
-            expect(overLimitMsg).toContain("8,000");
-            expect(overLimitMsg).toContain("16,000");
+            expect(overLimitMsg).toContain(
+              WorkspaceFileSystem.WORKSPACE_REPLACE_MAX_OLD_CHARS.toLocaleString("en-US"),
+            );
+            expect(overLimitMsg).toContain(
+              WorkspaceFileSystem.WORKSPACE_REPLACE_MAX_NEW_CHARS.toLocaleString("en-US"),
+            );
             expect(overLimitMsg).toContain("split larger edits into sequential hunks");
           }
           expect(yield* fs.readFileString(limitFilePath)).toBe(limitOriginal);
@@ -3210,8 +3227,8 @@ it.effect(
             arguments: {
               path: "limit.txt",
               line: 1,
-              old: "A".repeat(8_000),
-              new: "B".repeat(16_000),
+              old: "A".repeat(WorkspaceFileSystem.WORKSPACE_REPLACE_MAX_OLD_CHARS),
+              new: "B".repeat(WorkspaceFileSystem.WORKSPACE_REPLACE_MAX_NEW_CHARS),
             },
           });
           expect(atLimitRes.status).toBe(200);
@@ -3220,7 +3237,9 @@ it.effect(
           expect(atLimitRes.body.result?.content?.[0]?.text).toContain(
             "OK limit.txt (1 replacement, L1-1, +1 -1)",
           );
-          expect(yield* fs.readFileString(limitFilePath)).toBe(`${"B".repeat(16_000)}\n`);
+          expect(yield* fs.readFileString(limitFilePath)).toBe(
+            `${"B".repeat(WorkspaceFileSystem.WORKSPACE_REPLACE_MAX_NEW_CHARS)}\n`,
+          );
 
           // Multi-line old/new with omitted line and CRLF preservation over HTTP.
           const multiFilePath = path.join(workspaceA, "multiline.txt");
@@ -3468,6 +3487,10 @@ const checkLessonRootSpelling = (
         },
         exists: (value) => fs.exists(guarded(value)),
         readLink: (value) => fs.readLink(guarded(value)),
+        stat: (value) => fs.stat(guarded(value)),
+        lstat: (value) => fs.lstat(guarded(value)),
+        readDirectory: (value, options) => fs.readDirectory(guarded(value), options),
+        open: (value, options) => fs.open(guarded(value), options),
         makeDirectory: (value, options) => fs.makeDirectory(guarded(value), options),
         makeTempFileScoped: (options) =>
           fs.makeTempFileScoped(
@@ -3477,6 +3500,16 @@ const checkLessonRootSpelling = (
           ),
         rename: (from, to) => fs.rename(guarded(from), guarded(to)),
         remove: (value, options) => fs.remove(guarded(value), options),
+        writeFile: (value, data, options) => fs.writeFile(guarded(value), data, options),
+        writeFileString: (value, data, options) =>
+          fs.writeFileString(guarded(value), data, options),
+        readFile: (value) => {
+          if (value.endsWith("lessons.md")) lessonReads++;
+          const lesson = virtualSeeds.get(value);
+          return lesson === undefined
+            ? fs.readFile(guarded(value))
+            : Effect.succeed(new TextEncoder().encode(`## 2026-11-10\n\n- [seed] ${lesson}\n`));
+        },
         readFileString: (value, encoding) => {
           if (value.endsWith("lessons.md")) lessonReads++;
           const lesson = virtualSeeds.get(value);

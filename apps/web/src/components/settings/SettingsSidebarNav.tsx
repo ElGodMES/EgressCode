@@ -11,6 +11,7 @@ import {
   ArchiveIcon,
   FlaskConicalIcon,
   BotIcon,
+  BrainIcon,
   createLucideIcon,
   CalendarClockIcon,
   FileDiffIcon,
@@ -100,6 +101,7 @@ const SETTINGS_SECTION_ICONS: Readonly<
   "/settings/snap-shot": SnapShotIcon,
   "/settings/providers": BotIcon,
   "/settings/threads": MessagesSquareIcon,
+  "/settings/memory": BrainIcon,
   "/settings/browser": GlobeIcon,
   "/settings/devices": SmartphoneIcon,
   "/settings/scheduled-tasks": CalendarClockIcon,
@@ -214,6 +216,14 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
     clearSearch();
     setCompactSearchOpen(false);
     const targetId = item.targetId ?? item.id;
+    if (item.to === "/settings/memory") {
+      if (pathname.replace(/\/+$/, "") === item.to) {
+        scrollToSettingsTarget(targetId);
+      } else {
+        handleSectionClick(item.to);
+      }
+      return;
+    }
     revealSettingsSearchTarget(targetId);
     if (pathname === item.to && currentHash.replace(/^#/, "") === targetId) {
       scrollToSettingsTarget(targetId);

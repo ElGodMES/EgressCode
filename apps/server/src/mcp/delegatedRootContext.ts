@@ -47,6 +47,7 @@ import {
 } from "./toolkits/lesson/tools.ts";
 import {
   type LessonEntry,
+  type LessonMetadataRecord,
   exactLessonRootPath,
   LESSON_SEED_PATH,
   mergeProjectLessons,
@@ -146,9 +147,12 @@ function sameStamp(left: FileStamp | null, right: FileStamp | null): boolean {
 }
 
 export interface ParsedRootLesson extends LessonTags {
+  readonly extraMetadata?: LessonMetadataRecord | undefined;
   readonly id: string | undefined;
   readonly date: string | null;
   readonly text: string;
+  readonly updatedAt: string;
+  readonly occurrences: number;
   readonly updatedAtMs: number;
   readonly index: number;
   readonly signals: TextSignals;
@@ -1123,6 +1127,123 @@ function formatLessonBullet(lesson: ParsedRootLesson): string {
   return `${prefix}${sliceUtf8Cleanly(lesson.text, bodyBudget).trimEnd()}${suffix}`;
 }
 
+function escapeXmlText(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+function metadataString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function metadataNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function simTransferScore(value: unknown): number {
+  return value === "confirmed" ? 24 : value === "adapted" ? 14 : value === "regressed" ? -40 : 0;
+}
+
+export interface SimMemoryContextSelectionInput {
+  readonly lessons: ReadonlyArray<ParsedRootLesson>;
+  readonly taskSignals: TextSignals;
+  readonly taskPaths: ReadonlySet<string>;
+  readonly role: LessonRole | undefined;
+  readonly maxBytes: number;
+  readonly maxEntries?: number | undefined;
+  readonly model?: string | undefined;
+  readonly domain?: string | undefined;
+}
+
+export interface SimMemoryContextSelection {
+  readonly text: string;
+  readonly selected: ReadonlyArray<{ readonly id: string; readonly revision: number }>;
+}
+
+export function selectSimMemoryContext(
+  input: SimMemoryContextSelectionInput,
+): SimMemoryContextSelection {
+  const maxEntries = Math.max(1, input.maxEntries ?? DELEGATED_ROOT_LESSONS_MAX_ENTRIES);
+  const eligible = input.lessons.filter((lesson) => {
+    const meta = lesson.extraMetadata;
+    if (meta?.suppressed === true) return false;
+    const status = metadataString(meta?.status);
+    if (status === "superseded" || status === "retired") return false;
+    if (status !== undefined && status !== "active" && status !== "revised") return false;
+    return lessonMatchesRole(lesson, input.role);
+  });
+  if (eligible.length === 0 || input.maxBytes <= 0) return { text: "", selected: [] };
+
+  const scored = eligible.map((lesson) => {
+    const meta = lesson.extraMetadata;
+    const pathMatch = lessonMatchesPaths(lesson, input.taskPaths);
+    const applicable = input.taskPaths.size === 0 || !lesson.paths?.length || pathMatch;
+    const model = metadataString(meta?.model);
+    const domain = metadataString(meta?.domain);
+    const stats = Array.isArray(meta?.modelStats) ? meta.modelStats : [];
+    const transferBest = stats.reduce(
+      (best, stat) =>
+        stat !== null && typeof stat === "object"
+          ? Math.max(best, simTransferScore((stat as { transferStatus?: unknown }).transferStatus))
+          : best,
+      simTransferScore(meta?.transferStatus),
+    );
+    const score =
+      scoreLessonAgainstTask(lesson.signals, input.taskSignals) +
+      (pathMatch ? 24 : 0) +
+      (metadataString(meta?.scope) === "project"
+        ? 12
+        : metadataString(meta?.scope) === "global"
+          ? 8
+          : 0) +
+      (input.model === undefined ? 0 : model === input.model ? 16 : model === undefined ? 2 : -8) +
+      (input.domain === undefined
+        ? 0
+        : domain === input.domain
+          ? 14
+          : domain === "general" || domain === undefined
+            ? 3
+            : -5) +
+      transferBest;
+    return { lesson, score, applicable, severity: lessonSeverityRank(lesson.severity) };
+  });
+  const positive = scored.filter(
+    (item) => item.score > 0 || (item.applicable && item.lesson.severity === "high"),
+  );
+  const ranked = (positive.length > 0 ? positive : scored).toSorted(
+    (left, right) =>
+      Number(right.applicable) - Number(left.applicable) ||
+      right.severity - left.severity ||
+      right.score - left.score ||
+      right.lesson.updatedAtMs - left.lesson.updatedAtMs ||
+      right.lesson.index - left.lesson.index,
+  );
+
+  const totalCount = input.lessons.length;
+  const headerFor = (shownCount: number) =>
+    `### Lessons (.agents/lessons.md, showing ${shownCount} top-ranked of ${totalCount} total)`;
+  const keptLines: Array<string> = [];
+  const selected: Array<{ readonly id: string; readonly revision: number }> = [];
+  for (const candidate of ranked) {
+    if (keptLines.length >= maxEntries) break;
+    const line = escapeXmlText(formatLessonBullet(candidate.lesson));
+    const candidateBlock = `${headerFor(keptLines.length + 1)}\n${[...keptLines, line].join("\n")}`;
+    if (utf8ByteLength(candidateBlock) > input.maxBytes) {
+      if (candidate.applicable && candidate.lesson.severity === "high") continue;
+      break;
+    }
+    keptLines.push(line);
+    selected.push({
+      id: metadataString(candidate.lesson.extraMetadata?.simId) ?? candidate.lesson.id ?? "",
+      revision: metadataNumber(candidate.lesson.extraMetadata?.revision) ?? 1,
+    });
+  }
+  if (keptLines.length === 0) {
+    const header = headerFor(0);
+    return { text: utf8ByteLength(header) <= input.maxBytes ? header : "", selected };
+  }
+  return { text: `${headerFor(keptLines.length)}\n${keptLines.join("\n")}`, selected };
+}
+
 function buildLessonsSection(
   lessons: ReadonlyArray<ParsedRootLesson>,
   taskSignals: TextSignals,
@@ -1130,6 +1251,10 @@ function buildLessonsSection(
   role: LessonRole | undefined,
   maxBytes: number,
 ): string | null {
+  if (lessons.some((lesson) => lesson.extraMetadata?.simId !== undefined)) {
+    const selected = selectSimMemoryContext({ lessons, taskSignals, taskPaths, role, maxBytes });
+    return selected.text.length === 0 ? null : selected.text;
+  }
   const eligible = lessons.filter((lesson) => lessonMatchesRole(lesson, role));
   if (eligible.length === 0) return null;
 
@@ -1960,6 +2085,10 @@ export function createDelegatedRootContextLoader(options?: {
               stored,
               (lesson) => lesson.id,
               (lesson) => lesson.text,
+              (lesson) => {
+                const status = metadataString(lesson.extraMetadata?.status);
+                return status === "superseded" || status === "retired";
+              },
             ).map((lesson, index) => ({
               ...lesson,
               index,

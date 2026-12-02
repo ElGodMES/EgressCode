@@ -34,6 +34,23 @@ import { isShownUnderParent } from "@egresscode/client-runtime/state/threads";
 import { type ReactNode } from "react";
 import { formatRelativeTimeLabel } from "../timestampFormat";
 import { type Project, type SidebarThreadSummary, type Thread } from "../types";
+import type { SidebarProjectSnapshot } from "../sidebarProjectGrouping";
+import { selectCheckoutAxis } from "./settings/settingsScopeAxis";
+import type { SettingsScopeSearch } from "./settings/settingsScope";
+
+export function resolveMemoryProjectScope(
+  groups: readonly SidebarProjectSnapshot[],
+  environmentId: EnvironmentId,
+  projectId: ProjectId,
+): SettingsScopeSearch | null {
+  for (const group of groups) {
+    const checkout = group.memberProjects.find(
+      (member) => member.environmentId === environmentId && member.id === projectId,
+    );
+    if (checkout) return selectCheckoutAxis({ project: group.projectKey }, checkout);
+  }
+  return null;
+}
 
 export const RECENT_THREAD_LIMIT = 12;
 const NO_THREAD_KEYS: ReadonlySet<string> = new Set();

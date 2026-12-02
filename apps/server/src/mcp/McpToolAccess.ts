@@ -501,7 +501,6 @@ const sharedReadOnlyTools = [
   "list_issues",
   "read_issue",
   "list_thread_issues",
-  "ec_lesson_add",
 ] as const;
 
 const taskControlTools = new Set(["task_status", "task_cancel", "ec_background_wait"]);

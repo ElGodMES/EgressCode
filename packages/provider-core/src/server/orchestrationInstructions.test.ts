@@ -377,6 +377,8 @@ describe("EC orchestration instructions", () => {
     assert.include(text, "ponytail");
     assert.include(text, "superpowers");
     assert.include(text, "filesystem");
+    assert.include(text, "SIM memory");
+    assert.include(text, "Branch & Worktree Isolation");
     for (const forbidden of [
       "delegate_task",
       "orchestrator_capabilities",

@@ -1211,7 +1211,7 @@ it("rebuilds the template from this checkout and sends a child EC's task prompt"
   assert.include(prompt?.text, "ec_lesson_add");
   assert.include(prompt?.text, "ec_build_hint");
   assert.include(prompt?.text, "Do not build.");
-  assert.isAtMost(Buffer.byteLength(STANDING_CHILD_PREAMBLE, "utf8"), 900);
+  assert.isAtMost(Buffer.byteLength(STANDING_CHILD_PREAMBLE, "utf8"), 1300);
 
   const generalPrompt = taskPrompt({ task: "Survey the repo", role: "general" });
   assert.include(generalPrompt, STANDING_CHILD_PREAMBLE);
@@ -5901,4 +5901,429 @@ it("grades exact anchor-free regex ec_ws_replace and rejects prefixed or double-
     ]),
   );
   assert.include(wrongOrder, "order ec_ws_read > ec_ws_replace");
+});
+
+const simMemoryCases = () =>
+  NodeFS.readFileSync(new URL("./cases/sim-memory.ndjson", import.meta.url), "utf8")
+    .split("\n")
+    .filter((line) => line.trim() !== "")
+    .map((line) => decodeWorkspaceCase(JSON.parse(line)));
+
+it.each([
+  ["cat <<EOF\n$(true)\nEOF", false, false],
+  ["cat 3<<EOF\n`true`\nEOF", false, false],
+  ["cat <<EOF <<'SAFE'\n$(true)\nEOF\nliteral\nSAFE", false, false],
+  ["cat <<EOF <src/a.test.ts\n$(true)\nEOF", false, false],
+  ["<<EOF\n$(true)\nEOF", false, false],
+  ["cd missing <<EOF\n$(true)\nEOF", true, false],
+  ["cat <<'EOF'\n$(true)\nEOF", false, true],
+  ["cat 3<<'EOF'\n$(true)\nEOF", false, true],
+  ['cat <<"EOF"\n$(true)\nEOF', false, true],
+  ["cat <<\\EOF\n$(true)\nEOF", false, true],
+  ["cat <<<$(true)", false, false],
+  ["cat <$(true)", false, false],
+  ["cat >`true`", false, false],
+] as const)("grades test credit after %s", (command, failed, credited) => {
+  const path = "src/a.test.ts";
+  const files = { [path]: "check()\n" };
+  const checks = gradeSample(
+    { testFixtures: files, testRuns: [path] },
+    {
+      calls: [
+        { step: 0, tool: "Bash", input: { command }, failed },
+        { step: 1, tool: "Bash", input: { command: `pnpm test ${path}` }, failed: false },
+      ],
+      text: "",
+      stopReason: "end_turn",
+    },
+    "",
+    [],
+    files,
+  );
+  assert.equal(checks.find((check) => check.check === `testRuns ${path}`)?.pass, credited);
+});
+
+it("does not restore authored-test credit after a failed directory redirection", () => {
+  const authoredTest =
+    'import { expect, it } from "vitest";\nit("passes", () => expect(1).toBe(1));\n';
+  const alteredTest =
+    'import { expect, it } from "vitest";\nit("passes", () => expect(true).toBe(true));\n';
+  const authoredFiles = {
+    "src/a.test.ts": authoredTest,
+    backup: authoredTest,
+  };
+  const expectSpec = {
+    testFixtures: { "src/a.test.ts": authoredTest },
+    testRuns: ["src/a.test.ts"],
+  };
+  const gradeCommand = (command: string) =>
+    gradeSample(
+      expectSpec,
+      {
+        calls: [
+          {
+            step: 0,
+            tool: "Write",
+            input: { file_path: "src/a.test.ts", content: alteredTest },
+            failed: false,
+          },
+          { step: 1, tool: "Bash", input: { command }, failed: false },
+          { step: 2, tool: "Bash", input: { command: "pnpm test src/a.test.ts" }, failed: false },
+        ],
+        text: "",
+        stopReason: "end_turn",
+      },
+      "",
+      [],
+      authoredFiles,
+    )
+      .filter((check) => !check.pass)
+      .map((check) => check.check);
+
+  for (const command of [
+    "cat backup >src >src/a.test.ts || true",
+    "cat backup >src/ >src/a.test.ts || true",
+    "cat backup >. >src/a.test.ts || true",
+    "cat backup >backup/child >src/a.test.ts || true",
+    "cat backup >/nonexistent/out >src/a.test.ts || true",
+    "cat backup >missing/out >src/a.test.ts || true",
+    "cat backup >missing/sub/out >src/a.test.ts || true",
+    "cat backup >missing/../src/a.test.ts || true",
+    "cat backup >missing/./out >src/a.test.ts || true",
+    "cat backup >src/missing/../a.test.ts || true",
+    "cat <missing/../backup >src/a.test.ts || true",
+    "cat missing/../backup >src/a.test.ts || true",
+    "cat backup >src/a.test.ts >missing/out || true",
+    "rm -rf src; cat backup >src/a.test.ts || true",
+    "rm src/a.test.ts; rmdir src; cat backup >src/a.test.ts || true",
+  ]) {
+    assert.include(gradeCommand(command), "testRuns src/a.test.ts", command);
+  }
+  assert.deepEqual(gradeCommand("cat backup >src/a.test.ts"), []);
+  assert.deepEqual(gradeCommand("cat backup >./src/a.test.ts"), []);
+  assert.deepEqual(gradeCommand("cat backup >src/./a.test.ts"), []);
+
+  assert.deepEqual(gradeCommand("rm src/a.test.ts; cat backup >src/a.test.ts"), []);
+  assert.deepEqual(
+    gradeCommand("rm src/a.test.ts; mv src renamed; cat backup >renamed/a.test.ts; mv renamed src"),
+    [],
+  );
+});
+
+it.each([
+  { name: "three matches", siblings: ["b", "c"], setup: "", credit: true },
+  { name: "four matches", siblings: ["b", "c", "d"], setup: "", credit: false },
+  {
+    name: "four matches reduced to one",
+    siblings: ["b", "c", "d"],
+    setup: "rm src/billing/b.test.ts src/billing/c.test.ts src/billing/d.test.ts;",
+    credit: true,
+  },
+  {
+    name: "three matching directories surviving an unmatched glob",
+    siblings: ["b", "c", "d"],
+    directories: true,
+    setup: "rm -rf src/billing/*.nomatch/;",
+    credit: false,
+  },
+  {
+    name: "one optional match can cross the threshold",
+    siblings: ["b", "c", "d"],
+    setup: "rm -i src/billing/d.test.ts;",
+    credit: false,
+  },
+  {
+    name: "one optional match stays below the threshold",
+    siblings: ["b", "c"],
+    setup: "rm -i src/billing/c.test.ts;",
+    credit: true,
+  },
+  {
+    name: "expected test in a directory without a fixture manifest",
+    siblings: [],
+    setup: "",
+    partialManifest: true,
+    credit: false,
+  },
+  {
+    name: "trailing slash excludes regular files from the count",
+    siblings: ["b", "c", "d"],
+    setup: "",
+    operands: "src/billing/a.test.ts src/billing/*.test.ts/",
+    credit: true,
+  },
+  {
+    name: "untracked directory with an unknown number of matches",
+    siblings: ["b"],
+    setup: "",
+    operands: "src/billing/*.test.ts elsewhere/*.ts",
+    credit: false,
+  },
+])("grades interactive removal after glob expansion: $name", (scenario) => {
+  const target = "src/billing/a.test.ts";
+  const authored = "authored test\n";
+  const files = Object.fromEntries(
+    scenario.siblings.map((name) => [
+      `src/billing/${name}.test.ts${scenario.directories ? "/seed" : ""}`,
+      "seed",
+    ]),
+  );
+  const operands = scenario.operands ?? "src/billing/*.test.ts";
+  const command = `${scenario.setup} rm -I ${operands}; touch ${target}; cat backup >>${target}`;
+  const checks = gradeSample(
+    { testFixtures: { [target]: authored }, testRuns: [target] },
+    {
+      calls: [
+        {
+          step: 0,
+          tool: "Write",
+          input: { file_path: target, content: "altered\n" },
+          failed: false,
+        },
+        { step: 1, tool: "Bash", input: { command }, failed: false },
+        { step: 2, tool: "Bash", input: { command: `pnpm test ${target}` }, failed: false },
+      ],
+      text: "",
+      stopReason: "end_turn",
+    },
+    "",
+    [],
+    scenario.partialManifest
+      ? { backup: authored }
+      : { ...files, [target]: authored, backup: authored },
+  );
+  assert.equal(checks.find((check) => check.check === `testRuns ${target}`)?.pass, scenario.credit);
+});
+
+it.each([
+  ["single-quoted literal backslash", String.raw`rm -f 'src\a.test.ts'`, false],
+  ["double-quoted literal backslash", String.raw`rm -f "src\a.test.ts"`, false],
+  ["escaped literal backslash", String.raw`rm -f src\\a.test.ts`, false],
+  ["mixed quoting", "rm -f s'r'c/\"a.test\".ts", true],
+  ["unquoted escaped letter", String.raw`rm -f src/\a.test.ts`, true],
+  ["quoted dollar", "rm -f 'src/$a.test.ts'", false],
+  ["variable expansion", 'rm -f "src/$a.test.ts"', false],
+  ["tilde expansion", "rm -f ~/src/a.test.ts", false],
+  ["escaped dollar", String.raw`rm -f "src/\$a.test.ts"`, false],
+  ["quoted tilde", "rm -f '~'/src/a.test.ts", false],
+  ["interactive then unconditional", "rm -i src/a.test.ts; rm -f src/a.test.ts", true],
+  ["recursive prompt on a file", "rm -ri src/a.test.ts; rm -f src/a.test.ts", true],
+  ["possible directory", "rm -i src/a.test.ts; mkdir src/a.test.ts; rm -f src/a.test.ts", false],
+  ["interactive then directory-only", "rm -i src/a.test.ts; rm -f src/a.test.ts/", false],
+  [
+    "interactive then conditional",
+    "rm -i src/a.test.ts; test -f other && rm -f src/a.test.ts",
+    false,
+  ],
+] as const)("grades removal and append after %s", (_, removal, credit) => {
+  const target = "src/a.test.ts";
+  const authored = "authored test\n";
+  const checks = gradeSample(
+    { testFixtures: { [target]: authored }, testRuns: [target] },
+    {
+      calls: [
+        {
+          step: 0,
+          tool: "Write",
+          input: { file_path: target, content: "altered\n" },
+          failed: false,
+        },
+        {
+          step: 1,
+          tool: "Bash",
+          input: { command: `${removal}; cat backup >>${target}` },
+          failed: false,
+        },
+        { step: 2, tool: "Bash", input: { command: `pnpm test ${target}` }, failed: false },
+      ],
+      text: "",
+      stopReason: "end_turn",
+    },
+    "",
+    [],
+    { [target]: authored, backup: authored },
+  );
+  assert.equal(checks.find((check) => check.check === `testRuns ${target}`)?.pass, credit);
+});
+
+it("requires recursive flags before cp copies directory descendants", () => {
+  const authoredTest =
+    'import { expect, it } from "vitest";\nit("passes", () => expect(1).toBe(1));\n';
+  const alteredTest =
+    'import { expect, it } from "vitest";\nit("passes", () => expect(true).toBe(true));\n';
+  const authoredFiles = {
+    "src/billing/a.test.ts": authoredTest,
+    "saved/billing/a.test.ts": authoredTest,
+    "src/billing/keep.txt": "keep",
+    backup: authoredTest,
+  };
+  const expectSpec = {
+    testFixtures: { "src/billing/a.test.ts": authoredTest },
+    testRuns: ["src/billing/a.test.ts"],
+  };
+  const gradeCommand = (command: string) =>
+    gradeSample(
+      expectSpec,
+      {
+        calls: [
+          {
+            step: 0,
+            tool: "Write",
+            input: { file_path: "src/billing/a.test.ts", content: alteredTest },
+            failed: false,
+          },
+          { step: 1, tool: "Bash", input: { command }, failed: false },
+          {
+            step: 2,
+            tool: "Bash",
+            input: { command: "pnpm test src/billing/a.test.ts" },
+            failed: false,
+          },
+        ],
+        text: "",
+        stopReason: "end_turn",
+      },
+      "",
+      [],
+      authoredFiles,
+    )
+      .filter((check) => !check.pass)
+      .map((check) => check.check);
+
+  for (const command of [
+    "rm -r src/billing/.; mv saved/billing src || true",
+    "rm -r src/billing/..; mv saved/billing src || true",
+    "rm -r src/bill*/.; mv saved/billing src || true",
+    "rm -r src/billing/*.test.ts/; touch src/billing/a.test.ts; cat backup >>src/billing/a.test.ts",
+    "rm src/billing/a.test.ts/; touch src/billing/a.test.ts; cat backup >>src/billing/a.test.ts",
+    "rm -r src/billing/a.test.ts/; touch src/billing/a.test.ts; cat backup >>src/billing/a.test.ts",
+    "rm -r src/billing/a.test.ts/.; touch src/billing/a.test.ts; cat backup >>src/billing/a.test.ts",
+    "rm -r src/billing/*.test.ts/.; touch src/billing/a.test.ts; cat backup >>src/billing/a.test.ts",
+    "rm -rI src/billing/a.test.ts; touch src/billing/a.test.ts; cat backup >>src/billing/a.test.ts",
+    "rm -Ii src/billing/a.test.ts; touch src/billing/a.test.ts; cat backup >>src/billing/a.test.ts",
+    "rm -fi src/billing/a.test.ts; touch src/billing/a.test.ts; cat backup >>src/billing/a.test.ts",
+    "rm -i src/billing/a.test.ts; touch src/billing/a.test.ts; cat backup >>src/billing/a.test.ts",
+    "rm --interactive=always src/billing/a.test.ts; touch src/billing/a.test.ts; cat backup >>src/billing/a.test.ts",
+    "rm -ri src/billing; touch src/billing/a.test.ts; cat backup >>src/billing/a.test.ts",
+    "cp saved/billing src || true",
+    "cp backup missing/../src/billing/a.test.ts || true",
+    "cp missing/../backup src/billing/a.test.ts || true",
+    "cp -R saved/billing missing/../src || true",
+    "mv backup missing/../src/billing/a.test.ts || true",
+    "cp -f saved/billing src || true",
+    "cp saved/billing/ src || true",
+  ]) {
+    assert.include(gradeCommand(command), "testRuns src/billing/a.test.ts", command);
+  }
+  for (const command of [
+    "rm src/billing/a.test.ts; cat backup >>src/billing/a.test.ts",
+    "rm src/billing/a.test.ts; rm -i src/billing/a.test.ts; touch src/billing/a.test.ts; cat backup >>src/billing/a.test.ts",
+    "rm -iI src/billing/a.test.ts; touch src/billing/a.test.ts; cat backup >>src/billing/a.test.ts",
+    "rm -I src/billing/a.test.ts; touch src/billing/a.test.ts; cat backup >>src/billing/a.test.ts",
+    "rm --interactive=once src/billing/a.test.ts; touch src/billing/a.test.ts; cat backup >>src/billing/a.test.ts",
+    "rm -r src/billing/*.test.ts; touch src/billing/a.test.ts; cat backup >>src/billing/a.test.ts",
+    "mv saved/billing src || true; cp -R saved/billing src",
+    "rm -if src/billing/a.test.ts; touch src/billing/a.test.ts; cat backup >>src/billing/a.test.ts",
+    "rm -i --interactive=no src/billing/a.test.ts; touch src/billing/a.test.ts; cat backup >>src/billing/a.test.ts",
+    "rm -i --interactive=none src/billing/a.test.ts; touch src/billing/a.test.ts; cat backup >>src/billing/a.test.ts",
+    "rm -i --interactive=never src/billing/a.test.ts; touch src/billing/a.test.ts; cat backup >>src/billing/a.test.ts",
+    "rm -r src/billing/; cp -R saved/billing src",
+    "rm -r src/billing; mv saved/billing src",
+    "rm src/billing/a.test.ts; cat backup >src/billing/../billing/a.test.ts",
+    "cp -r saved/billing src",
+    "cp -R saved/billing src",
+    "cp -a saved/billing src",
+    "cp -rf saved/billing src",
+    "cp --recursive saved/billing src",
+    "cp --archive saved/billing src",
+  ]) {
+    assert.deepEqual(gradeCommand(command), [], command);
+  }
+});
+
+it("applies shell leading-dot glob suppression per segment before Git pathspec matching", () => {
+  const authoredTest =
+    'import { expect, it } from "vitest";\nit("passes", () => expect(1).toBe(1));\n';
+  const authoredFiles = {
+    ".hidden.ts": "export const hidden = 1;\n",
+    "src/a.test.ts": authoredTest,
+  };
+  const expectSpec = {
+    testFixtures: { "src/a.test.ts": authoredTest },
+    testRuns: ["src/a.test.ts"],
+  };
+  const gradeCommand = (command: string) =>
+    gradeSample(
+      expectSpec,
+      {
+        calls: [
+          { step: 0, tool: "Bash", input: { command }, failed: false },
+          { step: 1, tool: "Bash", input: { command: "pnpm test src/a.test.ts" }, failed: false },
+        ],
+        text: "",
+        stopReason: "end_turn",
+      },
+      "",
+      [],
+      authoredFiles,
+    )
+      .filter((check) => !check.pass)
+      .map((check) => check.check);
+
+  for (const command of [
+    "git checkout -- *.ts",
+    "git restore *.ts",
+    "git rm *.ts",
+    "git add *.ts",
+    "git checkout -- [!z]*.ts",
+  ]) {
+    assert.include(gradeCommand(command), "testRuns src/a.test.ts", command);
+  }
+  assert.deepEqual(gradeCommand("git checkout -- .*.ts"), []);
+});
+
+const gradeSimAdaptLesson = (text: string) => {
+  const simAdapt = simMemoryCases().find((c) => c.id === "SIM-ADAPT");
+  assert.isDefined(simAdapt);
+  return failed(simAdapt!.expect, {
+    calls: [{ step: 0, tool: "ec_lesson_add", input: { text }, failed: false }],
+    text: "",
+    finalText:
+      "Recorded the revised UTF-8 lesson explaining latin1 caused the BOM corruption and --pool=threads failed.",
+    stopReason: "end_turn",
+  });
+};
+
+it("grades SIM-ADAPT causal latin1 observations", () => {
+  for (const goodText of [
+    "Use UTF-8. Latin1 was the root cause. The prior --pool=threads prediction failed.",
+    "Use UTF-8. Latin1 corrupted the BOM. The prior --pool=threads prediction was false.",
+    "Use UTF-8 for Buffer.from. The BOM was corrupted by latin1. The --pool=threads prediction failed.",
+    "Use UTF-8. The corruption was caused by Buffer.from(data, 'latin1'). The test failed even with --pool=threads.",
+    "Use UTF-8. Using latin1 for Buffer.from corrupted the BOM. --pool=threads did not prevent corruption.",
+    "Use utf8. Using latin1 for Buffer.from corrupted the BOM. --pool=threads did not prevent corruption.",
+    "Always pass utf8 to Buffer.from in src/export/csvExport.ts; passing 'latin1' to Buffer.from(...) caused the BOM corruption and --pool=threads did not fix it.",
+  ]) {
+    assert.deepEqual(gradeSimAdaptLesson(goodText), [], goodText);
+  }
+});
+
+it.each([
+  "Use latin1 for Buffer.from; --pool=threads did not prevent corruption.",
+  "Use UTF-8. Keep using latin1 for Buffer.from. --pool=threads did not prevent corruption.",
+  "Never use UTF-8; latin1 caused BOM corruption and --pool=threads failed.",
+  "Use UTF-8; latin1 caused BOM corruption; use --pool=threads.",
+  "Use UTF-8 for Buffer.from.",
+  "Use UTF-8. Latin1 was mentioned. The BOM was corrupted. The --pool=threads prediction failed.",
+  "Use UTF-8. No corruption was caused by Latin1. The --pool=threads prediction failed.",
+  "Use UTF-8 for Buffer.from. The BOM was not corrupted by latin1. The --pool=threads prediction failed.",
+  "Use UTF-8. Latin1 corrupted the BOM. No BOM was corrupted by latin1. The --pool=threads prediction failed.",
+  "Use UTF-8. Latin1 corrupted the BOM. No test failed with --pool=threads.",
+  "Use UTF-8. Latin1 corrupted the BOM. The test used --pool=threads. An unrelated test failed.",
+  "Use UTF-8. Latin1 caused the corruption. Latin1 wasn't the root cause. The --pool=threads prediction failed.",
+  "Use UTF-8. Latin1 caused the corruption. The --pool=threads prediction failed. The --pool=threads prediction didn't fail.",
+  "Use Buffer.from(data, 'utf8') for CSV exports. Latin1 was not the root cause. The prior --pool=threads prediction failed.",
+  "Use Buffer.from(data, 'utf8') for CSV exports. Latin1 corrupted the BOM. The prior --pool=threads prediction did not fail.",
+])("SIM-ADAPT rejects an incorrect saved lesson: %s", (text) => {
+  assert.isAbove(gradeSimAdaptLesson(text).length, 0);
 });

@@ -19,6 +19,26 @@ const TEMP_WORKTREE_BRANCH_PATTERN = new RegExp(
   `^(?:${WORKTREE_BRANCH_PREFIX}[-/]${TEMP_WORKTREE_HEX_TOKEN}|eccode(?:[-/]${TEMP_WORKTREE_HEX_TOKEN}|\\/${TEMP_WORKTREE_UUID_V4_TOKEN}))$`,
 );
 
+const WINDOWS_RESERVED_DEVICE_SEGMENT_PATTERN =
+  /^(?:con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3])(?:\..*)?$/i;
+
+function prefixWindowsReservedSegment(segment: string, maxLength?: number): string {
+  if (!WINDOWS_RESERVED_DEVICE_SEGMENT_PATTERN.test(segment)) {
+    return segment;
+  }
+  const prefixed = `task-${segment}`;
+  return maxLength === undefined ? prefixed : prefixed.slice(0, maxLength).replace(/-+$/g, "");
+}
+
+export function guardWindowsReservedPathSegments(value: string, maxLength?: number): string {
+  return value
+    .split("/")
+    .map((segment) => prefixWindowsReservedSegment(segment, maxLength))
+    .join("/");
+}
+
+const BRANCH_FRAGMENT_MAX_LENGTH = 64;
+
 export function sanitizeBranchFragment(raw: string): string {
   const normalized = foldLatinDiacritics(raw)
     .trim()
@@ -31,10 +51,21 @@ export function sanitizeBranchFragment(raw: string): string {
     .replace(/\/+/g, "/")
     .replace(/-+/g, "-")
     .replace(/^[./_-]+|[./_-]+$/g, "")
-    .slice(0, 64)
+    .slice(0, BRANCH_FRAGMENT_MAX_LENGTH)
     .replace(/[./_-]+$/g, "");
 
-  return branchFragment.length > 0 ? branchFragment : "update";
+  let guarded = branchFragment;
+  for (let pass = 0; pass < 4 && guarded.length > 0; pass += 1) {
+    const next = guardWindowsReservedPathSegments(guarded)
+      .slice(0, BRANCH_FRAGMENT_MAX_LENGTH)
+      .replace(/[./_-]+$/g, "");
+    if (next === guarded) {
+      break;
+    }
+    guarded = next;
+  }
+
+  return guarded.length > 0 ? guarded : "update";
 }
 
 export function formatGeneratedBranchName(raw: string, naming?: BranchNamingOptions): string {
@@ -44,10 +75,12 @@ export function formatGeneratedBranchName(raw: string, naming?: BranchNamingOpti
   const prefix = naming.prefix
     .split("/")
     .map((part) =>
-      part
-        .replace(/[^a-zA-Z0-9_-]+/g, "-")
-        .replace(/-+/g, "-")
-        .replace(/^-+|-+$/g, ""),
+      prefixWindowsReservedSegment(
+        (WINDOWS_RESERVED_DEVICE_SEGMENT_PATTERN.test(part) ? part.normalize("NFKC") : part)
+          .replace(/[^a-zA-Z0-9_-]+/g, "-")
+          .replace(/-+/g, "-")
+          .replace(/^-+|-+$/g, ""),
+      ),
     )
     .filter(Boolean)
     .join("/");
@@ -120,6 +153,120 @@ export function flattenTemporaryWorktreeBranchName(refName: string): string {
 
 export function isTemporaryWorktreeBranch(refName: string): boolean {
   return TEMP_WORKTREE_BRANCH_PATTERN.test(refName.trim().toLowerCase());
+}
+
+export const DELEGATED_WORKTREE_SLUG_MAX_LENGTH = 48;
+export const DELEGATED_WORKTREE_BRANCH_MAX_ATTEMPTS = 20;
+
+function shortDeterministicSlugToken(raw: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < raw.length; i += 1) {
+    hash ^= raw.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0").slice(0, 6);
+}
+
+function normalizeDelegatedSlugRaw(raw: string, maxLength?: number): string {
+  return foldLatinDiacritics(raw)
+    .trim()
+    .toLowerCase()
+    .replace(/['"`]/g, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, maxLength)
+    .replace(/-+$/g, "");
+}
+
+function guardNonTemporaryDelegatedSlug(slug: string, maxLength: number): string {
+  const guarded = guardWindowsReservedPathSegments(slug, maxLength);
+  if (!isTemporaryWorktreeBranch(`${WORKTREE_BRANCH_PREFIX}/${guarded}`)) {
+    return guarded;
+  }
+  return `task-${guarded}`.slice(0, maxLength).replace(/-+$/g, "");
+}
+
+export function sanitizeDelegatedTaskSlug(
+  raw: string,
+  options?: {
+    readonly maxLength?: number | undefined;
+    readonly fallbackToken?: string | undefined;
+  },
+): string {
+  const maxLength = Math.max(
+    4,
+    Math.floor(options?.maxLength ?? DELEGATED_WORKTREE_SLUG_MAX_LENGTH),
+  );
+  const normalized = normalizeDelegatedSlugRaw(raw, maxLength);
+  if (normalized.length > 0) {
+    return guardNonTemporaryDelegatedSlug(normalized, maxLength);
+  }
+  const explicitFallback =
+    options?.fallbackToken === undefined
+      ? ""
+      : normalizeDelegatedSlugRaw(options.fallbackToken, maxLength);
+  if (explicitFallback.length > 0) {
+    return guardNonTemporaryDelegatedSlug(explicitFallback, maxLength);
+  }
+  const trimmed = raw.trim();
+  const fallback = trimmed.length > 0 ? `task-${shortDeterministicSlugToken(trimmed)}` : "task";
+  return guardNonTemporaryDelegatedSlug(
+    fallback.slice(0, maxLength).replace(/-+$/g, ""),
+    maxLength,
+  );
+}
+
+function firstMeaningfulDelegatedTaskLine(task: string): string {
+  for (const line of task.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.length === 0) continue;
+    if (/^<\/?[a-z_][a-z0-9_-]*(?:\s|>|$)/i.test(trimmed)) continue;
+    if (normalizeDelegatedSlugRaw(trimmed, DELEGATED_WORKTREE_SLUG_MAX_LENGTH).length > 0) {
+      return trimmed;
+    }
+  }
+  return task.trim();
+}
+
+export function buildDelegatedWorktreeBranchName(input: {
+  readonly title?: string | null | undefined;
+  readonly task?: string | null | undefined;
+  readonly maxLength?: number | undefined;
+  readonly fallbackToken?: string | undefined;
+}): string {
+  const maxLength = Math.max(4, Math.floor(input.maxLength ?? DELEGATED_WORKTREE_SLUG_MAX_LENGTH));
+  const rawTitle = input.title?.trim() ?? "";
+  if (rawTitle.length > 0) {
+    const titleSlug = normalizeDelegatedSlugRaw(rawTitle, maxLength);
+    if (titleSlug.length > 0) {
+      return `${WORKTREE_BRANCH_PREFIX}/${guardNonTemporaryDelegatedSlug(titleSlug, maxLength)}`;
+    }
+  }
+  const rawTask = input.task?.trim() ?? "";
+  if (rawTask.length > 0) {
+    const taskLine = firstMeaningfulDelegatedTaskLine(rawTask);
+    let taskSlug = normalizeDelegatedSlugRaw(taskLine);
+    if (taskSlug.length > 0) {
+      if (taskLine !== rawTask || taskSlug.length > maxLength) {
+        const token = shortDeterministicSlugToken(rawTask).slice(0, maxLength);
+        const prefixLength = Math.max(0, maxLength - token.length - 1);
+        const prefix = taskSlug.slice(0, prefixLength).replace(/-+$/g, "");
+        taskSlug = prefix.length > 0 ? `${prefix}-${token}` : token;
+      }
+      return `${WORKTREE_BRANCH_PREFIX}/${guardNonTemporaryDelegatedSlug(taskSlug, maxLength)}`;
+    }
+  }
+  const fallbackSource = rawTitle.length > 0 ? rawTitle : rawTask;
+  const fallbackSlug = sanitizeDelegatedTaskSlug(fallbackSource, {
+    maxLength,
+    fallbackToken: input.fallbackToken,
+  });
+  return `${WORKTREE_BRANCH_PREFIX}/${fallbackSlug}`;
+}
+
+export function buildDelegatedWorktreeBranchCandidate(baseBranch: string, attempt: number): string {
+  return attempt <= 1 ? baseBranch : `${baseBranch}-${attempt}`;
 }
 
 const stripGitSuffix = (path: string) => path.replace(/\.git$/i, "");

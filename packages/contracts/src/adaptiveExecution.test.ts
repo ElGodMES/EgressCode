@@ -251,6 +251,21 @@ describe("AdaptiveExecutionSettings and UsageSaverSettings", () => {
         },
       }),
     ).toThrow();
+    expect(() =>
+      decodeAdaptive({
+        orchestrationPolicy: {
+          maxReviewRounds: 101,
+        },
+      }),
+    ).toThrow();
+    expect(
+      decodeAdaptive({
+        orchestrationPolicy: {
+          maxReviewRounds: 100,
+        },
+      }).orchestrationPolicy.maxReviewRounds,
+    ).toBe(100);
+    expect(decodeAdaptive({}).orchestrationPolicy.maxReviewRounds).toBe(100);
   });
 });
 

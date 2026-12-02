@@ -449,6 +449,17 @@ import {
 import { McpServersDiscoveryResult } from "./mcpMarketplace.ts";
 import { VcsError } from "./vcs.ts";
 import { Project, ProjectMutation, ProjectMutationError } from "./project.ts";
+import {
+  SimMemoryCreateInput,
+  SimMemoryError,
+  SimMemoryListInput,
+  SimMemoryListResult,
+  SimMemoryRecord,
+  SimMemoryRecordObservationInput,
+  SimMemoryReviseInput,
+  SimMemorySetScopeInput,
+  SimMemorySetStatusInput,
+} from "./simMemory.ts";
 
 export const WS_METHODS = {
   projectsListEntries: "projects.listEntries",
@@ -562,6 +573,12 @@ export const WS_METHODS = {
   peerLinksLink: "peerLinks.link",
   peerLinksUnlink: "peerLinks.unlink",
   peerLinksAnswerRequest: "peerLinks.answerRequest",
+  simMemoryList: "simMemory.list",
+  simMemoryCreate: "simMemory.create",
+  simMemoryRevise: "simMemory.revise",
+  simMemorySetScope: "simMemory.setScope",
+  simMemorySetStatus: "simMemory.setStatus",
+  simMemoryRecordObservation: "simMemory.recordObservation",
   serverGetSettings: "server.getSettings",
   serverUpdateSettings: "server.updateSettings",
   serverDiscoverSourceControl: "server.discoverSourceControl",
@@ -919,6 +936,44 @@ const WsPeerLinksUnlinkRpc = Rpc.make(WS_METHODS.peerLinksUnlink, {
 const WsPeerLinksAnswerRequestRpc = Rpc.make(WS_METHODS.peerLinksAnswerRequest, {
   payload: PeerLinkRequestAnswerInput,
   error: Schema.Union([PeerLinkRequestError, EnvironmentAuthorizationError]),
+});
+
+const SimMemoryRpcError = Schema.Union([SimMemoryError, EnvironmentAuthorizationError]);
+
+const WsSimMemoryListRpc = Rpc.make(WS_METHODS.simMemoryList, {
+  payload: SimMemoryListInput,
+  success: SimMemoryListResult,
+  error: SimMemoryRpcError,
+});
+
+const WsSimMemoryCreateRpc = Rpc.make(WS_METHODS.simMemoryCreate, {
+  payload: SimMemoryCreateInput,
+  success: SimMemoryRecord,
+  error: SimMemoryRpcError,
+});
+
+const WsSimMemoryReviseRpc = Rpc.make(WS_METHODS.simMemoryRevise, {
+  payload: SimMemoryReviseInput,
+  success: SimMemoryRecord,
+  error: SimMemoryRpcError,
+});
+
+const WsSimMemorySetScopeRpc = Rpc.make(WS_METHODS.simMemorySetScope, {
+  payload: SimMemorySetScopeInput,
+  success: SimMemoryRecord,
+  error: SimMemoryRpcError,
+});
+
+const WsSimMemorySetStatusRpc = Rpc.make(WS_METHODS.simMemorySetStatus, {
+  payload: SimMemorySetStatusInput,
+  success: SimMemoryRecord,
+  error: SimMemoryRpcError,
+});
+
+const WsSimMemoryRecordObservationRpc = Rpc.make(WS_METHODS.simMemoryRecordObservation, {
+  payload: SimMemoryRecordObservationInput,
+  success: SimMemoryRecord,
+  error: SimMemoryRpcError,
 });
 
 // No in-tree caller; installed Swift TestFlight builds still request it.
@@ -2382,6 +2437,12 @@ export const WsRpcGroup = RpcGroup.make(
   WsPeerLinksLinkRpc,
   WsPeerLinksUnlinkRpc,
   WsPeerLinksAnswerRequestRpc,
+  WsSimMemoryListRpc,
+  WsSimMemoryCreateRpc,
+  WsSimMemoryReviseRpc,
+  WsSimMemorySetScopeRpc,
+  WsSimMemorySetStatusRpc,
+  WsSimMemoryRecordObservationRpc,
   WsServerDiscoverSourceControlRpc,
   WsMcpServersDiscoveryRpc,
   WsServerCheckSecretSourceRpc,

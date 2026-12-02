@@ -92,6 +92,12 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.peerLinksUnlink]: AuthAccessWriteScope,
   // A link lets every agent here reach the other environment: Settings' bar.
   [WS_METHODS.peerLinksAnswerRequest]: AuthAccessWriteScope,
+  [WS_METHODS.simMemoryList]: AuthOrchestrationReadScope,
+  [WS_METHODS.simMemoryCreate]: AuthOrchestrationOperateScope,
+  [WS_METHODS.simMemoryRevise]: AuthOrchestrationOperateScope,
+  [WS_METHODS.simMemorySetScope]: AuthOrchestrationOperateScope,
+  [WS_METHODS.simMemorySetStatus]: AuthOrchestrationOperateScope,
+  [WS_METHODS.simMemoryRecordObservation]: AuthOrchestrationOperateScope,
 } as const;
 export type ClientGuardedRpcTag = keyof typeof CLIENT_GUARDED_RPC_SCOPES;
 

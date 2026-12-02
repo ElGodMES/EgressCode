@@ -420,6 +420,7 @@ it.each([
   ["inspector", "ec_project_read", false],
   ["inspector", "tool_search", false],
   ["inspector", "delegate_task", false],
+  ["inspector", "ec_lesson_add", false],
   ["planner", "tool_search", true],
   ["planner", "delegate_task", true],
   ["planner", "ec_thread_read", true],
@@ -428,9 +429,11 @@ it.each([
   ["planner", "ec_scratchpad", true],
   ["planner", "ec_diff", true],
   ["planner", "ec_verify", false],
+  ["planner", "ec_lesson_add", false],
   ["planner", "component_workbench", true],
   ["planner", "ec_ws_replace", false],
   ["coder", "ec_ws_replace", true],
+  ["coder", "ec_lesson_add", true],
   ["coder", "ec_diff", true],
   ["coder", "ec_verify", true],
   ["reviewer", "tool_search", true],
@@ -443,7 +446,11 @@ it.each([
   ["planner", "ec_thread_search", true],
   ["reviewer", "ec_scratchpad", false],
   ["reviewer", "ec_checklist", true],
-  ["reviewer", "ec_lesson_add", true],
+  ["reviewer", "ec_lesson_add", false],
+  ["security-reviewer", "ec_lesson_add", false],
+  ["architect", "ec_lesson_add", false],
+  ["researcher", "ec_lesson_add", false],
+  ["performance-specialist", "ec_lesson_add", false],
   ["reviewer", "ec_thread_read", true],
   ["reviewer", "ec_thread_search", false],
   ["reviewer", "pull_request_read", true],
@@ -851,7 +858,10 @@ it.effect.each([
   ["ec_ws_read", reviewerThreadId, {}, "here"],
   ["ec_ws_replace", reviewerThreadId, {}, "capability_denied"],
   ["ec_ws_replace", reviewerThreadId, { environmentId: box }, "capability_denied"],
-  ["ec_lesson_add", reviewerThreadId, {}, "here"],
+  ["ec_lesson_add", reviewerThreadId, {}, "capability_denied"],
+  ["ec_lesson_add", plannerThreadId, {}, "capability_denied"],
+  ["ec_lesson_add", inspectorThreadId, {}, "capability_denied"],
+  ["ec_lesson_add", coderThreadId, {}, "here"],
   ["ec_thread_read", reviewerThreadId, {}, "here"],
   ["ec_thread_read", reviewerThreadId, { environmentId: box }, "capability_denied"],
   ["ec_thread_search", reviewerThreadId, { environmentId: box }, "capability_denied"],
@@ -938,6 +948,7 @@ it.effect.each(
         yield* call("ec_verify_diff", scope, {}),
       ]).toEqual([verification, verification]);
       expect(yield* call("ec_ws_replace", scope, {})).toBe("capability_denied");
+      expect(yield* call("ec_lesson_add", scope, {})).toBe("capability_denied");
       expect(yield* call("ec_checklist", scope, { action: "update_item" })).toBe(
         "capability_denied",
       );

@@ -17,6 +17,8 @@ import {
   type ExecutionTelemetryViewModel,
 } from "@egresscode/client-runtime/mission-control";
 import { scopeThreadRef } from "@egresscode/client-runtime/environment";
+import { derivePhysicalProjectKeyFromPath } from "@egresscode/client-runtime/state/project-grouping";
+import { Link } from "@tanstack/react-router";
 import type {
   AdaptiveExecutionDecision,
   ChecklistCapRequest,
@@ -29,6 +31,7 @@ import type {
   OrchestrationV2ThreadScratchpadItem,
   ReservationConflictMode,
   ResolvedExecutionMode,
+  ScopedThreadRef,
   ThreadId,
   TimestampFormat,
   VerificationEvidenceKind,
@@ -57,6 +60,15 @@ import { useDiffPanelSessionStore, useDiffPanelStore } from "~/diffPanelStore";
 import { namedClipboardTarget, useCopyToClipboard } from "~/hooks/useCopyToClipboard";
 import { cn } from "~/lib/utils";
 import { useRightPanelStore } from "~/rightPanelStore";
+import { useThreadShell } from "~/state/entities";
+import { useEnvironmentQuery } from "~/state/query";
+import { simMemoryEnvironment } from "~/state/simMemory";
+import { resolveMemoryProjectScope } from "../../CommandPalette.logic";
+import {
+  buildMemoryLedgerRecordSearch,
+  resolveDistilledLessonRecord,
+} from "../../settings/simMemory/simMemoryLedger.logic";
+import { useSettingsProjectGroups } from "../../settings/useSettingsProjectGroups";
 import { CompletionReceiptDrawer } from "../../diffs/CompletionReceiptDrawer";
 import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
@@ -544,8 +556,61 @@ function CopyableBaseShaChip({ baseSha }: { readonly baseSha: string }) {
   );
 }
 
+function DistilledMemoryLink({
+  threadRef,
+  distilledLessonId,
+  root,
+}: {
+  readonly threadRef: ScopedThreadRef;
+  readonly distilledLessonId: string;
+  readonly root: string | undefined;
+}) {
+  const gt = useGT();
+  const { environmentId } = threadRef;
+  const thread = useThreadShell(threadRef);
+  const groups = useSettingsProjectGroups();
+  const scope = thread ? resolveMemoryProjectScope(groups, environmentId, thread.projectId) : null;
+  const canRead = useAtomValue(simMemoryEnvironment.list.permissionAtom(environmentId));
+  // A different task root may refer to another project. A bare lesson ID cannot disambiguate it.
+  const matchesRoot =
+    root === undefined ||
+    derivePhysicalProjectKeyFromPath(environmentId, root) === scope?.checkout ||
+    (thread?.worktreePath != null &&
+      derivePhysicalProjectKeyFromPath(environmentId, root) ===
+        derivePhysicalProjectKeyFromPath(environmentId, thread.worktreePath));
+  const projectId = canRead && matchesRoot && scope?.checkout ? thread?.projectId : undefined;
+  const query = useEnvironmentQuery(
+    projectId === undefined
+      ? null
+      : simMemoryEnvironment.list({ environmentId, input: { projectIds: [projectId] } }),
+  );
+  const resolution =
+    projectId !== undefined && query.isSuccess && query.data
+      ? resolveDistilledLessonRecord(
+          query.data.records.map((record) => ({ environmentId, record })),
+          { environmentId, distilledLessonId, projectId, authorizedProjectIds: [projectId] },
+        )
+      : null;
+  if (scope === null || resolution?.kind !== "resolved") {
+    return <code className="font-mono">{distilledLessonId}</code>;
+  }
+
+  return (
+    <Button
+      size="micro"
+      variant="ghost-muted"
+      render={
+        <Link to="/settings/memory" search={buildMemoryLedgerRecordSearch(resolution.key, scope)} />
+      }
+    >
+      {gt("View in Memory")}
+    </Button>
+  );
+}
+
 function ChecklistDagItemRow({
   treeNode,
+  threadRef,
   isHighlighted,
   registerRow,
   onToggleCollapse,
@@ -555,6 +620,7 @@ function ChecklistDagItemRow({
   onOpenReceipt,
 }: {
   readonly treeNode: DerivedChecklistTreeNode;
+  readonly threadRef: ScopedThreadRef;
   readonly isHighlighted: boolean;
   readonly registerRow: (id: string, node: HTMLLIElement | null) => void;
   readonly onToggleCollapse: (id: string) => void;
@@ -586,7 +652,9 @@ function ChecklistDagItemRow({
   const blockingSet = new Set(blockingIds);
   const files = item.files ?? [];
   const dependsOn = item.dependsOn ?? [];
-  const hasDetails = Boolean(item.verifyCmd || item.acceptanceCriteria);
+  const hasCriteria = Boolean(item.verifyCmd || item.acceptanceCriteria);
+  const detailLessonId = lessonDistillationStatus === "distilled" ? distilledLessonId : null;
+  const hasDetails = hasCriteria || detailLessonId !== null;
   const pinnableBaseSha = receipt?.baseSha ?? item.baseSha ?? null;
   const visualDepth = Math.min(depth, 3);
   const normalizedBreakerSummary = circuitBreakerSummary?.trim() || null;
@@ -1056,7 +1124,7 @@ function ChecklistDagItemRow({
                   aria-expanded={detailsExpanded}
                   onClick={() => setDetailsExpanded(!detailsExpanded)}
                 >
-                  <span>{gt("Criteria")}</span>
+                  <span>{hasCriteria ? gt("Criteria") : gt("Details")}</span>
                   <ChevronDownIcon
                     aria-hidden="true"
                     className={cn(
@@ -1096,6 +1164,13 @@ function ChecklistDagItemRow({
 
           {detailsExpanded && hasDetails ? (
             <div className="min-w-0 max-w-full space-y-1 rounded border border-border/60 bg-muted/25 p-1.5 text-2xs">
+              {detailLessonId !== null ? (
+                <DistilledMemoryLink
+                  threadRef={threadRef}
+                  distilledLessonId={detailLessonId}
+                  root={item.root}
+                />
+              ) : null}
               {item.verifyCmd ? (
                 <div className="min-w-0 space-y-0.5">
                   <div className="font-medium text-muted-foreground">{gt("Verify command")}</div>
@@ -1391,6 +1466,7 @@ export function MissionControlChecklistDag({
               <ChecklistDagItemRow
                 key={treeNode.dagItem.item.id}
                 treeNode={treeNode}
+                threadRef={threadRef}
                 isHighlighted={highlightedId === treeNode.dagItem.item.id}
                 registerRow={registerRow}
                 onToggleCollapse={toggleParentCollapse}

@@ -144,7 +144,11 @@ export function ReopenClosedViewShortcut() {
       );
       await navigate({
         to: "/pull-requests",
-        search: (previous) => pullRequestsSearchForRestore(previous, selected),
+        search: ({ environmentId, ...previous }) =>
+          pullRequestsSearchForRestore(
+            { ...previous, ...(environmentId === undefined ? {} : { environmentId }) },
+            selected,
+          ),
       });
     } else if (globalIssues) {
       await navigate({ to: "/issues", search: readIssueListPreferences() });

@@ -27,6 +27,11 @@ import {
   isSettingsSearchScopeAvailable,
   movedSettingsPath,
 } from "../components/settings/settingsSearch";
+import { memoryLedgerScopeKey } from "../components/settings/simMemory/simMemoryLedger.logic";
+
+function isMemorySettingsPath(pathname: string) {
+  return pathname.replace(/\/+$/, "") === "/settings/memory";
+}
 
 function RestoreDeviceDefaultsButton({ onRestored }: { onRestored: () => void }) {
   const { changedSettingLabels, restoreDefaults } = useSettingsRestore(onRestored);
@@ -51,6 +56,7 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
   const gt = useGT();
   const m = useMessages();
   const hash = useLocation({ select: (location) => location.hash });
+  if (isMemorySettingsPath(pathname)) return children;
   const searchTarget = getSettingsSearchTargetScope(hash);
   const autoSettlementAvailability = searchTarget?.requiresThreadAutoSettlement
     ? getThreadAutoSettlementSearchAvailability(environments, scope)
@@ -126,8 +132,9 @@ function SettingsContentLayout() {
   const contentArea = workspaceAreaProps("settings", 1, gt("Settings content"));
   const location = useLocation();
   const { search, environment } = useSettingsScope();
-  const contentScopeKey =
-    location.pathname === "/settings/diagnostics" || location.pathname === "/settings/providers"
+  const contentScopeKey = isMemorySettingsPath(location.pathname)
+    ? memoryLedgerScopeKey(search)
+    : location.pathname === "/settings/diagnostics" || location.pathname === "/settings/providers"
       ? environment?.environmentId
       : JSON.stringify(search);
   const [restoreSignal, setRestoreSignal] = useState(0);

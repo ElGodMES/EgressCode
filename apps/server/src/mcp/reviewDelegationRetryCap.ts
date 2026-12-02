@@ -5,6 +5,8 @@ import {
   delegatedRoleFromPrompt,
   PREINJECTED_ROOT_CONTEXT_GUIDANCE,
   PREINJECTED_STANDING_CHILD_PREAMBLE,
+  READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE,
+  READ_ONLY_STANDING_CHILD_PREAMBLE,
   STANDING_CHILD_PREAMBLE,
   isIndependentReviewerRole,
   isReviewRoundRole,
@@ -176,11 +178,15 @@ function stripDelegatedTaskBoilerplate(message: string | null | undefined): stri
     if (/^Ultrathink:\r?\n/i.test(rest)) {
       rest = rest.replace(/^Ultrathink:\r?\n/i, "").trimStart();
     }
-    if (rest.startsWith(STANDING_CHILD_PREAMBLE)) {
-      rest = rest.slice(STANDING_CHILD_PREAMBLE.length).trimStart();
-    }
-    if (rest.startsWith(PREINJECTED_STANDING_CHILD_PREAMBLE)) {
-      rest = rest.slice(PREINJECTED_STANDING_CHILD_PREAMBLE.length).trimStart();
+    for (const preamble of [
+      STANDING_CHILD_PREAMBLE,
+      PREINJECTED_STANDING_CHILD_PREAMBLE,
+      READ_ONLY_STANDING_CHILD_PREAMBLE,
+      READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE,
+    ]) {
+      if (rest.startsWith(preamble)) {
+        rest = rest.slice(preamble.length).trimStart();
+      }
     }
     rest = stripLeadingHostEnvironment(rest);
     if (rest.startsWith(PREINJECTED_ROOT_CONTEXT_GUIDANCE)) {

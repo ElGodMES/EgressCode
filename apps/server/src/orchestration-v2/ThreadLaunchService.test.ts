@@ -290,27 +290,51 @@ function makeHarness(options: HarnessOptions = {}) {
       listShells: () => Effect.die("unused"),
     }),
     Layer.mock(GitVcsDriver.GitVcsDriver)({
-      execute: (input) =>
-        input.operation === "DelegatedTaskReceiptGitState" && options.executeReceiptGit
-          ? options.executeReceiptGit(input)
-          : Effect.gen(function* () {
-              const { cwd, args } = input;
-              const branch = args[0] === "symbolic-ref" ? yield* readBranch(cwd) : null;
+      execute: (input) => {
+        if (
+          options.executeReceiptGit &&
+          (input.operation === "DelegatedTaskReceiptGitState" ||
+            input.operation === "ThreadLaunchService.resolvePinnedBase" ||
+            input.operation === "ThreadLaunchService.verifyPinnedBaseCommit")
+        ) {
+          return options.executeReceiptGit(input);
+        }
+        return Effect.gen(function* () {
+          const { cwd, args } = input;
+          if (
+            (input.operation === "ThreadLaunchService.resolvePinnedBase" ||
+              input.operation === "ThreadLaunchService.verifyPinnedBaseCommit") &&
+            args[0] === "rev-parse" &&
+            args[1] === "--verify"
+          ) {
+            const target = args.at(-1)?.replace(/\^\{commit\}$/, "") ?? "";
+            if (/^[0-9a-f]{40,64}$/i.test(target)) {
               return {
                 exitCode: ChildProcessSpawner.ExitCode(0),
-                stdout:
-                  branch !== null
-                    ? `refs/heads/${branch}\n`
-                    : (checkouts.get(cwd)?.repository ?? cwd) +
-                      "/.git\n" +
-                      (args.includes("--show-toplevel")
-                        ? (options.topLevel ?? cwd.replaceAll("\\", "/")) + "\n"
-                        : ""),
+                stdout: `${target}\n`,
                 stderr: "",
                 stdoutTruncated: false,
                 stderrTruncated: false,
               };
-            }),
+            }
+          }
+          const branch = args[0] === "symbolic-ref" ? yield* readBranch(cwd) : null;
+          return {
+            exitCode: ChildProcessSpawner.ExitCode(0),
+            stdout:
+              branch !== null
+                ? `refs/heads/${branch}\n`
+                : (checkouts.get(cwd)?.repository ?? cwd) +
+                  "/.git\n" +
+                  (args.includes("--show-toplevel")
+                    ? (options.topLevel ?? cwd.replaceAll("\\", "/")) + "\n"
+                    : ""),
+            stderr: "",
+            stdoutTruncated: false,
+            stderrTruncated: false,
+          };
+        });
+      },
       listWorktreePaths:
         options.listWorktreePaths ??
         ((cwd) => {

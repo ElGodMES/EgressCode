@@ -160,6 +160,7 @@ import {
   delegatedTaskReportRuns,
   monitorUpdateRunIds,
 } from "@egresscode/provider-core/server/subagentProjection";
+import { buildDelegatedWorktreeBranchName } from "@egresscode/shared/git";
 import {
   DispatchModeLimit,
   type DispatchModeRefusal,
@@ -236,6 +237,7 @@ import {
   localTaskLaunch,
 } from "./delegatedTaskModes.ts";
 import { deriveCompletionReceiptStatus } from "./completionReceiptStatus.ts";
+import { inspectPriorWorktreeSurvival, resolveDelegatedWorktreeBase } from "./delegatedWorktree.ts";
 import {
   defaultDelegatedTokenBudget,
   routineDelegatedInteractionMode,
@@ -1284,6 +1286,13 @@ const countActiveLeafInspectorChildren = (
   ).length;
 
 export const isThreadManagementError = Schema.is(ThreadManagementService.ThreadManagementError);
+
+function rejectReviewerWorktreeIsolation() {
+  return failure(
+    "invalid_request",
+    'Independent Reviewer delegation inspects the target checkout directly and cannot use isolation "worktree". Omit isolation or use "shared".',
+  );
+}
 
 function failure(code: OrchestratorMcpFailure["code"], message: string): OrchestratorMcpFailure {
   return new OrchestratorMcpFailure({ code, message });
@@ -7692,6 +7701,7 @@ const make = Effect.gen(function* () {
       readonly effectiveChecklistItemId: string | undefined;
       readonly recoveryRoot: string | undefined;
       readonly originalBaseSha: string | null;
+      readonly worktreeReused: boolean;
       readonly effectiveHandoffTaskIds: ReadonlyArray<NodeId> | undefined;
       readonly explicitHandoffTaskIds: ReadonlyArray<NodeId> | undefined;
       readonly store: Effect.Success<ReturnType<typeof resolveTeamScopeOption>>;
@@ -7702,6 +7712,7 @@ const make = Effect.gen(function* () {
         effectiveChecklistItemId,
         recoveryRoot,
         originalBaseSha,
+        worktreeReused,
         effectiveHandoffTaskIds,
         explicitHandoffTaskIds,
         store,
@@ -7792,7 +7803,7 @@ const make = Effect.gen(function* () {
           : [`- checklistItemId: ${effectiveChecklistItemId}`]),
         ...(originalBaseSha === null ? [] : [`- originalBaseSha: ${originalBaseSha}`]),
         ...(recoveryRoot === undefined ? [] : [`- workspaceRoot: ${recoveryRoot}`]),
-        ...(resumeSource.hasPriorIsolatedWorktree ? ["- worktreeReused: true"] : []),
+        ...(worktreeReused ? ["- worktreeReused: true"] : []),
         ...(effectiveHandoffTaskIds !== undefined && effectiveHandoffTaskIds.length > 0
           ? [`- handoffTaskIds: ${effectiveHandoffTaskIds.join(", ")}`]
           : []),
@@ -9939,6 +9950,12 @@ const make = Effect.gen(function* () {
         }
         delegatedTaskContextByTaskId.set(registration.taskId, boundContext);
       });
+      if (
+        input.isolation === "worktree" &&
+        (input.role === "review" || isIndependentReviewerRole(input.role, input.task, input.title))
+      ) {
+        return yield* rejectReviewerWorktreeIsolation();
+      }
       if (input.target !== undefined && environmentId !== undefined) {
         const remoteParentRunId = pendingRemoteRunId ?? dispatchParentRun?.id;
         if (!remoteParentRunId)
@@ -10778,6 +10795,71 @@ const make = Effect.gen(function* () {
               requestedOwnerRole ??
               existingContext?.ownerRole ??
               resumeSource?.priorContext?.ownerRole;
+            const earlyPriorResumeRole =
+              resumeSource?.priorContext?.ownerRole ??
+              (resumeSource !== undefined
+                ? delegatedRoleFromPrompt(resumeSource.sourceTask.prompt)
+                : undefined);
+            const effectiveDelegationRole =
+              delegateInput.role !== undefined && delegateInput.role !== "general"
+                ? delegateInput.role
+                : (earlyPriorResumeRole ?? specialistRole ?? effectiveOwnerRole);
+            const isReviewerDelegation =
+              independentReviewer || isIndependentReviewerRole(effectiveDelegationRole);
+            if (!accepted && delegateInput.isolation === "worktree" && isReviewerDelegation) {
+              return yield* rejectReviewerWorktreeIsolation();
+            }
+            const inspectLinkedWorktreeSurvival = Effect.fn(
+              "OrchestratorMcpService.inspectLinkedWorktreeSurvival",
+            )(function* (workspaceRoot: string, priorWorktreePath: string) {
+              const callFs = yield* Effect.serviceOption(FileSystem.FileSystem);
+              const callPath = yield* Effect.serviceOption(Path.Path);
+              const fsOpt = Option.orElse(callFs, () => layerFileSystem);
+              const pathOpt = Option.orElse(callPath, () => layerPath);
+              return yield* inspectPriorWorktreeSurvival(gitDriver, {
+                workspaceRoot,
+                priorWorktreePath,
+                fileSystem: Option.getOrUndefined(fsOpt),
+                path: Option.getOrUndefined(pathOpt),
+              }).pipe(
+                Effect.mapError((error) =>
+                  failure(
+                    error.code === "worktree_path_conflict"
+                      ? "invalid_request"
+                      : "orchestration_error",
+                    error.detail,
+                  ),
+                ),
+              );
+            });
+            const hasReceiptWorktreeContext =
+              resumeSource?.priorContext?.receiptWorktree !== undefined ||
+              resumeSource?.priorContext?.receiptGitBaseline !== undefined;
+            let priorWorktreeSurvives = false;
+            if (
+              !accepted &&
+              !hasReceiptWorktreeContext &&
+              delegateInput.isolation !== "shared" &&
+              resumeSource?.hasPriorIsolatedWorktree &&
+              resumeSource.priorWorktreePath !== null
+            ) {
+              const project = yield* requireProject(parent.thread.projectId);
+              const inspection = yield* inspectLinkedWorktreeSurvival(
+                project.workspaceRoot,
+                resumeSource.priorWorktreePath,
+              );
+              priorWorktreeSurvives = inspection.survives;
+            }
+            const needsFreshWorktree =
+              !accepted &&
+              !priorWorktreeSurvives &&
+              !(hasReceiptWorktreeContext && resumeSource?.priorWorktreePath !== null) &&
+              (delegateInput.isolation === "worktree" ||
+                (resumeSource?.hasPriorIsolatedWorktree === true &&
+                  delegateInput.isolation !== "shared"));
+            if (needsFreshWorktree && isReviewerDelegation) {
+              return yield* rejectReviewerWorktreeIsolation();
+            }
             const isReviewAttachment =
               isReviewRoundRole(
                 hasExplicitOrInheritedTeammate ? resolvedRoleHint : delegateInput.role,
@@ -11221,6 +11303,159 @@ const make = Effect.gen(function* () {
                 (resumeSource !== undefined &&
                   delegateInput.role === undefined &&
                   isReadOnlyDelegatedRole(resumeModeRole, undefined)));
+            const resolveStackedDependencyBase = Effect.fn(
+              "OrchestratorMcpService.resolveStackedDependencyBase",
+            )(function* (projectWorkspaceRoot: string) {
+              if (mergedHandoffIds.length === 0) return undefined;
+              const handoffTasks = yield* loadTasks(scope.thread.threadId, mergedHandoffIds);
+              const tasksById = new Map(handoffTasks.map((task) => [task.id, task]));
+              let durableReceipts: ReadonlyArray<CompletionReceiptSummary> | undefined;
+              const parentEffectiveRoot = normalizeProjectPathForDispatch(
+                parent.thread.worktreePath?.trim() || projectWorkspaceRoot,
+              );
+              const findDurableReceipt = Effect.fn("OrchestratorMcpService.findDurableReceipt")(
+                function* (taskId: NodeId) {
+                  if (Option.isNone(store)) {
+                    return completionReceiptCacheByTaskId.get(taskId)?.receipt;
+                  }
+                  durableReceipts ??= yield* store.value
+                    .provide(listTeamCompletionReceipts(store.value.scope))
+                    .pipe(Effect.mapError(delegationBudgetReadFailure));
+                  return (
+                    durableReceipts.findLast((candidate) => candidate.taskId === taskId) ??
+                    completionReceiptCacheByTaskId.get(taskId)?.receipt
+                  );
+                },
+              );
+              const extractDurableReceiptBase = (receipt: CompletionReceiptSummary | undefined) => {
+                const durableHeadSha = receipt?.headSha?.trim() ?? "";
+                const durableRoot = receipt?.root?.trim() ?? "";
+                if (
+                  durableHeadSha.length > 0 &&
+                  /^[0-9a-f]{40,64}$/i.test(durableHeadSha) &&
+                  durableRoot.length > 0
+                ) {
+                  return {
+                    explicitBaseRef: durableHeadSha,
+                    explicitBaseCwd: undefined as string | undefined,
+                    requireExactCommitId: true,
+                  } as const;
+                }
+                return undefined;
+              };
+              // Prefer the latest handoff task's verified completion receipt headSha; fall back to live isolated worktree HEAD only when no receipt exists.
+              for (let index = mergedHandoffIds.length - 1; index >= 0; index -= 1) {
+                const handoffId = mergedHandoffIds[index]!;
+                const handoffTask = tasksById.get(handoffId);
+                const receiptTaskId = handoffTask?.id ?? handoffId;
+                const durableReceipt = yield* findDurableReceipt(receiptTaskId);
+                if (durableReceipt !== undefined) {
+                  if (durableReceipt.taskId !== receiptTaskId) {
+                    return yield* failure(
+                      "invalid_request",
+                      `Cannot resolve dependency base for handoff task ${receiptTaskId}: recorded completion receipt taskId "${durableReceipt.taskId}" does not match handoff task.`,
+                    );
+                  }
+                  const expectedChildThreadId = handoffTask?.childThreadId?.trim() || null;
+                  const receiptChildThreadId = durableReceipt.childThreadId?.trim() || null;
+                  if (
+                    expectedChildThreadId !== null &&
+                    receiptChildThreadId !== expectedChildThreadId
+                  ) {
+                    return yield* failure(
+                      "invalid_request",
+                      `Cannot resolve dependency base for handoff task ${receiptTaskId}: recorded completion receipt childThreadId ${durableReceipt.childThreadId === null ? "null" : `"${durableReceipt.childThreadId}"`} does not match handoff child thread "${expectedChildThreadId}".`,
+                    );
+                  }
+                  const durableBase = extractDurableReceiptBase(durableReceipt);
+                  if (durableBase !== undefined) {
+                    return durableBase;
+                  }
+                  const recordedHeadSha = durableReceipt.headSha?.trim() ?? "";
+                  if (recordedHeadSha.length > 0 && !/^[0-9a-f]{40,64}$/i.test(recordedHeadSha)) {
+                    return yield* failure(
+                      "invalid_request",
+                      `Cannot resolve dependency base for handoff task ${receiptTaskId}: recorded receipt headSha "${durableReceipt.headSha}" is not a valid commit object ID.`,
+                    );
+                  }
+                  return yield* failure(
+                    "invalid_request",
+                    `Cannot resolve dependency base for handoff task ${receiptTaskId}: recorded completion receipt has no verified commit headSha.`,
+                  );
+                }
+                if (
+                  handoffTask === undefined ||
+                  handoffTask.childThreadId === null ||
+                  handoffTask.childThreadId === undefined
+                ) {
+                  return yield* failure(
+                    "invalid_request",
+                    `Cannot resolve dependency base for handoff task ${handoffId}: child thread is absent and no verified durable worktree base was recorded.`,
+                  );
+                }
+                const childShell = yield* threadManagement
+                  .getThreadShell(handoffTask.childThreadId)
+                  .pipe(Effect.mapError(threadManagementFailure));
+                if (childShell === null) {
+                  return yield* failure(
+                    "invalid_request",
+                    `Cannot resolve dependency base for handoff task ${handoffTask.id}: child thread ${handoffTask.childThreadId} shell is missing and no verified durable worktree base was recorded.`,
+                  );
+                }
+                const childWorktreePath = childShell.worktreePath?.trim() ?? "";
+                if (
+                  childWorktreePath.length > 0 &&
+                  normalizeProjectPathForDispatch(childWorktreePath) !== parentEffectiveRoot
+                ) {
+                  const inspection = yield* inspectLinkedWorktreeSurvival(
+                    projectWorkspaceRoot,
+                    childWorktreePath,
+                  );
+                  if (!inspection.survives) {
+                    return yield* failure(
+                      "invalid_request",
+                      `Cannot resolve dependency base for handoff task ${handoffTask.id}: dependency worktree "${childWorktreePath}" no longer survives and no verified durable receipt commit was recorded.`,
+                    );
+                  }
+                  return {
+                    explicitBaseRef: "HEAD",
+                    explicitBaseCwd: childWorktreePath,
+                    requireExactCommitId: false,
+                  } as const;
+                }
+                return yield* failure(
+                  "invalid_request",
+                  `Cannot resolve dependency base for handoff task ${handoffTask.id}: child thread ${handoffTask.childThreadId} shares the parent workspace root and no verified durable receipt commit was recorded.`,
+                );
+              }
+              return undefined;
+            });
+            const resolveWorktreeStrategy = Effect.fn(
+              "OrchestratorMcpService.resolveWorktreeStrategy",
+            )(function* (explicitOverride?: {
+              readonly explicitBaseRef: string;
+              readonly explicitBaseCwd?: string | undefined;
+              readonly requireExactCommitId?: boolean | undefined;
+            }) {
+              const project = yield* requireProject(parent.thread.projectId);
+              const explicitBase =
+                explicitOverride ?? (yield* resolveStackedDependencyBase(project.workspaceRoot));
+              const resolvedBase = yield* resolveDelegatedWorktreeBase(gitDriver, {
+                cwd: project.workspaceRoot,
+                ...(explicitBase === undefined
+                  ? {}
+                  : {
+                      explicitBaseRef: explicitBase.explicitBaseRef,
+                      ...(explicitBase.explicitBaseCwd === undefined
+                        ? {}
+                        : { explicitBaseCwd: explicitBase.explicitBaseCwd }),
+                      ...(explicitBase.requireExactCommitId === undefined
+                        ? {}
+                        : { requireExactCommitId: explicitBase.requireExactCommitId }),
+                    }),
+              }).pipe(Effect.mapError((error) => failure("invalid_request", error.detail)));
+              return { project, resolvedBase } as const;
+            });
             let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
             let capturedRoot: string | undefined;
             let capturedBaseSha: string | null = null;
@@ -11250,9 +11485,9 @@ const make = Effect.gen(function* () {
               capturedBaseSha = base.commitSha.trim() || null;
             } else if (resumeSource !== undefined && !accepted) {
               if (
-                (resumeSource.hasPriorIsolatedWorktree ||
-                  receiptWorktree !== undefined ||
-                  receiptGitBaseline !== undefined) &&
+                (receiptWorktree !== undefined ||
+                  receiptGitBaseline !== undefined ||
+                  (priorWorktreeSurvives && delegateInput.isolation !== "shared")) &&
                 resumeSource.priorWorktreePath !== null
               ) {
                 workspaceStrategy = {
@@ -11307,24 +11542,39 @@ const make = Effect.gen(function* () {
                     { access: isResumedReadOnly ? "read" : "write" },
                   );
                   receiptWorktree ??= { ...identity, kind: "inherited" };
+                } else if (resumeSource.originalBaseSha !== null) {
+                  const resolvedBase = yield* resolveDelegatedWorktreeBase(gitDriver, {
+                    cwd: resumeSource.priorWorktreePath,
+                    explicitBaseRef: resumeSource.originalBaseSha,
+                    requireExactCommitId: true,
+                  }).pipe(Effect.mapError((error) => failure("invalid_request", error.detail)));
+                  capturedBaseSha = resolvedBase.baseSha || null;
                 }
-              } else if (delegateInput.isolation === "worktree") {
+              } else if (needsFreshWorktree) {
                 receiptGitBaseline = { state: "pending" };
                 receiptWorktree = undefined;
-                const project = yield* requireProject(parent.thread.projectId);
-                const worktreeBaseCwd = parent.thread.worktreePath ?? project.workspaceRoot;
-                capturedRoot = worktreeBaseCwd;
-                const base = yield* dispatchGit
-                  .resolveCommit({
-                    cwd: worktreeBaseCwd,
-                    revision: "HEAD",
-                  })
-                  .pipe(
-                    Effect.mapError(() =>
-                      failure("invalid_request", "Unable to resolve the parent checkout commit."),
-                    ),
+                const recordedBaseSha = resumeSource.originalBaseSha?.trim() ?? "";
+                if (recordedBaseSha.length === 0) {
+                  return yield* failure(
+                    "invalid_request",
+                    `Cannot resume delegated task ${resumeSource.sourceTask.id} into a new worktree without a verified recorded baseSha.`,
                   );
+                }
+                const { project, resolvedBase } = yield* resolveWorktreeStrategy({
+                  explicitBaseRef: recordedBaseSha,
+                  requireExactCommitId: true,
+                });
                 if (parent.thread.worktreePath !== null) {
+                  const base = yield* dispatchGit
+                    .resolveCommit({
+                      cwd: parent.thread.worktreePath,
+                      revision: "HEAD",
+                    })
+                    .pipe(
+                      Effect.mapError(() =>
+                        failure("invalid_request", "Unable to resolve the parent checkout commit."),
+                      ),
+                    );
                   yield* dispatchGit
                     .resolveCommit({ cwd: project.workspaceRoot, revision: base.commitSha })
                     .pipe(
@@ -11336,15 +11586,16 @@ const make = Effect.gen(function* () {
                       ),
                     );
                 }
-                capturedBaseSha = resumeSource.originalBaseSha ?? (base.commitSha.trim() || null);
+                capturedRoot = project.workspaceRoot;
+                capturedBaseSha = resolvedBase.baseSha || null;
                 workspaceStrategy = {
                   type: "worktree",
-                  baseRef: base.commitSha,
-                  startFromOrigin: false,
+                  baseRef: resolvedBase.baseRef,
+                  startFromOrigin: resolvedBase.startFromOrigin,
                 };
               } else {
                 capturedRoot =
-                  resumeSource.priorRoot ??
+                  (resumeSource.hasPriorIsolatedWorktree ? undefined : resumeSource.priorRoot) ??
                   (yield* resolveDelegatedTaskTargetRoot(parent.thread, delegateInput.task));
               }
               if (capturedBaseSha === null) {
@@ -11362,25 +11613,19 @@ const make = Effect.gen(function* () {
                     );
                 }
               }
-            } else if (delegateInput.isolation === "worktree" && !accepted) {
-              const project = yield* requireProject(parent.thread.projectId);
-              const worktreeBaseCwd = parent.thread.worktreePath ?? project.workspaceRoot;
-              capturedRoot = worktreeBaseCwd;
-              const base = yield* dispatchGit
-                .resolveCommit({
-                  cwd: worktreeBaseCwd,
-                  revision: "HEAD",
-                })
-                .pipe(
-                  Effect.mapError(() =>
-                    failure("invalid_request", "Unable to resolve the parent checkout commit."),
-                  ),
-                );
-              capturedBaseSha = base.commitSha.trim() || null;
-              // Launch preparation creates the worktree from the project root, so a
-              // parent checkout in another repository (such as a Git folder inside
-              // Scratch) would hand it a commit it cannot find.
-              if (parent.thread.worktreePath !== null) {
+            } else if (needsFreshWorktree) {
+              const { project, resolvedBase } = yield* resolveWorktreeStrategy();
+              if (parent.thread.worktreePath !== null && mergedHandoffIds.length === 0) {
+                const base = yield* dispatchGit
+                  .resolveCommit({
+                    cwd: parent.thread.worktreePath,
+                    revision: "HEAD",
+                  })
+                  .pipe(
+                    Effect.mapError(() =>
+                      failure("invalid_request", "Unable to resolve the parent checkout commit."),
+                    ),
+                  );
                 yield* dispatchGit
                   .resolveCommit({ cwd: project.workspaceRoot, revision: base.commitSha })
                   .pipe(
@@ -11392,10 +11637,12 @@ const make = Effect.gen(function* () {
                     ),
                   );
               }
+              capturedRoot = project.workspaceRoot;
+              capturedBaseSha = resolvedBase.baseSha || null;
               workspaceStrategy = {
                 type: "worktree",
-                baseRef: base.commitSha,
-                startFromOrigin: false,
+                baseRef: resolvedBase.baseRef,
+                startFromOrigin: resolvedBase.startFromOrigin,
               };
             } else if (!accepted || existingContext === undefined) {
               capturedRoot =
@@ -11543,6 +11790,12 @@ const make = Effect.gen(function* () {
             ) {
               receiptGitBaseline = { state: "pending" };
             }
+            if (workspaceStrategy?.type === "worktree") {
+              workspaceStrategy = {
+                ...workspaceStrategy,
+                branch: buildDelegatedWorktreeBranchName(delegateInput),
+              };
+            }
             const recoveryContext =
               resumeSource === undefined || accepted
                 ? undefined
@@ -11552,6 +11805,7 @@ const make = Effect.gen(function* () {
                     effectiveChecklistItemId,
                     recoveryRoot: capturedRoot,
                     originalBaseSha: capturedBaseSha,
+                    worktreeReused: workspaceStrategy?.type === "existing_worktree",
                     effectiveHandoffTaskIds,
                     explicitHandoffTaskIds: delegateInput.handoffTaskIds,
                     store,
