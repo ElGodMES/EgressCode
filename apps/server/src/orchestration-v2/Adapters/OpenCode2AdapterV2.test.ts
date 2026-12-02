@@ -42,6 +42,7 @@ import { TestClock } from "effect/testing";
 
 import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
+import { ecOrchestrationSystemPrompt } from "@egresscode/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@egresscode/provider-core/server/runtimeInstructions";
 import { htmlRenderFromToolItem } from "@egresscode/shared/toolOutput";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
@@ -8838,6 +8839,90 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         );
         assert.deepInclude(collected.at(-1), { type: "turn.terminal", status: "completed" });
       }),
+  );
+
+  it.effect("forwards adaptiveInstructions into OpenCode orchestration system prompt", () =>
+    Effect.gen(function* () {
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      yield* mcpSessions.set({
+        environmentId: EnvironmentId.make("environment:opencode2-adapter"),
+        threadId,
+        providerSessionId: "mcp:opencode2-adapter",
+        providerInstanceId: instanceId,
+        endpoint: "http://127.0.0.1:3773/mcp",
+        authorizationHeader: "Bearer thread-credential",
+        browserToolsAvailable: false,
+      });
+      yield* Effect.addFinalizer(() => mcpSessions.clear(threadId));
+      const server = "eccode-thread_opencode2-adapter";
+      const expectedInstructions = [
+        buildRuntimeInstructions({ harness: "OpenCode", model: bigPickle.model }),
+        ecOrchestrationSystemPrompt(true, false, false, {
+          resolvedExecutionMode: "native",
+          activatedCapabilities: [],
+        }),
+        "To wait for a background shell you started (tests, a build), call `ec_background_wait` with its shell ID before you end your turn. Do not mark work you leave running, or PRs.",
+      ]
+        .filter((part): part is string => part !== undefined && part.length > 0)
+        .join("\n\n");
+      assert.include(expectedInstructions, "## Egress Code execution (native)");
+      assert.include(expectedInstructions, "ec_checklist");
+      assert.include(expectedInstructions, "ec_scratchpad");
+      assert.notInclude(expectedInstructions, "delegate_task");
+      assert.notInclude(expectedInstructions, "Teammates are pre-resolved");
+      const runtime = yield* openCode2ReplayRuntime([
+        ...opening,
+        out("session.get", { sessionID: SESSION }),
+        replyData("session.get", sessionInfo()),
+        ...noOpenRequests,
+        out("mcp.add", {
+          server,
+          "location[directory]": WORK,
+          config: {
+            type: "remote",
+            url: "http://127.0.0.1:3773/mcp",
+            headers: { Authorization: "Bearer thread-credential" },
+            oauth: false,
+          },
+        }),
+        reply("mcp.add", null),
+        out("session.instructions.entry.put", {
+          sessionID: SESSION,
+          key: "eccode",
+          value: expectedInstructions,
+        }),
+        reply("session.instructions.entry.put", null),
+        out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+        promptAccepted,
+        event("session.execution.succeeded", { sessionID: SESSION }),
+        out("mcp.remove", { server, "location[directory]": WORK }),
+        reply("mcp.remove", null),
+      ]);
+      const thread = yield* runtime.resumeThread({
+        providerThread: providerThread(yield* DateTime.now),
+        threadId,
+        modelSelection: bigPickle,
+        runtimePolicy: policy("full-access"),
+      });
+      const events = yield* runtime.events.pipe(
+        Stream.takeUntil((e) => e.type === "turn.terminal"),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      const started = yield* runtime
+        .startTurn({
+          ...turnInput(thread),
+          adaptiveInstructions: {
+            resolvedExecutionMode: "native",
+            activatedCapabilities: [],
+          },
+        })
+        .pipe(Effect.forkScoped);
+      yield* TestClock.adjust("250 millis");
+      yield* Fiber.join(started);
+      const collected = yield* Fiber.join(events);
+      assert.deepInclude(collected.at(-1), { type: "turn.terminal", status: "completed" });
+    }),
   );
 });
 

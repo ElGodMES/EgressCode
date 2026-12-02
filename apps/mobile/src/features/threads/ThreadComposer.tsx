@@ -68,6 +68,7 @@ import { useProject, useVisibleThreadShells } from "../../state/entities";
 import { useMentionableEnvironments } from "../../state/environments";
 import { useLinkedEnvironments } from "../../state/peerLinks";
 import { useEnvironmentScopeDenied } from "../../state/session";
+import { formatMobileTeamChoiceSubtitle } from "./threadTeamSubtitle";
 import { scopeProjectRef } from "@egresscode/client-runtime/environment";
 
 import { SymbolView } from "../../components/ui/AppSymbol";
@@ -351,11 +352,23 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
       selections: resolveTeamSelectionsFromRoleAssignments(roster),
       providerInstanceEntries,
     });
+    const subtitle =
+      reason === null
+        ? formatMobileTeamChoiceSubtitle({
+            roleAssignments: roster,
+            agentRoles: roles,
+            providers: props.serverConfig?.providers,
+            formatRoleCount: (count) =>
+              gt("{count, plural, one {{count} role} other {{count} roles}}", { count }),
+          })
+        : undefined;
     return {
       id: team.id,
       title: team.label,
       ...(reason === null
-        ? {}
+        ? subtitle
+          ? { subtitle }
+          : {}
         : {
             subtitle:
               reason === "orchestrator-unavailable"

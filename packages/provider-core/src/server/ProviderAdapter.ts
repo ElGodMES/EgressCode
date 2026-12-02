@@ -40,6 +40,7 @@ import type * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
 
+import type { AdaptiveInstructionOptions } from "./orchestrationInstructions.ts";
 import type {
   ProviderSelectionTransitionInput,
   ProviderSelectionTransitionPlan,
@@ -561,6 +562,7 @@ export interface ProviderAdapterV2TurnInput {
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapterV2RuntimePolicy;
   readonly appContext?: ReadonlyArray<{ readonly key: string; readonly text: string }>;
+  readonly adaptiveInstructions?: AdaptiveInstructionOptions | undefined;
 }
 
 export type ProviderAdapterV2ResumeTurnInput = Omit<

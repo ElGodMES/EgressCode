@@ -4634,6 +4634,7 @@
   "a2698956314aba13": "Interrumpe lo que está haciendo el agente",
   "edaec78745ee0de4": "Empieza el turno de nuevo con este mensaje",
   "069e8b1c3ad7b75e": "Elige cómo enviar este mensaje",
+  "170d08d22f1f72f5": "{count, plural, one {{count} role} other {{count} roles}}",
   "0cd07aad35481897": "Orquestador no disponible",
   "7ffad73a74a751e1": "No hay compañeros de equipo disponibles",
   "efdc605cf3c9cf87": "Asigna un orquestador y un compañero de equipo en Configuración",

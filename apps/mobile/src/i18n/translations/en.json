@@ -4642,6 +4642,7 @@
   "a2698956314aba13": "Interrupt what the agent is doing",
   "edaec78745ee0de4": "Start the turn over with this message",
   "069e8b1c3ad7b75e": "Choose how to send this message",
+  "170d08d22f1f72f5": "{count, plural, one {{count} role} other {{count} roles}}",
   "0cd07aad35481897": "Orchestrator unavailable",
   "7ffad73a74a751e1": "No teammates available",
   "efdc605cf3c9cf87": "Assign an orchestrator and a teammate in Settings",

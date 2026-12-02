@@ -20,6 +20,9 @@ export interface McpProviderSessionConfig {
   readonly agentDeviceEnvironment?: Readonly<Record<string, string>>;
   /** True while a delegated task this thread started will wake it with its result. */
   readonly hasPendingWake?: Effect.Effect<boolean>;
+  readonly subagent?: boolean | undefined;
+  readonly delegatedRole?: string | undefined;
+  readonly allowedMarketplaceIds?: ReadonlyArray<string> | undefined;
 }
 
 export function withAgentDeviceEnvironment(

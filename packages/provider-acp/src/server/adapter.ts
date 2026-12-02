@@ -77,7 +77,10 @@ import * as ProviderHost from "@egresscode/provider-core/server/ProviderHost";
 import { makeAcpMcpOverAcpBridge, type AcpMcpOverAcpBridge } from "./mcpOverAcpBridge.ts";
 import { mcpToolPresentation } from "@egresscode/provider-core/server/mcpToolPresentation";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
-import { readMarketplaceStdioServers } from "@egresscode/provider-core/server/MarketplaceMcp";
+import {
+  marketplaceMcpReadInput,
+  readMarketplaceStdioServers,
+} from "@egresscode/provider-core/server/MarketplaceMcp";
 import { acpMarketplaceMcpServers } from "@egresscode/shared/mcpMarketplace";
 import * as McpProviderSession from "@egresscode/provider-core/server/mcpSession";
 import {
@@ -2406,10 +2409,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             ...options.environment,
           };
     const extra = acpMarketplaceMcpServers(
-      yield* readMarketplaceStdioServers({
-        cwd: workspace?.cwd ?? null,
-        env: marketplaceEnv,
-      }),
+      yield* readMarketplaceStdioServers(
+        marketplaceMcpReadInput({
+          cwd: workspace?.cwd ?? null,
+          env: marketplaceEnv,
+          threadId,
+          mcpSession: session,
+        }),
+      ),
     );
     return extra.length === 0 ? base : { ...base, servers: [...base.servers, ...extra] };
   });
@@ -9845,12 +9852,25 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           sessionId: string,
         ) {
           const mcpSession = yield* mcpSessions.read(turnInput.threadId);
+          const adaptive = turnInput.adaptiveInstructions;
           const baseInstructionState = {
             interactionMode: turnInput.runtimePolicy.interactionMode,
             hasEcMcp: mcpSession !== undefined,
             hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
             rosterResolved: mcpSession?.capabilities?.has("resolved-roster") === true,
-          } satisfies EcAcpInstructionState;
+            ...(adaptive?.resolvedExecutionMode === undefined
+              ? {}
+              : { resolvedExecutionMode: adaptive.resolvedExecutionMode }),
+            ...(adaptive?.activatedCapabilities === undefined
+              ? {}
+              : { activatedCapabilities: adaptive.activatedCapabilities }),
+            ...(adaptive?.recommendedRoles === undefined
+              ? {}
+              : { recommendedRoles: adaptive.recommendedRoles }),
+            ...(adaptive?.isIndependentReviewer === undefined
+              ? {}
+              : { isIndependentReviewer: adaptive.isIndependentReviewer }),
+          } satisfies Omit<EcAcpInstructionState, "delegatedRole">;
           const userText =
             flavor.rewriteUserText === undefined
               ? turnInput.message.text

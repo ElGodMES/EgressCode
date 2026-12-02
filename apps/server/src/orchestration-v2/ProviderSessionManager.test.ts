@@ -42,6 +42,10 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as McpProviderSession from "@egresscode/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
+import {
+  clearThreadMarketplaceScope,
+  recordThreadMarketplaceScope,
+} from "../mcp/marketplaceMcpScope.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -5844,4 +5848,353 @@ it.effect("ProviderSessionManagerV2 gives a delegated child its project's device
     });
     assert.isTrue(child?.capabilities?.has("device"));
   }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 suppresses resolved-roster in native execution mode and for teamSlot:null runs",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const settings = yield* ServerSettings.ServerSettingsService.pipe(
+        Effect.provide(ServerSettings.layerTest()),
+      );
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const now = yield* DateTime.now;
+        const currentSettings = yield* settings.getSettings;
+        yield* settings.updateSettings({
+          agentRoleAssignments: { orchestrator: modelSelection, teammate: modelSelection },
+          adaptiveExecution: {
+            ...currentSettings.adaptiveExecution,
+            executionMode: "native",
+          },
+        });
+
+        // 1) executionMode: "native" suppresses resolved-roster
+        const nativeThreadId = ThreadId.make("thread-provider-session-manager-native-mode");
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId: nativeThreadId, now })],
+        });
+        yield* manager.open({
+          threadId: nativeThreadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.isFalse(
+          (yield* mcpSessions.read(nativeThreadId))?.capabilities?.has("resolved-roster") ?? false,
+        );
+
+        // 2) executionMode: "auto" with active run whose opening user message has teamSlot: null suppresses resolved-roster
+        yield* settings.updateSettings({
+          adaptiveExecution: {
+            ...currentSettings.adaptiveExecution,
+            executionMode: "auto",
+          },
+        });
+        const slotNullThreadId = ThreadId.make("thread-provider-session-manager-slot-null");
+        const runId = idAllocator.derive.run({ threadId: slotNullThreadId, ordinal: 1 });
+        const rootNodeId = idAllocator.derive.rootNode({ runId });
+        const messageId = yield* idAllocator.allocate.message({
+          threadId: slotNullThreadId,
+          ordinal: 1,
+        });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: slotNullThreadId, now }),
+            {
+              id: yield* idAllocator.allocate.event({ threadId: slotNullThreadId }),
+              type: "message.updated" as const,
+              threadId: slotNullThreadId,
+              occurredAt: now,
+              payload: {
+                id: messageId,
+                threadId: slotNullThreadId,
+                runId,
+                nodeId: rootNodeId,
+                role: "user" as const,
+                text: "Single agent prompt",
+                attachments: [],
+                streaming: false,
+                createdBy: "user" as const,
+                creationSource: "web" as const,
+                teamSlot: null,
+                createdAt: now,
+                updatedAt: now,
+              },
+            },
+            {
+              id: yield* idAllocator.allocate.event({ threadId: slotNullThreadId }),
+              type: "run.updated" as const,
+              threadId: slotNullThreadId,
+              runId,
+              occurredAt: now,
+              payload: {
+                id: runId,
+                threadId: slotNullThreadId,
+                ordinal: 1,
+                userMessageId: messageId,
+                rootNodeId,
+                providerThreadId: null,
+                activeAttemptId: null,
+                providerInstanceId: modelSelection.instanceId,
+                modelSelection,
+                status: "running" as const,
+                requestedAt: now,
+                startedAt: now,
+                completedAt: null,
+                checkpointId: null,
+                contextHandoffId: null,
+              },
+            },
+          ],
+        });
+        yield* manager.open({
+          threadId: slotNullThreadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.isFalse(
+          (yield* mcpSessions.read(slotNullThreadId))?.capabilities?.has("resolved-roster") ??
+            false,
+        );
+
+        // 3) Positive control: executionMode: "auto" without teamSlot: null enables resolved-roster
+        const autoThreadId = ThreadId.make("thread-provider-session-manager-auto-mode");
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId: autoThreadId, now })],
+        });
+        yield* manager.open({
+          threadId: autoThreadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.isTrue(
+          (yield* mcpSessions.read(autoThreadId))?.capabilities?.has("resolved-roster") ?? false,
+        );
+      });
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1000,
+            serverSettingsLayer: Layer.succeed(ServerSettings.ServerSettingsService, settings),
+          }),
+        ),
+      );
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 attaches marketplace scope metadata, falls back to persisted subagents, and refreshes on scope change",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const recordedThreadId = ThreadId.make("thread-provider-session-manager-scope-recorded");
+      const persistedParentId = ThreadId.make("thread-provider-session-manager-scope-parent");
+      const persistedAssignedChildId = ThreadId.make(
+        "thread-provider-session-manager-scope-child-assigned",
+      );
+      const persistedPromptChildId = ThreadId.make(
+        "thread-provider-session-manager-scope-child-prompt",
+      );
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const now = yield* DateTime.now;
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+
+        // (a) Recorded scope metadata is attached onto McpProviderSessionConfig.
+        recordThreadMarketplaceScope(recordedThreadId, {
+          role: "coder",
+          subagent: true,
+          allowedMarketplaceIds: ["filesystem", "ponytail"],
+        });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({
+              idAllocator,
+              threadId: recordedThreadId,
+              now,
+              delegatedBy: persistedParentId,
+            }),
+          ],
+        });
+        yield* manager.open({
+          threadId: recordedThreadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const initialSession = yield* mcpSessions.read(recordedThreadId);
+        assert.isTrue(initialSession?.subagent);
+        assert.equal(initialSession?.delegatedRole, "coder");
+        assert.deepEqual(initialSession?.allowedMarketplaceIds, ["filesystem", "ponytail"]);
+
+        // (c) Changing recorded scope refreshes the cached MCP session config.
+        recordThreadMarketplaceScope(recordedThreadId, {
+          role: "reviewer",
+          subagent: true,
+          allowedMarketplaceIds: ["filesystem"],
+        });
+        yield* manager.open({
+          threadId: recordedThreadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const refreshedSession = yield* mcpSessions.read(recordedThreadId);
+        assert.isDefined(refreshedSession);
+        assert.notEqual(refreshedSession?.providerSessionId, initialSession?.providerSessionId);
+        assert.isTrue(refreshedSession?.subagent);
+        assert.equal(refreshedSession?.delegatedRole, "reviewer");
+        assert.deepEqual(refreshedSession?.allowedMarketplaceIds, ["filesystem"]);
+
+        // (b) When in-memory scope is empty, persisted parent subagents fallback resolves delegatedRole.
+        const parentRunId = idAllocator.derive.run({ threadId: persistedParentId, ordinal: 1 });
+        const parentRootNodeId = idAllocator.derive.rootNode({ runId: parentRunId });
+        const assignedChildProviderThread = makeProviderThread({
+          idAllocator,
+          threadId: persistedAssignedChildId,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-assigned-child",
+        });
+        const promptChildProviderThread = makeProviderThread({
+          idAllocator,
+          threadId: persistedPromptChildId,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-prompt-child",
+        });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: persistedParentId, now }),
+            yield* makeThreadCreatedEvent({
+              idAllocator,
+              threadId: persistedAssignedChildId,
+              now,
+              delegatedBy: persistedParentId,
+            }),
+            yield* makeThreadCreatedEvent({
+              idAllocator,
+              threadId: persistedPromptChildId,
+              now,
+              delegatedBy: persistedParentId,
+            }),
+            {
+              id: yield* idAllocator.allocate.event({ threadId: persistedParentId }),
+              type: "subagent.updated" as const,
+              threadId: persistedParentId,
+              occurredAt: now,
+              payload: {
+                assignedRole: "debugger" as const,
+                id: idAllocator.derive.nodeFromProviderItem({
+                  driver: CODEX_DRIVER,
+                  nativeItemId: "subagent-assigned-role",
+                }),
+                threadId: persistedParentId,
+                runId: parentRunId,
+                parentNodeId: parentRootNodeId,
+                origin: "app_owned" as const,
+                createdBy: "agent" as const,
+                driver: CODEX_DRIVER,
+                providerInstanceId: modelSelection.instanceId,
+                providerThreadId: assignedChildProviderThread.id,
+                childThreadId: persistedAssignedChildId,
+                nativeTaskRef: null,
+                prompt: "Investigate crash",
+                title: "Debugger",
+                model: null,
+                status: "running" as const,
+                result: null,
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+              },
+            },
+            {
+              id: yield* idAllocator.allocate.event({ threadId: persistedParentId }),
+              type: "subagent.updated" as const,
+              threadId: persistedParentId,
+              occurredAt: now,
+              payload: {
+                id: idAllocator.derive.nodeFromProviderItem({
+                  driver: CODEX_DRIVER,
+                  nativeItemId: "subagent-prompt-role",
+                }),
+                threadId: persistedParentId,
+                runId: parentRunId,
+                parentNodeId: parentRootNodeId,
+                origin: "app_owned" as const,
+                createdBy: "agent" as const,
+                driver: CODEX_DRIVER,
+                providerInstanceId: modelSelection.instanceId,
+                providerThreadId: promptChildProviderThread.id,
+                childThreadId: persistedPromptChildId,
+                nativeTaskRef: null,
+                prompt: "Act as the reviewer sub-agent for this task.\nCheck the diff.",
+                title: "Reviewer",
+                model: null,
+                status: "running" as const,
+                result: null,
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+              },
+            },
+          ],
+        });
+        yield* manager.open({
+          threadId: persistedAssignedChildId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* manager.open({
+          threadId: persistedPromptChildId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const assignedSession = yield* mcpSessions.read(persistedAssignedChildId);
+        assert.isTrue(assignedSession?.subagent);
+        assert.equal(assignedSession?.delegatedRole, "debugger");
+        assert.isUndefined(assignedSession?.allowedMarketplaceIds);
+
+        const promptSession = yield* mcpSessions.read(persistedPromptChildId);
+        assert.isTrue(promptSession?.subagent);
+        assert.equal(promptSession?.delegatedRole, "reviewer");
+        assert.isUndefined(promptSession?.allowedMarketplaceIds);
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            clearThreadMarketplaceScope(recordedThreadId);
+            clearThreadMarketplaceScope(persistedParentId);
+            clearThreadMarketplaceScope(persistedAssignedChildId);
+            clearThreadMarketplaceScope(persistedPromptChildId);
+          }),
+        ),
+      );
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1000,
+          }),
+        ),
+      );
+    }),
 );

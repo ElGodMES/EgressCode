@@ -4,6 +4,7 @@ import {
   NodeId,
   ProviderInstanceId,
   SPECIALIST_AGENT_ROLE_IDS,
+  SPECIALIST_AGENT_ROLES,
   ThreadId,
 } from "@egresscode/contracts";
 import * as Effect from "effect/Effect";
@@ -36,6 +37,7 @@ import {
   isLeafInspectorPrompt,
   isPlannerPrompt,
   isReadOnlyDelegatedRole,
+  isReadOnlySpecialistRole,
   isReviewRoundRole,
   isVerificationRole,
   leafInspectorDelegationModes,
@@ -687,6 +689,12 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
   }
   expectNoStaleWorkspaceReadLimits(planner);
   expect(planner).toContain("ec_ws_symbols");
+  expect(planner).toContain(
+    "Initial MCP tools: ec_ws_map, ec_ws_search, ec_ws_symbols, ec_ws_read,",
+  );
+  expect(planner).not.toContain("Initial MCP tools: ec_ws_*");
+  expect(planner).not.toContain("ec_ws_replace");
+  expect(planner).not.toContain("ec_ws_recent");
   expect(planner).toContain("exploratory dead-ends");
 
   for (const role of ["implementation", "coder"] as const) {
@@ -701,8 +709,7 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
       "`ec_ws_search`: limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend]",
       `\`ec_ws_read\`: <=${MAX_BATCH_READ_SLICES} slices/call, max_lines<=${MAX_READ_LINES} (${DEFAULT_READ_LINES} def/${MAX_BATCH_READ_LINES} batch), {path,symbol,context_lines?}, force: true`,
       "`ec_ws_replace`: multi-line, omit `<line>| `",
-      "`ec_verify`",
-      "`ec_diff` (paths, cursor: string)",
+      "`ec_verify`, `ec_verify_diff`, `ec_diff` (paths, cursor: string)",
       '`ec_scratchpad` (`action: "append"`)',
       "`ec_checklist`",
       "`ec_build_hint`",
@@ -761,28 +768,20 @@ it("aligns DEFAULT_AGENT_ROLES workspace read limits across all roles and preser
     "600-line batch",
     "600 batch",
   ];
-  const expectedRoleBriefLimits = `<=${MAX_BATCH_READ_SLICES} slices/call, max_lines <= ${MAX_READ_LINES} / default ${DEFAULT_READ_LINES}, ${MAX_BATCH_READ_LINES}-line batch cap`;
-  const roles = [
-    "inspector",
-    "planner",
-    "implementation",
-    "coder",
-    "design",
-    "designer",
-    "review",
-    "reviewer",
+  const roleCases = [
+    { role: "inspector", roleId: "inspector", hasToolMap: true },
+    { role: "planner", roleId: "planner", hasToolMap: true },
+    { role: "implementation", roleId: "coder", hasToolMap: true },
+    { role: "coder", roleId: "coder", hasToolMap: true },
+    { role: "design", roleId: "designer", hasToolMap: false },
+    { role: "designer", roleId: "designer", hasToolMap: false },
+    { role: "review", roleId: "reviewer", hasToolMap: true },
+    { role: "reviewer", roleId: "reviewer", hasToolMap: true },
   ] as const;
-  const rolesWithBriefLimits = new Set<string>([
-    "inspector",
-    "planner",
-    "implementation",
-    "coder",
-    "design",
-    "designer",
-  ]);
 
   for (const preinjectedRootContext of [undefined, sampleContext]) {
-    for (const role of roles) {
+    for (const { role, roleId, hasToolMap } of roleCases) {
+      const expectedBrief = DEFAULT_AGENT_ROLES.find((entry) => entry.id === roleId)!.prompt!;
       const prompt = taskPrompt(
         {
           role: role as NonNullable<Parameters<typeof taskPrompt>[0]["role"]>,
@@ -796,8 +795,14 @@ it("aligns DEFAULT_AGENT_ROLES workspace read limits across all roles and preser
       for (const stale of staleWorkspaceReadLimits) {
         expect(prompt).not.toContain(stale);
       }
-      if (rolesWithBriefLimits.has(role)) {
-        expect(prompt).toContain(expectedRoleBriefLimits);
+      expect(prompt).toContain(expectedBrief);
+      if (hasToolMap) {
+        expect(prompt).toContain(`<=${MAX_BATCH_READ_SLICES} slices/call`);
+        expect(prompt).toContain(`max_lines<=${MAX_READ_LINES}`);
+        expect(prompt).toContain(String(DEFAULT_READ_LINES));
+        expect(prompt).toContain(String(MAX_BATCH_READ_LINES));
+      } else {
+        expect(prompt).not.toContain("Native -> eccode tools");
       }
     }
   }
@@ -857,15 +862,20 @@ it("preserves leading role-header inference safety across updated Planner, Coder
   expect(isPlannerPrompt(plannerPrompt)).toBe(true);
   expect(delegatedRoleFromPrompt(plannerPrompt)).toBe("planner");
   expect(plannerPrompt).toContain("ec_ws_symbols");
-  expect(plannerPrompt).toContain("exploratory dead-ends");
+  expect(plannerPrompt).toContain(
+    "Initial MCP tools: ec_ws_map, ec_ws_search, ec_ws_symbols, ec_ws_read,",
+  );
+  expect(plannerPrompt).not.toContain("Initial MCP tools: ec_ws_*");
+  expect(plannerPrompt).toContain("Remain read-only on source and test files.");
 
   const reviewerPrompt = taskPrompt(
     { role: "review", task: "Audit the diff." },
     { roles: DEFAULT_AGENT_ROLES },
   );
   expect(delegatedRoleFromPrompt(reviewerPrompt)).toBe("review");
-  expect(reviewerPrompt).toContain("zero chat/scratchpad context");
-  expect(reviewerPrompt).toContain("Report recurring pitfalls to the parent");
+  expect(reviewerPrompt).toContain("Return PASS or FAIL first.");
+  expect(reviewerPrompt).toContain("Remain read-only and independent of implementer conclusions.");
+  expect(reviewerPrompt).not.toContain("ec_scratchpad");
   expect(reviewerPrompt).not.toContain("ec_lesson_add");
   expect(reviewerPrompt).toContain(
     "`ec_diff` (paths, cursor: string), `ec_verify`, `ec_verify_diff`",
@@ -904,6 +914,100 @@ it("preserves leading role-header inference safety across updated Planner, Coder
       }
     }
   }
+});
+
+it("infers built-in headerless specialist briefs and legacy headered briefs without false positives", () => {
+  const builtInRoles = [...DEFAULT_AGENT_ROLES, ...SPECIALIST_AGENT_ROLES];
+  const briefFor = (id: string) => builtInRoles.find((role) => role.id === id)!.prompt!;
+
+  const specialistExpectations = [
+    { id: "reviewer", readOnly: true, independentReviewer: true, reviewRound: true },
+    { id: "security-reviewer", readOnly: true, independentReviewer: true, reviewRound: true },
+    {
+      id: "performance-specialist",
+      readOnly: true,
+      independentReviewer: false,
+      reviewRound: false,
+    },
+    { id: "debugger", readOnly: false, independentReviewer: false, reviewRound: false },
+    {
+      id: "integration-specialist",
+      readOnly: false,
+      independentReviewer: false,
+      reviewRound: false,
+    },
+    { id: "architect", readOnly: true, independentReviewer: false, reviewRound: false },
+    { id: "researcher", readOnly: true, independentReviewer: false, reviewRound: false },
+    { id: "implementer", readOnly: false, independentReviewer: false, reviewRound: false },
+    { id: "test-engineer", readOnly: false, independentReviewer: true, reviewRound: false },
+  ] as const;
+
+  for (const expected of specialistExpectations) {
+    const rawBrief = briefFor(expected.id);
+    for (const variant of [
+      rawBrief,
+      `${rawBrief}\n\nCheck the target module.`,
+      rawBrief.replaceAll("\n", "\r\n"),
+    ]) {
+      expect(resolveSpecialistRoleId(undefined, variant)).toBe(expected.id);
+      expect(isReadOnlySpecialistRole(undefined, variant)).toBe(expected.readOnly);
+      expect(isReadOnlyDelegatedRole(undefined, variant)).toBe(expected.readOnly);
+      expect(isIndependentReviewerRole(undefined, variant)).toBe(expected.independentReviewer);
+      expect(isReviewRoundRole(undefined, variant)).toBe(expected.reviewRound);
+    }
+  }
+
+  for (const nonSpecialistId of [
+    "orchestrator",
+    "planner",
+    "coder",
+    "designer",
+    "inspector",
+  ] as const) {
+    const rawBrief = briefFor(nonSpecialistId);
+    expect(resolveSpecialistRoleId(undefined, rawBrief)).toBeUndefined();
+    expect(isIndependentReviewerRole(undefined, rawBrief)).toBe(false);
+    expect(isReadOnlySpecialistRole(undefined, rawBrief)).toBe(false);
+  }
+
+  // Legacy headered prompts remain recognized after built-in defaults dropped leading role headings.
+  for (const [legacyPrompt, expectedId, readOnly] of [
+    ["Team Reviewer (read-only). Independently review the diff.", "reviewer", true],
+    ["Team Security Reviewer (read-only). Audit trust boundaries.", "security-reviewer", true],
+    [
+      "Team Performance Inspector (read-only). Profile allocations.",
+      "performance-specialist",
+      true,
+    ],
+    ["Team Performance Specialist (read-only). Profile latency.", "performance-specialist", true],
+    ["Team Debugger. Reproduce the failure first.", "debugger", false],
+    ["Team Integration Specialist. Verify cross-surface seams.", "integration-specialist", false],
+  ] as const) {
+    expect(resolveSpecialistRoleId(undefined, legacyPrompt)).toBe(expectedId);
+    expect(isReadOnlyDelegatedRole(undefined, legacyPrompt)).toBe(readOnly);
+  }
+
+  // Loose custom prompts, mid-prompt quotes, and <role_brief> wrappers must not misclassify.
+  const reviewerBrief = briefFor("reviewer");
+  const performanceBrief = briefFor("performance-specialist");
+  for (const nonMatching of [
+    "Independently review this note for clarity.",
+    "Work in the roster's read-only inspector role only if asked later.",
+    `Update the reviewer prompt.\n\n${reviewerBrief}`,
+    `<role_brief>\n${reviewerBrief}\n</role_brief>\n\nGeneral follow-up task.`,
+  ]) {
+    expect(resolveSpecialistRoleId(undefined, nonMatching)).toBeUndefined();
+    expect(isIndependentReviewerRole(undefined, nonMatching)).toBe(false);
+    expect(isReadOnlyDelegatedRole(undefined, nonMatching)).toBe(false);
+  }
+
+  // Planner delegation guard still rejects raw headerless Performance Inspector briefs.
+  expect(
+    restrictedDelegateTaskDenial("planner", {
+      role: "inspector",
+      task: `${performanceBrief}\n\nInspect allocations.`,
+    })?.code,
+  ).toBe("capability_denied");
 });
 
 describe("reconcilePreinjectedStandingPreamble", () => {

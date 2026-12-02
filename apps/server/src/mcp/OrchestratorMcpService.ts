@@ -142,6 +142,10 @@ import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import {
+  clearThreadMarketplaceScope,
+  recordThreadMarketplaceScope,
+} from "./marketplaceMcpScope.ts";
 import { providerRuntimeMode } from "../orchestration-v2/RuntimePolicy.ts";
 import {
   resolveDelegationFallbackRole,
@@ -11766,6 +11770,12 @@ const make = Effect.gen(function* () {
                     ),
                   );
                 }
+                if (!accepted) {
+                  recordThreadMarketplaceScope(plannedChildThreadId, {
+                    subagent: true,
+                    role: localLaunch.assignedRole,
+                  });
+                }
                 // ThreadManagementService.dispatch is the chokepoint for this command
                 // type's own enablement check, using the same command id and its
                 // receipt-replay exemption, so no separate assert runs here.
@@ -11808,6 +11818,7 @@ const make = Effect.gen(function* () {
                       Effect.gen(function* () {
                         if (accepted) return;
                         if ((yield* isCommittedCommand(commandId, plannedTaskId)) === false) {
+                          clearThreadMarketplaceScope(plannedChildThreadId);
                           yield* removeDelegatedTaskBrief(plannedTaskId).pipe(Effect.ignore);
                           yield* rollbackUncommittedTeamRegistration(store, {
                             plannedTaskId,
@@ -11845,6 +11856,17 @@ const make = Effect.gen(function* () {
                 }
                 const taskId = taskEvent.event.payload.id;
                 const childThreadId = taskEvent.event.payload.childThreadId;
+                const committedRole =
+                  taskEvent.event.payload.assignedRole ?? localLaunch.assignedRole;
+                if (!accepted && childThreadId !== plannedChildThreadId) {
+                  clearThreadMarketplaceScope(plannedChildThreadId);
+                }
+                if (childThreadId !== null) {
+                  recordThreadMarketplaceScope(childThreadId, {
+                    subagent: true,
+                    role: committedRole,
+                  });
+                }
                 const committedSourceId = taskEvent.event.payload.resumedFromTaskId;
                 const reservationOwner =
                   accepted &&

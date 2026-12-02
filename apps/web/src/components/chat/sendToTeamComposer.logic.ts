@@ -1,3 +1,4 @@
+import { getAntigravityProviderSendBlockReason } from "@egresscode/client-runtime/team-send-plan";
 import type { AgentRole, AgentRoleAssignments, ModelSelection } from "@egresscode/contracts";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import type { AppModelOption } from "../../modelSelection";
@@ -93,6 +94,89 @@ export function shouldClearSendToTeamOnMultiSelect(
   multipleModelSelections: ReadonlyArray<ModelSelection> | null,
 ): boolean {
   return (multipleModelSelections?.length ?? 0) > 1;
+}
+
+export interface TeamRosterTooltipEntry {
+  readonly roleId: string;
+  readonly roleLabel: string;
+  readonly isLead: boolean;
+  readonly instanceId: ModelSelection["instanceId"];
+  readonly model: string;
+  readonly providerEntry: ProviderInstanceEntry | undefined;
+  readonly shortModelLabel: string;
+  readonly fullModelLabel: string;
+  readonly isUnavailable: boolean;
+}
+
+export function resolveTeamRosterTooltipEntries(input: {
+  readonly roleAssignments: AgentRoleAssignments | undefined;
+  readonly agentRoles: ReadonlyArray<AgentRole>;
+  readonly instanceEntries: ReadonlyArray<ProviderInstanceEntry>;
+  readonly modelOptionsByInstance: ReadonlyMap<
+    ModelSelection["instanceId"],
+    ReadonlyArray<AppModelOption>
+  >;
+}): ReadonlyArray<TeamRosterTooltipEntry> {
+  if (!input.roleAssignments) {
+    return [];
+  }
+
+  const roleLabelsById = new Map<string, string>();
+  const orderedRoleIds: string[] = [];
+  const seenRoleIds = new Set<string>();
+  if (input.roleAssignments.orchestrator) {
+    seenRoleIds.add("orchestrator");
+    orderedRoleIds.push("orchestrator");
+  }
+  for (const role of input.agentRoles) {
+    roleLabelsById.set(role.id, role.label);
+    if (!seenRoleIds.has(role.id) && input.roleAssignments[role.id]) {
+      seenRoleIds.add(role.id);
+      orderedRoleIds.push(role.id);
+    }
+  }
+  for (const roleId of Object.keys(input.roleAssignments)) {
+    if (!seenRoleIds.has(roleId)) {
+      seenRoleIds.add(roleId);
+      orderedRoleIds.push(roleId);
+    }
+  }
+
+  const entries: TeamRosterTooltipEntry[] = [];
+  for (const roleId of orderedRoleIds) {
+    const selection = input.roleAssignments[roleId];
+    if (!selection) {
+      continue;
+    }
+    const providerEntry = input.instanceEntries.find(
+      (candidate) => candidate.instanceId === selection.instanceId,
+    );
+    const resolvedModel = resolveModelPickerSelectedModel({
+      driverKind: providerEntry?.driverKind,
+      model: selection.model,
+      options: input.modelOptionsByInstance.get(selection.instanceId) ?? [],
+    });
+    const isProviderUnavailable =
+      !providerEntry ||
+      !providerEntry.enabled ||
+      !providerEntry.isAvailable ||
+      providerEntry.status !== "ready" ||
+      getAntigravityProviderSendBlockReason(providerEntry.snapshot, selection.model) !== null;
+    entries.push({
+      roleId,
+      roleLabel: roleLabelsById.get(roleId) ?? roleId,
+      isLead: roleId === "orchestrator",
+      instanceId: selection.instanceId,
+      model: selection.model,
+      providerEntry,
+      shortModelLabel: resolvedModel
+        ? getTriggerDisplayModelName(resolvedModel, providerEntry?.driverKind)
+        : selection.model,
+      fullModelLabel: resolvedModel ? getDisplayModelName(resolvedModel) : selection.model,
+      isUnavailable: isProviderUnavailable || resolvedModel?.isUnavailable === true,
+    });
+  }
+  return entries;
 }
 
 export interface RosterDisplayEntry {

@@ -52,6 +52,10 @@ interface UndiciModule {
     readonly headersTimeout?: number;
     readonly bodyTimeout?: number;
   }) => UndiciAgent;
+  readonly fetch?: (
+    url: string,
+    init?: Omit<RequestInit, "dispatcher"> & { readonly dispatcher?: UndiciAgent },
+  ) => Promise<Response>;
 }
 
 export function createLongTimeoutMcpFetch(): {
@@ -60,18 +64,19 @@ export function createLongTimeoutMcpFetch(): {
 } {
   try {
     const undici = NodeModule.createRequire(import.meta.url)("undici") as UndiciModule;
-    if (typeof undici.Agent !== "function") {
+    if (typeof undici.Agent !== "function" || typeof undici.fetch !== "function") {
       return { fetchImplementation: fetch, close: () => Promise.resolve() };
     }
+    const undiciFetch = undici.fetch;
     const agent = new undici.Agent({
       allowH2: false,
       headersTimeout: MCP_BRIDGE_HEADERS_TIMEOUT_MS,
       bodyTimeout: 0,
     });
     return {
-      fetchImplementation: (url, init) =>
-        // @effect-diagnostics-next-line globalFetch:off
-        fetch(url, { ...init, dispatcher: agent } as RequestInit),
+      // Pair undici's Agent with its own fetch so Electron/Node 22-24's older
+      // built-in undici does not pass an incompatible handler to undici 8.
+      fetchImplementation: (url, init) => undiciFetch(url, { ...init, dispatcher: agent }),
       close: () => agent.close().catch(() => undefined),
     };
   } catch {

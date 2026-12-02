@@ -104,6 +104,59 @@ const MCP_MARKETPLACE_SERVER_BY_ID = new Map<string, McpMarketplaceServer>(
   MCP_MARKETPLACE_SERVERS.map((server) => [server.id, server]),
 );
 
+export const CORE_DEV_MCP_MARKETPLACE_IDS: readonly McpMarketplaceServerId[] = [
+  "filesystem",
+  "ponytail",
+  "superpowers",
+];
+
+export const HEAVY_SPECIALIZED_MCP_MARKETPLACE_IDS: readonly McpMarketplaceServerId[] = [
+  "playwright",
+  "postgres",
+  "deepwiki",
+  "memory",
+];
+
+export interface McpMarketplaceScopeInput {
+  readonly role?: string | undefined;
+  readonly subagent?: boolean | undefined;
+  readonly allowedMarketplaceIds?: ReadonlyArray<string> | undefined;
+  readonly browserToolsAvailable?: boolean | undefined;
+  readonly deviceToolsAvailable?: boolean | undefined;
+}
+
+export function scopeEnabledMcpMarketplaceIds(
+  enabledIds: readonly string[],
+  scope?: McpMarketplaceScopeInput,
+): readonly McpMarketplaceServerId[] {
+  const normalized = normalizeEnabledMcpMarketplaceIds(enabledIds);
+  if (scope === undefined) return normalized;
+
+  if (scope.allowedMarketplaceIds !== undefined) {
+    const allow = new Set(normalizeEnabledMcpMarketplaceIds(scope.allowedMarketplaceIds));
+    return normalized.filter((id) => allow.has(id));
+  }
+
+  const role = scope.role?.trim().toLowerCase();
+  const isDelegated =
+    scope.subagent === true ||
+    (role !== undefined && role.length > 0 && role !== "orchestrator" && role !== "root");
+  if (!isDelegated) {
+    return scope.browserToolsAvailable === false
+      ? normalized.filter((id) => id !== "playwright")
+      : normalized;
+  }
+
+  const allowed = new Set<McpMarketplaceServerId>(CORE_DEV_MCP_MARKETPLACE_IDS);
+  if ((role === "designer" || role === "design") && scope.browserToolsAvailable !== false) {
+    allowed.add("playwright");
+  }
+  if (role === "research" || role === "researcher") {
+    allowed.add("deepwiki");
+  }
+  return normalized.filter((id) => allowed.has(id));
+}
+
 // A replaced child environment still needs PATH, Windows/POSIX dirs, npm cache, proxies, TLS CAs, and Node managers.
 const SPAWN_ENV_KEYS = [
   "PATH",
@@ -248,20 +301,22 @@ function buildSpawnEnv(
  * npx-backed entries are skipped while embedded entries remain available. Also skips `filesystem`
  * without a directory and `postgres` without a credential from settings or environment.
  */
-export function marketplaceStdioServers(input: {
-  readonly enabledIds: readonly string[];
-  readonly cwd: string | null;
-  readonly env?: MarketplaceEnv | undefined;
-  readonly platform?: NodeJS.Platform | undefined;
-  readonly npxAvailable?: boolean | undefined;
-  readonly credentials?: McpMarketplaceResolvedCredentials | undefined;
-}): readonly MarketplaceStdioServer[] {
+export function marketplaceStdioServers(
+  input: {
+    readonly enabledIds: readonly string[];
+    readonly cwd: string | null;
+    readonly env?: MarketplaceEnv | undefined;
+    readonly platform?: NodeJS.Platform | undefined;
+    readonly npxAvailable?: boolean | undefined;
+    readonly credentials?: McpMarketplaceResolvedCredentials | undefined;
+  } & McpMarketplaceScopeInput,
+): readonly MarketplaceStdioServer[] {
   // Pure/browser-safe default; Effect callers inject `yield* HostProcess.Platform`.
   const platform: NodeJS.Platform = input.platform ?? "linux";
   const env: MarketplaceEnv = input.env ?? {};
   const directory = input.cwd?.trim() ?? "";
   const servers: MarketplaceStdioServer[] = [];
-  for (const id of normalizeEnabledMcpMarketplaceIds(input.enabledIds)) {
+  for (const id of scopeEnabledMcpMarketplaceIds(input.enabledIds, input)) {
     const server = MCP_MARKETPLACE_SERVER_BY_ID.get(id);
     if (server === undefined) continue;
     if (server.runtime === "npx" && input.npxAvailable === false) continue;

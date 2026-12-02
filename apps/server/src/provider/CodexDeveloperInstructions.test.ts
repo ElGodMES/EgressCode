@@ -77,6 +77,42 @@ describe("Codex device context", () => {
     NodeAssert.ok(!tools(true).includes("ToolSearch"));
     NodeAssert.ok(!tools(false).includes("## Egress Code devices"));
   });
+
+  it("includes enabled browser/device tools in native adaptive mode while omitting team delegation", () => {
+    const context = buildCodexAdditionalContext(
+      { model: "gpt-6.1-sol" },
+      { browser: true, device: true },
+      true,
+      { resolvedExecutionMode: "native", activatedCapabilities: [] },
+    );
+
+    const tools = context.ec_code_tools?.value ?? "";
+    NodeAssert.ok(tools.includes("## Egress Code browser"));
+    NodeAssert.ok(tools.includes(EC_CODE_DEVICE_TOOL_INSTRUCTIONS));
+
+    const orchestration = Object.entries(context)
+      .filter(([key]) => key.startsWith("ec_code_orchestration_"))
+      .map(([, entry]) => entry.value)
+      .join("\n");
+    NodeAssert.ok(orchestration.includes("## Egress Code execution (native)"));
+    NodeAssert.ok(!orchestration.includes("delegate_task"));
+    NodeAssert.ok(!orchestration.includes("Teammates are pre-resolved"));
+
+    for (const [key, entry] of Object.entries(context)) {
+      NodeAssert.ok(
+        Buffer.byteLength(entry.value, "utf8") <= CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES,
+        `${key} exceeds Codex per-entry cap`,
+      );
+    }
+
+    const noTools = buildCodexAdditionalContext(
+      { model: "gpt-6.1-sol" },
+      { browser: false, device: false },
+      true,
+      { resolvedExecutionMode: "native", activatedCapabilities: [] },
+    );
+    NodeAssert.equal(noTools.ec_code_tools, undefined);
+  });
 });
 
 function runtimeInstructions(runtime: Parameters<typeof buildCodexAdditionalContext>[0]) {

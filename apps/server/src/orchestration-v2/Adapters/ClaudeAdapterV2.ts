@@ -214,9 +214,11 @@ import {
 } from "../../provider/claudeUsageLimits.ts";
 import type { ManagedServerProvider } from "@egresscode/provider-core/server/snapshot";
 import {
+  type AdaptiveInstructionOptions,
   EC_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
   EC_CODE_ORCHESTRATION_INSTRUCTIONS,
   EC_CODE_ORCHESTRATION_INSTRUCTIONS_RESOLVED_ROSTER,
+  ecOrchestrationSystemPrompt,
 } from "@egresscode/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@egresscode/provider-core/server/runtimeInstructions";
 import {
@@ -225,7 +227,10 @@ import {
 } from "@egresscode/provider-core/server/mcpToolPresentation";
 import * as McpProviderSession from "@egresscode/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
-import { readMarketplaceStdioServers } from "@egresscode/provider-core/server/MarketplaceMcp";
+import {
+  marketplaceMcpReadInput,
+  readMarketplaceStdioServers,
+} from "@egresscode/provider-core/server/MarketplaceMcp";
 import { claudeMarketplaceMcpServers } from "@egresscode/shared/mcpMarketplace";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
 import {
@@ -2341,6 +2346,7 @@ export function makeClaudeQueryOptions(input: {
   readonly deviceToolsAvailable?: boolean;
   /** The thread's EC MCP session holds the `resolved-roster` capability. */
   readonly rosterResolved?: boolean;
+  readonly adaptiveInstructions?: AdaptiveInstructionOptions;
   readonly tools?: ClaudeAgentSdkQueryTools;
   readonly allowedTools?: ReadonlyArray<string>;
   readonly disallowedTools?: ReadonlyArray<string>;
@@ -2500,9 +2506,16 @@ export function makeClaudeQueryOptions(input: {
         buildRuntimeInstructions({ harness: "Claude Code" }) +
           (input.mcpServers === undefined
             ? ""
-            : (input.rosterResolved === true
-                ? EC_CODE_ORCHESTRATION_INSTRUCTIONS_RESOLVED_ROSTER
-                : EC_CODE_ORCHESTRATION_INSTRUCTIONS) +
+            : (input.adaptiveInstructions !== undefined
+                ? (ecOrchestrationSystemPrompt(
+                    true,
+                    false,
+                    input.rosterResolved === true,
+                    input.adaptiveInstructions,
+                  ) ?? "")
+                : input.rosterResolved === true
+                  ? EC_CODE_ORCHESTRATION_INSTRUCTIONS_RESOLVED_ROSTER
+                  : EC_CODE_ORCHESTRATION_INSTRUCTIONS) +
               CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
               CLAUDE_SEND_TO_USER_INSTRUCTIONS +
               (deviceInstructions
@@ -3754,6 +3767,7 @@ export function claudeEffectiveQueryPolicyKey(
     readonly allowedTools?: ReadonlyArray<string>;
     readonly mcpServers?: ClaudeQueryOptions["mcpServers"];
   },
+  adaptiveInstructions?: AdaptiveInstructionOptions,
 ): string {
   return JSON.stringify({
     runtimePolicy: claudeRuntimeQueryPolicyKey({
@@ -3763,6 +3777,7 @@ export function claudeEffectiveQueryPolicyKey(
         : { allowedTools: mcpOverrides.allowedTools }),
     }),
     mcpServers: mcpOverrides.mcpServers,
+    ...(adaptiveInstructions === undefined ? {} : { adaptiveInstructions }),
   });
 }
 
@@ -13079,10 +13094,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               }),
             );
           const marketplaceServers = claudeMarketplaceMcpServers(
-            yield* readMarketplaceStdioServers({
-              cwd: turnInput.runtimePolicy.cwd,
-              env: adapterOptions.environment,
-            }),
+            yield* readMarketplaceStdioServers(
+              marketplaceMcpReadInput({
+                cwd: turnInput.runtimePolicy.cwd,
+                env: adapterOptions.environment,
+                threadId: turnInput.threadId,
+                mcpSession,
+                ...(mcpSession === undefined &&
+                turnInput.appThread.lineage.relationshipToParent === "subagent"
+                  ? { subagent: true }
+                  : {}),
+              }),
+            ),
           );
           const mcpOverrides = claudeMcpQueryOverrides({
             mcpSession,
@@ -13094,7 +13117,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ? {}
               : { allowedTools: effectiveQueryPolicy.allowedTools }),
           });
-          const queryPolicyKey = claudeEffectiveQueryPolicyKey(effectiveQueryPolicy, mcpOverrides);
+          const queryPolicyKey = claudeEffectiveQueryPolicyKey(
+            effectiveQueryPolicy,
+            mcpOverrides,
+            turnInput.adaptiveInstructions,
+          );
           const resumeSessionAt = yield* getNativeConversationHeadId(turnInput.providerThread);
           const existing = yield* Ref.get(queryContext);
           // Continuations drain existing output without prompting; retain the live process regardless of selection.
@@ -13255,6 +13282,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               : { mcpServers: mcpOverrides.mcpServers }),
             deviceToolsAvailable: mcpSession?.capabilities?.has("device") === true,
             rosterResolved: mcpSession?.capabilities?.has("resolved-roster") === true,
+            ...(turnInput.adaptiveInstructions === undefined
+              ? {}
+              : { adaptiveInstructions: turnInput.adaptiveInstructions }),
             permissionMode: effectiveQueryPolicy.permissionMode,
             ...(effectiveQueryPolicy.allowDangerouslySkipPermissions === undefined
               ? {}

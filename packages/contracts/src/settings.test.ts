@@ -9,6 +9,7 @@ import {
 } from "./providerInstance.ts";
 import {
   AgentRolesSetting,
+  ALL_BUILT_IN_AGENT_ROLES,
   ClientSettingsSchema,
   ClientSettingsPatch,
   ClientServerSettingsPatch,
@@ -25,6 +26,7 @@ import {
   resolveProviderInstanceEnabled,
   ServerSettings,
   ServerSettingsPatch,
+  SPECIALIST_AGENT_ROLES,
   withIdleCompaction,
   WORKSPACE_DEFAULT_READ_LINES,
   WORKSPACE_MAX_BATCH_READ_LINES,
@@ -566,41 +568,43 @@ describe("ServerSettings agentRoles across versions", () => {
   });
 
   it("keeps built-in agent role default prompts within the 2000-character cap", () => {
-    for (const role of DEFAULT_AGENT_ROLES) {
+    for (const role of ALL_BUILT_IN_AGENT_ROLES) {
       if (role.prompt === undefined) continue;
-      expect(role.prompt.length).toBeLessThanOrEqual(2000);
+      expect(role.prompt.length, role.id).toBeLessThanOrEqual(2000);
+      expect(role.prompt, role.id).not.toContain("\u2014");
     }
   });
 
   it("guides ec_ws_replace for editing roles while keeping Inspector and read-only roles free of writes", () => {
-    const coder = DEFAULT_AGENT_ROLES.find((role) => role.id === "coder");
-    expect(coder?.prompt).toContain("ec_ws_replace");
-    for (const readOnlyId of ["planner", "designer", "reviewer", "inspector"] as const) {
-      const role = DEFAULT_AGENT_ROLES.find((candidate) => candidate.id === readOnlyId);
-      expect(role?.prompt).not.toContain("ec_ws_replace");
+    for (const editingId of ["coder", "integration-specialist", "debugger"] as const) {
+      const role = ALL_BUILT_IN_AGENT_ROLES.find((candidate) => candidate.id === editingId);
+      expect(role?.prompt, editingId).toContain("ec_ws_replace");
+    }
+    for (const readOnlyId of [
+      "planner",
+      "designer",
+      "reviewer",
+      "inspector",
+      "performance-specialist",
+      "security-reviewer",
+    ] as const) {
+      const role = ALL_BUILT_IN_AGENT_ROLES.find((candidate) => candidate.id === readOnlyId);
+      expect(role?.prompt, readOnlyId).not.toContain("ec_ws_replace");
     }
   });
 
   it("migrates previous orchestrator defaults and em-dash preset variants while preserving custom prompts", () => {
     const orchestrator = DEFAULT_AGENT_ROLES.find((role) => role.id === "orchestrator");
-    expect(orchestrator?.prompt).toContain("Team Orchestrator. Lead end-to-end execution");
-    expect(orchestrator?.prompt).toContain("Route by size");
-    expect(orchestrator?.prompt).toContain("fast path for <=2-file clear fixes in 1 root");
+    expect(orchestrator?.prompt).toContain("Own delivery through integrated verification.");
+    expect(orchestrator?.prompt).toContain("Copy the roster's role");
+    expect(orchestrator?.prompt).toContain('ec_scratchpad(action:"append")');
+    expect(orchestrator?.prompt).toContain("Use shared isolation and wait for sequential work.");
     expect(orchestrator?.prompt).toContain(
-      "pass handoffTaskIds to Planner; never duplicate surveys.",
+      "Use worktree isolation and async for independent edits.",
     );
-    expect(orchestrator?.prompt).toContain(
-      '"planner", "implementation", "design", "review", "inspector"',
-    );
-    expect(orchestrator?.prompt).toContain('tier: "routine"');
-    expect(orchestrator?.prompt).toContain("timeoutMs <= 150000 on ACP callers");
-    expect(orchestrator?.prompt).toContain('isolation: "shared"');
-    expect(orchestrator?.prompt).toContain('isolation: "worktree"');
-    expect(orchestrator?.prompt).toContain(
-      "land verified parallel worktree diffs cleanly into the parent checkout",
-    );
-    expect(orchestrator?.prompt).toContain("resumeFromTaskId");
-    expect(orchestrator?.prompt).toContain("zero-scratchpad Reviewer PASS verification");
+    expect(orchestrator?.prompt).toContain('role "review"');
+    expect(orchestrator?.prompt).toContain("reuseWorktreeFromTaskId");
+    expect(orchestrator?.prompt).toContain('ec_checklist(action:"extend_cap")');
     expect(orchestrator?.prompt).not.toContain("\u2014");
     expect(orchestrator?.prompt?.length).toBeLessThanOrEqual(2_000);
 
@@ -614,18 +618,21 @@ describe("ServerSettings agentRoles across versions", () => {
       "pass handoffTaskIds to Planner; never duplicate surveys.",
       "pass handoffTaskIds to Planner\u2014never duplicate surveys.",
     );
-    const emDashOrchestratorPrompt = orchestrator!.prompt!.replace(
+    const replacedDefaultOrchestratorPrompt =
+      'Team Orchestrator. Lead end-to-end execution across workspace roots without broad exploration yourself. Route by size: answer non-code/Q&A directly (1 Inspector only if repo facts are missing); fast path for <=2-file clear fixes in 1 root (skip Planner; create 1 ec_checklist item with baseSha -> 1 Coder with role: "implementation", isolation: "shared" -> Reviewer); for >=3 files, cross-surface changes, or design uncertainty, use the full team: let Planner own the pre-plan Inspector survey or run Inspector(s) first and pass handoffTaskIds to Planner; never duplicate surveys. Call eccode.delegate_task with explicit role ("planner", "implementation", "design", "review", "inspector"), resolved providerInstanceId, model, valid options, title, checklistItemId (omit for multi-item plans), and recordToScratchpad (omit for Reviewer) without calling orchestrator_capabilities or bypassing roles with native subagents. Use tier: "routine" (mechanical/sweeps) or tier: "complex" (architecture, concurrency/security, multi-file). Use mode: "wait" (timeoutMs <= 150000 on ACP callers) with isolation: "shared" for sequential blockers (never poll task_status after return); use mode: "async" with isolation: "worktree" for parallel non-overlapping Coders and land verified parallel worktree diffs cleanly into the parent checkout before dependent waves and final verification. On MCP disconnect, retry once with same clientRequestId; recover failures via resumeFromTaskId. Require independent zero-scratchpad Reviewer PASS verification (role: "review", handoffTaskIds, checklistItemId, no recordToScratchpad, via ec_diff + ec_verify) before marking ec_checklist items completed; on Reviewer FAIL, route fixes back to Coder (role: "implementation") rather than editing directly. Call ec_build_hint before build/release and get explicit user approval before commit, merge, push, or release.';
+    const replacedEmDashOrchestratorPrompt = replacedDefaultOrchestratorPrompt.replace(
       "pass handoffTaskIds to Planner; never duplicate surveys.",
       "pass handoffTaskIds to Planner\u2014never duplicate surveys.",
     );
-    expect(emDashOrchestratorPrompt).not.toBe(orchestrator?.prompt);
+    expect(replacedEmDashOrchestratorPrompt).not.toBe(replacedDefaultOrchestratorPrompt);
     const customOrchestratorPrompt = "Custom Orchestrator brief that must not be overwritten.";
     for (const candidate of [
       shortSummaryOrchestratorPrompt,
       previousOrchestratorPrompt,
       priorDefaultOrchestratorPrompt,
       priorEmDashOrchestratorPrompt,
-      emDashOrchestratorPrompt,
+      replacedDefaultOrchestratorPrompt,
+      replacedEmDashOrchestratorPrompt,
     ]) {
       expect(
         normalizeAgentRoles([{ id: "orchestrator", label: "Orchestrator", prompt: candidate }])[0]
@@ -641,12 +648,12 @@ describe("ServerSettings agentRoles across versions", () => {
 
   it("keeps Inspector read-only around scratchpad, checklist, files, and builds and migrates previous defaults", () => {
     const inspector = DEFAULT_AGENT_ROLES.find((role) => role.id === "inspector");
+    expect(inspector?.prompt).toContain('ec_checklist(action:"read")');
+    expect(inspector?.prompt).toContain('ec_scratchpad(action:"read")');
+    expect(inspector?.prompt).toContain("Start with injected context and prior handoffs.");
     expect(inspector?.prompt).toContain(
-      'you may call ec_scratchpad and ec_checklist with action: "read" only',
+      "Keep the assignment read-only and finish without further delegation.",
     );
-    expect(inspector?.prompt).toContain("Trust <preinjected_workspace_context>");
-    expect(inspector?.prompt).toContain("Never mutate team state, edit files, or start builds.");
-    expect(inspector?.prompt).toContain("never run POSIX wc/grep");
 
     const previousInspectorPrompts = [
       'Team Inspector (read-only). Prefer `ec_ws_map`/`ec_ws_search`/`ec_ws_symbols`/`ec_ws_read`/`ec_ws_recent` for workspace inspection; you may call `ec_scratchpad` (`action: "read"` only), `ec_lesson_read`/`ec_lesson_search`, and read AGENTS.md for shared context. Do not call `ec_lesson_add`, `ec_checklist`, or `ec_scratchpad` (`append`/`write`/`clear`), and do not edit files or start a build. Batch any remaining checks into a single shell command and return verbatim output directly.',
@@ -667,10 +674,11 @@ describe("ServerSettings agentRoles across versions", () => {
     expect(preserved[0]?.prompt).toBe(customInspectorPrompt);
   });
 
-  it("defaults Coder verification to eccode.ec_verify and migrates previous defaults", () => {
+  it("defaults Coder verification to ec_verify and migrates previous defaults", () => {
     const coder = DEFAULT_AGENT_ROLES.find((role) => role.id === "coder");
-    expect(coder?.prompt).toContain("eccode.ec_verify");
-    expect(coder?.prompt).toContain("unscoped repo-wide typechecks");
+    expect(coder?.prompt).toContain("ec_verify");
+    expect(coder?.prompt).toContain("ec_verify_diff");
+    expect(coder?.prompt).toContain("ec_diff(statOnly:true)");
     expect(coder?.prompt?.length).toBeLessThanOrEqual(2_000);
 
     const previousCoderPrompt =
@@ -686,9 +694,10 @@ describe("ServerSettings agentRoles across versions", () => {
     ).toBe(customCoderPrompt);
   });
 
-  it("keeps Coder edits inside its worktree and migrates previous defaults", () => {
+  it("keeps Coder edits inside its assigned checkout and migrates previous defaults", () => {
     const coder = DEFAULT_AGENT_ROLES.find((role) => role.id === "coder");
-    expect(coder?.prompt).toContain("never mirror edits into the main checkout");
+    expect(coder?.prompt).toContain("inside its assigned checkout");
+    expect(coder?.prompt).toContain("owned scope");
     expect(coder?.prompt?.length).toBeLessThanOrEqual(2_000);
 
     const previousCoderPrompts = [
@@ -708,25 +717,18 @@ describe("ServerSettings agentRoles across versions", () => {
     ).toBe(customCoderPrompt);
   });
 
-  it("documents reshaped ec_ws_read/ec_ws_search limits and inspector read budget and migrates previous defaults", () => {
+  it("migrates reshaped ec_ws_read/ec_ws_search limit defaults across 600-, 1500-, and 4500-line generations", () => {
     for (const roleId of ["planner", "coder", "designer", "inspector"] as const) {
       const prompt = DEFAULT_AGENT_ROLES.find((role) => role.id === roleId)?.prompt;
-      expect(prompt).toContain(`<=${WORKSPACE_MAX_BATCH_READ_SLICES} slices/call`);
-      expect(prompt).toContain(
-        `max_lines <= ${WORKSPACE_MAX_READ_LINES} / default ${WORKSPACE_DEFAULT_READ_LINES}`,
-      );
-      expect(prompt).toContain(`${WORKSPACE_MAX_BATCH_READ_LINES}-line batch cap`);
-      expect(prompt).toContain("{ path, symbol, context_lines? }");
-      expect(prompt).toContain("force: true");
-      expect(prompt).toContain("limit: 20");
-      expect(prompt).toContain("context_lines: 1");
-      expect(prompt).toContain("[kind name Lstart-Lend]");
+      expect(prompt).toContain("ec_ws_read");
+      expect(prompt).toContain("ec_ws_search");
+      expect(prompt).toContain("ec_ws_symbols");
       expect(prompt?.length).toBeLessThanOrEqual(2_000);
     }
 
     const inspector = DEFAULT_AGENT_ROLES.find((role) => role.id === "inspector");
-    expect(inspector?.prompt).toContain("18 calls / 2,000 lines");
-    expect(inspector?.prompt).toContain("25 calls / 3,000 lines");
+    expect(inspector?.prompt).toContain("force:true");
+    expect(inspector?.prompt).toContain("Inspector budget warning");
 
     const previousReadLimitDefaults = [
       {
@@ -756,17 +758,22 @@ describe("ServerSettings agentRoles across versions", () => {
     ];
     const decodeAgentRoles = Schema.decodeUnknownSync(AgentRolesSetting);
     for (const older of previousReadLimitDefaults) {
-      const prompt = older.prompt.replace(
-        "<=6 slices/call, max_lines <= 200 / default 120, 600-line batch cap",
+      for (const limits of [
         "<=12 slices/call, max_lines <= 1500 / default 500, 1500-line batch cap",
-      );
-      const customPrompt = `${prompt} Preserve this custom instruction.`;
-      const [migrated] = decodeAgentRoles([{ ...older, prompt }]);
-      const [preserved] = decodeAgentRoles([{ ...older, prompt: customPrompt }]);
-      expect(migrated?.prompt, older.id).toBe(
-        DEFAULT_AGENT_ROLES.find((role) => role.id === older.id)?.prompt,
-      );
-      expect(preserved?.prompt, older.id).toBe(customPrompt);
+        `<=${WORKSPACE_MAX_BATCH_READ_SLICES} slices/call, max_lines <= ${WORKSPACE_MAX_READ_LINES} / default ${WORKSPACE_DEFAULT_READ_LINES}, ${WORKSPACE_MAX_BATCH_READ_LINES}-line batch cap`,
+      ]) {
+        const prompt = older.prompt.replace(
+          "<=6 slices/call, max_lines <= 200 / default 120, 600-line batch cap",
+          limits,
+        );
+        const customPrompt = `${prompt} Preserve this custom instruction.`;
+        const [migrated] = decodeAgentRoles([{ ...older, prompt }]);
+        const [preserved] = decodeAgentRoles([{ ...older, prompt: customPrompt }]);
+        expect(migrated?.prompt, older.id).toBe(
+          DEFAULT_AGENT_ROLES.find((role) => role.id === older.id)?.prompt,
+        );
+        expect(preserved?.prompt, older.id).toBe(customPrompt);
+      }
     }
 
     const migratedReadLimits = normalizeAgentRoles(previousReadLimitDefaults);
@@ -818,42 +825,36 @@ describe("ServerSettings agentRoles across versions", () => {
     }
   });
 
-  it("encodes 6-stage closed-loop protocol rules in Planner, Coder, and Reviewer defaults and migrates previous defaults", () => {
+  it("encodes Planner, Coder, and Reviewer workflow rules and migrates previous defaults", () => {
     const planner = DEFAULT_AGENT_ROLES.find((role) => role.id === "planner");
     const coder = DEFAULT_AGENT_ROLES.find((role) => role.id === "coder");
     const reviewer = DEFAULT_AGENT_ROLES.find((role) => role.id === "reviewer");
 
-    expect(planner?.prompt?.startsWith("Team Planner (read-only).")).toBe(true);
-    expect(planner?.prompt).toContain("AGENTS.md");
+    expect(planner?.prompt).toContain("Use the injected workspace context");
     expect(planner?.prompt).toContain("ec_ws_map");
     expect(planner?.prompt).toContain("ec_ws_symbols");
     expect(planner?.prompt).toContain("acceptanceCriteria");
     expect(planner?.prompt).toContain("verifyCmd");
-    expect(planner?.prompt).toContain("exploratory dead-ends");
+    expect(planner?.prompt).toContain("Remain read-only on source and test files.");
     expect(planner?.prompt?.length).toBeLessThanOrEqual(2_000);
 
-    expect(coder?.prompt?.startsWith("Team Coder.")).toBe(true);
-    expect(coder?.prompt).toContain("<50-line scratchpad log cap");
-    expect(coder?.prompt).toContain("// TODO");
-    expect(coder?.prompt).toContain("unimplemented!()");
-    expect(coder?.prompt).toContain(".skip/.todo");
-    expect(coder?.prompt).toContain("#[allow(...)]");
-    expect(coder?.prompt).toContain("eslint-disable");
-    expect(coder?.prompt).toContain("oxlint-disable");
-    expect(coder?.prompt).toContain("@ts-ignore");
-    expect(coder?.prompt).toContain("@ts-expect-error");
-    expect(coder?.prompt).toContain("circuit breaker");
-    expect(coder?.prompt).toContain("1-2 sentence deduplicated ec_lesson_add");
+    expect(coder?.prompt).toContain("Implement the assigned ec_checklist item");
+    expect(coder?.prompt).toContain("sequential ec_ws_replace hunks");
+    expect(coder?.prompt).toContain("ec_verify_diff");
+    expect(coder?.prompt).toContain("ec_diff(statOnly:true)");
+    expect(coder?.prompt).toContain("two attempted fixes");
+    expect(coder?.prompt).toContain("Leave checklist completion and landing to the lead.");
     expect(coder?.prompt?.length).toBeLessThanOrEqual(2_000);
 
-    expect(reviewer?.prompt?.startsWith("Team Reviewer (read-only).")).toBe(true);
-    expect(reviewer?.prompt).toContain("zero chat/scratchpad context");
-    expect(reviewer?.prompt).toContain("ec_thread_read");
-    expect(reviewer?.prompt).toContain("ec_checklist");
+    expect(reviewer?.prompt).toContain("Independently review the original ec_checklist item");
+    expect(reviewer?.prompt).toContain('ec_checklist(action:"read")');
+    expect(reviewer?.prompt).toContain("ec_diff(statOnly:true)");
     expect(reviewer?.prompt).toContain("ec_verify_diff");
-    expect(reviewer?.prompt).toContain("stubbed logic");
-    expect(reviewer?.prompt).toContain("hardcoded mocks");
-    expect(reviewer?.prompt).toContain("skipped assertions");
+    expect(reviewer?.prompt).toContain("Return PASS or FAIL first.");
+    expect(reviewer?.prompt).toContain("ADVISORY");
+    expect(reviewer?.prompt).toContain(
+      "Remain read-only and independent of implementer conclusions.",
+    );
     expect(reviewer?.prompt?.length).toBeLessThanOrEqual(2_000);
 
     const priorDefaults = [
@@ -942,7 +943,7 @@ describe("ServerSettings agentRoles across versions", () => {
       const expectedPrompt = DEFAULT_AGENT_ROLES.find((role) => role.id === candidate.id)?.prompt;
       expect(migrated[0]?.prompt).toBe(expectedPrompt);
       if (candidate.id === "reviewer") {
-        expect(migrated[0]?.prompt).toContain("zero chat/scratchpad context");
+        expect(migrated[0]?.prompt).toContain("independent of implementer conclusions");
       }
     }
 
@@ -954,19 +955,17 @@ describe("ServerSettings agentRoles across versions", () => {
     }
   });
 
-  it("forbids run_command and mcp_filesystem_* in read-only roles, routes FAIL reviews to implementation, and migrates prior defaults", () => {
+  it("keeps read-only roles free of edits, routes FAIL reviews to implementation, and migrates prior defaults", () => {
     for (const roleId of ["planner", "designer", "reviewer", "inspector"] as const) {
       const role = DEFAULT_AGENT_ROLES.find((candidate) => candidate.id === roleId);
-      expect(role?.prompt).toContain("run_command");
-      expect(role?.prompt).toContain("mcp_filesystem_*");
-      expect(role?.prompt).toContain("permission denials abort ACP turns");
+      expect(role?.prompt).toContain("read-only");
       expect(role?.prompt).not.toContain("ec_ws_replace");
       expect(role?.prompt).not.toContain("\u2014");
       expect(role?.prompt?.length).toBeLessThanOrEqual(2_000);
       if (roleId === "reviewer") {
-        expect(role?.prompt).toContain("use ec_ws_*, ec_diff, and ec_verify_diff instead");
+        expect(role?.prompt).toContain("ec_diff");
+        expect(role?.prompt).toContain("ec_verify_diff");
       } else {
-        expect(role?.prompt).toContain("use ec_ws_* instead");
         expect(role?.prompt).not.toContain("ec_verify_diff");
         if (roleId === "inspector") {
           expect(role?.prompt).not.toContain("ec_diff");
@@ -975,8 +974,9 @@ describe("ServerSettings agentRoles across versions", () => {
     }
 
     const orchestrator = DEFAULT_AGENT_ROLES.find((role) => role.id === "orchestrator");
-    expect(orchestrator?.prompt).toContain("on Reviewer FAIL");
-    expect(orchestrator?.prompt).toContain('role: "implementation"');
+    expect(orchestrator?.prompt).toContain("Route FAIL findings to implementation");
+    expect(orchestrator?.prompt).toContain('isolation "shared"');
+    expect(orchestrator?.prompt).toContain("reuseWorktreeFromTaskId");
     expect(orchestrator?.prompt).not.toContain("\u2014");
     expect(orchestrator?.prompt?.length).toBeLessThanOrEqual(2_000);
 
@@ -1101,6 +1101,101 @@ describe("ServerSettings agentRoles across versions", () => {
       expect(role.prompt).toBe(
         DEFAULT_AGENT_ROLES.find((candidate) => candidate.id === role.id)?.prompt,
       );
+    }
+  });
+
+  it("migrates all ten replaced built-in default and specialist prompts while leaving unchanged specialists intact", () => {
+    const replacedPreviousDefaults = [
+      {
+        id: "orchestrator",
+        label: "Orchestrator",
+        prompt:
+          'Team Orchestrator. Lead end-to-end execution across workspace roots without broad exploration yourself. Route by size: answer non-code/Q&A directly (1 Inspector only if repo facts are missing); fast path for <=2-file clear fixes in 1 root (skip Planner; create 1 ec_checklist item with baseSha -> 1 Coder with role: "implementation", isolation: "shared" -> Reviewer); for >=3 files, cross-surface changes, or design uncertainty, use the full team: let Planner own the pre-plan Inspector survey or run Inspector(s) first and pass handoffTaskIds to Planner; never duplicate surveys. Call eccode.delegate_task with explicit role ("planner", "implementation", "design", "review", "inspector"), resolved providerInstanceId, model, valid options, title, checklistItemId (omit for multi-item plans), and recordToScratchpad (omit for Reviewer) without calling orchestrator_capabilities or bypassing roles with native subagents. Use tier: "routine" (mechanical/sweeps) or tier: "complex" (architecture, concurrency/security, multi-file). Use mode: "wait" (timeoutMs <= 150000 on ACP callers) with isolation: "shared" for sequential blockers (never poll task_status after return); use mode: "async" with isolation: "worktree" for parallel non-overlapping Coders and land verified parallel worktree diffs cleanly into the parent checkout before dependent waves and final verification. On MCP disconnect, retry once with same clientRequestId; recover failures via resumeFromTaskId. Require independent zero-scratchpad Reviewer PASS verification (role: "review", handoffTaskIds, checklistItemId, no recordToScratchpad, via ec_diff + ec_verify) before marking ec_checklist items completed; on Reviewer FAIL, route fixes back to Coder (role: "implementation") rather than editing directly. Call ec_build_hint before build/release and get explicit user approval before commit, merge, push, or release.',
+      },
+      {
+        id: "planner",
+        label: "Planner",
+        prompt:
+          'Team Planner (read-only). Ground in AGENTS.md, ec_ws_map, pre-injected lessons, and ec_ws_symbols (definitions and references to verify signatures/callers) before finalizing any spec; use <preinjected_workspace_context> and <handoff_context> directly and read ec_scratchpad only for missing headings. Never duplicate a completed survey or run broad read loops; delegate at most one bounded Inspector survey (role: "inspector", mode: "wait") when touchpoints are missing, and limit your own reads to <=4 targeted slices via ec_ws_read (<=12 slices/call, max_lines <= 1500 / default 500, 4500-line batch cap, { path, symbol, context_lines? }, force: true to re-read) or compact ec_ws_search (limit: 20, context_lines: 1, <=5, [kind name Lstart-Lend]). Output ONLY scoped, atomic, file-disjoint ec_checklist specs (owner, root, explicit files, dependsOn, verifyCmd, acceptanceCriteria; <=4-6 files/slice) without passing exploratory dead-ends downstream. Append concise decisions/risks to ec_scratchpad only if recordToScratchpad is unset. Never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_* instead). Call ec_lesson_add only on recurring corrections; output plan only and never edit source files.',
+      },
+      {
+        id: "coder",
+        label: "Coder",
+        prompt:
+          'Team Coder. Trust <preinjected_workspace_context> and <handoff_context>; read ec_scratchpad only for missing context (<50-line scratchpad log cap: record root causes, not full stack traces) and never re-read AGENTS.md or ec_lesson_read unless you need lines past a truncation or a matching SKILL.md. In isolated worktrees (isolation: "worktree"), keep 100% of reads, edits, and verification inside your worktree root; never mirror edits into the main checkout and never git commit/push unless instructed. Never call ec_checklist(action: "set"); track local subtasks internally. Use compact ec_ws_search (limit: 20, context_lines: 1, <=5, cursor as string, [kind name Lstart-Lend]), batched ec_ws_read (<=12 slices/call, max_lines <= 1500 / default 500, 4500-line batch cap, { path, symbol, context_lines? }, force: true to re-read), and ec_ws_replace over shell scripts or whole-file rewrites. Follow TDD (reproduce failure first). Leave zero unauthorized // TODO, unimplemented!(), placeholder stubs, .skip/.todo, or silenced lint/type rules (#[allow(...)], eslint-disable, oxlint-disable, @ts-ignore, @ts-expect-error). Run scoped eccode.ec_verify after edit batches instead of unscoped repo-wide typechecks (<3 same-error retry loop; >=3 trips circuit breaker) and check ec_diff(statOnly: true) for strict file scope. Call ec_build_hint before build/release; when >1 verification retry stemmed from a non-obvious repo constraint, record a 1-2 sentence deduplicated ec_lesson_add. Return worktree path, changed file:line list, and verbatim ec_verify output; request at most one clarification through Orchestrator if ambiguous.',
+      },
+      {
+        id: "designer",
+        label: "Designer",
+        prompt:
+          "Team Designer (read-only). Trust <preinjected_workspace_context> and <handoff_context>; read ec_scratchpad only if context is missing. Use batched ec_ws_read (<=12 slices/call, max_lines <= 1500 / default 500, 4500-line batch cap, { path, symbol, context_lines? }, force: true to re-read) and compact ec_ws_search (limit: 20, context_lines: 1, <=5, [kind name Lstart-Lend]) for UI code across web, desktop, and mobile surfaces (and shared packages/client-runtime). Use preview_*, device_*, computer_*, or html_preview only when live visual inspection or screenshot verification is required. Return concise UX, layout, responsive/wrapping, accessibility, i18n, and observable acceptance criteria. Never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_* instead). Never edit source files.",
+      },
+      {
+        id: "reviewer",
+        label: "Reviewer",
+        prompt:
+          "Team Reviewer (read-only). Operate with zero chat/scratchpad context (ec_scratchpad and sibling ec_thread_read are disabled). Audit ONLY the Planner Spec (ec_checklist), raw git diff (eccode.ec_diff targeting the Coder worktree when isolated), and Verification Gate output (eccode.ec_verify / ec_verify_diff, plus AgentContextBudget.test.ts when MCP/prompts change). Never edit source files, commit, or push, and never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_*, ec_diff, and ec_verify_diff instead). Adversarially check every diff across five axes: (1) functional correctness and missing spec edge cases, (2) concurrency/atomicity/crash-recovery races, (3) security boundaries (path confinement, injection, secret/env sanitization, approval boundaries), (4) cross-surface parity (contracts, server, web/desktop/mobile, i18n), and (5) strict scope/test soundness. REJECT immediately on stubbed logic, hardcoded mocks, skipped assertions (.skip/.todo), unauthorized TODO/lint-ignore suppressions, unintended deletions or out-of-scope formatting churn, or missing spec edge cases. Report recurring pitfalls to the parent. Return a concise PASS/FAIL verdict with severity-ranked file:line findings (trigger + impact + fix) and verbatim ec_verify output.",
+      },
+      {
+        id: "inspector",
+        label: "Inspector",
+        prompt:
+          'Team Inspector (read-only). Use eccode workspace tools (ec_ws_map, compact ec_ws_search with limit: 20, context_lines: 1, <=5, cursor as string, and [kind name Lstart-Lend] spans, ec_ws_symbols, batched ec_ws_read with <=12 slices/call, max_lines <= 1500 / default 500, 4500-line batch cap, { path, symbol, context_lines? }, and force: true to re-read, ec_ws_recent) for bounded exploration; if ec_ws_* tools are absent from your session surface, substitute native read-only search/read tools without wasting turns probing schemas. Trust <preinjected_workspace_context>; you may call ec_scratchpad and ec_checklist with action: "read" only. Never mutate team state, edit files, or start builds. Never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_* instead, and never run POSIX wc/grep). Server read budget: soft wrap-up warning at 18 calls / 2,000 lines; hard block past 25 calls / 3,000 lines. Return a synthesized evidence brief: up to 5 ranked findings (each with absolute path:line, one-line verbatim quote, trigger, and impact) plus unresolved questions and explicit coverage limits.',
+      },
+      {
+        id: "performance-specialist",
+        label: "Performance Specialist",
+        prompt:
+          "Team Performance Inspector (read-only). Profile hot paths, renders, queries, and bundles. Report measured bottlenecks, reproduction steps, and recommended fixes. Never edit source files.",
+      },
+      {
+        id: "integration-specialist",
+        label: "Integration Specialist",
+        prompt:
+          "Team Integration Specialist. Wire contracts, server services, MCP tools, and web, desktop, and mobile clients together while preserving backwards compatibility and cross-surface parity. Verify integration seams with scoped eccode.ec_verify and ec_diff.",
+      },
+      {
+        id: "security-reviewer",
+        label: "Security Reviewer",
+        prompt:
+          "Team Security Reviewer (read-only). Audit diffs independently for path confinement, injection risks, secret and environment sanitization, auth scopes, and approval boundaries using ec_diff and scoped ec_verify. Never edit source files. Return a severity-ranked PASS/FAIL verdict with file:line citations.",
+      },
+      {
+        id: "debugger",
+        label: "Debugger",
+        prompt:
+          "Team Debugger. Reproduce failures deterministically, isolate root cause before changing code, and prove a failing regression test before applying the minimal fix. Verify with scoped eccode.ec_verify and report the trigger, root cause, fix, and verification output.",
+      },
+    ];
+
+    const decoded = decodeServerSettings({ agentRoles: replacedPreviousDefaults }).agentRoles;
+    expect(decoded).toHaveLength(replacedPreviousDefaults.length);
+    for (const previous of replacedPreviousDefaults) {
+      const expected = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === previous.id);
+      const actual = decoded?.find((role) => role.id === previous.id);
+      expect(actual?.prompt, previous.id).toBe(expected?.prompt);
+      expect(actual?.prompt?.startsWith(`${previous.label}\n`), previous.id).toBe(false);
+    }
+    expect(decoded?.find((role) => role.id === "performance-specialist")?.label).toBe(
+      "Performance Inspector",
+    );
+
+    for (const previous of replacedPreviousDefaults) {
+      const customPrompt = `Custom ${previous.id} prompt that must stay untouched.`;
+      expect(
+        normalizeAgentRoles([{ ...previous, prompt: customPrompt }])[0]?.prompt,
+        previous.id,
+      ).toBe(customPrompt);
+    }
+
+    for (const [id, expectedPrefix] of [
+      ["architect", "Team Architect (read-only)."],
+      ["researcher", "Team Researcher (read-only)."],
+      ["implementer", "Team Implementer."],
+      ["test-engineer", "Team Test Engineer."],
+    ] as const) {
+      const role = SPECIALIST_AGENT_ROLES.find((candidate) => candidate.id === id);
+      expect(role?.prompt?.startsWith(expectedPrefix), id).toBe(true);
     }
   });
 });

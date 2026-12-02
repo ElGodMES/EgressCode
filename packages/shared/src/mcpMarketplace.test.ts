@@ -9,6 +9,8 @@ import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  CORE_DEV_MCP_MARKETPLACE_IDS,
+  HEAVY_SPECIALIZED_MCP_MARKETPLACE_IDS,
   MCP_MARKETPLACE_SERVERS,
   acpMarketplaceMcpServers,
   acpMarketplaceStdioAdvertised,
@@ -19,6 +21,7 @@ import {
   marketplaceStdioServers,
   normalizeEnabledMcpMarketplaceIds,
   openCodeMarketplaceMcpServers,
+  scopeEnabledMcpMarketplaceIds,
   toggleMcpMarketplaceServer,
 } from "./mcpMarketplace.ts";
 import { applyServerSettingsPatch } from "./serverSettings.ts";
@@ -488,5 +491,140 @@ describe("McpMarketplaceCredentials schema & ServerSettingsPatch merge", () => {
       enabledMcpMarketplaceIds: [],
     });
     expect(clearedEnabled.enabledMcpMarketplaceIds).toEqual([]);
+  });
+});
+
+describe("scopeEnabledMcpMarketplaceIds", () => {
+  const allIds = MCP_MARKETPLACE_SERVERS.map((server) => server.id);
+
+  it("preserves all normalized ids when scope is omitted", () => {
+    expect(scopeEnabledMcpMarketplaceIds(allIds)).toEqual(allIds);
+    const servers = marketplaceStdioServers({
+      enabledIds: allIds,
+      cwd: "/repo",
+      platform: "linux",
+      env: { DATABASE_URL: "postgres://ro:pw@localhost/app" },
+    });
+    expect(servers.map((server) => server.id)).toEqual(allIds);
+  });
+
+  it("keeps all enabled servers on root threads unless browserToolsAvailable is false", () => {
+    expect(scopeEnabledMcpMarketplaceIds(allIds, {})).toEqual(allIds);
+    expect(scopeEnabledMcpMarketplaceIds(allIds, { role: "orchestrator" })).toEqual(allIds);
+    expect(scopeEnabledMcpMarketplaceIds(allIds, { role: "root" })).toEqual(allIds);
+    expect(scopeEnabledMcpMarketplaceIds(allIds, { browserToolsAvailable: false })).toEqual(
+      allIds.filter((id) => id !== "playwright"),
+    );
+    expect(
+      scopeEnabledMcpMarketplaceIds(allIds, {
+        allowedMarketplaceIds: ["filesystem", "postgres"],
+      }),
+    ).toEqual(["filesystem", "postgres"]);
+  });
+
+  it("restricts delegated dev, review, planning, and generic subagent roles to core dev servers", () => {
+    const restrictedRoles = [
+      "coder",
+      "implementation",
+      "implementer",
+      "debugger",
+      "reviewer",
+      "review",
+      "security-reviewer",
+      "integration",
+      "integration-specialist",
+      "test",
+      "test-engineer",
+      "inspector",
+      "planner",
+      "architect",
+      "performance-specialist",
+      "general",
+    ];
+    for (const role of restrictedRoles) {
+      const scoped = scopeEnabledMcpMarketplaceIds(allIds, {
+        role,
+        browserToolsAvailable: true,
+      });
+      expect(scoped).toEqual(CORE_DEV_MCP_MARKETPLACE_IDS);
+      for (const heavy of HEAVY_SPECIALIZED_MCP_MARKETPLACE_IDS) {
+        expect(scoped).not.toContain(heavy);
+      }
+    }
+    expect(
+      scopeEnabledMcpMarketplaceIds(allIds, { subagent: true, browserToolsAvailable: true }),
+    ).toEqual(CORE_DEV_MCP_MARKETPLACE_IDS);
+  });
+
+  it("allows playwright for designer/design unless browserToolsAvailable is false and deepwiki for researcher", () => {
+    expect(scopeEnabledMcpMarketplaceIds(allIds, { role: "designer" })).toEqual([
+      "filesystem",
+      "ponytail",
+      "superpowers",
+      "playwright",
+    ]);
+    expect(
+      scopeEnabledMcpMarketplaceIds(allIds, { role: "design", browserToolsAvailable: true }),
+    ).toEqual(["filesystem", "ponytail", "superpowers", "playwright"]);
+    expect(
+      scopeEnabledMcpMarketplaceIds(allIds, { role: "designer", browserToolsAvailable: false }),
+    ).toEqual(CORE_DEV_MCP_MARKETPLACE_IDS);
+    expect(scopeEnabledMcpMarketplaceIds(allIds, { role: "researcher" })).toEqual([
+      "filesystem",
+      "ponytail",
+      "superpowers",
+      "deepwiki",
+    ]);
+    expect(scopeEnabledMcpMarketplaceIds(allIds, { role: "research" })).toEqual([
+      "filesystem",
+      "ponytail",
+      "superpowers",
+      "deepwiki",
+    ]);
+  });
+
+  it("allows explicit allowedMarketplaceIds to attach heavy servers on demand for delegated roles", () => {
+    expect(
+      scopeEnabledMcpMarketplaceIds(allIds, {
+        subagent: true,
+        role: "coder",
+        allowedMarketplaceIds: ["filesystem", "postgres"],
+      }),
+    ).toEqual(["filesystem", "postgres"]);
+    expect(
+      scopeEnabledMcpMarketplaceIds(["filesystem", "ponytail"], {
+        subagent: true,
+        role: "coder",
+        allowedMarketplaceIds: ["filesystem", "postgres"],
+      }),
+    ).toEqual(["filesystem"]);
+    expect(
+      scopeEnabledMcpMarketplaceIds(allIds, {
+        subagent: true,
+        role: "coder",
+        allowedMarketplaceIds: [],
+      }),
+    ).toEqual([]);
+    expect(
+      scopeEnabledMcpMarketplaceIds(allIds, {
+        allowedMarketplaceIds: [],
+      }),
+    ).toEqual([]);
+    expect(scopeEnabledMcpMarketplaceIds(allIds, { subagent: true, role: "orchestrator" })).toEqual(
+      CORE_DEV_MCP_MARKETPLACE_IDS,
+    );
+    expect(scopeEnabledMcpMarketplaceIds(allIds, { subagent: true, role: "root" })).toEqual(
+      CORE_DEV_MCP_MARKETPLACE_IDS,
+    );
+    const servers = marketplaceStdioServers({
+      enabledIds: allIds,
+      cwd: "/repo",
+      platform: "linux",
+      env: { DATABASE_URL: "postgres://ro:pw@localhost/app" },
+      subagent: true,
+      role: "coder",
+      allowedMarketplaceIds: ["filesystem", "postgres"],
+    });
+    expect(servers.map((server) => server.id)).toEqual(["filesystem", "postgres"]);
   });
 });

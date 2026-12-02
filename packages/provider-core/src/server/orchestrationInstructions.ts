@@ -137,11 +137,14 @@ const adaptiveOrchestrationSections = (
     adaptive.isIndependentReviewer === true ||
     (delegatedRole !== undefined && INDEPENDENT_REVIEWER_ROLES.has(delegatedRole));
 
-  // Mode A: lean native execution with zero Scratchpad, Checklist, or Team orchestration bloat.
-  if (mode === "native" && caps.size === 0) {
+  // Mode A: single-agent native execution without team delegation overhead.
+  if (mode === "native") {
     const nativeBullets = [
-      "Execute this task directly in native single-agent mode with minimal tool overhead.",
-      "- For quick targeted workspace reads, prefer bounded `ec_ws_search`/`ec_ws_read` slices over dumping whole files.",
+      "Execute this task directly in single-agent native mode (no team delegation).",
+      "- Workspace reads: prefer bounded `ec_ws_search`/`ec_ws_read` slices over dumping whole files, and call `ec_build_hint` before builds.",
+      "- Task tracking: for multi-step tasks, use `ec_checklist` to track ordered milestones and record verification evidence before completing.",
+      '- Cross-turn notes: use `ec_scratchpad` (`action:"append"`) to record verified facts, decisions, and handoff notes across turns.',
+      "- Enabled MCP tools: use `ponytail` for senior-dev guidance, `superpowers` for structured workflows, and `filesystem` for scoped workspace file operations when available.",
       ...(independentReviewer ? [EC_CODE_INDEPENDENT_REVIEWER_BULLET] : []),
       ...commonUtilityBullets(subagent, delegatedRole),
     ];
@@ -434,19 +437,15 @@ export function ecAcpPromptWithInstructions(input: {
     input.state.delegatedRole !== undefined &&
     EC_CODE_ACP_SUBAGENT_ROLES.has(input.state.delegatedRole);
   const adaptive = adaptiveOptionsFromState(input.state);
-  const leanNative =
-    adaptive?.resolvedExecutionMode === "native" &&
-    (adaptive.activatedCapabilities === undefined || adaptive.activatedCapabilities.length === 0);
+  const isNative = adaptive?.resolvedExecutionMode === "native";
   const instructions = [
     input.state.interactionMode === "plan"
       ? EC_CODE_ACP_PLAN_MODE_INSTRUCTIONS
       : EC_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS,
     ...(input.state.hasEcMcp
       ? [
-          ...(subagent || leanNative ? [] : [EC_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()]),
-          ...(input.state.hasDeviceTools && !subagent && !leanNative
-            ? [EC_CODE_DEVICE_TOOL_INSTRUCTIONS]
-            : []),
+          ...(subagent ? [] : [EC_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()]),
+          ...(input.state.hasDeviceTools && !subagent ? [EC_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
           (input.state.delegatedRole !== undefined || adaptive !== undefined
             ? `\n${ecCodeOrchestrationSections(
                 input.state.rosterResolved,
@@ -457,7 +456,7 @@ export function ecAcpPromptWithInstructions(input: {
               ? EC_CODE_ORCHESTRATION_INSTRUCTIONS_RESOLVED_ROSTER
               : EC_CODE_ORCHESTRATION_INSTRUCTIONS
           ).trim(),
-          ...(leanNative ? [] : [EC_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS]),
+          ...(isNative ? [] : [EC_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS]),
         ]
       : []),
   ];
@@ -474,12 +473,7 @@ const orchestrationInstructions = (
     : rosterResolved
       ? EC_CODE_ORCHESTRATION_INSTRUCTIONS_RESOLVED_ROSTER
       : EC_CODE_ORCHESTRATION_INSTRUCTIONS;
-  const leanNative =
-    adaptive?.resolvedExecutionMode === "native" &&
-    (adaptive.activatedCapabilities === undefined || adaptive.activatedCapabilities.length === 0);
-  return hasDeviceTools && !leanNative
-    ? `${instructions}\n${EC_CODE_DEVICE_TOOL_INSTRUCTIONS}\n`
-    : instructions;
+  return hasDeviceTools ? `${instructions}\n${EC_CODE_DEVICE_TOOL_INSTRUCTIONS}\n` : instructions;
 };
 
 function prependEcOrchestrationInstructions(prompt: string, instructions: string): string {

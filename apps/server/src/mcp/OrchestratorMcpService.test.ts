@@ -104,6 +104,7 @@ import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterReg
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as DelegatedTaskReceiptGitState from "./delegatedTaskReceiptGitState.ts";
+import { clearThreadMarketplaceScope, readThreadMarketplaceScope } from "./marketplaceMcpScope.ts";
 import {
   captureDelegatedTaskGitBaseline,
   resolveDelegatedTaskGitWorktree,
@@ -23770,6 +23771,13 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             assert.equal(
               first.childThreadId,
               IdAllocator.derive.delegatedTaskThread({ commandId: acceptedCommandId }),
+            );
+            yield* Effect.sync(() => {
+              const recordedScope = readThreadMarketplaceScope(first.childThreadId!);
+              assert.isTrue(recordedScope?.subagent);
+              assert.isString(recordedScope?.role);
+            }).pipe(
+              Effect.ensuring(Effect.sync(() => clearThreadMarketplaceScope(first.childThreadId!))),
             );
 
             // Retry with the exact same clientRequestId as after a transient MCP disconnect.

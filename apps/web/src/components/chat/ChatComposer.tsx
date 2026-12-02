@@ -129,9 +129,12 @@ import {
   resolveRosterDisplayEntries,
   resolveSendToTeamBlockReason,
   resolveSendToTeamControlVisibility,
+  resolveTeamRosterTooltipEntries,
   sendToTeamDisabledTooltip as formatSendToTeamDisabledTooltip,
   shouldShowTeamRosterTrigger,
 } from "./sendToTeamComposer.logic";
+import { AgentModeSelect } from "./AgentModeSelect";
+import { TeamRosterHoverCard } from "./TeamRosterHoverCard";
 import {
   DONT_SEND_TO_TEAM_LABEL,
   NO_TEAM_ROLES_LABEL,
@@ -139,7 +142,7 @@ import {
   SEND_TO_TEAM_PLACEHOLDER,
 } from "./sendToTeamComposer.i18n";
 import { resolveAgentTeamAssignments } from "@egresscode/shared/agentTeamSend";
-import { useGT, useMessages } from "gt-react";
+import { useMessages } from "gt-react";
 import { ComposerStashBadge } from "./ComposerStashBadge";
 import { ComposerStashMenu } from "./ComposerStashMenu";
 import { useComposerTriggerState } from "./useComposerTriggerState";
@@ -952,7 +955,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     props.teamSendOverride ??
     readTeamSendOverride(localTeamSendOverridesByRoute, routeSendToTeamKey);
   const { sendToTeam, sendWithoutTeam } = effectiveTeamSendOverride;
-  const gt = useGT();
   const selectedSlot = effectiveTeamSendOverride.teamSlot;
   const updateTeamSlot = useStableCallback((teamSlot: AgentTeamSlot | null) => {
     const patch = { teamSlot, sendToTeam: teamSlot !== null, sendWithoutTeam: teamSlot === null };
@@ -2646,6 +2648,24 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       )
     : undefined;
   const teamRosterModels = showTeamRoster ? teamRoster : undefined;
+  const activeTeamLabel =
+    selectedSlot != null ? agentTeams.find((team) => team.id === selectedSlot)?.label : undefined;
+  const teamTooltipEntries = showTeamRoster
+    ? resolveTeamRosterTooltipEntries({
+        roleAssignments: agentRoleAssignments,
+        agentRoles,
+        instanceEntries: providerInstanceEntries,
+        modelOptionsByInstance,
+      })
+    : undefined;
+  const teamTriggerTooltipContent =
+    showTeamRoster && teamTooltipEntries !== undefined ? (
+      <TeamRosterHoverCard
+        teamLabel={activeTeamLabel}
+        entries={teamTooltipEntries}
+        blockReason={teamBlockReason}
+      />
+    ) : undefined;
   const agentRoleBadges = (() => {
     if (Object.keys(agentRoleAssignments).length === 0) return undefined;
     const badges = new Map<string, string>();
@@ -2708,72 +2728,22 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       teamSendHeader={teamSendHeader}
       teamModeControl={
         !isEditingQueuedMessage && pendingUserInputs.length === 0 && !isComposerApprovalState ? (
-          <select
-            className="h-7 min-w-0 max-w-32 shrink rounded-md border bg-background px-1 text-xs"
-            aria-label={gt("Agent mode")}
-            value={
-              multipleModelSelections !== null
-                ? "models"
-                : selectedSlot === undefined
-                  ? "default"
-                  : (selectedSlot ?? "single")
-            }
-            onChange={(event) => {
-              const value = event.target.value;
-              if (value === "single") {
-                selectTeam(null);
-              } else if (agentTeams.some((team) => team.id === value)) {
-                selectTeam(value);
-              }
-            }}
-          >
-            {multipleModelSelections !== null && (
-              <option value="models" disabled>
-                {gt("Models")}
-              </option>
-            )}
-            {selectedSlot === undefined && (
-              <option value="default" disabled>
-                {gt("Execution mode")}
-              </option>
-            )}
-            <option value="single">{gt("Single agent")}</option>
-            {selectedSlot != null && agentTeams.every((team) => team.id !== selectedSlot) ? (
-              <option value={selectedSlot} disabled>
-                {selectedSlot}
-              </option>
-            ) : null}
-            {agentTeams.map((team) => {
-              const roster = resolveAgentTeamAssignments(
-                team.id,
-                agentRoles,
-                primaryRoleAssignments,
-                agentTeams,
-              );
-              const reason = resolveSendToTeamBlockReason({
-                strictRoster: true,
-                roleAssignments: roster,
-                providerInstanceEntries,
-              });
-              return (
-                <option key={team.id} value={team.id} disabled={reason !== null}>
-                  {reason === null
-                    ? team.label
-                    : team.label +
-                      " \u00b7 " +
-                      (reason === "orchestrator-unavailable"
-                        ? gt("Orchestrator unavailable")
-                        : reason === "teammates-unavailable"
-                          ? gt("No teammates available")
-                          : gt("Assign an orchestrator and a teammate in Settings"))}
-                </option>
-              );
-            })}
-          </select>
+          <AgentModeSelect
+            size={composerControlsCollapsed ? "xs" : "sm"}
+            multipleModelSelections={multipleModelSelections}
+            selectedSlot={selectedSlot}
+            agentTeams={agentTeams}
+            agentRoles={agentRoles}
+            primaryRoleAssignments={primaryRoleAssignments}
+            providerInstanceEntries={providerInstanceEntries}
+            modelOptionsByInstance={modelOptionsByInstance}
+            onSelectTeam={selectTeam}
+          />
         ) : null
       }
       teamTriggerLabel={teamTriggerLabel}
       teamTriggerTooltip={teamTriggerTooltip}
+      teamTriggerTooltipContent={teamTriggerTooltipContent}
       teamRosterModels={teamRosterModels}
     />
   );

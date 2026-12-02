@@ -47,7 +47,10 @@ import * as Stream from "effect/Stream";
 import * as ProviderHost from "@egresscode/provider-core/server/ProviderHost";
 import { mcpToolPresentation } from "@egresscode/provider-core/server/mcpToolPresentation";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
-import { readMarketplaceStdioServers } from "@egresscode/provider-core/server/MarketplaceMcp";
+import {
+  marketplaceMcpReadInput,
+  readMarketplaceStdioServers,
+} from "@egresscode/provider-core/server/MarketplaceMcp";
 import { cursorMarketplaceMcpServers } from "@egresscode/shared/mcpMarketplace";
 import * as McpProviderSession from "@egresscode/provider-core/server/mcpSession";
 import { CursorTransportFailure } from "./transportFailure.ts";
@@ -81,6 +84,16 @@ export { cursorSdkModelSelection } from "./sdkModel.ts";
 
 const CURSOR_DRIVER_KIND = CursorAgentSdk.CURSOR_PROVIDER;
 export const CURSOR_DEFAULT_INSTANCE_ID = defaultInstanceIdForDriver(CURSOR_DRIVER_KIND);
+
+function cursorInstructionKey(
+  rosterResolved: boolean,
+  adaptive: ProviderAdapter.ProviderAdapterV2TurnInput["adaptiveInstructions"],
+): string {
+  return JSON.stringify({
+    rosterResolved,
+    adaptive: adaptive ?? null,
+  });
+}
 
 export const CursorProviderCapabilitiesV2 = {
   sessions: {
@@ -1077,6 +1090,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           readonly agent: string;
           readonly orchestration: boolean;
           readonly device: boolean;
+          readonly instructionKey?: string;
         } | null>(null);
         // Cursor drops a run cancelled before its first checkpoint, so the next message carries its prompt.
         const interruptedPrompt = yield* Ref.make<{
@@ -2561,11 +2575,16 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             yield* existing.session.close.pipe(Effect.ignore);
             yield* Ref.set(liveAgent, null);
           }
+          const mcpSession = yield* mcpSessions.read(openInput.threadId);
           const marketplace = cursorMarketplaceMcpServers(
-            yield* readMarketplaceStdioServers({
-              cwd: openInput.runtimePolicy.cwd,
-              env: adapterOptions.environment,
-            }),
+            yield* readMarketplaceStdioServers(
+              marketplaceMcpReadInput({
+                cwd: openInput.runtimePolicy.cwd,
+                env: adapterOptions.environment,
+                threadId: openInput.threadId,
+                mcpSession,
+              }),
+            ),
           );
           const created = makeCursorAgentOptions({
             ...(apiKey === undefined ? {} : { apiKey }),
@@ -2575,7 +2594,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             runtimePolicy: openInput.runtimePolicy,
             platform,
             threadId: openInput.threadId,
-            mcpSession: yield* mcpSessions.read(openInput.threadId),
+            mcpSession,
           });
           const options =
             Object.keys(marketplace).length === 0
@@ -2673,6 +2692,9 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             orchestrationDelivered: delivered.orchestration,
             deviceInstructionsDelivered: delivered.device,
             rosterResolved,
+            ...(turnInput.adaptiveInstructions === undefined
+              ? {}
+              : { adaptive: turnInput.adaptiveInstructions }),
           });
           const userText =
             interrupted === undefined
@@ -2743,11 +2765,22 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             const mcpServers = cursorMcpServers(mcpSession);
             const hasDeviceTools =
               mcpServers !== undefined && mcpSession?.capabilities?.has("device") === true;
+            const rosterResolved = mcpSession?.capabilities?.has("resolved-roster") === true;
+            const instructionKey = cursorInstructionKey(
+              rosterResolved,
+              turnInput.adaptiveInstructions,
+            );
             const known = yield* Ref.get(told);
             // A conversation this process has not sent to was told on its first run.
             const delivered =
               known?.agent === agent.nativeThreadId
-                ? known
+                ? {
+                    orchestration:
+                      known.orchestration &&
+                      (known.instructionKey === undefined ||
+                        known.instructionKey === instructionKey),
+                    device: known.device,
+                  }
                 : { orchestration: turnInput.runOrdinal > 1, device: false };
             const interrupted = yield* Ref.get(interruptedPrompt);
             const runCheckpointed = (runId?: string) =>
@@ -2784,7 +2817,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                       turnInput,
                       mcpServers,
                       hasDeviceTools,
-                      mcpSession?.capabilities?.has("resolved-roster") === true,
+                      rosterResolved,
                       delivered,
                       dropped?.text,
                     );
@@ -2797,10 +2830,14 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               ...(yield* resolveWorkspaceMcpServers(turnInput.runtimePolicy.cwd)),
               ...mcpServers,
               ...cursorMarketplaceMcpServers(
-                yield* readMarketplaceStdioServers({
-                  cwd: turnInput.runtimePolicy.cwd,
-                  env: adapterOptions.environment,
-                }),
+                yield* readMarketplaceStdioServers(
+                  marketplaceMcpReadInput({
+                    cwd: turnInput.runtimePolicy.cwd,
+                    env: adapterOptions.environment,
+                    threadId: turnInput.threadId,
+                    mcpSession,
+                  }),
+                ),
               ),
             };
             const sdkRun = yield* agent.session
@@ -2831,10 +2868,13 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               .pipe(Effect.mapError(classifyCursorModelRejection(turnInput.modelSelection)));
             // A resume sends no new instructions, and a native one still continues the stopped request.
             if (resume === undefined) {
+              const orchestrationDelivered =
+                !compacted && (delivered.orchestration || mcpServers !== undefined);
               yield* Ref.set(told, {
                 agent: agent.nativeThreadId,
-                orchestration: !compacted && (delivered.orchestration || mcpServers !== undefined),
+                orchestration: orchestrationDelivered,
                 device: !compacted && hasDeviceTools,
+                ...(orchestrationDelivered ? { instructionKey } : {}),
               });
             }
             if (!compacted && resume !== "native") {

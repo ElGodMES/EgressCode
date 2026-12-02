@@ -1,6 +1,7 @@
 import { AgentScope } from "@egresscode/shared/AgentScope";
 import * as KeyedLock from "@egresscode/shared/KeyedLock";
 import { effectiveAgentTeams } from "@egresscode/shared/agentTeamSend";
+import { delegatedRoleFromPrompt } from "@egresscode/shared/delegatedPrompt";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import {
   isOrchestrationV2WorkActive,
@@ -54,6 +55,7 @@ import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.
 import * as ProjectService from "../project/ProjectService.ts";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
 import * as ServerSettings from "../serverSettings.ts";
+import { readThreadMarketplaceScope } from "../mcp/marketplaceMcpScope.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as EventSink from "./EventSink.ts";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
@@ -509,8 +511,27 @@ export const layerWithOptions = (
           if (Option.isNone(serverSettings)) return false;
           return yield* Effect.gen(function* () {
             const settings = yield* serverSettings.value.getSettings;
-            const thread = yield* projectionStore.getThread(threadId);
+            const { thread, runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
+              runStatuses: ["preparing", "starting", "running", "waiting"],
+            });
             const effective = resolveProjectSettings(settings, thread.projectId).settings;
+            if (effective.adaptiveExecution?.executionMode === "native") {
+              return false;
+            }
+            const activeRun = runs.toSorted((a, b) => b.ordinal - a.ordinal)[0];
+            const opening =
+              activeRun === undefined
+                ? undefined
+                : yield* projectionStore.getRunMessage(threadId, activeRun.id);
+            const activeSlot =
+              opening?.role === "user"
+                ? opening.acceptedTeamSteer
+                  ? opening.acceptedTeamSteer.slot
+                  : opening.teamSlot
+                : undefined;
+            if (activeSlot === null) {
+              return false;
+            }
             const teams = effectiveAgentTeams({
               agentTeams: thread.agentTeams,
               agentRoles: thread.agentRoles,
@@ -519,7 +540,9 @@ export const layerWithOptions = (
               fallbackRoles: effective.agentRoles,
               fallbackAssignments: effective.agentRoleAssignments,
             });
-            return teams.some(
+            const matchingTeams =
+              activeSlot != null ? teams.filter((team) => team.id === activeSlot) : teams;
+            return matchingTeams.some(
               (team) =>
                 team.assignments.orchestrator !== undefined &&
                 Object.keys(team.assignments).length > 1,
@@ -616,10 +639,31 @@ export const layerWithOptions = (
                 if (browserToolsAvailable) capabilities.add("preview");
                 if (deviceToolsAvailable) capabilities.add("device");
                 if (rosterResolved) capabilities.add("resolved-roster");
-                const subagent = yield* projectionStore.getThread(threadId).pipe(
-                  Effect.map((thread) => thread.lineage.relationshipToParent === "subagent"),
-                  Effect.orElseSucceed(() => false),
-                );
+                const thread = yield* projectionStore
+                  .getThread(threadId)
+                  .pipe(Effect.orElseSucceed(() => undefined));
+                const subagent =
+                  thread?.lineage.relationshipToParent === "subagent" ||
+                  thread?.delegatedFrom != null;
+                const recordedScope = readThreadMarketplaceScope(threadId);
+                const delegatedRole =
+                  recordedScope?.role ??
+                  (subagent && thread?.lineage.parentThreadId != null
+                    ? yield* projectionStore
+                        .getThreadRecords(thread.lineage.parentThreadId, ["subagents"])
+                        .pipe(
+                          Effect.map((records) => {
+                            const row = records.subagents.find(
+                              (entry) => entry.childThreadId === threadId,
+                            );
+                            return row === undefined
+                              ? undefined
+                              : (row.assignedRole ?? delegatedRoleFromPrompt(row.prompt));
+                          }),
+                          Effect.orElseSucceed(() => undefined),
+                        )
+                    : undefined);
+                const allowedMarketplaceIds = recordedScope?.allowedMarketplaceIds;
                 const existing = yield* mcpSessions.read(threadId);
                 if (existing !== undefined) {
                   // Reserve before async validation so release cannot revoke between validation and reservation.
@@ -635,6 +679,14 @@ export const layerWithOptions = (
                         ),
                       ),
                     );
+                  const sameAllowedMarketplaceIds =
+                    existing.allowedMarketplaceIds === allowedMarketplaceIds ||
+                    (existing.allowedMarketplaceIds !== undefined &&
+                      allowedMarketplaceIds !== undefined &&
+                      existing.allowedMarketplaceIds.length === allowedMarketplaceIds.length &&
+                      existing.allowedMarketplaceIds.every(
+                        (id, index) => id === allowedMarketplaceIds[index],
+                      ));
                   if (
                     resolved !== undefined &&
                     resolved.thread.threadId === threadId &&
@@ -643,7 +695,10 @@ export const layerWithOptions = (
                     resolved.capabilities.has("device") === deviceToolsAvailable &&
                     resolved.capabilities.has("resolved-roster") === rosterResolved &&
                     // A credential issued while the lineage read failed is replaced once it works.
-                    (resolved.thread.subagent === true) === subagent
+                    (resolved.thread.subagent === true) === subagent &&
+                    (existing.subagent === true) === subagent &&
+                    existing.delegatedRole === delegatedRole &&
+                    sameAllowedMarketplaceIds
                   ) {
                     return { mcpCredentialId: existing.providerSessionId, issued: false };
                   }
@@ -659,6 +714,9 @@ export const layerWithOptions = (
                 });
                 yield* mcpSessions.set({
                   ...credential.config,
+                  ...(subagent ? { subagent: true } : {}),
+                  ...(delegatedRole !== undefined ? { delegatedRole } : {}),
+                  ...(allowedMarketplaceIds !== undefined ? { allowedMarketplaceIds } : {}),
                   hasPendingWake: projectionStore
                     .getThreadRecords(threadId, ["runs", "subagents"])
                     .pipe(

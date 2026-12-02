@@ -261,6 +261,7 @@ interface AdaptiveTurnHarnessOptions {
   readonly adapterRegistryLayer?: Layer.Layer<ProviderAdapterRegistry.ProviderAdapterRegistryV2>;
   readonly telemetryMonitor?: ExecutionTelemetryMonitor.ExecutionTelemetryMonitor["Service"];
   readonly hasLaunchAssignments?: boolean;
+  readonly teamSlot?: string | null;
 }
 
 function makeAdaptiveTurnHarness(options: AdaptiveTurnHarnessOptions) {
@@ -354,6 +355,7 @@ function makeAdaptiveTurnHarness(options: AdaptiveTurnHarnessOptions) {
     streaming: false,
     createdBy: "user",
     creationSource: "web",
+    ...(options.teamSlot !== undefined ? { teamSlot: options.teamSlot } : {}),
     createdAt: now,
     updatedAt: now,
   };
@@ -653,6 +655,9 @@ function makeAdaptiveTurnHarness(options: AdaptiveTurnHarnessOptions) {
               env: {},
             },
             message: runInput.message,
+            ...(runInput.adaptiveInstructions === undefined
+              ? {}
+              : { adaptiveInstructions: runInput.adaptiveInstructions }),
           } as unknown as ProviderAdapter.ProviderAdapterV2TurnInput)
           .pipe(Effect.orDie),
       forkBaseline: () => Effect.succeed(Effect.void),
@@ -690,7 +695,7 @@ function makeAdaptiveTurnHarness(options: AdaptiveTurnHarnessOptions) {
 }
 
 describe("CodexDeveloperInstructions adaptive instruction injection", () => {
-  it("omits ec_code_tools and team/scratchpad bloat in lean Mode A (native)", () => {
+  it("includes ec_code_tools when enabled and omits team delegation bloat in Mode A (native)", () => {
     const context = buildCodexAdditionalContext(
       { model: "gpt-5.4", reasoningEffort: "medium" },
       { browser: true, device: true },
@@ -701,13 +706,16 @@ describe("CodexDeveloperInstructions adaptive instruction injection", () => {
       },
     );
 
-    expect(context["ec_code_tools"]).toBeUndefined();
+    expect(context["ec_code_tools"]?.value).toContain("## Egress Code browser");
+    expect(context["ec_code_tools"]?.value).toContain("## Egress Code devices");
     const combined = Object.values(context)
       .map((entry) => entry.value)
       .join("\n");
-    expect(combined).not.toContain("ec_scratchpad");
-    expect(combined).not.toContain("ec_checklist");
+    expect(combined).toContain("ec_scratchpad");
+    expect(combined).toContain("ec_checklist");
     expect(combined).not.toContain("delegate_task");
+    expect(combined).not.toContain("orchestrator_capabilities");
+    expect(combined).not.toContain("Teammates are pre-resolved");
 
     for (const entry of Object.values(context)) {
       expect(Buffer.byteLength(entry.value, "utf8")).toBeLessThanOrEqual(
@@ -723,8 +731,9 @@ describe("CodexDeveloperInstructions adaptive instruction injection", () => {
         activatedCapabilities: [],
       },
     });
-    expect(systemPrompt ?? "").not.toContain("ec_scratchpad");
-    expect(systemPrompt ?? "").not.toContain("ec_checklist");
+    expect(systemPrompt ?? "").toContain("ec_scratchpad");
+    expect(systemPrompt ?? "").toContain("ec_checklist");
+    expect(systemPrompt ?? "").not.toContain("delegate_task");
   });
 
   it("selectively injects Mode B capabilities and enforces independent reviewer mandate", () => {
@@ -1854,6 +1863,134 @@ describe("ContextHandoffService pre-handoff recovery checkpoint preservation", (
         expect(checkpoints[0]!.text).toContain("Migrate handoff state across providers");
         expect(checkpoints[0]!.text).toContain("Preserve verified schema contract.");
         expect(result.nativeScratchpadFileExists).toBe(false);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  effectIt.effect(
+    "single-agent teamSlot:null forces native adaptiveInstructions on Turn 1 and transitions cleanly across follow-up turns",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-adaptive-slot-" });
+        const stateDir = path.join(tempDir, "state");
+        const workspaceRoot = path.join(tempDir, "workspace");
+        yield* fileSystem.makeDirectory(stateDir, { recursive: true });
+        yield* fileSystem.makeDirectory(workspaceRoot, { recursive: true });
+
+        // 1) Turn 1 with teamSlot: null forces native mode even with complex team-like prompt
+        const turn1ThreadId = ThreadId.make("thread-adaptive-slot-turn1");
+        const turn1Harness = makeAdaptiveTurnHarness({
+          stateDir,
+          workspaceRoot,
+          fileSystem,
+          path,
+          threadId: turn1ThreadId,
+          prompt:
+            "Refactor server auth and web login flow across multiple modules with security review.",
+          adaptiveExecution: { executionMode: "auto" },
+          hasLaunchAssignments: true,
+          teamSlot: null,
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ProviderTurnStart.ProviderTurnStartServiceV2;
+          yield* service.start({ threadId: turn1Harness.threadId, runId: turn1Harness.runId });
+        }).pipe(Effect.provide(turn1Harness.layer));
+
+        expect(turn1Harness.startedTurns).toHaveLength(1);
+        expect(turn1Harness.startedTurns[0]!.adaptiveInstructions).toEqual({
+          resolvedExecutionMode: "native",
+          activatedCapabilities: [],
+        });
+        expect(turn1Harness.startedTurns[0]!.message.text).not.toContain("<preinjected_team_state");
+
+        // 2) Follow-up turn switching from single-agent (native) -> team slot ("team1")
+        const switchToTeamHarness = makeAdaptiveTurnHarness({
+          stateDir,
+          workspaceRoot,
+          fileSystem,
+          path,
+          threadId: turn1ThreadId,
+          turnIndex: 2,
+          firstPrompt: "Fix typo in README",
+          prompt: "Now coordinate a multi-module refactor with security review.",
+          nativeThreadId: "native-slot-switch",
+          adaptiveExecution: { executionMode: "auto" },
+          teamSlot: "team1",
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ProviderTurnStart.ProviderTurnStartServiceV2;
+          yield* service.start({
+            threadId: switchToTeamHarness.threadId,
+            runId: switchToTeamHarness.runId,
+          });
+        }).pipe(Effect.provide(switchToTeamHarness.layer));
+
+        expect(switchToTeamHarness.startedTurns).toHaveLength(1);
+        expect(
+          switchToTeamHarness.startedTurns[0]!.adaptiveInstructions?.resolvedExecutionMode,
+        ).toBe("team");
+
+        // 3) Follow-up turn switching from team -> single-agent (teamSlot: null)
+        const switchToNativeHarness = makeAdaptiveTurnHarness({
+          stateDir,
+          workspaceRoot,
+          fileSystem,
+          path,
+          threadId: turn1ThreadId,
+          turnIndex: 3,
+          firstPrompt: "Coordinate a multi-module refactor",
+          prompt: "Just explain this helper directly.",
+          nativeThreadId: "native-slot-switch",
+          adaptiveExecution: { executionMode: "auto" },
+          teamSlot: null,
+        });
+        const persistedAfterNativeSwitch = yield* Effect.gen(function* () {
+          const service = yield* ProviderTurnStart.ProviderTurnStartServiceV2;
+          yield* service.start({
+            threadId: switchToNativeHarness.threadId,
+            runId: switchToNativeHarness.runId,
+          });
+          return yield* readTeamScratchpad(turn1ThreadId);
+        }).pipe(Effect.provide(switchToNativeHarness.layer));
+
+        expect(switchToNativeHarness.startedTurns).toHaveLength(1);
+        expect(switchToNativeHarness.startedTurns[0]!.adaptiveInstructions).toEqual({
+          resolvedExecutionMode: "native",
+          activatedCapabilities: [],
+        });
+        expect(switchToNativeHarness.startedTurns[0]!.message.text).not.toContain(
+          "<preinjected_team_state",
+        );
+        expect(persistedAfterNativeSwitch.adaptiveDecision?.resolvedMode).toBe("native");
+
+        // 4) Follow-up turn with executionMode: "native" + teamSlot: "team1" stays native
+        const forcedNativeWithSlotHarness = makeAdaptiveTurnHarness({
+          stateDir,
+          workspaceRoot,
+          fileSystem,
+          path,
+          threadId: turn1ThreadId,
+          turnIndex: 3,
+          firstPrompt: "Coordinate a multi-module refactor",
+          prompt: "Coordinate a multi-module refactor with security review.",
+          nativeThreadId: "native-slot-switch",
+          adaptiveExecution: { executionMode: "native" },
+          teamSlot: "team1",
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ProviderTurnStart.ProviderTurnStartServiceV2;
+          yield* service.start({
+            threadId: forcedNativeWithSlotHarness.threadId,
+            runId: forcedNativeWithSlotHarness.runId,
+          });
+        }).pipe(Effect.provide(forcedNativeWithSlotHarness.layer));
+
+        expect(forcedNativeWithSlotHarness.startedTurns).toHaveLength(1);
+        expect(forcedNativeWithSlotHarness.startedTurns[0]!.adaptiveInstructions).toEqual({
+          resolvedExecutionMode: "native",
+          activatedCapabilities: [],
+        });
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

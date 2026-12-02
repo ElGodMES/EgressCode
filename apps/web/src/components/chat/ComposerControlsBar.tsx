@@ -97,6 +97,7 @@ export function ComposerControlsBar(props: {
   teamModeControl: ReactNode;
   teamTriggerLabel: string | undefined;
   teamTriggerTooltip: string | undefined;
+  teamTriggerTooltipContent?: ReactNode;
   teamRosterModels: ReadonlyArray<ModelSelection> | undefined;
 }) {
   const {
@@ -147,6 +148,7 @@ export function ComposerControlsBar(props: {
     teamSendHeader,
     teamTriggerLabel,
     teamTriggerTooltip,
+    teamTriggerTooltipContent,
     teamRosterModels,
   } = props;
   const accessMatchesDefault = compatibleRuntimeMode === defaultRuntimeMode;
@@ -321,6 +323,9 @@ export function ComposerControlsBar(props: {
       {...(teamSendHeader ? { teamSendHeader } : {})}
       {...(teamTriggerLabel ? { triggerLabel: teamTriggerLabel } : {})}
       {...(teamTriggerTooltip ? { triggerTooltip: teamTriggerTooltip } : {})}
+      {...(teamTriggerTooltipContent !== undefined
+        ? { triggerTooltipContent: teamTriggerTooltipContent }
+        : {})}
       {...(teamRosterModels ? { rosterModels: teamRosterModels } : {})}
       {...(triggerAriaLabel !== undefined ? { triggerAriaLabel } : {})}
     />

@@ -528,16 +528,28 @@ describe("SPECIALIST_AGENT_ROLES, ServerSettings, and UsageProviderKind", () => 
       prompt:
         "Team Performance Specialist. Analyze hot paths, algorithmic complexity, memory churn, token overhead, and unnecessary I/O or renders. Propose or implement measured optimizations with before/after evidence and scoped eccode.ec_verify checks.",
     };
+    const previousInspector = {
+      id: "performance-specialist",
+      label: "Performance Inspector",
+      prompt:
+        "Team Performance Inspector (read-only). Profile hot paths, renders, queries, and bundles. Report measured bottlenecks, reproduction steps, and recommended fixes. Never edit source files.",
+    };
     const saved = { ...legacy, routineModelSelection: null };
+    const savedPreviousInspector = { ...previousInspector, routineModelSelection: null };
     const custom = { ...legacy, label: "Custom Profiler", prompt: "Profile only the renderer." };
     const preset = SPECIALIST_AGENT_ROLES.find((role) => role.id === legacy.id);
 
     expect(preset).toMatchObject({
       id: legacy.id,
       label: "Performance Inspector",
-      prompt: expect.stringMatching(/read-only.*Profile.*Never edit source files\./),
+      prompt: expect.stringMatching(
+        /read-only inspector role.*reported hot path.*Label unmeasured findings as hypotheses\..*Leave source files and build state untouched\./s,
+      ),
     });
     expect(decodeServerSettings({ agentRoles: [saved] }).agentRoles).toEqual([
+      { ...preset, routineModelSelection: null },
+    ]);
+    expect(decodeServerSettings({ agentRoles: [savedPreviousInspector] }).agentRoles).toEqual([
       { ...preset, routineModelSelection: null },
     ]);
     expect(decodeServerSettings({ agentRoles: [custom] }).agentRoles).toEqual([custom]);

@@ -1105,10 +1105,14 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
         }
         if (!connection.external) {
           const marketplaceServers = openCodeMarketplaceMcpServers(
-            yield* readMarketplaceServers({
-              cwd,
-              env: options.environment,
-            }),
+            yield* readMarketplaceServers(
+              MarketplaceMcp.marketplaceMcpReadInput({
+                cwd,
+                env: options.environment,
+                threadId: input.threadId,
+                mcpSession,
+              }),
+            ),
           );
           for (const server of marketplaceServers) {
             yield* OpenCodeRuntime.runOpenCodeSdk("mcp.add", () =>

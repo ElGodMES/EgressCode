@@ -88,6 +88,7 @@ import { WorkflowAgentTranscriptReadObserver } from "../workflowAgentTranscript.
 import * as ServerConfig from "../../config.ts";
 import * as McpProviderSession from "@egresscode/provider-core/server/mcpSession";
 import { EC_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH } from "@egresscode/provider-core/server/orchestrationInstructions";
+import * as MarketplaceMcp from "@egresscode/provider-core/server/MarketplaceMcp";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
 import { PreviewControlsToolkit } from "../../mcp/toolkits/previewControls/tools.ts";
 import { HtmlToolkit } from "../../mcp/toolkits/html/tools.ts";
@@ -25405,4 +25406,212 @@ describe("ClaudeAdapterV2 query message stream", () => {
       assert.isTrue(closed);
     }),
   );
+});
+
+describe("ClaudeAdapterV2 adaptive instructions and marketplace MCP scoping", () => {
+  it("strips team delegation prose in makeClaudeQueryOptions native mode while preserving Claude hooks and non-adaptive parity", () => {
+    const baseInput = {
+      modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+      nativeThreadId: "native-claude-adaptive",
+      resume: false,
+      cwd: "/workspace",
+      mcpServers: {
+        eccode: {
+          type: "http" as const,
+          url: "http://127.0.0.1:43123/mcp",
+          headers: { Authorization: "Bearer token" },
+        },
+      },
+      deviceToolsAvailable: true,
+      rosterResolved: false,
+    };
+    const defaultOptions = ClaudeAdapterV2.makeClaudeQueryOptions(baseInput);
+    const nativeOptions = ClaudeAdapterV2.makeClaudeQueryOptions({
+      ...baseInput,
+      adaptiveInstructions: { resolvedExecutionMode: "native" },
+    });
+    const defaultAppend =
+      typeof defaultOptions.systemPrompt === "object" && "append" in defaultOptions.systemPrompt
+        ? (defaultOptions.systemPrompt.append ?? "")
+        : "";
+    const nativeAppend =
+      typeof nativeOptions.systemPrompt === "object" && "append" in nativeOptions.systemPrompt
+        ? (nativeOptions.systemPrompt.append ?? "")
+        : "";
+
+    assert.include(defaultAppend, "delegate_task");
+    assert.notInclude(nativeAppend, "delegate_task");
+    assert.notInclude(nativeAppend, "orchestrator_capabilities");
+    assert.include(nativeAppend, "ec_checklist");
+    assert.include(nativeAppend, "ec_scratchpad");
+    assert.include(nativeAppend, "ec_background_wait");
+    assert.include(nativeAppend, EC_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH);
+  });
+
+  it("invalidates claudeEffectiveQueryPolicyKey when adaptiveInstructions flips execution mode", () => {
+    const queryPolicy = ClaudeAdapterV2.claudeRuntimeQueryPolicyForRuntimePolicy(
+      ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        cwd: "/workspace",
+      }),
+    );
+    const overrides = { allowedTools: ["Read"] };
+    const baseline = ClaudeAdapterV2.claudeEffectiveQueryPolicyKey(queryPolicy, overrides);
+    const omitted = ClaudeAdapterV2.claudeEffectiveQueryPolicyKey(
+      queryPolicy,
+      overrides,
+      undefined,
+    );
+    const nativeKey = ClaudeAdapterV2.claudeEffectiveQueryPolicyKey(queryPolicy, overrides, {
+      resolvedExecutionMode: "native",
+    });
+    const teamKey = ClaudeAdapterV2.claudeEffectiveQueryPolicyKey(queryPolicy, overrides, {
+      resolvedExecutionMode: "team",
+    });
+    assert.equal(omitted, baseline);
+    assert.notEqual(nativeKey, baseline);
+    assert.notEqual(nativeKey, teamKey);
+  });
+
+  it.effect("forwards scoped MCP session metadata into MarketplaceMcp.servers", () => {
+    const seenMarketplaceInputs: Array<MarketplaceMcp.MarketplaceMcpReadInput> = [];
+    return Effect.gen(function* () {
+      const seenOptions: Array<ClaudeAdapterV2.ClaudeAgentSdkQueryOptions> = [];
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const attachmentsDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "ec-claude-v2-mkt-scope-",
+      });
+      const threadId = ThreadId.make("thread-claude-marketplace-scope");
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      yield* mcpSessions.set({
+        environmentId: EnvironmentId.make("env-claude-mkt-scope"),
+        threadId,
+        providerSessionId: "session-claude-mkt-scope",
+        providerInstanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+        endpoint: "http://127.0.0.1:43123/mcp",
+        authorizationHeader: "Bearer claude-scope-token",
+        browserToolsAvailable: true,
+        subagent: true,
+        delegatedRole: "coder",
+        allowedMarketplaceIds: ["filesystem", "ponytail"],
+      });
+
+      const sdkMessages = yield* Queue.unbounded<SDKMessage>();
+      const queryRunner: ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerShape = {
+        allocateSessionId: Effect.succeed("native-claude-mkt-scope"),
+        assertComplete: Effect.void,
+        forkSession: () => Effect.die("unused forkSession"),
+        subagentLaunchToolUseId: () => Effect.succeed(null),
+        subagentModel: () => Effect.succeed(null),
+        open: ({ options }) =>
+          Effect.sync(() => {
+            seenOptions.push(options);
+            return {
+              messages: Stream.fromQueue(sdkMessages),
+              offer: () => Effect.void,
+              interrupt: Effect.void,
+              setPermissionMode: () => Effect.void,
+              setModel: () => Effect.void,
+              applyFlagSettings: () => Effect.void,
+              renameSession: () => Effect.void,
+              backgroundTasks: () => Effect.succeed(false),
+              mcpServerStatus: Effect.succeed([]),
+              readMcpResource: () => Effect.die("unexpected MCP resource read"),
+              callMcpTool: () => Effect.die("unexpected MCP tool call"),
+              listPermissionRules: Effect.succeed([]),
+              stopTask: () => Effect.void,
+              close: Effect.void,
+            };
+          }),
+      };
+      const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+        settings: DEFAULT_CLAUDE_SETTINGS,
+        environment: {},
+        attachmentsDir,
+        queryRunner,
+        fileSystem,
+        path: yield* Path.Path,
+        random: yield* SecureRandom.SecureRandom,
+        idAllocator,
+      });
+      const session = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("session-claude-mkt-scope"),
+        modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+      });
+      const providerThread = yield* session.ensureThread({
+        threadId,
+        modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+      });
+      yield* session.startTurn({
+        ...makeClaudeTestTurnInput({
+          threadId,
+          providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("attempt-claude-mkt-scope"),
+          text: "Scoped turn",
+          attachments: [],
+        }),
+        adaptiveInstructions: { resolvedExecutionMode: "native" },
+      });
+      yield* Queue.offer(sdkMessages, {
+        type: "result",
+        subtype: "success",
+        uuid: "claude-mkt-scope-result",
+        session_id: "native-claude-mkt-scope",
+        duration_ms: 1,
+        duration_api_ms: 1,
+        is_error: false,
+        num_turns: 1,
+        result: "Done.",
+        total_cost_usd: 0,
+        usage: {
+          input_tokens: 1,
+          output_tokens: 1,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: 0,
+        },
+        modelUsage: {},
+        permission_denials: [],
+      } as unknown as SDKResultMessage);
+      yield* session.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runDrain,
+      );
+
+      assert.lengthOf(seenMarketplaceInputs, 1);
+      assert.equal(seenMarketplaceInputs[0]?.threadId, threadId);
+      assert.isTrue(seenMarketplaceInputs[0]?.subagent);
+      assert.equal(seenMarketplaceInputs[0]?.role, "coder");
+      assert.deepEqual(seenMarketplaceInputs[0]?.allowedMarketplaceIds, ["filesystem", "ponytail"]);
+
+      const promptAppend =
+        typeof seenOptions[0]?.systemPrompt === "object" && "append" in seenOptions[0].systemPrompt
+          ? (seenOptions[0].systemPrompt.append ?? "")
+          : "";
+      assert.notInclude(promptAppend, "delegate_task");
+      assert.include(promptAppend, "ec_checklist");
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.succeed(MarketplaceMcp.MarketplaceMcp, {
+            servers: (input) => {
+              seenMarketplaceInputs.push(input);
+              return Effect.succeed([]);
+            },
+          }),
+        ),
+      ),
+    );
+  });
 });

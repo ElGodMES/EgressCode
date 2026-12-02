@@ -66,6 +66,7 @@ import * as Scope from "effect/Scope";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 
 import packageJson from "../../../package.json" with { type: "json" };
+import * as MarketplaceMcp from "@egresscode/provider-core/server/MarketplaceMcp";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@egresscode/provider-core/server/ProviderEventLoggers";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
@@ -12503,5 +12504,141 @@ describe("CodexAdapterV2 app-server process", () => {
         assert.isFalse(rescued, "the app-server was stopped by its own kill deadline");
         assert.isFalse(yield* child.isRunning.pipe(Effect.orElseSucceed(() => true)));
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("CodexAdapterV2 adaptive instructions and marketplace MCP scoping", () => {
+  it.effect(
+    "strips team delegation prose in buildCodexTurnStartParams native mode while keeping non-adaptive output byte-identical",
+    () =>
+      Effect.gen(function* () {
+        const baseInput = {
+          nativeThreadId: "native-codex-adaptive",
+          codexInput: [{ type: "text" as const, text: "Check bug" }],
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          hasEcMcp: true,
+          browserToolsAvailable: true,
+          deviceToolsAvailable: true,
+          rosterResolved: false,
+        };
+        const baseline = yield* CodexAdapterV2.buildCodexTurnStartParams(baseInput);
+        const nativeParams = yield* CodexAdapterV2.buildCodexTurnStartParams({
+          ...baseInput,
+          adaptiveInstructions: { resolvedExecutionMode: "native" },
+        });
+
+        const defaultText = Object.values(baseline.additionalContext ?? {})
+          .map((entry) => entry.value)
+          .join("\n");
+        const nativeText = Object.values(nativeParams.additionalContext ?? {})
+          .map((entry) => entry.value)
+          .join("\n");
+        assert.include(defaultText, "delegate_task");
+        assert.notInclude(nativeText, "delegate_task");
+        assert.notInclude(nativeText, "orchestrator_capabilities");
+        assert.include(nativeText, "ec_checklist");
+        assert.include(nativeText, "ec_scratchpad");
+        assert.isDefined(nativeParams.additionalContext?.ec_code_tools);
+      }),
+  );
+
+  it.effect(
+    "forwards scoped MCP session metadata into MarketplaceMcp.servers on ensureThread",
+    () => {
+      const seenMarketplaceInputs: Array<MarketplaceMcp.MarketplaceMcpReadInput> = [];
+      return Effect.gen(function* () {
+        const threadId = ThreadId.make("thread-codex-marketplace-scope");
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        yield* mcpSessions.set({
+          environmentId: EnvironmentId.make("env-codex-mkt-scope"),
+          threadId,
+          providerSessionId: "session-codex-mkt-scope",
+          providerInstanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer codex-scope-token",
+          browserToolsAvailable: true,
+          subagent: true,
+          delegatedRole: "coder",
+          allowedMarketplaceIds: ["filesystem", "ponytail"],
+        });
+
+        const driver = yield* CodexReplay.makeReplayDriver(
+          withConfigReads(
+            makeCodexReplayTranscript({
+              scenario: "codex-marketplace-scope",
+              entries: codexReplayPreamble({
+                nativeThreadId: "native-codex-mkt-scope",
+                nativeTurnId: "unused",
+                prompt: "unused",
+              }).slice(0, 5),
+            }),
+          ),
+        );
+        const adapter = yield* CodexAdapterV2.makeCodexAdapterV2({
+          instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+          settings: DEFAULT_CODEX_SETTINGS,
+          environment: {},
+          clientFactory: {
+            open: (openInput) =>
+              Layer.build(CodexReplay.layerReplayWithDriver(driver)).pipe(
+                Effect.flatMap((context) =>
+                  Effect.service(CodexClient.CodexAppServerClient).pipe(Effect.provide(context)),
+                ),
+                Effect.mapError(
+                  (cause) =>
+                    new ProviderAdapter.ProviderAdapterOpenSessionError({
+                      driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+                      providerSessionId: openInput.providerSessionId,
+                      cause,
+                    }),
+                ),
+              ),
+          },
+          digest: yield* Digest.Digest,
+          fileSystem: yield* FileSystem.FileSystem,
+          idAllocator: yield* IdAllocator.IdAllocatorV2,
+          serverConfig: yield* ProviderReplayHarness.makeReplayServerConfig(
+            "codex-marketplace-scope",
+          ).pipe(Effect.orDie),
+        });
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("session-codex-mkt-scope"),
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        });
+        yield* runtime.ensureThread({
+          threadId,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        });
+
+        assert.lengthOf(seenMarketplaceInputs, 1);
+        assert.equal(seenMarketplaceInputs[0]?.threadId, threadId);
+        assert.isTrue(seenMarketplaceInputs[0]?.subagent);
+        assert.equal(seenMarketplaceInputs[0]?.role, "coder");
+        assert.deepEqual(seenMarketplaceInputs[0]?.allowedMarketplaceIds, [
+          "filesystem",
+          "ponytail",
+        ]);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.succeed(MarketplaceMcp.MarketplaceMcp, {
+              servers: (input) => {
+                seenMarketplaceInputs.push(input);
+                return Effect.succeed([]);
+              },
+            }),
+          ),
+        ),
+      );
+    },
   );
 });

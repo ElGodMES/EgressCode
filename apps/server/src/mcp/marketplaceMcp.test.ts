@@ -1,5 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { SecretProviderId, type ServerSettings } from "@egresscode/contracts";
+import { SecretProviderId, ThreadId, type ServerSettings } from "@egresscode/contracts";
 import * as MarketplaceMcp from "@egresscode/provider-core/server/MarketplaceMcp";
 import * as SecretResolver from "@egresscode/secret-provider-core/server/SecretResolver";
 import * as HostProcess from "@egresscode/shared/HostProcess";
@@ -13,6 +13,10 @@ import * as Path from "effect/Path";
 
 import * as ServerSettingsModule from "../serverSettings.ts";
 import * as ServerMarketplaceMcp from "./marketplaceMcp.ts";
+import {
+  clearThreadMarketplaceScope,
+  recordThreadMarketplaceScope,
+} from "./marketplaceMcpScope.ts";
 
 function makeSecretResolver(values: Readonly<Record<string, string>>) {
   return Layer.succeed(SecretResolver.SecretResolver, {
@@ -549,5 +553,174 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
           Effect.provideService(CommandResolutionCache, new Map()),
         );
       }),
+  );
+
+  it.effect(
+    "scopes marketplace servers by role, subagent, allowedMarketplaceIds, and recorded thread scope without reading postgres secrets when excluded",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const binDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "ec-mcp-scope-bin-",
+        });
+        yield* fileSystem.writeFileString(path.join(binDir, "npx"), "#!/bin/sh\n");
+        yield* fileSystem.chmod(path.join(binDir, "npx"), 0o755).pipe(Effect.ignore);
+        yield* fileSystem.writeFileString(path.join(binDir, "npx.cmd"), "@echo off\r\n");
+
+        const allEnabled = [
+          "filesystem",
+          "memory",
+          "postgres",
+          "ponytail",
+          "superpowers",
+          "playwright",
+          "deepwiki",
+        ] as const;
+        const postgresRef = {
+          kind: "secret-ref" as const,
+          provider: SecretProviderId.make("op-1"),
+          reference: "op://vault/postgres/dsn",
+        };
+        let secretReadCount = 0;
+        const countingResolver = Layer.succeed(SecretResolver.SecretResolver, {
+          label: (provider) => Effect.succeed(provider),
+          read: (references) => {
+            secretReadCount += 1;
+            return Effect.succeed(
+              references.map((reference) =>
+                reference.reference === postgresRef.reference
+                  ? "postgres://ro:pw@localhost/app"
+                  : undefined,
+              ),
+            );
+          },
+          invalidate: () => Effect.void,
+        });
+
+        const baseLayer = Layer.mergeAll(
+          ServerSettingsModule.layerTest({
+            enabledMcpMarketplaceIds: [...allEnabled],
+            mcpMarketplaceCredentials: {
+              postgresDatabaseUrl: postgresRef,
+            },
+          }),
+          Layer.succeed(FileSystem.FileSystem, fileSystem),
+          Layer.succeed(Path.Path, path),
+          countingResolver,
+        );
+        const serviceLayer = ServerMarketplaceMcp.layer.pipe(Layer.provide(baseLayer));
+        const env: NodeJS.ProcessEnv = { PATH: binDir, Path: binDir };
+        const hostPlatform: NodeJS.Platform = "linux";
+        const threadId = ThreadId.make("thread:scope-recorded");
+
+        yield* Effect.gen(function* () {
+          const marketplace = yield* MarketplaceMcp.MarketplaceMcp;
+
+          for (const role of ["coder", "debugger", "reviewer"] as const) {
+            const servers = yield* marketplace.servers({
+              cwd: "/repo",
+              env,
+              subagent: true,
+              role,
+            });
+            assert.deepEqual(
+              servers.map((server) => server.id),
+              ["filesystem", "ponytail", "superpowers"],
+            );
+          }
+          assert.equal(secretReadCount, 0);
+
+          recordThreadMarketplaceScope(threadId, { subagent: true, role: "coder" });
+          yield* Effect.gen(function* () {
+            const recordedServers = yield* marketplace.servers({
+              cwd: "/repo",
+              env,
+              threadId,
+            });
+            assert.deepEqual(
+              recordedServers.map((server) => server.id),
+              ["filesystem", "ponytail", "superpowers"],
+            );
+            assert.equal(secretReadCount, 0);
+          }).pipe(Effect.ensuring(Effect.sync(() => clearThreadMarketplaceScope(threadId))));
+
+          const emptyAllowedServers = yield* marketplace.servers({
+            cwd: "/repo",
+            env,
+            subagent: true,
+            role: "coder",
+            allowedMarketplaceIds: [],
+          });
+          assert.deepEqual(emptyAllowedServers, []);
+          assert.equal(secretReadCount, 0);
+
+          const explicitServers = yield* marketplace.servers({
+            cwd: "/repo",
+            env,
+            subagent: true,
+            role: "coder",
+            allowedMarketplaceIds: ["filesystem", "postgres"],
+          });
+          assert.deepEqual(
+            explicitServers.map((server) => server.id),
+            ["filesystem", "postgres"],
+          );
+          assert.equal(secretReadCount, 1);
+
+          const rootServers = yield* marketplace.servers({
+            cwd: "/repo",
+            env,
+            subagent: false,
+          });
+          assert.deepEqual(
+            rootServers.map((server) => server.id),
+            [...allEnabled],
+          );
+        }).pipe(
+          Effect.provide(serviceLayer),
+          Effect.provideService(HostProcess.Platform, hostPlatform),
+          Effect.provideService(HostProcess.Environment, env),
+          Effect.provideService(HostProcess.ExecutablePath, path.join(binDir, "node")),
+          Effect.provideService(CommandResolutionCache, new Map()),
+        );
+      }),
+  );
+
+  it.effect(
+    "does not enable servers via allowedMarketplaceIds when omitted from enabledMcpMarketplaceIds",
+    () =>
+      withHarness(
+        {
+          platform: "linux",
+          binFiles: ["npx"],
+          settings: {
+            enabledMcpMarketplaceIds: ["filesystem", "ponytail", "superpowers"],
+            mcpMarketplaceCredentials: {
+              postgresDatabaseUrl: {
+                provider: SecretProviderId.make("op-1"),
+                reference: "op://vault/postgres/dsn",
+              },
+            },
+          },
+          secretValues: {
+            "op://vault/postgres/dsn": "postgres://ro:pw@localhost/app",
+          },
+        },
+        ({ env, marketplace }) =>
+          Effect.gen(function* () {
+            const servers = yield* marketplace.servers({
+              cwd: "/repo",
+              env,
+              subagent: true,
+              role: "coder",
+              allowedMarketplaceIds: ["filesystem", "postgres"],
+            });
+            assert.deepEqual(
+              servers.map((server) => server.id),
+              ["filesystem"],
+            );
+          }),
+      ),
   );
 });

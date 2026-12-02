@@ -130,7 +130,11 @@ import { codexAppServerArgs, resolveCodexLaunchArgs } from "../../provider/codex
 import { mergeProviderInstanceEnvironment } from "@egresscode/provider-core/server/instanceEnvironment";
 import * as McpProviderSession from "@egresscode/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
-import { readMarketplaceStdioServers } from "@egresscode/provider-core/server/MarketplaceMcp";
+import {
+  marketplaceMcpReadInput,
+  readMarketplaceStdioServers,
+} from "@egresscode/provider-core/server/MarketplaceMcp";
+import type { AdaptiveInstructionOptions } from "@egresscode/provider-core/server/orchestrationInstructions";
 import {
   codexMarketplaceConfig,
   type MarketplaceStdioServer,
@@ -822,6 +826,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     readonly browserToolsAvailable?: boolean;
     readonly deviceToolsAvailable?: boolean;
     readonly rosterResolved?: boolean;
+    readonly adaptiveInstructions?: AdaptiveInstructionOptions;
     /** ChatGPT token sharing does not accept service tiers. */
     readonly omitServiceTier?: boolean;
     readonly appContext?: ProviderAdapter.ProviderAdapterV2TurnInput["appContext"];
@@ -885,6 +890,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
               device: input.deviceToolsAvailable ?? false,
             },
             input.rosterResolved === true,
+            input.adaptiveInstructions,
           )
         : undefined;
     const additionalContext =
@@ -1981,10 +1987,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
   const codexRuntimeParams = (
     input: Omit<Parameters<typeof codexThreadRuntimeParams>[0], "marketplaceServers">,
   ) =>
-    readMarketplaceStdioServers({
-      cwd: input.runtimePolicy?.cwd ?? null,
-      env: adapterOptions.environment,
-    }).pipe(
+    readMarketplaceStdioServers(
+      marketplaceMcpReadInput({
+        cwd: input.runtimePolicy?.cwd ?? null,
+        env: adapterOptions.environment,
+        threadId: input.threadId,
+        mcpSession: input.mcpSession,
+      }),
+    ).pipe(
       Effect.map((marketplaceServers) =>
         codexThreadRuntimeParams({ ...input, marketplaceServers }),
       ),
@@ -7680,6 +7690,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               browserToolsAvailable: mcpSession?.browserToolsAvailable ?? true,
               deviceToolsAvailable: mcpSession?.capabilities?.has("device") ?? false,
               rosterResolved: mcpSession?.capabilities?.has("resolved-roster") === true,
+              ...(turnInput.adaptiveInstructions === undefined
+                ? {}
+                : { adaptiveInstructions: turnInput.adaptiveInstructions }),
               omitServiceTier: adapterOptions.resolveRuntime !== undefined,
               ...(turnInput.appContext === undefined ? {} : { appContext: turnInput.appContext }),
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),

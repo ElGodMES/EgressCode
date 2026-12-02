@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off
+import * as NodeModule from "node:module";
 import * as NodeStream from "node:stream";
 
 import { describe, expect, it } from "@effect/vitest";
@@ -87,7 +88,10 @@ describe("AcpMcpStdioBridge", () => {
       content: [{ type: "text", text: JSON.stringify(structuredContent) }, explanation, image],
       isError: true,
     };
-    using fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+    const undici = NodeModule.createRequire(import.meta.url)("undici") as {
+      fetch: typeof globalThis.fetch;
+    };
+    using fetch = vi.spyOn(undici, "fetch").mockImplementation(async (_url, init) => {
       if (init?.method === "DELETE") return new Response(null, { status: 204 });
       const message = JSON.parse(String(init?.body)) as { id?: string; method: string };
       if (message.method === "notifications/initialized") {
@@ -472,57 +476,70 @@ describe("AcpMcpStdioBridge", () => {
     }),
   );
 
-  it.effect("uses a 15-minute headersTimeout dispatcher when fetchImplementation is omitted", () =>
-    Effect.gen(function* () {
-      expect(MCP_BRIDGE_HEADERS_TIMEOUT_MS).toBe(15 * 60 * 1_000);
-      const seenDispatchers: Array<unknown> = [];
-      using _fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
-        seenDispatchers.push((init as { readonly dispatcher?: unknown } | undefined)?.dispatcher);
-        if (init?.method === "DELETE") return new Response(null, { status: 204 });
-        const message = JSON.parse(String(init?.body ?? "{}")) as { id?: unknown; method?: string };
-        if (message.method === "notifications/initialized") {
-          return new Response(null, { status: 202 });
+  it.effect(
+    "uses undici.fetch with a 15-minute headersTimeout dispatcher when fetchImplementation is omitted",
+    () =>
+      Effect.gen(function* () {
+        expect(MCP_BRIDGE_HEADERS_TIMEOUT_MS).toBe(15 * 60 * 1_000);
+        const undici = NodeModule.createRequire(import.meta.url)("undici") as {
+          fetch: typeof globalThis.fetch;
+        };
+        const seenDispatchers: Array<unknown> = [];
+        using globalFetchSpy = vi.spyOn(globalThis, "fetch");
+        using _fetchSpy = vi.spyOn(undici, "fetch").mockImplementation(async (_url, init) => {
+          seenDispatchers.push((init as { readonly dispatcher?: unknown } | undefined)?.dispatcher);
+          if (init?.method === "DELETE") return new Response(null, { status: 204 });
+          const message = JSON.parse(String(init?.body ?? "{}")) as {
+            id?: unknown;
+            method?: string;
+          };
+          if (message.method === "notifications/initialized") {
+            return new Response(null, { status: 202 });
+          }
+          return Response.json(
+            {
+              jsonrpc: "2.0",
+              id: message.id,
+              result: message.method === "initialize" ? { protocolVersion: "2025-06-18" } : {},
+            },
+            { headers: { "mcp-session-id": "session-timeout" } },
+          );
+        });
+
+        const managed = createLongTimeoutMcpFetch();
+        try {
+          yield* Effect.promise(() => managed.fetchImplementation("http://127.0.0.1:1/mcp"));
+        } finally {
+          yield* Effect.promise(() => managed.close());
         }
-        return Response.json(
-          {
-            jsonrpc: "2.0",
-            id: message.id,
-            result: message.method === "initialize" ? { protocolVersion: "2025-06-18" } : {},
-          },
-          { headers: { "mcp-session-id": "session-timeout" } },
+
+        yield* mcpToolSession({
+          endpoint: "http://127.0.0.1:1/mcp",
+          authorization: "Bearer bridge-test",
+          clientName: "eccode-acp-cli",
+        }).pipe(
+          Effect.flatMap((session) => session.call("ec_ws_map", {})),
+          Effect.scoped,
         );
-      });
 
-      const managed = createLongTimeoutMcpFetch();
-      try {
-        yield* Effect.promise(() => managed.fetchImplementation("http://127.0.0.1:1/mcp"));
-      } finally {
-        yield* Effect.promise(() => managed.close());
-      }
-
-      yield* mcpToolSession({
-        endpoint: "http://127.0.0.1:1/mcp",
-        authorization: "Bearer bridge-test",
-        clientName: "eccode-acp-cli",
-      }).pipe(
-        Effect.flatMap((session) => session.call("ec_ws_map", {})),
-        Effect.scoped,
-      );
-
-      expect(seenDispatchers.length).toBeGreaterThanOrEqual(4);
-      for (const dispatcher of seenDispatchers) {
-        expect(dispatcher).toBeDefined();
-      }
-    }),
+        expect(globalFetchSpy).not.toHaveBeenCalled();
+        expect(seenDispatchers.length).toBeGreaterThanOrEqual(4);
+        for (const dispatcher of seenDispatchers) {
+          expect(dispatcher).toBeDefined();
+        }
+      }),
   );
 
   it.effect(
     "allocates undici dispatchers lazily per execution in mcpToolSession and runAcpMcpStdioBridge",
     () =>
       Effect.gen(function* () {
+        const undici = NodeModule.createRequire(import.meta.url)("undici") as {
+          fetch: typeof globalThis.fetch;
+        };
         const seenDispatchers: Array<{ readonly closed?: boolean } | undefined> = [];
         const observedClosedDuringFetch: Array<boolean | undefined> = [];
-        using _fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+        using _fetchSpy = vi.spyOn(undici, "fetch").mockImplementation(async (_url, init) => {
           const dispatcher = (
             init as { readonly dispatcher?: { readonly closed?: boolean } } | undefined
           )?.dispatcher;

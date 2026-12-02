@@ -10,6 +10,10 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as FileSystem from "effect/FileSystem";
 import * as ServerConfig from "../config.ts";
 import { createPendingAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
+import {
+  clearThreadMarketplaceScope,
+  readThreadMarketplaceScope,
+} from "../mcp/marketplaceMcpScope.ts";
 import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
 import { assert, it, vi } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -621,6 +625,53 @@ it.effect("leaves a task delegated from a linked environment out of the top-leve
     assert.include(
       all.map((thread) => thread.id),
       delegated.threadId,
+    );
+  }).pipe(Effect.provide(harness.layer));
+});
+
+it.effect("records marketplaceScope and delegatedFrom scope on thread launch", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const explicitThread = yield* launches.launch({
+      ...launchInput({ command: "command:mkt-explicit", thread: "thread:mkt-explicit" }),
+      marketplaceScope: {
+        subagent: true,
+        role: "coder",
+        allowedMarketplaceIds: ["filesystem", "postgres"],
+      },
+    });
+    const delegatedThread = yield* launches.launch({
+      ...launchInput({ command: "command:mkt-delegated", thread: "thread:mkt-delegated" }),
+      createdBy: "agent",
+      creationSource: "mcp",
+      initialMessage: {
+        text: "Act as the reviewer sub-agent for this task.\nCheck the diff.",
+        attachments: [],
+      },
+      delegatedFrom: {
+        environmentId: EnvironmentId.make("environment:linked"),
+        threadId: ThreadId.make("thread:remote-parent-mkt"),
+        title: "Remote parent",
+      },
+    });
+    yield* Effect.sync(() => {
+      assert.deepEqual(readThreadMarketplaceScope(explicitThread.threadId), {
+        subagent: true,
+        role: "coder",
+        allowedMarketplaceIds: ["filesystem", "postgres"],
+      });
+      assert.deepEqual(readThreadMarketplaceScope(delegatedThread.threadId), {
+        subagent: true,
+        role: "reviewer",
+      });
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          clearThreadMarketplaceScope(explicitThread.threadId);
+          clearThreadMarketplaceScope(delegatedThread.threadId);
+        }),
+      ),
     );
   }).pipe(Effect.provide(harness.layer));
 });

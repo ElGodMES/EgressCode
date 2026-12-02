@@ -9,6 +9,7 @@ import type { OpencodeClient, ToolPart } from "@opencode-ai/sdk/v2";
 import { toolOutputImages } from "@egresscode/shared/toolOutput";
 import {
   CheckpointId,
+  EnvironmentId,
   NodeId,
   ProjectId,
   ProviderInstanceId,
@@ -5466,6 +5467,7 @@ it.effect(
         {
           cwd: "/workspace/opencode",
           env: { GITHUB_PERSONAL_ACCESS_TOKEN: "ghp_opencode_env" },
+          threadId: ThreadId.make("thread-opencode-mcp-managed"),
         },
       ]);
       assert.deepEqual(managed.added, [
@@ -5581,6 +5583,98 @@ it.effect(
       assert.equal(session.providerSession.status, "ready");
       assert.deepEqual(attempted, ["filesystem", "postgres"]);
       assert.deepEqual(succeeded, ["postgres"]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer)),
+    ),
+);
+
+it.effect(
+  "passes mcpSession subagent, delegatedRole, allowedMarketplaceIds, and capability flags to MarketplaceMcp.servers",
+  () =>
+    Effect.gen(function* () {
+      const seenMarketplaceInputs: MarketplaceMcp.MarketplaceMcpReadInput[] = [];
+      const nativeEvents = asyncEventStream();
+      const instanceId = ProviderInstanceId.make("opencode-mcp-scoped");
+      const threadId = ThreadId.make("thread-opencode-mcp-scoped");
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      yield* mcpSessions.set({
+        environmentId: EnvironmentId.make("environment:test"),
+        threadId,
+        providerSessionId: "session-opencode-mcp-scoped",
+        providerInstanceId: instanceId,
+        endpoint: "http://127.0.0.1:0/mcp",
+        authorizationHeader: "Bearer test",
+        browserToolsAvailable: false,
+        capabilities: new Set(["device"]),
+        subagent: true,
+        delegatedRole: "coder",
+        allowedMarketplaceIds: ["filesystem", "postgres"],
+      });
+
+      const adapter = yield* makeOpenCodeAdapterV2({
+        instanceId,
+        settings: OPEN_CODE_TEST_SETTINGS,
+        environment: { GITHUB_PERSONAL_ACCESS_TOKEN: "ghp_opencode_env" },
+      }).pipe(
+        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, {
+          connectToOpenCodeServer: () =>
+            Effect.succeed({
+              url: "http://test.invalid",
+              external: false,
+              exitCode: Effect.never,
+            }),
+          createOpenCodeSdkClient: () => ({
+            event: {
+              subscribe: async (_input: unknown, options: { signal?: AbortSignal }) => {
+                options.signal?.addEventListener("abort", () => nativeEvents.close(), {
+                  once: true,
+                });
+                return { stream: nativeEvents.stream };
+              },
+            },
+            mcp: {
+              status: async () => ({ data: {} }),
+              add: async () => ({ data: {} }),
+            },
+            session: {
+              create: async () => ({
+                data: { id: "native-mcp-scoped-session", time: { created: 1, updated: 1 } },
+              }),
+            },
+          }),
+        } as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"]),
+        Effect.provideService(ProviderHost.ProviderHost, {
+          paths: { cwd: "/workspace/opencode" },
+          resolveAttachmentPath: () => null,
+        } as unknown as ProviderHost.ProviderHost["Service"]),
+        Effect.provideService(MarketplaceMcp.MarketplaceMcp, {
+          servers: (input) => {
+            seenMarketplaceInputs.push(input);
+            return Effect.succeed([]);
+          },
+        }),
+      );
+
+      yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("session-opencode-mcp-scoped"),
+        modelSelection: { instanceId, model: "anthropic/claude-sonnet", options: [] },
+        runtimePolicy: runtimePolicy("full-access", { cwd: "/workspace/opencode" }),
+      });
+
+      assert.deepEqual(seenMarketplaceInputs, [
+        {
+          cwd: "/workspace/opencode",
+          env: { GITHUB_PERSONAL_ACCESS_TOKEN: "ghp_opencode_env" },
+          threadId,
+          role: "coder",
+          subagent: true,
+          allowedMarketplaceIds: ["filesystem", "postgres"],
+          browserToolsAvailable: false,
+          deviceToolsAvailable: true,
+        },
+      ]);
     }).pipe(
       Effect.scoped,
       Effect.provide(Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer)),

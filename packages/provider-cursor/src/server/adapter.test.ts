@@ -36,6 +36,7 @@ import { vi } from "vite-plus/test";
 import { symlinksSupported } from "@egresscode/shared/testing/symlinks";
 import * as TestProviderHost from "@egresscode/provider-testing/TestProviderHost";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
+import * as MarketplaceMcp from "@egresscode/provider-core/server/MarketplaceMcp";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 import { makeProviderFailure } from "@egresscode/provider-core/server/failure";
@@ -3093,6 +3094,181 @@ describe("CursorAdapterV2", () => {
       },
     );
   });
+
+  it.effect(
+    "strips delegation prose in native mode, re-delivers on native-to-team flips, and forwards marketplace MCP scope on open and send",
+    () => {
+      const seenMarketplaceInputs: Array<MarketplaceMcp.MarketplaceMcpReadInput> = [];
+      return Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const workspace = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "cursor-v2-adaptive-scope-",
+        });
+        const instanceId = ProviderInstanceId.make("cursor");
+        const threadId = ThreadId.make("cursor-adaptive-scope-thread");
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        yield* mcpSessions.set({
+          environmentId: EnvironmentId.make("cursor-adaptive-env"),
+          threadId,
+          providerSessionId: "cursor-adaptive-session",
+          providerInstanceId: instanceId,
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer cursor-adaptive-token",
+          browserToolsAvailable: true,
+          subagent: true,
+          delegatedRole: "coder",
+          allowedMarketplaceIds: ["filesystem", "ponytail"],
+        });
+        const sentMessages: Array<string> = [];
+        const modelSelection = { instanceId, model: "composer-2.5" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: workspace,
+        });
+        const adapter = yield* makeCursorAdapterV2({
+          instanceId,
+          environment: { HOME: workspace },
+        }).pipe(
+          Effect.provideService(CursorAgentSdk.CursorAgentSdkRunner, {
+            assertComplete: Effect.void,
+            open: () =>
+              Effect.succeed({
+                agentId: "native-cursor-adaptive",
+                listMessages: Effect.succeed([]),
+                close: Effect.void,
+                send: (input) =>
+                  Effect.sync(() => {
+                    sentMessages.push(
+                      typeof input.message === "string" ? input.message : input.message.text,
+                    );
+                    return {
+                      agentId: "native-cursor-adaptive",
+                      runId: `native-cursor-run-${sentMessages.length}`,
+                      wait: Effect.succeed({
+                        id: `native-cursor-run-${sentMessages.length}`,
+                        requestId: `native-request-${sentMessages.length}`,
+                        status: "finished" as const,
+                        model: { id: "composer-2.5" },
+                        durationMs: 1,
+                      }),
+                      cancel: Effect.void,
+                    };
+                  }),
+              }),
+          }),
+          Effect.provide(TestProviderHost.layer({ cwd: workspace })),
+        );
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("cursor-adaptive-session"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+
+        const now = yield* DateTime.now;
+        const appThread = {
+          id: threadId,
+          projectId: ProjectId.make("cursor-adaptive-project"),
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          title: "Cursor adaptive",
+          providerInstanceId: instanceId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: providerThread.id,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+
+        const runTurn = (
+          ordinal: number,
+          text: string,
+          adaptiveInstructions: ProviderAdapter.ProviderAdapterV2TurnInput["adaptiveInstructions"],
+        ) =>
+          Effect.gen(function* () {
+            yield* runtime.startTurn({
+              threadId,
+              providerThread,
+              modelSelection,
+              runtimePolicy,
+              runId: RunId.make(`cursor-adaptive-run-${ordinal}`),
+              runOrdinal: ordinal,
+              providerTurnOrdinal: ordinal,
+              attemptId: RunAttemptId.make(`cursor-adaptive-attempt-${ordinal}`),
+              rootNodeId: NodeId.make(`cursor-adaptive-root-${ordinal}`),
+              appThread,
+              adaptiveInstructions,
+              message: {
+                messageId: MessageId.make(`cursor-adaptive-msg-${ordinal}`),
+                createdBy: "user",
+                creationSource: "web",
+                text,
+                attachments: [],
+              },
+            });
+            yield* runtime.events.pipe(
+              Stream.takeUntil((event) => event.type === "turn.terminal"),
+              Stream.runDrain,
+            );
+          });
+
+        // Turn 1: native mode strips delegation instructions.
+        yield* runTurn(1, "Edit one file", { resolvedExecutionMode: "native" });
+        assert.include(sentMessages[0] ?? "", "<ec_code_orchestration_instructions>");
+        assert.notInclude(sentMessages[0] ?? "", "delegate_task");
+        assert.include(sentMessages[0] ?? "", "ec_checklist");
+
+        // Turn 2: same native mode deduplicates orchestration instructions.
+        yield* runTurn(2, "Run tests", { resolvedExecutionMode: "native" });
+        assert.notInclude(sentMessages[1] ?? "", "<ec_code_orchestration_instructions>");
+
+        // Turn 3: flipping to team mode re-delivers team orchestration instructions.
+        yield* runTurn(3, "Delegate review", { resolvedExecutionMode: "team" });
+        assert.include(sentMessages[2] ?? "", "<ec_code_orchestration_instructions>");
+        assert.include(sentMessages[2] ?? "", "delegate_task");
+
+        // Both openAgent (ensureThread) and startTurn (3 turns) forwarded scoped marketplace input.
+        assert.isAtLeast(seenMarketplaceInputs.length, 4);
+        for (const entry of seenMarketplaceInputs) {
+          assert.equal(entry.threadId, threadId);
+          assert.isTrue(entry.subagent);
+          assert.equal(entry.role, "coder");
+          assert.deepEqual(entry.allowedMarketplaceIds, ["filesystem", "ponytail"]);
+        }
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            Layer.succeed(MarketplaceMcp.MarketplaceMcp, {
+              servers: (input) => {
+                seenMarketplaceInputs.push(input);
+                return Effect.succeed([]);
+              },
+            }),
+          ),
+        ),
+      );
+    },
+  );
 });
 
 type CursorTaskUpdate = Extract<

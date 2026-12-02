@@ -4641,6 +4641,7 @@
   "a2698956314aba13": "Avbryt det agenten gör",
   "edaec78745ee0de4": "Börja om omgången med det här meddelandet",
   "069e8b1c3ad7b75e": "Välj hur meddelandet ska skickas",
+  "170d08d22f1f72f5": "{count, plural, one {{count} role} other {{count} roles}}",
   "0cd07aad35481897": "Orkestreraren är inte tillgänglig",
   "7ffad73a74a751e1": "Inga lagmedlemmar tillgängliga",
   "efdc605cf3c9cf87": "Tilldela en orkestrerare och en lagmedlem i inställningarna",

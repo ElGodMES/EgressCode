@@ -729,36 +729,62 @@ describe("orchestrationInstructions: adaptive Mode A/B/C/D and independent revie
     rosterResolved: false,
   };
 
-  it("emits lean Mode A native instructions without Scratchpad, Checklist, or Team bloat", () => {
+  it("emits compact Mode A native instructions without team delegation bloat even when capabilities are populated", () => {
     const nativePrompt = ecAcpPromptWithInstructions({
       prompt: "Explain this helper.",
       state: {
         ...baseState,
+        hasDeviceTools: true,
         resolvedExecutionMode: "native",
         activatedCapabilities: [],
       },
     });
 
     assert.include(nativePrompt, "## Egress Code execution (native)");
-    assert.notInclude(nativePrompt, "ec_scratchpad");
-    assert.notInclude(nativePrompt, "ec_checklist");
+    assert.include(nativePrompt, "ec_checklist");
+    assert.include(nativePrompt, "ec_scratchpad");
+    assert.include(nativePrompt, "ponytail");
+    assert.include(nativePrompt, "superpowers");
+    assert.include(nativePrompt, "filesystem");
+    assert.include(nativePrompt, "ec_build_hint");
+    assert.include(nativePrompt, "## Egress Code browser");
+    assert.include(nativePrompt, "## Egress Code devices");
     assert.notInclude(nativePrompt, "delegate_task");
     assert.notInclude(nativePrompt, "orchestrator_capabilities");
     assert.notInclude(nativePrompt, "Orchestrator leading an agent team");
-    assert.notInclude(nativePrompt, "## Egress Code browser");
-    assert.notInclude(nativePrompt, "## Egress Code devices");
-    expect(Buffer.byteLength(nativePrompt, "utf8")).toBeLessThan(
+    assert.notInclude(nativePrompt, "Team delegation:");
+    assert.notInclude(nativePrompt, "Teammates are pre-resolved");
+    assert.notInclude(nativePrompt, "task_status");
+    assert.notInclude(nativePrompt, "task_cancel");
+    assert.notInclude(nativePrompt, "acp-mcp-call");
+    expect(Buffer.byteLength(nativePrompt, "utf8")).toBeLessThan(4_000);
+
+    const nativeWithCaps = ecCodeOrchestrationSections(true, undefined, {
+      resolvedExecutionMode: "native",
+      activatedCapabilities: ["team", "scratchpad", "checklist"],
+    });
+    assert.equal(nativeWithCaps.length, 1);
+    const nativeWithCapsText = nativeWithCaps[0]!;
+    assert.include(nativeWithCapsText, "## Egress Code execution (native)");
+    assert.notInclude(nativeWithCapsText, "## Egress Code orchestration");
+    assert.notInclude(nativeWithCapsText, "delegate_task");
+    assert.notInclude(nativeWithCapsText, "orchestrator_capabilities");
+    assert.notInclude(nativeWithCapsText, "Teammates are pre-resolved");
+    assert.notMatch(nativeWithCapsText, /\u2014/);
+    expect(Buffer.byteLength(nativeWithCapsText, "utf8")).toBeLessThan(4_000);
+    expect(Buffer.byteLength(nativeWithCapsText, "utf8")).toBeLessThan(
       Buffer.byteLength(EC_CODE_ORCHESTRATION_INSTRUCTIONS, "utf8"),
     );
 
-    const nativeSystem = ecOrchestrationSystemPrompt(true, true, false, {
+    const nativeSystem = ecOrchestrationSystemPrompt(true, true, true, {
       resolvedExecutionMode: "native",
       activatedCapabilities: [],
     });
     assert.isDefined(nativeSystem);
-    assert.notInclude(nativeSystem!, "ec_scratchpad");
-    assert.notInclude(nativeSystem!, "ec_checklist");
+    assert.include(nativeSystem!, "## Egress Code execution (native)");
+    assert.include(nativeSystem!, "## Egress Code devices");
     assert.notInclude(nativeSystem!, "delegate_task");
+    assert.notInclude(nativeSystem!, "Teammates are pre-resolved");
   });
 
   it("includes only activated Scratchpad or Checklist blocks independently in Mode B augmented", () => {

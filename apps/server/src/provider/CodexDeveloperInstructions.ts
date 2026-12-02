@@ -51,10 +51,6 @@ const hasCodexAdaptiveOptions = (
     adaptive.isIndependentReviewer === true ||
     adaptive.delegatedRole !== undefined);
 
-const isLeanNativeAdaptive = (adaptive: AdaptiveInstructionOptions | undefined): boolean =>
-  adaptive?.resolvedExecutionMode === "native" &&
-  (adaptive.activatedCapabilities === undefined || adaptive.activatedCapabilities.length === 0);
-
 function splitSectionForCodexCap(
   section: string,
   maxBytes = CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES,
@@ -124,8 +120,7 @@ export function buildCodexAdditionalContext(
   adaptive?: CodexAdaptiveInstructionOptions,
 ): Record<string, V2TurnStartParams__AdditionalContextEntry> {
   const useAdaptive = hasCodexAdaptiveOptions(adaptive);
-  const leanNative = useAdaptive && isLeanNativeAdaptive(adaptive);
-  const tools = leanNative ? "" : toolInstructions(toolsAvailable);
+  const tools = toolInstructions(toolsAvailable);
   const rawSections = useAdaptive
     ? ecCodeOrchestrationSections(rosterResolved, adaptive.delegatedRole, adaptive)
     : rosterResolved

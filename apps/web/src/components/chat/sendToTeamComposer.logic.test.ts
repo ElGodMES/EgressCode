@@ -7,6 +7,7 @@ import {
   formatTeamRosterTriggerLabel,
   resolveSendToTeamBlockReason,
   resolveSendToTeamControlVisibility,
+  resolveTeamRosterTooltipEntries,
   sendToTeamDisabledTooltip,
   shouldClearSendToTeamOnEligibilityLoss,
   shouldClearSendToTeamOnMultiSelect,
@@ -182,5 +183,185 @@ describe("sendToTeam labels and reset rules", () => {
         rosterCount: 2,
       }),
     ).toBe(false);
+  });
+});
+
+describe("resolveTeamRosterTooltipEntries", () => {
+  const readyProvider = (
+    id: string,
+    overrides?: Partial<{
+      enabled: boolean;
+      isAvailable: boolean;
+      status: "ready" | "error";
+    }>,
+  ) => ({
+    instanceId: ProviderInstanceId.make(id),
+    enabled: overrides?.enabled ?? true,
+    installed: true,
+    isAvailable: overrides?.isAvailable ?? true,
+    isDefault: id === "lead",
+    status: overrides?.status ?? ("ready" as const),
+    models: [],
+    driverKind: ProviderDriverKind.make("cursor"),
+    displayName: "Cursor",
+    snapshot: null as never,
+  });
+
+  const roles = [
+    { id: "coder", label: "Coder", description: "Writes code" },
+    { id: "orchestrator", label: "Orchestrator", description: "Leads team" },
+    { id: "reviewer", label: "Reviewer", description: "Reviews changes" },
+  ];
+
+  it("returns empty array when roleAssignments is undefined or empty", () => {
+    expect(
+      resolveTeamRosterTooltipEntries({
+        roleAssignments: undefined,
+        agentRoles: roles,
+        instanceEntries: [],
+        modelOptionsByInstance: new Map(),
+      }),
+    ).toEqual([]);
+    expect(
+      resolveTeamRosterTooltipEntries({
+        roleAssignments: {},
+        agentRoles: roles,
+        instanceEntries: [],
+        modelOptionsByInstance: new Map(),
+      }),
+    ).toEqual([]);
+  });
+
+  it("orders orchestrator first, then agentRoles order, then extra role keys, preserving shared models", () => {
+    const sharedId = ProviderInstanceId.make("shared");
+    const sharedSelection = createModelSelection(sharedId, "gpt-5");
+    const entries = resolveTeamRosterTooltipEntries({
+      roleAssignments: {
+        extraRole: sharedSelection,
+        reviewer: sharedSelection,
+        orchestrator: sharedSelection,
+        coder: sharedSelection,
+      },
+      agentRoles: roles,
+      instanceEntries: [readyProvider("shared")],
+      modelOptionsByInstance: new Map([
+        [
+          sharedId,
+          [
+            {
+              slug: "gpt-5",
+              name: "GPT-5 Full",
+              shortName: "GPT-5",
+              isCustom: false,
+              capabilities: {},
+            },
+          ],
+        ],
+      ]),
+    });
+
+    expect(entries.map((entry) => entry.roleId)).toEqual([
+      "orchestrator",
+      "coder",
+      "reviewer",
+      "extraRole",
+    ]);
+    expect(entries.map((entry) => entry.roleLabel)).toEqual([
+      "Orchestrator",
+      "Coder",
+      "Reviewer",
+      "extraRole",
+    ]);
+    expect(entries.map((entry) => entry.isLead)).toEqual([true, false, false, false]);
+    expect(entries.every((entry) => !entry.isUnavailable)).toBe(true);
+    expect(entries.every((entry) => entry.shortModelLabel === "GPT-5")).toBe(true);
+    expect(entries.every((entry) => entry.fullModelLabel === "GPT-5 Full")).toBe(true);
+  });
+
+  it("marks entries unavailable when provider is missing, disabled, unavailable, not ready, or model is unavailable", () => {
+    const disabledId = ProviderInstanceId.make("disabled");
+    const unavailId = ProviderInstanceId.make("unavail");
+    const errorId = ProviderInstanceId.make("error");
+    const missingId = ProviderInstanceId.make("missing");
+    const modelUnavailId = ProviderInstanceId.make("model-unavail");
+
+    const entries = resolveTeamRosterTooltipEntries({
+      roleAssignments: {
+        orchestrator: createModelSelection(disabledId, "m1"),
+        coder: createModelSelection(unavailId, "m2"),
+        reviewer: createModelSelection(errorId, "m3"),
+        extra1: createModelSelection(missingId, "m4"),
+        extra2: createModelSelection(modelUnavailId, "m5"),
+      },
+      agentRoles: roles,
+      instanceEntries: [
+        readyProvider("disabled", { enabled: false }),
+        readyProvider("unavail", { isAvailable: false }),
+        readyProvider("error", { status: "error" }),
+        readyProvider("model-unavail"),
+      ],
+      modelOptionsByInstance: new Map([
+        [
+          modelUnavailId,
+          [
+            {
+              slug: "m5",
+              name: "Model 5",
+              isCustom: false,
+              isUnavailable: true,
+              capabilities: {},
+            },
+          ],
+        ],
+      ]),
+    });
+
+    expect(entries.map((entry) => [entry.roleId, entry.isUnavailable])).toEqual([
+      ["orchestrator", true],
+      ["coder", true],
+      ["reviewer", true],
+      ["extra1", true],
+      ["extra2", true],
+    ]);
+    expect(entries[0]?.shortModelLabel).toBe("m1");
+    expect(entries[0]?.fullModelLabel).toBe("m1");
+  });
+
+  it("marks Antigravity entries unavailable when send-readiness is blocked", () => {
+    const agId = ProviderInstanceId.make("antigravity");
+    const entries = resolveTeamRosterTooltipEntries({
+      roleAssignments: {
+        orchestrator: createModelSelection(agId, "retired-model"),
+      },
+      agentRoles: roles,
+      instanceEntries: [
+        {
+          ...readyProvider("antigravity"),
+          driverKind: ProviderDriverKind.make("antigravity"),
+          displayName: "Antigravity",
+          snapshot: {
+            instanceId: agId,
+            driver: ProviderDriverKind.make("antigravity"),
+            enabled: true,
+            installed: true,
+            status: "ready",
+            version: null,
+            slashCommands: [],
+            skills: [],
+            auth: { status: "authenticated" },
+            checkedAt: "2026-01-01T00:00:00.000Z",
+            models: [
+              { slug: "current-model", name: "Current Model", isCustom: false, capabilities: {} },
+            ],
+          },
+        },
+      ],
+      modelOptionsByInstance: new Map(),
+    });
+
+    expect(entries).toHaveLength(1);
+    expect(entries[0]?.isUnavailable).toBe(true);
+    expect(entries[0]?.shortModelLabel).toBe("retired-model");
+    expect(entries[0]?.fullModelLabel).toBe("retired-model");
   });
 });

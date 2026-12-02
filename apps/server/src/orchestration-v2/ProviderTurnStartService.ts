@@ -926,6 +926,7 @@ export const layer: Layer.Layer<
       readonly hasExistingAdaptiveState: boolean;
       readonly liveTelemetry: ExecutionTelemetrySnapshot;
       readonly nowIso: string;
+      readonly activeTeamSlot: string | null | undefined;
       readonly telemetryMonitor: ExecutionTelemetryMonitor.ExecutionTelemetryMonitor["Service"];
       readonly resolveTargetRoot: (taskText: string) => Effect.Effect<string | undefined>;
     }) {
@@ -1000,6 +1001,117 @@ export const layer: Layer.Layer<
         inMemoryState !== undefined
           ? Math.max(1, currentTurnCount - inMemoryState.lastTransitionTurnCount)
           : Math.max(1, currentTurnCount);
+
+      if (input.activeTeamSlot === null) {
+        const decision = evaluateAdaptiveExecution({
+          prompt: providerMessage.text,
+          settings: {
+            ...adaptiveSettings,
+            executionMode: "native" as const,
+            capabilities: {
+              ...adaptiveSettings.capabilities,
+              teamPolicy: "disabled" as const,
+            },
+          },
+          usageSaver: usageSaverSettings,
+          providerCapabilities,
+          runtimeMode: resolvedRuntimePolicy.runtimeMode,
+          maxRuntimeMode: resolvedRuntimePolicy.maxRuntimeMode,
+          interactionMode: resolvedRuntimePolicy.interactionMode,
+          signalHints: {
+            hasExistingScratchpadState,
+            hasExistingChecklistState,
+            activeChecklistItemCount,
+            scratchpadEntryCount: existingScratchpad?.entries?.length ?? 0,
+          },
+          telemetry: liveTelemetry,
+          decidedAt: nowIso,
+        });
+        const instructionOptions = adaptiveInstructionOptionsFromDecision(decision);
+        setThreadAdaptiveState(scopeKey, {
+          decision,
+          lastTransitionTurnCount: currentTurnCount,
+        });
+        if (hasExistingAdaptiveState || hasExistingScratchpadState || hasExistingChecklistState) {
+          const teamScope = yield* teamScratchpadScope(teamThreadId);
+          yield* recordAdaptiveStateToScratchpadStore(teamScope, {
+            adaptiveDecision: decision,
+            telemetry: liveTelemetry,
+          }).pipe(Effect.catchCause(() => Effect.void));
+        }
+        return {
+          decision,
+          instructionOptions,
+          teamContext: undefined,
+          adaptiveContextNote: undefined,
+        };
+      }
+
+      if (
+        input.activeTeamSlot != null &&
+        adaptiveSettings.executionMode !== "native" &&
+        priorDecision.resolvedMode === "native"
+      ) {
+        const decision = evaluateAdaptiveExecution({
+          prompt: providerMessage.text,
+          settings: {
+            ...adaptiveSettings,
+            executionMode: "team" as const,
+          },
+          usageSaver: usageSaverSettings,
+          providerCapabilities,
+          runtimeMode: resolvedRuntimePolicy.runtimeMode,
+          maxRuntimeMode: resolvedRuntimePolicy.maxRuntimeMode,
+          interactionMode: resolvedRuntimePolicy.interactionMode,
+          signalHints: {
+            hasExistingScratchpadState,
+            hasExistingChecklistState,
+            activeChecklistItemCount,
+            scratchpadEntryCount: existingScratchpad?.entries?.length ?? 0,
+          },
+          telemetry: liveTelemetry,
+          decidedAt: nowIso,
+        });
+        const instructionOptions = adaptiveInstructionOptionsFromDecision(decision);
+        setThreadAdaptiveState(scopeKey, {
+          decision,
+          lastTransitionTurnCount: currentTurnCount,
+        });
+        yield* input.telemetryMonitor.startScope(scopeKey, {
+          mode: decision.resolvedMode,
+          usageSaver: usageSaverSettings,
+        });
+        let teamContext: string | undefined;
+        if (decision.resolvedMode === "team") {
+          const root = yield* input.resolveTargetRoot(providerMessage.text);
+          const teamScope = yield* teamScratchpadScope(teamThreadId);
+          yield* recordAdaptiveStateToScratchpadStore(teamScope, {
+            adaptiveDecision: decision,
+            telemetry: yield* input.telemetryMonitor.getSnapshot(scopeKey),
+          }).pipe(Effect.catchCause(() => Effect.void));
+          teamContext = yield* loadPreinjectedRootContext(rootContextLoader, {
+            root,
+            task: providerMessage.text,
+            role: "orchestrator",
+            teamScope,
+          });
+          if (teamContext !== undefined) {
+            const postLoadTelemetry = yield* input.telemetryMonitor.recordContextInjection({
+              scopeKey,
+              bytes: utf8ByteLength(teamContext),
+            });
+            yield* recordAdaptiveStateToScratchpadStore(teamScope, {
+              telemetry: postLoadTelemetry,
+            }).pipe(Effect.catchCause(() => Effect.void));
+          }
+        }
+        return {
+          decision,
+          instructionOptions,
+          teamContext,
+          adaptiveContextNote: undefined,
+        };
+      }
 
       const transitionResult = evaluateInFlightTransition({
         currentDecision: priorDecision,
@@ -1202,6 +1314,11 @@ export const layer: Layer.Layer<
         existingScratchpad?.telemetry,
       );
 
+      const activeTeamSlot =
+        providerMessage.acceptedTeamSteer !== undefined
+          ? providerMessage.acceptedTeamSteer.slot
+          : providerMessage.teamSlot;
+
       if (input.isTurnOne) {
         const effectiveRoles = normalizeAgentRoles(
           projection.thread.agentRoles ??
@@ -1215,19 +1332,30 @@ export const layer: Layer.Layer<
           (role) => role.id === "orchestrator",
         )?.prompt;
         const teamRequest =
-          providerMessage.teamRequestText ??
-          initialAgentTeamRequest(providerMessage.text, {
-            hasLaunchAssignments:
-              projection.thread.agentRoleAssignments?.orchestrator !== undefined,
-            customOrchestratorPrompt:
-              configuredOrchestratorPrompt !== defaultOrchestratorPrompt
-                ? configuredOrchestratorPrompt
-                : undefined,
-          });
+          activeTeamSlot === null
+            ? undefined
+            : (providerMessage.teamRequestText ??
+              initialAgentTeamRequest(providerMessage.text, {
+                hasLaunchAssignments:
+                  projection.thread.agentRoleAssignments?.orchestrator !== undefined,
+                customOrchestratorPrompt:
+                  configuredOrchestratorPrompt !== defaultOrchestratorPrompt
+                    ? configuredOrchestratorPrompt
+                    : undefined,
+              }));
         const effectiveTurnOneSettings =
-          teamRequest !== undefined && adaptiveSettings.executionMode === "auto"
-            ? { ...adaptiveSettings, executionMode: "team" as const }
-            : adaptiveSettings;
+          activeTeamSlot === null
+            ? {
+                ...adaptiveSettings,
+                executionMode: "native" as const,
+                capabilities: {
+                  ...adaptiveSettings.capabilities,
+                  teamPolicy: "disabled" as const,
+                },
+              }
+            : teamRequest !== undefined && adaptiveSettings.executionMode === "auto"
+              ? { ...adaptiveSettings, executionMode: "team" as const }
+              : adaptiveSettings;
         const decision = evaluateAdaptiveExecution({
           prompt: teamRequest ?? providerMessage.text,
           settings: effectiveTurnOneSettings,
@@ -1345,6 +1473,7 @@ export const layer: Layer.Layer<
         hasExistingAdaptiveState,
         liveTelemetry,
         nowIso,
+        activeTeamSlot,
         telemetryMonitor: input.telemetryMonitor,
         resolveTargetRoot,
       });
@@ -2191,6 +2320,9 @@ export const layer: Layer.Layer<
       });
       let teamContext: string | undefined;
       let adaptiveContextNote: string | undefined;
+      let adaptiveInstructionOptions:
+        | ProviderAdapter.ProviderAdapterV2TurnInput["adaptiveInstructions"]
+        | undefined;
       let hostEnvironmentNote: string | undefined;
       const targetRun = resumeSource ?? run;
       const firstRun = projection.runs.reduce<OrchestrationV2Run | undefined>(
@@ -2227,6 +2359,7 @@ export const layer: Layer.Layer<
         });
         teamContext = adaptiveResult.teamContext;
         adaptiveContextNote = adaptiveResult.adaptiveContextNote;
+        adaptiveInstructionOptions = adaptiveResult.instructionOptions;
       }
       const canInjectDelegatedWorktreeContext =
         providerMessage.role === "user" &&
@@ -3643,6 +3776,9 @@ export const layer: Layer.Layer<
           },
           modelSelection: run.modelSelection,
           runtimePolicy: resolvedRuntimePolicy,
+          ...(adaptiveInstructionOptions === undefined
+            ? {}
+            : { adaptiveInstructions: adaptiveInstructionOptions }),
         })
         .pipe(
           // Execution owns finalization after the running write, including start failures.

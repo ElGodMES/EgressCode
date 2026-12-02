@@ -151,12 +151,12 @@ export const WorkspaceFileSystemError = Schema.Union([
 ]);
 export type WorkspaceFileSystemError = typeof WorkspaceFileSystemError.Type;
 
-export const WORKSPACE_REPLACE_MAX_OLD_CHARS = 8_000;
-export const WORKSPACE_REPLACE_MAX_NEW_CHARS = 16_000;
+export const WORKSPACE_REPLACE_MAX_OLD_CHARS = 64_000;
+export const WORKSPACE_REPLACE_MAX_NEW_CHARS = 128_000;
 export const WORKSPACE_REPLACE_OLD_MAX_LENGTH_MESSAGE =
-  "old exceeds max length of 8,000 characters (`new` max is 16,000 characters); split larger edits into sequential hunks.";
+  "old exceeds max length of 64,000 characters (`new` max is 128,000 characters); split larger edits into sequential hunks.";
 export const WORKSPACE_REPLACE_NEW_MAX_LENGTH_MESSAGE =
-  "new exceeds max length of 16,000 characters (`old` max is 8,000 characters); split larger edits into sequential hunks.";
+  "new exceeds max length of 128,000 characters (`old` max is 64,000 characters); split larger edits into sequential hunks.";
 
 export interface WorkspaceReplaceTextResult {
   readonly relativePath: string;

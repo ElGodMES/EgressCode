@@ -11,7 +11,9 @@ import {
   MCP_MARKETPLACE_SERVERS,
   marketplaceStdioServers,
   normalizeEnabledMcpMarketplaceIds,
+  scopeEnabledMcpMarketplaceIds,
   type McpMarketplaceResolvedCredentials,
+  type McpMarketplaceScopeInput,
 } from "@egresscode/shared/mcpMarketplace";
 import { resolveSelfInvocation, selfInvocationArgs } from "@egresscode/shared/nodeRuntime";
 import { isCommandAvailable, mergePathEntries, setWindowsPath } from "@egresscode/shared/shell";
@@ -24,6 +26,7 @@ import * as Path from "effect/Path";
 
 import * as ServerSettingsModule from "../serverSettings.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
+import { readThreadMarketplaceScope } from "./marketplaceMcpScope.ts";
 
 export const NPX_INSTALL_HINT =
   "Install Node.js (which includes npx) and ensure npx is on the server PATH.";
@@ -186,12 +189,31 @@ const makeMarketplaceMcp = Effect.gen(function* () {
       const enabledIds = normalizeEnabledMcpMarketplaceIds(settings.enabledMcpMarketplaceIds);
       if (enabledIds.length === 0) return [];
 
+      const recorded =
+        input.threadId == null ? undefined : readThreadMarketplaceScope(input.threadId);
+      const role = input.role ?? recorded?.role;
+      const subagent = input.subagent ?? recorded?.subagent;
+      const allowedMarketplaceIds = input.allowedMarketplaceIds ?? recorded?.allowedMarketplaceIds;
+      const mergedScope: McpMarketplaceScopeInput = {
+        ...(role !== undefined ? { role } : {}),
+        ...(subagent !== undefined ? { subagent } : {}),
+        ...(allowedMarketplaceIds !== undefined ? { allowedMarketplaceIds } : {}),
+        ...(input.browserToolsAvailable !== undefined
+          ? { browserToolsAvailable: input.browserToolsAvailable }
+          : {}),
+        ...(input.deviceToolsAvailable !== undefined
+          ? { deviceToolsAvailable: input.deviceToolsAvailable }
+          : {}),
+      };
+      const scopedIds = scopeEnabledMcpMarketplaceIds(enabledIds, mergedScope);
+      if (scopedIds.length === 0) return [];
+
       const platform = yield* HostProcess.Platform;
       const { env: effectiveEnv, npxAvailable } = yield* provideFsPath(
         resolveMarketplaceEnv(input.env, platform),
       );
 
-      const needsPostgres = enabledIds.includes("postgres");
+      const needsPostgres = scopedIds.includes("postgres");
       const postgres = needsPostgres
         ? yield* resolvePostgresCredential({
             settings,
@@ -203,7 +225,7 @@ const makeMarketplaceMcp = Effect.gen(function* () {
 
       const credentials: McpMarketplaceResolvedCredentials =
         postgres?.value !== undefined ? { postgresDatabaseUrl: postgres.value } : {};
-      const resolvedEnabledIds = enabledIds.filter((id) => {
+      const resolvedEnabledIds = scopedIds.filter((id) => {
         if (id === "postgres") return postgres?.value !== undefined;
         return true;
       });
@@ -215,6 +237,7 @@ const makeMarketplaceMcp = Effect.gen(function* () {
         platform,
         npxAvailable,
         credentials,
+        ...mergedScope,
       });
       if (!servers.some((server) => server.id === "ponytail")) return servers;
       const selfInvocation = yield* provideFsPath(resolveSelfInvocation());

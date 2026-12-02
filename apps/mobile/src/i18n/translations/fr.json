@@ -4635,6 +4635,7 @@
   "a2698956314aba13": "Interrompre ce que fait l’agent",
   "edaec78745ee0de4": "Recommencer le tour avec ce message",
   "069e8b1c3ad7b75e": "Choisissez comment envoyer ce message",
+  "170d08d22f1f72f5": "{count, plural, one {{count} role} other {{count} roles}}",
   "0cd07aad35481897": "Orchestrateur indisponible",
   "7ffad73a74a751e1": "Aucun coéquipier disponible",
   "efdc605cf3c9cf87": "Attribuez un orchestrateur et un coéquipier dans les paramètres",

@@ -1,4 +1,5 @@
 import {
+  ALL_BUILT_IN_AGENT_ROLES,
   type AgentRole,
   type DelegatedAssignmentRole,
   type OrchestrationV2Subagent,
@@ -92,6 +93,36 @@ function normalizeSpecialistRoleToken(
   return SPECIALIST_ROLE_ID_SET.has(normalized) ? (normalized as SpecialistAgentRoleId) : undefined;
 }
 
+function normalizePromptLineEndings(value: string): string {
+  return value.replace(/\r\n/g, "\n").trim();
+}
+
+const BUILT_IN_SPECIALIST_ROLE_PROMPTS: ReadonlyArray<{
+  readonly roleId: SpecialistAgentRoleId;
+  readonly prompt: string;
+}> = ALL_BUILT_IN_AGENT_ROLES.flatMap((role) => {
+  const roleId = normalizeSpecialistRoleToken(role.id);
+  const prompt = role.prompt === undefined ? undefined : normalizePromptLineEndings(role.prompt);
+  return roleId !== undefined && prompt !== undefined && prompt.length > 0
+    ? [{ roleId, prompt }]
+    : [];
+});
+
+function matchBuiltInSpecialistBrief(text: string): SpecialistAgentRoleId | undefined {
+  const normalized = normalizePromptLineEndings(text);
+  if (normalized.length === 0) return undefined;
+  for (const entry of BUILT_IN_SPECIALIST_ROLE_PROMPTS) {
+    if (normalized === entry.prompt) return entry.roleId;
+    if (normalized.startsWith(entry.prompt)) {
+      const nextChar = normalized[entry.prompt.length];
+      if (nextChar === "\n" || nextChar === " " || nextChar === "\t") {
+        return entry.roleId;
+      }
+    }
+  }
+  return undefined;
+}
+
 function inferSpecialistRoleFromHeader(
   prompt: string | null | undefined,
   title?: string | null | undefined,
@@ -111,7 +142,7 @@ function inferSpecialistRoleFromHeader(
   if (firstLine.length === 0) return undefined;
   const headerMatch =
     SPECIALIST_HEADER_RE.exec(firstLine) ?? SPECIALIST_BRACKET_HEADER_RE.exec(firstLine);
-  return normalizeSpecialistRoleToken(headerMatch?.[1]);
+  return normalizeSpecialistRoleToken(headerMatch?.[1]) ?? matchBuiltInSpecialistBrief(cleaned);
 }
 
 type RoleRecord = Pick<OrchestrationV2Subagent, "assignedRole" | "prompt"> &
@@ -402,7 +433,7 @@ const INSPECTOR_PREINJECTED_STANDING_PREAMBLE = `You may call ec_scratchpad or e
 
 const LEAF_INSPECTOR_TOOL_GUARDRAIL = `You are a leaf Inspector delegate (read-only); your MCP tool list is trimmed to your core read surface: ec_ws_map, ec_ws_search, ec_ws_symbols, ec_ws_read, ec_ws_recent, ec_lesson_read, ec_lesson_search, ec_scratchpad (action: "read" only), and ec_checklist (action: "read" only). Never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_*). PR, issue, CI, preview, theme, and workbench MCP tools are omitted. Never call delegate_task, thread/task control, or write tools. Server read cap: soft wrap-up warning at 18 calls / 2,000 lines; hard block past 25 calls / 3,000 lines. Do not delegate further.`;
 
-const PLANNER_TOOL_SURFACE_GUARDRAIL = `Initial MCP tools: ec_ws_*, ec_lesson_*, ec_scratchpad, ec_checklist, ec_build_hint, delegate_task, task_status. PR, issue, CI, preview, theme, and workbench tools are omitted up front; use tool_search when deferred. Never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_*).`;
+const PLANNER_TOOL_SURFACE_GUARDRAIL = `Initial MCP tools: ec_ws_map, ec_ws_search, ec_ws_symbols, ec_ws_read, ec_lesson_*, ec_scratchpad, ec_checklist, ec_build_hint, delegate_task, task_status. PR, issue, CI, preview, theme, and workbench tools are omitted up front; use tool_search when deferred. Never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_*).`;
 
 const INSPECTOR_TOOL_MAP = [
   "Native -> eccode tools (`eccode.*`):",
@@ -426,7 +457,7 @@ const CODER_TOOL_MAP = [
   "- `ec_ws_search`: limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend].",
   `- \`ec_ws_read\`: <=${MAX_BATCH_READ_SLICES} slices/call, max_lines<=${MAX_READ_LINES} (${DEFAULT_READ_LINES} def/${MAX_BATCH_READ_LINES} batch), {path,symbol,context_lines?}, force: true.`,
   "- `ec_ws_replace`: multi-line, omit `<line>| `.",
-  "- `ec_verify`, `ec_diff` (paths, cursor: string).",
+  "- `ec_verify`, `ec_verify_diff`, `ec_diff` (paths, cursor: string).",
   '- `ec_scratchpad` (`action: "append"`), `ec_checklist`, `ec_build_hint`.',
   "Use ec_lesson_add only for recurring pitfalls. Do not build. If a build or release is needed, check ec_build_hint and report blockers to the parent.",
 ].join("\n");

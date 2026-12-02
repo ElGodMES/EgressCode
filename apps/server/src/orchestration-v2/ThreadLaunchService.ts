@@ -2,6 +2,7 @@ import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import * as HostProcess from "@egresscode/shared/HostProcess";
+import { delegatedRoleFromPrompt } from "@egresscode/shared/delegatedPrompt";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import { isAbsolutePath, isNetworkPath, isWindowsAbsolutePath } from "@egresscode/shared/path";
 import {
@@ -60,6 +61,10 @@ import {
   matchesGitReceiptRootDirectory,
   verifyDelegatedTaskExistingWorktree,
 } from "../mcp/delegatedTaskReceiptGitState.ts";
+import {
+  recordThreadMarketplaceScope,
+  type ThreadMarketplaceScope,
+} from "../mcp/marketplaceMcpScope.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import { parseGitCloneProgressLine } from "../project/gitCloneProgress.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -159,6 +164,7 @@ export interface ThreadLaunchInput {
   readonly linkOrigin?: OrchestrationV2LinkOrigin;
   /** The parent there, when that environment's agent delegated this as a task. */
   readonly delegatedFrom?: OrchestrationV2DelegatedFrom;
+  readonly marketplaceScope?: ThreadMarketplaceScope | undefined;
 }
 
 function isAbsoluteLaunchDirectory(directory: string, separator: string) {
@@ -2124,6 +2130,16 @@ const make = Effect.gen(function* () {
         const threadId =
           claimed.storedEvents.find((stored) => stored.event.type.startsWith("thread."))?.event
             .threadId ?? candidateThreadId;
+        if (input.delegatedFrom !== undefined) {
+          recordThreadMarketplaceScope(threadId, {
+            ...input.marketplaceScope,
+            subagent: input.marketplaceScope?.subagent ?? true,
+            role:
+              input.marketplaceScope?.role ?? delegatedRoleFromPrompt(input.initialMessage?.text),
+          });
+        } else if (input.marketplaceScope !== undefined) {
+          recordThreadMarketplaceScope(threadId, input.marketplaceScope);
+        }
         const committedThread = yield* threads
           .getThreadShell(threadId)
           .pipe(Effect.mapError(mapError(input, "resolve-project", threadId)));

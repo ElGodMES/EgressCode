@@ -363,4 +363,58 @@ describe("EC orchestration instructions", () => {
     }).join("\n\n");
     assert.include(testAdaptive, "Independent reviewer mandate:");
   });
+
+  it("keeps native single-agent instructions free of team delegation even with capabilities and rosterResolved", () => {
+    const sections = ecCodeOrchestrationSections(true, undefined, {
+      resolvedExecutionMode: "native",
+      activatedCapabilities: ["team", "checklist", "scratchpad"],
+    });
+    assert.equal(sections.length, 1);
+    const text = sections[0]!;
+    assert.include(text, "## Egress Code execution (native)");
+    assert.include(text, "ec_checklist");
+    assert.include(text, "ec_scratchpad");
+    assert.include(text, "ponytail");
+    assert.include(text, "superpowers");
+    assert.include(text, "filesystem");
+    for (const forbidden of [
+      "delegate_task",
+      "orchestrator_capabilities",
+      "Orchestrator leading an agent team",
+      "Team delegation:",
+      "Teammates are pre-resolved",
+      "task_status",
+      "task_cancel",
+    ]) {
+      assert.notInclude(text, forbidden);
+    }
+    assert.isBelow(Buffer.byteLength(text, "utf8"), 4_000);
+    assert.isBelow(
+      Buffer.byteLength(text, "utf8"),
+      Buffer.byteLength(EC_CODE_ORCHESTRATION_INSTRUCTIONS, "utf8"),
+    );
+    assert.notMatch(text, /\u2014/);
+
+    const acpNative = ecAcpPromptWithInstructions({
+      prompt: "Check the UI.",
+      state: {
+        interactionMode: "default",
+        hasEcMcp: true,
+        hasDeviceTools: true,
+        rosterResolved: true,
+        resolvedExecutionMode: "native",
+      },
+    });
+    assert.include(acpNative, "## Egress Code browser");
+    assert.include(acpNative, "## Egress Code devices");
+    assert.notInclude(acpNative, "acp-mcp-call");
+    assert.notInclude(acpNative, "delegate_task");
+
+    const systemNative = ecOrchestrationSystemPrompt(true, true, true, {
+      resolvedExecutionMode: "native",
+    });
+    assert.isDefined(systemNative);
+    assert.include(systemNative!, EC_CODE_DEVICE_TOOL_INSTRUCTIONS);
+    assert.notInclude(systemNative!, "delegate_task");
+  });
 });
