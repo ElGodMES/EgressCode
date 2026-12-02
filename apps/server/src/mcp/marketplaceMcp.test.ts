@@ -723,4 +723,133 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
           }),
       ),
   );
+
+  it.effect(
+    "filters specialized designer, research, and orchestrator roles with browserToolsAvailable and thread scope overrides",
+    () =>
+      withHarness(
+        {
+          platform: "linux",
+          binFiles: ["npx"],
+          settings: {
+            enabledMcpMarketplaceIds: [
+              "filesystem",
+              "memory",
+              "postgres",
+              "ponytail",
+              "superpowers",
+              "playwright",
+              "deepwiki",
+            ],
+            mcpMarketplaceCredentials: {
+              postgresDatabaseUrl: "postgres://ro:pw@localhost/app",
+            },
+          },
+        },
+        ({ env, marketplace }) =>
+          Effect.gen(function* () {
+            const designerServers = yield* marketplace.servers({
+              cwd: "/repo",
+              env,
+              role: "designer",
+            });
+            assert.deepEqual(
+              designerServers.map((server) => server.id),
+              ["filesystem", "ponytail", "superpowers", "playwright"],
+            );
+
+            const designNoBrowserServers = yield* marketplace.servers({
+              cwd: "/repo",
+              env,
+              role: "design",
+              browserToolsAvailable: false,
+            });
+            assert.deepEqual(
+              designNoBrowserServers.map((server) => server.id),
+              ["filesystem", "ponytail", "superpowers"],
+            );
+
+            const researcherServers = yield* marketplace.servers({
+              cwd: "/repo",
+              env,
+              role: "researcher",
+            });
+            assert.deepEqual(
+              researcherServers.map((server) => server.id),
+              ["filesystem", "ponytail", "superpowers", "deepwiki"],
+            );
+
+            const researchServers = yield* marketplace.servers({
+              cwd: "/repo",
+              env,
+              role: "research",
+            });
+            assert.deepEqual(
+              researchServers.map((server) => server.id),
+              ["filesystem", "ponytail", "superpowers", "deepwiki"],
+            );
+
+            const orchestratorNoBrowserServers = yield* marketplace.servers({
+              cwd: "/repo",
+              env,
+              role: "orchestrator",
+              browserToolsAvailable: false,
+            });
+            assert.deepEqual(
+              orchestratorNoBrowserServers.map((server) => server.id),
+              ["filesystem", "memory", "postgres", "ponytail", "superpowers", "deepwiki"],
+            );
+
+            const subagentOrchestratorServers = yield* marketplace.servers({
+              cwd: "/repo",
+              env,
+              subagent: true,
+              role: "orchestrator",
+            });
+            assert.deepEqual(
+              subagentOrchestratorServers.map((server) => server.id),
+              ["filesystem", "ponytail", "superpowers"],
+            );
+
+            const threadId = ThreadId.make("thread:role-scoped-overrides");
+            recordThreadMarketplaceScope(threadId, { subagent: true, role: "coder" });
+            yield* Effect.gen(function* () {
+              const threadResearchServers = yield* marketplace.servers({
+                cwd: "/repo",
+                env,
+                threadId,
+                role: "research",
+              });
+              assert.deepEqual(
+                threadResearchServers.map((server) => server.id),
+                ["filesystem", "ponytail", "superpowers", "deepwiki"],
+              );
+
+              const threadDesignerBrowserServers = yield* marketplace.servers({
+                cwd: "/repo",
+                env,
+                threadId,
+                role: "designer",
+                browserToolsAvailable: true,
+              });
+              assert.deepEqual(
+                threadDesignerBrowserServers.map((server) => server.id),
+                ["filesystem", "ponytail", "superpowers", "playwright"],
+              );
+
+              const threadDesignerNoBrowserServers = yield* marketplace.servers({
+                cwd: "/repo",
+                env,
+                threadId,
+                role: "designer",
+                browserToolsAvailable: false,
+              });
+              assert.deepEqual(
+                threadDesignerNoBrowserServers.map((server) => server.id),
+                ["filesystem", "ponytail", "superpowers"],
+              );
+            }).pipe(Effect.ensuring(Effect.sync(() => clearThreadMarketplaceScope(threadId))));
+          }),
+      ),
+  );
 });
