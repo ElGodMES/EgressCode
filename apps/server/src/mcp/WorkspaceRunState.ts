@@ -516,14 +516,17 @@ export function formatWorkspaceRunKey(
   kind: "run" | "session",
   identifier: string,
 ): string {
+  const plain = `${threadId}::${kind}:${identifier}`;
   if (
     !threadId.includes("::") &&
     !threadId.endsWith(":") &&
     !identifier.includes("::") &&
     !identifier.startsWith(":") &&
-    !threadId.startsWith(ENCODED_RUN_KEY_PREFIX)
+    !/[\r\n\u2028\u2029]/.test(threadId) &&
+    !/[\r\n\u2028\u2029]/.test(identifier) &&
+    !plain.startsWith(ENCODED_RUN_KEY_PREFIX)
   ) {
-    return `${threadId}::${kind}:${identifier}`;
+    return plain;
   }
   return `${ENCODED_RUN_KEY_PREFIX}${JSON.stringify([threadId, kind, identifier])}`;
 }
@@ -545,7 +548,7 @@ function parseRunKeyThreadId(runKey: string): string | undefined {
       return undefined;
     }
   }
-  const match = /^(.*)::(?:run|session):(.+)$/.exec(runKey);
+  const match = /^(.*)::(?:run|session):(.+)$/s.exec(runKey);
   return match?.[1] || undefined;
 }
 

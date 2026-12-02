@@ -67,7 +67,16 @@ describe("WorkspaceRunState store", () => {
   effectIt.effect.each(
     (["compaction", "first boundary", "advanced boundary", "explicit clear"] as const).flatMap(
       (reset) =>
-        (["legacy", "session first", "run first"] as const).map((order) => ({ reset, order })),
+        (
+          [
+            "legacy",
+            "session first",
+            "run first",
+            "formatted session with newline",
+            "legacy session with newline",
+            "versioned prefix thread",
+          ] as const
+        ).map((order) => ({ reset, order })),
     ),
   )("invalidates only the target thread's run-only caches on $reset ($order)", ({ reset, order }) =>
     Effect.gen(function* () {
@@ -156,7 +165,17 @@ describe("WorkspaceRunState store", () => {
       let otherThread = "alpha::beta";
       let targetRunKey = "alpha::run:r1";
       let otherRunKey = "alpha::beta::run:r1";
-      if (order !== "legacy") {
+      if (order === "formatted session with newline") {
+        targetRunKey = yield* resolveRunKey(sessionThread, "s\nr");
+        expect(targetRunKey).toBe(formatWorkspaceRunKey(sessionThread, "session", "s\nr"));
+        expect.soft(targetRunKey).not.toBe("alpha::session:s\nr");
+      } else if (order === "legacy session with newline") {
+        targetRunKey = "alpha::session:s\nr";
+      } else if (order === "versioned prefix thread") {
+        targetThread = "ec-runkey:v1";
+        targetRunKey = yield* resolveRunKey(targetThread, "", makeRun("r1", 1, "running"));
+        expect(targetRunKey).toBe(formatWorkspaceRunKey(targetThread, "run", "r1"));
+      } else if (order !== "legacy") {
         const sessionKey = yield* resolveRunKey(sessionThread, "s::run:r");
         const runKey = yield* resolveRunKey(runThread, "", makeRun("r", 1, "running"));
         expect.soft(sessionKey).not.toBe(runKey);
