@@ -730,6 +730,8 @@ describe("ServerSettings agentRoles across versions", () => {
     expect(inspector?.prompt).toContain("force:true");
     expect(inspector?.prompt).toContain("Inspector budget warning");
 
+    expect(WORKSPACE_DEFAULT_READ_LINES).toBe(200);
+
     const previousReadLimitDefaults = [
       {
         id: "planner",
@@ -760,7 +762,7 @@ describe("ServerSettings agentRoles across versions", () => {
     for (const older of previousReadLimitDefaults) {
       for (const limits of [
         "<=12 slices/call, max_lines <= 1500 / default 500, 1500-line batch cap",
-        `<=${WORKSPACE_MAX_BATCH_READ_SLICES} slices/call, max_lines <= ${WORKSPACE_MAX_READ_LINES} / default ${WORKSPACE_DEFAULT_READ_LINES}, ${WORKSPACE_MAX_BATCH_READ_LINES}-line batch cap`,
+        `<=${WORKSPACE_MAX_BATCH_READ_SLICES} slices/call, max_lines <= ${WORKSPACE_MAX_READ_LINES} / default 500, ${WORKSPACE_MAX_BATCH_READ_LINES}-line batch cap`,
       ]) {
         const prompt = older.prompt.replace(
           "<=6 slices/call, max_lines <= 200 / default 120, 600-line batch cap",

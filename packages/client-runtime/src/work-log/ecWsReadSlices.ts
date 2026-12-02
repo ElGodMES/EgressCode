@@ -239,9 +239,10 @@ const STANDARD_READ_HEADER_PATTERN =
   /^(.+?)(?: \[(\S+) (.+?) L\d+-L\d+\])? L(\d+)-(\d+)\/(\d+) \(.*\)$/;
 const PAST_EOF_HEADER_PATTERN =
   /^(.+?)(?: \[(\S+) (.+?) L\d+-L\d+\])? \[past_eof(?::[^\]]*)?\](?: \(.*\))?$/;
-const DEDUP_COLON_STUB_PATTERN = /^(.+?): already read earlier in this run at L(\d+)-L?(\d+)\b.*$/;
+const DEDUP_COLON_STUB_PATTERN =
+  /^(.+?): already read earlier in this (?:run|conversation) at L(\d+)-L?(\d+)\b.*$/;
 const DEDUP_BRACKET_STUB_PATTERN =
-  /^(.+?) L(\d+)-L?(\d+) \[already read earlier in this run[^\]]*\]$/;
+  /^(.+?) L(\d+)-L?(\d+) \[already read earlier in this (?:run|conversation)[^\]]*\]$/;
 
 function extractTextFromOutput(value: unknown): string | undefined {
   if (typeof value === "string") {

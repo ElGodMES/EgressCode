@@ -29,7 +29,7 @@ const READ_BLOCK_HEADER_RE = /^(.+) L(\d+)-(\d+)\/(\d+) \(([^)]+)\)$/;
 const OMITTED_READ_BLOCK_RE =
   /^(.+) \[omitted: batch output cap reached; re-read with start_line=(\d+)\]$/;
 const WORKSPACE_DEDUP_STUB_RE =
-  /^(.+): already read earlier in this run at L(\d+)-L(\d+); pass force: true to re-read(?: \[stall_warning: [^\]]+\])?$/;
+  /^(.+): already read earlier in this (?:run|conversation) at L(\d+)-L(\d+); pass force: true to re-read(?: \[stall_warning: [^\]]+\])?$/;
 const SYMBOL_HEADER_SUFFIX_RE = /^(.+) \[([^\]]+) L(\d+)-L(\d+)\]$/;
 const READ_LINE_PREFIX_RE = /^\d+\| /;
 const ANTIGRAVITY_SPILL_RELATIVE_RE = /^[^/\\]+\/\.system_generated\/steps\/[^/\\]+\/output\.txt$/;

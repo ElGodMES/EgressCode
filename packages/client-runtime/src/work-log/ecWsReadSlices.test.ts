@@ -262,6 +262,14 @@ describe("parseEcWsReadSlicesFromToolCall", () => {
   });
 
   it("parses ec_ws_read block headers from output/detail when args are missing while still rejecting summarized args", () => {
+    for (const stub of [
+      "src/seen.ts: already read earlier in this conversation at L10-L40; pass force: true to re-read",
+      "src/seen.ts L10-L40 [already read earlier in this conversation]",
+    ]) {
+      const slices = parseEcWsReadSlicesFromToolCall({ toolName: "ec_ws_read", detail: stub });
+      expect(slices?.map((slice) => slice.chipLabel)).toEqual(["src/seen.ts:10-40"]);
+    }
+
     const outputText = [
       "src/live.ts L1-20/100 (typescript, 2048B, truncated, next_start_line=21)\n1| const a = 1;",
       "src/worker.ts [fn process_batch L118-L175] [omitted: batch output cap reached; re-read with start_line=118]",

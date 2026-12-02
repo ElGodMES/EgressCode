@@ -6,6 +6,7 @@ import {
   ORCHESTRATOR_MCP_MAX_WAIT_TIMEOUT_MS,
   OrchestratorMcpDelegateTaskInput,
   OrchestratorMcpDelegateTaskResult,
+  OrchestratorMcpTaskStatusInput,
   OrchestratorMcpThreadDetail,
   OrchestratorMcpThreadRun,
   OrchestratorMcpThreadWaitResult,
@@ -19,6 +20,16 @@ const decodeThreadRun = Schema.decodeUnknownSync(OrchestratorMcpThreadRun);
 const decodeThreadWaitResult = Schema.decodeUnknownSync(OrchestratorMcpThreadWaitResult);
 
 describe("orchestrator MCP contracts", () => {
+  it("decodes task status requests with or without a transcript preference", () => {
+    const decode = Schema.decodeUnknownSync(OrchestratorMcpTaskStatusInput);
+    const request = { taskId: "node-task-1" };
+    expect(decode(request)).toEqual(request);
+    for (const includeFullTranscript of [true, false]) {
+      const input = { ...request, includeFullTranscript };
+      expect(decode(input)).toEqual(input);
+    }
+  });
+
   it("decodes cross-provider delegated task requests and durable results", () => {
     expect(ORCHESTRATOR_MCP_DEFAULT_WAIT_TIMEOUT_MS).toBe(120_000);
     expect(ORCHESTRATOR_MCP_MAX_WAIT_TIMEOUT_MS).toBe(300_000);
