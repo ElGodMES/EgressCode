@@ -64,63 +64,28 @@ update it with `git pull` and a rebuild.
 
 ## Desktop app
 
-Download a release from [GitHub Releases](https://github.com/ElGodMES/EgressCode/releases),
-or use a package manager:
+Download a release from [GitHub Releases](https://github.com/ElGodMES/EgressCode/releases):
 
-| Platform           | Install                                                      |
-| ------------------ | ------------------------------------------------------------ |
-| Windows            | `winget install EgressCode.EgressCode`                       |
-| Windows (Scoop)    | `scoop install extras/eccode`                                |
-| macOS              | `brew install --cask eccode`                                 |
-| Debian, Ubuntu     | `sudo apt install ./EgressCode-*.deb`                        |
-| Arch Linux         | `yay -S eccode-bin`                                          |
-| Arch Linux nightly | `yay -S eccode-nightly-bin`                                  |
-| Nix                | `nix profile add github:NixOS/nixpkgs/nixos-unstable#eccode` |
+| Platform    | Architectures                          | Package & Notes                                                                                   |
+| ----------- | -------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| **Windows** | `x64`, `arm64`                         | NSIS installer (`.exe`), bundles local server, installs `ec` CLI, supports WSL environments.      |
+| **macOS**   | `arm64` (Apple Silicon), `x64` (Intel) | Disk image (`.dmg`), bundles local server and `ec` CLI (`ec app` opens any folder from terminal). |
+| **Linux**   | `x86_64`, `arm64`                      | AppImage (`.AppImage`), bundles local server and `ec` CLI.                                        |
+
+To build desktop installers locally from source with Vite+, run `vp run dist:desktop:win`, `vp run dist:desktop:dmg`, or `vp run dist:desktop:linux` (see the [development runbook](../operations/development.md)).
 
 ### Linux
 
-AppImage and `.deb` downloads are available for x86_64 and ARM64. Check your
-architecture with `uname -m`: for `x86_64`, choose a file ending in
-`x86_64.AppImage` or `amd64.deb`; for `aarch64`, choose `arm64.AppImage` or
-`arm64.deb`.
+AppImage downloads are available for x86_64 and ARM64. Check your architecture with `uname -m`: for `x86_64`, choose a file ending in `x86_64.AppImage`; for `aarch64`, choose `arm64.AppImage`.
 
-To launch an AppImage, open a terminal in its download folder. Replace
-`EgressCode.AppImage` below with the exact filename you downloaded:
+To launch an AppImage, open a terminal in its download folder. Replace `EgressCode-*.AppImage` below with the exact filename you downloaded:
 
 ```bash
-chmod +x ./EgressCode.AppImage
-./EgressCode.AppImage
+chmod +x ./EgressCode-*.AppImage
+./EgressCode-*.AppImage
 ```
 
-The `.deb` updates itself like the other desktop builds. It asks for your
-password to install each update. If your desktop has no password prompt, the
-update fails. Download the new `.deb` and install it the same way.
-
-The AUR packages currently support x86_64 only; on ARM64, use the AppImage.
-Update AUR installs with your AUR helper, such as `yay -Syu`, instead of the
-in-app updater.
-
-### Nix (nixpkgs)
-
-Egress Code is maintained in [nixpkgs](https://github.com/NixOS/nixpkgs).
-The command above installs from `nixos-unstable` and requires Nix 2.30 or later with
-`nix-command` and `flakes` enabled. Launch the desktop app with `eccode-desktop`;
-the package also includes the `ec` command.
-
-On NixOS, you can instead add the package to your system configuration, using
-a nixpkgs revision that includes `eccode`:
-
-```nix
-environment.systemPackages = [ pkgs.eccode ];
-```
-
-Apply the change with `sudo nixos-rebuild switch`. For Home Manager, add
-`pkgs.eccode` to `home.packages` and run `home-manager switch`.
-
-Update a profile installation with `nix profile upgrade eccode`. For NixOS or
-Home Manager, update your configuration's nixpkgs input or channel and rebuild.
-Nix manages both the desktop app and the bundled
-`ec` command; use Nix to update them instead of the in-app updater or `ec update`.
+To update an AppImage install, use the in-app updater or download the newer `.AppImage` from [GitHub Releases](https://github.com/ElGodMES/EgressCode/releases).
 
 ### The `ec` command
 
@@ -162,24 +127,21 @@ folder paths, so in the web app use **Add project** instead.
 
 ## Mobile app
 
-Install Egress Code from the
-[App Store](https://apps.apple.com/us/app/eccode-remote-claude-more/id6787819824) or
-[Google Play](https://play.google.com/store/apps/details?id=com.egresscode.app).
-The phone connects to a server on another machine. Follow
-[remote access](./remote-access.md) to link it with a pairing URL or code.
+The native React Native companion in [`apps/mobile`](../../apps/mobile) pairs
+with any running Desktop or CLI server via `ec up` or `ec pair` over LAN,
+Tailscale, or the built-in tunnel ([remote access](./remote-access.md)).
 
-Store links and QR codes are also available in **Settings → About → Mobile app**
-on web and desktop. The store apps work with both stable and Nightly servers. Test builds are optional:
-
-- **iPhone and iPad:** TestFlight is invite-only.
-- **Android:** download an APK from the
-  [Android beta releases](https://github.com/ElGodMES/EgressCode/releases?q=android-beta-).
+- **Android beta APKs:** Published on
+  [GitHub Releases](https://github.com/ElGodMES/EgressCode/releases?q=android-beta-)
+  when available.
+- **Build from source:** Install locally onto an iOS Simulator, Android
+  Emulator, or connected device with `vp run mobile:install <ios|android>` (see
+  the [development runbook](../operations/development.md)).
 
 If the app crashes during launch, open Settings → Diagnostics on the next launch
 that succeeds. It lists startup crashes from the last 7 days with the error and
-component stack that store crash reports leave out. Copy the report and paste it
-into a GitHub issue. Error messages can quote values from the app, so read it over
-before sharing.
+component stack. Copy the report and paste it into a GitHub issue. Error
+messages can quote values from the app, so read it over before sharing.
 
 ## Providers
 

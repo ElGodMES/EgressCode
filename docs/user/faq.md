@@ -41,7 +41,7 @@ Your agents run wherever Egress Code runs: your desktop, a server, a VPS. You co
 
 ## How do I use Egress Code on my phone?
 
-Get the [iOS](https://apps.apple.com/us/app/eccode-remote-claude-more/id6787819824) or [Android](https://play.google.com/store/apps/details?id=com.egresscode.app) app, then connect it to your computer with EC Connect or a pairing link. The phone is a remote. Your computer does the work and needs to stay on. [Mobile setup](./install.md#mobile-app) · [Remote access](./remote-access.md)
+Build the mobile companion from source ([`apps/mobile`](../../apps/mobile)) or install an Android beta APK from [GitHub Releases](https://github.com/ElGodMES/EgressCode/releases?q=android-beta-) when available, then connect it to your computer with `ec up`, `ec pair`, or EC Connect. The phone is a remote. Your computer does the work and needs to stay on. [Mobile setup](./install.md#mobile-app) · [Remote access](./remote-access.md)
 
 ## Why does EC Connect keep disconnecting?
 
