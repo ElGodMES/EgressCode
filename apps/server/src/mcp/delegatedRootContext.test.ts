@@ -1537,6 +1537,71 @@ describe("delegatedRootContext", () => {
       ).pipe(Effect.provide(configuredRootContextLayer)),
   );
 
+  it.effect("keeps every active checklist path at the exact byte boundary", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const teamScope = yield* teamScratchpadScope(ThreadId.make("thread:checklist-boundary"));
+      const prefix = "- [in_progress] active Check the files | files=[";
+      const suffix = "]; [...more item details via ec_checklist]";
+      const files = Array.from(
+        { length: 27 },
+        (_, index) => `src/${"nested/".repeat(19)}${index}.ts`,
+      );
+      files.push("a");
+      files[0] = "x".repeat(4_096 - utf8ByteLength(prefix + files.join(", ") + suffix)) + files[0];
+      yield* mutateTeamChecklist(teamScope, {
+        action: "set",
+        items: [
+          {
+            id: "active",
+            text: "Check the files",
+            status: "in_progress",
+            files,
+            verifyCmd: "v".repeat(2_000),
+          },
+        ],
+      });
+      const context = yield* loadPreinjectedRootContext(createDelegatedRootContextLoader(), {
+        root,
+        teamScope,
+        role: "coder",
+        activeChecklistItemId: "active",
+        task: "Check the files",
+      });
+      expect(context?.match(/- \[in_progress\][^\n]*/)?.[0]).toBe(
+        prefix + files.join(", ") + suffix,
+      );
+    }).pipe(Effect.scoped, Effect.provide(configuredRootContextLayer)),
+  );
+
+  it.effect("keeps the active duplicate lesson in an unbound workspace", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped();
+      yield* fs.makeDirectory(path.join(root, ".agents"));
+      yield* fs.writeFileString(
+        path.join(root, ".agents", "lessons.md"),
+        [
+          "## 2026-11-18",
+          "- [11111111] Keep the build deterministic.",
+          '  <!-- ec_lesson: {"status":"retired"} -->',
+          "- [22222222] Keep the build deterministic.",
+          '  <!-- ec_lesson: {"status":"active"} -->',
+          "",
+        ].join("\n"),
+      );
+      const context = yield* createDelegatedRootContextLoader().load({
+        root,
+        role: "coder",
+        task: "Keep the build deterministic.",
+      });
+      expect(context).toContain("[22222222] Keep the build deterministic.");
+      expect(context).not.toContain("[11111111]");
+    }).pipe(Effect.scoped, Effect.provide(configuredRootContextLayer)),
+  );
+
   it.effect.each(["ample", "tight", "long details"] as const)(
     "renders active checklist files within the byte budget (%s)",
     (budget) =>

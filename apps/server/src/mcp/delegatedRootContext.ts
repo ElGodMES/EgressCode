@@ -1153,6 +1153,11 @@ function escapeXmlText(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
+function isInactiveLesson(lesson: LessonEntry): boolean {
+  const status = metadataString(lesson.extraMetadata?.status);
+  return status === "superseded" || status === "retired";
+}
+
 function metadataString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
@@ -1981,25 +1986,29 @@ function formatChecklistItemLine(
   const close = files.length ? "]" : "";
   const separator = files.length ? "; " : " | ";
   const suffix = detailText ? separator + detailText : "";
-  const full = prefix + files.join(", ") + close + suffix;
+  const allFilesLine = prefix + files.join(", ") + close;
+  const full = allFilesLine + suffix;
   if (utf8ByteLength(full) <= maxBytes) return full;
 
   const marker = "; [...more item details via ec_checklist]";
-  const prefixBudget = maxBytes - utf8ByteLength(close + marker);
-  const available = prefixBudget - utf8ByteLength(prefix);
-  const omitted = (count: number) => `... (+${files.length - count} more)`;
-  const kept: string[] = [];
-  let used = 0;
-  for (const file of files) {
-    const count = kept.length + 1;
-    const nextUsed = used + utf8ByteLength(file) + (count > 1 ? 2 : 0);
-    const reserve = count < files.length ? 2 + utf8ByteLength(omitted(count)) : 0;
-    if (nextUsed + reserve > available) break;
-    kept.push(file);
-    used = nextUsed;
+  const prefixBudget = maxBytes - utf8ByteLength(marker);
+  let line = allFilesLine;
+  if (utf8ByteLength(allFilesLine) > prefixBudget) {
+    const available = prefixBudget - utf8ByteLength(prefix + close);
+    const omitted = (count: number) => `... (+${files.length - count} more)`;
+    const kept: string[] = [];
+    let used = 0;
+    for (const file of files) {
+      const count = kept.length + 1;
+      const nextUsed = used + utf8ByteLength(file) + (count > 1 ? 2 : 0);
+      const reserve = count < files.length ? 2 + utf8ByteLength(omitted(count)) : 0;
+      if (nextUsed + reserve > available) break;
+      kept.push(file);
+      used = nextUsed;
+    }
+    if (kept.length < files.length) kept.push(omitted(kept.length));
+    line = prefix + kept.join(", ") + close;
   }
-  if (kept.length < files.length) kept.push(omitted(kept.length));
-  let line = prefix + kept.join(", ") + close;
   if (utf8ByteLength(line) > prefixBudget) {
     return truncateUtf8OnLineBoundary(summary, maxBytes, marker.trimStart()).text;
   }
@@ -2458,6 +2467,7 @@ export function createDelegatedRootContextLoader(options?: {
             [],
             (lesson) => lesson.id,
             (lesson) => lesson.text,
+            isInactiveLesson,
           );
         } else if (before !== undefined && fallbackLessons !== null) {
           if (fallbackLessons.length === 0) {
@@ -2478,10 +2488,7 @@ export function createDelegatedRootContextLoader(options?: {
               before.visibleStored.map(({ entry }) => entry),
               (lesson) => lesson.id,
               (lesson) => lesson.text,
-              (lesson) => {
-                const status = metadataString(lesson.extraMetadata?.status);
-                return status === "superseded" || status === "retired";
-              },
+              isInactiveLesson,
             );
             const normalized = ({ id, text, updatedAt, extraMetadata }: LessonEntry) => ({
               id,

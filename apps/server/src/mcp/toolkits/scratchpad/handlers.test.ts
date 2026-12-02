@@ -56,6 +56,7 @@ import {
   mutateTeamChecklist,
   mutateTeamScratchpad,
   readFullTeamScratchpad,
+  readTeamChecklist,
   readTeamDelegatedTaskContext,
   readTeamScratchpad,
   recordAdaptiveStateToScratchpadStore,
@@ -1061,6 +1062,102 @@ it.effect(
     ).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect("ec_checklist rejects replacing a small checklist read that stripped metadata", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const configLayer = Layer.succeedContext(
+        yield* Layer.build(
+          ServerConfig.layerTest(process.cwd(), { prefix: "ec-checklist-lossy-" }),
+        ),
+      );
+      const threadId = ThreadId.make("thread-checklist-lossy");
+      const makeLayer = makeCallerLayer({ [threadId]: liveThreadShell(threadId) }, configLayer);
+      yield* Effect.gen(function* () {
+        const toolkit = yield* ScratchpadToolkit;
+        const scope = yield* teamScratchpadScope(threadId);
+        const item = {
+          id: "pending",
+          text: "Verify the change",
+          status: "pending" as const,
+          files: ["src/check.ts"],
+          verifyCmd: "node --test",
+          acceptanceCriteria: "All tests pass",
+        };
+        yield* mutateTeamChecklist(scope, { action: "set", items: [item] });
+        const snapshot = (yield* lastResult(toolkit.handle("ec_checklist", { action: "read" })))!;
+        expect(snapshot).toMatchObject({
+          revision: expect.stringMatching(/:partial$/),
+          truncated: true,
+        });
+        expect(snapshot.items).toEqual([{ id: item.id, text: item.text, status: item.status }]);
+        const error = yield* expectMcpFailure(
+          lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "set",
+              items: snapshot.items.map(({ id, text, status }) => ({ id, text, status })),
+              expectedRevision: snapshot.revision,
+            }),
+          ),
+        );
+        expect(error.message).toContain("partial checklist snapshot");
+        const stored = yield* lastResult(
+          toolkit.handle("ec_checklist", { action: "read", id: item.id }),
+        );
+        expect(stored?.items).toEqual([item]);
+      }).pipe(Effect.provide(makeLayer(threadId, false)));
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([
+  { expectedRevision: "stale", error: "revision_conflict" },
+  { expectedRevision: undefined, error: "expected_revision_required" },
+])("ec_checklist bounds a large $error response", ({ expectedRevision, error }) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const configLayer = Layer.succeedContext(
+        yield* Layer.build(
+          ServerConfig.layerTest(process.cwd(), { prefix: "ec-checklist-conflict-" }),
+        ),
+      );
+      const threadId = ThreadId.make("thread-checklist-conflict");
+      const makeLayer = makeCallerLayer({ [threadId]: liveThreadShell(threadId) }, configLayer);
+      yield* Effect.gen(function* () {
+        const toolkit = yield* ScratchpadToolkit;
+        const scope = yield* teamScratchpadScope(threadId);
+        const items = Array.from({ length: 40 }, (_, index) => ({
+          id: `item-${index}`,
+          text: "x".repeat(500),
+          status: "pending" as const,
+        }));
+        const { revision } = yield* mutateTeamChecklist(scope, { action: "set", items });
+        const failure = yield* expectMcpFailure(
+          lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "set",
+              items: [{ text: "Replace checklist" }],
+              ...(expectedRevision === undefined ? {} : { expectedRevision }),
+            }),
+          ),
+        );
+        expect(Buffer.byteLength(failure.message, "utf8")).toBeLessThanOrEqual(16_384);
+        const payload = JSON.parse(failure.message.slice(failure.message.indexOf("{")));
+        expect(payload).toMatchObject({
+          error,
+          currentRevision: revision,
+          ...(expectedRevision === undefined ? {} : { expectedRevision }),
+          truncated: true,
+          totalItems: 40,
+        });
+        expect(payload.omittedItemCount).toBe(40 - payload.items.length);
+        expect(payload.omittedItemCount).toBeGreaterThan(0);
+        expect(payload.note).toContain('ec_checklist(action="read", offset=');
+        expect((yield* readTeamScratchpad(threadId)).checklist).toEqual(items);
+      }).pipe(Effect.provide(makeLayer(threadId, false)));
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("ec_checklist rejects replacing a capped or paged snapshot", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -1215,11 +1312,12 @@ it.effect("ec_checklist persists typed metadata and validates DAG mutations atom
           expect(failure.code).toBe("invalid_request");
           expect(failure.message).toMatch(message);
         }
+        const { revision: fullRevision } = yield* readTeamChecklist(scope);
         const setCycle = yield* expectMcpFailure(
           lastResult(
             toolkit.handle("ec_checklist", {
               action: "set",
-              expectedRevision: updated!.revision,
+              expectedRevision: fullRevision,
               items: [
                 { id: "one", text: "First", dependsOn: ["two"] },
                 { id: "two", text: "Second", dependsOn: ["one"] },
@@ -1233,7 +1331,7 @@ it.effect("ec_checklist persists typed metadata and validates DAG mutations atom
         yield* lastResult(
           toolkit.handle("ec_checklist", {
             action: "clear",
-            expectedRevision: updated!.revision,
+            expectedRevision: fullRevision,
             onlyCompleted: true,
           }),
         );

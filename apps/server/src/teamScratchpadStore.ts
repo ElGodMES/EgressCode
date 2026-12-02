@@ -1212,6 +1212,45 @@ const buildChecklistResult = (
   };
 };
 
+const formatChecklistRevisionError = (
+  summary: string,
+  metadata: {
+    readonly error: "revision_conflict" | "expected_revision_required";
+    readonly currentRevision: string;
+    readonly expectedRevision?: string;
+  },
+  items: ReadonlyArray<TeamScratchpadChecklistItem>,
+): OrchestratorMcpFailure => {
+  const maxBytes = 8_192;
+  const messageFor = (payload: object) => `${summary} ${JSON.stringify(payload)}`;
+  const wireBytes = (message: string) => utf8ByteLength(JSON.stringify(message));
+  let message = messageFor({ ...metadata, items });
+  if (wireBytes(message) > maxBytes) {
+    const payload = {
+      ...metadata,
+      items: [] as TeamScratchpadChecklistItem[],
+      truncated: true,
+      totalItems: items.length,
+      omittedItemCount: items.length,
+      note: 'Use ec_checklist(action="read", offset=..., limit=...) to reconcile all items before retrying.',
+    };
+    if (wireBytes(messageFor(payload)) > maxBytes && metadata.expectedRevision !== undefined) {
+      payload.expectedRevision = `${metadata.expectedRevision.slice(0, 64)}...`;
+    }
+    let bytes = wireBytes(messageFor(payload));
+    for (const { id, text, status, owner } of items) {
+      const slim = { id, text, status, ...(owner === undefined ? {} : { owner }) };
+      const addedBytes = wireBytes(JSON.stringify(slim)) - 2 + (payload.items.length > 0 ? 1 : 0);
+      if (bytes + addedBytes > maxBytes) break;
+      bytes += addedBytes;
+      payload.items.push(slim);
+      payload.omittedItemCount--;
+    }
+    message = messageFor(payload);
+  }
+  return new OrchestratorMcpFailure({ code: "invalid_request", message });
+};
+
 const checkChecklistRevision = (input: {
   readonly action: string;
   readonly requireWhenPopulated: boolean;
@@ -1232,29 +1271,20 @@ const checkChecklistRevision = (input: {
       });
     }
     if (expected !== currentRevision) {
-      const payload = JSON.stringify({
-        error: "revision_conflict",
-        expectedRevision: expected,
-        currentRevision,
-        items: formatChecklistItems(input.currentItems),
-      });
-      return new OrchestratorMcpFailure({
-        code: "invalid_request",
-        message: `Checklist revision conflict: expected '${expected}', current '${currentRevision}'. Reconcile with the current items and retry with expectedRevision='${currentRevision}'. ${payload}`,
-      });
+      return formatChecklistRevisionError(
+        "Checklist revision conflict. Reconcile with the current items and retry with the current revision.",
+        { error: "revision_conflict", expectedRevision: expected, currentRevision },
+        formatChecklistItems(input.currentItems),
+      );
     }
     return null;
   }
   if (input.requireWhenPopulated && populated) {
-    const payload = JSON.stringify({
-      error: "expected_revision_required",
-      currentRevision,
-      items: formatChecklistItems(input.currentItems),
-    });
-    return new OrchestratorMcpFailure({
-      code: "invalid_request",
-      message: `Action '${input.action}' on a populated checklist requires 'expectedRevision'. Reconcile with the current items and retry with expectedRevision='${currentRevision}'. ${payload}`,
-    });
+    return formatChecklistRevisionError(
+      `Action '${input.action}' on a populated checklist requires 'expectedRevision'. Reconcile with the current items and retry with the current revision.`,
+      { error: "expected_revision_required", currentRevision },
+      formatChecklistItems(input.currentItems),
+    );
   }
   return null;
 };

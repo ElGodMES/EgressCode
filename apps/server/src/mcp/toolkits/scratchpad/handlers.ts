@@ -651,7 +651,7 @@ const extendChecklistCap = Effect.fn("ScratchpadHandlers.extendChecklistCap")(fu
 });
 
 function slimChecklistItem({ id, text, status, owner }: OrchestrationV2ThreadScratchpadItem) {
-  return { id, text, status, ...(owner ? { owner } : {}) };
+  return { id, text, status, ...(owner !== undefined ? { owner } : {}) };
 }
 
 function capChecklistForInline<
@@ -660,12 +660,20 @@ function capChecklistForInline<
     readonly items: ReadonlyArray<OrchestrationV2ThreadScratchpadItem>;
   },
 >(response: Extra, capBytes: number, activeIds: ReadonlySet<string>, allItems = response.items) {
-  const items: OrchestrationV2ThreadScratchpadItem[] = response.items.map((item) =>
-    activeIds.has(item.id) ? item : slimChecklistItem(item),
-  );
+  let hasStrippedFields = false;
+  const items: OrchestrationV2ThreadScratchpadItem[] = response.items.map((item) => {
+    if (activeIds.has(item.id)) return item;
+    const slim = slimChecklistItem(item);
+    hasStrippedFields ||= Object.entries(item).some(
+      ([key, value]) => value !== undefined && !Object.hasOwn(slim, key),
+    );
+    return slim;
+  });
   const result = { ...response, items };
   const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value), "utf8");
-  if (items.length === allItems.length && jsonBytes(result) <= capBytes) return result;
+  if (!hasStrippedFields && items.length === allItems.length && jsonBytes(result) <= capBytes) {
+    return result;
+  }
 
   const partial = {
     ...result,
