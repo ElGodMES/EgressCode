@@ -659,15 +659,23 @@ function capChecklistForInline<
     readonly revision: string;
     readonly items: ReadonlyArray<OrchestrationV2ThreadScratchpadItem>;
   },
->(response: Extra, capBytes: number, activeIds: ReadonlySet<string>) {
+>(response: Extra, capBytes: number, activeIds: ReadonlySet<string>, allItems = response.items) {
   const items: OrchestrationV2ThreadScratchpadItem[] = response.items.map((item) =>
     activeIds.has(item.id) ? item : slimChecklistItem(item),
   );
   const result = { ...response, items };
   const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value), "utf8");
-  let bytes = jsonBytes(result);
-  if (bytes <= capBytes) return result;
+  if (items.length === allItems.length && jsonBytes(result) <= capBytes) return result;
 
+  const partial = {
+    ...result,
+    revision: `${response.revision}:partial`,
+    truncated: true,
+    totalItems: allItems.length,
+    omittedItemIds: [] as string[],
+    note: 'Use action="read" with id or offset/limit for omitted items or details. Use add_item/update_item/remove_item instead of set.',
+  };
+  let bytes = jsonBytes(partial);
   const discard = (active: boolean) => {
     for (let i = items.length - 1; i >= 0 && bytes > capBytes; i--) {
       if (activeIds.has(items[i]!.id) !== active) continue;
@@ -693,7 +701,15 @@ function capChecklistForInline<
     replaceItem(i, slimChecklistItem(items[i]!));
   }
   discard(true);
-  return result;
+  const retained = new Set(items.map((item) => item.id));
+  for (const item of allItems) {
+    if (retained.has(item.id)) continue;
+    const addedBytes = jsonBytes(item.id) + (partial.omittedItemIds.length > 0 ? 1 : 0);
+    if (bytes + addedBytes > capBytes) continue;
+    partial.omittedItemIds.push(item.id);
+    bytes += addedBytes;
+  }
+  return partial;
 }
 
 const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input: ChecklistInput) {
@@ -717,19 +733,27 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
       (id): id is string => id !== undefined && id.length > 0,
     );
     const owner = input.owner?.trim();
-    const items = result.items.filter(
-      (item) =>
-        ids.every((id) => item.id === id) &&
-        (input.status === undefined || item.status === input.status) &&
-        (input.onlyCompleted !== true || item.status === "completed") &&
-        (owner === undefined || item.owner === owner),
-    );
+    const offset = input.offset ?? 0;
+    const items = result.items
+      .filter(
+        (item) =>
+          ids.every((id) => item.id === id) &&
+          (input.status === undefined || item.status === input.status) &&
+          (input.onlyCompleted !== true || item.status === "completed") &&
+          (owner === undefined || item.owner === owner),
+      )
+      .slice(offset, input.limit === undefined ? undefined : offset + input.limit);
     const activeIds = new Set(
       ids.length
         ? ids
         : items.filter((item) => item.status === "in_progress").map((item) => item.id),
     );
-    return capChecklistForInline({ revision: result.revision, items }, capBytes, activeIds);
+    return capChecklistForInline(
+      { revision: result.revision, items },
+      capBytes,
+      activeIds,
+      result.items,
+    );
   }
 
   const context = yield* requireMutatingChecklistCaller();

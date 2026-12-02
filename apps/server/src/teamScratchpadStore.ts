@@ -1224,6 +1224,13 @@ const checkChecklistRevision = (input: {
   const currentRevision = input.currentRevision ?? input.current.revision;
   if (input.expectedRevision !== undefined) {
     const expected = input.expectedRevision.trim();
+    if (expected.endsWith(":partial")) {
+      return new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message:
+          "A partial checklist snapshot cannot authorize a replacement. Use a complete checklist revision or mutate individual items without the partial token.",
+      });
+    }
     if (expected !== currentRevision) {
       const payload = JSON.stringify({
         error: "revision_conflict",

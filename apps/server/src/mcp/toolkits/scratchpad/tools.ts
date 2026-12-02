@@ -144,7 +144,7 @@ export const ScratchpadToolkit = Toolkit.make(
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("ec_checklist", {
     description:
-      "Read/update checklist. Lead: extend_cap needs the item, reason and a positive total (default +8 reviews/+6 fixes). Full access grants now. Else first grant needs proven exhaustion/progress. At ceiling use +1 fix/+0 reviews. On awaiting_user, wait in Mission Control.",
+      "Lead extend_cap: item, reason, >0 rounds (default +8 reviews/+6 fixes). Full access grants. Else prove exhaustion/progress for first grant. Ceiling +1 fix/+0 reviews. awaiting_user: wait in Mission Control.",
     parameters: Schema.Struct({
       ...ChecklistMetadataParams,
       action: Schema.Literals([
@@ -165,6 +165,10 @@ export const ScratchpadToolkit = Toolkit.make(
       status: Schema.optional(ChecklistItemStatus),
       owner: Schema.optional(Schema.String.check(Schema.isMaxLength(48))),
       onlyCompleted: Schema.optional(Schema.Boolean),
+      offset: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+      limit: Schema.optional(
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(100)),
+      ),
       enforceEvidenceGate: Schema.optional(Schema.Boolean),
       requireVerificationEvidence: Schema.optional(Schema.Boolean),
       reason: Schema.optional(ChecklistMetadataText),
@@ -191,6 +195,10 @@ export const ScratchpadToolkit = Toolkit.make(
       extension: Schema.optionalKey(Schema.Literals(["awaiting_user", "granted"])),
       revision: Schema.String,
       items: Schema.Array(OrchestrationV2ThreadScratchpadItem),
+      truncated: Schema.optionalKey(Schema.Boolean),
+      totalItems: Schema.optionalKey(Schema.Int),
+      omittedItemIds: Schema.optionalKey(Schema.Array(Schema.String)),
+      note: Schema.optionalKey(Schema.String),
     }),
     failure: OrchestratorMcpFailure,
     dependencies,

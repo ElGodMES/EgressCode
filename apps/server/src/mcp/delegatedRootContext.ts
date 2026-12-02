@@ -1,3 +1,5 @@
+import * as NodeUtil from "node:util";
+
 import {
   AdaptiveExecutionDecision,
   type CompletionReceiptSummary,
@@ -1224,6 +1226,24 @@ export function takePendingPreinjectedLessonSeed(
   return lessons;
 }
 
+export function peekPendingPreinjectedLessonSeed(
+  threadId: string,
+  runId: string,
+): PreinjectedLessons | undefined {
+  return pendingPreinjectedLessonSeeds.get(JSON.stringify([threadId, runId]));
+}
+
+export function consumePendingPreinjectedLessonSeed(
+  threadId: string,
+  runId: string,
+  expected: PreinjectedLessons,
+): void {
+  const key = JSON.stringify([threadId, runId]);
+  if (pendingPreinjectedLessonSeeds.get(key) === expected) {
+    pendingPreinjectedLessonSeeds.delete(key);
+  }
+}
+
 export interface PreinjectedRootContextSelection {
   readonly preinjectedLessons?: PreinjectedLessons;
   readonly text: string | undefined;
@@ -1955,29 +1975,42 @@ function formatChecklistItemLine(
       .join(",");
     details.push(`evidence=[${evidenceSummary}]`);
   }
-  const suffix = details.length === 0 ? "" : ` | ${details.join("; ")}`;
-  const files = item.files;
-  if (!files?.length) return `${summary}${suffix}`;
-
-  const prefix = `${summary} | files=[`;
-  const end = details.length === 0 ? "]" : `]; ${details.join("; ")}`;
-  const full = `${prefix}${files.join(", ")}${end}`;
+  const detailText = details.join("; ");
+  const files = item.files ?? [];
+  const prefix = files.length ? `${summary} | files=[` : summary;
+  const close = files.length ? "]" : "";
+  const separator = files.length ? "; " : " | ";
+  const suffix = detailText ? separator + detailText : "";
+  const full = prefix + files.join(", ") + close + suffix;
   if (utf8ByteLength(full) <= maxBytes) return full;
 
+  const marker = "; [...more item details via ec_checklist]";
+  const prefixBudget = maxBytes - utf8ByteLength(close + marker);
+  const available = prefixBudget - utf8ByteLength(prefix);
   const omitted = (count: number) => `... (+${files.length - count} more)`;
-  const available = maxBytes - utf8ByteLength(prefix) - utf8ByteLength(end);
   const kept: string[] = [];
   let used = 0;
   for (const file of files) {
-    const nextUsed = used + utf8ByteLength(file) + 2;
-    if (nextUsed + utf8ByteLength(omitted(kept.length + 1)) > available) break;
+    const count = kept.length + 1;
+    const nextUsed = used + utf8ByteLength(file) + (count > 1 ? 2 : 0);
+    const reserve = count < files.length ? 2 + utf8ByteLength(omitted(count)) : 0;
+    if (nextUsed + reserve > available) break;
     kept.push(file);
     used = nextUsed;
   }
-  if (kept.length === 0 && utf8ByteLength(omitted(0)) > available) {
-    return `${prefix}${omitted(0)}]; [...more item details via ec_checklist]`;
+  if (kept.length < files.length) kept.push(omitted(kept.length));
+  let line = prefix + kept.join(", ") + close;
+  if (utf8ByteLength(line) > prefixBudget) {
+    return truncateUtf8OnLineBoundary(summary, maxBytes, marker.trimStart()).text;
   }
-  return `${prefix}${[...kept, omitted(kept.length)].join(", ")}${end}`;
+  if (detailText && utf8ByteLength(line + suffix) <= maxBytes) return line + suffix;
+  let remaining = maxBytes - utf8ByteLength(line + marker);
+  for (const character of suffix) {
+    remaining -= utf8ByteLength(character);
+    if (remaining < 0) break;
+    line += character;
+  }
+  return line.trimEnd() + marker;
 }
 
 function formatVerificationReceiptsSection(
@@ -2450,6 +2483,17 @@ export function createDelegatedRootContextLoader(options?: {
                 return status === "superseded" || status === "retired";
               },
             );
+            const normalized = ({ id, text, updatedAt, extraMetadata }: LessonEntry) => ({
+              id,
+              text,
+              updatedAt,
+              extraMetadata,
+            });
+            if (
+              NodeUtil.isDeepStrictEqual(selected.map(normalized), before.lessons.map(normalized))
+            ) {
+              lessonSnapshot = before;
+            }
           }
         }
         entries = selected.map((lesson) => {

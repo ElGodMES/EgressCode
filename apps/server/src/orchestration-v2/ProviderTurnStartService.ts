@@ -73,14 +73,14 @@ import * as SimMemoryService from "../simMemory/SimMemoryService.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import {
   boundRunWorkspaceRoot,
+  consumePendingPreinjectedLessonSeed,
   createDelegatedRootContextLoader,
   earliestWorkspacePreparedRun,
   inferSimMemoryDomain,
   loadPreinjectedRootContextWithSelection,
   type PreinjectedLessons,
-  rememberPendingPreinjectedLessonSeed,
+  peekPendingPreinjectedLessonSeed,
   resolveWorkspaceTargetRoot,
-  takePendingPreinjectedLessonSeed,
 } from "../mcp/delegatedRootContext.ts";
 import {
   findDelegatedRole,
@@ -2503,8 +2503,23 @@ export const layer: Layer.Layer<
           projection.thread.projectId,
           primaryRoot,
         );
+        const teamThreadId =
+          projection.thread.lineage.rootThreadId ?? projection.thread.lineage.parentThreadId;
+        const teamScope =
+          teamThreadId !== null ? yield* teamScratchpadScope(teamThreadId) : undefined;
+        const delegatedTaskId = effectiveDelegatedTaskId(run, projection.thread);
+        const taskContext =
+          teamScope !== undefined && delegatedTaskId !== undefined
+            ? yield* readTeamDelegatedTaskContext(teamScope, delegatedTaskId).pipe(
+                Effect.catchCause(() => Effect.undefined),
+              )
+            : undefined;
         const selection = yield* loadSimContext({
           root: primaryRoot,
+          ...(teamScope === undefined ? {} : { teamScope }),
+          omitEmptyTeamState: true,
+          activeChecklistItemId: taskContext?.checklistItemId,
+          delegatedRole: taskContext?.ownerRole ?? inferredDelegatedRole,
           lessonRootBinding: binding,
           model: run.modelSelection.model,
           domain: inferSimMemoryDomain({ task: contextTask, role: inferredDelegatedRole }),
@@ -2512,7 +2527,11 @@ export const layer: Layer.Layer<
           task: contextTask,
           role: isLessonRole(inferredDelegatedRole) ? inferredDelegatedRole : undefined,
         }).pipe(Effect.catchCause(() => Effect.undefined));
-        if (selection?.text !== undefined && hasPreinjectedWorkspaceContextTag(selection.text)) {
+        if (
+          selection?.text !== undefined &&
+          (hasPreinjectedWorkspaceContextTag(selection.text) ||
+            selection.text.includes("<preinjected_team_state"))
+        ) {
           teamContextSimMemory = selection.selectedSimMemory;
           preinjectedLessons = selection.preinjectedLessons;
           const rendered = `${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${selection.text}`;
@@ -3652,11 +3671,6 @@ export const layer: Layer.Layer<
           : [];
       const hasPendingSimMemorySelection =
         teamContextSimMemory.length > 0 || delegatedSimMemory.length > 0;
-      const pendingPreinjectedLessons = takePendingPreinjectedLessonSeed(
-        projection.thread.id,
-        run.id,
-      );
-      const effectivePreinjectedLessons = preinjectedLessons ?? pendingPreinjectedLessons;
       const startWithHandoffs = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
         function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
           const delivery = yield* deliverContextHandoffs({
@@ -3679,6 +3693,11 @@ export const layer: Layer.Layer<
             persist: persistHandoff,
           });
           if (!(yield* isCurrentAttemptInStatus("running"))) return;
+          const pendingPreinjectedLessons = peekPendingPreinjectedLessonSeed(
+            projection.thread.id,
+            run.id,
+          );
+          const effectivePreinjectedLessons = preinjectedLessons ?? pendingPreinjectedLessons;
           const start = compact ? session.compactThread! : session.startTurn;
           // Like history, the side chat context waits for a turn that sends a prompt.
           const sideChatContext =
@@ -3767,13 +3786,6 @@ export const layer: Layer.Layer<
             Effect.tapError((error) =>
               Effect.gen(function* () {
                 if (!refusedBeforePrompt(error)) return;
-                if (pendingPreinjectedLessons !== undefined) {
-                  rememberPendingPreinjectedLessonSeed(
-                    projection.thread.id,
-                    run.id,
-                    pendingPreinjectedLessons,
-                  );
-                }
                 yield* delivery.unsent.pipe(
                   Effect.catchCause(() =>
                     Effect.logWarning("Failed to restore unsent context handoffs", {
@@ -3784,9 +3796,6 @@ export const layer: Layer.Layer<
               }),
             ),
           );
-          if (pendingPreinjectedLessons !== undefined) {
-            takePendingPreinjectedLessonSeed(projection.thread.id, run.id);
-          }
           if (
             !compact &&
             !goalCommand &&
@@ -3799,6 +3808,13 @@ export const layer: Layer.Layer<
               threadId: projection.thread.id,
               sessionKey: `provider-thread:${providerThread.id}`,
             });
+            if (pendingPreinjectedLessons === effectivePreinjectedLessons) {
+              consumePendingPreinjectedLessonSeed(
+                projection.thread.id,
+                run.id,
+                pendingPreinjectedLessons,
+              );
+            }
           }
           const acceptedSimMemoryRefs =
             compact || goalCommand || resumeTurn !== undefined
@@ -3901,7 +3917,8 @@ export const layer: Layer.Layer<
         promptNote === "" &&
         !noteContinuation &&
         !hasPendingSimMemorySelection &&
-        effectivePreinjectedLessons === undefined &&
+        preinjectedLessons === undefined &&
+        peekPendingPreinjectedLessonSeed(projection.thread.id, run.id) === undefined &&
         !needsDelegatedPreambleReconcile
           ? session
           : makeDeliverySession(session, startWithHandoffs);

@@ -1814,7 +1814,7 @@ effectIt.effect.each(["injected", "already supplied"] as const)(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-effectIt.effect.each(["direct", "pending", "refused pending"] as const)(
+effectIt.effect.each(["direct", "pending", "refused pending", "superseded pending"] as const)(
   "seeds startup lessons under the provider-thread cache key (%s)",
   (scenario) =>
     Effect.gen(function* () {
@@ -1886,6 +1886,31 @@ effectIt.effect.each(["direct", "pending", "refused pending"] as const)(
           limit: 60,
           maxBytes: 32_768,
         });
+      if (scenario === "superseded pending") {
+        const ready = harness.projection();
+        const attemptId = RunAttemptId.make("replacement-lesson-attempt");
+        const getRun = harness.getRun.getMockImplementation()!;
+        let superseded = false;
+        harness.getRun.mockImplementation((threadId, runId) => {
+          if (!superseded && harness.projection().runs[0]?.status === "running") {
+            superseded = true;
+            const current = harness.projection();
+            harness.setProjection({
+              ...current,
+              runs: [{ ...current.runs[0]!, activeAttemptId: attemptId }],
+            });
+          }
+          return getRun(threadId, runId);
+        });
+        yield* harness.start.pipe(Effect.provide(registry));
+        expect(superseded).toBe(true);
+        expect(harness.startTurn).not.toHaveBeenCalled();
+        harness.setProjection({
+          ...ready,
+          runs: [{ ...ready.runs[0]!, activeAttemptId: attemptId }],
+          attempts: [{ ...ready.attempts[0]!, id: attemptId }],
+        });
+      }
       if (scenario === "refused pending") {
         const ready = harness.projection();
         harness.startTurn.mockImplementationOnce(() =>
@@ -1916,6 +1941,89 @@ effectIt.effect.each(["direct", "pending", "refused pending"] as const)(
         ),
       ),
     ),
+);
+
+effectIt.effect(
+  "injects the assigned checklist for an isolated worktree independent reviewer",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fileSystem.makeTempDirectoryScoped();
+      const worktreePath = yield* fileSystem.makeTempDirectoryScoped();
+      const stateDir = yield* fileSystem.makeTempDirectoryScoped();
+      const parent = ThreadId.make("isolated-review-parent");
+      const taskId = NodeId.make("isolated-review-task");
+      const scope = yield* teamScratchpadScope(parent).pipe(
+        Effect.provideService(ServerConfig.ServerConfig, {
+          stateDir,
+        } as ServerConfig.ServerConfig["Service"]),
+      );
+      yield* mutateTeamChecklist(scope, {
+        action: "set",
+        items: [
+          {
+            id: "other",
+            text: "Earlier task",
+            status: "completed",
+            verifyCmd: "omit-other-command",
+          },
+          {
+            id: "assigned",
+            text: "Assigned task",
+            status: "pending",
+            verifyCmd: "check-assigned",
+            acceptanceCriteria: "Verify the output",
+            files: ["src/a.ts"],
+          },
+        ],
+      });
+      yield* mutateTeamScratchpad(scope, { action: "append", note: "Private team note" });
+      const harness = makeLocalCommandHarness({
+        text: taskPrompt({
+          role: "review",
+          isolation: "worktree",
+          task: "Review assigned work.",
+        }),
+        fileSystem,
+        path,
+        workspaceRoot,
+        worktreePath,
+        stateDir,
+      });
+      const initial = harness.projection();
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId,
+        childThreadId: initial.thread.id,
+        checklistItemId: "assigned",
+        baseSha: null,
+        ownerRole: "reviewer",
+      });
+      harness.setProjection({
+        ...initial,
+        thread: {
+          ...initial.thread,
+          lineage: {
+            parentThreadId: parent,
+            rootThreadId: parent,
+            relationshipToParent: "subagent",
+          },
+        },
+        runs: [{ ...initial.runs[0]!, delegatedTaskId: taskId }],
+      });
+      yield* harness.start;
+      const prompt = harness.startTurn.mock.lastCall?.[0]?.message.text;
+      const team = prompt?.match(
+        /<preinjected_team_state[^>]*>([\s\S]*?)<\/preinjected_team_state>/,
+      )?.[1];
+      expect(team).toContain(
+        "[pending] assigned Assigned task | files=[src/a.ts]; verifyCmd=check-assigned; acceptanceCriteria=Verify the output",
+      );
+      expect(team).toContain("[completed] other Earlier task");
+      expect(team!.indexOf("assigned")).toBeLessThan(team!.indexOf("other"));
+      expect(team).not.toContain("omit-other-command");
+      expect(prompt).not.toContain("Private team note");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 effectIt.effect("honors a bound run workspacePreparation root for the top-level team context", () =>

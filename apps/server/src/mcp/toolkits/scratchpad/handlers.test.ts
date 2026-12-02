@@ -1061,6 +1061,52 @@ it.effect(
     ).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect("ec_checklist rejects replacing a capped or paged snapshot", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const configLayer = Layer.succeedContext(
+        yield* Layer.build(ServerConfig.layerTest(process.cwd(), { prefix: "ec-checklist-page-" })),
+      );
+      const threadId = ThreadId.make("thread-checklist-page");
+      const makeLayer = makeCallerLayer({ [threadId]: liveThreadShell(threadId) }, configLayer);
+      yield* Effect.gen(function* () {
+        const toolkit = yield* ScratchpadToolkit;
+        const scope = yield* teamScratchpadScope(threadId);
+        const items = Array.from({ length: 40 }, (_, index) => ({
+          id: `item-${index}`,
+          text: "x".repeat(500),
+          status: "pending" as const,
+        }));
+        yield* mutateTeamChecklist(scope, { action: "set", items });
+        const read = (params: { id?: string; offset?: number; limit?: number } = {}) =>
+          lastResult(toolkit.handle("ec_checklist", { action: "read", ...params }));
+        const partial = (yield* read())!;
+        const replacement = yield* expectMcpFailure(
+          lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "set",
+              items: partial.items.map(({ id, text, status }) => ({ id, text, status })),
+              expectedRevision: partial.revision,
+            }),
+          ),
+        );
+        expect(replacement.message).toContain("partial checklist snapshot");
+        expect((yield* readTeamScratchpad(threadId)).checklist).toEqual(items);
+        expect(partial).toMatchObject({ truncated: true, totalItems: 40 });
+        expect(partial.revision).toMatch(/:partial$/);
+        expect(Buffer.byteLength(JSON.stringify(partial))).toBeLessThanOrEqual(16_384);
+        const omitted = partial.omittedItemIds![0]!;
+        const offset = items.findIndex((item) => item.id === omitted);
+        expect(offset).toBeGreaterThanOrEqual(0);
+        for (const page of [yield* read({ id: omitted }), yield* read({ offset, limit: 1 })]) {
+          expect(page).toMatchObject({ truncated: true, totalItems: 40, items: [items[offset]] });
+          expect(page?.revision).toMatch(/:partial$/);
+        }
+      }).pipe(Effect.provide(makeLayer(threadId, false)));
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("ec_checklist persists typed metadata and validates DAG mutations atomically", () =>
   Effect.scoped(
     Effect.gen(function* () {
