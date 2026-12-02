@@ -71,7 +71,6 @@ describe("WorkspaceRunState store", () => {
   ] as const)("invalidates only the target thread's run-only caches on %s", (reset) =>
     Effect.gen(function* () {
       const store = yield* WorkspaceRunState;
-      if (reset === "advanced boundary") store.syncThreadContextBoundary("thread-a", 1);
 
       const cacheFor = (runKey: string) => {
         const identity = { threadId: undefined, runKey, canonicalRoot: "/repo" };
@@ -125,32 +124,52 @@ describe("WorkspaceRunState store", () => {
           diff: store.checkDiffRead(diff).deduplicated,
         });
       };
-      const checkTarget = cacheFor("thread-a::run:r1");
-      const checkOther = cacheFor("thread-b::run:r1");
+      const targetThread = "alpha";
+      const otherThread = "alpha::beta";
       const hits = { slice: true, lesson: true, scratch: true, diff: true };
-      expect(checkTarget()).toEqual(hits);
-      expect(checkOther()).toEqual(hits);
-      expect.soft(store.hasThreadState("thread-a")).toBe(true);
+      const misses = { slice: false, lesson: false, scratch: false, diff: false };
+      const resetThread = (threadId: string) => {
+        switch (reset) {
+          case "compaction":
+            store.consumeCompactionLedger(threadId, "compact");
+            break;
+          case "first boundary":
+            store.syncThreadContextBoundary(threadId, 1);
+            break;
+          case "advanced boundary":
+            store.syncThreadContextBoundary(threadId, 2);
+            break;
+          case "explicit clear":
+            store.clearThreadLedger(threadId);
+            break;
+        }
+      };
 
-      switch (reset) {
-        case "compaction":
-          store.consumeCompactionLedger("thread-a", "compact");
-          break;
-        case "first boundary":
-          store.syncThreadContextBoundary("thread-a", 1);
-          break;
-        case "advanced boundary":
-          store.syncThreadContextBoundary("thread-a", 2);
-          break;
-        case "explicit clear":
-          store.clearThreadLedger("thread-a");
-          break;
+      if (reset === "advanced boundary") {
+        store.syncThreadContextBoundary(targetThread, 1);
+        store.syncThreadContextBoundary(otherThread, 1);
       }
+      const checkOtherRun = cacheFor(`${otherThread}::run:r1`);
+      const checkOtherSession = cacheFor(`${otherThread}::session:s1`);
+      expect.soft(store.hasThreadState(targetThread)).toBe(false);
+      expect(store.hasThreadState(otherThread)).toBe(true);
+      expect(checkOtherRun()).toEqual(hits);
+      expect(checkOtherSession()).toEqual(hits);
 
-      expect(checkTarget()).toEqual({ slice: false, lesson: false, scratch: false, diff: false });
-      expect(store.hasThreadState("thread-a")).toBe(false);
-      expect(checkOther()).toEqual(hits);
-      expect(store.hasThreadState("thread-b")).toBe(true);
+      const checkTarget = cacheFor(`${targetThread}::run:r1`);
+      expect(checkTarget()).toEqual(hits);
+      expect(store.hasThreadState(targetThread)).toBe(true);
+
+      resetThread(targetThread);
+      expect(checkTarget()).toEqual(misses);
+      expect.soft(store.hasThreadState(targetThread)).toBe(false);
+      expect.soft(checkOtherRun()).toEqual(hits);
+      expect.soft(checkOtherSession()).toEqual(hits);
+
+      resetThread(otherThread);
+      expect(checkOtherRun()).toEqual(misses);
+      expect(checkOtherSession()).toEqual(misses);
+      expect(store.hasThreadState(otherThread)).toBe(false);
     }).pipe(Effect.provide(WorkspaceRunState.layerTest())),
   );
 

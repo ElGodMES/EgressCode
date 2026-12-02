@@ -509,6 +509,14 @@ function renderCompactionLedger(
   return `${LEDGER_HEADER}${lines.join("\n")}${LEDGER_FOOTER}`;
 }
 
+function parseRunKeyThreadId(runKey: string): string | undefined {
+  const match = /^(.*)::(?:run|session):(.+)$/.exec(runKey);
+  return match?.[1] || undefined;
+}
+
+const runKeyBelongsToThread = (runKey: string, threadId: ThreadId | string): boolean =>
+  parseRunKeyThreadId(runKey) === threadId;
+
 function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
   const runStates = new BoundedLruMap<string, RunStateEntry>(MAX_RUN_STATES);
   const threadLedgers = new BoundedLruMap<string, ThreadLedgerEntry>(MAX_THREAD_LEDGERS);
@@ -907,9 +915,8 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
   };
 
   const clearRunDedupForThread = (threadId: ThreadId | string): void => {
-    const prefix = `${threadId}::`;
     for (const [key, entry] of runStates.entries()) {
-      if (!key.startsWith(prefix)) continue;
+      if (!runKeyBelongsToThread(key, threadId)) continue;
       entry.readSlices.clear();
       entry.lessonReads.clear();
       entry.scratchpadReads.clear();
@@ -977,9 +984,8 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
         if (hasCachedReads(cache)) return true;
       }
     }
-    const prefix = `${threadId}::`;
     for (const [key, entry] of runStates.entries()) {
-      if (key.startsWith(prefix) && hasCachedReads(entry)) return true;
+      if (runKeyBelongsToThread(key, threadId) && hasCachedReads(entry)) return true;
     }
     return false;
   };
