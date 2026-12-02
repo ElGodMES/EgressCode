@@ -2503,8 +2503,10 @@ export const layer: Layer.Layer<
           projection.thread.projectId,
           primaryRoot,
         );
-        const teamThreadId =
-          projection.thread.lineage.rootThreadId ?? projection.thread.lineage.parentThreadId;
+        const teamThreadId = yield* resolveTeamThreadIdFromLookup(
+          input.threadId,
+          projectionStore.getThreadShell,
+        ).pipe(Effect.orElseSucceed(() => null));
         const teamScope =
           teamThreadId !== null ? yield* teamScratchpadScope(teamThreadId) : undefined;
         const delegatedTaskId = effectiveDelegatedTaskId(run, projection.thread);

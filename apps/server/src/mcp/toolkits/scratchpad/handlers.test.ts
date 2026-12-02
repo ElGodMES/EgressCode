@@ -1100,6 +1100,15 @@ it.effect("ec_checklist rejects replacing a small checklist read that stripped m
           ),
         );
         expect(error.message).toContain("partial checklist snapshot");
+        const clearError = yield* expectMcpFailure(
+          lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "clear",
+              expectedRevision: snapshot.revision,
+            }),
+          ),
+        );
+        expect(clearError.message).toContain("partial checklist snapshot");
         const stored = yield* lastResult(
           toolkit.handle("ec_checklist", { action: "read", id: item.id }),
         );
@@ -1107,6 +1116,67 @@ it.effect("ec_checklist rejects replacing a small checklist read that stripped m
       }).pipe(Effect.provide(makeLayer(threadId, false)));
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([false, true])(
+  "ec_checklist checks a targeted read revision on update_item (intervening write: %s)",
+  (interveningWrite) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-checklist-targeted-" }),
+          ),
+        );
+        const threadId = ThreadId.make("thread-checklist-targeted");
+        const makeLayer = makeCallerLayer({ [threadId]: liveThreadShell(threadId) }, configLayer);
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const scope = yield* teamScratchpadScope(threadId);
+          const target = { id: "target", text: "Target work", status: "pending" as const };
+          const { revision } = yield* mutateTeamChecklist(scope, {
+            action: "set",
+            items: [target, { id: "other", text: "Other work", status: "pending" }],
+          });
+          const read = (yield* lastResult(
+            toolkit.handle("ec_checklist", { action: "read", id: target.id }),
+          ))!;
+          expect(read.revision).toBe(`${revision}:partial`);
+          expect(read.items).toEqual([target]);
+
+          if (interveningWrite) {
+            yield* lastResult(
+              toolkit.handle("ec_checklist", {
+                action: "update_item",
+                id: "other",
+                text: "Edited",
+              }),
+            );
+          }
+
+          const update = lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "update_item",
+              id: target.id,
+              status: "in_progress",
+              expectedRevision: read.revision,
+            }),
+          );
+          if (interveningWrite) {
+            const failure = yield* expectMcpFailure(update);
+            expect(failure.message).toContain('"error":"revision_conflict"');
+            const stored = yield* lastResult(
+              toolkit.handle("ec_checklist", { action: "read", id: target.id }),
+            );
+            expect(stored?.items).toEqual([target]);
+          } else {
+            expect((yield* update)?.items.find((item) => item.id === target.id)?.status).toBe(
+              "in_progress",
+            );
+          }
+        }).pipe(Effect.provide(makeLayer(threadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect.each([
@@ -1127,7 +1197,7 @@ it.effect.each([
         const scope = yield* teamScratchpadScope(threadId);
         const items = Array.from({ length: 40 }, (_, index) => ({
           id: `item-${index}`,
-          text: "x".repeat(500),
+          text: '"\\'.repeat(250),
           status: "pending" as const,
         }));
         const { revision } = yield* mutateTeamChecklist(scope, { action: "set", items });
@@ -1140,7 +1210,9 @@ it.effect.each([
             }),
           ),
         );
-        expect(Buffer.byteLength(failure.message, "utf8")).toBeLessThanOrEqual(16_384);
+        expect(Buffer.byteLength(JSON.stringify(failure.message), "utf8")).toBeLessThanOrEqual(
+          8_192,
+        );
         const payload = JSON.parse(failure.message.slice(failure.message.indexOf("{")));
         expect(payload).toMatchObject({
           error,

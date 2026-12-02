@@ -517,6 +517,7 @@ function makeLocalCommandHarness(input: {
   readonly workspaceRoot?: string;
   readonly stateDir?: string;
   readonly teamTasks?: OrchestrationV2ThreadProjection["subagents"];
+  readonly teamAncestors?: ReadonlyArray<Pick<OrchestrationV2ThreadShell, "id" | "lineage">>;
   readonly beforeTeamTurn?: Effect.Effect<void>;
   readonly gitWorkflow?: GitWorkflow.GitWorkflowService["Service"];
   readonly fileSystem?: FileSystem.FileSystem;
@@ -1563,11 +1564,17 @@ function makeLocalCommandHarness(input: {
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getThreadRecords,
-          getThreadShell: () =>
-            Effect.succeed({
-              ...projection.thread,
-              deletedAt: null,
-            } as OrchestrationV2ThreadShell),
+          getThreadShell: (threadId) => {
+            const thread =
+              input.teamAncestors === undefined || threadId === projection.thread.id
+                ? projection.thread
+                : input.teamAncestors.find((ancestor) => ancestor.id === threadId);
+            return Effect.succeed(
+              thread === undefined
+                ? null
+                : ({ ...thread, deletedAt: null } as OrchestrationV2ThreadShell),
+            );
+          },
           getTurnStartContext,
           getRuntimeRecoveryProjection,
           getRun,
@@ -1985,6 +1992,12 @@ effectIt.effect(
           isolation: "worktree",
           task: "Review assigned work.",
         }),
+        teamAncestors: [
+          {
+            id: parent,
+            lineage: { parentThreadId: null, rootThreadId: parent, relationshipToParent: null },
+          },
+        ],
         fileSystem,
         path,
         workspaceRoot,
@@ -2024,6 +2037,83 @@ effectIt.effect(
       expect(team).not.toContain("omit-other-command");
       expect(prompt).not.toContain("Private team note");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect("injects only the fork team state for an isolated worktree delegate", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const workspaceRoot = yield* fileSystem.makeTempDirectoryScoped();
+    const worktreePath = yield* fileSystem.makeTempDirectoryScoped();
+    const stateDir = yield* fileSystem.makeTempDirectoryScoped();
+    const sourceId = ThreadId.make("team-source");
+    const forkId = ThreadId.make("team-fork");
+    const source = {
+      id: sourceId,
+      lineage: { parentThreadId: null, rootThreadId: sourceId, relationshipToParent: null },
+    };
+    const fork = {
+      id: forkId,
+      lineage: {
+        parentThreadId: sourceId,
+        rootThreadId: sourceId,
+        relationshipToParent: "fork" as const,
+      },
+    };
+    for (const [thread, label] of [
+      [source, "Source"],
+      [fork, "Fork"],
+    ] as const) {
+      const scope = yield* teamScratchpadScope(thread.id).pipe(
+        Effect.provideService(ServerConfig.ServerConfig, {
+          stateDir,
+        } as ServerConfig.ServerConfig["Service"]),
+      );
+      yield* mutateTeamChecklist(scope, {
+        action: "add_item",
+        text: `${label} route checklist`,
+        status: "in_progress",
+      });
+      yield* mutateTeamScratchpad(scope, {
+        action: "append",
+        note: `${label} route notes for src/route.ts`,
+        files: ["src/route.ts"],
+      });
+    }
+
+    const harness = makeLocalCommandHarness({
+      text: taskPrompt({
+        role: "implementation",
+        isolation: "worktree",
+        task: "Implement the route in src/route.ts.",
+      }),
+      teamAncestors: [source, fork],
+      fileSystem,
+      path,
+      workspaceRoot,
+      worktreePath,
+      stateDir,
+    });
+    const initial = harness.projection();
+    harness.setProjection({
+      ...initial,
+      thread: {
+        ...initial.thread,
+        lineage: {
+          parentThreadId: forkId,
+          rootThreadId: sourceId,
+          relationshipToParent: "subagent",
+        },
+      },
+    });
+
+    yield* harness.start;
+    const prompt = harness.startTurn.mock.lastCall?.[0]?.message.text;
+    expect(prompt).not.toContain("Source route checklist");
+    expect(prompt).not.toContain("Source route notes");
+    expect(prompt).toContain("Fork route checklist");
+    expect(prompt).toContain("Fork route notes");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 effectIt.effect("honors a bound run workspacePreparation root for the top-level team context", () =>
