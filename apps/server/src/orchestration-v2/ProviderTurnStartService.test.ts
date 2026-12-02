@@ -31,6 +31,12 @@ import {
 } from "@egresscode/contracts";
 import { buildAgentTeamLeadPrompt } from "@egresscode/shared/agentTeamSend";
 import {
+  createDelegatedRootContextLoader,
+  rememberPendingPreinjectedLessonSeed,
+  takePendingPreinjectedLessonSeed,
+} from "../mcp/delegatedRootContext.ts";
+import * as ProjectStore from "./ProjectStore.ts";
+import {
   computeWorkspaceFileSignature,
   resolveWorkspaceRunState,
 } from "../mcp/WorkspaceRunState.ts";
@@ -514,6 +520,7 @@ function makeLocalCommandHarness(input: {
   readonly beforeTeamTurn?: Effect.Effect<void>;
   readonly gitWorkflow?: GitWorkflow.GitWorkflowService["Service"];
   readonly fileSystem?: FileSystem.FileSystem;
+  readonly path?: Path.Path;
   readonly hostEnvironmentXml?: string;
   readonly telemetryMonitor?: ExecutionTelemetryMonitor.ExecutionTelemetryMonitor["Service"];
   readonly serverSettings?: Parameters<typeof ServerSettings.layerTest>[0];
@@ -1516,6 +1523,7 @@ function makeLocalCommandHarness(input: {
           input.allowRecoveryHandoff === true ? { allocate: () => Effect.succeed(1) } : {},
         ),
         layerWorktreeLocation(input.worktreesDir, input.stateDir, input.serverSettings),
+        input.path === undefined ? Layer.empty : Layer.succeed(Path.Path, input.path),
         input.hostEnvironmentXml === undefined
           ? Layer.empty
           : Layer.succeed(HostEnvironmentProbe, {
@@ -1800,6 +1808,92 @@ effectIt.effect.each(["injected", "already supplied"] as const)(
         expect(sent?.text).not.toContain(`root="${worktree}"`);
       }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect.each(["direct", "pending"] as const)(
+  "seeds startup lessons under the provider-thread cache key (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fileSystem.makeTempDirectoryScoped();
+      const seedDir = path.join(root, ".agents");
+      yield* fileSystem.makeDirectory(seedDir);
+      yield* fileSystem.writeFileString(
+        path.join(seedDir, "lessons.md"),
+        '## 2026-11-18\n- [deadbeef] Validate workspace paths.\n  <!-- ec_lesson: {"roles":["coder"]} -->\n',
+      );
+      const task =
+        "Act as the implementation sub-agent for this task.\n\nValidate workspace paths.";
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const fixture = { fileSystem, path, worktreePath: root, stateDir };
+      const initial = makeLocalCommandHarness({ ...fixture, text: task }).projection();
+      const projectId = initial.thread.projectId;
+      const registry = Layer.mock(ProjectStore.ProjectStoreV2)({
+        list: () => Effect.succeed([{ projectId, workspaceRoot: root } as ProjectStore.ProjectRow]),
+      });
+      const binding = { root, projectId };
+      const selection = yield* createDelegatedRootContextLoader()
+        .loadWithSelection({ root, task, role: "coder", lessonRootBinding: binding })
+        .pipe(Effect.provide(registry));
+      const lessons = selection.preinjectedLessons;
+      expect(lessons, selection.text).toBeDefined();
+      if (lessons === undefined) return;
+
+      const harness = makeLocalCommandHarness({
+        ...fixture,
+        text: scenario === "pending" ? `${task}\n\n${selection.text}` : task,
+      });
+      const projection = harness.projection();
+      const threadId = projection.thread.id;
+      const run = projection.runs[0]!;
+      const parent = ThreadId.make("lesson-seed-parent");
+      harness.setProjection({
+        ...projection,
+        thread: {
+          ...projection.thread,
+          lineage: {
+            parentThreadId: parent,
+            relationshipToParent: "subagent",
+            rootThreadId: parent,
+          },
+        },
+        runs: [
+          { ...run, workspacePreparation: { type: "root", root }, lessonRootBinding: binding },
+        ],
+      });
+      if (scenario === "pending") rememberPendingPreinjectedLessonSeed(threadId, run.id, lessons);
+      yield* harness.start.pipe(Effect.provide(registry));
+      expect(harness.startTurn.mock.calls[0]?.[0]?.message.text).toContain(lessons.block);
+      expect(takePendingPreinjectedLessonSeed(threadId, run.id)).toBeUndefined();
+      const store = yield* resolveWorkspaceRunState({ fallbackStateDir: stateDir });
+      expect(
+        store.checkLessonRead({
+          runKey: undefined,
+          threadId,
+          sessionKey: `provider-thread:${projection.providerThreads[0]!.id}`,
+          canonicalRoot: lessons.canonicalRoot,
+          displayRoot: root,
+          signature: lessons.signature,
+          role: "coder",
+          paths: [],
+          status: "active",
+          includeRevised: true,
+          domain: undefined,
+          problemGroup: undefined,
+          model: undefined,
+          limit: 60,
+          maxBytes: 32_768,
+        }),
+      ).toMatchObject({ deduplicated: true, priorLessonCount: 1 });
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "lesson-seed-state-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
 );
 
 effectIt.effect("honors a bound run workspacePreparation root for the top-level team context", () =>

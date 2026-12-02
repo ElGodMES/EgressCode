@@ -79,6 +79,7 @@ import {
   loadPreinjectedRootContextWithSelection,
   type PreinjectedLessons,
   resolveWorkspaceTargetRoot,
+  takePendingPreinjectedLessonSeed,
 } from "../mcp/delegatedRootContext.ts";
 import {
   findDelegatedRole,
@@ -3650,6 +3651,8 @@ export const layer: Layer.Layer<
           : [];
       const hasPendingSimMemorySelection =
         teamContextSimMemory.length > 0 || delegatedSimMemory.length > 0;
+      const effectivePreinjectedLessons =
+        preinjectedLessons ?? takePendingPreinjectedLessonSeed(projection.thread.id, run.id);
       const startWithHandoffs = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
         function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
           const delivery = yield* deliverContextHandoffs({
@@ -3741,11 +3744,11 @@ export const layer: Layer.Layer<
           if (
             !compact &&
             !goalCommand &&
-            preinjectedLessons !== undefined &&
-            text.includes(preinjectedLessons.block)
+            effectivePreinjectedLessons !== undefined &&
+            text.includes(effectivePreinjectedLessons.block)
           ) {
             workspaceRunState.seedPreinjectedLessonRead({
-              ...preinjectedLessons,
+              ...effectivePreinjectedLessons,
               threadId: projection.thread.id,
               sessionKey: `provider-thread:${providerThread.id}`,
             });
@@ -3883,6 +3886,7 @@ export const layer: Layer.Layer<
         promptNote === "" &&
         !noteContinuation &&
         !hasPendingSimMemorySelection &&
+        effectivePreinjectedLessons === undefined &&
         !needsDelegatedPreambleReconcile
           ? session
           : makeDeliverySession(session, startWithHandoffs);

@@ -281,9 +281,7 @@ function capScratchpadReadForInline<Entry extends { readonly text: string }>(
 ): ScratchpadReadInlineResponse<Entry> {
   const serializedBytes = (value: ScratchpadReadInlineResponse<Entry>) =>
     Buffer.byteLength(JSON.stringify(value), "utf8");
-  const compact = response.entries?.length
-    ? { ...response, notes: response.truncated ? scratchpadInlineHint(capBytes) : "" }
-    : response;
+  const compact = response.entries?.length ? { ...response, notes: "" } : response;
   if (serializedBytes(compact) <= capBytes) return compact;
   const hint = scratchpadInlineHint(capBytes);
   const withNotes = (
@@ -706,7 +704,9 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
   const scope = yield* resolveCallerTeamScope();
   if (input.action === "read") {
     const result = yield* readTeamChecklist(scope);
-    const ids = [input.id?.trim(), input.checklistItemId?.trim()].filter((id) => id !== undefined);
+    const ids = [input.id?.trim(), input.checklistItemId?.trim()].filter(
+      (id): id is string => id !== undefined && id.length > 0,
+    );
     const owner = input.owner?.trim();
     const items = result.items.filter(
       (item) =>

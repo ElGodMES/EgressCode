@@ -1114,6 +1114,11 @@ it.effect("ec_checklist persists typed metadata and validates DAG mutations atom
         const read = (filters: { owner?: string; onlyCompleted?: boolean; status?: "pending" }) =>
           lastResult(toolkit.handle("ec_checklist", { action: "read", ...filters }));
         expect((yield* read({ owner: " Planner " }))?.items).toEqual([legacy]);
+        const unfiltered = yield* lastResult(toolkit.handle("ec_checklist", { action: "read" }));
+        const blankFilters = yield* lastResult(
+          toolkit.handle("ec_checklist", { action: "read", id: "", checklistItemId: "  " }),
+        );
+        expect(blankFilters?.items).toEqual(unfiltered?.items);
         expect((yield* read({ onlyCompleted: true }))?.items).toEqual([legacy]);
         expect((yield* read({ onlyCompleted: true, status: "pending" }))?.items).toEqual([]);
         expect((yield* read({ status: "pending" }))?.items).toEqual([
@@ -1929,6 +1934,13 @@ it.effect(
             notes: "### [Reviewer]\nFinal verdict 日本語🚀 with multibyte tail!",
             truncated: true,
           });
+
+          const structuredTail = yield* lastResult(
+            toolkit.handle("ec_scratchpad", { action: "read", limit: 1, query: "entry" }),
+          );
+          expect(structuredTail?.truncated).toBe(true);
+          expect(structuredTail?.entries).toHaveLength(1);
+          expect(structuredTail?.notes).toBe("");
 
           // Identical limit and tail succeeds; conflicting limit and tail fails.
           const sameLimitTail = yield* lastResult(

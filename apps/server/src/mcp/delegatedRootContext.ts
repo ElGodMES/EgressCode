@@ -11,6 +11,7 @@ import {
   type UsageSaverSettings,
 } from "@egresscode/contracts";
 import { resolveAdaptiveContextByteBudget } from "@egresscode/provider-core/adaptiveRouter";
+import { normalizeDelegatedRole } from "@egresscode/shared/delegatedPrompt";
 import {
   isAbsolutePath,
   isWindowsAbsolutePath,
@@ -1196,6 +1197,33 @@ export interface PreinjectedLessons {
   readonly block: string;
 }
 
+const MAX_PENDING_PREINJECTED_LESSON_SEEDS = 256;
+const pendingPreinjectedLessonSeeds = new Map<string, PreinjectedLessons>();
+
+export function rememberPendingPreinjectedLessonSeed(
+  threadId: string,
+  runId: string,
+  lessons: PreinjectedLessons,
+): void {
+  const key = JSON.stringify([threadId, runId]);
+  pendingPreinjectedLessonSeeds.delete(key);
+  pendingPreinjectedLessonSeeds.set(key, lessons);
+  if (pendingPreinjectedLessonSeeds.size > MAX_PENDING_PREINJECTED_LESSON_SEEDS) {
+    const oldest = pendingPreinjectedLessonSeeds.keys().next();
+    if (!oldest.done) pendingPreinjectedLessonSeeds.delete(oldest.value);
+  }
+}
+
+export function takePendingPreinjectedLessonSeed(
+  threadId: string,
+  runId: string,
+): PreinjectedLessons | undefined {
+  const key = JSON.stringify([threadId, runId]);
+  const lessons = pendingPreinjectedLessonSeeds.get(key);
+  pendingPreinjectedLessonSeeds.delete(key);
+  return lessons;
+}
+
 export interface PreinjectedRootContextSelection {
   readonly preinjectedLessons?: PreinjectedLessons;
   readonly text: string | undefined;
@@ -1713,23 +1741,19 @@ function renderPreinjectedContext(
       taskPaths.add(path);
     }
   }
-  const delegatedRole = delegatedRoleFromPrompt(task);
-  const inferredRole =
-    delegatedRole === "implementation"
-      ? "coder"
-      : delegatedRole === "review"
-        ? "reviewer"
-        : delegatedRole === "design"
-          ? "designer"
-          : isLessonRole(delegatedRole)
-            ? delegatedRole
-            : undefined;
+  const inferredRole = normalizeDelegatedRole(delegatedRoleFromPrompt(task));
+  const normalizedRole = normalizeDelegatedRole(role);
+  const effectiveRole = isLessonRole(normalizedRole)
+    ? normalizedRole
+    : isLessonRole(inferredRole)
+      ? inferredRole
+      : undefined;
   const skillsSection = buildSkillsSection(snapshot.skills, task, SKILLS_SECTION_MAX_BYTES);
   const lessons = selectSimMemoryContextWithSpans({
     lessons: snapshot.lessons,
     taskSignals,
     taskPaths,
-    role: role ?? inferredRole,
+    role: effectiveRole,
     maxBytes: DELEGATED_ROOT_LESSONS_MAX_BYTES,
     model,
     domain:
@@ -1791,7 +1815,7 @@ function renderPreinjectedContext(
           preinjectedLessons: {
             canonicalRoot: snapshot.lessonCanonicalRoot ?? root,
             signature: snapshot.lessonSignature,
-            role,
+            role: effectiveRole,
             lessonCount: lessons.selected.length,
             truncated: lessons.selected.length < snapshot.lessons.length,
             block: lessonBlock,
@@ -1824,7 +1848,7 @@ interface DelegatedRootContextLoadInput {
   readonly root: string;
   readonly fallbackRoot?: string | undefined;
   readonly task: string;
-  readonly role?: LessonRole | undefined;
+  readonly role?: string | undefined;
   readonly delegatedRole?: string | undefined;
   readonly projectId?: ProjectId | undefined;
   readonly model?: string | undefined;

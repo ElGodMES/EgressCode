@@ -207,7 +207,9 @@ import {
   inferSimMemoryDomain,
   loadPreinjectedRootContextWithSelection,
   type PreinjectedRootContextSelection,
+  rememberPendingPreinjectedLessonSeed,
   selectWorkspaceRoot,
+  takePendingPreinjectedLessonSeed,
 } from "./delegatedRootContext.ts";
 import type { SimMemoryDomain } from "@egresscode/contracts";
 import type { SimMemoryInjectedRef } from "../persistence/SimMemoryRepository.ts";
@@ -12328,6 +12330,23 @@ const make = Effect.gen(function* () {
                     role: localLaunch.assignedRole,
                   });
                 }
+                // A new child's first run can start as soon as dispatch commits.
+                const initialChildRunId = IdAllocator.derive.run({
+                  threadId: plannedChildThreadId,
+                  ordinal: 1,
+                });
+                const preinjectedLessons = rootContext?.preinjectedLessons;
+                if (
+                  !accepted &&
+                  preinjectedLessons !== undefined &&
+                  localLaunch.childMessage.includes(preinjectedLessons.block)
+                ) {
+                  rememberPendingPreinjectedLessonSeed(
+                    plannedChildThreadId,
+                    initialChildRunId,
+                    preinjectedLessons,
+                  );
+                }
                 // ThreadManagementService.dispatch is the chokepoint for this command
                 // type's own enablement check, using the same command id and its
                 // receipt-replay exemption, so no separate assert runs here.
@@ -12370,6 +12389,7 @@ const make = Effect.gen(function* () {
                       Effect.gen(function* () {
                         if (accepted) return;
                         if ((yield* isCommittedCommand(commandId, plannedTaskId)) === false) {
+                          takePendingPreinjectedLessonSeed(plannedChildThreadId, initialChildRunId);
                           clearThreadMarketplaceScope(plannedChildThreadId);
                           yield* removeDelegatedTaskBrief(plannedTaskId).pipe(Effect.ignore);
                           yield* provideSimSelectionStorage(

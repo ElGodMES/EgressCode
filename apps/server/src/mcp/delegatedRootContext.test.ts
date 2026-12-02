@@ -423,6 +423,49 @@ describe("delegatedRootContext", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("normalizes startup lesson roles without changing the snapshot signature", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const seedDir = path.join(root, ".agents");
+      yield* fs.makeDirectory(seedDir);
+      const roles = [
+        ["implementation", "coder"],
+        ["review", "reviewer"],
+        ["design", "designer"],
+      ] as const;
+      yield* fs.writeFileString(
+        path.join(seedDir, "lessons.md"),
+        [
+          "## 2026-11-18",
+          ...roles.map(
+            ([alias, role]) =>
+              `- [${alias}] Validate ${role} guidance.\n  <!-- ec_lesson: {"roles":["${role}"]} -->`,
+          ),
+        ].join("\n"),
+      );
+      const projectId = ProjectId.make("lesson-role-test");
+      const registry = Layer.mock(ProjectStore.ProjectStoreV2)({
+        list: () => Effect.succeed([{ projectId, workspaceRoot: root } as ProjectStore.ProjectRow]),
+      });
+      const loader = createDelegatedRootContextLoader();
+      const select = (role: string | undefined, task = "Validate guidance") =>
+        loader
+          .loadWithSelection({ root, task, role, lessonRootBinding: { root, projectId } })
+          .pipe(Effect.provide(registry));
+      for (const [alias, role] of roles) {
+        const canonical = yield* select(role);
+        expect(canonical.preinjectedLessons).toEqual(
+          expect.objectContaining({ role, lessonCount: 1, signature: expect.any(String) }),
+        );
+        expect((yield* select(alias)).preinjectedLessons).toEqual(canonical.preinjectedLessons);
+      }
+      const inferred = yield* select("custom", "Act as the review sub-agent for this task.");
+      expect(inferred.preinjectedLessons).toEqual((yield* select("reviewer")).preinjectedLessons);
+    }).pipe(Effect.scoped, Effect.provide(configuredRootContextLayer)),
+  );
+
   it.effect("resolves lesson overlay IDs before deduplicating cached seed text", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
