@@ -17,8 +17,8 @@
   <path d="M-60 306C113 252 223 298 367 272S553 242 707 280" stroke="url(#silk)" stroke-width="86" fill="none" opacity="1" stroke-linecap="round" stroke-linejoin="round"/>
   <path d="M-60 266C113 212 223 258 367 232S553 202 707 240" stroke="#F5F5F5" stroke-width="0.8" fill="none" opacity="0.42" stroke-linecap="round" stroke-linejoin="round"/>
   <!-- Official mark from apps/web/src/components/EgressMark.tsx. -->
-  <svg x="32" y="23" width="15" height="18" viewBox="0 0 10 12" fill="#303034">
-    <path d="M0 0H10V2.5H2.5V4.75H8.5V7.25H2.5V9.5H10V12H0Z"/>
+  <svg x="32" y="23" width="19" height="18" viewBox="0 0 80 76" fill="#303034">
+    <path d="M9.5 2H59.5L45.5 16H15.5V27H1.5V10ZM1.5 49H15.5V60H45.5L59.5 74H9.5L1.5 66ZM1.5 31H51.5L58.5 38L51.5 45H1.5ZM48.5 20H60.5L78.5 38L60.5 56H48.5L66.5 38Z"/>
   </svg>
   <text x="320" y="104" fill="#303034" font-family="Helvetica" font-size="23" font-weight="700" text-anchor="middle">Drag Egress Code into Applications.</text>
   <path d="M270 204Q320 179 370 204M358 190L370 204L351 209" stroke="#505057" stroke-width="2.2" fill="none" opacity="1" stroke-linecap="round" stroke-linejoin="round"/>
