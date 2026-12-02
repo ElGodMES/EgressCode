@@ -2536,7 +2536,11 @@ export const layer: Layer.Layer<
         ) {
           teamContextSimMemory = selection.selectedSimMemory;
           preinjectedLessons = selection.preinjectedLessons;
-          const rendered = `${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${selection.text}`;
+          const rendered =
+            selection.text.startsWith(PREINJECTED_ROOT_CONTEXT_GUIDANCE) ||
+            !hasPreinjectedWorkspaceContextTag(selection.text)
+              ? selection.text
+              : `${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${selection.text}`;
           const parentScopeKey = String(
             projection.thread.lineage.parentThreadId ?? projection.thread.id,
           );

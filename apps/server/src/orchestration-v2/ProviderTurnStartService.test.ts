@@ -1958,6 +1958,10 @@ effectIt.effect(
       const path = yield* Path.Path;
       const workspaceRoot = yield* fileSystem.makeTempDirectoryScoped();
       const worktreePath = yield* fileSystem.makeTempDirectoryScoped();
+      yield* fileSystem.writeFileString(
+        path.join(worktreePath, "AGENTS.md"),
+        "# Worktree\nFollow project instructions.\n",
+      );
       const stateDir = yield* fileSystem.makeTempDirectoryScoped();
       const parent = ThreadId.make("isolated-review-parent");
       const taskId = NodeId.make("isolated-review-task");
@@ -2036,6 +2040,7 @@ effectIt.effect(
       expect(team!.indexOf("assigned")).toBeLessThan(team!.indexOf("other"));
       expect(team).not.toContain("omit-other-command");
       expect(prompt).not.toContain("Private team note");
+      expect(prompt!.split(PREINJECTED_ROOT_CONTEXT_GUIDANCE)).toHaveLength(2);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

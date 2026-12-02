@@ -1276,6 +1276,154 @@ it.effect("ec_checklist rejects replacing a capped or paged snapshot", () =>
   ).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect(
+  "ec_checklist retains prefix of a 90-file active item and recovers every path via detailField paging",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-checklist-detail-page-" }),
+          ),
+        );
+        const threadId = ThreadId.make("thread-checklist-detail-page");
+        const makeLayer = makeCallerLayer({ [threadId]: liveThreadShell(threadId) }, configLayer);
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const scope = yield* teamScratchpadScope(threadId);
+          const files = Array.from(
+            { length: 90 },
+            (_, index) =>
+              `src/features/item-${String(index).padStart(2, "0")}/${"segment-".repeat(20)}file.ts`,
+          );
+          yield* mutateTeamChecklist(scope, {
+            action: "set",
+            items: [
+              {
+                id: "big",
+                text: "Verify large file list",
+                status: "in_progress",
+                files,
+                verifyCmd: "vp test run src/features/index.test.ts",
+                acceptanceCriteria: "All files checked",
+              },
+            ],
+          });
+
+          const targeted = (yield* lastResult(
+            toolkit.handle("ec_checklist", { action: "read", id: "big" }),
+          ))!;
+          expect(Buffer.byteLength(JSON.stringify(targeted), "utf8")).toBeLessThanOrEqual(16_384);
+          expect(targeted.revision).toMatch(/:partial$/);
+          expect(targeted.truncated).toBe(true);
+          expect(targeted.detailTotal).toBe(files.length);
+          const retainedFiles = targeted.items[0]?.files ?? [];
+          expect(retainedFiles.length).toBeGreaterThan(50);
+          expect(retainedFiles.length).toBeLessThan(files.length);
+          expect(retainedFiles).toEqual(files.slice(0, retainedFiles.length));
+          expect(targeted.nextDetailOffset).toBe(retainedFiles.length);
+
+          const recoveredFromInitial = [...retainedFiles];
+          let nextOffset: number | undefined = targeted.nextDetailOffset;
+          for (let pageIndex = 0; pageIndex < 20 && nextOffset !== undefined; pageIndex++) {
+            const page = (yield* lastResult(
+              toolkit.handle("ec_checklist", {
+                action: "read",
+                id: "big",
+                offset: nextOffset,
+              }),
+            ))!;
+            expect(Buffer.byteLength(JSON.stringify(page), "utf8")).toBeLessThanOrEqual(16_384);
+            expect(page.revision).toMatch(/:partial$/);
+            expect(page.truncated).toBe(true);
+            expect(page.detailTotal).toBe(files.length);
+            recoveredFromInitial.push(...(page.items[0]?.files ?? []));
+            nextOffset = page.nextDetailOffset;
+          }
+          expect(nextOffset).toBeUndefined();
+          expect(recoveredFromInitial).toEqual(files);
+
+          const recoveredFromZero: string[] = [];
+          let offset: number | undefined = 0;
+          for (let pageIndex = 0; pageIndex < 20 && offset !== undefined; pageIndex++) {
+            const page = (yield* lastResult(
+              toolkit.handle("ec_checklist", {
+                action: "read",
+                id: "big",
+                offset,
+              }),
+            ))!;
+            expect(Buffer.byteLength(JSON.stringify(page), "utf8")).toBeLessThanOrEqual(16_384);
+            expect(page.revision).toMatch(/:partial$/);
+            expect(page.truncated).toBe(true);
+            expect(page.detailTotal).toBe(files.length);
+            recoveredFromZero.push(...(page.items[0]?.files ?? []));
+            offset = page.nextDetailOffset;
+          }
+          expect(offset).toBeUndefined();
+          expect(recoveredFromZero).toEqual(files);
+        }).pipe(Effect.provide(makeLayer(threadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_checklist preserves a small newly mutated target ahead of an oversized unrelated in_progress item",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-checklist-primary-target-" }),
+          ),
+        );
+        const threadId = ThreadId.make("thread-checklist-primary-target");
+        const makeLayer = makeCallerLayer({ [threadId]: liveThreadShell(threadId) }, configLayer);
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const scope = yield* teamScratchpadScope(threadId);
+          const largeFiles = Array.from(
+            { length: 85 },
+            (_, index) =>
+              `src/unrelated/mod-${String(index).padStart(2, "0")}/${"segment-".repeat(20)}file.ts`,
+          );
+          yield* mutateTeamChecklist(scope, {
+            action: "set",
+            items: [
+              {
+                id: "large-active",
+                text: "Existing active work",
+                status: "in_progress",
+                files: largeFiles,
+              },
+            ],
+          });
+
+          const added = (yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "add_item",
+              text: "Newly added target",
+              files: ["src/small-target.ts"],
+              verifyCmd: "vp test run src/small-target.test.ts",
+              acceptanceCriteria: "Retains full target metadata",
+            }),
+          ))!;
+          expect(Buffer.byteLength(JSON.stringify(added), "utf8")).toBeLessThanOrEqual(16_384);
+          expect(added.items.find((item) => item.text === "Newly added target")).toMatchObject({
+            text: "Newly added target",
+            status: "pending",
+            files: ["src/small-target.ts"],
+            verifyCmd: "vp test run src/small-target.test.ts",
+            acceptanceCriteria: "Retains full target metadata",
+          });
+          expect(added.items.find((item) => item.id === "large-active")?.files?.length ?? 0).toBeLessThan(
+            largeFiles.length,
+          );
+        }).pipe(Effect.provide(makeLayer(threadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("ec_checklist persists typed metadata and validates DAG mutations atomically", () =>
   Effect.scoped(
     Effect.gen(function* () {

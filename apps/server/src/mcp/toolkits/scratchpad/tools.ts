@@ -198,6 +198,8 @@ export const ScratchpadToolkit = Toolkit.make(
       truncated: Schema.optionalKey(Schema.Boolean),
       totalItems: Schema.optionalKey(Schema.Int),
       omittedItemIds: Schema.optionalKey(Schema.Array(Schema.String)),
+      detailTotal: Schema.optionalKey(Schema.Int),
+      nextDetailOffset: Schema.optionalKey(Schema.Int),
       note: Schema.optionalKey(Schema.String),
     }),
     failure: OrchestratorMcpFailure,

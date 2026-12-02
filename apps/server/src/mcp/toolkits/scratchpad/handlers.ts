@@ -657,12 +657,72 @@ function slimChecklistItem({ id, text, status, owner }: OrchestrationV2ThreadScr
   return { id, text, status, ...(owner !== undefined ? { owner } : {}) };
 }
 
+function stripChecklistArrayDetails(
+  item: OrchestrationV2ThreadScratchpadItem,
+): OrchestrationV2ThreadScratchpadItem {
+  const {
+    files: _files,
+    dependsOn: _dependsOn,
+    verificationEvidence: _verificationEvidence,
+    ...rest
+  } = item;
+  return rest;
+}
+
+type ChecklistDetailSliceEntry =
+  | { readonly field: "files"; readonly value: string }
+  | { readonly field: "dependsOn"; readonly value: string }
+  | {
+      readonly field: "verificationEvidence";
+      readonly value: NonNullable<OrchestrationV2ThreadScratchpadItem["verificationEvidence"]>[number];
+    };
+
+function flattenChecklistItemDetails(
+  item: OrchestrationV2ThreadScratchpadItem,
+): ChecklistDetailSliceEntry[] {
+  return [
+    ...(item.files ?? []).map((value) => ({ field: "files" as const, value })),
+    ...(item.dependsOn ?? []).map((value) => ({ field: "dependsOn" as const, value })),
+    ...(item.verificationEvidence ?? []).map((value) => ({
+      field: "verificationEvidence" as const,
+      value,
+    })),
+  ];
+}
+
+function assignChecklistDetailSlice(
+  entries: ReadonlyArray<ChecklistDetailSliceEntry>,
+): Partial<Pick<OrchestrationV2ThreadScratchpadItem, "files" | "dependsOn" | "verificationEvidence">> {
+  const files: string[] = [];
+  const dependsOn: string[] = [];
+  const verificationEvidence: Array<
+    NonNullable<OrchestrationV2ThreadScratchpadItem["verificationEvidence"]>[number]
+  > = [];
+  for (const entry of entries) {
+    if (entry.field === "files") files.push(entry.value);
+    else if (entry.field === "dependsOn") dependsOn.push(entry.value);
+    else verificationEvidence.push(entry.value);
+  }
+  return {
+    ...(files.length > 0 ? { files } : {}),
+    ...(dependsOn.length > 0 ? { dependsOn } : {}),
+    ...(verificationEvidence.length > 0 ? { verificationEvidence } : {}),
+  };
+}
+
 function capChecklistForInline<
   Extra extends {
     readonly revision: string;
     readonly items: ReadonlyArray<OrchestrationV2ThreadScratchpadItem>;
   },
->(response: Extra, capBytes: number, activeIds: ReadonlySet<string>, allItems = response.items) {
+>(
+  response: Extra,
+  capBytes: number,
+  activeIds: ReadonlySet<string>,
+  allItems = response.items,
+  primaryIds: ReadonlySet<string> = activeIds,
+  allowSingleItemDetailHint = false,
+) {
   let hasStrippedFields = false;
   const items: OrchestrationV2ThreadScratchpadItem[] = response.items.map((item) => {
     if (activeIds.has(item.id)) return item;
@@ -678,63 +738,121 @@ function capChecklistForInline<
     return result;
   }
 
+  const originalSingleItem =
+    allowSingleItemDetailHint && response.items.length === 1 ? response.items[0] : undefined;
+  const originalDetailTotal =
+    originalSingleItem === undefined ? 0 : flattenChecklistItemDetails(originalSingleItem).length;
+
   const partial = {
     ...result,
     revision: `${response.revision}:partial`,
     truncated: true,
     totalItems: allItems.length,
     omittedItemIds: [] as string[],
-    note: 'Use action="read" with id or offset/limit for omitted items or details. Use add_item/update_item/remove_item instead of set.',
+    note: 'Use action="read" with id or offset/limit for omitted items or single-item array details. Use add_item/update_item/remove_item instead of set.',
   };
-  let bytes = jsonBytes(partial);
-  const discard = (active: boolean) => {
-    for (let i = items.length - 1; i >= 0 && bytes > capBytes; i--) {
-      if (activeIds.has(items[i]!.id) !== active) continue;
-      bytes -= jsonBytes(items[i]) + (items.length > 1 ? 1 : 0);
+  const overCap = () => jsonBytes(partial) > capBytes;
+  const discardGroup = (predicate: (item: OrchestrationV2ThreadScratchpadItem) => boolean) => {
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (!overCap()) break;
+      if (!predicate(items[i]!)) continue;
       items.splice(i, 1);
     }
   };
-  const replaceItem = (index: number, item: OrchestrationV2ThreadScratchpadItem) => {
-    bytes += jsonBytes(item) - jsonBytes(items[index]);
-    items[index] = item;
+  const transformGroup = (
+    predicate: (item: OrchestrationV2ThreadScratchpadItem) => boolean,
+    transform: (item: OrchestrationV2ThreadScratchpadItem) => OrchestrationV2ThreadScratchpadItem,
+  ) => {
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (!overCap()) break;
+      if (!predicate(items[i]!)) continue;
+      items[i] = transform(items[i]!);
+    }
   };
-  discard(false);
-  for (let i = items.length - 1; i >= 0 && bytes > capBytes; i--) {
-    const {
-      files: _files,
-      dependsOn: _dependsOn,
-      verificationEvidence: _verificationEvidence,
-      ...rest
-    } = items[i]!;
-    replaceItem(i, rest);
+  const trimPrimaryArrays = () => {
+    const arrayFields = ["verificationEvidence", "dependsOn", "files"] as const;
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (!overCap()) break;
+      const candidate = items[i]!;
+      if (!primaryIds.has(candidate.id)) continue;
+      const working = { ...candidate };
+      for (const field of arrayFields) {
+        const current = working[field];
+        if (!overCap() || current === undefined || current.length === 0) continue;
+        const copy = [...current];
+        while (copy.length > 0 && overCap()) {
+          copy.pop();
+          if (copy.length === 0) {
+            delete working[field];
+          } else {
+            (working as Record<string, unknown>)[field] = copy;
+          }
+          items[i] = { ...working };
+        }
+      }
+    }
+  };
+
+  discardGroup((item) => !activeIds.has(item.id));
+  transformGroup(
+    (item) => activeIds.has(item.id) && !primaryIds.has(item.id),
+    stripChecklistArrayDetails,
+  );
+  transformGroup((item) => activeIds.has(item.id) && !primaryIds.has(item.id), slimChecklistItem);
+  discardGroup((item) => activeIds.has(item.id) && !primaryIds.has(item.id));
+  trimPrimaryArrays();
+  transformGroup((item) => primaryIds.has(item.id), stripChecklistArrayDetails);
+  transformGroup((item) => primaryIds.has(item.id), slimChecklistItem);
+  discardGroup((item) => primaryIds.has(item.id));
+
+  let finalized = partial as typeof partial & {
+    detailTotal?: number;
+    nextDetailOffset?: number;
+  };
+  if (
+    originalSingleItem !== undefined &&
+    originalDetailTotal > 0 &&
+    items.length === 1 &&
+    items[0]!.id === originalSingleItem.id
+  ) {
+    const keptDetailCount = flattenChecklistItemDetails(items[0]!).length;
+    if (keptDetailCount < originalDetailTotal) {
+      const candidate = {
+        ...partial,
+        detailTotal: originalDetailTotal,
+        nextDetailOffset: keptDetailCount,
+        note: `Item details trimmed (${keptDetailCount}/${originalDetailTotal}). Pass action="read", id="${originalSingleItem.id}", offset=${keptDetailCount} for remaining entries.`,
+      };
+      if (jsonBytes(candidate) <= capBytes) {
+        finalized = candidate;
+      }
+    }
   }
-  for (let i = items.length - 1; i >= 0 && bytes > capBytes; i--) {
-    replaceItem(i, slimChecklistItem(items[i]!));
-  }
-  discard(true);
+
+  let bytes = jsonBytes(finalized);
   const retained = new Set(items.map((item) => item.id));
   for (const item of allItems) {
     if (retained.has(item.id)) continue;
-    const addedBytes = jsonBytes(item.id) + (partial.omittedItemIds.length > 0 ? 1 : 0);
+    const addedBytes = jsonBytes(item.id) + (finalized.omittedItemIds.length > 0 ? 1 : 0);
     if (bytes + addedBytes > capBytes) continue;
-    partial.omittedItemIds.push(item.id);
+    finalized.omittedItemIds.push(item.id);
     bytes += addedBytes;
   }
-  return partial;
+  return finalized;
 }
 
 const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input: ChecklistInput) {
   const capBytes = yield* resolveCallerInlineCapBytes();
   if (input.action === "extend_cap") {
     const response = yield* extendChecklistCap({ ...input, action: input.action });
-    return capChecklistForInline(
-      response,
-      capBytes,
-      new Set([
-        input.checklistItemId?.trim() ?? "",
-        ...response.items.filter((item) => item.status === "in_progress").map((item) => item.id),
-      ]),
+    const primaryIds = new Set(
+      input.checklistItemId?.trim() ? [input.checklistItemId.trim()] : [],
     );
+    const activeIds = new Set(primaryIds);
+    for (const item of response.items) {
+      if (item.status === "in_progress") activeIds.add(item.id);
+    }
+    return capChecklistForInline(response, capBytes, activeIds, response.items, primaryIds);
   }
 
   const scope = yield* resolveCallerTeamScope();
@@ -743,20 +861,67 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
     const ids = [input.id?.trim(), input.checklistItemId?.trim()].filter(
       (id): id is string => id !== undefined && id.length > 0,
     );
+    const uniqueIds = [...new Set(ids)];
+    const singleTarget =
+      uniqueIds.length === 1 ? result.items.find((item) => item.id === uniqueIds[0]) : undefined;
+    const shouldPageSingleItemDetails =
+      singleTarget !== undefined &&
+      input.offset !== undefined &&
+      (input.offset > 0 ||
+        Buffer.byteLength(
+          JSON.stringify({ revision: result.revision, items: [singleTarget] }),
+          "utf8",
+        ) > capBytes);
+    if (shouldPageSingleItemDetails) {
+      const fullEntries = flattenChecklistItemDetails(singleTarget);
+      const start = Math.min(input.offset ?? 0, fullEntries.length);
+      const end =
+        input.limit === undefined
+          ? fullEntries.length
+          : Math.min(start + input.limit, fullEntries.length);
+      const kept = fullEntries.slice(start, end);
+      const baseItem = slimChecklistItem(singleTarget);
+      const buildPage = (slice: ReadonlyArray<ChecklistDetailSliceEntry>) => {
+        const nextOffset = start + slice.length;
+        const pageItem: OrchestrationV2ThreadScratchpadItem = {
+          ...baseItem,
+          ...assignChecklistDetailSlice(slice),
+        };
+        const hasMore = nextOffset < fullEntries.length;
+        return {
+          revision: `${result.revision}:partial`,
+          items: [pageItem],
+          truncated: true,
+          totalItems: result.items.length,
+          detailTotal: fullEntries.length,
+          ...(hasMore ? { nextDetailOffset: nextOffset } : {}),
+          note: hasMore
+            ? `Showing details[${start}..${nextOffset - 1}] of ${fullEntries.length}. Pass offset=${nextOffset} with id="${singleTarget.id}" for more.`
+            : `Showing details[${start}..${Math.max(start, nextOffset - 1)}] of ${fullEntries.length}.`,
+        };
+      };
+      let response = buildPage(kept);
+      while (kept.length > 1 && Buffer.byteLength(JSON.stringify(response), "utf8") > capBytes) {
+        kept.pop();
+        response = buildPage(kept);
+      }
+      return response;
+    }
     const owner = input.owner?.trim();
     const offset = input.offset ?? 0;
     const items = result.items
       .filter(
         (item) =>
-          ids.every((id) => item.id === id) &&
+          uniqueIds.every((id) => item.id === id) &&
           (input.status === undefined || item.status === input.status) &&
           (input.onlyCompleted !== true || item.status === "completed") &&
           (owner === undefined || item.owner === owner),
       )
       .slice(offset, input.limit === undefined ? undefined : offset + input.limit);
+    const primaryIds = new Set(uniqueIds);
     const activeIds = new Set(
-      ids.length
-        ? ids
+      uniqueIds.length > 0
+        ? uniqueIds
         : items.filter((item) => item.status === "in_progress").map((item) => item.id),
     );
     return capChecklistForInline(
@@ -764,6 +929,8 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
       capBytes,
       activeIds,
       result.items,
+      primaryIds,
+      uniqueIds.length === 1 && input.offset === undefined && input.limit === undefined,
     );
   }
 
@@ -851,7 +1018,7 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
       });
     }
   }
-  const activeIds = new Set(
+  const primaryIds = new Set(
     input.action === "set"
       ? updated.items.map((item) => item.id)
       : input.action === "add" || input.action === "add_item"
@@ -868,10 +1035,11 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
             )
             .map((item) => item.id),
   );
+  const activeIds = new Set(primaryIds);
   for (const item of updated.items) {
     if (item.status === "in_progress") activeIds.add(item.id);
   }
-  return capChecklistForInline(updated, capBytes, activeIds);
+  return capChecklistForInline(updated, capBytes, activeIds, updated.items, primaryIds);
 });
 
 const handlers = {
