@@ -27,6 +27,7 @@ import {
   findTeamDelegatedTaskContextByChildThread,
   mutateTeamChecklist,
   mutateTeamScratchpad,
+  normalizeChecklistExpectedRevision,
   readTeamChecklist,
   readTeamScratchpadNotes,
   sha256Hex,
@@ -607,12 +608,13 @@ const extendChecklistCap = Effect.fn("ScratchpadHandlers.extendChecklistCap")(fu
       code: "orchestration_error",
       message: "Checklist cap admission is unavailable.",
     });
+  const normalizedExpectedRevision = normalizeChecklistExpectedRevision(expectedRevision);
   const { revision, items, extension } = yield* service.value.requestChecklistCapExtension(scope, {
     checklistItemId,
     reason,
     reviewIncrement: additionalReviewRounds,
     fixIncrement: additionalFixRounds,
-    expectedRevision,
+    expectedRevision: normalizedExpectedRevision,
   });
   const simMemory = yield* Effect.serviceOption(SimMemoryService.SimMemoryService);
   const capRequest = items.find((item) => item.id === checklistItemId?.trim())?.capRequest;
@@ -622,7 +624,8 @@ const extendChecklistCap = Effect.fn("ScratchpadHandlers.extendChecklistCap")(fu
     checklistItemId !== undefined &&
     capRequest !== undefined &&
     (capRequest.status === "approved" || capRequest.status === "self_granted") &&
-    (expectedRevision === undefined || capRequest.originRevision === expectedRevision)
+    (normalizedExpectedRevision === undefined ||
+      capRequest.originRevision === normalizedExpectedRevision)
   ) {
     yield* Effect.gen(function* () {
       const teamScope = yield* resolveCallerTeamScope();

@@ -1251,6 +1251,18 @@ const formatChecklistRevisionError = (
   return new OrchestratorMcpFailure({ code: "invalid_request", message });
 };
 
+export const CHECKLIST_PARTIAL_REVISION_SUFFIX = ":partial";
+
+export function normalizeChecklistExpectedRevision(
+  expectedRevision: string | undefined,
+): string | undefined {
+  if (expectedRevision === undefined) return undefined;
+  const trimmed = expectedRevision.trim();
+  return trimmed.endsWith(CHECKLIST_PARTIAL_REVISION_SUFFIX)
+    ? trimmed.slice(0, -CHECKLIST_PARTIAL_REVISION_SUFFIX.length)
+    : trimmed;
+}
+
 const checkChecklistRevision = (input: {
   readonly action: string;
   readonly requireWhenPopulated: boolean;
@@ -1263,8 +1275,7 @@ const checkChecklistRevision = (input: {
   const currentRevision = input.currentRevision ?? input.current.revision;
   if (input.expectedRevision !== undefined) {
     const expected = input.expectedRevision.trim();
-    const partialSuffix = ":partial";
-    const isPartial = expected.endsWith(partialSuffix);
+    const isPartial = expected.endsWith(CHECKLIST_PARTIAL_REVISION_SUFFIX);
     if (isPartial && (input.action === "set" || input.action === "clear")) {
       return new OrchestratorMcpFailure({
         code: "invalid_request",
@@ -1272,7 +1283,7 @@ const checkChecklistRevision = (input: {
           "A partial checklist snapshot cannot authorize a replacement. Use a complete checklist revision or pass the partial token to an item-scoped mutation.",
       });
     }
-    const expectedRevision = isPartial ? expected.slice(0, -partialSuffix.length) : expected;
+    const expectedRevision = normalizeChecklistExpectedRevision(expected)!;
     if (expectedRevision !== currentRevision) {
       return formatChecklistRevisionError(
         "Checklist revision conflict. Reconcile with the current items and retry with the current revision.",
@@ -2250,6 +2261,7 @@ export const requestChecklistCapExtension = Effect.fn(
       const entry = meta.get(id);
       const prior = entry?.capRequest;
       const revision = checklistRevision(current.raw, sidecar.raw);
+      const expectedRevision = normalizeChecklistExpectedRevision(input.expectedRevision);
       const matchesGrant = (candidate: OrchestrationV2ChecklistCapExtension) =>
         candidate.reason === grant.value.reason &&
         candidate.reviewIncrement === grant.value.reviewIncrement &&
@@ -2266,15 +2278,15 @@ export const requestChecklistCapExtension = Effect.fn(
       const readUsage = () =>
         readSlotUsage?.(mergeChecklistWithSidecar([item], meta)[0]!) ?? Effect.undefined;
       if (
-        input.expectedRevision !== undefined &&
+        expectedRevision !== undefined &&
         ((prior?.status === "self_granted" &&
-          prior.originRevision === input.expectedRevision &&
+          prior.originRevision === expectedRevision &&
           matchesGrant(prior.grant)) ||
           Object.values(entry?.capDecisionReceipts ?? {}).some(
             (receipt) =>
               typeof receipt !== "string" &&
               (receipt.status === "approved" || receipt.status === "self_granted") &&
-              receipt.originRevision === input.expectedRevision &&
+              receipt.originRevision === expectedRevision &&
               matchesGrant(receipt.grant),
           ))
       ) {
@@ -2286,8 +2298,8 @@ export const requestChecklistCapExtension = Effect.fn(
       if (
         prior?.status === "pending" &&
         priorStateMatches &&
-        (input.expectedRevision === prior.originRevision ||
-          (input.expectedRevision ?? revision) === revision)
+        (expectedRevision === prior.originRevision ||
+          (expectedRevision ?? revision) === revision)
       ) {
         if (!matchesCapSlotUsage(prior.allowance, yield* readUsage(), "limit")) {
           return yield* staleChecklistCapRequest(scope, sidecar.metaPath, meta, prior);
@@ -2299,7 +2311,7 @@ export const requestChecklistCapExtension = Effect.fn(
       const grants = entry?.capExtensions ?? [];
       const latestGrant = grants.at(-1);
       if (
-        input.expectedRevision === undefined &&
+        expectedRevision === undefined &&
         prior?.status === "self_granted" &&
         grants.length === 1 &&
         latestGrant?.recordedAt === prior.grant.recordedAt &&
@@ -2309,7 +2321,7 @@ export const requestChecklistCapExtension = Effect.fn(
       ) {
         return { result: result("granted", sidecar.raw) };
       }
-      if (input.expectedRevision !== undefined && input.expectedRevision !== revision)
+      if (expectedRevision !== undefined && expectedRevision !== revision)
         return yield* invalidCapRequest(
           "Checklist revision changed. Read the checklist and retry.",
         );
@@ -2321,7 +2333,7 @@ export const requestChecklistCapExtension = Effect.fn(
       const limit = approvedChecklistCapExtensionLimit(entry);
       // Without an origin revision, only replay the latest approval while its slot usage is unchanged.
       const approvedAllowance =
-        input.expectedRevision === undefined &&
+        expectedRevision === undefined &&
         prior?.status === "approved" &&
         matchesGrant(prior.grant)
           ? prior.allowance

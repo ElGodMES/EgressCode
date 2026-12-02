@@ -4075,6 +4075,94 @@ it.effect("attributes a granted cap replay and reassignment to their implementat
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect(
+  "ec_checklist extend_cap accepts a current :partial revision, replays it, and rejects stale writes",
+  () =>
+    Effect.gen(function* () {
+      const { asLead, configLayer, leadId, coderId } = yield* checklistCapFixture();
+      const scope = yield* teamScratchpadScope(leadId).pipe(Effect.provide(configLayer));
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId: NodeId.make(`subagent:${leadId}:0`),
+        childThreadId: coderId,
+        ownerRole: "coder",
+        checklistItemId: "target",
+        baseSha: null,
+      });
+      const outcomes: Array<{ threadId: ThreadId; key: string; result: string }> = [];
+      const layer = Layer.merge(
+        asLead,
+        Layer.mock(SimMemoryService.SimMemoryService)({
+          recordRunOutcome: (run, outcome) =>
+            Effect.sync(() => {
+              outcomes.push({
+                threadId: run.threadId,
+                key: outcome.key,
+                result: outcome.result,
+              });
+            }),
+        }),
+      );
+      yield* Effect.gen(function* () {
+        const toolkit = yield* ScratchpadToolkit;
+        const full = (yield* lastResult(toolkit.handle("ec_checklist", { action: "read" })))!;
+        const targeted = (yield* lastResult(
+          toolkit.handle("ec_checklist", { action: "read", id: "target" }),
+        ))!;
+        expect(targeted.revision).toBe(`${full.revision}:partial`);
+
+        const input = { ...extendCapInput, expectedRevision: targeted.revision };
+        const requested = (yield* lastResult(toolkit.handle("ec_checklist", input)))!;
+        expect(requested.extension).toBe("awaiting_user");
+        const targetItem = requested.items.find((item) => item.id === "target");
+        expect(targetItem?.capRequest?.originRevision).toBe(full.revision);
+        const requestId = targetItem!.capRequest!.requestId;
+
+        const pendingReplay = (yield* lastResult(toolkit.handle("ec_checklist", input)))!;
+        expect(pendingReplay.extension).toBe("awaiting_user");
+        expect(pendingReplay.items.find((item) => item.id === "target")?.capRequest?.requestId).toBe(
+          requestId,
+        );
+
+        yield* decideChecklistCapExtension({
+          threadId: leadId,
+          checklistItemId: "target",
+          requestId,
+          decision: "approve",
+        });
+
+        const granted = (yield* lastResult(toolkit.handle("ec_checklist", input)))!;
+        expect(granted.extension).toBe("granted");
+        const grantedReplay = (yield* lastResult(toolkit.handle("ec_checklist", input)))!;
+        expect(grantedReplay.extension).toBe("granted");
+        expect(outcomes).toHaveLength(2);
+        expect(outcomes[0]).toEqual({
+          threadId: coderId,
+          key: `checklist:extend_cap:target:${requestId}`,
+          result: "retry",
+        });
+        expect(outcomes[1]).toEqual(outcomes[0]);
+
+        yield* lastResult(
+          toolkit.handle("ec_checklist", {
+            action: "update_item",
+            id: "other",
+            text: "Edited elsewhere",
+          }),
+        );
+        const staleFailure = yield* expectMcpFailure(
+          lastResult(
+            toolkit.handle("ec_checklist", {
+              ...extendCapInput,
+              reason: "Stale partial retry after edit",
+              expectedRevision: targeted.revision,
+            }),
+          ),
+        );
+        expect(staleFailure.message).toContain("Checklist revision changed");
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("extends only the named checklist item's cap and keeps its verification history", () =>
   Effect.scoped(
     Effect.gen(function* () {
