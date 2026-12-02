@@ -125,7 +125,7 @@ export function FileExplorerRootSection({
   readonly path: string;
   readonly children: ReactNode;
 }) {
-  const [open, setOpen] = useState(true);
+  const [open, setOpen] = useState(false);
   return (
     <section
       aria-label={label}

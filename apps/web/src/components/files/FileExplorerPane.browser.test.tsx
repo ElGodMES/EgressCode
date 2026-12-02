@@ -63,14 +63,23 @@ describe("FileExplorerPane", () => {
 
     await expect.element(screen.getByRole("region", { name: "app" })).toBeVisible();
     await expect.element(screen.getByRole("region", { name: "shared" })).toBeVisible();
-    await expect.element(screen.getByText("app tree")).toBeVisible();
-    await expect.element(screen.getByText("shared tree")).toBeVisible();
+    expect(screen.container.querySelectorAll("section").length).toBe(2);
 
+    const appToggle = screen.getByRole("button", { name: "app" });
     const sharedToggle = screen.getByRole("button", { name: "shared" });
+    await expect.element(appToggle).toHaveAttribute("aria-expanded", "false");
+    await expect.element(sharedToggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.container.textContent).not.toContain("app tree");
+    expect(screen.container.textContent).not.toContain("shared tree");
+
+    await userEvent.click(sharedToggle);
+    await expect.element(sharedToggle).toHaveAttribute("aria-expanded", "true");
+    await expect.element(appToggle).toHaveAttribute("aria-expanded", "false");
+    await expect.element(screen.getByText("shared tree")).toBeVisible();
+    expect(screen.container.textContent).not.toContain("app tree");
+
     await userEvent.click(sharedToggle);
     await expect.element(sharedToggle).toHaveAttribute("aria-expanded", "false");
-    await expect.element(screen.getByText("app tree")).toBeVisible();
-    expect(screen.container.querySelectorAll("section").length).toBe(2);
     expect(screen.container.textContent).not.toContain("shared tree");
   });
 });
