@@ -4003,3 +4003,142 @@ it.live(
       }
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
 );
+
+it.live(
+  "diffs clean-at-launch tracked UTF-8 files larger than 256 KiB while still rejecting large binary edits",
+  () =>
+    Effect.gen(function* () {
+      const { fs, path, execute, root } = yield* initCheckout();
+      const git = (...args: ReadonlyArray<string>) =>
+        execute({ operation: "ReceiptTest.git", cwd: root, args });
+      const textFile = path.join(root, "large.ts");
+      const binFile = path.join(root, "large.bin");
+      const baseLines = Array.from({ length: 12000 }, (_, i) => `export const line_${i} = ${i};`);
+      const originalText = `${baseLines.join("\n")}\n`;
+      assert.isAbove(Buffer.byteLength(originalText), 256 * 1024);
+      yield* fs.writeFileString(textFile, originalText);
+      const originalBin = new Uint8Array(262_145);
+      originalBin[0] = 0;
+      yield* fs.writeFile(binFile, originalBin);
+      yield* git("add", "large.ts", "large.bin");
+      yield* git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "Track large text and binary files",
+      );
+
+      const baseline = yield* captureDelegatedTaskGitBaseline(execute, root);
+      assert.isEmpty(baseline.entries);
+
+      const editedLines = [...baseLines];
+      editedLines[10000] = "export const line_10000 = 999999;";
+      yield* fs.writeFileString(textFile, `${editedLines.join("\n")}\n`);
+
+      const unstaged = yield* compareDelegatedTaskGitBaseline(execute, root, baseline);
+      assert.deepEqual(unstaged.files, ["large.ts"]);
+      assert.equal(unstaged.additions, 1);
+      assert.equal(unstaged.deletions, 1);
+      assert.include(unstaged.patch, "-export const line_10000 = 10000;\n");
+      assert.include(unstaged.patch, "+export const line_10000 = 999999;\n");
+
+      yield* git("add", "large.ts");
+      const staged = yield* compareDelegatedTaskGitBaseline(execute, root, baseline);
+      assert.deepEqual(staged.files, ["large.ts"]);
+      assert.equal(staged.additions, 1);
+      assert.equal(staged.deletions, 1);
+      assert.include(staged.patch, "-export const line_10000 = 10000;\n");
+      assert.include(staged.patch, "+export const line_10000 = 999999;\n");
+
+      const updatedBin = new Uint8Array(262_145);
+      updatedBin[1] = 1;
+      yield* fs.writeFile(binFile, updatedBin);
+      const rejected = yield* Effect.flip(compareDelegatedTaskGitBaseline(execute, root, baseline));
+      assert.equal(rejected._tag, "GitReceiptError");
+      assert.include(rejected.message, "snapshot limits");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live(
+  "tracks dirty-at-launch UTF-8 files larger than 256 KiB via preimagePatch and fails closed on tampering",
+  () =>
+    Effect.gen(function* () {
+      const { fs, path, execute, root } = yield* initCheckout();
+      const git = (...args: ReadonlyArray<string>) =>
+        execute({ operation: "ReceiptTest.git", cwd: root, args });
+      const textFile = path.join(root, "large-dirty.ts");
+      const baseLines = Array.from({ length: 12000 }, (_, i) => `export const entry_${i} = ${i};`);
+      const originalText = `${baseLines.join("\n")}\n`;
+      assert.isAbove(Buffer.byteLength(originalText), 256 * 1024);
+      yield* fs.writeFileString(textFile, originalText);
+      yield* git("add", "large-dirty.ts");
+      yield* git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "Track large file before dirty edit",
+      );
+
+      const launchLines = [...baseLines];
+      launchLines[100] = "export const entry_100 = 111111;";
+      yield* fs.writeFileString(textFile, `${launchLines.join("\n")}\n`);
+
+      const baseline = yield* captureDelegatedTaskGitBaseline(execute, root);
+      assert.equal(baseline.entries.length, 1);
+      const entry = baseline.entries[0]!;
+      assert.equal(entry.path, "large-dirty.ts");
+      assert.isUndefined(entry.preimage);
+      assert.isString(entry.preimagePatch);
+      assert.isString(entry.preimageDigest);
+
+      const untouched = yield* compareDelegatedTaskGitBaseline(execute, root, baseline);
+      assert.deepEqual(untouched.files, []);
+
+      const taskLines = [...launchLines];
+      taskLines[10200] = "export const entry_10200 = 222222;";
+      yield* fs.writeFileString(textFile, `${taskLines.join("\n")}\n`);
+
+      const unstaged = yield* compareDelegatedTaskGitBaseline(execute, root, baseline);
+      assert.deepEqual(unstaged.files, ["large-dirty.ts"]);
+      assert.equal(unstaged.additions, 1);
+      assert.equal(unstaged.deletions, 1);
+      assert.include(unstaged.patch, "-export const entry_10200 = 10200;\n");
+      assert.include(unstaged.patch, "+export const entry_10200 = 222222;\n");
+      assert.notInclude(unstaged.patch, "entry_100");
+
+      yield* git("add", "large-dirty.ts");
+      const staged = yield* compareDelegatedTaskGitBaseline(execute, root, baseline);
+      assert.deepEqual(staged.files, ["large-dirty.ts"]);
+      assert.equal(staged.additions, 1);
+      assert.equal(staged.deletions, 1);
+      assert.include(staged.patch, "-export const entry_10200 = 10200;\n");
+      assert.include(staged.patch, "+export const entry_10200 = 222222;\n");
+      assert.notInclude(staged.patch, "entry_100");
+
+      const badDigestBaseline: DelegatedTaskGitBaseline = {
+        ...baseline,
+        entries: [{ ...entry, preimageDigest: "0".repeat(64) }],
+      };
+      const digestErr = yield* Effect.flip(
+        compareDelegatedTaskGitBaseline(execute, root, badDigestBaseline),
+      );
+      assert.equal(digestErr._tag, "GitReceiptError");
+      assert.include(digestErr.message, "snapshot limits");
+
+      const badPatchBaseline: DelegatedTaskGitBaseline = {
+        ...baseline,
+        entries: [{ ...entry, preimagePatch: "@@ -99999,1 +99999,1 @@\n-nope\n+nope\n" }],
+      };
+      const patchErr = yield* Effect.flip(
+        compareDelegatedTaskGitBaseline(execute, root, badPatchBaseline),
+      );
+      assert.equal(patchErr._tag, "GitReceiptError");
+      assert.include(patchErr.message, "snapshot limits");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
