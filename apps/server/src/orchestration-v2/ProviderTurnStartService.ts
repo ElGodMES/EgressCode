@@ -24,6 +24,7 @@ import {
   type OrchestrationV2ThreadScratchpad,
   type OrchestrationV2ThreadScratchpadItem,
   type OrchestrationV2TurnItem,
+  type ProjectId,
   type ProviderDriverKind,
   ProviderInstanceId,
   type TaskSignalProfile,
@@ -64,10 +65,17 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
+import { exactLessonRootPath } from "../mcp/projectLessonStorage.ts";
+import type { SimMemoryInjectedRef } from "../persistence/SimMemoryRepository.ts";
+import { readDelegatedSimSelection } from "../simMemory/delegatedSimSelectionStore.ts";
+import * as SimMemoryService from "../simMemory/SimMemoryService.ts";
+import * as ProjectStore from "./ProjectStore.ts";
 import {
   boundRunWorkspaceRoot,
   createDelegatedRootContextLoader,
-  loadPreinjectedRootContext,
+  earliestRootRun,
+  inferSimMemoryDomain,
+  loadPreinjectedRootContextWithSelection,
   resolveWorkspaceTargetRoot,
 } from "../mcp/delegatedRootContext.ts";
 import {
@@ -626,6 +634,47 @@ export const layer: Layer.Layer<
     const projects = yield* ProjectService.ProjectService;
     const serverSettings = yield* ServerSettings.ServerSettingsService;
     const rootContextLoader = createDelegatedRootContextLoader();
+    const layerSimMemory = yield* Effect.serviceOption(SimMemoryService.SimMemoryService);
+    const layerProjectStore = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
+    const provideSimContextEnv = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      effect.pipe(
+        (operation) =>
+          Option.isSome(layerSimMemory)
+            ? Effect.provideService(
+                operation,
+                SimMemoryService.SimMemoryService,
+                layerSimMemory.value,
+              )
+            : operation,
+        (operation) =>
+          Option.isSome(layerProjectStore)
+            ? Effect.provideService(operation, ProjectStore.ProjectStoreV2, layerProjectStore.value)
+            : operation,
+      );
+    const authorizedProjectIdForRoot = (
+      root: string | undefined,
+      {
+        projectId,
+        projectRoot,
+        worktreePath,
+        boundRoot,
+      }: {
+        readonly projectId: ProjectId;
+        readonly projectRoot: string | undefined;
+        readonly worktreePath: string | null;
+        readonly boundRoot: string | undefined;
+      },
+    ) =>
+      root !== undefined &&
+      [projectRoot, worktreePath, boundRoot].some(
+        (candidate) =>
+          candidate != null &&
+          exactLessonRootPath(root, path.sep) === exactLessonRootPath(candidate, path.sep),
+      )
+        ? projectId
+        : undefined;
+    const loadSimContext = (input: Parameters<typeof loadPreinjectedRootContextWithSelection>[1]) =>
+      provideSimContextEnv(loadPreinjectedRootContextWithSelection(rootContextLoader, input));
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
@@ -929,6 +978,7 @@ export const layer: Layer.Layer<
       readonly activeTeamSlot: string | null | undefined;
       readonly telemetryMonitor: ExecutionTelemetryMonitor.ExecutionTelemetryMonitor["Service"];
       readonly resolveTargetRoot: (taskText: string) => Effect.Effect<string | undefined>;
+      readonly authorizedProjectId: (root: string | undefined) => ProjectId | undefined;
     }) {
       const {
         projection,
@@ -1082,6 +1132,7 @@ export const layer: Layer.Layer<
           usageSaver: usageSaverSettings,
         });
         let teamContext: string | undefined;
+        let teamContextSimMemory: ReadonlyArray<SimMemoryInjectedRef> = [];
         if (decision.resolvedMode === "team") {
           const root = yield* input.resolveTargetRoot(providerMessage.text);
           const teamScope = yield* teamScratchpadScope(teamThreadId);
@@ -1089,12 +1140,17 @@ export const layer: Layer.Layer<
             adaptiveDecision: decision,
             telemetry: yield* input.telemetryMonitor.getSnapshot(scopeKey),
           }).pipe(Effect.catchCause(() => Effect.void));
-          teamContext = yield* loadPreinjectedRootContext(rootContextLoader, {
+          const selection = yield* loadSimContext({
             root,
+            projectId: input.authorizedProjectId(root),
+            model: run.modelSelection.model,
+            domain: inferSimMemoryDomain({ task: providerMessage.text, role: "orchestrator" }),
             task: providerMessage.text,
             role: "orchestrator",
             teamScope,
           });
+          teamContext = selection.text;
+          teamContextSimMemory = selection.selectedSimMemory;
           if (teamContext !== undefined) {
             const postLoadTelemetry = yield* input.telemetryMonitor.recordContextInjection({
               scopeKey,
@@ -1109,6 +1165,7 @@ export const layer: Layer.Layer<
           decision,
           instructionOptions,
           teamContext,
+          teamContextSimMemory,
           adaptiveContextNote: undefined,
         };
       }
@@ -1294,13 +1351,22 @@ export const layer: Layer.Layer<
         }
       }
 
+      const boundRoot = boundRunWorkspaceRoot(projection.runs) ?? undefined;
+      const binding = earliestRootRun(projection.runs)?.lessonRootBinding;
+      const authorizedProjectId = (root: string | undefined) =>
+        authorizedProjectIdForRoot(root, {
+          projectId: projection.thread.projectId,
+          projectRoot: project?.workspaceRoot,
+          worktreePath: projection.thread.worktreePath,
+          boundRoot: binding?.projectId === projection.thread.projectId ? binding.root : undefined,
+        });
       const resolveTargetRoot = Effect.fn("ProviderTurnStartService.resolveTargetRoot")(function* (
         taskText: string,
       ) {
         return resolveWorkspaceTargetRoot({
           task: taskText,
           worktreeRoot: projection.thread.worktreePath,
-          boundRoot: boundRunWorkspaceRoot(projection.runs) ?? undefined,
+          boundRoot,
           projectRoot: project?.workspaceRoot,
           additionalRoots: resolvedProjectSettings?.additionalWorkspaceRoots,
           homeRoot: yield* HostProcess.HomeDirectory,
@@ -1397,12 +1463,17 @@ export const layer: Layer.Layer<
             adaptiveDecision: decision,
             telemetry: yield* input.telemetryMonitor.getSnapshot(scopeKey),
           }).pipe(Effect.catchCause(() => Effect.void));
-          const teamContext = yield* loadPreinjectedRootContext(rootContextLoader, {
-            root,
-            task: teamRequest ?? providerMessage.text,
-            role: "orchestrator",
-            teamScope,
-          });
+          const task = teamRequest ?? providerMessage.text;
+          const { text: teamContext, selectedSimMemory: teamContextSimMemory } =
+            yield* loadSimContext({
+              root,
+              projectId: authorizedProjectId(root),
+              model: run.modelSelection.model,
+              domain: inferSimMemoryDomain({ task, role: "orchestrator" }),
+              task,
+              role: "orchestrator",
+              teamScope,
+            });
           if (teamContext !== undefined) {
             const postLoadTelemetry = yield* input.telemetryMonitor.recordContextInjection({
               scopeKey,
@@ -1412,7 +1483,13 @@ export const layer: Layer.Layer<
               telemetry: postLoadTelemetry,
             }).pipe(Effect.catchCause(() => Effect.void));
           }
-          return { decision, instructionOptions, teamContext, adaptiveContextNote: undefined };
+          return {
+            decision,
+            instructionOptions,
+            teamContext,
+            teamContextSimMemory,
+            adaptiveContextNote: undefined,
+          };
         }
         if (!isPureNative) {
           const root = yield* resolveTargetRoot(providerMessage.text);
@@ -1476,6 +1553,7 @@ export const layer: Layer.Layer<
         activeTeamSlot,
         telemetryMonitor: input.telemetryMonitor,
         resolveTargetRoot,
+        authorizedProjectId,
       });
     });
 
@@ -2319,6 +2397,7 @@ export const layer: Layer.Layer<
         attempts: projection.attempts,
       });
       let teamContext: string | undefined;
+      let teamContextSimMemory: ReadonlyArray<SimMemoryInjectedRef> = [];
       let adaptiveContextNote: string | undefined;
       let adaptiveInstructionOptions:
         | ProviderAdapter.ProviderAdapterV2TurnInput["adaptiveInstructions"]
@@ -2358,6 +2437,10 @@ export const layer: Layer.Layer<
           telemetryMonitor,
         });
         teamContext = adaptiveResult.teamContext;
+        teamContextSimMemory =
+          "teamContextSimMemory" in adaptiveResult
+            ? (adaptiveResult.teamContextSimMemory ?? [])
+            : [];
         adaptiveContextNote = adaptiveResult.adaptiveContextNote;
         adaptiveInstructionOptions = adaptiveResult.instructionOptions;
       }
@@ -2414,14 +2497,25 @@ export const layer: Layer.Layer<
               )?.id.toLowerCase() ??
               findDelegatedRole(nonOrchestratorRoles, threadTitle.toLowerCase())?.id.toLowerCase())
             : undefined);
-        const context = yield* loadPreinjectedRootContext(rootContextLoader, {
+        const binding = earliestRootRun(projection.runs)?.lessonRootBinding;
+        const projectId = authorizedProjectIdForRoot(primaryRoot, {
+          projectId: projection.thread.projectId,
+          projectRoot: project?.workspaceRoot,
+          worktreePath: projection.thread.worktreePath,
+          boundRoot: binding?.projectId === projection.thread.projectId ? binding.root : undefined,
+        });
+        const selection = yield* loadSimContext({
           root: primaryRoot,
-          fallbackRoot: project?.workspaceRoot,
+          projectId,
+          model: run.modelSelection.model,
+          domain: inferSimMemoryDomain({ task: contextTask, role: inferredDelegatedRole }),
+          fallbackRoot: projectId === undefined ? undefined : project?.workspaceRoot,
           task: contextTask,
           role: isLessonRole(inferredDelegatedRole) ? inferredDelegatedRole : undefined,
         }).pipe(Effect.catchCause(() => Effect.undefined));
-        if (context !== undefined && hasPreinjectedWorkspaceContextTag(context)) {
-          const rendered = `${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${context}`;
+        if (selection?.text !== undefined && hasPreinjectedWorkspaceContextTag(selection.text)) {
+          teamContextSimMemory = selection.selectedSimMemory;
+          const rendered = `${PREINJECTED_ROOT_CONTEXT_GUIDANCE}\n\n${selection.text}`;
           const parentScopeKey = String(
             projection.thread.lineage.parentThreadId ?? projection.thread.id,
           );
@@ -3547,6 +3641,25 @@ export const layer: Layer.Layer<
           ],
         });
       });
+      // Initial local delegates link the owning task through the child fork rather than the run.
+      const childThread = projection.thread;
+      const delegatedTaskId =
+        run.delegatedTaskId ??
+        (childThread.creationSource === "mcp" &&
+        childThread.lineage.relationshipToParent === "subagent" &&
+        childThread.forkedFrom?.type === "node"
+          ? childThread.forkedFrom.nodeId
+          : undefined);
+      const delegatedSimMemory =
+        teamContextSimMemory.length === 0 &&
+        isDelegatedAppThread(projection.thread) &&
+        delegatedTaskId !== undefined &&
+        (firstUserMessage?.id === providerMessage.id || replayOriginalPrompt !== undefined) &&
+        hasPreinjectedWorkspaceContextTag(providerMessage.text)
+          ? yield* readDelegatedSimSelection(delegatedTaskId, projection.thread.id)
+          : [];
+      const hasPendingSimMemorySelection =
+        teamContextSimMemory.length > 0 || delegatedSimMemory.length > 0;
       const startWithHandoffs = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
         function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
           const delivery = yield* deliverContextHandoffs({
@@ -3665,6 +3778,50 @@ export const layer: Layer.Layer<
                 : Effect.void,
             ),
           );
+          const acceptedSimMemoryRefs =
+            compact ||
+            goalCommand ||
+            (turnInput.resume && !prompted && session.resumeTurn !== undefined)
+              ? []
+              : teamContextSimMemory.length > 0 && !deliveredWorkspaceContext
+                ? teamContextSimMemory
+                : delegatedSimMemory.length > 0 &&
+                    (hasPreinjectedWorkspaceContextTag(effectiveUserText) ||
+                      hasPreinjectedWorkspaceContextTag(reconciledDeliveryContext))
+                  ? delegatedSimMemory
+                  : [];
+          if (Option.isSome(layerSimMemory) && acceptedSimMemoryRefs.length > 0) {
+            const simMemory = layerSimMemory.value;
+            const simRun: SimMemoryService.SimRunRef = {
+              threadId: projection.thread.id,
+              runId: run.id,
+              model: run.modelSelection.model,
+              providerInstanceId: run.providerInstanceId,
+            };
+            yield* Effect.gen(function* () {
+              if (!(yield* isCurrentAttemptInStatus("running"))) return;
+              yield* simMemory
+                .recordInjection(
+                  simRun,
+                  acceptedSimMemoryRefs.map((ref) => ref.recordId),
+                )
+                .pipe(
+                  Effect.provideService(SimMemoryService.SimMemoryAcceptedSelection, {
+                    run: simRun,
+                    records: acceptedSimMemoryRefs,
+                  }),
+                );
+            }).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Failed to record accepted SIM memory injections", {
+                  threadId: simRun.threadId,
+                  runId: simRun.runId,
+                  model: simRun.model,
+                  cause,
+                }),
+              ),
+            );
+          }
           // After provider acceptance, failed delivery bookkeeping must not stop live ingestion.
           const nativeThreadId = runningProviderThread.nativeThreadRef?.nativeId;
           yield* Effect.forEach(
@@ -3723,6 +3880,7 @@ export const layer: Layer.Layer<
         sideChatHandoff === undefined &&
         promptNote === "" &&
         !noteContinuation &&
+        !hasPendingSimMemorySelection &&
         !needsDelegatedPreambleReconcile
           ? session
           : makeDeliverySession(session, startWithHandoffs);

@@ -51,6 +51,8 @@ import {
 } from "@egresscode/shared/shell";
 
 import * as ServerConfig from "../config.ts";
+import * as SimMemoryService from "../simMemory/SimMemoryService.ts";
+import { recordSimRunOutcomeBestEffort } from "../simMemory/simRunOutcomeHelpers.ts";
 import { isIndependentReviewerRole } from "../mcp/delegatedTaskModes.ts";
 import {
   assertConfinedTeamFile,
@@ -343,6 +345,7 @@ function isVpCommandNotFoundOutput(step: SpawnedStepOutput): boolean {
 }
 
 const UnknownJsonString = Schema.fromJsonString(Schema.Unknown);
+const encodeVerifyEvidenceKey = Schema.encodeSync(UnknownJsonString);
 const decodeUnknownJson = Schema.decodeUnknownOption(UnknownJsonString);
 const encodeUnknownJson = Schema.encodeOption(UnknownJsonString);
 
@@ -834,6 +837,7 @@ export class CandidateVerificationBackend extends Context.Service<
 >()("ec/review/ReviewVerificationService/CandidateVerificationBackend") {}
 
 export interface VerificationProtocolOptions {
+  readonly verifiedRun?: SimMemoryService.SimRunRef | undefined;
   readonly candidateBinding?: CandidateBinding;
   readonly teamThreadId?: ThreadId;
   readonly teamScope?: TeamScratchpadScope;
@@ -2097,6 +2101,7 @@ export const make = Effect.gen(function* () {
   const git = yield* GitVcsDriver.GitVcsDriver;
   const knownWorkspaces = yield* KnownWorkspaces.KnownWorkspaces;
   const defaultCandidateBackend = yield* makeCandidateVerificationBackend;
+  const simMemoryOption = yield* Effect.serviceOption(SimMemoryService.SimMemoryService);
 
   const activeRuns = new Map<string, ActiveVerificationRun>();
 
@@ -3774,6 +3779,31 @@ export const make = Effect.gen(function* () {
       }
 
       const completedAt = DateTime.formatIso(yield* DateTime.now);
+      if (
+        options?.isIndependentReviewer !== true &&
+        options?.verifiedRun !== undefined &&
+        (anyFailed || completedChecks.length > 0)
+      ) {
+        const result = anyFailed ? "fail" : "pass";
+        const digest = sha256Hex(
+          encodeVerifyEvidenceKey({
+            cwd: effectiveRoot,
+            baseRef: input.baseRef ?? null,
+            paths: input.paths ?? [],
+            command:
+              normalizedVerifyCmd?.kind === "run" ? normalizedVerifyCmd.command : "ec_verify_diff",
+          }),
+        ).slice(0, 24);
+        yield* recordSimRunOutcomeBestEffort(simMemoryOption, options.verifiedRun, {
+          source: "verify",
+          key: `verify_diff:${result}:${digest}`,
+          result,
+          summary: anyFailed
+            ? rootErrorSignature || "verifyDiff failed"
+            : `verifyDiff passed (${completedChecks.length} checks)`,
+          at: completedAt,
+        });
+      }
       return {
         runId: input.runId,
         cwd: input.cwd,
@@ -4038,20 +4068,43 @@ export const make = Effect.gen(function* () {
           const rootErrorSignature = !protocolPassed
             ? deriveScopedRootErrorSignature(allFailures, params.command, exitCode)
             : "";
+          const summary =
+            protocolPassed && !passed
+              ? `${input.mode} verify passed on target files (0 target errors; ${counts.unrelatedErrors ?? 0} unrelated errors)`
+              : !protocolPassed
+                ? rootErrorSignature || `${input.mode} verify failed`
+                : `${input.mode} verify passed`;
           const breakerOutcome = yield* recordVerificationProtocolOutcome({
             protocolContext,
             effectiveRoot,
             passed: protocolPassed,
             rootErrorSignature,
             evidenceKind,
-            summary:
-              protocolPassed && !passed
-                ? `${input.mode} verify passed on target files (0 target errors; ${counts.unrelatedErrors ?? 0} unrelated errors)`
-                : !protocolPassed
-                  ? rootErrorSignature || `${input.mode} verify failed`
-                  : `${input.mode} verify passed`,
+            summary,
             command: params.command || `ec_verify:${input.mode}`,
           });
+          if (
+            options?.isIndependentReviewer !== true &&
+            options?.verifiedRun !== undefined &&
+            input.cursor === undefined
+          ) {
+            const result = protocolPassed ? "pass" : "fail";
+            const digest = sha256Hex(
+              encodeVerifyEvidenceKey({
+                cwd: candidateCwd,
+                files: files ?? [],
+                testName: input.testName ?? null,
+                command: params.command,
+              }),
+            ).slice(0, 24);
+            yield* recordSimRunOutcomeBestEffort(simMemoryOption, options.verifiedRun, {
+              source: "verify",
+              key: `verify:${input.mode}:${result}:${digest}`,
+              result,
+              summary,
+              at: DateTime.formatIso(yield* DateTime.now),
+            });
+          }
           if (
             !protocolPassed &&
             breakerOutcome !== undefined &&

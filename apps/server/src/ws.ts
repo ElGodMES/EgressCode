@@ -121,6 +121,7 @@ import * as NativeChildWorkQuery from "./orchestration-v2/NativeChildWorkQuery.t
 import * as TeamScratchpadStore from "./teamScratchpadStore.ts";
 import * as ServerConfig from "./config.ts";
 import * as SimMemoryService from "./simMemory/SimMemoryService.ts";
+import { resolveThreadSimRun } from "./simMemory/simRunOutcomeHelpers.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
@@ -3414,7 +3415,36 @@ export const layerWsRpc = (
         [WS_METHODS.reviewGetBranchCommits]: (input) => review.getBranchCommits(input),
         [WS_METHODS.reviewGetDiffPreview]: (input) => review.getDiffPreview(input),
         [WS_METHODS.reviewGetDiffFileContents]: (input) => review.getDiffFileContents(input),
-        [WS_METHODS.reviewVerifyDiff]: (input) => reviewVerification.verifyDiff(input),
+        [WS_METHODS.reviewVerifyDiff]: Effect.fn("WebSocket.reviewVerifyDiff")(function* (input) {
+          const verifiedRun =
+            input.threadId === undefined || Option.isNone(simMemoryOption)
+              ? undefined
+              : yield* Effect.gen(function* () {
+                  const threadId = input.threadId;
+                  if (threadId === undefined) return undefined;
+                  const shell = yield* threadManagement.getThreadShell(threadId);
+                  if (shell == null || shell.deletedAt != null) return undefined;
+                  const root =
+                    shell.worktreePath ??
+                    Option.getOrUndefined(yield* projectStore.get(shell.projectId))?.workspaceRoot;
+                  if (root === undefined) return undefined;
+                  const fs = yield* FileSystem.FileSystem;
+                  const path = yield* Path.Path;
+                  const relative = path.relative(
+                    yield* fs.realPath(root),
+                    yield* fs.realPath(input.cwd),
+                  );
+                  if (
+                    path.isAbsolute(relative) ||
+                    relative === ".." ||
+                    relative.startsWith(`..${path.sep}`)
+                  ) {
+                    return undefined;
+                  }
+                  return yield* resolveThreadSimRun(threadManagement, threadId);
+                }).pipe(Effect.catchCause(() => Effect.undefined));
+          return yield* reviewVerification.verifyDiff(input, { verifiedRun });
+        }),
         [WS_METHODS.reviewCancelVerifyDiff]: (input) => reviewVerification.cancelVerifyDiff(input),
         [WS_METHODS.terminalOpen]: (input) =>
           prepareTerminalLaunch(input).pipe(

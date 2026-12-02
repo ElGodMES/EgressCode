@@ -1,6 +1,26 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { ProjectId, RunId, simLegacyRecordKey, ThreadId } from "@egresscode/contracts";
+import { it as effectIt } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import { describe, expect, it } from "vite-plus/test";
 
+import * as ServerConfig from "../config.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import * as Repository from "../persistence/SimMemoryRepository.ts";
+import * as Sqlite from "../persistence/Sqlite.ts";
+import * as Sim from "../simMemory/SimMemoryService.ts";
+import { teamScratchpadScope } from "../teamScratchpadStore.ts";
 import {
+  createDelegatedRootContextLoader,
+  DELEGATED_ROOT_CONTEXT_MAX_BYTES,
+  DELEGATED_ROOT_TRUNCATION_MARKER,
+  filterSelectedSimMemoryForBoundedContext,
+  inferSimMemoryDomain,
+  loadPreinjectedRootContextWithSelection,
   selectSimMemoryContext,
   utf8ByteLength,
   type SimMemoryContextSelectionInput,
@@ -42,6 +62,267 @@ const input = (lessons: readonly Lesson[], maxBytes = 3_072): SimMemoryContextSe
   model: "gpt-5.4",
   domain: "coding",
   maxBytes,
+});
+
+const projectA = ProjectId.make("first");
+const projectB = ProjectId.make("second");
+const operator = {
+  canRead: true,
+  canOperate: true,
+  canManageGlobal: true,
+  projectIds: [projectA, projectB],
+};
+
+const fixture = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const stateDir = yield* fs.makeTempDirectoryScoped();
+  const projects = yield* Effect.forEach([projectA, projectB], (projectId) =>
+    Effect.gen(function* () {
+      const workspaceRoot = path.join(stateDir, projectId);
+      yield* fs.makeDirectory(path.join(workspaceRoot, ".agents"), { recursive: true });
+      return { projectId, workspaceRoot } as ProjectStore.ProjectRow;
+    }),
+  );
+  const base = Layer.mergeAll(
+    Layer.succeed(ServerConfig.ServerConfig, { stateDir } as ServerConfig.ServerConfig["Service"]),
+    Layer.succeed(ProjectStore.ProjectStoreV2, {
+      get: (id) =>
+        Effect.succeed(Option.fromUndefinedOr(projects.find((row) => row.projectId === id))),
+      list: (options) =>
+        Effect.succeed(
+          projects.filter((row) => options?.projectIds?.includes(row.projectId) ?? true),
+        ),
+      apply: () => Effect.die("Unexpected project apply"),
+      findActiveByWorkspaceRoot: () => Effect.die("Unexpected project root lookup"),
+      getShell: () => Effect.die("Unexpected project shell lookup"),
+      listShells: () => Effect.die("Unexpected project shell list"),
+    }),
+    Repository.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
+    NodeServices.layer,
+  );
+  const layer = Sim.layer.pipe(Layer.provideMerge(base));
+  return { fs, path, root: path.join(stateDir, projectA), layer };
+});
+
+effectIt.live(
+  "loads canonical legacy revisions, project overlays, and globals within the authorized root",
+  () =>
+    Effect.gen(function* () {
+      const { fs, path, root, layer } = yield* fixture;
+      yield* fs.writeFileString(
+        path.join(root, ".agents", "lessons.md"),
+        '## 2026-01-01\n\n- [deadbeef] websocket seed advice\n- [11111111] websocket suppressed advice\n  <!-- ec_lesson: {"suppressed":true} -->\n',
+      );
+      yield* Effect.gen(function* () {
+        const sim = yield* Sim.SimMemoryService;
+        const legacyId = simLegacyRecordKey(projectA, "deadbeef");
+        const seed = yield* sim.revise(operator, {
+          requestId: "edit-legacy",
+          id: legacyId,
+          expectedRevision: 1,
+          mode: "update_in_place",
+          fields: { text: "websocket corrected advice" },
+        });
+        const shared = yield* sim.create(operator, {
+          requestId: "shared",
+          scope: "global",
+          fields: { text: "websocket shared advice" },
+        });
+        const overlay = yield* sim.create(operator, {
+          requestId: "first",
+          scope: "project",
+          projectId: projectA,
+          fields: { text: "websocket overlay advice" },
+        });
+        yield* sim.create(operator, {
+          requestId: "second",
+          scope: "project",
+          projectId: projectB,
+          fields: { text: "websocket private second advice" },
+        });
+        const successor = yield* sim.revise(operator, {
+          requestId: "supersede",
+          id: overlay.id,
+          expectedRevision: overlay.revision,
+          mode: "supersede",
+          fields: { text: "websocket replacement advice" },
+        });
+        yield* sim.setStatus(operator, {
+          requestId: "retire",
+          id: successor.id,
+          expectedRevision: successor.revision,
+          status: "retired",
+        });
+        const activeOverlay = yield* sim.create(operator, {
+          requestId: "active-overlay",
+          scope: "project",
+          projectId: projectA,
+          fields: { text: "websocket active advice" },
+        });
+        const loader = createDelegatedRootContextLoader();
+        const request = { root, task: "websocket", projectId: projectA };
+        const selected = yield* loader.loadWithSelection(request);
+        expect(seed.revision).toBe(2);
+        expect(selected.selectedSimMemory).toHaveLength(3);
+        expect(selected.selectedSimMemory).toEqual(
+          expect.arrayContaining([
+            { recordId: legacyId, revision: seed.revision },
+            { recordId: shared.id, revision: shared.revision },
+            { recordId: activeOverlay.id, revision: activeOverlay.revision },
+          ]),
+        );
+        expect(selected.text).toContain("websocket corrected advice");
+        expect(selected.text).not.toMatch(
+          /seed advice|suppressed advice|private second|overlay advice|replacement advice/,
+        );
+
+        const mismatched = yield* loadPreinjectedRootContextWithSelection(loader, {
+          ...request,
+          lessonRootBinding: { root: path.join(root, "different"), projectId: projectA },
+        });
+        expect(mismatched.selectedSimMemory).toEqual([
+          { recordId: shared.id, revision: shared.revision },
+        ]);
+        expect(mismatched.text).not.toMatch(/corrected advice|private second|active advice/);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.live(
+  "uses the target model's transfer evidence and tracks complete rendered bullets",
+  () =>
+    Effect.gen(function* () {
+      const { root, path, layer } = yield* fixture;
+      yield* Effect.gen(function* () {
+        const sim = yield* Sim.SimMemoryService;
+        const regressed = yield* sim.create(operator, {
+          requestId: "regressed",
+          scope: "global",
+          fields: { text: "websocket " + "甲".repeat(440), domain: "coding", model: "target" },
+        });
+        const fitting = yield* sim.create(operator, {
+          requestId: "fitting",
+          scope: "global",
+          fields: {
+            text: "websocket <fit> " + "乙".repeat(440),
+            domain: "coding",
+            model: "target",
+          },
+        });
+        const next = yield* sim.create(operator, {
+          requestId: "next",
+          scope: "global",
+          fields: { text: "websocket " + "丙".repeat(440), domain: "ui", model: "target" },
+        });
+        yield* sim.create(operator, {
+          requestId: "oversize",
+          scope: "global",
+          fields: { text: "websocket " + "丁".repeat(440), domain: "ui" },
+        });
+        for (const [model, result] of [
+          ["other", "pass"],
+          ["target", "fail"],
+        ] as const) {
+          const run = { threadId: ThreadId.make("thread"), runId: RunId.make(model), model };
+          yield* sim.recordInjection(run, [regressed.id]).pipe(
+            Effect.provideService(Sim.SimMemoryAcceptedSelection, {
+              run,
+              records: [{ recordId: regressed.id, revision: regressed.revision }],
+            }),
+          );
+          yield* sim.recordRunOutcome(run, {
+            key: model,
+            source: "verify",
+            result,
+            summary: "Scoped test",
+            at: "2026-01-01T00:00:00.000Z",
+          });
+        }
+
+        const loader = createDelegatedRootContextLoader();
+        const request = { root, task: "websocket", role: "coder", model: "target" } as const;
+        const selected = yield* loadPreinjectedRootContextWithSelection(loader, request);
+        expect(selected.selectedSimMemory).toHaveLength(2);
+        expect(selected.selectedSimMemory[0]).toEqual({
+          recordId: fitting.id,
+          revision: fitting.revision,
+        });
+        expect(selected.selectedSimMemory).not.toContainEqual({
+          recordId: regressed.id,
+          revision: regressed.revision,
+        });
+        const full = selected.text!;
+        const [first, second] = selected.selectedSimMemorySpans!;
+        expect(full.slice(first!.startOffset, first!.endOffset)).toContain("websocket &lt;fit&gt;");
+        expect(selected.selectedSimMemory[1]).toEqual({
+          recordId: next.id,
+          revision: next.revision,
+        });
+        expect(full).not.toMatch(/[甲丁]/);
+        const bounded =
+          full.slice(0, second!.startOffset + 5) +
+          "\n[...truncated workspace context...]\n</preinjected_workspace_context>";
+        expect(
+          filterSelectedSimMemoryForBoundedContext(full, bounded, selected.selectedSimMemorySpans),
+        ).toEqual(selected.selectedSimMemory.slice(0, 1));
+        expect(
+          filterSelectedSimMemoryForBoundedContext(full, full, selected.selectedSimMemorySpans),
+        ).toEqual(selected.selectedSimMemory);
+        expect(
+          filterSelectedSimMemoryForBoundedContext(
+            full,
+            undefined,
+            selected.selectedSimMemorySpans,
+          ),
+        ).toEqual([]);
+
+        const paddedRoot = root + `${path.sep}.`.repeat(4_200);
+        const outer = yield* loader.loadWithSelection({ ...request, root: paddedRoot });
+        expect(utf8ByteLength(outer.text!)).toBeLessThanOrEqual(DELEGATED_ROOT_CONTEXT_MAX_BYTES);
+        expect(outer.text).toContain(DELEGATED_ROOT_TRUNCATION_MARKER);
+        expect(outer.text).not.toContain("丙");
+        expect(outer.selectedSimMemory).toEqual(selected.selectedSimMemory.slice(0, 1));
+        expect(
+          outer.selectedSimMemorySpans?.map(({ startOffset, endOffset }) =>
+            outer.text?.slice(startOffset, endOffset),
+          ),
+        ).toEqual([full.slice(first!.startOffset, first!.endOffset)]);
+
+        const teamScope = yield* teamScratchpadScope(ThreadId.make("team"));
+        const wrapped = yield* loadPreinjectedRootContextWithSelection(loader, {
+          ...request,
+          teamScope,
+        });
+        expect(wrapped.text).toContain("<preinjected_team_state");
+        expect(
+          wrapped.selectedSimMemorySpans?.map(({ startOffset, endOffset }) =>
+            wrapped.text?.slice(startOffset, endOffset),
+          ),
+        ).toEqual(
+          selected.selectedSimMemorySpans?.map(({ startOffset, endOffset }) =>
+            full.slice(startOffset, endOffset),
+          ),
+        );
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it("does not guess a domain for mixed or generic work without a specialist role", () => {
+  expect(inferSimMemoryDomain({ task: "Update OrchestratorMcpService.ts" })).toBeUndefined();
+  expect(
+    inferSimMemoryDomain({
+      task: "Update both files",
+      taskPaths: new Set(["apps/web/src/chat.tsx", "scripts/deploy.ts"]),
+    }),
+  ).toBeUndefined();
+  expect(
+    inferSimMemoryDomain({
+      role: "coder",
+      task: "Update coverage",
+      taskPaths: new Set(["apps/web/src/chat.browser.test.tsx", "apps/web/test/render.tsx"]),
+    }),
+  ).toBe("testing");
 });
 
 describe("selectSimMemoryContext", () => {

@@ -45,11 +45,13 @@ import * as ServerConfig from "../../../config.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
+import * as SimMemoryService from "../../../simMemory/SimMemoryService.ts";
 import {
   findOverlappingTeamReservations,
   listTeamCompletionReceipts,
   listTeamReservations,
   requestChecklistCapExtension,
+  confirmChecklistCapContinuation,
   decideChecklistCapExtension,
   mutateTeamChecklist,
   mutateTeamScratchpad,
@@ -204,6 +206,24 @@ const makeCallerLayer = (
               )
             : Effect.succeed({
                 thread: idleThreadProjection(shell).thread,
+                runs:
+                  shell.activeRunId === null
+                    ? []
+                    : [
+                        {
+                          id: shell.activeRunId,
+                          threadId: shell.id,
+                          modelSelection: shell.modelSelection,
+                          providerInstanceId: shell.providerInstanceId,
+                          requestedAt: DateTime.makeUnsafe(0),
+                          delegatedTaskId:
+                            shell.lineage.parentThreadId === null
+                              ? undefined
+                              : NodeId.make(
+                                  `subagent:${shell.lineage.parentThreadId}:${(effectiveSubagents[shell.lineage.parentThreadId] ?? []).findIndex((task) => task.childThreadId === id)}`,
+                                ),
+                        },
+                      ],
                 subagents: (effectiveSubagents[id] ?? []).map((entry, index) => ({
                   id: NodeId.make(`subagent:${id}:${index}`),
                   threadId: id,
@@ -680,6 +700,75 @@ it.effect(
         expect(legacyAfter).toBe(legacyMarkdown);
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("checklist telemetry requires a passing completion and ignores unchanged status", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const baseDir = yield* fs.makeTempDirectoryScoped();
+    const configLayer = Layer.succeedContext(
+      yield* Layer.build(ServerConfig.layerTest(baseDir, baseDir)),
+    );
+    const threadId = ThreadId.make("checklist-sim");
+    const shell = liveThreadShell(threadId);
+    const makeLayer = makeCallerLayer({ [threadId]: shell }, configLayer);
+    const outcomes: SimMemoryService.SimRunEvidence[] = [];
+    yield* Effect.gen(function* () {
+      const toolkit = yield* ScratchpadToolkit;
+      yield* lastResult(
+        toolkit.handle("ec_checklist", {
+          action: "set",
+          items: [
+            { id: "unverified", text: "No verification", status: "completed" },
+            { id: "verified", text: "Pass a focused test", status: "pending" },
+            { id: "failure", text: "Handle a failure", status: "pending" },
+          ],
+        }),
+      );
+      yield* lastResult(
+        toolkit.handle("ec_checklist", {
+          action: "update_item",
+          id: "verified",
+          status: "completed",
+          verificationEvidence: [
+            {
+              kind: "test",
+              passed: true,
+              summary: "Focused test passed",
+              recordedAt: isoAtOffsetMs(0),
+            },
+          ],
+        }),
+      );
+      for (let index = 0; index < 2; index++) {
+        yield* lastResult(
+          toolkit.handle("ec_checklist", {
+            action: "update_item",
+            id: "failure",
+            status: "failed",
+            failureReason: "Test failed",
+          }),
+        );
+      }
+      expect(outcomes.map(({ key, result }) => [key, result])).toEqual([
+        [`checklist:complete:verified:${shell.activeRunId}`, "pass"],
+        [`checklist:fail:failure:${shell.activeRunId}`, "fail"],
+      ]);
+    }).pipe(
+      Effect.provide(
+        Layer.merge(
+          makeLayer(threadId, false),
+          Layer.mock(SimMemoryService.SimMemoryService)({
+            recordRunOutcome: (run, outcome) =>
+              Effect.sync(() => {
+                expect(run.threadId).toBe(threadId);
+                outcomes.push(outcome);
+              }),
+          }),
+        ),
+      ),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("ec_checklist add uses non-empty items, falls back to text, and never adds both", () =>
@@ -3497,6 +3586,69 @@ const extendCapInput = {
   reason: "User approved another round.",
 } as const;
 
+it.effect("attributes a granted cap replay and reassignment to their implementation run", () =>
+  Effect.gen(function* () {
+    const { asLead, configLayer, leadId, coderId } = yield* checklistCapFixture();
+    const scope = yield* teamScratchpadScope(leadId).pipe(Effect.provide(configLayer));
+    yield* recordTeamDelegatedTaskContext(scope, {
+      taskId: NodeId.make(`subagent:${leadId}:0`),
+      childThreadId: coderId,
+      ownerRole: "coder",
+      checklistItemId: "target",
+      baseSha: null,
+    });
+    const outcomes: Array<{ threadId: ThreadId; key: string; result: string }> = [];
+    const layer = Layer.merge(
+      asLead,
+      Layer.mock(SimMemoryService.SimMemoryService)({
+        recordRunOutcome: (run, outcome) =>
+          Effect.sync(() => {
+            outcomes.push({ threadId: run.threadId, key: outcome.key, result: outcome.result });
+          }),
+      }),
+    );
+    yield* Effect.gen(function* () {
+      const toolkit = yield* ScratchpadToolkit;
+      const before = (yield* lastResult(toolkit.handle("ec_checklist", { action: "read" })))!;
+      const input = { ...extendCapInput, expectedRevision: before.revision };
+      const requested = (yield* lastResult(toolkit.handle("ec_checklist", input)))!;
+      expect(requested.extension).toBe("awaiting_user");
+      expect(outcomes).toEqual([]);
+      const requestId = requested.items[0]!.capRequest!.requestId;
+      yield* decideChecklistCapExtension({
+        threadId: leadId,
+        checklistItemId: "target",
+        requestId,
+        decision: "approve",
+      });
+      for (let index = 0; index < 2; index++) {
+        expect((yield* lastResult(toolkit.handle("ec_checklist", input)))?.extension).toBe(
+          "granted",
+        );
+      }
+      yield* lastResult(
+        toolkit.handle("ec_checklist", {
+          action: "reassign_item",
+          id: "target",
+          reason: "Try the next implementation approach",
+        }),
+      );
+      expect(outcomes).toHaveLength(3);
+      expect(outcomes[0]).toEqual({
+        threadId: coderId,
+        key: `checklist:extend_cap:target:${requestId}`,
+        result: "retry",
+      });
+      expect(outcomes[1]).toEqual(outcomes[0]);
+      expect(outcomes[2]).toEqual({
+        threadId: coderId,
+        key: expect.stringMatching(/^checklist:retry:target:/),
+        result: "retry",
+      });
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("extends only the named checklist item's cap and keeps its verification history", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -3512,11 +3664,17 @@ it.effect("extends only the named checklist item's cap and keeps its verificatio
           ))!;
         }).pipe(Effect.provide(asLead));
       const approve = (requestId: string) =>
-        decideChecklistCapExtension({
-          threadId: leadId,
-          checklistItemId: "target",
-          requestId,
-          decision: "approve",
+        Effect.gen(function* () {
+          const request = yield* decideChecklistCapExtension({
+            threadId: leadId,
+            checklistItemId: "target",
+            requestId,
+            decision: "approve",
+          });
+          if (request !== undefined) {
+            const scope = yield* teamScratchpadScope(leadId);
+            yield* confirmChecklistCapContinuation(scope, request);
+          }
         }).pipe(Effect.provide(configLayer));
       const first = yield* request({});
       expect(first.items[0]?.capRequest?.grant).toMatchObject({

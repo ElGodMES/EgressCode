@@ -201,9 +201,28 @@ import { acpCallerInlineCapBytes, acpCallerWaitCapMs } from "./acpCallers.ts";
 import {
   earliestRootRun,
   createDelegatedRootContextLoader,
-  loadPreinjectedRootContext,
+  filterSelectedSimMemoryForBoundedContext,
+  inferSimMemoryDomain,
+  loadPreinjectedRootContextWithSelection,
+  type PreinjectedRootContextSelection,
   selectWorkspaceRoot,
 } from "./delegatedRootContext.ts";
+import type { SimMemoryDomain } from "@egresscode/contracts";
+import type { SimMemoryInjectedRef } from "../persistence/SimMemoryRepository.ts";
+import * as SimMemoryService from "../simMemory/SimMemoryService.ts";
+import {
+  delegatedReceiptSimEvidence,
+  delegatedReviewSimEvidence,
+  isNonImplementationRole,
+  recordSimRunOutcomeBestEffort,
+  resolveImplementationSimRunForLineage,
+  simRunRef,
+} from "../simMemory/simRunOutcomeHelpers.ts";
+import {
+  persistDelegatedSimSelection,
+  removeDelegatedSimSelection,
+} from "../simMemory/delegatedSimSelectionStore.ts";
+import { exactLessonRootPath } from "./projectLessonStorage.ts";
 import { isLessonRole } from "./toolkits/lesson/tools.ts";
 import { delegatedTaskRun, taskResultTransfer } from "../teamTaskLifecycle.ts";
 import {
@@ -593,10 +612,12 @@ export function boundTurn1ContextBlocks(input: {
   readonly preinjectedRootContext?: string | undefined;
   readonly handoffContext?: string | undefined;
   readonly maxBytes?: number;
+  readonly selectedSimMemorySpans?: PreinjectedRootContextSelection["selectedSimMemorySpans"];
 }): {
   readonly formattedRecoveryContext: string | undefined;
   readonly preinjectedRootContext: string | undefined;
   readonly handoffContext: string | undefined;
+  readonly selectedSimMemory: ReadonlyArray<SimMemoryInjectedRef>;
 } {
   let remaining = Math.max(0, input.maxBytes ?? TURN1_CONTEXT_BLOCKS_MAX_BYTES);
   let formattedRecoveryContext: string | undefined;
@@ -651,6 +672,11 @@ export function boundTurn1ContextBlocks(input: {
     formattedRecoveryContext,
     preinjectedRootContext,
     handoffContext,
+    selectedSimMemory: filterSelectedSimMemoryForBoundedContext(
+      input.preinjectedRootContext ?? "",
+      preinjectedRootContext,
+      input.selectedSimMemorySpans,
+    ),
   };
 }
 
@@ -2813,6 +2839,22 @@ const make = Effect.gen(function* () {
   const layerPath = yield* Effect.serviceOption(Path.Path);
   const layerServerConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const layerProjectStore = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
+  const layerSimMemory = yield* Effect.serviceOption(SimMemoryService.SimMemoryService);
+  const provideSimSelectionStorage = <A, E>(effect: Effect.Effect<A, E>) =>
+    effect.pipe(
+      (operation) =>
+        Option.isSome(layerFileSystem)
+          ? Effect.provideService(operation, FileSystem.FileSystem, layerFileSystem.value)
+          : operation,
+      (operation) =>
+        Option.isSome(layerPath)
+          ? Effect.provideService(operation, Path.Path, layerPath.value)
+          : operation,
+      (operation) =>
+        Option.isSome(layerServerConfig)
+          ? Effect.provideService(operation, ServerConfig.ServerConfig, layerServerConfig.value)
+          : operation,
+    );
   const layerTelemetryMonitor = yield* Effect.serviceOption(
     ExecutionTelemetryMonitor.ExecutionTelemetryMonitor,
   );
@@ -3328,6 +3370,9 @@ const make = Effect.gen(function* () {
       readonly teamScope?: TeamScratchpadScope | undefined;
       readonly usageSaver?: UsageSaverSettings | undefined;
       readonly contextWindowTokens?: number | null | undefined;
+      readonly model?: string | undefined;
+      readonly domain?: SimMemoryDomain | undefined;
+      readonly authorizedPinnedRoot?: string | null | undefined;
     },
   ) {
     const callFileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
@@ -3338,9 +3383,8 @@ const make = Effect.gen(function* () {
     const pathService = Option.orElse(callPath, () => layerPath);
     const configService = Option.orElse(callServerConfig, () => layerServerConfig);
     const storeService = Option.orElse(callProjectStore, () => layerProjectStore);
-    if (Option.isNone(fsService) || Option.isNone(pathService)) {
-      return undefined;
-    }
+    const empty: PreinjectedRootContextSelection = { text: undefined, selectedSimMemory: [] };
+    if (Option.isNone(fsService) || Option.isNone(pathService)) return empty;
 
     // The agent's home directory may feed preinjected context only when the
     // thread has no attached workspace at all, and never for git base SHAs.
@@ -3352,16 +3396,32 @@ const make = Effect.gen(function* () {
         allowHomeFallback: true,
       },
     );
-    if (literalRoot === undefined) {
-      return undefined;
-    }
+    if (literalRoot === undefined) return empty;
+    const project = yield* projects.getById(parentThread.projectId).pipe(
+      Effect.map(Option.getOrUndefined),
+      Effect.catchCause(() => Effect.undefined),
+    );
+    const separator = pathService.value.sep;
+    const matchesRoot = (candidate: string | null | undefined) =>
+      candidate != null &&
+      exactLessonRootPath(candidate, separator) === exactLessonRootPath(literalRoot, separator);
+    const authorizedProjectId =
+      lessonRootBinding?.projectId === parentThread.projectId ||
+      matchesRoot(project?.workspaceRoot) ||
+      matchesRoot(parentThread.worktreePath) ||
+      matchesRoot(options?.authorizedPinnedRoot)
+        ? parentThread.projectId
+        : undefined;
     const normalizedRole = normalizeDelegatedOwnerRole(
       options?.delegatedRole ?? options?.role,
       taskText,
     )?.toLowerCase();
-    return yield* loadPreinjectedRootContext(rootContextLoader, {
+    return yield* loadPreinjectedRootContextWithSelection(rootContextLoader, {
       root: pathService.value.isAbsolute(literalRoot) ? literalRoot : literalRoot.trim(),
       lessonRootBinding: options?.resumed ? undefined : lessonRootBinding,
+      projectId: authorizedProjectId,
+      model: options?.model,
+      domain: options?.domain ?? inferSimMemoryDomain({ task: taskText, role: normalizedRole }),
       task: taskText,
       role: isLessonRole(normalizedRole) ? normalizedRole : undefined,
       ...(options?.delegatedRole === undefined ? {} : { delegatedRole: options.delegatedRole }),
@@ -3383,7 +3443,11 @@ const make = Effect.gen(function* () {
         Option.isSome(storeService)
           ? Effect.provideService(effect, ProjectStore.ProjectStoreV2, storeService.value)
           : effect,
-      Effect.catchCause(() => Effect.undefined),
+      (effect) =>
+        Option.isSome(layerSimMemory)
+          ? Effect.provideService(effect, SimMemoryService.SimMemoryService, layerSimMemory.value)
+          : effect,
+      Effect.catchCause(() => Effect.succeed(empty)),
     );
   });
 
@@ -3400,10 +3464,20 @@ const make = Effect.gen(function* () {
             .getFormattedXml()
             .pipe(Effect.catchCause(() => Effect.undefined));
     const workspaceContext = yield* loadChildWorkspace(parentThread, taskText, options);
-    const sections = [hostEnvironmentXml, workspaceContext].filter(
-      (section): section is string => section !== undefined && section.length > 0,
-    );
-    return sections.length === 0 ? undefined : sections.join("\n\n");
+    if (!hostEnvironmentXml) return workspaceContext;
+    if (workspaceContext.text === undefined) {
+      return { ...workspaceContext, text: hostEnvironmentXml };
+    }
+    const prefix = `${hostEnvironmentXml}\n\n`;
+    return {
+      ...workspaceContext,
+      text: prefix + workspaceContext.text,
+      selectedSimMemorySpans: workspaceContext.selectedSimMemorySpans?.map((span) => ({
+        ...span,
+        startOffset: span.startOffset + prefix.length,
+        endOffset: span.endOffset + prefix.length,
+      })),
+    };
   });
 
   const formatDelegatedChecklistFailureReason = (
@@ -3455,6 +3529,87 @@ const make = Effect.gen(function* () {
     return owned ? { checklistItemId } : undefined;
   });
 
+  const recordDelegatedReviewSimOutcome = Effect.fn(
+    "OrchestratorMcpService.recordDelegatedReviewSimOutcome",
+  )(
+    function* (
+      store: Effect.Success<ReturnType<typeof resolveTeamScopeOption>>,
+      task: OrchestrationV2Subagent,
+      context: TeamDelegatedTaskContext | undefined,
+      terminalStatus: NonNullable<ReturnType<typeof delegatedTaskTerminalStatus>>,
+      terminalRunId: RunId | undefined,
+      effectiveSummary: string | null | undefined,
+    ) {
+      if (
+        Option.isNone(layerSimMemory) ||
+        Option.isNone(store) ||
+        terminalStatus !== "completed" ||
+        task.childThreadId === null
+      )
+        return;
+      const { role, prompt, title } = delegatedRoleEvidence(task);
+      const ownerRole = task.assignedRole ?? context?.ownerRole ?? role;
+      if (
+        !isReviewRoundRole(ownerRole, prompt, title) &&
+        !isIndependentReviewerRole(ownerRole, prompt, title) &&
+        !isReviewOrAuditDelegation({ ownerRole, task: prompt, title })
+      )
+        return;
+      if (!effectiveSummary?.trim()) return;
+      const { scope, provide } = store.value;
+      const implSimRun = yield* provide(
+        resolveImplementationSimRunForLineage({
+          threads: threadManagement,
+          teamScope: scope,
+          handoffTaskIds: context?.handoffTaskIds,
+          checklistItemId: context?.checklistItemId,
+          excludeTaskId: task.id,
+          excludeChildThreadId: task.childThreadId,
+          requestedBy:
+            task.completedAt == null ? undefined : DateTime.toEpochMillis(task.completedAt),
+        }),
+      );
+      if (implSimRun === undefined) return;
+      const receipts = yield* provide(listTeamCompletionReceiptRecords(scope, { strict: true }));
+      const reviewerFailed = receipts.some(
+        ({ receipt, terminalKey }) =>
+          receipt.taskId === task.id &&
+          receipt.childThreadId === task.childThreadId &&
+          (terminalKey === undefined ||
+            terminalKey === `${task.id}:${terminalRunId ?? "none"}:completed`) &&
+          receipt.status === "failed",
+      );
+      const evidence = delegatedReviewSimEvidence({
+        taskId: task.id,
+        terminalRunId,
+        receiptFailed: reviewerFailed,
+        summary: effectiveSummary,
+        at: DateTime.formatIso(task.completedAt ?? (yield* DateTime.now)),
+      });
+      if (evidence !== undefined) {
+        yield* recordSimRunOutcomeBestEffort(layerSimMemory, implSimRun, evidence);
+      }
+    },
+    Effect.catchCause((cause) =>
+      Effect.logWarning("Unable to attribute SIM review outcome", { cause }),
+    ),
+  );
+
+  const recordDelegatedReceiptSimOutcome = Effect.fn(
+    "OrchestratorMcpService.recordDelegatedReceiptSimOutcome",
+  )(function* (
+    task: OrchestrationV2Subagent,
+    receipt: CompletionReceiptSummary,
+    terminalRun: OrchestrationV2Run | undefined,
+    ownerRole?: string,
+  ) {
+    if (Option.isNone(layerSimMemory)) return;
+    const outcome = delegatedReceiptSimEvidence(task, receipt, terminalRun, ownerRole);
+    if (outcome !== undefined) {
+      yield* recordSimRunOutcomeBestEffort(layerSimMemory, outcome.run, outcome.evidence);
+    }
+  });
+
   const markOwnedChecklistItemFailedAfterSettle = Effect.fn(
     "OrchestratorMcpService.markOwnedChecklistItemFailedAfterSettle",
   )(function* (
@@ -3463,10 +3618,13 @@ const make = Effect.gen(function* () {
     taskId: NodeId,
     terminalStatus: NonNullable<ReturnType<typeof delegatedTaskTerminalStatus>>,
     summary?: string | null | undefined,
+    task?: OrchestrationV2Subagent,
+    terminalRun?: OrchestrationV2Run,
   ) {
     if (owned === undefined || terminalStatus === "completed" || Option.isNone(store)) return;
     const failureReason = formatDelegatedChecklistFailureReason(taskId, terminalStatus, summary);
-    yield* store.value
+    let eligible = false;
+    const updated = yield* store.value
       .provide(
         mutateTeamChecklist(
           store.value.scope,
@@ -3477,10 +3635,31 @@ const make = Effect.gen(function* () {
             failureReason,
             claim: null,
           },
-          (item) => item.status === "pending" && item.claim === undefined,
+          (item) => (eligible = item.status === "pending" && item.claim === undefined),
         ),
       )
-      .pipe(Effect.catchCause(() => Effect.void));
+      .pipe(Effect.catchCause(() => Effect.undefined));
+    const run = simRunRef(terminalRun);
+    if (
+      !eligible ||
+      !updated?.items.some(
+        (item) => item.id === owned.checklistItemId && item.status === "failed",
+      ) ||
+      task === undefined ||
+      run === undefined ||
+      run.threadId !== task.childThreadId ||
+      terminalRun?.delegatedTaskId !== task.id
+    )
+      return;
+    const { role, prompt, title } = delegatedRoleEvidence(task);
+    if (isNonImplementationRole(role, prompt, title)) return;
+    yield* recordSimRunOutcomeBestEffort(layerSimMemory, run, {
+      source: "checklist",
+      key: `checklist:fail:${owned.checklistItemId}:${run.runId}`,
+      result: "fail",
+      summary: failureReason,
+      at: DateTime.formatIso(terminalRun.completedAt ?? (yield* DateTime.now)),
+    });
   });
 
   const settleProjectedTask = Effect.fn("OrchestratorMcpService.settleProjectedTask")(function* (
@@ -3504,7 +3683,8 @@ const make = Effect.gen(function* () {
     const taskContext = yield* loadDelegatedTaskContext(task.threadId, task.id);
     if (
       taskContext?.checklistItemId === undefined &&
-      taskContext?.recordToScratchpad === undefined
+      taskContext?.recordToScratchpad === undefined &&
+      !taskContext?.handoffTaskIds?.length
     ) {
       return;
     }
@@ -3647,6 +3827,16 @@ const make = Effect.gen(function* () {
         effectiveSummary = derivedAssistantSummary;
       }
     }
+    yield* recordDelegatedReviewSimOutcome(
+      store,
+      task,
+      taskContext,
+      terminalStatus,
+      terminalRunId,
+      effectiveSummary,
+    );
+    if (taskContext?.checklistItemId === undefined && taskContext?.recordToScratchpad === undefined)
+      return;
     yield* store.value
       .provide(
         settleTeamDelegatedTask(store.value.scope, {
@@ -3668,6 +3858,8 @@ const make = Effect.gen(function* () {
       task.id,
       terminalStatus,
       effectiveSummary,
+      task,
+      terminalRun,
     );
   });
 
@@ -3862,6 +4054,14 @@ const make = Effect.gen(function* () {
           receipt: persistedRecord.receipt,
           requiresSavedPatch: needsSavedPatch,
         });
+        if (persistedRecord.terminalKey === releaseKey) {
+          yield* recordDelegatedReceiptSimOutcome(
+            input.task,
+            persistedRecord.receipt,
+            input.terminalRun,
+            persistedRecord.receipt.ownerRole ?? input.taskContext?.ownerRole,
+          );
+        }
         return persistedRecord.receipt;
       }
       if (Result.isFailure(persisted)) {
@@ -4151,6 +4351,7 @@ const make = Effect.gen(function* () {
     }
     const finalized = persisted?._tag === "Success" ? persisted.success : undefined;
     if (finalized !== undefined) {
+      yield* recordDelegatedReceiptSimOutcome(input.task, finalized, input.terminalRun, ownerRole);
       yield* persistFinalizedKey(releaseKey, false, delta !== undefined, taskContext);
     }
     if (finalized !== undefined || Option.isNone(store)) {
@@ -6140,6 +6341,20 @@ const make = Effect.gen(function* () {
     const receiptError =
       receiptResult?._tag === "Failure" ? receiptResult.failure.message : undefined;
     if (
+      status === "completed" &&
+      (taskContext?.checklistItemId !== undefined || taskContext?.handoffTaskIds?.length)
+    ) {
+      const store = yield* resolveTeamScopeOption(scope.thread.threadId);
+      yield* recordDelegatedReviewSimOutcome(
+        store,
+        task,
+        taskContext,
+        status,
+        terminalRunId,
+        task.result ?? derivedResult,
+      );
+    }
+    if (
       isTerminalTaskStatus(status) &&
       (taskContext?.checklistItemId !== undefined || taskContext?.recordToScratchpad !== undefined)
     ) {
@@ -6177,6 +6392,8 @@ const make = Effect.gen(function* () {
             taskId,
             status,
             derivedResult,
+            task,
+            terminalRun,
           );
         }
       }
@@ -7685,6 +7902,7 @@ const make = Effect.gen(function* () {
         priorSummary,
         priorWorktreePath,
         literalWorktreePath: sourceChildControls.thread.worktreePath,
+        worktreeProjectId: sourceChildControls.thread.projectId,
         priorBranch,
         hasPriorIsolatedWorktree,
         priorRoot,
@@ -11824,7 +12042,7 @@ const make = Effect.gen(function* () {
                     explicitHandoffTaskIds: delegateInput.handoffTaskIds,
                     store,
                   });
-            const preinjectedRootContext =
+            const rootContext =
               accepted || workspaceStrategy?.type === "worktree"
                 ? undefined
                 : yield* loadChildRootContext(parent.thread, delegateInput.task, {
@@ -11833,6 +12051,13 @@ const make = Effect.gen(function* () {
                       workspaceStrategy?.type === "existing_worktree"
                         ? (resumeSource?.literalWorktreePath ?? workspaceStrategy.worktreePath)
                         : undefined,
+                    authorizedPinnedRoot:
+                      workspaceStrategy?.type === "existing_worktree" &&
+                      (reuseWorktreeFromTaskId !== undefined ||
+                        resumeSource?.worktreeProjectId === parent.thread.projectId)
+                        ? workspaceStrategy.worktreePath
+                        : undefined,
+                    model: target.modelSelection.model,
                     role: delegateInput.role ?? effectiveOwnerRole,
                     delegatedRole: specialistRole ?? delegateInput.role ?? effectiveOwnerRole,
                     teamScope: Option.isSome(store) ? store.value.scope : undefined,
@@ -11845,9 +12070,11 @@ const make = Effect.gen(function* () {
               formattedRecoveryContext,
               preinjectedRootContext: boundedPreinjectedRootContext,
               handoffContext: boundedHandoffContext,
+              selectedSimMemory: boundedSelectedSimMemory,
             } = boundTurn1ContextBlocks({
               recoveryContext,
-              preinjectedRootContext,
+              preinjectedRootContext: rootContext?.text,
+              selectedSimMemorySpans: rootContext?.selectedSimMemorySpans,
               handoffContext,
             });
             const promptDelegateInput =
@@ -12039,6 +12266,13 @@ const make = Effect.gen(function* () {
                   );
                 }
                 if (!accepted) {
+                  yield* provideSimSelectionStorage(
+                    persistDelegatedSimSelection({
+                      taskId: plannedTaskId,
+                      childThreadId: plannedChildThreadId,
+                      records: boundedSelectedSimMemory,
+                    }),
+                  );
                   recordThreadMarketplaceScope(plannedChildThreadId, {
                     subagent: true,
                     role: localLaunch.assignedRole,
@@ -12088,6 +12322,9 @@ const make = Effect.gen(function* () {
                         if ((yield* isCommittedCommand(commandId, plannedTaskId)) === false) {
                           clearThreadMarketplaceScope(plannedChildThreadId);
                           yield* removeDelegatedTaskBrief(plannedTaskId).pipe(Effect.ignore);
+                          yield* provideSimSelectionStorage(
+                            removeDelegatedSimSelection(plannedTaskId),
+                          );
                           yield* rollbackUncommittedTeamRegistration(store, {
                             plannedTaskId,
                             commandId,
@@ -12124,6 +12361,23 @@ const make = Effect.gen(function* () {
                 }
                 const taskId = taskEvent.event.payload.id;
                 const childThreadId = taskEvent.event.payload.childThreadId;
+                if (
+                  !accepted &&
+                  (taskId !== plannedTaskId || childThreadId !== plannedChildThreadId)
+                ) {
+                  if (childThreadId !== null) {
+                    yield* provideSimSelectionStorage(
+                      persistDelegatedSimSelection({
+                        taskId,
+                        childThreadId,
+                        records: boundedSelectedSimMemory,
+                      }),
+                    );
+                  }
+                  if (childThreadId === null || taskId !== plannedTaskId) {
+                    yield* provideSimSelectionStorage(removeDelegatedSimSelection(plannedTaskId));
+                  }
+                }
                 const committedRole =
                   taskEvent.event.payload.assignedRole ?? localLaunch.assignedRole;
                 if (!accepted && childThreadId !== plannedChildThreadId) {

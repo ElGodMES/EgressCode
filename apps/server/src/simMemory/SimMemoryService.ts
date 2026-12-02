@@ -65,7 +65,7 @@ export interface SimRunRef {
   readonly providerInstanceId?: ProviderInstanceId;
 }
 
-interface RunEvidence {
+export interface SimRunEvidence {
   readonly source: "verify" | "review" | "receipt" | "checklist";
   readonly key: string;
   readonly result: "pass" | "fail" | "retry";
@@ -111,7 +111,7 @@ export class SimMemoryService extends Context.Service<
     ) => Effect.Effect<void, SimMemoryError>;
     readonly recordRunOutcome: (
       run: SimRunRef,
-      evidence: RunEvidence,
+      evidence: SimRunEvidence,
     ) => Effect.Effect<void, SimMemoryError>;
   }
 >()("ec/simMemory/SimMemoryService") {}
@@ -2136,7 +2136,7 @@ const make = Effect.gen(function* () {
 
   const recordRunOutcome = Effect.fn("SimMemoryService.recordRunOutcome")(function* (
     run: SimRunRef,
-    evidence: RunEvidence,
+    evidence: SimRunEvidence,
   ) {
     if (evidence.key.trim() === "") return yield* failure("invalid_input");
     yield* serialized(

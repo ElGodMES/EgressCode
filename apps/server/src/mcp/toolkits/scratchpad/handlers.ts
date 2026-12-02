@@ -6,6 +6,7 @@ import {
   type ThreadId,
 } from "@egresscode/contracts";
 import { MAX_LINEAGE_DEPTH, utf8TailSlice } from "@egresscode/shared/scratchpad";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import type { Tool } from "effect/ai";
@@ -14,6 +15,12 @@ import * as ThreadManagementService from "../../../orchestration-v2/ThreadManage
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
+import * as SimMemoryService from "../../../simMemory/SimMemoryService.ts";
+import {
+  recordSimRunOutcomeBestEffort,
+  resolveImplementationSimRunForLineage,
+  resolveThreadSimRun,
+} from "../../../simMemory/simRunOutcomeHelpers.ts";
 import {
   findTeamDelegatedTaskContextByChildThread,
   mutateTeamChecklist,
@@ -205,6 +212,7 @@ const requireMutatingChecklistCaller = Effect.fn(
     });
   }
   yield* assertLiveCaller(context);
+  return context;
 });
 
 const resolveCallerInlineCapBytes = Effect.fn("ScratchpadHandlers.resolveCallerInlineCapBytes")(
@@ -565,6 +573,39 @@ const extendChecklistCap = Effect.fn("ScratchpadHandlers.extendChecklistCap")(fu
     fixIncrement: additionalFixRounds,
     expectedRevision,
   });
+  const simMemory = yield* Effect.serviceOption(SimMemoryService.SimMemoryService);
+  const capRequest = items.find((item) => item.id === checklistItemId?.trim())?.capRequest;
+  if (
+    Option.isSome(simMemory) &&
+    extension === "granted" &&
+    checklistItemId !== undefined &&
+    capRequest !== undefined &&
+    (capRequest.status === "approved" || capRequest.status === "self_granted") &&
+    (expectedRevision === undefined || capRequest.originRevision === expectedRevision)
+  ) {
+    yield* Effect.gen(function* () {
+      const teamScope = yield* resolveCallerTeamScope();
+      const targetRun = yield* resolveImplementationSimRunForLineage({
+        threads: context.threads,
+        teamScope,
+        checklistItemId: checklistItemId.trim(),
+        preferLatest: true,
+        requestedBy: Date.parse(capRequest.grant.recordedAt),
+      });
+      if (targetRun === undefined) return;
+      yield* recordSimRunOutcomeBestEffort(simMemory, targetRun, {
+        source: "checklist",
+        result: "retry",
+        key: `checklist:extend_cap:${checklistItemId.trim()}:${capRequest.requestId}`,
+        summary: "Checklist cap extension granted",
+        at: capRequest.grant.recordedAt,
+      });
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Unable to attribute SIM checklist cap outcome", { cause }),
+      ),
+    );
+  }
   return { revision, items, extension };
 });
 
@@ -582,7 +623,8 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
     };
   }
 
-  yield* requireMutatingChecklistCaller();
+  const context = yield* requireMutatingChecklistCaller();
+  const simMemory = yield* Effect.serviceOption(SimMemoryService.SimMemoryService);
   const hasRootInput =
     input.root !== undefined || input.items?.some((item) => item.root !== undefined) === true;
   const rootsContext = hasRootInput ? yield* resolveOptionalWorkspaceRootsContext() : undefined;
@@ -601,13 +643,68 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
         )
       : undefined;
 
-  return yield* applyChecklistMutation(scope, {
+  const beforeItems = Option.isNone(simMemory)
+    ? undefined
+    : yield* Effect.gen(function* () {
+        if (yield* isCallerIndependentReviewer(scope)) return undefined;
+        return (yield* readTeamChecklist(scope)).items;
+      }).pipe(Effect.catchCause(() => Effect.undefined));
+  const updated = yield* applyChecklistMutation(scope, {
     ...input,
     ...(canonicalRoot !== undefined ? { root: canonicalRoot } : {}),
     ...(canonicalItems !== undefined ? { items: canonicalItems } : {}),
     authorizedCandidateRoots: rootsContext?.realPathByAllowedRoot,
     action: input.action,
   });
+  if (beforeItems !== undefined) {
+    for (const after of updated.items) {
+      const before = beforeItems.find((item) => item.id === after.id);
+      const completed =
+        before?.status !== "completed" &&
+        after.status === "completed" &&
+        after.verificationEvidence?.some((entry) => entry.passed === true) === true;
+      const failed = before?.status !== "failed" && after.status === "failed";
+      const reassigned = input.action === "reassign_item" && after.id === input.id?.trim();
+      const retried =
+        reassigned ||
+        ((before?.status === "failed" || before?.status === "blocked") &&
+          (after.status === "in_progress" || after.status === "pending"));
+      if (!completed && !failed && !retried) continue;
+      const targetRun =
+        (yield* resolveImplementationSimRunForLineage({
+          threads: context.threads,
+          teamScope: scope,
+          checklistItemId: after.id,
+          preferLatest: true,
+        })) ??
+        (retried || context.caller === undefined
+          ? undefined
+          : yield* resolveThreadSimRun(
+              context.threads,
+              context.caller.id,
+              context.caller.activeRunId,
+            ));
+      if (targetRun === undefined) continue;
+      const result = completed ? "pass" : failed ? "fail" : "retry";
+      const key = completed
+        ? `checklist:complete:${after.id}:${targetRun.runId}`
+        : failed
+          ? `checklist:fail:${after.id}:${targetRun.runId}`
+          : `checklist:retry:${after.id}:${targetRun.runId}:${after.verificationRetryCount ?? 0}`;
+      yield* recordSimRunOutcomeBestEffort(simMemory, targetRun, {
+        source: "checklist",
+        key,
+        result,
+        summary: completed
+          ? "Checklist item completed with passing verification"
+          : failed
+            ? "Checklist item failed"
+            : "Checklist item retried",
+        at: DateTime.formatIso(yield* DateTime.now),
+      });
+    }
+  }
+  return updated;
 });
 
 const handlers = {

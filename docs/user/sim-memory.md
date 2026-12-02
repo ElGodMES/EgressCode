@@ -12,9 +12,10 @@ recording observations all work end to end.
 `.agents/lessons.md` seed lessons and private project overlay records appear in the
 ledger alongside global records and stay synchronized with MCP lesson tools
 (`ec_lesson_read`, `ec_lesson_search`, `ec_lesson_add`, `ec_lesson_revise`,
-`ec_lesson_record_observation`). **Automatic** injection and run-outcome telemetry
-from agent runs are not yet wired into turn execution, so use **Record observation** in
-Settings or `ec_lesson_record_observation` to record model evidence directly.
+`ec_lesson_record_observation`). SIM memory automatically adds relevant lessons to live
+turns and records outcomes from verification, reviews, completion receipts, and the
+team checklist. You can also add evidence with **Record observation** in Settings
+or `ec_lesson_record_observation`.
 
 ## Where lessons live
 
@@ -80,14 +81,18 @@ not reverse a supersession.
 ## Read model evidence
 
 In the record details, **Model evidence** shows results for the lesson revision,
-separated by model and, when known, provider instance. **Injections** counts
-times the lesson was included in an agent's context. It measures exposure, not
-success. **Passes**, **Failures**, and **Retries** count recorded outcomes.
+separated by model and, when known, provider instance. **Injections** increases when
+a provider accepts a turn whose context includes that lesson revision. It measures
+exposure, not success. **Passes**, **Failures**, and **Retries** update from recorded
+verification results, review verdicts, completion receipts, and checklist outcomes.
+A review verdict counts toward the model that did the implementation, not the model
+that reviewed it. If the reviewed run cannot be identified, the verdict isn't counted.
 **Pass rate** divides passes by passes plus failures, excluding retries, notes,
 and injections. Check **Last observation** for context before drawing a conclusion.
 
 **Transfer status** is separate from record status. It describes the evidence for
-using the lesson with a model. **Untested** means transfer has not been established,
+using the lesson with a model and updates as outcomes are recorded. **Untested**
+means transfer has not been established,
 **Confirmed** indicates supporting evidence, **Adapted** indicates it worked with
 adjustments, and **Regressed** flags evidence that it no longer worked as expected.
 At the record level, any **Regressed** model takes priority, then **Adapted**, then

@@ -16,6 +16,7 @@ import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { candidatePolicyHash } from "../../../review/candidateReceiptStore.ts";
 import * as ReviewVerificationService from "../../../review/ReviewVerificationService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
+import { resolveThreadSimRun } from "../../../simMemory/simRunOutcomeHelpers.ts";
 import {
   findTeamDelegatedTaskContextByChildThread,
   readChecklistSourceDirectory,
@@ -57,6 +58,7 @@ const resolveCallerVerificationProtocol = Effect.fn(
   "ReviewHandlers.resolveCallerVerificationProtocol",
 )(function* (params: {
   readonly callerThreadId: ThreadId;
+  readonly caller: Caller;
   readonly isIndependentReviewer: boolean;
   readonly isWorktreeIsolated: boolean;
   readonly explicitChecklistItemId?: string;
@@ -94,7 +96,15 @@ const resolveCallerVerificationProtocol = Effect.fn(
         )
       : undefined;
 
+  const verifiedRun = isIndependentReviewer
+    ? undefined
+    : yield* resolveThreadSimRun(
+        params.caller.threads,
+        params.callerThreadId,
+        params.caller.caller?.activeRunId,
+      );
   const options: ReviewVerificationService.VerificationProtocolOptions = {
+    ...(verifiedRun !== undefined ? { verifiedRun } : {}),
     ...(teamThreadId !== null ? { teamThreadId } : {}),
     ...(teamScope !== undefined ? { teamScope } : {}),
     ...(effectiveChecklistItemId !== undefined
@@ -287,6 +297,7 @@ const handlers = {
       const target = yield* resolveWorkspaceBoundTarget(input.cwd);
       const protocol = yield* resolveCallerVerificationProtocol({
         callerThreadId: thread.threadId,
+        caller,
         isIndependentReviewer: access.isIndependentReviewer,
         isWorktreeIsolated: target.isWorktreeIsolated,
         ...(input.checklistItemId !== undefined
@@ -366,6 +377,7 @@ const handlers = {
       const target = yield* resolveWorkspaceBoundTarget(input.cwd);
       const protocol = yield* resolveCallerVerificationProtocol({
         callerThreadId: thread.threadId,
+        caller,
         isIndependentReviewer: access.isIndependentReviewer,
         isWorktreeIsolated: target.isWorktreeIsolated,
       });
