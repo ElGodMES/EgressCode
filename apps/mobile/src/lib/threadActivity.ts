@@ -42,6 +42,7 @@ import {
   type WorkLogToolLifecycleStatus,
   workEntryHiddenByToolCallVisibility,
 } from "@egresscode/client-runtime/work-log/presentation";
+import { isEcDiffWorkEntry } from "@egresscode/client-runtime/work-log/tool-diff";
 import type { ToolCallVisibility } from "@egresscode/contracts/settings";
 import {
   isEcMcpServerName,
@@ -912,7 +913,9 @@ function toFeedActivity(
   const createdAt = DateTime.formatIso(item.startedAt ?? item.updatedAt);
   const workEntry = toWorkLogEntry(item, createdAt, summary, detail, resolve);
   const readPaths =
-    item.type === "dynamic_tool" && toolGroupAction(workEntry) === "read"
+    item.type === "dynamic_tool" &&
+    toolGroupAction(workEntry) === "read" &&
+    !isEcDiffWorkEntry(workEntry)
       ? collectToolFilePaths(item)
       : null;
   const getFullDetail = memoizeValue(() =>

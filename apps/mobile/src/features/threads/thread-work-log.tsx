@@ -55,7 +55,11 @@ import { scopeThreadRef } from "@egresscode/client-runtime/environment";
 import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { toolActivityFaviconUrl } from "@egresscode/shared/favicon";
-import { isJavaScriptReplTool } from "@egresscode/shared/toolActivity";
+import {
+  isEcDiffWorkEntry,
+  parseToolDiffOutput,
+} from "@egresscode/client-runtime/work-log/tool-diff";
+import { ToolCallArgsView, ToolDiffOutputView } from "./tool-diff-output";
 import { useMarkdownCodeHighlight } from "./markdownCodeHighlightState";
 import { highlightCommand, type HighlightedLines } from "../../lib/highlights";
 import {
@@ -1017,7 +1021,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
   const canExpand = row.canExpand && notifiedSubagentThreadId === undefined;
   const reasoning = row.projectedItem.item.type === "reasoning" ? row.projectedItem.item : null;
   const fetchedItem = fetchedDetail.data?.item ?? null;
-  const isRead = toolGroupAction(row.workEntry) === "read";
+  const isRead = toolGroupAction(row.workEntry) === "read" && !isEcDiffWorkEntry(row.workEntry);
   const shownItem = fetchedItem ?? row.projectedItem.item;
   const call =
     expanded && !isRead && shownItem.type === "command_execution"
@@ -1060,6 +1064,18 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
                 ? gt("Output is no longer available.")
                 : gt("Loading output…")
               : null;
+  const diffOutput =
+    shownItem.type === "dynamic_tool" && !fetchedItem && expanded
+      ? (turnItemOutputText(shownItem) ?? fetchedOutput)
+      : fetchedOutput;
+  const parsedDiff = diffOutput
+    ? parseToolDiffOutput(
+        diffOutput,
+        shownItem.type === "dynamic_tool"
+          ? { toolName: shownItem.toolName, title: shownItem.title, args: shownItem.input }
+          : undefined,
+      )
+    : null;
   const exitLine =
     failedExitCode === null ? null : (
       <Text className="mt-1.5 font-mono text-2xs leading-normal text-danger-foreground">
@@ -1289,62 +1305,37 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
             {reasoning ? (
               props.renderReasoning(reasoning.text)
             ) : call ? (
-              [
-                call.command ? (
-                  <CommandCodeText
-                    key="command"
-                    command={call.command}
-                    theme={props.themeAppearance}
-                  />
-                ) : null,
-                ...(call.args ?? []).map(([key, value]) => {
-                  const language =
-                    key === "html"
-                      ? "html"
-                      : key === "code" &&
-                          shownItem.type === "dynamic_tool" &&
-                          isJavaScriptReplTool(shownItem.toolName)
-                        ? "typescript"
-                        : isJsonToolText(value)
-                          ? "json"
-                          : null;
-                  return language ? (
-                    <View key={key}>
-                      <Text className="font-mono text-2xs leading-normal text-foreground-muted">
-                        {key}
-                      </Text>
+              <View className="gap-1.5">
+                {call.command ? (
+                  <CommandCodeText command={call.command} theme={props.themeAppearance} />
+                ) : null}
+                {call.args ? (
+                  <ToolCallArgsView
+                    args={call.args}
+                    toolName={shownItem.type === "dynamic_tool" ? shownItem.toolName : undefined}
+                    renderCodeBlock={(value, language) => (
                       <ToolCodeText
                         code={value}
                         language={language}
                         theme={props.themeAppearance}
                       />
-                    </View>
+                    )}
+                  />
+                ) : null}
+                {call.argsText ? (
+                  isJsonToolText(call.argsText) ? (
+                    <ToolCodeText
+                      code={call.argsText}
+                      language="json"
+                      theme={props.themeAppearance}
+                    />
                   ) : (
-                    `${key} ${value}`
-                  );
-                }),
-                call.argsText,
-              ]
-                .filter((line) => Boolean(line))
-                .map(
-                  (line, index) =>
-                    /* oxlint-disable react/no-array-index-key -- Log lines are stateless positions within this output. */ typeof line ===
-                    "string" ? (
-                      <Text
-                        key={`${index}:${line}`}
-                        selectable
-                        className="font-mono text-2xs leading-normal text-foreground"
-                      >
-                        {isJsonToolText(line) ? (
-                          <ToolCodeText code={line} language="json" theme={props.themeAppearance} />
-                        ) : (
-                          line
-                        )}
-                      </Text>
-                    ) : (
-                      line
-                    ) /* oxlint-enable react/no-array-index-key */,
-                )
+                    <Text selectable className="font-mono text-2xs leading-normal text-foreground">
+                      {call.argsText}
+                    </Text>
+                  )
+                ) : null}
+              </View>
             ) : fullDetail ? (
               <Text selectable className="font-mono text-2xs leading-normal text-foreground-muted">
                 {isJsonToolText(fullDetail) ? (
@@ -1354,7 +1345,11 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
                 )}
               </Text>
             ) : null}
-            {fetchedOutput ? (
+            {parsedDiff ? (
+              <View className="mt-1.5">
+                <ToolDiffOutputView diff={parsedDiff} />
+              </View>
+            ) : fetchedOutput ? (
               <Text
                 selectable
                 className={cn(

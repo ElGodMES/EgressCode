@@ -10,7 +10,7 @@ import {
   turnItemOutputText,
 } from "@egresscode/client-runtime/work-log/item-detail";
 import { formatDiffCount } from "@egresscode/client-runtime/diff-count";
-import { isJavaScriptReplTool } from "@egresscode/shared/toolActivity";
+import { parseToolDiffOutput } from "@egresscode/client-runtime/work-log/tool-diff";
 import { ExternalLinkIcon } from "lucide-react";
 import { memo, type ReactNode, Suspense, use } from "react";
 
@@ -28,6 +28,7 @@ import { CommandOutputPanel, useCommandOutputStreaming } from "./CommandOutputPa
 import { resolveExternalWebLinkHref } from "./externalLinkContextMenu";
 import type { ExpandedImagePreview } from "./ExpandedImagePreview";
 import { ShellCommandBlock } from "./ShellCommandBlock";
+import { ToolCallArgs, ToolDiffOutput } from "./ToolDiffOutput";
 import { useInitialOutputReady, type TurnItemSource } from "./timelineRowContext";
 
 interface V2ItemInspectorProps {
@@ -136,6 +137,9 @@ function useFetchedTurnItem(
 
 interface ToolOutputState {
   readonly output: string | null;
+  readonly toolName?: string | null | undefined;
+  readonly title?: string | null | undefined;
+  readonly args?: unknown;
   readonly images: ReturnType<typeof turnItemOutputImages>;
   readonly environmentId: EnvironmentId;
   readonly pending: boolean;
@@ -159,9 +163,15 @@ function ToolOutputImages(props: ToolOutputState) {
 }
 
 function ToolOutput(props: ToolOutputState) {
-  return props.output ? (
-    <StructuredValue value={props.output} highlightJson />
-  ) : props.pending ? (
+  if (props.output) {
+    const diff = parseToolDiffOutput(props.output, props);
+    return diff ? (
+      <ToolDiffOutput diff={diff} />
+    ) : (
+      <StructuredValue value={props.output} highlightJson />
+    );
+  }
+  return props.pending ? (
     <div className="text-muted-foreground italic">
       <T>Loading output…</T>
     </div>
@@ -185,12 +195,22 @@ export function FetchedToolOutput(props: {
   readonly onImageExpand?: ((preview: ExpandedImagePreview) => void) | undefined;
   readonly source?: TurnItemSource | undefined;
 }) {
-  const { output } = useFetchedTurnItem(props.projectedItem, props.environmentId, props.source);
+  const { item, output } = useFetchedTurnItem(
+    props.projectedItem,
+    props.environmentId,
+    props.source,
+  );
   useInitialOutputReady(output.pending, props.onInitialOutputReady);
   return (
     <div className={cn("mt-1.5 space-y-1.5", monoClassName)}>
       <ToolOutputImages {...output} onImageExpand={props.onImageExpand} />
-      <ToolOutput {...output} onImageExpand={props.onImageExpand} />
+      <ToolOutput
+        {...output}
+        toolName={item.type === "dynamic_tool" ? item.toolName : undefined}
+        title={item.type === "dynamic_tool" ? item.title : undefined}
+        args={item.type === "dynamic_tool" ? item.input : undefined}
+        onImageExpand={props.onImageExpand}
+      />
     </div>
   );
 }
@@ -198,9 +218,6 @@ export function FetchedToolOutput(props: {
 function ToolCallBody(
   props: ToolOutputState & {
     readonly command?: string;
-    readonly args?: unknown;
-    readonly toolName?: string | null;
-    readonly title?: string | null;
     readonly exitCode?: number | undefined;
     /** Replaces fetched output. */
     readonly outputSlot?: ReactNode;
@@ -212,22 +229,13 @@ function ToolCallBody(
       <ToolOutputImages {...props} />
       {call.command ? <ShellCommandBlock command={call.command} /> : null}
       {call.args ? (
-        <div className="text-foreground/85">
-          {call.args.map(([key, value]) => (
-            <div key={key}>
-              <span className="text-muted-foreground">{key} </span>
-              {key === "html" ? (
-                <StructuredValue value={value} language="html" />
-              ) : key === "code" && isJavaScriptReplTool(props.toolName) ? (
-                <StructuredValue value={value} language="typescript" />
-              ) : isJsonToolText(value) ? (
-                <StructuredValue value={value} language="json" />
-              ) : (
-                value
-              )}
-            </div>
-          ))}
-        </div>
+        <ToolCallArgs
+          args={call.args}
+          toolName={props.toolName}
+          renderCodeBlock={(value, language) => (
+            <StructuredValue value={value} language={language} />
+          )}
+        />
       ) : null}
       {call.argsText ? <StructuredValue value={call.argsText} highlightJson /> : null}
       {props.outputSlot ?? <ToolOutput {...props} />}
