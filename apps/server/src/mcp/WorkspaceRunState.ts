@@ -509,7 +509,42 @@ function renderCompactionLedger(
   return `${LEDGER_HEADER}${lines.join("\n")}${LEDGER_FOOTER}`;
 }
 
+const ENCODED_RUN_KEY_PREFIX = "ec-runkey:v1:";
+
+export function formatWorkspaceRunKey(
+  threadId: ThreadId | string,
+  kind: "run" | "session",
+  identifier: string,
+): string {
+  if (
+    !threadId.includes("::") &&
+    !threadId.endsWith(":") &&
+    !identifier.includes("::") &&
+    !identifier.startsWith(":") &&
+    !threadId.startsWith(ENCODED_RUN_KEY_PREFIX)
+  ) {
+    return `${threadId}::${kind}:${identifier}`;
+  }
+  return `${ENCODED_RUN_KEY_PREFIX}${JSON.stringify([threadId, kind, identifier])}`;
+}
+
 function parseRunKeyThreadId(runKey: string): string | undefined {
+  if (runKey.startsWith(ENCODED_RUN_KEY_PREFIX)) {
+    try {
+      const tuple: unknown = JSON.parse(runKey.slice(ENCODED_RUN_KEY_PREFIX.length));
+      if (!Array.isArray(tuple) || tuple.length !== 3) return undefined;
+      const [threadId, kind, identifier] = tuple;
+      return typeof threadId === "string" &&
+        threadId.length > 0 &&
+        (kind === "run" || kind === "session") &&
+        typeof identifier === "string" &&
+        identifier.length > 0
+        ? threadId
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
   const match = /^(.*)::(?:run|session):(.+)$/.exec(runKey);
   return match?.[1] || undefined;
 }
@@ -601,7 +636,8 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
   };
 
   const sessionBucketKey = (input: ReadCacheIdentity): string =>
-    input.sessionKey ?? (input.runKey !== undefined ? `run:${input.runKey}` : DEFAULT_SESSION_BUCKET);
+    input.sessionKey ??
+    (input.runKey !== undefined ? `run-key:${input.runKey}` : DEFAULT_SESSION_BUCKET);
 
   const readCaches = (input: ReadCacheIdentity): ReadCaches | undefined =>
     input.threadId !== undefined
@@ -1286,8 +1322,12 @@ export const resolveWorkspaceCallerIdentity = Effect.fn("WorkspaceRunState.resol
             : undefined;
     const runKey =
       runId !== undefined
-        ? `${threadId}::run:${runId}`
-        : `${threadId}::session:${providerSessionId && providerSessionId.length > 0 ? providerSessionId : "default"}`;
+        ? formatWorkspaceRunKey(threadId, "run", runId)
+        : formatWorkspaceRunKey(
+            threadId,
+            "session",
+            providerSessionId && providerSessionId.length > 0 ? providerSessionId : "default",
+          );
 
     const store = storeOverride ?? (yield* resolveWorkspaceRunState());
     const cachedRole = store.getCachedDelegatedRole(runKey);

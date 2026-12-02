@@ -16,6 +16,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import {
   computeWorkspaceFileSignature,
+  formatWorkspaceRunKey,
   INSPECTOR_HARD_CALL_CAP,
   INSPECTOR_HARD_LINE_CAP,
   INSPECTOR_SOFT_CALL_WARN,
@@ -63,12 +64,12 @@ describe("computeWorkspaceFileSignature", () => {
 });
 
 describe("WorkspaceRunState store", () => {
-  effectIt.effect.each([
-    "compaction",
-    "first boundary",
-    "advanced boundary",
-    "explicit clear",
-  ] as const)("invalidates only the target thread's run-only caches on %s", (reset) =>
+  effectIt.effect.each(
+    (["compaction", "first boundary", "advanced boundary", "explicit clear"] as const).flatMap(
+      (reset) =>
+        (["legacy", "session first", "run first"] as const).map((order) => ({ reset, order })),
+    ),
+  )("invalidates only the target thread's run-only caches on $reset ($order)", ({ reset, order }) =>
     Effect.gen(function* () {
       const store = yield* WorkspaceRunState;
 
@@ -124,8 +125,54 @@ describe("WorkspaceRunState store", () => {
           diff: store.checkDiffRead(diff).deduplicated,
         });
       };
-      const targetThread = "alpha";
-      const otherThread = "alpha::beta";
+      const resolveRunKey = (id: string, providerSessionId: string, run?: OrchestrationV2Run) => {
+        const threadId = ThreadId.make(id);
+        return resolveWorkspaceCallerIdentity(store).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.succeed(
+                McpInvocationContext.McpInvocationContext,
+                makeScope({
+                  threadId,
+                  providerSessionId,
+                  providerInstanceId: ProviderInstanceId.make("codex-personal"),
+                }),
+              ),
+              Layer.mock(ThreadManagementService.ThreadManagementService)({
+                getThreadRecords: () =>
+                  Effect.succeed({
+                    thread: { id: threadId },
+                    runs: run === undefined ? [] : [run],
+                  } as never),
+              }),
+            ),
+          ),
+          Effect.map((identity) => identity.runKey!),
+        );
+      };
+      const sessionThread = "alpha";
+      const runThread = "alpha::session:s";
+      let targetThread = sessionThread;
+      let otherThread = "alpha::beta";
+      let targetRunKey = "alpha::run:r1";
+      let otherRunKey = "alpha::beta::run:r1";
+      if (order !== "legacy") {
+        const sessionKey = yield* resolveRunKey(sessionThread, "s::run:r");
+        const runKey = yield* resolveRunKey(runThread, "", makeRun("r", 1, "running"));
+        expect.soft(sessionKey).not.toBe(runKey);
+        expect(sessionKey).toBe(formatWorkspaceRunKey(sessionThread, "session", "s::run:r"));
+        expect(runKey).toBe(formatWorkspaceRunKey(runThread, "run", "r"));
+        if (order === "session first") {
+          targetRunKey = sessionKey;
+          otherThread = runThread;
+          otherRunKey = runKey;
+        } else {
+          targetThread = runThread;
+          targetRunKey = runKey;
+          otherThread = sessionThread;
+          otherRunKey = sessionKey;
+        }
+      }
       const hits = { slice: true, lesson: true, scratch: true, diff: true };
       const misses = { slice: false, lesson: false, scratch: false, diff: false };
       const resetThread = (threadId: string) => {
@@ -149,26 +196,28 @@ describe("WorkspaceRunState store", () => {
         store.syncThreadContextBoundary(targetThread, 1);
         store.syncThreadContextBoundary(otherThread, 1);
       }
-      const checkOtherRun = cacheFor(`${otherThread}::run:r1`);
-      const checkOtherSession = cacheFor(`${otherThread}::session:s1`);
+      const checkOtherRun = cacheFor(otherRunKey);
+      const checkOtherSession =
+        order === "legacy" ? cacheFor("alpha::beta::session:s1") : undefined;
       expect.soft(store.hasThreadState(targetThread)).toBe(false);
-      expect(store.hasThreadState(otherThread)).toBe(true);
+      expect.soft(store.hasThreadState(otherThread)).toBe(true);
       expect(checkOtherRun()).toEqual(hits);
-      expect(checkOtherSession()).toEqual(hits);
+      if (checkOtherSession) expect(checkOtherSession()).toEqual(hits);
 
-      const checkTarget = cacheFor(`${targetThread}::run:r1`);
+      const checkTarget = cacheFor(targetRunKey);
       expect(checkTarget()).toEqual(hits);
-      expect(store.hasThreadState(targetThread)).toBe(true);
+      expect.soft(store.hasThreadState(targetThread)).toBe(true);
 
       resetThread(targetThread);
-      expect(checkTarget()).toEqual(misses);
+      expect.soft(checkTarget()).toEqual(misses);
       expect.soft(store.hasThreadState(targetThread)).toBe(false);
+      expect.soft(store.hasThreadState(otherThread)).toBe(true);
       expect.soft(checkOtherRun()).toEqual(hits);
-      expect.soft(checkOtherSession()).toEqual(hits);
+      if (checkOtherSession) expect(checkOtherSession()).toEqual(hits);
 
       resetThread(otherThread);
       expect(checkOtherRun()).toEqual(misses);
-      expect(checkOtherSession()).toEqual(misses);
+      if (checkOtherSession) expect(checkOtherSession()).toEqual(misses);
       expect(store.hasThreadState(otherThread)).toBe(false);
     }).pipe(Effect.provide(WorkspaceRunState.layerTest())),
   );
