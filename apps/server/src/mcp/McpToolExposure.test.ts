@@ -308,6 +308,21 @@ it.effect("trims eager tools/list for delegated roles while keeping tool_search 
     ).toBe(true);
     expect(exposure.isListed("s-reviewer", "ec_scratchpad", "reviewer")).toBe(false);
     expect(exposure.isListed("s-reviewer", "ec_thread_search", "reviewer")).toBe(false);
+
+    expect(exposure.isListed("s-designer", "ec_lesson_add", "designer")).toBe(false);
+    expect(exposure.isListed("s-designer", "ec_lesson_revise", "designer")).toBe(false);
+    expect(exposure.isListed("s-designer", "ec_lesson_record_observation", "designer")).toBe(false);
+    expect(exposure.isListed("s-designer", "ec_diff", "designer")).toBe(true);
+    expect(exposure.isListed("s-designer", "ec_verify", "designer")).toBe(true);
+    yield* exposure.search(
+      "s-designer",
+      "ec_lesson_add ec_lesson_revise ec_lesson_record_observation component_workbench",
+      ["designer"],
+    );
+    expect(exposure.isListed("s-designer", "ec_lesson_add", "designer")).toBe(false);
+    expect(exposure.isListed("s-designer", "ec_lesson_revise", "designer")).toBe(false);
+    expect(exposure.isListed("s-designer", "ec_lesson_record_observation", "designer")).toBe(false);
+    expect(exposure.isListed("s-designer", "component_workbench", "designer")).toBe(true);
     expect(McpToolAccess.isToolListedForDelegatedRole("reviewer", "ec_thread_search")).toBe(false);
 
     yield* exposure.search("s-coder", "pull_request_read preview_open component_workbench");

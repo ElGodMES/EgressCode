@@ -37,6 +37,7 @@ import * as McpInvocationContext from "./McpInvocationContext.ts";
 import {
   CODER_CORE_TOOLS,
   INSPECTOR_CORE_TOOLS,
+  LESSON_WRITE_TOOLS,
   ORCHESTRATOR_CORE_TOOLS,
   PLANNER_CORE_TOOLS,
   PREVIEW_INSPECTION_TOOLS,
@@ -547,6 +548,7 @@ export function isToolListedForDelegatedRole(
   if (isReadOnlySpecialistRole(role)) {
     return inspectorTools.has(tool) || tool === "ec_checklist" || tool === "ec_scratchpad";
   }
+  if (role === "designer" && LESSON_WRITE_TOOLS.has(tool)) return false;
   return true;
 }
 
@@ -567,6 +569,7 @@ export function isToolEagerlyListedForDelegatedRole(
     case undefined:
       return ORCHESTRATOR_CORE_TOOLS.has(tool);
     default:
+      if (role === "designer" && LESSON_WRITE_TOOLS.has(tool)) return false;
       return !isReadOnlySpecialistRole(role) || INSPECTOR_CORE_TOOLS.has(tool);
   }
 }
@@ -590,6 +593,12 @@ function delegatedToolDenial(
   tool: string,
   params: DelegatedToolParams,
 ): OrchestratorMcpFailure | undefined {
+  if (role === "designer" && LESSON_WRITE_TOOLS.has(tool)) {
+    return new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: "The delegated designer role cannot mutate SIM memory (read-only).",
+    });
+  }
   if (role !== "inspector" && role !== "planner" && !isReadOnlySpecialistRole(role)) {
     return undefined;
   }

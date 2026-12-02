@@ -231,6 +231,7 @@ import {
   runtimeModeRank,
   splitLeadingHostEnvironment,
   localTaskLaunch,
+  usesReadOnlyStandingPreamble,
 } from "./delegatedTaskModes.ts";
 import { deriveCompletionReceiptStatus } from "./completionReceiptStatus.ts";
 import { inspectPriorWorktreeSurvival, resolveDelegatedWorktreeBase } from "./delegatedWorktree.ts";
@@ -9235,6 +9236,11 @@ const make = Effect.gen(function* () {
           : agentTeamTeammateLane(inheritedResumeTeammateId);
       const hasExplicitOrInheritedTeammate =
         authoritativeTeammate !== undefined || inheritedResumeTeammateId !== undefined;
+      const hasExplicitCoderRole = input.role === "implementation";
+      const roleHeaderTask =
+        hasExplicitOrInheritedTeammate || hasExplicitCoderRole ? undefined : input.task;
+      const roleHeaderTitle =
+        hasExplicitOrInheritedTeammate || hasExplicitCoderRole ? undefined : input.title;
       const specialistRole = resumedPerformanceInspection
         ? priorSpecialistRole
         : authoritativeTeammate !== undefined
@@ -9242,9 +9248,7 @@ const make = Effect.gen(function* () {
           : inheritedResumeTeammateId !== undefined
             ? (preloadedResumeBrief?.resolvedSpecialistRole ??
               resolveTeammateSpecialistRoleId(inheritedResumeTeammateId))
-            : resolveSpecialistRoleId(input.role, input.task, input.title);
-      const roleHeaderTask = hasExplicitOrInheritedTeammate ? undefined : input.task;
-      const roleHeaderTitle = hasExplicitOrInheritedTeammate ? undefined : input.title;
+            : resolveSpecialistRoleId(input.role, roleHeaderTask, roleHeaderTitle);
       const resolvedRoleHint =
         authoritativeTeammate !== undefined
           ? specialistRole === "implementer"
@@ -9948,7 +9952,12 @@ const make = Effect.gen(function* () {
       });
       if (
         input.isolation === "worktree" &&
-        (input.role === "review" || isIndependentReviewerRole(input.role, input.task, input.title))
+        (input.role === "review" ||
+          isIndependentReviewerRole(
+            hasExplicitOrInheritedTeammate ? resolvedRoleHint : input.role,
+            roleHeaderTask,
+            roleHeaderTitle,
+          ))
       ) {
         return yield* rejectReviewerWorktreeIsolation();
       }
@@ -11345,6 +11354,14 @@ const make = Effect.gen(function* () {
                 const handoffTask = tasksById.get(handoffId);
                 const receiptTaskId = handoffTask?.id ?? handoffId;
                 const durableReceipt = yield* findDurableReceipt(receiptTaskId);
+                const isReadOnlyHandoff =
+                  handoffTask !== undefined
+                    ? usesReadOnlyStandingPreamble(
+                        handoffTask.assignedRole ?? durableReceipt?.ownerRole,
+                        handoffTask.assignedRole === undefined ? handoffTask.prompt : undefined,
+                        handoffTask.assignedRole === undefined ? handoffTask.title : undefined,
+                      )
+                    : usesReadOnlyStandingPreamble(durableReceipt?.ownerRole);
                 if (durableReceipt !== undefined) {
                   if (durableReceipt.taskId !== receiptTaskId) {
                     return yield* failure(
@@ -11363,16 +11380,27 @@ const make = Effect.gen(function* () {
                       `Cannot resolve dependency base for handoff task ${receiptTaskId}: recorded completion receipt childThreadId ${durableReceipt.childThreadId === null ? "null" : `"${durableReceipt.childThreadId}"`} does not match handoff child thread "${expectedChildThreadId}".`,
                     );
                   }
-                  const durableBase = extractDurableReceiptBase(durableReceipt);
-                  if (durableBase !== undefined) {
-                    return durableBase;
-                  }
                   const recordedHeadSha = durableReceipt.headSha?.trim() ?? "";
                   if (recordedHeadSha.length > 0 && !/^[0-9a-f]{40,64}$/i.test(recordedHeadSha)) {
                     return yield* failure(
                       "invalid_request",
                       `Cannot resolve dependency base for handoff task ${receiptTaskId}: recorded receipt headSha "${durableReceipt.headSha}" is not a valid commit object ID.`,
                     );
+                  }
+                  const durableRoot = durableReceipt.root?.trim() ?? "";
+                  const receiptOnSharedParent =
+                    durableRoot.length === 0 ||
+                    normalizeProjectPathForDispatch(durableRoot) === parentEffectiveRoot;
+                  if (
+                    isReadOnlyHandoff &&
+                    receiptOnSharedParent &&
+                    durableReceipt.files.length === 0
+                  ) {
+                    continue;
+                  }
+                  const durableBase = extractDurableReceiptBase(durableReceipt);
+                  if (durableBase !== undefined) {
+                    return durableBase;
                   }
                   return yield* failure(
                     "invalid_request",
@@ -11399,10 +11427,10 @@ const make = Effect.gen(function* () {
                   );
                 }
                 const childWorktreePath = childShell.worktreePath?.trim() ?? "";
-                if (
-                  childWorktreePath.length > 0 &&
-                  normalizeProjectPathForDispatch(childWorktreePath) !== parentEffectiveRoot
-                ) {
+                const sharesParentRoot =
+                  childWorktreePath.length === 0 ||
+                  normalizeProjectPathForDispatch(childWorktreePath) === parentEffectiveRoot;
+                if (!sharesParentRoot) {
                   const inspection = yield* inspectLinkedWorktreeSurvival(
                     projectWorkspaceRoot,
                     childWorktreePath,
@@ -11418,6 +11446,9 @@ const make = Effect.gen(function* () {
                     explicitBaseCwd: childWorktreePath,
                     requireExactCommitId: false,
                   } as const;
+                }
+                if (isReadOnlyHandoff) {
+                  continue;
                 }
                 return yield* failure(
                   "invalid_request",

@@ -52,13 +52,17 @@ export const REVIEWER_CORE_TOOLS: ReadonlySet<string> = new Set([
   "ec_build_hint",
 ]);
 
+export const LESSON_WRITE_TOOLS: ReadonlySet<string> = new Set([
+  "ec_lesson_add",
+  "ec_lesson_revise",
+  "ec_lesson_record_observation",
+]);
+
 /** Tools hidden from Independent Reviewer tools/list (both eager and deferred). */
 const REVIEWER_HIDDEN_TOOLS: ReadonlySet<string> = new Set([
   "ec_scratchpad",
   "ec_thread_search",
-  "ec_lesson_add",
-  "ec_lesson_revise",
-  "ec_lesson_record_observation",
+  ...LESSON_WRITE_TOOLS,
 ]);
 
 // Preview schemas stay discoverable without exceeding Coder's initial list budget.
@@ -129,6 +133,8 @@ function isDirectToolForRole(role: DelegatedLineageRole | undefined, tool: strin
       );
     case "coder":
       return (CODER_CORE_TOOLS.has(tool) && tool !== "ec_build_hint") || tool === TOOL_SEARCH;
+    case "designer":
+      return !LESSON_WRITE_TOOLS.has(tool) && DIRECT_TOOLS.has(tool);
     case undefined:
       return (
         (ORCHESTRATOR_CORE_TOOLS.has(tool) && tool !== "ec_candidate_evidence") ||
@@ -146,6 +152,7 @@ function isListedForRole(
 ): boolean {
   return (
     !(role === "reviewer" && REVIEWER_HIDDEN_TOOLS.has(tool)) &&
+    !(role === "designer" && LESSON_WRITE_TOOLS.has(tool)) &&
     (isDirectToolForRole(role, tool) || (role !== "inspector" && loaded))
   );
 }
