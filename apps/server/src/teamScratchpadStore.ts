@@ -171,8 +171,8 @@ function bumpChecklistWriteGeneration(lockKey: string): number {
   return next;
 }
 
-const bumpChecklistWriteGenerationForFile = Effect.fn(
-  "TeamScratchpadStore.bumpChecklistWriteGenerationForFile",
+const resolveChecklistGenerationLockKey = Effect.fn(
+  "TeamScratchpadStore.resolveChecklistGenerationLockKey",
 )(function* (filePath: string) {
   const path = yield* Path.Path;
   const baseName = path.basename(filePath);
@@ -182,10 +182,26 @@ const bumpChecklistWriteGenerationForFile = Effect.fn(
       : baseName === TEAM_CHECKLIST_META_FILE_NAME
         ? path.join(path.dirname(filePath), TEAM_CHECKLIST_FILE_NAME)
         : undefined;
-  if (checklistPath === undefined) return;
-  const lockKey = yield* resolveCanonicalLockKey(checklistPath);
-  bumpChecklistWriteGeneration(lockKey);
+  if (checklistPath === undefined) return undefined;
+  return yield* resolveCanonicalLockKey(checklistPath);
 });
+
+const withChecklistGenerationInvalidation = <A, E, R>(
+  checklistGenerationKey: string | undefined,
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> =>
+  checklistGenerationKey === undefined
+    ? effect
+    : Effect.sync(() => {
+        bumpChecklistWriteGeneration(checklistGenerationKey);
+      }).pipe(
+        Effect.andThen(effect),
+        Effect.ensuring(
+          Effect.sync(() => {
+            bumpChecklistWriteGeneration(checklistGenerationKey);
+          }),
+        ),
+      );
 
 /**
  * Test seam: runs inside the per-file mutation permit right after the
@@ -551,9 +567,12 @@ const publishTeamFile = Effect.fn("TeamScratchpadStore.publishTeamFile")(functio
   options?: { readonly keepEmpty: boolean },
 ) {
   yield* assertConfinedTeamFile(scopeDir, filePath);
+  const checklistGenerationKey = yield* resolveChecklistGenerationLockKey(filePath);
   if (options?.keepEmpty !== true && content.trim().length === 0) {
-    yield* removeScratchpadFileStrict(filePath);
-    yield* bumpChecklistWriteGenerationForFile(filePath);
+    yield* withChecklistGenerationInvalidation(
+      checklistGenerationKey,
+      removeScratchpadFileStrict(filePath),
+    );
     return;
   }
 
@@ -581,12 +600,14 @@ const publishTeamFile = Effect.fn("TeamScratchpadStore.publishTeamFile")(functio
         .writeFileString(tempPath, content)
         .pipe(Effect.mapError((cause) => toStoreFailure("write temp file for", filePath, cause)));
       yield* assertConfinedTeamFile(scopeDir, filePath);
-      yield* renameWithWindowsRetry(tempPath, filePath).pipe(
-        Effect.mapError((cause) => toStoreFailure("publish", filePath, cause)),
+      yield* withChecklistGenerationInvalidation(
+        checklistGenerationKey,
+        renameWithWindowsRetry(tempPath, filePath).pipe(
+          Effect.mapError((cause) => toStoreFailure("publish", filePath, cause)),
+        ),
       );
     }),
   );
-  yield* bumpChecklistWriteGenerationForFile(filePath);
 });
 
 /**
@@ -1283,12 +1304,15 @@ const formatChecklistRevisionError = (
     readonly expectedRevision?: string;
   },
   items: ReadonlyArray<TeamScratchpadChecklistItem>,
+  maxBytes = 8_192,
 ): OrchestratorMcpFailure => {
-  const maxBytes = 8_192;
+  const effectiveMaxBytes = Math.max(512, Math.min(8_192, maxBytes));
   const messageFor = (payload: object) => `${summary} ${JSON.stringify(payload)}`;
-  const wireBytes = (message: string) => utf8ByteLength(JSON.stringify(message));
+  const jsonStringBytes = (value: string) => utf8ByteLength(JSON.stringify(value));
+  const wireBytes = (message: string) =>
+    utf8ByteLength(JSON.stringify(new OrchestratorMcpFailure({ code: "invalid_request", message })));
   let message = messageFor({ ...metadata, items });
-  if (wireBytes(message) > maxBytes) {
+  if (wireBytes(message) > effectiveMaxBytes) {
     const partialRevision = metadata.currentRevision.endsWith(CHECKLIST_PARTIAL_REVISION_SUFFIX)
       ? metadata.currentRevision
       : `${metadata.currentRevision}${CHECKLIST_PARTIAL_REVISION_SUFFIX}`;
@@ -1301,14 +1325,18 @@ const formatChecklistRevisionError = (
       omittedItemCount: items.length,
       note: 'Use ec_checklist(action="read", offset=..., limit=...) to reconcile all items before retrying.',
     };
-    if (wireBytes(messageFor(payload)) > maxBytes && metadata.expectedRevision !== undefined) {
+    if (
+      wireBytes(messageFor(payload)) > effectiveMaxBytes &&
+      metadata.expectedRevision !== undefined
+    ) {
       payload.expectedRevision = `${metadata.expectedRevision.slice(0, 64)}...`;
     }
     let bytes = wireBytes(messageFor(payload));
     for (const { id, text, status, owner } of items) {
       const slim = { id, text, status, ...(owner === undefined ? {} : { owner }) };
-      const addedBytes = wireBytes(JSON.stringify(slim)) - 2 + (payload.items.length > 0 ? 1 : 0);
-      if (bytes + addedBytes > maxBytes) break;
+      const addedBytes =
+        jsonStringBytes(JSON.stringify(slim)) - 2 + (payload.items.length > 0 ? 1 : 0);
+      if (bytes + addedBytes > effectiveMaxBytes) break;
       bytes += addedBytes;
       payload.items.push(slim);
       payload.omittedItemCount--;
@@ -1325,6 +1353,7 @@ const checkChecklistRevision = (input: {
   readonly current: AuthoritativeScratchpadFile;
   readonly currentRevision?: string | undefined;
   readonly currentItems: ReadonlyArray<ChecklistItem | TeamScratchpadChecklistItem>;
+  readonly maxErrorBytes?: number | undefined;
 }): OrchestratorMcpFailure | null => {
   const populated = input.current.exists && input.current.raw.trim().length > 0;
   const currentRevision = input.currentRevision ?? input.current.revision;
@@ -1344,6 +1373,7 @@ const checkChecklistRevision = (input: {
         "Checklist revision conflict. Reconcile with the current items and retry with the current revision.",
         { error: "revision_conflict", expectedRevision: expected, currentRevision },
         formatChecklistItems(input.currentItems),
+        input.maxErrorBytes,
       );
     }
     return null;
@@ -1353,6 +1383,7 @@ const checkChecklistRevision = (input: {
       `Action '${input.action}' on a populated checklist requires 'expectedRevision'. Reconcile with the current items and retry with the current revision.`,
       { error: "expected_revision_required", currentRevision },
       formatChecklistItems(input.currentItems),
+      input.maxErrorBytes,
     );
   }
   return null;
@@ -1468,6 +1499,7 @@ export interface MutateTeamChecklistOptions {
   readonly authorizePartialRevision?: (
     context: ChecklistPartialRevisionAuthorizationContext,
   ) => ChecklistPartialRevisionAuthorization;
+  readonly maxErrorBytes?: number | undefined;
 }
 
 interface TeamChecklistItemInput extends Omit<ChecklistItemInput, "status"> {
@@ -2960,6 +2992,7 @@ const runTeamChecklistMutation = Effect.fn("TeamScratchpadStore.runTeamChecklist
                 currentRevision,
               },
               formatChecklistItems(previousMerged),
+              options?.maxErrorBytes,
             );
           }
         }
@@ -2970,6 +3003,7 @@ const runTeamChecklistMutation = Effect.fn("TeamScratchpadStore.runTeamChecklist
           current,
           currentRevision,
           currentItems: previousMerged,
+          maxErrorBytes: options?.maxErrorBytes,
         });
         if (revisionError !== null) {
           return yield* revisionError;

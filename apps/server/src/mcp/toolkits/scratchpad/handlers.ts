@@ -1639,6 +1639,7 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
     {
       authorizePartialRevision: (revisionContext) =>
         authorizePartialChecklistRevision(reconciliationKey, revisionContext),
+      maxErrorBytes: capBytes,
     },
   );
   if (beforeItems !== undefined) {

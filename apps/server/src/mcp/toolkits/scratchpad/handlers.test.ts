@@ -1244,6 +1244,92 @@ it.effect.each([
   ).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect.each([
+  { mode: "stale_conflict", expectedRevision: "stale", error: "revision_conflict" },
+  {
+    mode: "missing_revision",
+    expectedRevision: undefined,
+    error: "expected_revision_required",
+  },
+  {
+    mode: "reconciled_partial_conflict",
+    expectedRevision: undefined,
+    error: "revision_conflict",
+  },
+] as const)(
+  "ec_checklist bounds $mode error responses within acpRegistry 7,680-byte inline cap",
+  ({ mode, expectedRevision, error }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-checklist-acp-reg-err-" }),
+          ),
+        );
+        const threadId = ThreadId.make(`thread-checklist-acp-err-${mode}`);
+        const shell: OrchestrationV2ThreadShell = {
+          ...liveThreadShell(threadId),
+          providerInstanceId: ProviderInstanceId.make("acpRegistry"),
+        };
+        const makeLayer = makeCallerLayer({ [threadId]: shell }, configLayer);
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const scope = yield* teamScratchpadScope(threadId);
+          // 16 pending items * 435 chars exceeds 7,680B while staying under 8,192B (previously unfiltered ~8,099B).
+          const items = Array.from({ length: 16 }, (_, index) => ({
+            id: `reg-item-${String(index).padStart(2, "0")}`,
+            text: "a".repeat(435),
+            status: "pending" as const,
+          }));
+          const seeded = yield* mutateTeamChecklist(scope, { action: "set", items });
+
+          let submitRevision: string | undefined = expectedRevision;
+          let expectedCurrentRevision = seeded.revision;
+          if (mode === "reconciled_partial_conflict") {
+            const p1 = (yield* lastResult(
+              toolkit.handle("ec_checklist", { action: "read", offset: 0, limit: 8 }),
+            ))!;
+            const p2 = (yield* lastResult(
+              toolkit.handle("ec_checklist", { action: "read", offset: 8, limit: 8 }),
+            ))!;
+            expect(p1.revision).toMatch(/:partial$/);
+            expect(p2.note).toContain("All items at this revision have been read");
+            submitRevision = p2.revision;
+
+            const advanced = yield* mutateTeamChecklist(scope, {
+              action: "update_item",
+              id: "reg-item-00",
+              text: "Updated concurrently before retry",
+            });
+            expectedCurrentRevision = advanced.revision;
+          }
+
+          const failure = yield* expectMcpFailure(
+            lastResult(
+              toolkit.handle("ec_checklist", {
+                action: "set",
+                items: [{ id: "replacement", text: "Replace checklist" }],
+                ...(submitRevision === undefined ? {} : { expectedRevision: submitRevision }),
+              }),
+            ),
+          );
+          expect(Buffer.byteLength(JSON.stringify(failure), "utf8")).toBeLessThanOrEqual(7_680);
+          const payload = JSON.parse(failure.message.slice(failure.message.indexOf("{")));
+          expect(payload).toMatchObject({
+            error,
+            currentRevision: `${expectedCurrentRevision}:partial`,
+            ...(submitRevision === undefined ? {} : { expectedRevision: submitRevision }),
+            truncated: true,
+            totalItems: 16,
+          });
+          expect(payload.omittedItemCount).toBe(16 - payload.items.length);
+          expect(payload.omittedItemCount).toBeGreaterThan(0);
+          expect(payload.note).toContain('ec_checklist(action="read", offset=');
+        }).pipe(Effect.provide(makeLayer(threadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("ec_checklist rejects replacing a capped or paged snapshot", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -1842,29 +1928,29 @@ it.effect(
             ServerConfig.layerTest(process.cwd(), { prefix: "ec-checklist-oversized-md-" }),
           ),
         );
-        const threadId = ThreadId.make("thread-checklist-oversized-md");
-        const makeLayer = makeCallerLayer({ [threadId]: liveThreadShell(threadId) }, configLayer);
+        const plainThreadId = ThreadId.make("thread-checklist-oversized-md-plain");
+        const filesThreadId = ThreadId.make("thread-checklist-oversized-md-files");
+        const makeLayer = makeCallerLayer(
+          {
+            [plainThreadId]: liveThreadShell(plainThreadId),
+            [filesThreadId]: liveThreadShell(filesThreadId),
+          },
+          configLayer,
+        );
+
         yield* Effect.gen(function* () {
           const toolkit = yield* ScratchpadToolkit;
-          const scope = yield* teamScratchpadScope(threadId);
+          const scope = yield* teamScratchpadScope(plainThreadId);
           yield* fs.makeDirectory(scope.dir, { recursive: true });
-          const persistedMarkdown = serializeScratchpad({
-            checklist: [
-              {
-                id: "oversized-plain",
-                text: "x".repeat(17_500),
-                status: "pending",
-              },
-              {
-                id: "oversized-files",
-                text: "y".repeat(17_500),
-                status: "pending",
-                files: ["src/a.ts", "src/b.ts"],
-              },
-            ],
-            notes: "",
-          });
-          yield* fs.writeFileString(scope.checklistPath, persistedMarkdown);
+          const plainItem = {
+            id: "oversized-plain",
+            text: "x".repeat(17_500),
+            status: "pending" as const,
+          };
+          yield* fs.writeFileString(
+            scope.checklistPath,
+            serializeScratchpad({ checklist: [plainItem], notes: "" }),
+          );
 
           const plainBare = (yield* lastResult(
             toolkit.handle("ec_checklist", { action: "read", id: "oversized-plain" }),
@@ -1885,6 +1971,36 @@ it.effect(
           expect(plainPaged.items).toHaveLength(1);
           expect(plainPaged.items[0]?.id).toBe("oversized-plain");
           expect(plainPaged.items[0]?.text.endsWith("...[truncated]")).toBe(true);
+
+          for (const action of ["set", "clear"] as const) {
+            const blocked = yield* expectMcpFailure(
+              lastResult(
+                toolkit.handle("ec_checklist", {
+                  action,
+                  ...(action === "set" ? { items: [{ id: "replaced", text: "Blocked" }] } : {}),
+                  expectedRevision: plainPaged.revision,
+                }),
+              ),
+            );
+            expect(blocked.message).toContain("partial checklist snapshot");
+          }
+          expect((yield* readTeamScratchpad(plainThreadId)).checklist).toEqual([plainItem]);
+        }).pipe(Effect.provide(makeLayer(plainThreadId, false)));
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const scope = yield* teamScratchpadScope(filesThreadId);
+          yield* fs.makeDirectory(scope.dir, { recursive: true });
+          const filesItem = {
+            id: "oversized-files",
+            text: "y".repeat(17_500),
+            status: "pending" as const,
+            files: ["src/a.ts", "src/b.ts"],
+          };
+          yield* fs.writeFileString(
+            scope.checklistPath,
+            serializeScratchpad({ checklist: [filesItem], notes: "" }),
+          );
 
           const filesBare = (yield* lastResult(
             toolkit.handle("ec_checklist", { action: "read", id: "oversized-files" }),
@@ -1917,11 +2033,8 @@ it.effect(
             );
             expect(blocked.message).toContain("partial checklist snapshot");
           }
-          expect((yield* readTeamScratchpad(threadId)).checklist.map((item) => item.id)).toEqual([
-            "oversized-plain",
-            "oversized-files",
-          ]);
-        }).pipe(Effect.provide(makeLayer(threadId, false)));
+          expect((yield* readTeamScratchpad(filesThreadId)).checklist).toEqual([filesItem]);
+        }).pipe(Effect.provide(makeLayer(filesThreadId, false)));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
@@ -2414,6 +2527,181 @@ it.effect(
           ))!;
         }).pipe(Effect.provide(leadLayer));
         expect(allowedAfterFresh.items).toEqual([]);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_checklist advances write generation even when checklist rename or removal is interrupted at publication",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-checklist-interrupt-gen-" }),
+          ),
+        );
+        const leadId = ThreadId.make("thread-checklist-interrupt-gen");
+        const makeLayer = makeCallerLayer({ [leadId]: liveThreadShell(leadId) }, configLayer);
+        const leadLayer = makeLayer(leadId, false);
+        const scope = yield* teamScratchpadScope(leadId).pipe(Effect.provide(configLayer));
+        const initialItems = Array.from({ length: 40 }, (_, index) => ({
+          id: `item-${index}`,
+          text: `Interrupt step ${index}: ${"detail ".repeat(65)}`,
+          status: "pending" as const,
+        }));
+
+        const seeded = yield* mutateTeamChecklist(scope, {
+          action: "set",
+          items: initialItems,
+        }).pipe(Effect.provide(configLayer));
+        const r1Base = seeded.revision;
+
+        const allOffsets = [
+          { offset: 0, limit: 15 },
+          { offset: 15, limit: 15 },
+          { offset: 30, limit: 10 },
+        ] as const;
+        const reconcileLead = () =>
+          Effect.gen(function* () {
+            const toolkit = yield* ScratchpadToolkit;
+            const pages = yield* Effect.forEach(allOffsets, ({ offset, limit }) =>
+              lastResult(toolkit.handle("ec_checklist", { action: "read", offset, limit })),
+            );
+            return pages.at(-1)!;
+          }).pipe(Effect.provide(leadLayer));
+
+        const runInterruptedDirectWrite = (
+          mutationInput: Parameters<typeof mutateTeamChecklist>[1],
+          mode: "rename" | "remove",
+        ) =>
+          Effect.gen(function* () {
+            const published = yield* Deferred.make<void>();
+            let armed = true;
+            const wrappedFs = FileSystem.FileSystem.of({
+              ...fs,
+              rename: (oldPath, newPath) =>
+                Effect.gen(function* () {
+                  yield* fs.rename(oldPath, newPath);
+                  if (
+                    armed &&
+                    mode === "rename" &&
+                    path.basename(newPath) === TEAM_CHECKLIST_FILE_NAME
+                  ) {
+                    armed = false;
+                    yield* Deferred.succeed(published, undefined);
+                    return yield* Effect.never;
+                  }
+                }),
+              remove: (targetPath, options) =>
+                Effect.gen(function* () {
+                  yield* fs.remove(targetPath, options);
+                  if (
+                    armed &&
+                    mode === "remove" &&
+                    path.basename(targetPath) === TEAM_CHECKLIST_FILE_NAME
+                  ) {
+                    armed = false;
+                    yield* Deferred.succeed(published, undefined);
+                    return yield* Effect.never;
+                  }
+                }),
+            });
+            const fiber = yield* mutateTeamChecklist(scope, mutationInput).pipe(
+              Effect.provide(configLayer),
+              Effect.provideService(FileSystem.FileSystem, wrappedFs),
+              Effect.forkChild({ startImmediately: true }),
+            );
+            yield* Deferred.await(published);
+            yield* Fiber.interrupt(fiber);
+            const exit = yield* Fiber.await(fiber);
+            expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+          });
+
+        // 1. Interrupted rename mutation + interrupted rename restoration.
+        const revA1 = yield* reconcileLead();
+        expect(revA1.note).toContain("All items at this revision have been read");
+
+        yield* runInterruptedDirectWrite(
+          { action: "update_item", id: "item-0", text: "Interrupted rename change" },
+          "rename",
+        );
+        const afterInterruptedChange = yield* readTeamChecklist(scope).pipe(
+          Effect.provide(configLayer),
+        );
+        expect(afterInterruptedChange.revision).not.toBe(r1Base);
+
+        yield* runInterruptedDirectWrite(
+          { action: "update_item", id: "item-0", text: initialItems[0]!.text },
+          "rename",
+        );
+        const afterInterruptedRestore = yield* readTeamChecklist(scope).pipe(
+          Effect.provide(configLayer),
+        );
+        expect(afterInterruptedRestore.revision).toBe(r1Base);
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          for (const action of ["set", "clear"] as const) {
+            const blocked = yield* expectMcpFailure(
+              lastResult(
+                toolkit.handle("ec_checklist", {
+                  action,
+                  ...(action === "set" ? { items: [{ id: "blocked", text: "Blocked" }] } : {}),
+                  expectedRevision: revA1.revision,
+                }),
+              ),
+            );
+            expect(blocked.message).toContain("partial checklist snapshot");
+          }
+        }).pipe(Effect.provide(leadLayer));
+
+        // 2. Interrupted remove via clear + interrupted rename restoration.
+        const revA2 = yield* reconcileLead();
+        expect(revA2.note).toContain("All items at this revision have been read");
+
+        yield* runInterruptedDirectWrite({ action: "clear", expectedRevision: r1Base }, "remove");
+        const afterInterruptedClear = yield* readTeamChecklist(scope).pipe(
+          Effect.provide(configLayer),
+        );
+        expect(afterInterruptedClear.revision).toBe("0");
+
+        yield* runInterruptedDirectWrite({ action: "set", items: initialItems }, "rename");
+        const afterInterruptedSetRestore = yield* readTeamChecklist(scope).pipe(
+          Effect.provide(configLayer),
+        );
+        expect(afterInterruptedSetRestore.revision).toBe(r1Base);
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          for (const action of ["set", "clear"] as const) {
+            const blocked = yield* expectMcpFailure(
+              lastResult(
+                toolkit.handle("ec_checklist", {
+                  action,
+                  ...(action === "set" ? { items: [{ id: "blocked", text: "Blocked" }] } : {}),
+                  expectedRevision: revA2.revision,
+                }),
+              ),
+            );
+            expect(blocked.message).toContain("partial checklist snapshot");
+          }
+        }).pipe(Effect.provide(leadLayer));
+
+        const freshReconciled = yield* reconcileLead();
+        expect(freshReconciled.note).toContain("All items at this revision have been read");
+        const cleared = yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          return (yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "clear",
+              expectedRevision: freshReconciled.revision,
+            }),
+          ))!;
+        }).pipe(Effect.provide(leadLayer));
+        expect(cleared.items).toEqual([]);
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
