@@ -2527,22 +2527,18 @@ it.effect("admits delegated worktree roots along the team lineage only", () =>
   ).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("lists the six workspace tools for deferred delegated coder sessions", () =>
+it.effect("lists only core workspace tools before discovery in coder sessions", () =>
   Effect.sync(() => {
     const exposure = McpToolExposure.make(
       () => [],
       () => Effect.void,
     );
-    for (const name of [
-      "ec_ws_map",
-      "ec_ws_search",
-      "ec_ws_symbols",
-      "ec_ws_read",
-      "ec_ws_replace",
-      "ec_ws_recent",
-    ]) {
+    for (const name of ["ec_ws_search", "ec_ws_symbols", "ec_ws_read", "ec_ws_replace"]) {
       expect(exposure.isListed("session", name, "coder")).toBe(true);
-      // The root orchestrator discovers them through tool_search instead.
+      expect(exposure.isListed("session", name)).toBe(false);
+    }
+    for (const name of ["ec_ws_map", "ec_ws_recent"]) {
+      expect(exposure.isListed("session", name, "coder")).toBe(false);
       expect(exposure.isListed("session", name)).toBe(false);
     }
   }),
@@ -3215,7 +3211,7 @@ it.effect("ec_ws_replace returns bounded excerpts instead of the whole file", ()
   ).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("ec_ws_replace accepts at-limit 8,000-char old and 16,000-char new edits", () =>
+it.effect("ec_ws_replace accepts 8,000-char old and 16,000-char new edits", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -3268,15 +3264,15 @@ it.effect("ec_ws_replace and WorkspaceFileSystem.replaceText reject over-limit e
 
       yield* Effect.gen(function* () {
         for (const params of [
-          { path: "limits.txt", line: 1, old: "A".repeat(8_001), new: "ok" },
-          { path: "limits.txt", line: 1, old: "A", new: "B".repeat(16_001) },
+          { path: "limits.txt", line: 1, old: "A".repeat(64_001), new: "ok" },
+          { path: "limits.txt", line: 1, old: "A", new: "B".repeat(128_001) },
         ]) {
           const result = yield* call("ec_ws_replace", params);
           expect(AiError.isAiError(result)).toBe(true);
           if (AiError.isAiError(result)) {
             expect(result.reason._tag).toBe("ToolParameterValidationError");
-            expect(result.reason.message).toContain("8,000");
-            expect(result.reason.message).toContain("16,000");
+            expect(result.reason.message).toContain("64,000");
+            expect(result.reason.message).toContain("128,000");
             expect(result.reason.message).toContain("split larger edits into sequential hunks");
           }
           expect(yield* fs.readFileString(target)).toBe(original);
@@ -3288,7 +3284,7 @@ it.effect("ec_ws_replace and WorkspaceFileSystem.replaceText reject over-limit e
             cwd: workspaceRoot,
             relativePath: "limits.txt",
             line: 1,
-            oldText: "A".repeat(8_001),
+            oldText: "A".repeat(64_001),
             newText: "ok",
           },
           {
@@ -3296,7 +3292,7 @@ it.effect("ec_ws_replace and WorkspaceFileSystem.replaceText reject over-limit e
             relativePath: "limits.txt",
             line: 1,
             oldText: "A",
-            newText: "B".repeat(16_001),
+            newText: "B".repeat(128_001),
           },
         ]) {
           const exit = yield* Effect.exit(files.replaceText(input));
@@ -3307,8 +3303,8 @@ it.effect("ec_ws_replace and WorkspaceFileSystem.replaceText reject over-limit e
             expect(isReplaceError(error)).toBe(true);
             if (isReplaceError(error)) {
               expect(error.failure).toBe("invalid-input");
-              expect(error.detail).toContain("8,000");
-              expect(error.detail).toContain("16,000");
+              expect(error.detail).toContain("64,000");
+              expect(error.detail).toContain("128,000");
               expect(error.detail).toContain("split larger edits into sequential hunks");
             }
           }
@@ -4054,14 +4050,14 @@ it.effect(
           // Character limits still apply when line is omitted with multi-line payload.
           const overOld = yield* call("ec_ws_replace", {
             path: "noline.ts",
-            old: `${"a\n".repeat(4_001)}`,
+            old: "a\n".repeat(32_001),
             new: "ok",
           });
           expect(AiError.isAiError(overOld)).toBe(true);
           const overNew = yield* call("ec_ws_replace", {
             path: "noline.ts",
             old: "const a = 1;",
-            new: `${"b\n".repeat(8_001)}`,
+            new: "b\n".repeat(64_001),
           });
           expect(AiError.isAiError(overNew)).toBe(true);
 
@@ -4453,8 +4449,8 @@ it.effect(
       expect(search).not.toHaveProperty("pattern");
       const replace = entries.find((entry) => entry.name === "ec_ws_replace")!.inputSchema
         .properties as Record<string, unknown>;
-      expect(replace.old).toEqual({ type: "string", maxLength: 8000 });
-      expect(replace.new).toEqual({ type: "string", maxLength: 16000 });
+      expect(replace.old).toEqual({ type: "string", maxLength: 64_000 });
+      expect(replace.new).toEqual({ type: "string", maxLength: 128_000 });
       expect(Object.keys(replace).sort()).toEqual(["line", "new", "old", "path", "root"]);
     }),
 );

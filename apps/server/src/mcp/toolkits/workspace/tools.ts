@@ -143,7 +143,7 @@ export const WorkspaceToolkit = Toolkit.make(
   workspaceTool("ec_ws_read", {
     title: "Read slices",
     description:
-      "1-based start_line, inclusive end_line. max_lines wins, default 200. Strip `<line>| ` before replacing.",
+      "start_line 1-based, end_line inclusive. max_lines wins (default 200). Omit `<line>| ` in ec_ws_replace.",
     parameters: {
       root: WorkspaceRoot,
       path: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000))),
