@@ -1716,6 +1716,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
             <WorkGroupSection
               anchorKey={row.id}
               groupedEntries={row.groupedEntries}
+              workspaceReadRunIdByEntryId={row.workspaceReadRunIdByEntryId}
               isExpandedToolGroup={row.isExpandedToolGroup}
               displayLabel={row.displayLabel}
             />

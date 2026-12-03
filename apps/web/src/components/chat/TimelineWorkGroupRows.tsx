@@ -1,7 +1,4 @@
-import {
-  groupConsecutiveEcWsReplaceEntries,
-  type EcWsReplaceWorkLogSegment,
-} from "@egresscode/client-runtime/work-log/ec-ws-replace-groups";
+import { EcWsReadGroupRow } from "./EcWsReadGroupRow";
 import { isEcWsReplaceWorkEntry } from "@egresscode/client-runtime/work-log/tool-diff";
 import { EcWsReplaceGroupRow } from "./EcWsReplaceGroupRow";
 import { TimelinePendingApprovalRow } from "./TimelinePendingApprovalRow";
@@ -69,18 +66,24 @@ import {
   toolGroupSummaryIconName,
   workEntryIconName,
 } from "./TimelineWorkEntryRow.logic";
-import { formatWorkingTimerNow } from "./TimelineWorkGroupRows.logic";
+import {
+  formatWorkingTimerNow,
+  groupWorkEntries,
+  type WorkGroupSegment,
+} from "./TimelineWorkGroupRows.logic";
 
 export const WorkGroupSection = memo(function WorkGroupSection({
   anchorKey,
   disclosureAnchorKey = anchorKey,
   groupedEntries,
+  workspaceReadRunIdByEntryId,
   isExpandedToolGroup,
   displayLabel,
 }: {
   anchorKey: string;
   disclosureAnchorKey?: string;
   groupedEntries: Extract<MessagesTimelineRow, { kind: "work" }>["groupedEntries"];
+  workspaceReadRunIdByEntryId?: ReadonlyMap<string, string> | undefined;
   isExpandedToolGroup: boolean;
   displayLabel?: string | undefined;
 }) {
@@ -100,7 +103,12 @@ export const WorkGroupSection = memo(function WorkGroupSection({
     const item = entry.projectedItem?.item;
     return (
       (item?.type === "approval_request" && pendingApprovals.has(item.requestId)) ||
-      workEntryIsVisibleInGroup(entry, isExpandedToolGroup || isDirectWorkspaceEditGroup)
+      workEntryIsVisibleInGroup(
+        entry,
+        isExpandedToolGroup ||
+          isDirectWorkspaceEditGroup ||
+          Boolean(workspaceReadRunIdByEntryId?.get(entry.id)),
+      )
     );
   });
 
@@ -117,19 +125,28 @@ export const WorkGroupSection = memo(function WorkGroupSection({
         entries={nonEmptyEntries}
         groupedEntries={groupedEntries}
         workspaceRoot={workspaceRoot}
+        workspaceReadRunIdByEntryId={workspaceReadRunIdByEntryId}
       />
     );
   }
 
   return (
     <section aria-label={gt("Activity")}>
-      {groupConsecutiveEcWsReplaceEntries(nonEmptyEntries, (entry) => entry, workspaceRoot).map(
+      {groupWorkEntries(nonEmptyEntries, workspaceRoot, workspaceReadRunIdByEntryId).map(
         (segment) => {
           const onToggleEntry = (collapsed: boolean) =>
             onToggleWorkEntry(disclosureAnchorKey, collapsed, segment.id);
           const onContentReady = () => onWorkEntryContentReady?.(disclosureAnchorKey, segment.id);
           return segment.kind === "ec-ws-replace-group" ? (
             <EcWsReplaceGroupRow
+              key={segment.id}
+              segment={segment}
+              workspaceRoot={workspaceRoot}
+              onToggleEntry={onToggleEntry}
+              onContentReady={onContentReady}
+            />
+          ) : segment.kind === "ec-ws-read-group" ? (
+            <EcWsReadGroupRow
               key={segment.id}
               segment={segment}
               workspaceRoot={workspaceRoot}
@@ -215,12 +232,14 @@ function ExpandedWorkGroupEntries({
   entries,
   groupedEntries,
   workspaceRoot,
+  workspaceReadRunIdByEntryId,
 }: {
   anchorKey: string;
   disclosureAnchorKey: string;
   entries: TimelineWorkEntry[];
   groupedEntries: ReadonlyArray<TimelineWorkEntry>;
   workspaceRoot: string | undefined;
+  workspaceReadRunIdByEntryId: ReadonlyMap<string, string> | undefined;
 }) {
   const {
     workGroupViewState: viewState,
@@ -228,7 +247,7 @@ function ExpandedWorkGroupEntries({
     onWorkEntryContentReady,
   } = use(TimelineRowCtx);
   const gt = useGT();
-  const segments = groupConsecutiveEcWsReplaceEntries(entries, (entry) => entry, workspaceRoot);
+  const segments = groupWorkEntries(entries, workspaceRoot, workspaceReadRunIdByEntryId);
   const [initialScrollIndex] = useState(() =>
     resolveWorkGroupScrollIndex(segments, viewState.scrollPositions.get(anchorKey)),
   );
@@ -311,9 +330,11 @@ function ExpandedWorkGroupEntries({
     return observeResize(content ? [element, content] : element, updateScrollFades);
   }, [updateScrollFades]);
 
-  const renderEntry = ({ item }: { item: EcWsReplaceWorkLogSegment<TimelineWorkEntry> }) =>
+  const renderEntry = ({ item }: { item: WorkGroupSegment }) =>
     item.kind === "ec-ws-replace-group" ? (
       <EcWsReplaceGroupRow key={item.id} segment={item} workspaceRoot={workspaceRoot} />
+    ) : item.kind === "ec-ws-read-group" ? (
+      <EcWsReadGroupRow key={item.id} segment={item} workspaceRoot={workspaceRoot} />
     ) : (
       <SimpleWorkEntryRow key={item.id} workEntry={item.item} workspaceRoot={workspaceRoot} />
     );
@@ -376,7 +397,7 @@ function ExpandedWorkGroupEntries({
   );
 }
 
-const workEntryKey = (entry: EcWsReplaceWorkLogSegment<TimelineWorkEntry>) => entry.id;
+const workEntryKey = (entry: WorkGroupSegment) => entry.id;
 
 export function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "working" }> }) {
   const { isCompacting, isPreparingWorktree, backgroundWorktreeSetup } =
