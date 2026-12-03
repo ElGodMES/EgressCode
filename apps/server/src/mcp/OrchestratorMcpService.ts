@@ -208,6 +208,7 @@ import {
   persistPendingPreinjectedLessonSeed,
   type PreinjectedRootContextSelection,
   rekeyPendingPreinjectedLessonSeed,
+  rememberPendingPreinjectedLessonSeed,
   removePendingPreinjectedLessonSeed,
   selectWorkspaceRoot,
 } from "./delegatedRootContext.ts";
@@ -12340,13 +12341,20 @@ const make = Effect.gen(function* () {
                   preinjectedLessons !== undefined &&
                   localLaunch.childMessage.includes(preinjectedLessons.block)
                 ) {
-                  yield* provideSimSelectionStorage(
+                  const persisted = yield* provideSimSelectionStorage(
                     persistPendingPreinjectedLessonSeed(
                       plannedChildThreadId,
                       initialChildRunId,
                       preinjectedLessons,
                     ),
                   );
+                  if (!persisted) {
+                    rememberPendingPreinjectedLessonSeed(
+                      plannedChildThreadId,
+                      initialChildRunId,
+                      preinjectedLessons,
+                    );
+                  }
                 }
                 // ThreadManagementService.dispatch is the chokepoint for this command
                 // type's own enablement check, using the same command id and its

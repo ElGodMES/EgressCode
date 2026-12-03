@@ -2278,6 +2278,100 @@ effectIt.effect(
     ),
 );
 
+effectIt.effect.each(["direct", "pending"] as const)(
+  "seeds startup lessons under the provider-thread cache key with truncated=true when a single lesson bullet exceeds the byte cap (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fileSystem.makeTempDirectoryScoped();
+      const seedDir = path.join(root, ".agents");
+      yield* fileSystem.makeDirectory(seedDir);
+      const longBody = `Validate workspace paths: ${"x".repeat(1700)} TAIL_MARKER_ONLY_IN_FULL_STORE.`;
+      yield* fileSystem.writeFileString(
+        path.join(seedDir, "lessons.md"),
+        `## 2026-11-18\n- [deadbeef] ${longBody}\n  <!-- ec_lesson: {"roles":["coder"]} -->\n`,
+      );
+      const task =
+        "Act as the implementation sub-agent for this task.\n\nValidate workspace paths.";
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const fixture = { fileSystem, path, worktreePath: root, stateDir };
+      const initial = makeLocalCommandHarness({ ...fixture, text: task }).projection();
+      const projectId = initial.thread.projectId;
+      const registry = Layer.mock(ProjectStore.ProjectStoreV2)({
+        list: () => Effect.succeed([{ projectId, workspaceRoot: root } as ProjectStore.ProjectRow]),
+      });
+      const binding = { root, projectId };
+      const selection = yield* createDelegatedRootContextLoader()
+        .loadWithSelection({ root, task, role: "coder", lessonRootBinding: binding })
+        .pipe(Effect.provide(registry));
+      const lessons = selection.preinjectedLessons;
+      expect(lessons, selection.text).toBeDefined();
+      if (lessons === undefined) return;
+      expect(lessons.lessonCount).toBe(1);
+      expect(lessons.truncated).toBe(true);
+      expect(lessons.block).toContain("...");
+      expect(lessons.block).not.toContain("TAIL_MARKER_ONLY_IN_FULL_STORE");
+
+      const harness = makeLocalCommandHarness({
+        ...fixture,
+        text: scenario === "direct" ? task : `${task}\n\n${selection.text}`,
+      });
+      const projection = harness.projection();
+      const threadId = projection.thread.id;
+      const run = projection.runs[0]!;
+      const parent = ThreadId.make("lesson-seed-single-truncated-parent");
+      harness.setProjection({
+        ...projection,
+        thread: {
+          ...projection.thread,
+          lineage: {
+            parentThreadId: parent,
+            relationshipToParent: "subagent",
+            rootThreadId: parent,
+          },
+        },
+        runs: [
+          { ...run, workspacePreparation: { type: "root", root }, lessonRootBinding: binding },
+        ],
+      });
+      if (scenario === "pending") {
+        rememberPendingPreinjectedLessonSeed(threadId, run.id, lessons);
+      }
+      yield* harness.start.pipe(Effect.provide(registry));
+      const store = yield* resolveWorkspaceRunState({ fallbackStateDir: stateDir });
+      const checkResult = store.checkLessonRead({
+        runKey: undefined,
+        threadId,
+        sessionKey: `provider-thread:${projection.providerThreads[0]!.id}`,
+        canonicalRoot: lessons.canonicalRoot,
+        displayRoot: root,
+        signature: lessons.signature,
+        role: "coder",
+        paths: [],
+        status: "active",
+        includeRevised: true,
+        domain: undefined,
+        problemGroup: undefined,
+        model: undefined,
+        limit: 60,
+        maxBytes: 32_768,
+      });
+      expect(checkResult).toMatchObject({ deduplicated: true, priorLessonCount: 1 });
+      if (checkResult.deduplicated) {
+        expect(checkResult.note).toContain("(truncated)");
+        expect(checkResult.note).toContain("pass force: true to read the full store");
+      }
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "lesson-seed-single-truncated-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+);
+
 effectIt.effect(
   "injects the assigned checklist for an isolated worktree independent reviewer",
   () =>

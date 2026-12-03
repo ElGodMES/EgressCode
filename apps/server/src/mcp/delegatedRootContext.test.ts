@@ -12,6 +12,7 @@ import * as PlatformError from "effect/PlatformError";
 import {
   boundRunWorkspaceRoot,
   buildOrchestratorToolSignaturesSection,
+  consumePersistedPendingPreinjectedLessonSeed,
   createDelegatedRootContextLoader,
   DELEGATED_ROOT_AGENTS_MAX_BYTES,
   DELEGATED_ROOT_CONTEXT_MAX_BYTES,
@@ -22,6 +23,7 @@ import {
   loadPreinjectedRootContext,
   loadPreinjectedRootContextWithSelection,
   ORCHESTRATOR_PREINJECTED_TOOL_NAMES,
+  peekPendingPreinjectedLessonSeed,
   persistPendingPreinjectedLessonSeed,
   readPendingPreinjectedLessonSeed,
   rekeyPendingPreinjectedLessonSeed,
@@ -2101,6 +2103,166 @@ describe("delegatedRootContext", () => {
               Effect.provide(baseEnv),
             ),
           ).toEqual(lessons);
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "returns false without updating memory or deleting planned sidecar when durable storage is unavailable",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-no-storage-lesson-seed-" }),
+            ),
+          );
+          const baseEnv = Layer.mergeAll(NodeServices.layer, configLayer);
+          const plannedThreadId = "thread-no-storage-planned";
+          const plannedRunId = "run-no-storage-planned";
+          const committedThreadId = "thread-no-storage-committed";
+          const committedRunId = "run-no-storage-committed";
+          const directThreadId = "thread-no-storage-direct";
+          const directRunId = "run-no-storage-direct";
+          const lessons = {
+            canonicalRoot: "/repo/no-storage-test",
+            signature: "seedhash:nostorage",
+            role: "coder" as const,
+            lessonCount: 1,
+            truncated: false,
+            block: [
+              "### Lessons (.agents/lessons.md, showing 1 top-ranked of 1 total)",
+              "- [deadbeef] Require durable confirmation before removing source seeds.",
+            ].join("\n"),
+          };
+
+          expect(
+            yield* persistPendingPreinjectedLessonSeed(directThreadId, directRunId, lessons),
+          ).toBe(false);
+          expect(peekPendingPreinjectedLessonSeed(directThreadId, directRunId)).toBeUndefined();
+
+          expect(
+            yield* persistPendingPreinjectedLessonSeed(plannedThreadId, plannedRunId, lessons).pipe(
+              Effect.provide(baseEnv),
+            ),
+          ).toBe(true);
+
+          const failedRekeyWithoutStorage = yield* rekeyPendingPreinjectedLessonSeed({
+            fromThreadId: plannedThreadId,
+            fromRunId: plannedRunId,
+            toThreadId: committedThreadId,
+            toRunId: committedRunId,
+            lessons,
+          });
+          expect(failedRekeyWithoutStorage).toBe(false);
+          expect(peekPendingPreinjectedLessonSeed(committedThreadId, committedRunId)).toBeUndefined();
+
+          // Clear memory and confirm the planned sidecar is still intact on disk.
+          takePendingPreinjectedLessonSeed(plannedThreadId, plannedRunId);
+          expect(
+            yield* readPendingPreinjectedLessonSeed(plannedThreadId, plannedRunId).pipe(
+              Effect.provide(baseEnv),
+            ),
+          ).toEqual(lessons);
+
+          // Replay rekey once storage services are available again.
+          expect(
+            yield* rekeyPendingPreinjectedLessonSeed({
+              fromThreadId: plannedThreadId,
+              fromRunId: plannedRunId,
+              toThreadId: committedThreadId,
+              toRunId: committedRunId,
+            }).pipe(Effect.provide(baseEnv)),
+          ).toBe(true);
+
+          takePendingPreinjectedLessonSeed(plannedThreadId, plannedRunId);
+          takePendingPreinjectedLessonSeed(committedThreadId, committedRunId);
+          expect(
+            yield* readPendingPreinjectedLessonSeed(committedThreadId, committedRunId).pipe(
+              Effect.provide(baseEnv),
+            ),
+          ).toEqual(lessons);
+          expect(
+            yield* readPendingPreinjectedLessonSeed(plannedThreadId, plannedRunId).pipe(
+              Effect.provide(baseEnv),
+            ),
+          ).toBeUndefined();
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "preserves a newer sidecar on disk when an older consumer consumes a prior seed for the same key",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-stale-consume-seed-" }),
+            ),
+          );
+          const baseEnv = Layer.mergeAll(NodeServices.layer, configLayer);
+          const threadId = "thread-stale-consume";
+          const runId = "run-stale-consume";
+          const seedA = {
+            canonicalRoot: "/repo/stale-consume-test",
+            signature: "seed-a",
+            role: "coder" as const,
+            lessonCount: 1,
+            truncated: false,
+            block: [
+              "### Lessons (.agents/lessons.md, showing 1 top-ranked of 1 total)",
+              "- [aaaaaaaa] Initial lesson seed A.",
+            ].join("\n"),
+          };
+          const seedB = {
+            canonicalRoot: "/repo/stale-consume-test",
+            signature: "seed-b",
+            role: "coder" as const,
+            lessonCount: 1,
+            truncated: false,
+            block: [
+              "### Lessons (.agents/lessons.md, showing 1 top-ranked of 1 total)",
+              "- [bbbbbbbb] Newer lesson seed B.",
+            ].join("\n"),
+          };
+
+          expect(
+            yield* persistPendingPreinjectedLessonSeed(threadId, runId, seedA).pipe(
+              Effect.provide(baseEnv),
+            ),
+          ).toBe(true);
+          const consumerARef = yield* readPendingPreinjectedLessonSeed(threadId, runId).pipe(
+            Effect.provide(baseEnv),
+          );
+          expect(consumerARef).toEqual(seedA);
+
+          expect(
+            yield* persistPendingPreinjectedLessonSeed(threadId, runId, seedB).pipe(
+              Effect.provide(baseEnv),
+            ),
+          ).toBe(true);
+
+          yield* consumePersistedPendingPreinjectedLessonSeed(threadId, runId, consumerARef!).pipe(
+            Effect.provide(baseEnv),
+          );
+          expect(peekPendingPreinjectedLessonSeed(threadId, runId)).toEqual(seedB);
+
+          // Simulate cold restart and confirm newer seed B is still on disk.
+          const currentBRef = takePendingPreinjectedLessonSeed(threadId, runId);
+          expect(currentBRef).toEqual(seedB);
+          const restoredB = yield* readPendingPreinjectedLessonSeed(threadId, runId).pipe(
+            Effect.provide(baseEnv),
+          );
+          expect(restoredB).toEqual(seedB);
+
+          // Consuming the matching newer generation deletes B from disk cleanly.
+          yield* consumePersistedPendingPreinjectedLessonSeed(threadId, runId, restoredB!).pipe(
+            Effect.provide(baseEnv),
+          );
+          expect(
+            yield* readPendingPreinjectedLessonSeed(threadId, runId).pipe(Effect.provide(baseEnv)),
+          ).toBeUndefined();
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

@@ -21,12 +21,14 @@ import {
   normalizeProjectPathForDispatch,
 } from "@egresscode/shared/path";
 import * as Digest from "effect/crypto/Digest";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import { Tool } from "effect/ai";
 
 import * as ServerConfig from "../config.ts";
@@ -1201,6 +1203,7 @@ type SimMemorySpan = SimMemoryInjectedRef & {
 
 interface LessonSectionSelection extends SimMemoryContextSelection {
   readonly spans: ReadonlyArray<SimMemorySpan>;
+  readonly truncatedBullet: boolean;
 }
 
 export interface PreinjectedLessons {
@@ -1216,6 +1219,48 @@ const MAX_PENDING_PREINJECTED_LESSON_SEEDS = 256;
 const pendingPreinjectedLessonSeeds = new Map<string, PreinjectedLessons>();
 const pendingPreinjectedLessonSeedKey = (threadId: string, runId: string) =>
   JSON.stringify([threadId, runId]);
+const pendingPreinjectedLessonSeedLocks = new Map<
+  string,
+  { semaphore: Semaphore.Semaphore; users: number }
+>();
+const pendingPreinjectedLessonSeedGenerations = new WeakMap<
+  PreinjectedLessons,
+  Map<string, string>
+>();
+
+const withPendingPreinjectedLessonSeedLock = <A, E, R>(
+  key: string,
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> =>
+  Effect.suspend(() => {
+    const entry = pendingPreinjectedLessonSeedLocks.get(key) ?? {
+      semaphore: Semaphore.makeUnsafe(1),
+      users: 0,
+    };
+    pendingPreinjectedLessonSeedLocks.set(key, entry);
+    entry.users += 1;
+    return entry.semaphore.withPermit(effect).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          entry.users -= 1;
+          if (entry.users === 0) pendingPreinjectedLessonSeedLocks.delete(key);
+        }),
+      ),
+    );
+  });
+
+function recordPendingPreinjectedLessonSeedGeneration(
+  key: string,
+  lessons: PreinjectedLessons,
+  generation: string,
+): void {
+  let byKey = pendingPreinjectedLessonSeedGenerations.get(lessons);
+  if (byKey === undefined) {
+    byKey = new Map();
+    pendingPreinjectedLessonSeedGenerations.set(lessons, byKey);
+  }
+  byKey.set(key, generation);
+}
 
 export function rememberPendingPreinjectedLessonSeed(
   threadId: string,
@@ -1262,6 +1307,7 @@ export function consumePendingPreinjectedLessonSeed(
 const PendingPreinjectedLessonSeedRecord = Schema.Struct({
   threadId: Schema.String,
   runId: Schema.String,
+  generation: Schema.optionalKey(Schema.String),
   canonicalRoot: Schema.String,
   signature: Schema.String,
   role: Schema.optionalKey(
@@ -1309,36 +1355,49 @@ export const persistPendingPreinjectedLessonSeed = Effect.fn(
   "DelegatedRootContext.persistPendingPreinjectedLessonSeed",
 )(
   function* (threadId: string, runId: string, lessons: PreinjectedLessons) {
-    const location = yield* locatePendingPreinjectedLessonSeed(threadId, runId);
-    if (location === undefined) {
-      rememberPendingPreinjectedLessonSeed(threadId, runId, lessons);
-      return true;
-    }
-    const { fs, directory, file } = location;
-    yield* fs.makeDirectory(directory, { recursive: true, mode: 0o700 });
-    yield* Effect.scoped(
+    const key = pendingPreinjectedLessonSeedKey(threadId, runId);
+    return yield* withPendingPreinjectedLessonSeedLock(
+      key,
       Effect.gen(function* () {
-        const temporaryDirectory = yield* fs.makeTempDirectoryScoped({
-          directory,
-          prefix: ".lesson-seed-",
-        });
-        const temporary = location.path.join(temporaryDirectory, "seed.json");
-        const encoded = yield* encodePendingPreinjectedLessonSeed({
-          threadId,
-          runId,
-          canonicalRoot: lessons.canonicalRoot,
-          signature: lessons.signature,
-          ...(lessons.role === undefined ? {} : { role: lessons.role }),
-          lessonCount: lessons.lessonCount,
-          truncated: lessons.truncated,
-          block: lessons.block,
-        });
-        yield* fs.writeFileString(temporary, encoded);
-        yield* fs.rename(temporary, file);
+        const location = yield* locatePendingPreinjectedLessonSeed(threadId, runId);
+        if (location === undefined) return false;
+        const { fs, directory, file } = location;
+        const generation = yield* SecureRandom.SecureRandom.use((random) => random.uuidV4()).pipe(
+          Effect.provide(SecureRandom.layerWebCrypto),
+        );
+        yield* fs.makeDirectory(directory, { recursive: true, mode: 0o700 });
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const temporaryDirectory = yield* fs.makeTempDirectoryScoped({
+              directory,
+              prefix: ".lesson-seed-",
+            });
+            const temporary = location.path.join(temporaryDirectory, "seed.json");
+            const encoded = yield* encodePendingPreinjectedLessonSeed({
+              threadId,
+              runId,
+              generation,
+              canonicalRoot: lessons.canonicalRoot,
+              signature: lessons.signature,
+              ...(lessons.role === undefined ? {} : { role: lessons.role }),
+              lessonCount: lessons.lessonCount,
+              truncated: lessons.truncated,
+              block: lessons.block,
+            });
+            yield* fs.writeFileString(temporary, encoded);
+            yield* fs.rename(temporary, file);
+          }),
+        );
+        const cached =
+          pendingPreinjectedLessonSeeds.get(key) === lessons ||
+          pendingPreinjectedLessonSeedGenerations.get(lessons)?.has(key)
+            ? { ...lessons }
+            : lessons;
+        recordPendingPreinjectedLessonSeedGeneration(key, cached, generation);
+        rememberPendingPreinjectedLessonSeed(threadId, runId, cached);
+        return true;
       }),
     );
-    rememberPendingPreinjectedLessonSeed(threadId, runId, lessons);
-    return true;
   },
   Effect.catchCause(() => Effect.succeed(false)),
 );
@@ -1347,22 +1406,31 @@ export const readPendingPreinjectedLessonSeed = Effect.fn(
   "DelegatedRootContext.readPendingPreinjectedLessonSeed",
 )(
   function* (threadId: string, runId: string) {
-    const cached = peekPendingPreinjectedLessonSeed(threadId, runId);
-    if (cached !== undefined) return cached;
-    const location = yield* locatePendingPreinjectedLessonSeed(threadId, runId);
-    if (location === undefined) return undefined;
-    const raw = yield* location.fs.readFileString(location.file);
-    const decoded = yield* decodePendingPreinjectedLessonSeed(raw);
-    if (decoded.threadId !== threadId || decoded.runId !== runId) return undefined;
-    const restored: PreinjectedLessons = {
-      canonicalRoot: decoded.canonicalRoot,
-      signature: decoded.signature,
-      role: decoded.role,
-      lessonCount: decoded.lessonCount,
-      truncated: decoded.truncated,
-      block: decoded.block,
-    };
-    return restored;
+    const key = pendingPreinjectedLessonSeedKey(threadId, runId);
+    return yield* withPendingPreinjectedLessonSeedLock(
+      key,
+      Effect.gen(function* () {
+        const cached = peekPendingPreinjectedLessonSeed(threadId, runId);
+        if (cached !== undefined) return cached;
+        const location = yield* locatePendingPreinjectedLessonSeed(threadId, runId);
+        if (location === undefined) return undefined;
+        const raw = yield* location.fs.readFileString(location.file);
+        const decoded = yield* decodePendingPreinjectedLessonSeed(raw);
+        if (decoded.threadId !== threadId || decoded.runId !== runId) return undefined;
+        const restored: PreinjectedLessons = {
+          canonicalRoot: decoded.canonicalRoot,
+          signature: decoded.signature,
+          role: decoded.role,
+          lessonCount: decoded.lessonCount,
+          truncated: decoded.truncated,
+          block: decoded.block,
+        };
+        if (decoded.generation !== undefined) {
+          recordPendingPreinjectedLessonSeedGeneration(key, restored, decoded.generation);
+        }
+        return restored;
+      }),
+    );
   },
   Effect.catchCause(() => Effect.undefined),
 );
@@ -1370,12 +1438,18 @@ export const readPendingPreinjectedLessonSeed = Effect.fn(
 export const removePendingPreinjectedLessonSeed = Effect.fn(
   "DelegatedRootContext.removePendingPreinjectedLessonSeed",
 )(function* (threadId: string, runId: string) {
-  takePendingPreinjectedLessonSeed(threadId, runId);
-  yield* Effect.gen(function* () {
-    const location = yield* locatePendingPreinjectedLessonSeed(threadId, runId);
-    if (location === undefined) return;
-    yield* location.fs.remove(location.file, { force: true });
-  }).pipe(Effect.ignoreCause);
+  const key = pendingPreinjectedLessonSeedKey(threadId, runId);
+  yield* withPendingPreinjectedLessonSeedLock(
+    key,
+    Effect.gen(function* () {
+      takePendingPreinjectedLessonSeed(threadId, runId);
+      yield* Effect.gen(function* () {
+        const location = yield* locatePendingPreinjectedLessonSeed(threadId, runId);
+        if (location === undefined) return;
+        yield* location.fs.remove(location.file, { force: true });
+      }).pipe(Effect.ignoreCause);
+    }),
+  );
 });
 
 export const rekeyPendingPreinjectedLessonSeed = Effect.fn(
@@ -1390,8 +1464,11 @@ export const rekeyPendingPreinjectedLessonSeed = Effect.fn(
   if (input.fromThreadId === input.toThreadId && input.fromRunId === input.toRunId) {
     return true;
   }
-  const sourceSeed =
-    input.lessons ?? (yield* readPendingPreinjectedLessonSeed(input.fromThreadId, input.fromRunId));
+  const existingFrom = yield* readPendingPreinjectedLessonSeed(
+    input.fromThreadId,
+    input.fromRunId,
+  );
+  const sourceSeed = input.lessons ?? existingFrom;
   if (sourceSeed === undefined) {
     return (yield* readPendingPreinjectedLessonSeed(input.toThreadId, input.toRunId)) !== undefined;
   }
@@ -1401,19 +1478,47 @@ export const rekeyPendingPreinjectedLessonSeed = Effect.fn(
     sourceSeed,
   );
   if (!written) return false;
-  yield* removePendingPreinjectedLessonSeed(input.fromThreadId, input.fromRunId);
+  if (existingFrom !== undefined) {
+    yield* consumePersistedPendingPreinjectedLessonSeed(
+      input.fromThreadId,
+      input.fromRunId,
+      existingFrom,
+    );
+  }
   return true;
 });
 
 export const consumePersistedPendingPreinjectedLessonSeed = Effect.fn(
   "DelegatedRootContext.consumePersistedPendingPreinjectedLessonSeed",
 )(function* (threadId: string, runId: string, expected: PreinjectedLessons) {
-  consumePendingPreinjectedLessonSeed(threadId, runId, expected);
-  yield* Effect.gen(function* () {
-    const location = yield* locatePendingPreinjectedLessonSeed(threadId, runId);
-    if (location === undefined) return;
-    yield* location.fs.remove(location.file, { force: true });
-  }).pipe(Effect.ignoreCause);
+  const key = pendingPreinjectedLessonSeedKey(threadId, runId);
+  yield* withPendingPreinjectedLessonSeedLock(
+    key,
+    Effect.gen(function* () {
+      consumePendingPreinjectedLessonSeed(threadId, runId, expected);
+      yield* Effect.gen(function* () {
+        const location = yield* locatePendingPreinjectedLessonSeed(threadId, runId);
+        if (location === undefined) return;
+        const raw = yield* location.fs.readFileString(location.file);
+        const decoded = yield* decodePendingPreinjectedLessonSeed(raw);
+        if (decoded.threadId !== threadId || decoded.runId !== runId) return;
+        const expectedGeneration = pendingPreinjectedLessonSeedGenerations.get(expected)?.get(key);
+        const sameSeed =
+          decoded.generation !== undefined
+            ? expectedGeneration !== undefined && decoded.generation === expectedGeneration
+            : expectedGeneration === undefined &&
+              decoded.canonicalRoot === expected.canonicalRoot &&
+              decoded.signature === expected.signature &&
+              decoded.role === expected.role &&
+              decoded.lessonCount === expected.lessonCount &&
+              decoded.truncated === expected.truncated &&
+              decoded.block === expected.block;
+        if (sameSeed) {
+          yield* location.fs.remove(location.file, { force: true });
+        }
+      }).pipe(Effect.ignoreCause);
+    }),
+  );
 });
 
 export interface PreinjectedRootContextSelection {
@@ -1555,7 +1660,9 @@ function selectSimMemoryContextWithSpans(
 ): LessonSectionSelection {
   const maxEntries = Math.max(1, input.maxEntries ?? DELEGATED_ROOT_LESSONS_MAX_ENTRIES);
   const eligible = input.lessons.filter((lesson) => isEligibleLessonForRole(lesson, input.role));
-  if (eligible.length === 0 || input.maxBytes <= 0) return { text: "", selected: [], spans: [] };
+  if (eligible.length === 0 || input.maxBytes <= 0) {
+    return { text: "", selected: [], spans: [], truncatedBullet: false };
+  }
 
   const scored = eligible.map((lesson) => {
     const meta = lesson.extraMetadata;
@@ -1622,6 +1729,7 @@ function selectSimMemoryContextWithSpans(
   const keptLines: Array<string> = [];
   const selected: Array<{ readonly id: string; readonly revision: number }> = [];
   const refs: Array<SimMemoryInjectedRef | undefined> = [];
+  let truncatedBullet = false;
   for (const candidate of ranked) {
     if (keptLines.length >= maxEntries) break;
     const line = escapeXmlText(formatLessonBullet(candidate.lesson))
@@ -1633,6 +1741,9 @@ function selectSimMemoryContextWithSpans(
       break;
     }
     keptLines.push(line);
+    if (!isLosslessLessonBullet(candidate.lesson)) {
+      truncatedBullet = true;
+    }
     const recordId = metadataString(candidate.lesson.extraMetadata?.simId);
     const revision = metadataNumber(candidate.lesson.extraMetadata?.revision);
     selected.push({ id: recordId ?? candidate.lesson.id ?? "", revision: revision ?? 1 });
@@ -1648,7 +1759,12 @@ function selectSimMemoryContextWithSpans(
   }
   const header = headerFor(keptLines.length);
   if (keptLines.length === 0) {
-    return { text: utf8ByteLength(header) <= input.maxBytes ? header : "", selected, spans: [] };
+    return {
+      text: utf8ByteLength(header) <= input.maxBytes ? header : "",
+      selected,
+      spans: [],
+      truncatedBullet: false,
+    };
   }
   let offset = header.length + 1;
   const spans: Array<SimMemorySpan> = [];
@@ -1659,7 +1775,7 @@ function selectSimMemoryContextWithSpans(
     }
     offset += line.length + 1;
   }
-  return { text: `${header}\n${keptLines.join("\n")}`, selected, spans };
+  return { text: `${header}\n${keptLines.join("\n")}`, selected, spans, truncatedBullet };
 }
 
 function buildSkillsSection(
@@ -2188,7 +2304,7 @@ function renderPreinjectedContext(
             signature: snapshot.lessonSignature,
             role: effectiveRole,
             lessonCount: lessons.selected.length,
-            truncated: lessons.selected.length < snapshot.lessons.length,
+            truncated: lessons.selected.length < snapshot.lessons.length || lessons.truncatedBullet,
             block: lessonBlock,
           },
         }
