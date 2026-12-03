@@ -3985,7 +3985,10 @@ export const layer: Layer.Layer<
                 ),
               );
             }
-            if (deliveredPreinjectedLessons !== undefined) {
+            if (
+              deliveredPreinjectedLessons !== undefined &&
+              (yield* isCurrentAttemptInStatus("running").pipe(Effect.orElseSucceed(() => false)))
+            ) {
               workspaceRunState.seedPreinjectedLessonRead({
                 ...deliveredPreinjectedLessons,
                 threadId: projection.thread.id,

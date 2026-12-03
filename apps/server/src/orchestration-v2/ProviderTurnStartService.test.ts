@@ -1829,6 +1829,7 @@ effectIt.effect.each([
   "pending",
   "refused pending",
   "superseded pending",
+  "superseded during provider acceptance",
   "cold restart persisted",
   "cold restart reconstructed",
 ] as const)("seeds startup lessons under the provider-thread cache key (%s)", (scenario) =>
@@ -1887,7 +1888,10 @@ effectIt.effect.each([
       scenario === "superseded pending"
     ) {
       yield* rememberPendingPreinjectedLessonSeed(threadId, run.id, lessons);
-    } else if (scenario === "cold restart persisted") {
+    } else if (
+      scenario === "cold restart persisted" ||
+      scenario === "superseded during provider acceptance"
+    ) {
       yield* persistPendingPreinjectedLessonSeed(threadId, run.id, lessons);
       expect(yield* takePendingPreinjectedLessonSeed(threadId, run.id)).toEqual(lessons);
       expect(yield* peekPendingPreinjectedLessonSeed(threadId, run.id)).toBeUndefined();
@@ -1937,6 +1941,36 @@ effectIt.effect.each([
         attempts: [{ ...ready.attempts[0]!, id: attemptId }],
       });
     }
+    if (scenario === "superseded during provider acceptance") {
+      const ready = harness.projection();
+      const attemptId = RunAttemptId.make("replacement-lesson-attempt");
+      const accepting = yield* Deferred.make<void>();
+      const accept = yield* Deferred.make<void>();
+      harness.startTurn.mockImplementationOnce(() =>
+        Deferred.succeed(accepting, undefined).pipe(Effect.andThen(Deferred.await(accept))),
+      );
+      const startup = yield* harness.start.pipe(
+        Effect.provide(registry),
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Deferred.await(accepting);
+      const current = harness.projection();
+      const replacementAttempt = { ...current.attempts[0]!, id: attemptId };
+      harness.setProjection({
+        ...current,
+        runs: [{ ...current.runs[0]!, activeAttemptId: attemptId }],
+        attempts: [replacementAttempt],
+      });
+      yield* Deferred.succeed(accept, undefined);
+      yield* Fiber.join(startup);
+      expect.soft(checkLessonRead()).toMatchObject({ deduplicated: false });
+      expect.soft(yield* readPendingPreinjectedLessonSeed(threadId, run.id)).toEqual(lessons);
+      harness.setProjection({
+        ...ready,
+        runs: [{ ...ready.runs[0]!, activeAttemptId: attemptId }],
+        attempts: [{ ...ready.attempts[0]!, id: attemptId }],
+      });
+    }
     if (scenario === "refused pending") {
       const ready = harness.projection();
       harness.startTurn.mockImplementationOnce(() =>
@@ -1953,6 +1987,7 @@ effectIt.effect.each([
       yield* harness.startWithRetry.pipe(Effect.provide(registry));
       expect(harness.startTurn.mock.calls[0]?.[0]?.message.text).toContain(lessons.block);
       expect(checkLessonRead()).toMatchObject({ deduplicated: false });
+      expect(yield* readPendingPreinjectedLessonSeed(threadId, run.id)).toEqual(lessons);
       harness.setProjection(ready);
     }
     yield* harness.start.pipe(Effect.provide(registry));
