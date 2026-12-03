@@ -138,6 +138,11 @@ overrides:
   "node-forge@^1": 1.4.4
   "terser@^5": 5.51.3
   "ws@^7": 7.5.14
+  # Upgrade the compatible ASAR and ts-morph dependencies before pinning the affected matchers.
+  "@electron/asar@^4": 4.3.4
+  "ts-morph>@ts-morph/common@~0.29.0": 0.29.1
+  "glob@>=13.0.5 <=14.0.5": 14.0.6
+  "minimatch@>=7.0.0 <=11.0.7": 11.0.8
   # GHSA-ph3c-p786-j4rp affects tar 7 before 7.5.24.
   "app-builder-lib>tar@^7": 7.5.24
   "node-gyp>tar@^7": 7.5.24
