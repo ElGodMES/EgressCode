@@ -199,13 +199,16 @@ import * as Metrics from "../observability/Metrics.ts";
 import * as ServerConfig from "../config.ts";
 import { acpCallerInlineCapBytes, acpCallerWaitCapMs } from "./acpCallers.ts";
 import {
+  consumePendingPreinjectedLessonSeed,
+  consumePersistedPendingPreinjectedLessonSeed,
   earliestRootRun,
   earliestWorkspacePreparedRun,
   createDelegatedRootContextLoader,
   filterSelectedSimMemoryForBoundedContext,
   inferSimMemoryDomain,
   loadPreinjectedRootContextWithSelection,
-  persistPendingPreinjectedLessonSeed,
+  persistPendingPreinjectedLessonSeedHandle,
+  type PreinjectedLessons,
   type PreinjectedRootContextSelection,
   rekeyPendingPreinjectedLessonSeed,
   rememberPendingPreinjectedLessonSeed,
@@ -12336,19 +12339,20 @@ const make = Effect.gen(function* () {
                   ordinal: 1,
                 });
                 const preinjectedLessons = rootContext?.preinjectedLessons;
+                let plannedLessonSeedHandle: PreinjectedLessons | undefined;
                 if (
                   !accepted &&
                   preinjectedLessons !== undefined &&
                   localLaunch.childMessage.includes(preinjectedLessons.block)
                 ) {
-                  const persisted = yield* provideSimSelectionStorage(
-                    persistPendingPreinjectedLessonSeed(
+                  plannedLessonSeedHandle = yield* provideSimSelectionStorage(
+                    persistPendingPreinjectedLessonSeedHandle(
                       plannedChildThreadId,
                       initialChildRunId,
                       preinjectedLessons,
                     ),
                   );
-                  if (!persisted) {
+                  if (plannedLessonSeedHandle === undefined) {
                     rememberPendingPreinjectedLessonSeed(
                       plannedChildThreadId,
                       initialChildRunId,
@@ -12398,12 +12402,21 @@ const make = Effect.gen(function* () {
                       Effect.gen(function* () {
                         if (accepted) return;
                         if ((yield* isCommittedCommand(commandId, plannedTaskId)) === false) {
-                          yield* provideSimSelectionStorage(
-                            removePendingPreinjectedLessonSeed(
+                          if (plannedLessonSeedHandle !== undefined) {
+                            yield* provideSimSelectionStorage(
+                              consumePersistedPendingPreinjectedLessonSeed(
+                                plannedChildThreadId,
+                                initialChildRunId,
+                                plannedLessonSeedHandle,
+                              ),
+                            );
+                          } else if (preinjectedLessons !== undefined) {
+                            consumePendingPreinjectedLessonSeed(
                               plannedChildThreadId,
                               initialChildRunId,
-                            ),
-                          );
+                              preinjectedLessons,
+                            );
+                          }
                           clearThreadMarketplaceScope(plannedChildThreadId);
                           yield* removeDelegatedTaskBrief(plannedTaskId).pipe(Effect.ignore);
                           yield* provideSimSelectionStorage(
@@ -12510,26 +12523,45 @@ const make = Effect.gen(function* () {
                   ({ event }) => event.type === "run.created" && event.threadId === childThreadId,
                 )?.event;
                 if (childThreadId === null) {
-                  yield* provideSimSelectionStorage(
-                    removePendingPreinjectedLessonSeed(plannedChildThreadId, initialChildRunId),
-                  );
+                  if (plannedLessonSeedHandle !== undefined) {
+                    yield* provideSimSelectionStorage(
+                      consumePersistedPendingPreinjectedLessonSeed(
+                        plannedChildThreadId,
+                        initialChildRunId,
+                        plannedLessonSeedHandle,
+                      ),
+                    );
+                  } else if (!accepted && preinjectedLessons !== undefined) {
+                    consumePendingPreinjectedLessonSeed(
+                      plannedChildThreadId,
+                      initialChildRunId,
+                      preinjectedLessons,
+                    );
+                  } else {
+                    yield* provideSimSelectionStorage(
+                      removePendingPreinjectedLessonSeed(plannedChildThreadId, initialChildRunId),
+                    );
+                  }
                 } else if (
                   childRunEvent?.type === "run.created" &&
                   (childThreadId !== plannedChildThreadId ||
                     childRunEvent.payload.id !== initialChildRunId)
                 ) {
+                  const shouldPropagateLessons =
+                    !accepted &&
+                    lessons !== undefined &&
+                    localLaunch.childMessage.includes(lessons.block);
+                  const expectedFromSeed = shouldPropagateLessons
+                    ? (plannedLessonSeedHandle ?? lessons)
+                    : undefined;
                   yield* provideSimSelectionStorage(
                     rekeyPendingPreinjectedLessonSeed({
                       fromThreadId: plannedChildThreadId,
                       fromRunId: initialChildRunId,
                       toThreadId: childThreadId,
                       toRunId: childRunEvent.payload.id,
-                      lessons:
-                        !accepted &&
-                        lessons !== undefined &&
-                        localLaunch.childMessage.includes(lessons.block)
-                          ? lessons
-                          : undefined,
+                      lessons: expectedFromSeed,
+                      expectedFrom: expectedFromSeed,
                     }),
                   );
                 }

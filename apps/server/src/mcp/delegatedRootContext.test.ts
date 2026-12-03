@@ -25,8 +25,10 @@ import {
   ORCHESTRATOR_PREINJECTED_TOOL_NAMES,
   peekPendingPreinjectedLessonSeed,
   persistPendingPreinjectedLessonSeed,
+  persistPendingPreinjectedLessonSeedHandle,
   readPendingPreinjectedLessonSeed,
   rekeyPendingPreinjectedLessonSeed,
+  rememberPendingPreinjectedLessonSeed,
   resolveWorkspaceTargetRoot,
   selectWorkspaceRoot,
   takePendingPreinjectedLessonSeed,
@@ -2263,6 +2265,189 @@ describe("delegatedRootContext", () => {
           expect(
             yield* readPendingPreinjectedLessonSeed(threadId, runId).pipe(Effect.provide(baseEnv)),
           ).toBeUndefined();
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "rekey with an explicit prior seed never deletes a newer planned seed overwritten before rekey",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-rekey-overwrite-seed-" }),
+            ),
+          );
+          const baseEnv = Layer.mergeAll(NodeServices.layer, configLayer);
+          const seedA = {
+            canonicalRoot: "/repo/rekey-overwrite-test",
+            signature: "seed-a",
+            role: "coder" as const,
+            lessonCount: 1,
+            truncated: false,
+            block: [
+              "### Lessons (.agents/lessons.md, showing 1 top-ranked of 1 total)",
+              "- [aaaaaaaa] Initial lesson seed A.",
+            ].join("\n"),
+          };
+          const seedB = {
+            canonicalRoot: "/repo/rekey-overwrite-test",
+            signature: "seed-b",
+            role: "coder" as const,
+            lessonCount: 1,
+            truncated: false,
+            block: [
+              "### Lessons (.agents/lessons.md, showing 1 top-ranked of 1 total)",
+              "- [bbbbbbbb] Replacement lesson seed B.",
+            ].join("\n"),
+          };
+
+          // Sub-case A: persist A -> overwrite with B -> rekey with explicit A.
+          const plannedThreadId = "thread-rekey-overwrite-planned";
+          const plannedRunId = "run-rekey-overwrite-planned";
+          const committedThreadId = "thread-rekey-overwrite-committed";
+          const committedRunId = "run-rekey-overwrite-committed";
+
+          expect(
+            yield* persistPendingPreinjectedLessonSeed(plannedThreadId, plannedRunId, seedA).pipe(
+              Effect.provide(baseEnv),
+            ),
+          ).toBe(true);
+          expect(
+            yield* persistPendingPreinjectedLessonSeed(plannedThreadId, plannedRunId, seedB).pipe(
+              Effect.provide(baseEnv),
+            ),
+          ).toBe(true);
+
+          expect(
+            yield* rekeyPendingPreinjectedLessonSeed({
+              fromThreadId: plannedThreadId,
+              fromRunId: plannedRunId,
+              toThreadId: committedThreadId,
+              toRunId: committedRunId,
+              lessons: seedA,
+            }).pipe(Effect.provide(baseEnv)),
+          ).toBe(true);
+
+          takePendingPreinjectedLessonSeed(plannedThreadId, plannedRunId);
+          takePendingPreinjectedLessonSeed(committedThreadId, committedRunId);
+          expect(
+            yield* readPendingPreinjectedLessonSeed(plannedThreadId, plannedRunId).pipe(
+              Effect.provide(baseEnv),
+            ),
+          ).toEqual(seedB);
+          expect(
+            yield* readPendingPreinjectedLessonSeed(committedThreadId, committedRunId).pipe(
+              Effect.provide(baseEnv),
+            ),
+          ).toEqual(seedA);
+
+          // Sub-case B: handle-bound identical-content overwrite preserves newer disk generation.
+          const plannedThread2 = "thread-rekey-handle-planned";
+          const plannedRun2 = "run-rekey-handle-planned";
+          const committedThread2 = "thread-rekey-handle-committed";
+          const committedRun2 = "run-rekey-handle-committed";
+          const handleA1 = yield* persistPendingPreinjectedLessonSeedHandle(
+            plannedThread2,
+            plannedRun2,
+            seedA,
+          ).pipe(Effect.provide(baseEnv));
+          expect(handleA1).toBeDefined();
+          expect(
+            yield* persistPendingPreinjectedLessonSeed(plannedThread2, plannedRun2, seedA).pipe(
+              Effect.provide(baseEnv),
+            ),
+          ).toBe(true);
+
+          expect(
+            yield* rekeyPendingPreinjectedLessonSeed({
+              fromThreadId: plannedThread2,
+              fromRunId: plannedRun2,
+              toThreadId: committedThread2,
+              toRunId: committedRun2,
+              lessons: handleA1,
+              expectedFrom: handleA1,
+            }).pipe(Effect.provide(baseEnv)),
+          ).toBe(true);
+
+          takePendingPreinjectedLessonSeed(plannedThread2, plannedRun2);
+          takePendingPreinjectedLessonSeed(committedThread2, committedRun2);
+          expect(
+            yield* readPendingPreinjectedLessonSeed(plannedThread2, plannedRun2).pipe(
+              Effect.provide(baseEnv),
+            ),
+          ).toEqual(seedA);
+          expect(
+            yield* readPendingPreinjectedLessonSeed(committedThread2, committedRun2).pipe(
+              Effect.provide(baseEnv),
+            ),
+          ).toEqual(seedA);
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "does not let a memory-only consumer delete a later durable persist of the same object reference",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-fallback-repersist-" }),
+            ),
+          );
+          const baseEnv = Layer.mergeAll(NodeServices.layer, configLayer);
+          const threadId = "thread-fallback-repersist";
+          const runId = "run-fallback-repersist";
+          const seedA = {
+            canonicalRoot: "/repo/fallback-repersist-test",
+            signature: "seed-a",
+            role: "coder" as const,
+            lessonCount: 1,
+            truncated: false,
+            block: [
+              "### Lessons (.agents/lessons.md, showing 1 top-ranked of 1 total)",
+              "- [aaaaaaaa] Memory-only lesson seed A.",
+            ].join("\n"),
+          };
+          const seedB = {
+            canonicalRoot: "/repo/fallback-repersist-test",
+            signature: "seed-b",
+            role: "coder" as const,
+            lessonCount: 1,
+            truncated: false,
+            block: [
+              "### Lessons (.agents/lessons.md, showing 1 top-ranked of 1 total)",
+              "- [bbbbbbbb] Intermediate lesson seed B.",
+            ].join("\n"),
+          };
+
+          rememberPendingPreinjectedLessonSeed(threadId, runId, seedA);
+          const staleConsumerRef = peekPendingPreinjectedLessonSeed(threadId, runId);
+          expect(staleConsumerRef).toBe(seedA);
+
+          rememberPendingPreinjectedLessonSeed(threadId, runId, seedB);
+          expect(
+            yield* persistPendingPreinjectedLessonSeed(threadId, runId, seedA).pipe(
+              Effect.provide(baseEnv),
+            ),
+          ).toBe(true);
+
+          yield* consumePersistedPendingPreinjectedLessonSeed(
+            threadId,
+            runId,
+            staleConsumerRef!,
+          ).pipe(Effect.provide(baseEnv));
+
+          const activeMemorySeed = peekPendingPreinjectedLessonSeed(threadId, runId);
+          expect(activeMemorySeed).toEqual(seedA);
+          expect(activeMemorySeed).not.toBe(staleConsumerRef);
+
+          takePendingPreinjectedLessonSeed(threadId, runId);
+          expect(
+            yield* readPendingPreinjectedLessonSeed(threadId, runId).pipe(Effect.provide(baseEnv)),
+          ).toEqual(seedA);
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );
