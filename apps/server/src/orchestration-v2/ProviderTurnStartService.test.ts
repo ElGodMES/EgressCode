@@ -2121,6 +2121,175 @@ effectIt.effect("injects only the fork team state for an isolated worktree deleg
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+effectIt.effect(
+  "preserves workspace instructions when checklist read fails once on an isolated worktree delegate",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fileSystem.makeTempDirectoryScoped();
+      const worktreePath = yield* fileSystem.makeTempDirectoryScoped();
+      yield* fileSystem.writeFileString(
+        path.join(worktreePath, "AGENTS.md"),
+        "# Worktree\nFollow worktree instructions.\n",
+      );
+      const stateDir = yield* fileSystem.makeTempDirectoryScoped();
+      const parent = ThreadId.make("isolated-checklist-fail-parent");
+      const scope = yield* teamScratchpadScope(parent).pipe(
+        Effect.provideService(ServerConfig.ServerConfig, {
+          stateDir,
+        } as ServerConfig.ServerConfig["Service"]),
+      );
+      yield* mutateTeamChecklist(scope, {
+        action: "add_item",
+        text: "Checklist item behind failing read",
+        status: "in_progress",
+      });
+
+      let checklistReadFailures = 0;
+      const failChecklistOnceFs: FileSystem.FileSystem = {
+        ...fileSystem,
+        readFileString: (filePath, encoding) => {
+          if (checklistReadFailures === 0 && path.basename(filePath) === "checklist.md") {
+            checklistReadFailures += 1;
+            return Effect.fail(
+              PlatformError.systemError({
+                _tag: "PermissionDenied",
+                module: "FileSystem",
+                method: "readFileString",
+                pathOrDescriptor: filePath,
+                description: "Simulated checklist read failure",
+              }),
+            );
+          }
+          return fileSystem.readFileString(filePath, encoding);
+        },
+      };
+
+      const harness = makeLocalCommandHarness({
+        text: taskPrompt({
+          role: "implementation",
+          isolation: "worktree",
+          task: "Implement fix in isolated worktree.",
+        }),
+        teamAncestors: [
+          {
+            id: parent,
+            lineage: { parentThreadId: null, rootThreadId: parent, relationshipToParent: null },
+          },
+        ],
+        fileSystem: failChecklistOnceFs,
+        path,
+        workspaceRoot,
+        worktreePath,
+        stateDir,
+      });
+      const initial = harness.projection();
+      harness.setProjection({
+        ...initial,
+        thread: {
+          ...initial.thread,
+          lineage: {
+            parentThreadId: parent,
+            rootThreadId: parent,
+            relationshipToParent: "subagent",
+          },
+        },
+      });
+
+      yield* harness.start;
+      const prompt = harness.startTurn.mock.lastCall?.[0]?.message.text;
+      expect(checklistReadFailures).toBe(1);
+      expect(prompt).toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
+      expect(prompt).toContain('<preinjected_workspace_context root="');
+      expect(prompt).toContain("Follow worktree instructions.");
+      expect(prompt).not.toContain("<preinjected_team_state");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "records isolated worktree context injection bytes once for parent team and child agent",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const telemetryMonitor = yield* ExecutionTelemetryMonitor.makeExecutionTelemetryMonitor();
+      const workspaceRoot = yield* fileSystem.makeTempDirectoryScoped();
+      const worktreePath = yield* fileSystem.makeTempDirectoryScoped();
+      yield* fileSystem.writeFileString(
+        path.join(worktreePath, "AGENTS.md"),
+        "# Worktree\nCount injection bytes once.\n",
+      );
+      const stateDir = yield* fileSystem.makeTempDirectoryScoped();
+      const parent = ThreadId.make("isolated-telemetry-parent");
+      const scope = yield* teamScratchpadScope(parent).pipe(
+        Effect.provideService(ServerConfig.ServerConfig, {
+          stateDir,
+        } as ServerConfig.ServerConfig["Service"]),
+      );
+      yield* mutateTeamChecklist(scope, {
+        action: "add_item",
+        text: "Track telemetry once",
+        status: "in_progress",
+      });
+      yield* mutateTeamScratchpad(scope, {
+        action: "append",
+        note: "Shared team context note",
+      });
+
+      const harness = makeLocalCommandHarness({
+        text: taskPrompt({
+          role: "implementation",
+          isolation: "worktree",
+          task: "Implement feature with single telemetry charge.",
+        }),
+        teamAncestors: [
+          {
+            id: parent,
+            lineage: { parentThreadId: null, rootThreadId: parent, relationshipToParent: null },
+          },
+        ],
+        telemetryMonitor,
+        fileSystem,
+        path,
+        workspaceRoot,
+        worktreePath,
+        stateDir,
+      });
+      const initial = harness.projection();
+      harness.setProjection({
+        ...initial,
+        thread: {
+          ...initial.thread,
+          lineage: {
+            parentThreadId: parent,
+            rootThreadId: parent,
+            relationshipToParent: "subagent",
+          },
+        },
+      });
+
+      yield* harness.start;
+      const prompt = harness.startTurn.mock.lastCall?.[0]?.message.text ?? "";
+      const startIndex = prompt.indexOf(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
+      const closeTag = "</preinjected_team_state>";
+      const closeIndex = prompt.indexOf(closeTag, startIndex);
+      expect(startIndex).toBeGreaterThanOrEqual(0);
+      expect(closeIndex).toBeGreaterThan(startIndex);
+      const injectedContext = prompt.slice(startIndex, closeIndex + closeTag.length);
+      const expectedBytes = Buffer.byteLength(injectedContext, "utf8");
+      expect(expectedBytes).toBeGreaterThan(0);
+
+      const parentSnapshot = yield* telemetryMonitor.getSnapshot(String(parent));
+      const agentSnapshot = yield* telemetryMonitor.getAgentSnapshot(
+        String(parent),
+        String(initial.thread.id),
+      );
+      expect(parentSnapshot.contextInjectionBytes).toBe(expectedBytes);
+      expect(agentSnapshot.contextInjectionBytes).toBe(expectedBytes);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 effectIt.effect("honors a bound run workspacePreparation root for the top-level team context", () =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;

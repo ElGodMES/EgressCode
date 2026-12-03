@@ -1146,6 +1146,7 @@ export const layer: Layer.Layer<
             task: providerMessage.text,
             role: "orchestrator",
             teamScope,
+            skipTelemetry: true,
           });
           teamContext = selection.text;
           preinjectedLessons = selection.preinjectedLessons;
@@ -1470,6 +1471,7 @@ export const layer: Layer.Layer<
             task,
             role: "orchestrator",
             teamScope,
+            skipTelemetry: true,
           });
           if (teamContext !== undefined) {
             const postLoadTelemetry = yield* input.telemetryMonitor.recordContextInjection({
@@ -2508,7 +2510,9 @@ export const layer: Layer.Layer<
           projectionStore.getThreadShell,
         ).pipe(Effect.orElseSucceed(() => null));
         const teamScope =
-          teamThreadId !== null ? yield* teamScratchpadScope(teamThreadId) : undefined;
+          teamThreadId !== null
+            ? yield* teamScratchpadScope(teamThreadId).pipe(Effect.catchCause(() => Effect.undefined))
+            : undefined;
         const delegatedTaskId = effectiveDelegatedTaskId(run, projection.thread);
         const taskContext =
           teamScope !== undefined && delegatedTaskId !== undefined
@@ -2518,7 +2522,7 @@ export const layer: Layer.Layer<
             : undefined;
         const selection = yield* loadSimContext({
           root: primaryRoot,
-          ...(teamScope === undefined ? {} : { teamScope }),
+          ...(teamScope === undefined ? {} : { teamScope, skipTelemetry: true }),
           omitEmptyTeamState: true,
           activeChecklistItemId: taskContext?.checklistItemId,
           delegatedRole: taskContext?.ownerRole ?? inferredDelegatedRole,

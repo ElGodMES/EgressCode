@@ -2059,6 +2059,7 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
     readonly contextWindowTokens?: number | null | undefined;
     readonly taskFiles?: ReadonlyArray<string> | undefined;
     readonly omitEmptyTeamState?: boolean | undefined;
+    readonly skipTelemetry?: boolean | undefined;
   },
 ) {
   const selection =
@@ -2069,7 +2070,9 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
   if (input.teamScope === undefined) return selection;
 
   const teamScope = input.teamScope;
-  const adaptiveDecision = input.adaptiveDecision ?? (yield* readTeamAdaptiveDecision(teamScope));
+  const adaptiveDecision =
+    input.adaptiveDecision ??
+    (yield* readTeamAdaptiveDecision(teamScope).pipe(Effect.catchCause(() => Effect.undefined)));
   const independentReviewer = isIndependentReviewerRole(
     input.delegatedRole ?? input.role,
     input.task,
@@ -2096,9 +2099,17 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
     input.root !== undefined ? normalizeProjectPathForDispatch(input.root) : undefined;
   const taskFiles = extractTaskFilePaths(input.task, input.taskFiles);
   const scratchpadQueryBudget = Math.max(1_024, adaptiveBudgetBytes);
+  let teamStateReadFailed = false;
   const [checklist, scratchpad, receipts] = yield* Effect.all(
     [
-      readTeamChecklist(teamScope),
+      readTeamChecklist(teamScope).pipe(
+        Effect.catchCause(() => {
+          teamStateReadFailed = true;
+          return Effect.succeed({
+            items: [] as ReadonlyArray<OrchestrationV2ThreadScratchpadItem>,
+          });
+        }),
+      ),
       independentReviewer
         ? Effect.succeed({ exists: false, notes: "" })
         : queryScratchpadRelevant(teamScope, {
@@ -2109,7 +2120,12 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
             maxBytes: scratchpadQueryBudget,
             includeStale: false,
             excludeHypotheses: false,
-          }),
+          }).pipe(
+            Effect.catchCause(() => {
+              teamStateReadFailed = true;
+              return Effect.succeed({ exists: false, notes: "" });
+            }),
+          ),
       independentReviewer
         ? listTeamCompletionReceipts(teamScope).pipe(Effect.catchCause(() => Effect.succeed([])))
         : Effect.succeed([] as ReadonlyArray<CompletionReceiptSummary>),
@@ -2180,7 +2196,7 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
     scratchpadNotes.trim().length === 0 ? "" : `Scratchpad:\n${scratchpadNotes}`,
     receiptsSection,
   ].filter(Boolean);
-  if (sections.length === 0 && input.omitEmptyTeamState === true) {
+  if (sections.length === 0 && (input.omitEmptyTeamState === true || teamStateReadFailed)) {
     return selection;
   }
   const state =
@@ -2198,16 +2214,18 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
     .filter(Boolean)
     .join("\n\n");
 
-  const monitorOption = yield* Effect.serviceOption(
-    ExecutionTelemetryMonitor.ExecutionTelemetryMonitor,
-  );
-  if (Option.isSome(monitorOption)) {
-    yield* monitorOption.value
-      .recordContextInjection({
-        scopeKey: teamScope.teamThreadId,
-        bytes: utf8ByteLength(rendered),
-      })
-      .pipe(Effect.ignoreCause);
+  if (input.skipTelemetry !== true) {
+    const monitorOption = yield* Effect.serviceOption(
+      ExecutionTelemetryMonitor.ExecutionTelemetryMonitor,
+    );
+    if (Option.isSome(monitorOption)) {
+      yield* monitorOption.value
+        .recordContextInjection({
+          scopeKey: teamScope.teamThreadId,
+          bytes: utf8ByteLength(rendered),
+        })
+        .pipe(Effect.ignoreCause);
+    }
   }
 
   const offset = PREINJECTED_ROOT_CONTEXT_GUIDANCE.length + 2;
