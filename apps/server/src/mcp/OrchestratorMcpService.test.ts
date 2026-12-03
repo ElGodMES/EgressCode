@@ -2032,6 +2032,8 @@ describe("OrchestratorMcpService provider resolution", () => {
             ? "interrupted"
             : undefined;
       const terminal = wake.endsWith("completion") || terminalRace !== undefined;
+      let terminalBodyReads = 0;
+      let wakeUpgrades = 0;
       let ready = false;
       const task = () => ({
         id: taskId,
@@ -2044,6 +2046,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         childThreadId,
         model: "gpt-5.4",
         status: ready && terminal ? (terminalRace ?? "completed") : "running",
+        completionWake: "settled_only",
         result:
           ready && (wake === "parent completion" || terminalRace !== undefined) ? "done" : null,
       });
@@ -2088,8 +2091,19 @@ describe("OrchestratorMcpService provider resolution", () => {
           hasReceipt: () => Effect.succeed(false),
           assertProviderInstanceEnabled: () => Effect.void,
           isProviderInstanceEnabledForProject: () => Effect.succeed(true),
-          getThreadRecords: (threadId) =>
-            Effect.sync(() => (threadId === parentThreadId ? parentProjection([task()]) : child())),
+          getThreadShell: (threadId) => Effect.succeed(liveThreadShell(threadId)),
+          getThreadRecords: (threadId, _fields, filter) =>
+            Effect.sync(() => {
+              if (threadId === parentThreadId) return parentProjection([task()]);
+              if (
+                ready &&
+                (filter?.messageRunIds?.includes(childRunId) ||
+                  filter?.turnItemRunIds?.includes(childRunId))
+              ) {
+                terminalBodyReads++;
+              }
+              return child();
+            }),
           getThreadEventSequence: () => Effect.succeed(0),
           delegatedTaskResultPending: () => Effect.succeed(false),
           streamStoredEventsFrom: (input) =>
@@ -2104,11 +2118,14 @@ describe("OrchestratorMcpService provider resolution", () => {
                   ),
                 )
               : Stream.never,
-          dispatch: () =>
-            Effect.succeed({
-              sequence: 1,
-              storedEvents: [{ event: { type: "subagent.updated", payload: task() } }],
-            } as never),
+          dispatch: (command) =>
+            Effect.sync(() => {
+              if (command.type === "delegated_task.wake-policy") wakeUpgrades++;
+              return {
+                sequence: 1,
+                storedEvents: [{ event: { type: "subagent.updated", payload: task() } }],
+              } as never;
+            }),
         }),
         ServerSettings.layerTest(),
         providerRegistryLayer([
@@ -2126,17 +2143,27 @@ describe("OrchestratorMcpService provider resolution", () => {
       );
       yield* Effect.gen(function* () {
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-        const waiting = yield* service
-          .delegateTask(scope, { task: "Review the change.", mode: "wait" })
-          .pipe(Effect.forkChild);
+        const toolkit = yield* OrchestratorToolkit;
+        const waiting = yield* toolkit
+          .handle("delegate_task", { task: "Review the change.", mode: "wait" })
+          .pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            Effect.map((parts) => decodeTaskStatusResult(parts.at(-1)!.result)),
+            Effect.forkChild,
+          );
         yield* Deferred.await(subscribed);
         if (terminalRace !== undefined) {
           // Persist the outcome as the timed-out subscription closes, without publishing a wake.
           yield* TestClock.adjust(Duration.millis(ORCHESTRATOR_MCP_DEFAULT_WAIT_TIMEOUT_MS));
           const result = yield* Fiber.join(waiting);
           assert.equal(result.status, terminalRace);
+          assert.equal(result.workState, "result_available");
           assert.isFalse(result.waitTimedOut);
           assert.equal(result.summary, "done");
+          assert.equal(terminalBodyReads, 1);
+          assert.equal(wakeUpgrades, 0);
           const status = yield* service.taskStatus(scope, taskId);
           assert.equal(status.status, terminalRace);
           assert.isFalse(status.waitTimedOut);
@@ -2200,7 +2227,13 @@ describe("OrchestratorMcpService provider resolution", () => {
             });
           }
         }
-      }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+      }).pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(OrchestratorHandlers.layer).pipe(
+            Layer.provideMerge(layerOrchestratorService.pipe(Layer.provideMerge(dependencies))),
+          ),
+        ),
+      );
     }),
   );
 
@@ -3439,6 +3472,13 @@ describe("OrchestratorMcpService provider resolution", () => {
       driver: ProviderDriverKind.make("codex"),
       expectedCapBytes: undefined,
     },
+    {
+      name: "local terminal replay",
+      scenario: "local terminal replay",
+      instanceId: antigravityInstanceId,
+      driver: ProviderDriverKind.make("antigravity"),
+      expectedCapBytes: ACP_INLINE_CAP_BYTES,
+    },
     ...(
       [
         "local acknowledgement",
@@ -3477,6 +3517,8 @@ describe("OrchestratorMcpService provider resolution", () => {
         const timeout =
           scenario === "linked timeout terminal" || scenario === "linked timeout running";
         const eventWait = scenario === "linked wait" || scenario === "linked intermediate";
+        const terminalReplay =
+          scenario === "local terminal replay" || scenario === "linked terminal replay";
         let linkedRunning = eventWait || timeout;
         const reports =
           scenario === "distinct wait reports"
@@ -3599,7 +3641,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           NodeServices.layer,
           NodeCrypto.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
-            hasReceipt: () => Effect.succeed(false),
+            hasReceipt: () => Effect.succeed(terminalReplay),
             assertProviderInstanceEnabled: () => Effect.void,
             isProviderInstanceEnabledForProject: () => Effect.succeed(true),
             getThreadShell: (threadId) =>
@@ -3647,10 +3689,10 @@ describe("OrchestratorMcpService provider resolution", () => {
                 : Stream.never,
             dispatch: (command) =>
               Effect.sync(() => {
-                if (
-                  command.type === "delegated_task.completion-delivery.acknowledge" &&
-                  command.observedByRunId === parentRunId
-                ) {
+                if (command.type === "delegated_task.completion-delivery.acknowledge") {
+                  assert.equal(command.parentThreadId, parentThreadId);
+                  assert.equal(command.observedByRunId, parentRunId);
+                  assert.equal(completionDelivery.get(command.taskId), "pending");
                   completionDelivery.set(command.taskId, "acknowledged");
                 }
                 return {
@@ -3699,24 +3741,19 @@ describe("OrchestratorMcpService provider resolution", () => {
               Effect.map((parts) => parts.at(-1)!.result),
             );
           const cap = expectedCapBytes ?? 16_384;
-          if (
-            scenario === "local wait" ||
-            eventWait ||
-            timeout ||
-            scenario === "linked terminal replay"
-          ) {
-            const linked = scenario !== "local wait";
+          if (scenario === "local wait" || eventWait || timeout || terminalReplay) {
+            const linked = scenario !== "local wait" && scenario !== "local terminal replay";
             const id = linked ? linkedTaskId : taskId;
             const request = {
               task: "Produce large summary.",
-              mode: scenario === "linked terminal replay" ? ("async" as const) : ("wait" as const),
+              mode: terminalReplay ? ("async" as const) : ("wait" as const),
               clientRequestId: "retry-inline-wait",
               ...(timeout ? { timeoutMs: 100 } : {}),
               target: linked
                 ? { environmentId: EnvironmentId.make("environment:wait-inline-linked") }
                 : { providerInstanceId: codexInstanceId, model: "gpt-5.4" },
             };
-            const wait = () =>
+            const delegate = () =>
               toolkit.handle("delegate_task", request).pipe(
                 Stream.unwrap,
                 Stream.runCollect,
@@ -3724,19 +3761,17 @@ describe("OrchestratorMcpService provider resolution", () => {
                 Effect.map((parts) => parts.at(-1)!.result),
               );
             if (scenario === "linked terminal replay") {
+              linkedModel = "gpt-5.4";
               linkedLabel = 123;
-              const error = yield* decodeTaskStatusFailure(yield* wait());
+              const error = yield* decodeTaskStatusFailure(yield* delegate());
               assert.include(error.message, "Unable to prepare a valid delegated task result");
               assert.equal(completionDelivery.get(id), "pending");
               linkedLabel = "Linked worker";
-              const replayed = decodeTaskStatusResult(yield* wait());
-              assert.equal(replayed.summary, oversizedSummary);
-              assert.equal(completionDelivery.get(id), "acknowledged");
-              return;
+              linkedModel = oversizedSummary;
             }
             statusModelSelection.model = oversizedSummary;
-            const first = yield* wait().pipe(Effect.forkChild);
-            if (linked) {
+            const first = yield* delegate().pipe(Effect.forkChild);
+            if (linked && !terminalReplay) {
               yield* Deferred.await(subscribed);
               if (timeout) {
                 linkedRunning = scenario === "linked timeout running";
@@ -3766,16 +3801,27 @@ describe("OrchestratorMcpService provider resolution", () => {
               assert.equal(completionDelivery.get(id), "pending");
               return;
             }
+            const firstBytes = Buffer.byteLength(JSON.stringify(firstResult), "utf8");
+            assert.equal(
+              completionDelivery.get(id),
+              "pending",
+              `returned ${firstBytes} bytes with a ${cap}-byte budget`,
+            );
             const error = yield* decodeTaskStatusFailure(firstResult);
+            assert.equal(error.code, "orchestration_error");
             assert.include(error.message, "Task metadata exceeds the inline response budget");
-            assert.equal(completionDelivery.get(id), "pending");
+            assert.isAtMost(firstBytes, cap);
             statusModelSelection.model = "gpt-5.4";
             linkedModel = "gpt-5.4";
-            const delivered = decodeTaskStatusResult(yield* wait());
+            const retry = yield* delegate();
+            const delivered = decodeTaskStatusResult(retry);
             assert.equal(delivered.taskId, id);
-            assert.equal(completionDelivery.get(id), "acknowledged");
+            assert.equal(delivered.status, "completed");
+            assert.equal(delivered.model, "gpt-5.4");
             assert.include(delivered.summary ?? "", "S".repeat(64));
-            assert.isAtMost(Buffer.byteLength(JSON.stringify(delivered), "utf8"), cap);
+            assert.isNull(delivered.latestTerminalSummary);
+            assert.equal(Buffer.byteLength(JSON.stringify(retry), "utf8"), cap);
+            assert.equal(completionDelivery.get(id), "acknowledged");
             if (linked) assert.include(delivered.summary ?? "", delivered.link!);
             return;
           }

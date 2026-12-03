@@ -6262,7 +6262,7 @@ const make = Effect.gen(function* () {
   const prepareTaskResult = Effect.fn("OrchestratorMcpService.prepareTaskResult")(function* (
     result: OrchestratorMcpDelegateTaskResult,
     summaryRunId: RunId | null,
-    capBytes?: number,
+    capBytes: number | undefined,
   ) {
     const response =
       capBytes === undefined ? result : capTaskStatusForInline(result, capBytes, summaryRunId);
@@ -6712,8 +6712,14 @@ const make = Effect.gen(function* () {
     taskId: NodeId,
   ) {
     const observation = yield* readTask(scope, taskId);
+    const inlineCapBytes = isTerminalTaskStatus(observation.result.status)
+      ? acpCallerInlineCapBytes({
+          providerInstanceId: scope.thread.providerInstanceId,
+          providers: yield* loadProviders,
+        })
+      : undefined;
     return yield* deliverTask(scope, observation, "task-status-acknowledge", () =>
-      prepareTaskResult(observation.result, observation.summaryRunId),
+      prepareTaskResult(observation.result, observation.summaryRunId, inlineCapBytes),
     );
   });
 
@@ -6736,6 +6742,7 @@ const make = Effect.gen(function* () {
     );
     const terminalResult = (waited: Option.Option<Option.Option<TaskObservation>>) =>
       Option.filter(Option.flatten(waited), ({ result }) => isTerminalTaskStatus(result.status));
+    let terminalAtWakeCheck: TaskObservation | undefined;
     const shouldSkipWakeUpgrade = Effect.gen(function* () {
       const tasks = yield* loadTasks(scope.thread.threadId, [taskId]).pipe(Effect.option);
       const task = Option.getOrUndefined(tasks)?.find((candidate) => candidate.id === taskId);
@@ -6749,7 +6756,11 @@ const make = Effect.gen(function* () {
         return true;
       }
       const settled = yield* readTask(scope, taskId).pipe(Effect.option);
-      return Option.isSome(settled) && settled.value.result.workState === "result_available";
+      if (Option.isNone(settled) || settled.value.result.workState !== "result_available") {
+        return false;
+      }
+      if (isTerminalTaskStatus(settled.value.result.status)) terminalAtWakeCheck = settled.value;
+      return true;
     });
     const upgradeWake = Effect.gen(function* () {
       if (yield* shouldSkipWakeUpgrade) return;
@@ -6802,8 +6813,10 @@ const make = Effect.gen(function* () {
           : upgradeWake,
       ),
     );
-    const delivered = terminalResult(waited);
-    const observation = Option.isSome(delivered) ? delivered.value : yield* readTask(scope, taskId);
+    const observation =
+      Option.getOrUndefined(terminalResult(waited)) ??
+      terminalAtWakeCheck ??
+      (yield* readTask(scope, taskId));
     const current = observation.result;
     const result =
       Option.isNone(waited) && (current.status === "queued" || current.status === "running")
