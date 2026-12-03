@@ -2527,7 +2527,7 @@ it.effect("admits delegated worktree roots along the team lineage only", () =>
   ).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("lists only core workspace tools before discovery in coder sessions", () =>
+it.effect("lists core workspace tools and defers map and recent for delegated coder sessions", () =>
   Effect.sync(() => {
     const exposure = McpToolExposure.make(
       () => [],
@@ -3211,16 +3211,16 @@ it.effect("ec_ws_replace returns bounded excerpts instead of the whole file", ()
   ).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("ec_ws_replace accepts 8,000-char old and 16,000-char new edits", () =>
+it.effect("ec_ws_replace accepts at-limit 64,000-char old and 128,000-char new edits", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-replace-limit-" });
       const target = path.join(workspaceRoot, "limits.txt");
-      const maxOld = "A".repeat(8_000);
-      const maxNew = "B".repeat(16_000);
-      const deleteOld = "C".repeat(8_000);
+      const maxOld = "A".repeat(64_000);
+      const maxNew = "B".repeat(128_000);
+      const deleteOld = "C".repeat(64_000);
       yield* fs.writeFileString(target, `${maxOld}\n${deleteOld}\n`);
 
       yield* Effect.gen(function* () {
@@ -3259,7 +3259,7 @@ it.effect("ec_ws_replace and WorkspaceFileSystem.replaceText reject over-limit e
         prefix: "ec-ws-replace-overlimit-",
       });
       const target = path.join(workspaceRoot, "limits.txt");
-      const original = `${"A".repeat(8_000)}\n`;
+      const original = `${"A".repeat(64_000)}\n`;
       yield* fs.writeFileString(target, original);
 
       yield* Effect.gen(function* () {
@@ -4067,7 +4067,9 @@ it.effect(
     ).pipe(Effect.provide(NodeServices.layer)),
 );
 
-const windowsIntegration = it.live.runIf(HostProcess.Platform.defaultValue() === "win32");
+const windowsIntegration = it.live.runIf(
+  HostProcess.Platform.defaultValue() === "win32" && testPublisherBinary !== undefined,
+);
 const requireLocalPublisher = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   if (!testPublisherBinary || !NodePath.isAbsolute(testPublisherBinary)) {
@@ -5331,7 +5333,7 @@ it.live(
         ];
         const windowsPatch = [...windowsFileLines, ...windowsOtherLines].join("\n");
         const largeReceiptId = "rcpt_large";
-        const longReceiptLine = ('"\\' + "🌱").repeat(3_000);
+        const longReceiptLine = '"\\🌱'.repeat(3_000);
         const lastFile = path.join(workspaceRoot, "z-last.txt");
         const largeDelta = yield* Effect.gen(function* () {
           const { execute } = yield* GitVcsDriver.GitVcsDriver;
@@ -7172,7 +7174,6 @@ it.effect(
         }
 
         yield* Effect.gen(function* () {
-          // A read without an explicit range uses the 200-line default.
           const def = expectText(yield* call("ec_ws_read", { path: "f1.txt" }));
           const defLines = def.split("\n");
           expect(defLines[0]).toMatch(
@@ -7506,7 +7507,7 @@ it.effect("workspace read caps the serialized response and preserves continuatio
       const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-wire-cap-" });
       yield* fs.writeFileString(
         path.join(workspaceRoot, "wide.txt"),
-        Array.from({ length: 100 }, () => ('"\\' + "\u{1f642}").repeat(40)).join("\n"),
+        Array.from({ length: 100 }, () => '"\\\u{1f642}'.repeat(40)).join("\n"),
       );
       yield* fs.copyFile(
         path.join(workspaceRoot, "wide.txt"),

@@ -4699,11 +4699,13 @@ it.effect(
     ).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it("ec_verify_diff tool parametersSchema accepts 2,000-char verifyCmd and rejects 2,001-char verifyCmd", () => {
+it("enforces the direct verification command boundary in ec_verify_diff MCP parameters", () => {
   const decode = Schema.decodeUnknownSync(ReviewToolkit.tools.ec_verify_diff.parametersSchema);
-  const atLimit = "v".repeat(2_000);
+  const atLimit = "v".repeat(5_999) + "!";
+  expect(() => decode({ verifyCmd: atLimit + "!" })).toThrow();
+  expect(() => decode({ verifyCmd: "   " })).toThrow();
+  expect(decode({})).not.toHaveProperty("verifyCmd");
   expect(decode({ verifyCmd: atLimit }).verifyCmd).toBe(atLimit);
-  expect(() => decode({ verifyCmd: "v".repeat(2_001) })).toThrow();
 });
 
 it.effect(

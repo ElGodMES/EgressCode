@@ -227,13 +227,17 @@ export const CandidateEvidencePage = Schema.Struct({
 });
 export type CandidateEvidencePage = typeof CandidateEvidencePage.Type;
 
+export const ReviewVerifyDiffCommand = Schema.optionalKey(
+  TrimmedNonEmptyString.check(Schema.isMaxLength(6_000)),
+);
+
 export const ReviewVerifyDiffInput = Schema.Struct({
   runId: TrimmedNonEmptyString,
   cwd: TrimmedNonEmptyString,
   baseRef: Schema.optionalKey(TrimmedNonEmptyString),
   paths: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString).check(Schema.isMaxLength(200))),
   scopedOnly: Schema.optionalKey(Schema.Boolean),
-  verifyCmd: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(2_000))),
+  verifyCmd: ReviewVerifyDiffCommand,
   threadId: Schema.optionalKey(ThreadId),
   checklistItemId: Schema.optionalKey(TrimmedNonEmptyString),
   candidate: Schema.optionalKey(CandidateSelector),

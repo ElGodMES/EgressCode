@@ -2,7 +2,6 @@ import {
   FullGitCommitOid,
   OrchestratorMcpFailure,
   type ReviewVerificationError,
-  type ReviewVerifyDiffResult,
   type ThreadId,
   TrimmedNonEmptyString,
 } from "@egresscode/contracts";
@@ -16,6 +15,7 @@ import * as ServerConfig from "../../../config.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { candidatePolicyHash } from "../../../review/candidateReceiptStore.ts";
 import * as ReviewVerificationService from "../../../review/ReviewVerificationService.ts";
+import { fitVerifyDiffResult, jsonUtf8Bytes } from "../../../review/verificationOutput.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import { resolveThreadSimRun } from "../../../simMemory/simRunOutcomeHelpers.ts";
 import {
@@ -25,11 +25,7 @@ import {
   resolveTeamThreadId,
   teamScratchpadScope,
 } from "../../../teamScratchpadStore.ts";
-import {
-  ACP_REGISTRY_INLINE_CAP_BYTES,
-  acpCallerInlineCapBytes,
-  callerInlineCapBytes,
-} from "../../acpCallers.ts";
+import { ACP_REGISTRY_INLINE_CAP_BYTES, callerInlineCapBytes } from "../../acpCallers.ts";
 import { isIndependentReviewerRole } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -240,70 +236,24 @@ const resolveCandidateBinding = Effect.fn("ReviewHandlers.resolveCandidateBindin
   } satisfies ReviewVerificationService.CandidateBinding;
 });
 
-const resolveCallerProvider = Effect.fn("ReviewHandlers.resolveCallerInlineCapBytes")(function* () {
-  const invocation = yield* McpInvocationContext.McpInvocationContext;
-  const providerInstanceId = invocation.thread?.providerInstanceId;
-  if (providerInstanceId === undefined) return { providerInstanceId };
-  const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
-  const providers = Option.isSome(registry) ? yield* registry.value.getProviders : undefined;
-  const settingsService = yield* ServerSettings.ServerSettingsService;
-  const settings = yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => undefined));
-  return { providerInstanceId, providers, providerInstances: settings?.providerInstances };
-});
-
-const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value), "utf8");
-
-const fitVerifyDiffResult = Effect.fn("ReviewHandlers.fitVerifyDiffResult")(function* (
-  result: ReviewVerifyDiffResult,
-  capBytes: number,
-) {
-  if (jsonBytes(result) <= capBytes) return result;
-
-  const checks = result.checks.map(({ logTail: _, ...summary }) => summary);
-  const diagnostics: Array<ReviewVerifyDiffResult["diagnostics"][number]> = [];
-  const minimum = { ...result, checks, diagnostics, truncated: true };
-  let remaining = capBytes - jsonBytes(minimum);
-  if (remaining < 0) {
-    return yield* new OrchestratorMcpFailure({
-      code: "orchestration_error",
-      message: "Required verification metadata exceeds the inline response limit.",
+// Both verification tools cap the UTF-8 JSON result at 7,680 bytes for ACP Registry,
+// 10,240 for Antigravity, and 16,384 for other or unknown callers.
+const resolveCallerInlineCapBytes = Effect.fn("ReviewHandlers.resolveCallerInlineCapBytes")(
+  function* () {
+    const invocation = yield* McpInvocationContext.McpInvocationContext;
+    const providerInstanceId = invocation.thread?.providerInstanceId;
+    if (providerInstanceId === undefined) return callerInlineCapBytes({ providerInstanceId });
+    const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+    const providers = Option.isSome(registry) ? yield* registry.value.getProviders : undefined;
+    const settingsService = yield* ServerSettings.ServerSettingsService;
+    const settings = yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => undefined));
+    return callerInlineCapBytes({
+      providerInstanceId,
+      providers,
+      providerInstances: settings?.providerInstances,
     });
-  }
-
-  const summaryBytes = jsonBytes(checks);
-  const logBytes = jsonBytes(result.checks) - summaryBytes;
-  // Reserve up to half the optional space for logs. Each additional diagnostic needs a JSON comma.
-  const reservedForLogs = Math.min(logBytes, Math.floor(remaining / 2));
-  for (const diagnostic of result.diagnostics) {
-    const bytes = jsonBytes(diagnostic) + Number(diagnostics.length > 0);
-    if (bytes <= remaining - reservedForLogs) {
-      diagnostics.push(diagnostic);
-      remaining -= bytes;
-    }
-  }
-  if (logBytes <= remaining) return { ...minimum, checks: result.checks };
-
-  // Fit a suffix of each log on code-point boundaries, measuring its escaped form on the wire.
-  const tails = result.checks.map((check) => Array.from(check.logTail ?? ""));
-  let best: ReviewVerifyDiffResult["checks"] = checks;
-  let low = 1;
-  let high = capBytes;
-  while (low <= high) {
-    const length = Math.floor((low + high) / 2);
-    const candidate = result.checks.map((check, index) =>
-      check.logTail === undefined
-        ? check
-        : { ...check, logTail: tails[index]!.slice(-length).join("") },
-    );
-    if (jsonBytes(candidate) <= summaryBytes + remaining) {
-      best = candidate;
-      low = length + 1;
-    } else {
-      high = length - 1;
-    }
-  }
-  return { ...minimum, checks: best };
-});
+  },
+);
 
 const handlers = {
   ec_verify_diff: McpToolAccess.actsAsCaller((input) =>
@@ -369,9 +319,6 @@ const handlers = {
           message: "Custom verifyCmd override must match the linked checklist item's verifyCmd.",
         });
       }
-      const effectiveVerifyCmd =
-        input.verifyCmd ??
-        (pinnedVerifyCmd !== undefined ? TrimmedNonEmptyString.make(pinnedVerifyCmd) : undefined);
       const random = yield* SecureRandom.SecureRandom;
       const runId = TrimmedNonEmptyString.make(yield* random.uuidV4());
       const reviewVerification = yield* ReviewVerificationService.ReviewVerificationService;
@@ -384,12 +331,15 @@ const handlers = {
             ...(input.baseRef !== undefined ? { baseRef: input.baseRef } : {}),
             ...(input.paths !== undefined ? { paths: input.paths } : {}),
             ...(input.scopedOnly !== undefined ? { scopedOnly: input.scopedOnly } : {}),
-            ...(effectiveVerifyCmd !== undefined ? { verifyCmd: effectiveVerifyCmd } : {}),
+            ...(input.verifyCmd !== undefined ? { verifyCmd: input.verifyCmd } : {}),
             ...(input.checklistItemId !== undefined
               ? { checklistItemId: input.checklistItemId }
               : {}),
           },
-          protocol.options,
+          {
+            ...protocol.options,
+            ...(pinnedVerifyCmd !== undefined ? { checklistVerifyCmd: pinnedVerifyCmd } : {}),
+          },
         )
         .pipe(
           Effect.mapError(
@@ -402,16 +352,20 @@ const handlers = {
         );
     }).pipe(
       Effect.flatMap((result) =>
-        resolveCallerProvider().pipe(
-          Effect.flatMap((provider) => fitVerifyDiffResult(result, callerInlineCapBytes(provider))),
-        ),
+        Effect.gen(function* () {
+          const fitted = fitVerifyDiffResult(result, yield* resolveCallerInlineCapBytes());
+          if (fitted !== undefined) return fitted;
+          return yield* new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: "Required verification metadata exceeds the inline response limit.",
+          });
+        }),
       ),
       Effect.catch((failure) => {
-        const bytes = jsonBytes(failure);
+        const bytes = jsonUtf8Bytes(failure);
         if (bytes <= ACP_REGISTRY_INLINE_CAP_BYTES) return Effect.fail(failure);
         return Effect.gen(function* () {
-          const provider = yield* resolveCallerProvider();
-          if (bytes <= callerInlineCapBytes(provider)) return yield* failure;
+          if (bytes <= (yield* resolveCallerInlineCapBytes())) return yield* failure;
           return yield* new OrchestratorMcpFailure({
             code: failure.code,
             message: "Verification failed. Error details exceed the inline response limit.",
@@ -452,7 +406,7 @@ const handlers = {
         isIndependentReviewer: access.isIndependentReviewer,
         isWorktreeIsolated: target.isWorktreeIsolated,
       });
-      const maxBytes = acpCallerInlineCapBytes(yield* resolveCallerProvider());
+      const maxBytes = yield* resolveCallerInlineCapBytes();
       const reviewVerification = yield* ReviewVerificationService.ReviewVerificationService;
       return yield* reviewVerification
         .verify(
@@ -462,7 +416,7 @@ const handlers = {
             ...(input.files !== undefined ? { files: input.files } : {}),
             ...(input.testName !== undefined ? { testName: input.testName } : {}),
             ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
-            ...(maxBytes !== undefined ? { maxBytes } : {}),
+            maxBytes,
           },
           protocol.options,
         )

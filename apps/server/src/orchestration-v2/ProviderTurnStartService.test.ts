@@ -140,9 +140,10 @@ const layerWorktreeLocation = (
   worktreesDir = managedWorktreesDir,
   stateDir?: string,
   serverSettings?: Parameters<typeof ServerSettings.layerTest>[0],
+  path?: Path.Path,
 ) =>
   Layer.mergeAll(
-    Path.layer,
+    path === undefined ? Path.layer : Layer.succeed(Path.Path, path),
     Layer.mock(ServerConfig.ServerConfig)({
       worktreesDir,
       stateDir,
@@ -272,6 +273,7 @@ function startWithMissingWorktree(
         Layer.mock(RuntimePolicy.RuntimePolicyV2)({}),
       ),
     ),
+    Layer.provide(NodeServices.layer),
   );
 
   const start = Effect.gen(function* () {
@@ -1530,8 +1532,7 @@ function makeLocalCommandHarness(input: {
         Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)(
           input.allowRecoveryHandoff === true ? { allocate: () => Effect.succeed(1) } : {},
         ),
-        layerWorktreeLocation(input.worktreesDir, input.stateDir, input.serverSettings),
-        input.path === undefined ? Layer.empty : Layer.succeed(Path.Path, input.path),
+        layerWorktreeLocation(input.worktreesDir, input.stateDir, input.serverSettings, input.path),
         input.hostEnvironmentXml === undefined
           ? Layer.empty
           : Layer.succeed(HostEnvironmentProbe, {
@@ -1621,6 +1622,7 @@ function makeLocalCommandHarness(input: {
         }),
       ),
     ),
+    Layer.provide(NodeServices.layer),
   );
   return {
     layer,
@@ -1843,8 +1845,7 @@ effectIt.effect.each([
       path.join(seedDir, "lessons.md"),
       '## 2026-11-18\n- [deadbeef] Validate workspace paths.\n  <!-- ec_lesson: {"roles":["coder"]} -->\n',
     );
-    const task =
-      "Act as the implementation sub-agent for this task.\n\nValidate workspace paths.";
+    const task = "Act as the implementation sub-agent for this task.\n\nValidate workspace paths.";
     const { stateDir } = yield* ServerConfig.ServerConfig;
     const fixture = { fileSystem, path, worktreePath: root, stateDir };
     const initial = makeLocalCommandHarness({ ...fixture, text: task }).projection();
@@ -1878,9 +1879,7 @@ effectIt.effect.each([
           rootThreadId: parent,
         },
       },
-      runs: [
-        { ...run, workspacePreparation: { type: "root", root }, lessonRootBinding: binding },
-      ],
+      runs: [{ ...run, workspacePreparation: { type: "root", root }, lessonRootBinding: binding }],
     });
     if (
       scenario === "pending" ||
@@ -2935,7 +2934,9 @@ effectIt.effect(
       expect(prompt).toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
       expect(prompt).toContain("Follow neutral reviewer worktree rules.");
       expect(prompt).toContain("<preinjected_team_state>");
-      expect(prompt).toContain("all scratchpad notes and peer prose omitted for independent review");
+      expect(prompt).toContain(
+        "all scratchpad notes and peer prose omitted for independent review",
+      );
       expect(prompt).toContain(`baseSha=${fullBaseSha}`);
       expect(prompt).not.toContain("SECRET_PEER_SCRATCHPAD_NOTE_MUST_NOT_LEAK");
       expect(prompt).not.toContain("Scratchpad:");
@@ -3045,13 +3046,18 @@ effectIt.effect(
       expect(prompt).toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
       expect(prompt).toContain("Follow fail-closed worktree rules.");
       expect(prompt).toContain("<preinjected_team_state>");
-      expect(prompt).toContain("scratchpad notes omitted because delegated role could not be verified");
+      expect(prompt).toContain(
+        "scratchpad notes omitted because delegated role could not be verified",
+      );
       expect(prompt).not.toContain("SECRET_UNVERIFIED_ROLE_NOTE");
       expect(prompt).not.toContain("Scratchpad:");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-effectIt.effect.each(["missing ancestor assignment", "null parentThreadId on subagent ancestor"] as const)(
+effectIt.effect.each([
+  "missing ancestor assignment",
+  "null parentThreadId on subagent ancestor",
+] as const)(
   "omits peer scratchpad notes on an isolated worktree nested coder on broken ancestor lineage (%s)",
   (scenario) =>
     Effect.gen(function* () {
@@ -3201,7 +3207,9 @@ effectIt.effect.each(["missing ancestor assignment", "null parentThreadId on sub
       expect(prompt).toContain("Follow nested ancestor worktree rules.");
       expect(prompt).toContain("<preinjected_team_state>");
       expect(prompt).toContain("Nested checklist target");
-      expect(prompt).toContain("scratchpad notes omitted because delegated role could not be verified");
+      expect(prompt).toContain(
+        "scratchpad notes omitted because delegated role could not be verified",
+      );
       expect(prompt).not.toContain("SECRET_NESTED_ANCESTOR_MISSING_NOTE");
       expect(prompt).not.toContain("Scratchpad:");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -3898,6 +3906,7 @@ effectIt.effect(
           worktreePath,
           worktreesDir,
           fileSystem,
+          path,
           gitWorkflow,
           failReadsAfterRunning: true,
         });
@@ -3950,6 +3959,7 @@ effectIt.effect("leaves a managed worktree folder without .git that holds user f
       worktreePath,
       worktreesDir,
       fileSystem,
+      path,
       failReadsAfterRunning: true,
     });
     yield* harness.start;
@@ -3973,6 +3983,7 @@ effectIt.effect(
         worktreesDir,
         worktreePath,
         fileSystem,
+        path,
         failReadsAfterRunning: true,
       });
       harness.createWorktree.mockImplementationOnce(() => Effect.interrupt);
@@ -4565,7 +4576,7 @@ effectIt.effect.each([
   ({ from, prompted }) =>
     Effect.gen(function* () {
       const harness = makeLocalCommandHarness({
-        text: "Continue",
+        text: "",
         modelSwitch: { from, resume: true },
       });
 
@@ -4577,7 +4588,10 @@ effectIt.effect.each([
       expect(turn.resume === true).toBe(!prompted);
       expect(turn.message.text).toBe(
         prompted
-          ? withInlineContext("Note: the model was changed from gpt-5.3 to gpt-5.4.", "Continue")
+          ? withInlineContext(
+              "Note: the model was changed from gpt-5.3 to gpt-5.4.",
+              "Continue where you left off.",
+            )
           : "",
       );
     }),
@@ -4721,6 +4735,7 @@ effectIt.effect.each(["cleanup-first", "startup-first"])(
         worktreePath,
         worktreesDir: workspaceRoot,
         fileSystem,
+        path,
         failReadsAfterRunning: true,
       });
       harness.createWorktree.mockImplementation(() =>

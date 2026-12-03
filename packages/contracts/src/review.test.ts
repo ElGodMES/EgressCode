@@ -3,9 +3,12 @@ import * as Schema from "effect/Schema";
 
 import { ReviewVerifyDiffInput } from "./review.ts";
 
-it("accepts single-line verifyCmd up to 2,000 characters and rejects 2,001 characters in ReviewVerifyDiffInput", () => {
+it("enforces the direct verification command boundary in ReviewVerifyDiffInput", () => {
   const decode = Schema.decodeUnknownSync(ReviewVerifyDiffInput);
-  const atLimit = "v".repeat(2_000);
-  expect(decode({ runId: "run-1", cwd: "/repo", verifyCmd: atLimit }).verifyCmd).toBe(atLimit);
-  expect(() => decode({ runId: "run-1", cwd: "/repo", verifyCmd: "v".repeat(2_001) })).toThrow();
+  const input = { runId: "run-1", cwd: "/repo" };
+  const atLimit = "v".repeat(5_999) + "!";
+  expect(() => decode({ ...input, verifyCmd: atLimit + "!" })).toThrow();
+  expect(() => decode({ ...input, verifyCmd: "   " })).toThrow();
+  expect(decode(input)).not.toHaveProperty("verifyCmd");
+  expect(decode({ ...input, verifyCmd: atLimit }).verifyCmd).toBe(atLimit);
 });

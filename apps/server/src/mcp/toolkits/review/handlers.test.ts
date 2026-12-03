@@ -360,7 +360,7 @@ it.effect.each(verifyDiffCallerLimits)(
   "ec_verify_diff fits serialized live evidence for %s",
   ([instance, capBytes]) =>
     Effect.gen(function* () {
-      const result = verifyDiffResult(550, 60);
+      const result = verifyDiffResult(4_000, 60);
       const original = JSON.stringify(result);
       const response = yield* runLiveVerifyDiff(result, instance);
       expectFittedEvidence(response.result, result, capBytes);
@@ -662,7 +662,7 @@ it.effect.each([
             files: ["apps/server/src/ws.test.ts"],
             testName: "handles ping",
           });
-          expect(seen[0]?.maxBytes).toBeUndefined();
+          expect(seen[0]?.maxBytes).toBe(16_384);
           expect(outcome.success.result).toMatchObject({ passed: true, exitCode: 0 });
         }
       }
@@ -1730,7 +1730,8 @@ it.effect(
       const reviewerDefault = yield* runDiff(reviewerThreadId);
       expect(Result.isSuccess(reviewerDefault)).toBe(true);
       expect(seen).toHaveLength(2);
-      expect(seen[1]?.input.verifyCmd).toBe(pinnedItem.verifyCmd);
+      expect(seen[1]?.input.verifyCmd).toBeUndefined();
+      expect(seen[1]?.options?.checklistVerifyCmd).toBe(pinnedItem.verifyCmd);
       expect(seen[1]?.options?.isIndependentReviewer).toBe(true);
       expect(seen[1]?.options?.checklistItemId).toBe(pinnedItem.id);
 
@@ -2155,11 +2156,36 @@ it.effect(
         expect(value.failures).toEqual([]);
       }
 
+      const scoped = yield* Effect.gen(function* () {
+        const built = yield* ReviewToolkit;
+        const response = yield* built
+          .handle("ec_verify_diff", {
+            paths: [TrimmedNonEmptyString.make("logo.svg")],
+            scopedOnly: true,
+          })
+          .pipe(Stream.unwrap, Stream.run(Sink.last()), Effect.flatMap(Effect.fromOption));
+        return yield* decodeReviewVerifyDiffResult(response.result);
+      }).pipe(
+        Effect.provide(layer),
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scopeFor(coderThreadId)),
+      );
+      expect(scoped.status).toBe("passed");
+      expect(scoped.checks).toContainEqual(
+        expect.objectContaining({
+          source: "verify_cmd",
+          status: "skipped",
+          exitCode: null,
+        }),
+      );
+
       const reviewerFailingVerifyDiff = yield* Effect.gen(function* () {
         const built = yield* ReviewToolkit;
         return yield* built
           .handle("ec_verify_diff", {
             checklistItemId: TrimmedNonEmptyString.make("item-zerodep-win"),
+            paths: [TrimmedNonEmptyString.make("logo.svg")],
+            scopedOnly: true,
             verifyCmd: TrimmedNonEmptyString.make(failingVerifyCmd),
           })
           .pipe(
@@ -2198,6 +2224,10 @@ it.effect(
         (entry) => entry.id === "item-zerodep-win",
       );
       expect(reviewerItemAfterFail?.verificationRetryCount ?? 0).toBe(0);
+      const coderItemAfterScope = checklistAfterReviewerFail.items.find(
+        (entry) => entry.id === "item-zerodep-coder-fail",
+      );
+      expect(coderItemAfterScope?.verificationEvidence ?? []).toEqual([]);
 
       const coderFailingVerifyDiff = yield* Effect.gen(function* () {
         const built = yield* ReviewToolkit;

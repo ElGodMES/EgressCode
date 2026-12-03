@@ -40,6 +40,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
+import * as Schema from "effect/Schema";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import { HttpServerRequest } from "effect/http";
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
@@ -255,7 +256,7 @@ const postBotThreadMessage = Effect.fn("environment.bot.postBotThreadMessage")(f
     })
     .pipe(Effect.catch((error) => failEnvironmentInternal("internal_error", error)));
   const audit = yield* BotPostAudit.BotPostAudit;
-  yield* audit.append({
+  yield* appendAcceptedBotPost(audit, {
     botName: principal.name,
     threadId: args.params.threadId,
     messageId,
@@ -263,6 +264,24 @@ const postBotThreadMessage = Effect.fn("environment.bot.postBotThreadMessage")(f
   });
   return { messageId: `${messageId}` };
 });
+
+const appendAcceptedBotPost = Effect.fn("environment.bot.appendAcceptedBotPost")(function* (
+  audit: BotPostAudit.BotPostAudit["Service"],
+  input: Parameters<BotPostAudit.BotPostAudit["Service"]["append"]>[0],
+) {
+  // Dispatch has committed. A retry could send another message.
+  yield* audit.append(input).pipe(
+    Effect.catch((error) =>
+      Effect.logError("Could not audit accepted bot message", {
+        threadId: input.threadId,
+        messageId: input.messageId,
+        reason: error.reason._tag,
+      }),
+    ),
+  );
+});
+
+const isBotInvalidMessageCursorError = Schema.is(BotInvalidMessageCursorError);
 
 const DIRECT_USAGE_PROVIDERS = new Set<string>([
   "claude",
@@ -610,7 +629,7 @@ const readBotThread = Effect.fn("environment.bot.readThread")(function* (args: {
         limit: args.query.limit,
       }),
     catch: (error) =>
-      error instanceof BotInvalidMessageCursorError
+      isBotInvalidMessageCursorError(error)
         ? ("invalid_history_cursor" as const)
         : { _tag: "UnexpectedCursorError" as const, cause: error },
   }).pipe(
@@ -796,7 +815,7 @@ const createBotThread = Effect.fn("environment.bot.createThread")(function* (arg
 
   const audit = Option.getOrNull(yield* Effect.serviceOption(BotPostAudit.BotPostAudit));
   if (audit !== null) {
-    yield* audit.append({
+    yield* appendAcceptedBotPost(audit, {
       botName: principal.name,
       threadId: launchResult.threadId,
       messageId,
