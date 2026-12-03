@@ -25,7 +25,11 @@ import {
   resolveTeamThreadId,
   teamScratchpadScope,
 } from "../../../teamScratchpadStore.ts";
-import { acpCallerInlineCapBytes, callerInlineCapBytes } from "../../acpCallers.ts";
+import {
+  ACP_REGISTRY_INLINE_CAP_BYTES,
+  acpCallerInlineCapBytes,
+  callerInlineCapBytes,
+} from "../../acpCallers.ts";
 import { isIndependentReviewerRole } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -402,6 +406,18 @@ const handlers = {
           Effect.flatMap((provider) => fitVerifyDiffResult(result, callerInlineCapBytes(provider))),
         ),
       ),
+      Effect.catch((failure) => {
+        const bytes = jsonBytes(failure);
+        if (bytes <= ACP_REGISTRY_INLINE_CAP_BYTES) return Effect.fail(failure);
+        return Effect.gen(function* () {
+          const provider = yield* resolveCallerProvider();
+          if (bytes <= callerInlineCapBytes(provider)) return yield* failure;
+          return yield* new OrchestratorMcpFailure({
+            code: failure.code,
+            message: "Verification failed. Error details exceed the inline response limit.",
+          });
+        });
+      }),
     ),
   ),
   ec_candidate_evidence: McpToolAccess.actsAsCaller((input) =>

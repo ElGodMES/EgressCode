@@ -394,7 +394,10 @@ it.effect(
     }),
 );
 
-it.effect("ec_verify_diff maps ReviewVerificationError into OrchestratorMcpFailure", () =>
+it.effect.each([
+  ["short", "Workspace root is not registered."],
+  ["oversized", "Rejected path: " + '"'.repeat(12_000)],
+] as const)("ec_verify_diff bounds the %s typed service failure", ([size, detail]) =>
   Effect.gen(function* () {
     const layer = Layer.mergeAll(
       McpToolAccess.HandlersLayer.layer(ReviewHandlers.layer),
@@ -408,7 +411,7 @@ it.effect("ec_verify_diff maps ReviewVerificationError into OrchestratorMcpFailu
           Effect.fail(
             new ReviewVerificationError({
               operation: "ReviewVerificationService.verifyDiff",
-              detail: "Workspace root is not registered.",
+              detail,
             }),
           ),
       }),
@@ -431,9 +434,13 @@ it.effect("ec_verify_diff maps ReviewVerificationError into OrchestratorMcpFailu
 
     expect(Result.isFailure(outcome)).toBe(true);
     if (Result.isFailure(outcome)) {
+      expect(Buffer.byteLength(JSON.stringify(outcome.failure))).toBeLessThanOrEqual(16_384);
       expect(outcome.failure).toMatchObject({
         code: "orchestration_error",
-        message: "Workspace root is not registered.",
+        message:
+          size === "short"
+            ? detail
+            : "Verification failed. Error details exceed the inline response limit.",
       });
     }
   }),
