@@ -3444,7 +3444,7 @@ const make = Effect.gen(function* () {
       ...(options?.delegatedRole === undefined ? {} : { delegatedRole: options.delegatedRole }),
       ...(options?.teamScope === undefined
         ? {}
-        : { teamScope: options.teamScope, omitEmptyTeamState: true }),
+        : { teamScope: options.teamScope, omitEmptyTeamState: true, skipTelemetry: true }),
       ...(options?.usageSaver === undefined ? {} : { usageSaver: options.usageSaver }),
       ...(options?.contextWindowTokens === undefined
         ? {}
@@ -12510,15 +12510,13 @@ const make = Effect.gen(function* () {
                   }
                   const agentId = childThreadId ?? undefined;
                   yield* recordMcpToolTelemetry(scope.thread.threadId, "delegate_task", agentId);
-                  const preinjectedHasTeamState =
-                    boundedPreinjectedRootContext?.includes("<preinjected_team_state") === true;
                   yield* recordDelegationCommTelemetry(
                     scope.thread.threadId,
                     Buffer.byteLength(localLaunch.childMessage, "utf8"),
                     {
                       agentId,
                       contextInjectionBytes:
-                        boundedPreinjectedRootContext !== undefined && !preinjectedHasTeamState
+                        boundedPreinjectedRootContext !== undefined
                           ? Buffer.byteLength(boundedPreinjectedRootContext, "utf8")
                           : undefined,
                     },

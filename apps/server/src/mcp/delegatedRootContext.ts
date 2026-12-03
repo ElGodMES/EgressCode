@@ -1926,8 +1926,18 @@ const decodeScratchpadIndexAdaptiveDecision = Schema.decodeUnknownOption(
   ScratchpadIndexAdaptiveDecisionJson,
 );
 
+interface TeamAdaptiveDecisionReadResult {
+  readonly decision: AdaptiveExecutionDecision | undefined;
+  readonly failed: boolean;
+}
+
 const readTeamAdaptiveDecision = Effect.fn("DelegatedRootContext.readTeamAdaptiveDecision")(
-  function* (teamScope: TeamScratchpadScope) {
+  function* (teamScope: TeamScratchpadScope): Effect.fn.Return<
+    TeamAdaptiveDecisionReadResult,
+    never,
+    FileSystem.FileSystem | Path.Path
+  > {
+    let storeReadFailed = false;
     const configOption = yield* Effect.serviceOption(ServerConfig.ServerConfig);
     const threadsOption = yield* Effect.serviceOption(
       ThreadManagementService.ThreadManagementService,
@@ -1937,18 +1947,37 @@ const readTeamAdaptiveDecision = Effect.fn("DelegatedRootContext.readTeamAdaptiv
         Effect.provideService(ServerConfig.ServerConfig, configOption.value),
         Effect.provideService(ThreadManagementService.ThreadManagementService, threadsOption.value),
         Effect.map((page) => page.adaptiveDecision),
-        Effect.catchCause(() => Effect.undefined),
+        Effect.catchCause(() => {
+          storeReadFailed = true;
+          return Effect.undefined;
+        }),
       );
-      if (fromStore !== undefined) return fromStore;
+      if (fromStore !== undefined) return { decision: fromStore, failed: false };
     }
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const raw = yield* readOptionalFileString(
-      fileSystem,
-      path.join(teamScope.dir, "scratchpad-index.json"),
-    );
-    if (raw === null || raw.trim().length === 0) return undefined;
-    return Option.getOrUndefined(decodeScratchpadIndexAdaptiveDecision(raw))?.adaptiveDecision;
+    let indexReadFailed = false;
+    const raw = yield* fileSystem
+      .readFileString(path.join(teamScope.dir, "scratchpad-index.json"))
+      .pipe(
+        Effect.catchIf(
+          (error) => error.reason._tag === "NotFound",
+          () => Effect.succeed(null),
+        ),
+        Effect.catchCause(() => {
+          indexReadFailed = true;
+          return Effect.succeed(null);
+        }),
+      );
+    if (indexReadFailed) return { decision: undefined, failed: true };
+    if (raw === null || raw.trim().length === 0) {
+      return { decision: undefined, failed: storeReadFailed };
+    }
+    const decoded = decodeScratchpadIndexAdaptiveDecision(raw);
+    if (Option.isNone(decoded)) {
+      return { decision: undefined, failed: true };
+    }
+    return { decision: decoded.value.adaptiveDecision, failed: storeReadFailed };
   },
 );
 
@@ -2059,6 +2088,7 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
     readonly contextWindowTokens?: number | null | undefined;
     readonly taskFiles?: ReadonlyArray<string> | undefined;
     readonly omitEmptyTeamState?: boolean | undefined;
+    readonly omitPeerNotes?: boolean | undefined;
     readonly skipTelemetry?: boolean | undefined;
   },
 ) {
@@ -2070,13 +2100,41 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
   if (input.teamScope === undefined) return selection;
 
   const teamScope = input.teamScope;
-  const adaptiveDecision =
-    input.adaptiveDecision ??
-    (yield* readTeamAdaptiveDecision(teamScope).pipe(Effect.catchCause(() => Effect.undefined)));
+  const finalizeResult = Effect.fn("DelegatedRootContext.finalizePreinjectedSelection")(
+    function* (result: PreinjectedRootContextSelection) {
+      if (input.skipTelemetry !== true && result.text !== undefined && result.text.length > 0) {
+        const monitorOption = yield* Effect.serviceOption(
+          ExecutionTelemetryMonitor.ExecutionTelemetryMonitor,
+        );
+        if (Option.isSome(monitorOption)) {
+          yield* monitorOption.value
+            .recordContextInjection({
+              scopeKey: teamScope.teamThreadId,
+              bytes: utf8ByteLength(result.text),
+            })
+            .pipe(Effect.ignoreCause);
+        }
+      }
+      return result;
+    },
+  );
+
+  let teamStateReadFailed = false;
+  let adaptiveDecision = input.adaptiveDecision;
+  if (adaptiveDecision === undefined) {
+    const adaptiveResult = yield* readTeamAdaptiveDecision(teamScope).pipe(
+      Effect.catchCause(() => Effect.succeed({ decision: undefined, failed: true })),
+    );
+    adaptiveDecision = adaptiveResult.decision;
+    if (adaptiveResult.failed) {
+      teamStateReadFailed = true;
+    }
+  }
   const independentReviewer = isIndependentReviewerRole(
     input.delegatedRole ?? input.role,
     input.task,
   );
+  const omitPeerNotes = independentReviewer || input.omitPeerNotes === true;
   const effectiveUsageSaver: UsageSaverSettings | undefined =
     input.usageSaver ??
     (adaptiveDecision !== undefined
@@ -2099,7 +2157,6 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
     input.root !== undefined ? normalizeProjectPathForDispatch(input.root) : undefined;
   const taskFiles = extractTaskFilePaths(input.task, input.taskFiles);
   const scratchpadQueryBudget = Math.max(1_024, adaptiveBudgetBytes);
-  let teamStateReadFailed = false;
   const [checklist, scratchpad, receipts] = yield* Effect.all(
     [
       readTeamChecklist(teamScope).pipe(
@@ -2110,7 +2167,7 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
           });
         }),
       ),
-      independentReviewer
+      omitPeerNotes
         ? Effect.succeed({ exists: false, notes: "" })
         : queryScratchpadRelevant(teamScope, {
             root: canonicalRoot,
@@ -2127,7 +2184,12 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
             }),
           ),
       independentReviewer
-        ? listTeamCompletionReceipts(teamScope).pipe(Effect.catchCause(() => Effect.succeed([])))
+        ? listTeamCompletionReceipts(teamScope).pipe(
+            Effect.catchCause(() => {
+              teamStateReadFailed = true;
+              return Effect.succeed([] as ReadonlyArray<CompletionReceiptSummary>);
+            }),
+          )
         : Effect.succeed([] as ReadonlyArray<CompletionReceiptSummary>),
     ],
     { concurrency: 3 },
@@ -2136,13 +2198,14 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
   // Mode A (native with no activated coordination capabilities and empty state):
   // omit <preinjected_team_state> bloat completely.
   if (
+    !teamStateReadFailed &&
     adaptiveDecision !== undefined &&
     adaptiveDecision.resolvedMode === "native" &&
     adaptiveDecision.activatedCapabilities.length === 0 &&
     checklist.items.length === 0 &&
     !scratchpad.exists
   ) {
-    return selection;
+    return yield* finalizeResult(selection);
   }
 
   const workspace =
@@ -2185,8 +2248,9 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
     }
     checklistText = items.join("\n");
   }
-  // Strict zero-chat-context isolation: never inject any ec_scratchpad entries into independent reviewers.
-  const scratchpadNotes = independentReviewer ? "" : scratchpad.notes;
+  // Strict zero-chat-context isolation: never inject any ec_scratchpad entries into
+  // independent reviewers or delegates whose role could not be established.
+  const scratchpadNotes = omitPeerNotes ? "" : scratchpad.notes;
   const receiptsSection = independentReviewer
     ? formatVerificationReceiptsSection(receipts, Math.min(2_048, sectionBudget))
     : "";
@@ -2197,39 +2261,28 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
     receiptsSection,
   ].filter(Boolean);
   if (sections.length === 0 && (input.omitEmptyTeamState === true || teamStateReadFailed)) {
-    return selection;
+    return yield* finalizeResult(selection);
   }
   const state =
     sections.length === 0
       ? '<preinjected_team_state checklist="empty" scratchpad="empty" />'
       : `<preinjected_team_state>\n${sections.join("\n\n")}\n</preinjected_team_state>`;
+  const teamStateGuidance = independentReviewer
+    ? "Objective team evidence is included below (all scratchpad notes and peer prose omitted for independent review). Verify diffs and commands directly via ec_diff and ec_verify."
+    : omitPeerNotes
+      ? "Team state is included below (scratchpad notes omitted because delegated role could not be verified). Read ec_checklist or ec_scratchpad again when you need updated or omitted entries."
+      : "Team state is included below. Read ec_checklist or ec_scratchpad again when you need updated or omitted entries.";
   const rendered = [
     workspace === undefined ? "" : PREINJECTED_ROOT_CONTEXT_GUIDANCE,
     workspace,
-    independentReviewer
-      ? "Objective team evidence is included below (all scratchpad notes and peer prose omitted for independent review). Verify diffs and commands directly via ec_diff and ec_verify."
-      : "Team state is included below. Read ec_checklist or ec_scratchpad again when you need updated or omitted entries.",
+    teamStateGuidance,
     state,
   ]
     .filter(Boolean)
     .join("\n\n");
 
-  if (input.skipTelemetry !== true) {
-    const monitorOption = yield* Effect.serviceOption(
-      ExecutionTelemetryMonitor.ExecutionTelemetryMonitor,
-    );
-    if (Option.isSome(monitorOption)) {
-      yield* monitorOption.value
-        .recordContextInjection({
-          scopeKey: teamScope.teamThreadId,
-          bytes: utf8ByteLength(rendered),
-        })
-        .pipe(Effect.ignoreCause);
-    }
-  }
-
   const offset = PREINJECTED_ROOT_CONTEXT_GUIDANCE.length + 2;
-  return {
+  return yield* finalizeResult({
     ...selection,
     text: rendered,
     ...(selection.selectedSimMemorySpans === undefined
@@ -2241,7 +2294,7 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
             endOffset: span.endOffset + offset,
           })),
         }),
-  };
+  });
 });
 
 export const loadPreinjectedRootContext = Effect.fn(

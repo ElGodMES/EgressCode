@@ -2290,6 +2290,256 @@ effectIt.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+effectIt.effect(
+  "omits peer scratchpad notes on an isolated worktree reviewer from parent subagent assignment when delegated-tasks.json fails",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fileSystem.makeTempDirectoryScoped();
+      const worktreePath = yield* fileSystem.makeTempDirectoryScoped();
+      yield* fileSystem.writeFileString(
+        path.join(worktreePath, "AGENTS.md"),
+        "# Worktree\nFollow neutral reviewer worktree rules.\n",
+      );
+      const stateDir = yield* fileSystem.makeTempDirectoryScoped();
+      const parent = ThreadId.make("isolated-parent-reviewer-lineage");
+      const taskId = NodeId.make("task-neutral-reviewer");
+      const fullBaseSha = "abcdef0123456789abcdef0123456789abcdef01";
+      const scope = yield* teamScratchpadScope(parent).pipe(
+        Effect.provideService(ServerConfig.ServerConfig, {
+          stateDir,
+        } as ServerConfig.ServerConfig["Service"]),
+      );
+      yield* mutateTeamChecklist(scope, {
+        action: "set",
+        items: [
+          {
+            id: "assigned",
+            text: "Neutral review target",
+            status: "in_progress",
+            owner: "Coder",
+            files: ["src/a.ts"],
+            verifyCmd: "vp test run src/a.test.ts",
+            baseSha: fullBaseSha,
+          },
+        ],
+      });
+      yield* mutateTeamScratchpad(scope, {
+        action: "append",
+        note: "SECRET_PEER_SCRATCHPAD_NOTE_MUST_NOT_LEAK",
+      });
+
+      let delegatedTasksReadFailures = 0;
+      const failDelegatedTasksFs: FileSystem.FileSystem = {
+        ...fileSystem,
+        readFileString: (filePath, encoding) => {
+          if (path.basename(filePath) === "delegated-tasks.json") {
+            delegatedTasksReadFailures += 1;
+            return Effect.fail(
+              PlatformError.systemError({
+                _tag: "PermissionDenied",
+                module: "FileSystem",
+                method: "readFileString",
+                pathOrDescriptor: filePath,
+                description: "Simulated delegated-tasks read failure",
+              }),
+            );
+          }
+          return fileSystem.readFileString(filePath, encoding);
+        },
+      };
+
+      const neutralPrompt = "Check the current workspace and report findings.";
+      const harness = makeLocalCommandHarness({
+        text: neutralPrompt,
+        teamAncestors: [
+          {
+            id: parent,
+            lineage: { parentThreadId: null, rootThreadId: parent, relationshipToParent: null },
+          },
+        ],
+        fileSystem: failDelegatedTasksFs,
+        path,
+        workspaceRoot,
+        worktreePath,
+        stateDir,
+      });
+      const initial = harness.projection();
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId,
+        childThreadId: initial.thread.id,
+        checklistItemId: "assigned",
+        baseSha: fullBaseSha,
+        ownerRole: "reviewer",
+      });
+      harness.setProjection({
+        ...initial,
+        thread: {
+          ...initial.thread,
+          title: "Neutral task",
+          lineage: {
+            parentThreadId: parent,
+            rootThreadId: parent,
+            relationshipToParent: "subagent",
+          },
+        },
+        runs: [{ ...initial.runs[0]!, delegatedTaskId: taskId }],
+      });
+      harness.getThreadRecords.mockImplementation((id) =>
+        Effect.succeed(
+          id === parent
+            ? {
+                ...initial,
+                thread: {
+                  ...initial.thread,
+                  id: parent,
+                  title: "Team lead",
+                  lineage: {
+                    parentThreadId: null,
+                    rootThreadId: parent,
+                    relationshipToParent: null,
+                  },
+                },
+                subagents: [
+                  {
+                    id: taskId,
+                    threadId: parent,
+                    childThreadId: initial.thread.id,
+                    origin: "app_owned",
+                    assignedRole: "reviewer",
+                    title: "Neutral task",
+                    prompt: neutralPrompt,
+                    status: "running",
+                  } as OrchestrationV2ThreadProjection["subagents"][number],
+                ],
+              }
+            : harness.projection(),
+        ),
+      );
+
+      yield* harness.start;
+      const prompt = harness.startTurn.mock.lastCall?.[0]?.message.text;
+      expect(delegatedTasksReadFailures).toBe(1);
+      expect(prompt).toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
+      expect(prompt).toContain("Follow neutral reviewer worktree rules.");
+      expect(prompt).toContain("<preinjected_team_state>");
+      expect(prompt).toContain("all scratchpad notes and peer prose omitted for independent review");
+      expect(prompt).toContain(`baseSha=${fullBaseSha}`);
+      expect(prompt).not.toContain("SECRET_PEER_SCRATCHPAD_NOTE_MUST_NOT_LEAK");
+      expect(prompt).not.toContain("Scratchpad:");
+      expect(prompt).not.toContain("(Coder)");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "omits peer scratchpad notes on an isolated worktree delegate when role evidence cannot be established",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fileSystem.makeTempDirectoryScoped();
+      const worktreePath = yield* fileSystem.makeTempDirectoryScoped();
+      yield* fileSystem.writeFileString(
+        path.join(worktreePath, "AGENTS.md"),
+        "# Worktree\nFollow fail-closed worktree rules.\n",
+      );
+      const stateDir = yield* fileSystem.makeTempDirectoryScoped();
+      const parent = ThreadId.make("isolated-parent-unverified-role");
+      const taskId = NodeId.make("task-unverified-role");
+      const scope = yield* teamScratchpadScope(parent).pipe(
+        Effect.provideService(ServerConfig.ServerConfig, {
+          stateDir,
+        } as ServerConfig.ServerConfig["Service"]),
+      );
+      yield* mutateTeamChecklist(scope, {
+        action: "add_item",
+        text: "Checklist work item",
+        status: "in_progress",
+        owner: "Coder",
+      });
+      yield* mutateTeamScratchpad(scope, {
+        action: "append",
+        note: "SECRET_UNVERIFIED_ROLE_NOTE",
+      });
+
+      let delegatedTasksReadFailures = 0;
+      const failDelegatedTasksFs: FileSystem.FileSystem = {
+        ...fileSystem,
+        readFileString: (filePath, encoding) => {
+          if (path.basename(filePath) === "delegated-tasks.json") {
+            delegatedTasksReadFailures += 1;
+            return Effect.fail(
+              PlatformError.systemError({
+                _tag: "PermissionDenied",
+                module: "FileSystem",
+                method: "readFileString",
+                pathOrDescriptor: filePath,
+                description: "Simulated delegated-tasks read failure",
+              }),
+            );
+          }
+          return fileSystem.readFileString(filePath, encoding);
+        },
+      };
+
+      const harness = makeLocalCommandHarness({
+        text: "Check the current workspace and report findings.",
+        teamAncestors: [
+          {
+            id: parent,
+            lineage: { parentThreadId: null, rootThreadId: parent, relationshipToParent: null },
+          },
+        ],
+        fileSystem: failDelegatedTasksFs,
+        path,
+        workspaceRoot,
+        worktreePath,
+        stateDir,
+      });
+      const initial = harness.projection();
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId,
+        childThreadId: initial.thread.id,
+        baseSha: null,
+        ownerRole: "coder",
+      });
+      harness.setProjection({
+        ...initial,
+        thread: {
+          ...initial.thread,
+          title: "Neutral task",
+          lineage: {
+            parentThreadId: parent,
+            rootThreadId: parent,
+            relationshipToParent: "subagent",
+          },
+        },
+        runs: [{ ...initial.runs[0]!, delegatedTaskId: taskId }],
+      });
+      harness.getThreadRecords.mockImplementation((id) =>
+        id === parent
+          ? Effect.fail(
+              new ProjectionStore.ProjectionStoreReadError({
+                threadId: parent,
+                cause: "Simulated parent lookup failure",
+              }),
+            )
+          : Effect.succeed(harness.projection()),
+      );
+
+      yield* harness.start;
+      const prompt = harness.startTurn.mock.lastCall?.[0]?.message.text;
+      expect(delegatedTasksReadFailures).toBe(1);
+      expect(prompt).toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
+      expect(prompt).toContain("Follow fail-closed worktree rules.");
+      expect(prompt).toContain("<preinjected_team_state>");
+      expect(prompt).toContain("scratchpad notes omitted because delegated role could not be verified");
+      expect(prompt).not.toContain("SECRET_UNVERIFIED_ROLE_NOTE");
+      expect(prompt).not.toContain("Scratchpad:");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 effectIt.effect("honors a bound run workspacePreparation root for the top-level team context", () =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;

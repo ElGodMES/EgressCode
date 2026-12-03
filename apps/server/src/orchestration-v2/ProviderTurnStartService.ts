@@ -23,6 +23,7 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadScratchpad,
   type OrchestrationV2ThreadScratchpadItem,
+  type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItem,
   type ProjectId,
   type ProviderDriverKind,
@@ -51,7 +52,7 @@ import {
 } from "@egresscode/shared/delegatedPrompt";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
-import { utf8ByteLength } from "@egresscode/shared/scratchpad";
+import { MAX_LINEAGE_DEPTH, utf8ByteLength } from "@egresscode/shared/scratchpad";
 import { formatThreadLink } from "@egresscode/shared/threadLinks";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -83,9 +84,12 @@ import {
   resolveWorkspaceTargetRoot,
 } from "../mcp/delegatedRootContext.ts";
 import {
+  delegatedRoleEvidence,
   findDelegatedRole,
   hasPreinjectedWorkspaceContextTag,
   HOST_ENVIRONMENT_GUIDANCE,
+  isIndependentReviewerRole,
+  isIndependentReviewerTask,
   isLeafInspectorPrompt,
   PREINJECTED_ROOT_CONTEXT_GUIDANCE,
   reconcilePreinjectedStandingPreamble,
@@ -2514,24 +2518,155 @@ export const layer: Layer.Layer<
             ? yield* teamScratchpadScope(teamThreadId).pipe(Effect.catchCause(() => Effect.undefined))
             : undefined;
         const delegatedTaskId = effectiveDelegatedTaskId(run, projection.thread);
+        let taskContextReadFailed = false;
         const taskContext =
           teamScope !== undefined && delegatedTaskId !== undefined
             ? yield* readTeamDelegatedTaskContext(teamScope, delegatedTaskId).pipe(
-                Effect.catchCause(() => Effect.undefined),
+                Effect.catchCause(() => {
+                  taskContextReadFailed = true;
+                  return Effect.undefined;
+                }),
               )
+            : undefined;
+        let lineageIndependentReviewer = false;
+        let lineageRoleFromParent: string | undefined;
+        let lineageLookupFailed = false;
+        let currentLineageThread:
+          | Pick<OrchestrationV2ThreadShell, "id" | "title" | "lineage" | "delegatedFrom">
+          | undefined = projection.thread;
+        const visitedLineage = new Set<ThreadId>();
+        for (
+          let depth = 0;
+          depth <= MAX_LINEAGE_DEPTH && currentLineageThread !== undefined;
+          depth += 1
+        ) {
+          const currentId: ThreadId = currentLineageThread.id;
+          if (visitedLineage.has(currentId)) break;
+          visitedLineage.add(currentId);
+          if (currentLineageThread.delegatedFrom != null) {
+            let openingPrompt: string | undefined;
+            if (depth === 0) {
+              openingPrompt = contextTask;
+            } else {
+              const promptRecord = yield* projectionStore
+                .getThreadRecords(currentId, ["messages"], { messageRoles: ["user"] })
+                .pipe(
+                  Effect.catchCause(() => {
+                    lineageLookupFailed = true;
+                    return Effect.undefined;
+                  }),
+                );
+              openingPrompt = promptRecord?.messages[0]?.text;
+            }
+            if (openingPrompt === undefined) {
+              lineageLookupFailed = true;
+            } else if (
+              isIndependentReviewerRole(
+                delegatedRoleFromPrompt(openingPrompt),
+                openingPrompt,
+                currentLineageThread.title,
+              )
+            ) {
+              lineageIndependentReviewer = true;
+            } else if (depth === 0) {
+              lineageRoleFromParent = normalizeDelegatedRole(
+                delegatedRoleFromPrompt(openingPrompt),
+              )?.toLowerCase();
+            }
+            break;
+          }
+          const parentId: ThreadId | null =
+            currentLineageThread.lineage.relationshipToParent === "subagent"
+              ? currentLineageThread.lineage.parentThreadId
+              : null;
+          if (parentId === null) break;
+          if (depth === MAX_LINEAGE_DEPTH || visitedLineage.has(parentId)) {
+            lineageLookupFailed = true;
+            break;
+          }
+          const parentRecord:
+            | {
+                readonly thread: Pick<
+                  OrchestrationV2ThreadShell,
+                  "id" | "title" | "lineage" | "delegatedFrom"
+                >;
+                readonly subagents: ReadonlyArray<OrchestrationV2Subagent>;
+              }
+            | undefined = yield* projectionStore
+            .getThreadRecords(parentId, ["subagents"], { subagentChildThreadIds: [currentId] })
+            .pipe(
+              Effect.catchCause(() => {
+                lineageLookupFailed = true;
+                return Effect.undefined;
+              }),
+            );
+          if (parentRecord === undefined) break;
+          const matchedTask =
+            parentRecord.subagents.find(
+              (task) => task.origin === "app_owned" && task.childThreadId === currentId,
+            ) ??
+            (depth === 0 && delegatedTaskId !== undefined
+              ? parentRecord.subagents.find(
+                  (task) => task.origin === "app_owned" && task.id === delegatedTaskId,
+                )
+              : undefined);
+          if (matchedTask !== undefined) {
+            if (
+              isIndependentReviewerTask(
+                matchedTask,
+                matchedTask.title ?? currentLineageThread.title,
+              )
+            ) {
+              lineageIndependentReviewer = true;
+              if (depth === 0 && matchedTask.assignedRole !== undefined) {
+                const normalizedAssigned = matchedTask.assignedRole.trim().toLowerCase();
+                if (normalizedAssigned.length > 0) lineageRoleFromParent = normalizedAssigned;
+              }
+              break;
+            }
+            if (depth === 0) {
+              const evidence = delegatedRoleEvidence(matchedTask, currentLineageThread.title);
+              const normalizedAssigned = matchedTask.assignedRole?.trim().toLowerCase();
+              lineageRoleFromParent =
+                normalizeDelegatedRole(
+                  evidence.role ?? delegatedRoleFromPrompt(evidence.prompt),
+                )?.toLowerCase() ??
+                (normalizedAssigned !== undefined && normalizedAssigned.length > 0
+                  ? normalizedAssigned
+                  : undefined);
+            }
+          }
+          if (parentRecord.thread.id === currentId) break;
+          currentLineageThread = parentRecord.thread;
+        }
+        const resolvedDelegatedRole = lineageIndependentReviewer
+          ? lineageRoleFromParent !== undefined && isIndependentReviewerRole(lineageRoleFromParent)
+            ? lineageRoleFromParent
+            : "reviewer"
+          : (taskContext?.ownerRole ?? lineageRoleFromParent ?? inferredDelegatedRole);
+        const roleEstablished =
+          resolvedDelegatedRole !== undefined &&
+          !lineageLookupFailed &&
+          (!taskContextReadFailed || lineageRoleFromParent !== undefined);
+        const omitPeerNotes = lineageIndependentReviewer || !roleEstablished;
+        const lessonRole = isLessonRole(resolvedDelegatedRole)
+          ? resolvedDelegatedRole
+          : lineageIndependentReviewer
+            ? "reviewer"
             : undefined;
         const selection = yield* loadSimContext({
           root: primaryRoot,
           ...(teamScope === undefined ? {} : { teamScope, skipTelemetry: true }),
           omitEmptyTeamState: true,
+          omitPeerNotes,
           activeChecklistItemId: taskContext?.checklistItemId,
-          delegatedRole: taskContext?.ownerRole ?? inferredDelegatedRole,
+          delegatedRole: resolvedDelegatedRole,
           lessonRootBinding: binding,
           model: run.modelSelection.model,
-          domain: inferSimMemoryDomain({ task: contextTask, role: inferredDelegatedRole }),
+          domain: inferSimMemoryDomain({ task: contextTask, role: resolvedDelegatedRole }),
           fallbackRoot: project?.workspaceRoot,
           task: contextTask,
-          role: isLessonRole(inferredDelegatedRole) ? inferredDelegatedRole : undefined,
+          role: lessonRole,
         }).pipe(Effect.catchCause(() => Effect.undefined));
         if (
           selection?.text !== undefined &&

@@ -7,6 +7,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 
 import {
   boundRunWorkspaceRoot,
@@ -19,6 +20,7 @@ import {
   DELEGATED_ROOT_SKILL_EXCERPT_MAX_BYTES,
   DELEGATED_ROOT_TRUNCATION_MARKER,
   loadPreinjectedRootContext,
+  loadPreinjectedRootContextWithSelection,
   ORCHESTRATOR_PREINJECTED_TOOL_NAMES,
   resolveWorkspaceTargetRoot,
   selectWorkspaceRoot,
@@ -26,6 +28,7 @@ import {
 } from "./delegatedRootContext.ts";
 import { NodeId, ProjectId, ThreadId } from "@egresscode/contracts";
 import * as ServerConfig from "../config.ts";
+import * as ExecutionTelemetryMonitor from "../orchestration-v2/ExecutionTelemetryMonitor.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { resolveRegisteredProjectLessonPath } from "./projectLessonStorage.ts";
 import {
@@ -1775,6 +1778,143 @@ describe("delegatedRootContext", () => {
             expect(coderContext!).toContain("Scratchpad:");
             expect(coderContext!).toContain("SECRET_VERIFIED_FACT_PROSE_MUST_NOT_LEAK_TO_REVIEWER");
           }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, configLayer)));
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "omits empty <preinjected_team_state> on direct loader calls when adaptive-decision read fails",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-adaptive-fail-root-" });
+          yield* fs.writeFileString(
+            path.join(root, "AGENTS.md"),
+            "# Workspace Rules\nKeep workspace instructions intact.\n",
+          );
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-adaptive-fail-" }),
+            ),
+          );
+          let indexReadFailures = 0;
+          const failingFs: FileSystem.FileSystem = {
+            ...fs,
+            readFileString: (filePath, encoding) => {
+              if (path.basename(filePath) === "scratchpad-index.json") {
+                indexReadFailures += 1;
+                return Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "readFileString",
+                    pathOrDescriptor: filePath,
+                    description: "Simulated adaptive-decision read failure",
+                  }),
+                );
+              }
+              return fs.readFileString(filePath, encoding);
+            },
+          };
+
+          yield* Effect.gen(function* () {
+            const teamScope = yield* teamScratchpadScope(
+              ThreadId.make("thread:adaptive-decision-fail"),
+            );
+            const loader = createDelegatedRootContextLoader();
+            const result = yield* loadPreinjectedRootContextWithSelection(loader, {
+              root,
+              teamScope,
+              role: "coder",
+              task: "Inspect workspace.",
+            });
+            expect(indexReadFailures).toBeGreaterThanOrEqual(1);
+            expect(result.text).toBeDefined();
+            expect(result.text!).toContain(`<preinjected_workspace_context root="${root}">`);
+            expect(result.text!).toContain("Keep workspace instructions intact.");
+            expect(result.text!).not.toContain("<preinjected_team_state");
+          }).pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                NodeServices.layer,
+                configLayer,
+                Layer.succeed(FileSystem.FileSystem, failingFs),
+              ),
+            ),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "records exact UTF-8 telemetry bytes for direct loader workspace fallback when team reads fail",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-direct-telemetry-root-" });
+          yield* fs.writeFileString(
+            path.join(root, "AGENTS.md"),
+            "# Workspace Rules — Fallback\nKeep telemetry exact ✓.\n",
+          );
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-direct-telemetry-" }),
+            ),
+          );
+          const monitor = yield* ExecutionTelemetryMonitor.makeExecutionTelemetryMonitor();
+          let checklistReadFailures = 0;
+          const failingFs: FileSystem.FileSystem = {
+            ...fs,
+            readFileString: (filePath, encoding) => {
+              if (path.basename(filePath) === "checklist.md") {
+                checklistReadFailures += 1;
+                return Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "readFileString",
+                    pathOrDescriptor: filePath,
+                    description: "Simulated checklist read failure",
+                  }),
+                );
+              }
+              return fs.readFileString(filePath, encoding);
+            },
+          };
+
+          yield* Effect.gen(function* () {
+            const teamScope = yield* teamScratchpadScope(
+              ThreadId.make("thread:direct-telemetry-fallback"),
+            );
+            const loader = createDelegatedRootContextLoader();
+            const result = yield* loadPreinjectedRootContextWithSelection(loader, {
+              root,
+              teamScope,
+              role: "coder",
+              task: "Inspect workspace.",
+            });
+            expect(checklistReadFailures).toBe(1);
+            expect(result.text).toBeDefined();
+            expect(result.text!).toContain(`<preinjected_workspace_context root="${root}">`);
+            expect(result.text!).not.toContain("<preinjected_team_state");
+
+            const snapshot = yield* monitor.getSnapshot(teamScope.teamThreadId);
+            expect(snapshot.contextInjectionBytes).toBe(Buffer.byteLength(result.text!, "utf8"));
+            expect(snapshot.contextInjectionBytes).toBeGreaterThan(0);
+          }).pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                NodeServices.layer,
+                configLayer,
+                Layer.succeed(FileSystem.FileSystem, failingFs),
+                Layer.succeed(ExecutionTelemetryMonitor.ExecutionTelemetryMonitor, monitor),
+              ),
+            ),
+          );
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );
