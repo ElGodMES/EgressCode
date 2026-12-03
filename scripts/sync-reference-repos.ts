@@ -4,13 +4,17 @@ import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import type * as PlatformError from "effect/PlatformError";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { Command, Flag } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as HostProcess from "@egresscode/shared/HostProcess";
 import { fromYaml } from "@egresscode/shared/schemaYaml";
 
 import { referenceRepos, type ReferenceRepo } from "./lib/reference-repos.ts";
@@ -61,17 +65,14 @@ export class ReferenceRepoVersionResolutionError extends Schema.TaggedError<Refe
     repoId: Schema.String,
     sourcePath: Schema.String,
     packageVersionPath: Schema.Array(Schema.String),
+    message: Schema.String,
   },
-) {
-  override get message(): string {
-    return `No version was found for reference repo "${this.repoId}" at ${this.sourcePath}:${this.packageVersionPath.join(".")}.`;
-  }
-}
+) {}
 
 export class ReferenceRepoGitError extends Schema.TaggedError<ReferenceRepoGitError>()(
   "ReferenceRepoGitError",
   {
-    operation: Schema.Literals(["spawn", "communicate", "exit"]),
+    operation: Schema.Literals(["spawn", "communicate", "exit", "verify"]),
     repoId: Schema.String,
     command: Schema.String,
     ref: Schema.String,
@@ -89,23 +90,16 @@ export class ReferenceRepoGitError extends Schema.TaggedError<ReferenceRepoGitEr
 
 export class ReferenceRepoFileSystemError extends Schema.TaggedError<ReferenceRepoFileSystemError>()(
   "ReferenceRepoFileSystemError",
-  {
-    repoId: Schema.String,
-    prefix: Schema.String,
-    cause: Schema.Defect(),
-  },
-) {
-  override get message(): string {
-    return `Replacing ${this.prefix} for reference repo "${this.repoId}" failed.`;
-  }
-}
+  { message: Schema.String, cause: Schema.optional(Schema.Defect()) },
+) {}
 
 export type ReferenceRepoSyncError =
   | ReferenceRepoSelectionError
   | ReferenceRepoVersionSourceError
   | ReferenceRepoVersionResolutionError
   | ReferenceRepoGitError
-  | ReferenceRepoFileSystemError;
+  | ReferenceRepoFileSystemError
+  | PlatformError.PlatformError;
 
 const decodeJsonSource = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeYamlSource = Schema.decodeEffect(fromYaml(Schema.Unknown));
@@ -176,7 +170,12 @@ export const resolveReferenceRepoRef = Effect.fn("resolveReferenceRepoRef")(func
   latest: boolean,
 ) {
   if (latest) {
-    return repo.latestRef;
+    return yield* new ReferenceRepoVersionResolutionError({
+      repoId: repo.id,
+      sourcePath: repo.versionSourcePath,
+      packageVersionPath: repo.packageVersionPath,
+      message: `Reference repo "${repo.id}" requires an exact pin. Remove --latest to hydrate it.`,
+    });
   }
 
   const fs = yield* FileSystem.FileSystem;
@@ -196,11 +195,12 @@ export const resolveReferenceRepoRef = Effect.fn("resolveReferenceRepoRef")(func
   const versionSource = yield* decodeVersionSource(repo, versionSourcePath, versionSourceContent);
   const version = readNestedString(versionSource, repo.packageVersionPath);
 
-  if (!version) {
+  if (version !== repo.pinnedVersion) {
     return yield* new ReferenceRepoVersionResolutionError({
       repoId: repo.id,
       sourcePath: versionSourcePath,
       packageVersionPath: repo.packageVersionPath,
+      message: `Expected ${repo.packageVersionPath.join(".")} in ${versionSourcePath} to match pin ${repo.pinnedVersion}, found ${version ?? "no version"}.`,
     });
   }
 
@@ -208,7 +208,7 @@ export const resolveReferenceRepoRef = Effect.fn("resolveReferenceRepoRef")(func
 });
 
 /**
- * Shallow-clone the upstream ref into a temp dir and copy its files into `.repos/<id>`.
+ * Stage the clone on the same filesystem as the cache so publishing can use a rename.
  * Never fetch upstream into this repo: its tags and shallow boundaries break `git fetch`.
  */
 export const planReferenceRepoSync = Effect.fn("planReferenceRepoSync")(function* (
@@ -224,6 +224,7 @@ export const planReferenceRepoSync = Effect.fn("planReferenceRepoSync")(function
     cloneArgs: [
       "clone",
       "--quiet",
+      "--no-checkout",
       "--depth=1",
       "--no-tags",
       "--single-branch",
@@ -232,6 +233,15 @@ export const planReferenceRepoSync = Effect.fn("planReferenceRepoSync")(function
     ],
   } satisfies ReferenceRepoSyncPlan;
 });
+
+const gitRepositorySelectors = new Set([
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_COMMON_DIR",
+  "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+]);
 
 const runGit = Effect.fn("runGit")(function* (
   plan: ReferenceRepoSyncPlan,
@@ -245,8 +255,15 @@ const runGit = Effect.fn("runGit")(function* (
     ref: plan.ref,
     cwd,
   } as const;
+  // Git hooks can export their own repository and index. Keep all writes inside the clone.
+  const inherited = yield* HostProcess.Environment;
+  const env = Object.fromEntries(
+    Object.entries(inherited).filter(([name]) => !gitRepositorySelectors.has(name.toUpperCase())),
+  );
+  const platform = yield* HostProcess.Platform;
+  const gitArgs = platform === "win32" ? ["-c", "core.longpaths=true", ...args] : args;
   const child = yield* spawner
-    .spawn(ChildProcess.make("git", [...args], { cwd }))
+    .spawn(ChildProcess.make("git", gitArgs, { cwd, env }))
     .pipe(
       Effect.mapError(
         (cause) => new ReferenceRepoGitError({ ...errorContext, operation: "spawn", cause }),
@@ -275,52 +292,130 @@ const runGit = Effect.fn("runGit")(function* (
   }
 
   return stdout;
+}, Effect.scoped);
+
+const checkDirectory = Effect.fn("checkReferenceDirectory")(function* (
+  directory: string,
+  allowMissing = false,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const info = yield* fs
+    .lstat(directory)
+    .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
+  if (!info && allowMissing) return false;
+  if (info?.type !== "Directory") {
+    return yield* new ReferenceRepoFileSystemError({
+      message: `Expected a directory at ${directory}, found ${info?.type ?? "no entry"}.`,
+    });
+  }
+  return true;
 });
 
-const applyReferenceRepoSync = Effect.fn("applyReferenceRepoSync")(function* (
+const publishSnapshot = Effect.fn("publishReferenceSnapshot")(function* (
+  checkout: string,
+  target: string,
+  backup: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  yield* checkDirectory(checkout);
+  if (!(yield* checkDirectory(target, true))) return yield* fs.rename(checkout, target);
+  yield* fs.rename(target, backup);
+  yield* fs.rename(checkout, target).pipe(
+    Effect.tapError((installError) =>
+      fs.rename(backup, target).pipe(
+        Effect.mapError(
+          (restoreError) =>
+            new ReferenceRepoFileSystemError({
+              message: `Failed to install ${target} (${installError.message}) and restore it (${restoreError.message}). The previous snapshot is at ${backup}.`,
+              cause: restoreError,
+            }),
+        ),
+      ),
+    ),
+  );
+}, Effect.uninterruptible);
+
+export const applyReferenceRepoSync = Effect.fn("applyReferenceRepoSync")(function* (
   rootDir: string,
   plan: ReferenceRepoSyncPlan,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const { repo } = plan;
+  const platform = yield* HostProcess.Platform;
+  const { repo, ref } = plan;
   const target = path.join(rootDir, repo.prefix);
-  const mapFsError = Effect.mapError(
-    (cause: unknown) =>
-      new ReferenceRepoFileSystemError({ repoId: repo.id, prefix: repo.prefix, cause }),
+  const parent = path.dirname(target);
+  const lock = path.join(parent, `.sync-${repo.id}`);
+  const checkout = path.join(lock, "checkout");
+  const backup = path.join(lock, "previous");
+  const checkLockDirectory = Effect.gen(function* () {
+    yield* checkDirectory(rootDir);
+    yield* checkDirectory(parent);
+    yield* checkDirectory(lock);
+  });
+
+  yield* checkDirectory(rootDir);
+  yield* fs.makeDirectory(parent, { recursive: true });
+  yield* checkDirectory(parent);
+  yield* Effect.acquireUseRelease(
+    fs.makeDirectory(lock).pipe(
+      Effect.catchReason("PlatformError", "AlreadyExists", () =>
+        Effect.fail(
+          new ReferenceRepoFileSystemError({
+            message: `A refresh holds ${lock}. If it was interrupted, check ${backup} for the previous snapshot before removing the lock.`,
+          }),
+        ),
+      ),
+    ),
+    () =>
+      Effect.gen(function* () {
+        yield* checkDirectory(target, true);
+        yield* runGit(plan, lock, [...plan.cloneArgs, checkout]);
+        // --branch also accepts branch names. Verify the tag itself, including annotated tags.
+        const refs = yield* runGit(plan, checkout, [
+          "rev-parse",
+          "HEAD",
+          `refs/tags/${ref}^{commit}`,
+        ]);
+        const [head, tag] = refs.trim().split(/\r?\n/);
+        if (head !== repo.commit || tag !== repo.commit) {
+          return yield* new ReferenceRepoGitError({
+            repoId: repo.id,
+            command: "rev-parse",
+            ref,
+            cwd: checkout,
+            operation: "verify",
+            stderr: `Expected ${repo.commit}, found HEAD ${head} and tag ${tag}.`,
+          });
+        }
+        yield* runGit(plan, checkout, ["checkout", "--detach", repo.commit]);
+        yield* checkLockDirectory;
+        yield* checkDirectory(checkout);
+        yield* fs.remove(path.join(checkout, ".git"), { recursive: true });
+        // Windows can briefly deny a rename after checkout. Roll back before each retry
+        // so the previous snapshot remains available during the delay.
+        yield* checkLockDirectory.pipe(
+          Effect.andThen(publishSnapshot(checkout, target, backup)),
+          Effect.retry({
+            while: (error) =>
+              platform === "win32" &&
+              error._tag === "PlatformError" &&
+              error.reason.method === "rename" &&
+              (error.reason._tag === "PermissionDenied" || error.reason._tag === "Busy"),
+            schedule: Schedule.exponential("50 millis"),
+            times: 6,
+          }),
+        );
+      }),
+    (_, exit) =>
+      Effect.gen(function* () {
+        yield* checkLockDirectory;
+        // A failed restore leaves the lock and its backup together for manual recovery.
+        if (Exit.isFailure(exit) && (yield* checkDirectory(backup, true))) return;
+        yield* fs.remove(lock, { recursive: true });
+      }).pipe(Effect.catch((error) => Effect.logWarning(`Could not clean up ${lock}.`, error))),
   );
-
-  // Clone next to the target so a rename moves it into place: same filesystem, and
-  // relative symlinks stay relative (`fs.copy` rewrites them to absolute temp paths).
-  yield* fs.makeDirectory(path.dirname(target), { recursive: true }).pipe(mapFsError);
-  const tempDir = yield* fs
-    .makeTempDirectoryScoped({ directory: path.dirname(target), prefix: `.sync-${repo.id}-` })
-    .pipe(mapFsError);
-  const checkout = path.join(tempDir, "checkout");
-  yield* runGit(plan, rootDir, [...plan.cloneArgs, checkout]);
-  const commit = (yield* runGit(plan, checkout, ["rev-parse", "HEAD"])).trim();
-
-  yield* Effect.gen(function* () {
-    yield* fs.remove(path.join(checkout, ".git"), { recursive: true });
-    yield* fs.remove(target, { recursive: true, force: true });
-    yield* fs.rename(checkout, target);
-  }).pipe(mapFsError);
-
-  yield* runGit(plan, rootDir, ["add", "--all", "--", repo.prefix]);
-  const status = yield* runGit(plan, rootDir, ["status", "--porcelain", "--", repo.prefix]);
-  if (status.trim().length === 0) {
-    yield* Console.log(`${repo.id} is already at ${plan.ref}.`);
-    return;
-  }
-  yield* runGit(plan, rootDir, [
-    "commit",
-    "--quiet",
-    "--message",
-    `chore(repos): sync ${repo.id} to ${plan.ref}\n\nUpstream: ${repo.repository} ${commit}`,
-    "--",
-    repo.prefix,
-  ]);
-  yield* Console.log(`Committed ${repo.prefix} at ${plan.ref} (${commit.slice(0, 12)}).`);
+  yield* Console.log(`Hydrated ${repo.prefix} at ${ref} (${repo.commit.slice(0, 12)}).`);
 });
 
 export const syncReferenceRepos = Effect.fn("syncReferenceRepos")(function* (
@@ -329,14 +424,14 @@ export const syncReferenceRepos = Effect.fn("syncReferenceRepos")(function* (
   const path = yield* Path.Path;
   const rootDir = path.resolve(options.rootDir ?? process.cwd());
   const repos = yield* getSelectedRepos(options.repoId);
-  const plans: Array<ReferenceRepoSyncPlan> = [];
+  const plans = yield* Effect.forEach(repos, (repo) =>
+    planReferenceRepoSync(repo, rootDir, options.latest ?? false),
+  );
 
-  for (const repo of repos) {
-    const plan = yield* planReferenceRepoSync(repo, rootDir, options.latest ?? false);
-    plans.push(plan);
-    yield* Console.log(`Syncing ${repo.id} from ${plan.ref} (shallow clone, no history).`);
+  for (const plan of plans) {
+    yield* Console.log(`Syncing ${plan.repo.id} from ${plan.ref} (${plan.repo.commit}).`);
     if (!(options.dryRun ?? false)) {
-      yield* applyReferenceRepoSync(rootDir, plan).pipe(Effect.scoped);
+      yield* applyReferenceRepoSync(rootDir, plan);
     }
   }
 
@@ -351,9 +446,7 @@ export const syncReferenceReposCommand = Command.make(
       Flag.optional,
     ),
     latest: Flag.Boolean("latest").pipe(
-      Flag.withDescription(
-        "Sync each repo from its latest branch instead of the installed version.",
-      ),
+      Flag.withDescription("Unsupported: snapshots require pinned versions and commits."),
       Flag.withDefault(false),
     ),
     root: Flag.String("root").pipe(
@@ -361,7 +454,7 @@ export const syncReferenceReposCommand = Command.make(
       Flag.optional,
     ),
     dryRun: Flag.Boolean("dry-run").pipe(
-      Flag.withDescription("Print the planned syncs without cloning or committing."),
+      Flag.withDescription("Print the planned syncs without cloning."),
       Flag.withDefault(false),
     ),
   },
@@ -372,7 +465,7 @@ export const syncReferenceReposCommand = Command.make(
       latest,
       dryRun,
     }),
-).pipe(Command.withDescription("Sync vendored reference repositories under .repos/."));
+).pipe(Command.withDescription("Hydrate pinned reference repositories under .repos/."));
 
 if (import.meta.main) {
   Command.run(syncReferenceReposCommand, { version: "0.0.0" }).pipe(

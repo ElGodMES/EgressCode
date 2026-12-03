@@ -28,6 +28,7 @@ squashfs-root/
 .vercel
 .gstack/
 .plans/
+/.repos/
 /audits/
 dist-electron/
 dist-desktop/
