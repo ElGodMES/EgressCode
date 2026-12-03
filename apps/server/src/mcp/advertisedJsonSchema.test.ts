@@ -151,6 +151,20 @@ it("omits UnadvertisedAliases from top-level and nested object properties", () =
   expect(
     decodeRead({
       path: "src/app.ts",
+      startLine: 2,
+      EndLine: 8,
+      MaxLines: 3,
+      reads: [{ path: "src/b.ts", StartLine: 4, endLine: 9, maxLines: 2 }],
+    }),
+  ).toMatchObject({
+    startLine: 2,
+    EndLine: 8,
+    MaxLines: 3,
+    reads: [{ StartLine: 4, endLine: 9, maxLines: 2 }],
+  });
+  expect(
+    decodeRead({
+      path: "src/app.ts",
       symbol: "run",
       contextLines: 3,
       force: true,
@@ -177,6 +191,13 @@ it("advertises aligned workspace, lesson, scratchpad, and checklist schema bound
     maximum: MAX_DIFF_MAX_LINES,
   });
   expect(diffProps.paths).toMatchObject({ maxItems: 200 });
+  expect(diffProps.force).toMatchObject({ type: "boolean" });
+  expect(diffProps.baseSha).toBeUndefined();
+  const decodeDiff = Schema.decodeUnknownSync(WorkspaceToolkit.tools.ec_diff.parametersSchema);
+  expect(decodeDiff({ baseSha: "abc123", force: true })).toMatchObject({
+    baseSha: "abc123",
+    force: true,
+  });
 
   const lessonReadProps = propertiesOf(LessonToolkit.tools.ec_lesson_read);
   expect(lessonReadProps.limit).toMatchObject({
