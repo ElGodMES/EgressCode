@@ -315,6 +315,46 @@ describe("delegatedRootContext", () => {
     ).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("keeps the near-cap operational core and points to omitted guidance", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-root-ctx-core-" });
+        const core = [
+          "# Guide",
+          "## Commands",
+          ...Array.from({ length: 49 }, () => `- ${"é".repeat(55)}`),
+          "## Coding conventions",
+          "```ts",
+          "const lastRule = true;",
+          "```",
+        ].join("\n");
+        yield* fs.writeFileString(
+          path.join(root, "AGENTS.md"),
+          [
+            core,
+            "## Product story",
+            "Narrative ".repeat(100),
+            ...Array.from(
+              { length: 12 },
+              (_, index) => `## Appendix with background narrative ${index}\nNotes.`,
+            ),
+          ].join("\n"),
+        );
+
+        const context = (yield* createDelegatedRootContextLoader().load({ root, task: "Update" }))!;
+        const guidance = context
+          .split("### AGENTS.md\n")[1]!
+          .split("\n</preinjected_workspace_context>")[0]!;
+        expect(guidance.startsWith(`${core}\n`)).toBe(true);
+        expect(guidance).toContain(DELEGATED_ROOT_TRUNCATION_MARKER);
+        expect(guidance).toContain("- ## Product story (L56-57)");
+        expect(utf8ByteLength(guidance)).toBeLessThanOrEqual(DELEGATED_ROOT_AGENTS_MAX_BYTES);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("selects nested subsections and retains complete lines of oversized rules", () =>
     Effect.scoped(
       Effect.gen(function* () {

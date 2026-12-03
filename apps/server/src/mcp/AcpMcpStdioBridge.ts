@@ -12,6 +12,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
 
 import { discardResponseBody, responsePayloads } from "@egresscode/shared/mcpResponsePayloads";
+import { stripLessonCreationReceipt } from "./lessonCreationReceipt.ts";
 
 /** ACP mandates stdio MCP support; HTTP/SSE support varies. */
 
@@ -268,11 +269,12 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
       ): Effect.fn.Return<void> {
         for (const entry of Array.isArray(payload) ? payload : [payload]) {
           protocolVersion = protocolVersionOf(entry) ?? protocolVersion;
-          const response =
-            typeof entry === "object" && entry !== null && "result" in entry && "id" in entry
-              ? { ...entry, result: deduplicateStructuredToolResult(entry.result) }
-              : entry;
-          yield* writeMessage(response);
+          if (typeof entry === "object" && entry !== null && "result" in entry) {
+            const result = modelVisibleToolResult(entry.result);
+            yield* writeMessage(result === entry.result ? entry : { ...entry, result });
+          } else {
+            yield* writeMessage(entry);
+          }
         }
       });
 
@@ -502,10 +504,11 @@ export async function runAcpMcpCliFastPath(
       arguments: parsed as Record<string, unknown>,
     }),
   );
-  process.stdout.write(`${JSON.stringify(deduplicateStructuredToolResult(result))}\n`);
+  process.stdout.write(`${JSON.stringify(modelVisibleToolResult(result))}\n`);
 }
 
-function deduplicateStructuredToolResult(result: unknown): unknown {
+function modelVisibleToolResult(rawResult: unknown): unknown {
+  const result = stripLessonCreationReceipt(rawResult);
   if (
     typeof result === "object" &&
     result !== null &&

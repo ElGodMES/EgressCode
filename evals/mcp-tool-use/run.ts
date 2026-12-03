@@ -202,6 +202,7 @@ const McpToolUseCall = Schema.Struct({
 const McpToolUseCallWithAlternatives = Schema.Struct({
   ...McpToolUseCall.fields,
   argsAnyOf: Schema.optional(Schema.Array(Schema.Record(Schema.String, Schema.Unknown))),
+  argsAbsent: Schema.optional(Schema.Array(Schema.String)),
   /** Every regex must match the string at its argument key. */
   argsRegex: Schema.optional(Schema.Record(Schema.String, Schema.String)),
 });
@@ -675,6 +676,7 @@ export const validateAdvertisedCallExpectations = (
       ...new Set([
         ...Object.keys(call.args ?? {}).map((key) => key.split(".")[0]!),
         ...Object.keys(call.argsRegex ?? {}).map((key) => key.split(".")[0]!),
+        ...(call.argsAbsent ?? []),
       ]),
     ];
     const anyOfGroups = (call.argsAnyOf ?? []).map((alt) => [
@@ -4203,7 +4205,7 @@ export const gradeSample = (
       return typeof value === "string" && new RegExp(pattern, "i").test(value);
     });
   const found = (
-    { tool, args = {}, argsAnyOf, argsRegex, success }: McpToolUseCall,
+    { tool, args = {}, argsAnyOf, argsAbsent, argsRegex, success }: McpToolUseCall,
     among = calls,
   ) =>
     among.some(
@@ -4212,13 +4214,16 @@ export const gradeSample = (
         (success === undefined || call.failed === false) &&
         matches(args, call.input) &&
         (argsAnyOf === undefined || argsAnyOf.some((alt) => matches(alt, call.input))) &&
+        (argsAbsent === undefined ||
+          (isRecord(call.input) && argsAbsent.every((key) => !Object.hasOwn(call.input, key)))) &&
         (argsRegex === undefined || matchesArgsRegex(argsRegex, call.input)),
     );
-  const label = ({ tool, args, argsAnyOf, argsRegex }: McpToolUseCall) =>
+  const label = ({ tool, args, argsAnyOf, argsAbsent, argsRegex }: McpToolUseCall) =>
     [
       tool,
       args ? valueText(args) : "",
       argsAnyOf ? `anyOf ${valueText(argsAnyOf)}` : "",
+      argsAbsent ? `absent ${valueText(argsAbsent)}` : "",
       argsRegex ? `regex ${valueText(argsRegex)}` : "",
     ]
       .filter(Boolean)

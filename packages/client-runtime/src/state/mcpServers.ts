@@ -29,8 +29,6 @@ export function createMcpServersEnvironmentAtoms<R, E>(
 }
 
 const KNOWN_CATALOG_DESCRIPTIONS = [
-  msg("Read and write files in the thread folder."),
-  msg("A knowledge graph the agent can keep across turns."),
   msg(
     "Read-only Postgres query access via @bytebase/dbhub. Uses DATABASE_URL as the connection string.",
   ),

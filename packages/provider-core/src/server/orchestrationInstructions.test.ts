@@ -376,7 +376,9 @@ describe("EC orchestration instructions", () => {
     assert.include(text, "ec_scratchpad");
     assert.notInclude(text, "ponytail");
     assert.notInclude(text, "superpowers");
-    assert.include(text, "filesystem");
+    assert.notInclude(text, "filesystem");
+    assert.include(text, "ec_ws_search");
+    assert.include(text, "ec_ws_read");
     assert.include(text, "SIM memory");
     assert.include(text, "Branch & Worktree Isolation");
     for (const forbidden of [

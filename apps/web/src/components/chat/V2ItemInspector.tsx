@@ -5,6 +5,11 @@ import type {
   OrchestrationV2ProjectedTurnItem,
   OrchestrationV2TurnItem,
 } from "@egresscode/contracts";
+import {
+  isEcWsReadToolCall,
+  normalizeEcWsReadToolArgs,
+  parseEcWsReadResult,
+} from "@egresscode/client-runtime/work-log/ec-ws-read-slices";
 import { ecToolResultIndicatesFailure } from "@egresscode/client-runtime/ecToolSummary";
 import {
   isJsonToolText,
@@ -33,6 +38,7 @@ import ChatMarkdown from "../ChatMarkdown";
 import { ChatMarkdownAssetImage } from "./ChatMarkdownMedia";
 import { RenderErrorBoundary } from "../RenderErrorBoundary";
 import { CommandOutputPanel, useCommandOutputStreaming } from "./CommandOutputPanel";
+import { EcWsReadOutput } from "./EcWsReadOutput";
 import { resolveExternalWebLinkHref } from "./externalLinkContextMenu";
 import type { ExpandedImagePreview } from "./ExpandedImagePreview";
 import { ShellCommandBlock } from "./ShellCommandBlock";
@@ -45,6 +51,9 @@ interface V2ItemInspectorProps {
   readonly environmentId: EnvironmentId;
   readonly cwd?: string | undefined;
   readonly workspaceRoot?: string | undefined;
+  readonly sharedEditRoot?: string | null | undefined;
+  readonly hideReadRoot?: boolean | undefined;
+  readonly readSliceIndex?: number | undefined;
   readonly onOpenToolDiff?: ((target: ToolCallDiffTarget) => void) | undefined;
   readonly onImageExpand?: ((preview: ExpandedImagePreview) => void) | undefined;
   readonly source?: TurnItemSource | undefined;
@@ -230,9 +239,12 @@ export function FetchedToolOutput(props: {
 function ToolCallBody(
   props: ToolOutputState & {
     readonly command?: string;
+    readonly sharedEditRoot?: string | null | undefined;
     readonly exitCode?: number | undefined;
     /** Replaces fetched output. */
     readonly outputSlot?: ReactNode;
+    readonly hideReadRoot?: boolean | undefined;
+    readonly representedReadPath?: string | undefined;
   },
 ) {
   const parsedDiff =
@@ -240,13 +252,17 @@ function ToolCallBody(
       ? parseToolDiffOutput(props.output, props)
       : null;
   const call = toolCallLines({ ...props, parsedDiff });
+  const args = call.args?.filter(([key, value]) => {
+    if (key === "root" && props.hideReadRoot) return false;
+    return key !== "path" || value !== props.representedReadPath;
+  });
   return (
     <div className={cn("space-y-1.5", monoClassName)}>
       <ToolOutputImages {...props} />
       {call.command ? <ShellCommandBlock command={call.command} /> : null}
-      {call.args ? (
+      {args && args.length > 0 ? (
         <ToolCallArgs
-          args={call.args}
+          args={args}
           toolName={props.toolName}
           renderCodeBlock={(value, language) => (
             <StructuredValue value={value} language={language} />
@@ -281,6 +297,22 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
   );
   const item = fetched.item;
   const outputState = fetched.output;
+  const dynamicArgs =
+    item.type === "dynamic_tool" ? normalizeEcWsReadToolArgs(item.input) : undefined;
+  const isWorkspaceRead =
+    item.type === "dynamic_tool" &&
+    isEcWsReadToolCall({ toolName: item.toolName, title: item.title, args: dynamicArgs });
+  const readBlocks =
+    isWorkspaceRead &&
+    item.status === "completed" &&
+    !item.outputOmitted &&
+    !ecToolResultIndicatesFailure(item.output)
+      ? parseEcWsReadResult(item.output, { workspaceRoot: props.workspaceRoot })
+      : null;
+  const showRead = readBlocks?.some((block) => block.kind === "source" || block.kind === "empty");
+  const onlySlice = showRead && readBlocks?.length === 1 ? readBlocks[0]?.slice : undefined;
+  const representedReadPath =
+    onlySlice && onlySlice.rawPath === onlySlice.displayPath ? onlySlice.displayPath : undefined;
   useInitialOutputReady(streamsOutput || outputState.pending, props.onInitialOutputReady);
   return (
     <div className="space-y-2 text-xs" data-v2-item-inspector={item.type}>
@@ -422,7 +454,15 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
         <ToolCallBody
           toolName={item.toolName}
           title={item.title}
-          args={item.input}
+          args={showRead ? dynamicArgs : item.input}
+          sharedEditRoot={props.sharedEditRoot}
+          hideReadRoot={isWorkspaceRead && props.hideReadRoot}
+          representedReadPath={representedReadPath}
+          outputSlot={
+            showRead && readBlocks ? (
+              <EcWsReadOutput blocks={readBlocks} sliceIndex={props.readSliceIndex} />
+            ) : undefined
+          }
           status={item.status}
           failed={ecToolResultIndicatesFailure(item.output)}
           {...outputState}

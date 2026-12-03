@@ -5,6 +5,12 @@ commands, tool inputs, status, and exit codes. Expand a tool call to see its out
 command's output updates live, and long output shows only its most recent part. Use **Open diff** on
 a file change to review its contents.
 
+Consecutive workspace reads can appear as one **Read workspace files** row. The label counts calls,
+and the file count counts distinct files across those calls. Open the row and choose a slice to
+see the lines the agent actually received, including their original line numbers. Failed reads
+and reads that returned only a notice still show their original tool details. A current-file
+preview reads from disk separately, so it may differ from the recorded output.
+
 EC Orchestrator summaries describe the actions taken, such as **Ran 2 commands and sent messages
 to 3 threads**. Repeated messages to the same destinations show both counts: **Sent 5 messages to
 2 threads**. Thread creation counts the threads returned by the tool, including batches.

@@ -30,6 +30,7 @@ import {
   isEcLessonReadWorkEntry,
 } from "@egresscode/client-runtime/work-log/tool-diff";
 import {
+  isEcWsReadWorkEntry,
   parseEcWsReadSlicesFromWorkEntry,
   resolveEcWsReadTimestampMs,
 } from "@egresscode/client-runtime/work-log/ec-ws-read-slices";
@@ -311,6 +312,9 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
   );
   const [slicePreviewOpen, setSlicePreviewOpen] = useState(false);
   const effectiveWorkspaceRoot = workspaceRoot ?? ctx.workspaceRoot ?? ctx.markdownCwd;
+  const usesRecordedReadInspector = Boolean(
+    workEntry.projectedItem && isEcWsReadWorkEntry(workEntry),
+  );
   const ecWsReadSlices = parseEcWsReadSlicesFromWorkEntry(workEntry, {
     workspaceRoot: effectiveWorkspaceRoot,
   });
@@ -468,6 +472,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
   const plainOutput =
     toolGroupAction(workEntry) === "read" &&
     !isEcDiffWorkEntry(workEntry) &&
+    !usesRecordedReadInspector &&
     !isEcLessonReadWorkEntry(workEntry)
       ? workEntryReadOutput(workEntry, workspaceRoot)
       : skill
@@ -718,7 +723,9 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
         </>
       }
     >
-      {ecWsReadSlices !== null && ecWsReadSlices.length > 0 ? (
+      {ecWsReadSlices !== null &&
+      ecWsReadSlices.length > 0 &&
+      (!usesRecordedReadInspector || !expanded || slicePreviewOpen) ? (
         <EcWsReadSlicePreview
           slices={ecWsReadSlices}
           environmentId={ctx.activeThreadEnvironmentId}
@@ -762,7 +769,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
               projectedItem={workEntry.projectedItem}
               environmentId={ctx.activeThreadEnvironmentId}
               cwd={ctx.markdownCwd}
-              workspaceRoot={workspaceRoot}
+              workspaceRoot={effectiveWorkspaceRoot}
               onOpenToolDiff={ctx.onOpenToolDiff}
               onImageExpand={expandImage}
               source={ctx.turnItemSource}

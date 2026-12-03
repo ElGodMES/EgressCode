@@ -44,6 +44,7 @@ import {
 } from "@egresscode/client-runtime/work-log/presentation";
 import {
   isEcDiffWorkEntry,
+  isEcWsReplaceWorkEntry,
   isEcLessonReadWorkEntry,
 } from "@egresscode/client-runtime/work-log/tool-diff";
 import type { ToolCallVisibility } from "@egresscode/contracts/settings";
@@ -2256,6 +2257,30 @@ function appendPresentedFeedEntry(
   }
 }
 
+function splitWorkRunAtWorkspaceEditGroups(activities: ReadonlyArray<ThreadFeedActivity>) {
+  const segments: Array<ReadonlyArray<ThreadFeedActivity>> = [];
+  let segmentStart = 0;
+  let end = 0;
+  while (end < activities.length) {
+    const start = end;
+    if (!isEcWsReplaceWorkEntry(activities[end]!.workEntry)) {
+      end += 1;
+      continue;
+    }
+    while (end < activities.length && isEcWsReplaceWorkEntry(activities[end]!.workEntry)) {
+      end += 1;
+    }
+    if (end - start < 2) continue;
+    if (segmentStart < start) segments.push(activities.slice(segmentStart, start));
+    segments.push(activities.slice(start, end));
+    segmentStart = end;
+  }
+  if (segmentStart < activities.length) {
+    segments.push(segmentStart === 0 ? activities : activities.slice(segmentStart));
+  }
+  return segments;
+}
+
 function appendActivityGroupRows(
   result: ThreadFeedEntry[],
   entry: ThreadFeedActivityGroup,
@@ -2288,27 +2313,33 @@ function appendActivityGroupRows(
   let groupableRun: ThreadFeedActivity[] = [];
   const flushGroupableRun = (isTrailingRun: boolean) => {
     if (groupableRun.length === 0) return;
-    const groupId = `work-group:${groupAnchorIdByActivityId.get(groupableRun[0]!.id) ?? groupableRun[0]!.id}`;
-    appendToolGroupRows(
-      result,
-      entry,
-      groupableRun,
-      groupId,
-      expandedWorkGroupIds,
-      activeRunId,
-      isWorking,
-      activeTail && isTrailingRun,
-      resolve,
-    );
-    const paths = workEntriesViewedImagePaths(groupableRun.map((activity) => activity.workEntry));
-    if (paths.length > 0) {
-      result.push({
-        type: "viewed-images",
-        id: `${groupId}:viewed-images`,
-        createdAt: groupableRun[0]!.createdAt,
-        runId: groupableRun[0]!.runId,
-        paths,
-      });
+    const segments = splitWorkRunAtWorkspaceEditGroups(groupableRun);
+    for (const [segmentIndex, segment] of segments.entries()) {
+      const first = segment[0]!;
+      const anchorId =
+        segmentIndex === 0 ? (groupAnchorIdByActivityId.get(first.id) ?? first.id) : first.id;
+      const groupId = `work-group:${anchorId}`;
+      appendToolGroupRows(
+        result,
+        entry,
+        segment,
+        groupId,
+        expandedWorkGroupIds,
+        activeRunId,
+        isWorking,
+        activeTail && isTrailingRun && segmentIndex === segments.length - 1,
+        resolve,
+      );
+      const paths = workEntriesViewedImagePaths(segment.map((activity) => activity.workEntry));
+      if (paths.length > 0) {
+        result.push({
+          type: "viewed-images",
+          id: `${groupId}:viewed-images`,
+          createdAt: first.createdAt,
+          runId: first.runId,
+          paths,
+        });
+      }
     }
     groupableRun = [];
   };
@@ -2351,6 +2382,16 @@ function appendToolGroupRows(
   const live = activeTail || active;
   const latestActivity = latestActiveActivity ?? activities.at(-1)!;
   const shimmer = activeTail && (active || latestActivity.status === "success");
+  if (activities.length >= 2 && activities.every((a) => isEcWsReplaceWorkEntry(a.workEntry))) {
+    result.push({
+      ...sourceGroup,
+      id: activeTail ? LIVE_ACTIVITY_ROW_ID : `work-toggle:${groupId}`,
+      createdAt: activities[0]!.createdAt,
+      activities,
+      continuesWorkLog: true,
+    });
+    return;
+  }
   const singleActivity = activities.length === 1 ? latestActivity : null;
   const groupSummary = summarizeToolGroup(
     activities.map((activity) => activity.workEntry),

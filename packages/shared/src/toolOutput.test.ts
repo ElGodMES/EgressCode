@@ -27,6 +27,103 @@ describe("unwrapAcpToolContentText", () => {
 });
 
 describe("compactDynamicToolOutput", () => {
+  it("compacts workspace edit headers without reading the entire diff", () => {
+    const header = "OK src/file.ts (1 replacement, L1-1, +2 -1)";
+    const large = header + "\n" + "+ changed line\n".repeat(2000);
+    const block = { type: "text", text: large };
+    const expected = { ecWsReplace: { path: "src/file.ts", additions: 2, deletions: 1 } };
+    for (const value of [
+      header,
+      large,
+      [block],
+      [{ type: "content", content: block }],
+      { content: [block] },
+      { output: "Finished\nCommand output:\n" + large },
+      expected,
+    ]) {
+      expect(compactDynamicToolOutput(value)).toEqual(expected);
+    }
+    expect(compactDynamicToolOutput({ isError: true, content: [block] })).toEqual({
+      isError: true,
+    });
+    expect(compactDynamicToolOutput([{ ...block }, { isError: true }])).toEqual({
+      isError: true,
+    });
+    expect(
+      compactDynamicToolOutput("OK src/file.ts (1 replacement, L1-1, +9007199254740992 -1)"),
+    ).toBeUndefined();
+  });
+
+  it("retains text metadata after an image block", () => {
+    const image = { type: "image", mimeType: "image/png", data: "abc" };
+    expect(compactDynamicToolOutput([image, { type: "text", text: '{"threadId":"t1"}' }])).toEqual({
+      threadId: "t1",
+    });
+  });
+
+  it.each(["image", "audio"])("retains text metadata after an ACP-wrapped %s block", (type) => {
+    expect(
+      compactDynamicToolOutput([
+        {
+          type: "content",
+          content: { type, mimeType: type === "image" ? "image/png" : "audio/wav", data: "abc" },
+        },
+        { type: "content", content: { type: "text", text: '{"threadId":"t1"}' } },
+      ]),
+    ).toEqual({ threadId: "t1" });
+  });
+
+  it("preserves ACP-wrapped image failures without reporting a successful edit", () => {
+    expect(
+      compactDynamicToolOutput([
+        {
+          type: "content",
+          content: { type: "image", mimeType: "image/png", data: "abc", isError: true },
+        },
+        {
+          type: "content",
+          content: { type: "text", text: "OK src/a.ts (1 replacement, L1-1, +1 -1)" },
+        },
+      ]),
+    ).toEqual({ isError: true });
+  });
+
+  it("preserves image block failures without reporting a successful edit", () => {
+    expect(
+      compactDynamicToolOutput([
+        { type: "image", mimeType: "image/png", data: "abc", isError: true },
+        { type: "text", text: "OK src/a.ts (1 replacement, L1-1, +1 -1)" },
+      ]),
+    ).toEqual({ isError: true });
+  });
+
+  it("retains the workspace root for an edit reported after an image block", () => {
+    expect(
+      compactDynamicToolOutput(
+        [
+          { type: "image", mimeType: "image/png", data: "abc" },
+          { type: "text", text: "OK src/a.ts (1 replacement, L1-1, +2 -1)" },
+        ],
+        { root: " /repo-a ", path: "src/a.ts" },
+      ),
+    ).toEqual({ ecWsReplace: { path: "src/a.ts", root: "/repo-a", additions: 2, deletions: 1 } });
+  });
+
+  it.each([undefined, "", "   "])("retains edit stats for omitted or blank roots (%j)", (root) => {
+    expect(compactDynamicToolOutput("OK src/a.ts (1 replacement, L1-1, +1 -1)", { root })).toEqual({
+      ecWsReplace: { path: "src/a.ts", additions: 1, deletions: 1 },
+    });
+  });
+
+  it.each(["x".repeat(1025), "/repo\n-a", "/repo\r-a", "\n", " ".repeat(1025)])(
+    "omits edit stats when an explicit workspace root cannot be represented",
+    (root) => {
+      expect(
+        compactDynamicToolOutput("OK src/a.ts (1 replacement, L1-1, +1 -1)", { root }),
+      ).toBeUndefined();
+    },
+  );
+
   it("extracts IDs through the MCP result envelopes used by EC summaries", () => {
     const metadata = { threadId: "thread-1", messageId: "message-1" };
     const json = JSON.stringify({ ...metadata, response: "Private response body" });

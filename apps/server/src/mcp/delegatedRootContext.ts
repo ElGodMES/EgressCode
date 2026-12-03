@@ -86,7 +86,8 @@ const SKILL_EXCERPT_MIN_SCORE = 30;
 const DEFAULT_MAX_CACHED_ROOTS = 16;
 const SKILL_DESCRIPTION_MAX_CHARS = 320;
 const SINGLE_LESSON_MAX_BYTES = 1_536;
-const AGENTS_OUTLINE_RESERVE_BYTES = 600;
+// Keep room for the source pointer without displacing the operational guidance.
+const AGENTS_OUTLINE_RESERVE_BYTES = 256;
 const OPERATIONAL_HEADING_RE =
   /\b(?:command|quick ref|script|build|test|verif|check|lint|rule|safety|guardrail|hurt yourself|convention|invariant|surface|architect|how it works|where code lives|monorepo|repo|package|layout|map|structure|setup|workflow|eval)/i;
 

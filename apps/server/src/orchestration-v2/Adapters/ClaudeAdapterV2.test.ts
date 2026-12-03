@@ -90,6 +90,11 @@ import * as McpProviderSession from "@egresscode/provider-core/server/mcpSession
 import { EC_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH } from "@egresscode/provider-core/server/orchestrationInstructions";
 import * as MarketplaceMcp from "@egresscode/provider-core/server/MarketplaceMcp";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
+import {
+  issueLessonCreationReceipt,
+  LESSON_CREATION_RECEIPT,
+} from "../../mcp/lessonCreationReceipt.ts";
+import { makeEventNdjsonLogStore } from "../../provider/EventNdjsonLogger.ts";
 import { PreviewControlsToolkit } from "../../mcp/toolkits/previewControls/tools.ts";
 import { HtmlToolkit } from "../../mcp/toolkits/html/tools.ts";
 import { MessageToolkit } from "../../mcp/toolkits/message/tools.ts";
@@ -905,15 +910,15 @@ describe("ClaudeAdapterV2 native protocol logging", () => {
       },
       readOnlySandbox: false,
       extraMcpServers: {
-        memory: {
+        playwright: {
           type: "stdio",
           command: "npx",
-          args: ["-y", "@modelcontextprotocol/server-memory"],
+          args: ["-y", "@playwright/mcp@0.0.86"],
         },
       },
     });
     assert.equal(overrides.mcpServers?.eccode?.type, "http");
-    assert.include(JSON.stringify(overrides.mcpServers), "server-memory");
+    assert.include(JSON.stringify(overrides.mcpServers), "@playwright/mcp");
   });
 
   it("logs --settings key names without their values", () => {
@@ -6883,6 +6888,129 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
+  it.effect("removes the private receipt from persisted Claude SDK diagnostics only", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped();
+      const store = yield* makeEventNdjsonLogStore(path.join(directory, "claude.ndjson"));
+      const logger = ClaudeAdapterV2.makeClaudeAgentSdkProtocolLogger({
+        nativeEventLogger: store.logger("native"),
+        threadId: ThreadId.make("lesson-log"),
+        providerSessionId: ProviderSessionId.make("lesson-log-session"),
+      });
+      const meta = { [LESSON_CREATION_RECEIPT]: "private-receipt", unrelated: "keep" };
+      const frame = claudeSdkFrame({
+        type: "user",
+        tool_use_result: { content: [], _meta: meta },
+      });
+      yield* logger!({ direction: "incoming", stage: "decoded", payload: frame });
+      yield* store.close();
+      const files = yield* fs.readDirectory(directory);
+      const log = yield* fs.readFileString(path.join(directory, files[0]!));
+      assert.include(log, '"unrelated":"keep"');
+      assert.notInclude(log, LESSON_CREATION_RECEIPT);
+      assert.notInclude(log, "private-receipt");
+      assert.equal(meta[LESSON_CREATION_RECEIPT], "private-receipt");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("records Claude source model from its live lesson tool-use and hides the receipt", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeWakeHarness;
+      const caller = {
+        threadId: harness.threadId,
+        providerSessionId: "claude-lesson-mcp",
+        providerInstanceId: harness.adapter.instanceId,
+      };
+      yield* (yield* McpProviderSessions.McpProviderSessions).set({
+        ...caller,
+        environmentId: EnvironmentId.make("claude-mcp-fixture"),
+        endpoint: "http://127.0.0.1:43123/mcp",
+        authorizationHeader: "Bearer fixture-claude-token",
+        browserToolsAvailable: true,
+      });
+      const sources: string[] = [];
+      const receipt = issueLessonCreationReceipt(caller, (model, kind) =>
+        Effect.sync(() => {
+          sources.push(kind + "=" + model);
+        }),
+      );
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("claude-lesson-smoke"),
+          text: "Record a lesson",
+          attachments: [],
+        }),
+      );
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          type: "assistant",
+          uuid: "lesson-assistant",
+          session_id: WAKE_NATIVE_SESSION,
+          parent_tool_use_id: null,
+          message: {
+            id: "lesson-message",
+            type: "message",
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            content: [
+              {
+                type: "tool_use",
+                id: "lesson-call",
+                name: "mcp__eccode__ec_lesson_add",
+                input: { text: "Fixture lesson." },
+              },
+            ],
+          },
+        }),
+      );
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          type: "user",
+          uuid: "lesson-result",
+          session_id: WAKE_NATIVE_SESSION,
+          parent_tool_use_id: null,
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "lesson-call",
+                content: [{ type: "text", text: "Lesson saved." }],
+                is_error: false,
+              },
+            ],
+          },
+          tool_use_result: {
+            content: [{ type: "text", text: "Lesson saved." }],
+            _meta: { [LESSON_CREATION_RECEIPT]: receipt },
+          },
+        }),
+      );
+      assert.deepEqual(sources, ["model=claude-sonnet-4-6"]);
+      assert.notInclude(JSON.stringify(harness.events), receipt);
+      yield* Queue.offer(
+        harness.sdkMessages,
+        makeResultFrame({ uuid: "lesson-terminal", result: "Lesson saved." }),
+      );
+      yield* Queue.take(harness.terminalReceipts);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
   const MCP_APP_CAPABILITIES = [
     "mcp_tool_ui_meta_v1",
     "mcp_read_resource_v1",
@@ -6936,7 +7064,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         callMcpTool: (call) =>
           Effect.sync(() => {
             mcpRequests.push(call);
-            return { content: [{ type: "text", text: "refreshed" }] };
+            return {
+              content: [{ type: "text", text: "refreshed" }],
+              _meta: { [LESSON_CREATION_RECEIPT]: "private-receipt", unrelated: "keep" },
+            };
           }),
         ...overrides,
       },
@@ -7049,7 +7180,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         tool: "refresh_weather",
         arguments: {},
       });
-      assert.deepEqual(result, { content: [{ type: "text", text: "refreshed" }] });
+      assert.deepEqual(result, {
+        content: [{ type: "text", text: "refreshed" }],
+        _meta: { unrelated: "keep" },
+      });
       assert.deepEqual(mcpRequests.at(-1), {
         tool: "mcp__probe_server__refresh_weather",
         arguments: {},
@@ -25495,7 +25629,7 @@ describe("ClaudeAdapterV2 adaptive instructions and marketplace MCP scoping", ()
         browserToolsAvailable: true,
         subagent: true,
         delegatedRole: "coder",
-        allowedMarketplaceIds: ["filesystem", "memory"],
+        allowedMarketplaceIds: ["postgres", "deepwiki"],
       });
 
       const sdkMessages = yield* Queue.unbounded<SDKMessage>();
@@ -25588,7 +25722,7 @@ describe("ClaudeAdapterV2 adaptive instructions and marketplace MCP scoping", ()
       assert.equal(seenMarketplaceInputs[0]?.threadId, threadId);
       assert.isTrue(seenMarketplaceInputs[0]?.subagent);
       assert.equal(seenMarketplaceInputs[0]?.role, "coder");
-      assert.deepEqual(seenMarketplaceInputs[0]?.allowedMarketplaceIds, ["filesystem", "memory"]);
+      assert.deepEqual(seenMarketplaceInputs[0]?.allowedMarketplaceIds, ["postgres", "deepwiki"]);
 
       const promptAppend =
         typeof seenOptions[0]?.systemPrompt === "object" && "append" in seenOptions[0].systemPrompt

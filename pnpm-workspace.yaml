@@ -80,9 +80,9 @@ catalog:
   tailwindcss: 4.3.3
   tldts: 7.4.2
   undici: 8.12.4
-  vite: npm:@voidzero-dev/vite-plus-core@1.4.0
-  vite-plus: 1.4.0
-  ws: 8.22.0
+  vite: npm:@voidzero-dev/vite-plus-core@1.5.1
+  vite-plus: 1.5.1
+  ws: 8.23.0
   yaml: ^2.9.0
   # Markdown pipeline: the server counts find matches with the same parser the
   # web renders with, so both must resolve to one version.
@@ -132,6 +132,32 @@ overrides:
   app-builder-lib: 26.16.1
   electron-updater: 6.8.9
   expo-modules-core: 58.0.30
+  # GHSA-ghv9-86vm-4v8m affects cross-spawn 7.x before 7.1.0.
+  "cross-spawn@>=7.0.0 <7.1.0": 7.1.0
+  # Security fixes within the existing transitive major versions.
+  "node-forge@^1": 1.4.4
+  "terser@^5": 5.51.3
+  "ws@^7": 7.5.14
+  # Upgrade the compatible ASAR and ts-morph dependencies before pinning the affected matchers.
+  "@electron/asar@^4": 4.3.4
+  "ts-morph>@ts-morph/common@~0.29.0": 0.29.1
+  "@electron/asar@4.3.4>glob": 14.0.6
+  "@expo/cli@58.1.19>glob": 14.0.6
+  "@expo/fingerprint@0.21.9>glob": 14.0.6
+  "@electron/asar@4.3.4>minimatch": 11.0.8
+  "@electron/universal@2.0.3>minimatch": 11.0.8
+  "@expo/fingerprint@0.21.9>minimatch": 11.0.8
+  "@ts-morph/common@0.29.1>minimatch": 11.0.8
+  "app-builder-lib@26.16.1>minimatch": 11.0.8
+  "glob@14.0.6>minimatch": 11.0.8
+  # GHSA-7c32-79xj-j3jp affects tar before 8.0.2.
+  "app-builder-lib@26.16.1>tar": 8.0.2
+  "node-gyp@12.4.0>tar": 8.0.2
+  node-gyp: 12.4.0
+  # Use the existing patched XML parser and KaTeX across the affected consumers.
+  "dbus-next@0.10.2>xml2js": 0.6.0
+  "micromark-extension-llm-math@3.1.0>katex": 0.18.10
+  "react-native-enriched-markdown>katex": 0.18.10
   # Keep jsdom's optional peer consistent so Vite+ has one test-runner instance.
   "@exodus/bytes>@noble/hashes": "1.8.0"
   # Earlier React Navigation declarations create a circular type alias in TypeScript 7.
@@ -269,6 +295,7 @@ patchedDependencies:
   # Observe the owned host exit independently of descendants retaining its stdio.
   "@muse-code/sdk@1.4.6": patches/@muse-code__sdk@1.4.6.patch
   app-builder-lib@26.16.1: patches/app-builder-lib@26.16.1.patch
+  node-gyp@12.4.0: patches/node-gyp@12.4.0.patch
   # The spawner takes an injected spawn function (and uses it for taskkill) so Windows launches
   # can run on worker threads: apps/server/src/process/SpawnWorker.ts.
   "@effect/platform-node-shared@4.1.5": patches/@effect__platform-node-shared@4.1.5.patch

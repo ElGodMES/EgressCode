@@ -19,6 +19,7 @@ import {
 } from "@egresscode/contracts";
 import { deriveThreadCheckpointSummaries } from "@egresscode/client-runtime/state/thread-checkpoints";
 import type { TurnActor } from "@egresscode/client-runtime/state/thread-execution";
+import { groupConsecutiveEcWsReplaceEntries } from "@egresscode/client-runtime/work-log/ec-ws-replace-groups";
 import { summarizeToolGroup } from "@egresscode/client-runtime/work-log/presentation";
 import { getReviewSectionIdForCheckpoint } from "../features/review/reviewModel";
 import * as DateTime from "effect/DateTime";
@@ -2282,6 +2283,168 @@ it.each([false, true])(
     expect(activity.getCopyText()).toContain(prompt);
   },
 );
+
+it("shows consecutive settled workspace edits without an outer disclosure", () => {
+  const at = "2026-06-20T00:00:02.000Z";
+  const items = [0, 1, 2].map((index) =>
+    projected(
+      {
+        ...base("edit-" + index, at, index),
+        type: "dynamic_tool",
+        toolName: index === 2 ? "ec_ws_read" : "ec_ws_replace",
+        input: { path: "src/file.ts", old: "old", new: "new" },
+        output: "OK src/file.ts (1 replacement, L1-1, +1 -1)",
+      },
+      index,
+    ),
+  );
+  const rows = deriveThreadFeedPresentation(
+    buildThreadFeed(items),
+    { runId, status: "completed", startedAt: at, completedAt: at },
+    new Set([runId]),
+    new Set(),
+    at,
+  );
+  expect(
+    rows.filter((row) => row.type === "work-toggle" || row.type === "activity-group"),
+  ).toMatchObject([
+    {
+      type: "activity-group",
+      continuesWorkLog: true,
+      activities: items
+        .slice(0, 2)
+        .map(({ item }) => ({ projectedItem: { item: { id: item.id } } })),
+    },
+    {
+      type: "activity-group",
+      activities: [{ projectedItem: { item: { id: items[2]!.item.id } } }],
+    },
+  ]);
+  expect(new Set(rows.map((row) => row.id)).size).toBe(rows.length);
+});
+
+function presentWorkspaceEdits(
+  statuses: ReadonlyArray<"completed" | "failed" | "running" | "read" | "running-read">,
+  running = false,
+  compact = false,
+) {
+  const at = "2026-06-20T00:00:02.000Z";
+  const items = statuses.map((status, index) => {
+    const common = base("activity-" + index, at, index + 1);
+    const itemStatus =
+      status === "read" ? "completed" : status === "running-read" ? "running" : status;
+    return projected(
+      {
+        ...common,
+        status: itemStatus,
+        completedAt: itemStatus === "running" ? null : common.completedAt,
+        type: "dynamic_tool",
+        toolName: status.endsWith("read") ? "ec_ws_read" : "ec_ws_replace",
+        input: compact ? { truncated: true } : { path: "src/file.ts" },
+        ...(compact
+          ? {
+              outputOmitted: true,
+              output: { ecWsReplace: { path: "src/file.ts", additions: 2, deletions: 1 } },
+            }
+          : {}),
+      },
+      index + 1,
+    );
+  });
+  return deriveThreadFeedPresentation(
+    buildThreadFeed([projected(userMessage(), 0), ...items]),
+    {
+      runId,
+      status: running ? "running" : "completed",
+      startedAt: at,
+      completedAt: running ? null : at,
+    },
+    new Set([runId]),
+    new Set(),
+    running ? at : null,
+  ).filter(
+    (row) => row.type === "activity-group" || row.type === "work-toggle" || row.type === "thinking",
+  );
+}
+
+it.each(["completed", "read"] as const)(
+  "keeps a failed workspace edit visible before a %s activity",
+  (lastStatus) => {
+    const expectedActivity = (index: number) => ({
+      projectedItem: { item: { id: "activity-" + index } },
+    });
+    const rows = presentWorkspaceEdits(["completed", "failed", lastStatus]);
+    expect(new Set(rows.map((row) => row.id)).size).toBe(rows.length);
+    expect(rows).toMatchObject(
+      lastStatus === "read"
+        ? [
+            { type: "activity-group", activities: [expectedActivity(0), expectedActivity(1)] },
+            { type: "activity-group", activities: [expectedActivity(2)] },
+          ]
+        : [
+            {
+              type: "activity-group",
+              activities: [expectedActivity(0), expectedActivity(1), expectedActivity(2)],
+            },
+          ],
+    );
+  },
+);
+
+it("keeps a failed workspace edit group visible between completed and live reads", () => {
+  const rows = presentWorkspaceEdits(["read", "completed", "failed", "running-read"], true);
+  expect(rows).toMatchObject([
+    {
+      type: "activity-group",
+      activities: [{ projectedItem: { item: { id: "activity-0" } } }],
+    },
+    {
+      type: "activity-group",
+      activities: [
+        { projectedItem: { item: { id: "activity-1" } } },
+        { projectedItem: { item: { id: "activity-2", status: "failed" } } },
+      ],
+    },
+    { id: "live-activity-row" },
+  ]);
+  expect(new Set(rows.map((row) => row.id)).size).toBe(rows.length);
+});
+
+it("keeps compact file and line totals for a collapsed workspace edit group", () => {
+  const [row] = presentWorkspaceEdits(["completed", "completed"], false, true);
+  if (row?.type !== "activity-group") throw new Error("Expected an activity group");
+  expect(
+    groupConsecutiveEcWsReplaceEntries(row.activities, (activity) => activity.workEntry),
+  ).toMatchObject([
+    {
+      kind: "ec-ws-replace-group",
+      summary: {
+        fileCount: 1,
+        additions: 4,
+        deletions: 2,
+        hasDiffStats: true,
+        allHaveDiffStats: true,
+      },
+    },
+  ]);
+});
+
+it("shows a direct workspace edit group as a running edit completes or fails", () => {
+  const expected = {
+    type: "activity-group",
+    activities: [
+      { projectedItem: { item: { id: "activity-0" } } },
+      { projectedItem: { item: { id: "activity-1" } } },
+    ],
+  };
+  expect(presentWorkspaceEdits(["completed", "running"], true)).toMatchObject([
+    { ...expected, id: "live-activity-row" },
+  ]);
+  const failedRows = presentWorkspaceEdits(["completed", "failed"], true);
+  expect(failedRows).toMatchObject([{ ...expected, id: "live-activity-row" }]);
+  expect(failedRows.filter((row) => row.type === "thinking")).toHaveLength(0);
+  expect(presentWorkspaceEdits(["completed", "completed"])).toMatchObject([expected]);
+});
 
 it("caps live thought previews while preserving reasoning detail", () => {
   const at = "2026-06-20T00:00:02.000Z";

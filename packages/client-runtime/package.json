@@ -491,6 +491,10 @@
       "types": "./src/work-log/ecWsReadSlices.ts",
       "default": "./src/work-log/ecWsReadSlices.ts"
     },
+    "./work-log/ec-ws-replace-groups": {
+      "types": "./src/work-log/ecWsReplaceGroups.ts",
+      "default": "./src/work-log/ecWsReplaceGroups.ts"
+    },
     "./work-log/tool-diff": {
       "types": "./src/work-log/toolDiff.ts",
       "default": "./src/work-log/toolDiff.ts"

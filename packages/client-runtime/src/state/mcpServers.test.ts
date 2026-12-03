@@ -38,7 +38,7 @@ describe("createMcpServersEnvironmentAtoms", () => {
         installHint: "Install Node.js so npx is available on PATH.",
         servers: [
           {
-            id: "filesystem",
+            id: "playwright",
             runtimeAvailable: false,
             configStatus: "unavailable",
             credentialSource: "none",
@@ -123,7 +123,7 @@ describe("createMcpServersEnvironmentAtoms", () => {
         installHint: "Install Node.js so npx is available on PATH.",
         servers: [
           {
-            id: "filesystem",
+            id: "playwright",
             runtimeAvailable: true,
             configStatus: "ready",
             credentialSource: "none",
@@ -164,22 +164,22 @@ describe("mcpServerDescription", () => {
 });
 
 describe("mcpServerStatus", () => {
-  const filesystem = MCP_MARKETPLACE_SERVERS.find((server) => server.id === "filesystem")!;
+  const playwright = MCP_MARKETPLACE_SERVERS.find((server) => server.id === "playwright")!;
   const postgres = MCP_MARKETPLACE_SERVERS.find((server) => server.id === "postgres")!;
 
   it("returns null when discovery has not loaded", () => {
-    expect(mcpServerStatus(filesystem, undefined, false)).toBeNull();
+    expect(mcpServerStatus(playwright, undefined, false)).toBeNull();
     expect(mcpServerStatus(postgres, undefined, true)).toBeNull();
   });
 
   it("describes unavailable and not_configured states truthfully", () => {
     const unavailable: McpServerDiscoveryItem = {
-      id: "filesystem",
+      id: "playwright",
       runtimeAvailable: false,
       configStatus: "unavailable",
       credentialSource: "none",
     };
-    expect(mcpServerStatus(filesystem, unavailable, true)).toBe(
+    expect(mcpServerStatus(playwright, unavailable, true)).toBe(
       "npx is not available on the server host. Install Node.js to run this server.",
     );
 
@@ -187,7 +187,7 @@ describe("mcpServerStatus", () => {
       ...unavailable,
       detail: "Node.js 20+ is required.",
     };
-    expect(mcpServerStatus(filesystem, unavailableWithDetail, false)).toBe(
+    expect(mcpServerStatus(playwright, unavailableWithDetail, false)).toBe(
       "Node.js 20+ is required.",
     );
 
@@ -206,9 +206,9 @@ describe("mcpServerStatus", () => {
 
     expect(
       mcpServerStatus(
-        filesystem,
+        playwright,
         {
-          id: "filesystem",
+          id: "playwright",
           runtimeAvailable: true,
           configStatus: "not_configured",
           credentialSource: "none",
@@ -219,9 +219,9 @@ describe("mcpServerStatus", () => {
     ).toBe("Custom config required.");
     expect(
       mcpServerStatus(
-        filesystem,
+        playwright,
         {
-          id: "filesystem",
+          id: "playwright",
           runtimeAvailable: true,
           configStatus: "not_configured",
           credentialSource: "none",
@@ -234,9 +234,9 @@ describe("mcpServerStatus", () => {
   it("describes ready states by enabled flag and credential source, threading a custom resolver", () => {
     expect(
       mcpServerStatus(
-        filesystem,
+        playwright,
         {
-          id: "filesystem",
+          id: "playwright",
           runtimeAvailable: true,
           configStatus: "ready",
           credentialSource: "none",
@@ -247,9 +247,9 @@ describe("mcpServerStatus", () => {
 
     expect(
       mcpServerStatus(
-        filesystem,
+        playwright,
         {
-          id: "filesystem",
+          id: "playwright",
           runtimeAvailable: true,
           configStatus: "ready",
           credentialSource: "none",

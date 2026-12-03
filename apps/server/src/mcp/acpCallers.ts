@@ -34,7 +34,7 @@ export const ACP_WAIT_CAP_MS = 150_000;
 
 /** Inline response byte budget for Antigravity ACP callers (consumed by ws-inline-caps). */
 export const ACP_INLINE_CAP_BYTES = 10_240;
-export const UNIVERSAL_INLINE_CAP_BYTES = 16_384;
+const UNIVERSAL_INLINE_CAP_BYTES = 16_384;
 
 /**
  * Inline response byte budget for `acpRegistry` callers (e.g. Devin, whose ~8 KiB tool

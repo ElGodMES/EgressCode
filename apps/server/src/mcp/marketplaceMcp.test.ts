@@ -27,19 +27,20 @@ function makeSecretResolver(values: Readonly<Record<string, string>>) {
   });
 }
 
-const withHarness = Effect.fn("marketplaceMcp.test.withHarness")(function* <A, E>(
+const withHarness = Effect.fn("marketplaceMcp.test.withHarness")(function* <A, E, R>(
   input: {
     readonly settings?: Partial<ServerSettings>;
     readonly platform?: NodeJS.Platform;
     readonly extraEnv?: NodeJS.ProcessEnv;
     readonly binFiles?: ReadonlyArray<string>;
     readonly secretValues?: Readonly<Record<string, string>>;
+    readonly failConfigCreation?: boolean;
   },
   body: (ctx: {
     readonly env: NodeJS.ProcessEnv;
     readonly marketplace: MarketplaceMcp.MarketplaceMcp["Service"];
     readonly discovery: ServerMarketplaceMcp.McpServersDiscovery["Service"];
-  }) => Effect.Effect<A, E>,
+  }) => Effect.Effect<A, E, R>,
 ) {
   const platform = input.platform ?? "linux";
   const fileSystem = yield* FileSystem.FileSystem;
@@ -56,7 +57,19 @@ const withHarness = Effect.fn("marketplaceMcp.test.withHarness")(function* <A, E
   };
   const baseLayer = Layer.mergeAll(
     ServerSettingsModule.layerTest(input.settings),
-    Layer.succeed(FileSystem.FileSystem, fileSystem),
+    Layer.succeed(
+      FileSystem.FileSystem,
+      input.failConfigCreation === true
+        ? {
+            ...fileSystem,
+            makeTempFileScoped: (options) =>
+              fileSystem.makeTempFileScoped({
+                ...options,
+                directory: path.join(binDir, "missing"),
+              }),
+          }
+        : fileSystem,
+    ),
     Layer.succeed(Path.Path, path),
     makeSecretResolver(input.secretValues ?? {}),
   );
@@ -83,7 +96,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
         extraEnv: { SystemRoot: "C:\\Windows" },
         binFiles: ["npx.cmd"],
         settings: {
-          enabledMcpMarketplaceIds: ["filesystem", "memory"],
+          enabledMcpMarketplaceIds: ["playwright", "deepwiki"],
         },
       },
       ({ env, marketplace, discovery }) =>
@@ -100,22 +113,22 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
             })),
             [
               {
-                id: "filesystem",
+                id: "playwright",
                 command: "npx.cmd",
-                args: ["-y", "@modelcontextprotocol/server-filesystem", "C:\\repo"],
+                args: ["-y", "@playwright/mcp@0.0.86"],
               },
               {
-                id: "memory",
+                id: "deepwiki",
                 command: "npx.cmd",
-                args: ["-y", "@modelcontextprotocol/server-memory"],
+                args: ["-y", "mcp-remote@0.17.2", "https://mcp.deepwiki.com/mcp"],
               },
             ],
           );
 
           const result = yield* discovery.discover;
           assert.isTrue(result.npxAvailable);
-          assert.equal(result.servers.find((s) => s.id === "filesystem")?.configStatus, "ready");
-          assert.equal(result.servers.find((s) => s.id === "memory")?.configStatus, "ready");
+          assert.equal(result.servers.find((s) => s.id === "playwright")?.configStatus, "ready");
+          assert.equal(result.servers.find((s) => s.id === "deepwiki")?.configStatus, "ready");
         }),
     ),
   );
@@ -128,7 +141,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
           platform: "linux",
           binFiles: [],
           settings: {
-            enabledMcpMarketplaceIds: ["filesystem", "memory", "postgres"],
+            enabledMcpMarketplaceIds: ["playwright", "deepwiki", "postgres"],
             mcpMarketplaceCredentials: {
               postgresDatabaseUrl: "postgres://ro:pw@localhost:5432/app",
             },
@@ -152,8 +165,6 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
                 configStatus: item.configStatus,
               })),
               [
-                { id: "filesystem", runtimeAvailable: false, configStatus: "unavailable" },
-                { id: "memory", runtimeAvailable: false, configStatus: "unavailable" },
                 { id: "postgres", runtimeAvailable: false, configStatus: "unavailable" },
                 { id: "playwright", runtimeAvailable: false, configStatus: "unavailable" },
                 { id: "deepwiki", runtimeAvailable: false, configStatus: "unavailable" },
@@ -169,7 +180,13 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
       {
         binFiles: ["npx"],
         settings: {
-          enabledMcpMarketplaceIds: ["filesystem", "ponytail", "superpowers", "playwright"],
+          enabledMcpMarketplaceIds: [
+            "filesystem",
+            "memory",
+            "ponytail",
+            "superpowers",
+            "playwright",
+          ],
         },
       },
       ({ env, marketplace, discovery }) =>
@@ -177,12 +194,12 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
           const servers = yield* marketplace.servers({ cwd: "/workspace", env });
           assert.deepEqual(
             servers.map(({ id }) => id),
-            ["filesystem", "playwright"],
+            ["playwright"],
           );
           const result = yield* discovery.discover;
           assert.deepEqual(
             result.servers.map(({ id }) => id),
-            ["filesystem", "memory", "postgres", "playwright", "deepwiki"],
+            ["postgres", "playwright", "deepwiki"],
           );
         }),
     ),
@@ -224,6 +241,25 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
     },
   );
 
+  it.effect("omits Postgres when its read-only config cannot be created", () =>
+    withHarness(
+      {
+        binFiles: ["npx"],
+        failConfigCreation: true,
+        extraEnv: { DATABASE_URL: "postgres://localhost/app" },
+        settings: { enabledMcpMarketplaceIds: ["postgres", "deepwiki"] },
+      },
+      ({ env, marketplace }) =>
+        Effect.gen(function* () {
+          const servers = yield* marketplace.servers({ cwd: "/repo", env });
+          assert.deepEqual(
+            servers.map((server) => server.id),
+            ["deepwiki"],
+          );
+        }),
+    ),
+  );
+
   it.effect("resolves Postgres credentials in precedence order and passes DSN via env only", () =>
     Effect.gen(function* () {
       // 1. Settings URL outranks DATABASE_URL env var.
@@ -244,13 +280,24 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
             const servers = yield* marketplace.servers({ cwd: "/repo", env });
             assert.equal(servers.length, 1);
             assert.equal(servers[0]?.id, "postgres");
-            assert.deepEqual(servers[0]?.args, [
+            const args = servers[0]?.args;
+            const configPath = args?.[5];
+            assert.deepEqual(args?.slice(0, 5), [
               "-y",
-              "@bytebase/dbhub",
+              "@bytebase/dbhub@2.1.0",
               "--transport",
               "stdio",
-              "--readonly",
+              "--config",
             ]);
+            assert.isDefined(configPath);
+            const path = yield* Path.Path;
+            const fs = yield* FileSystem.FileSystem;
+            assert.isTrue(path.isAbsolute(configPath));
+            const config = yield* fs.readFileString(configPath);
+            assert.include(config, 'dsn = "${DSN}"');
+            assert.include(config, "readonly = true");
+            assert.include(config, 'name = "search_objects"');
+            assert.notInclude(config, "postgres://");
             assert.equal(servers[0]?.env?.DSN, "postgres://settings:pw@localhost/settingsdb");
             assert.equal(
               servers[0]?.env?.DATABASE_URL,
@@ -301,12 +348,12 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
           }),
       );
 
-      // 3. Unconfigured postgres & filesystem without cwd are skipped.
+      // 3. Unconfigured Postgres is skipped.
       yield* withHarness(
         {
           platform: "linux",
           binFiles: ["npx"],
-          settings: { enabledMcpMarketplaceIds: ["filesystem", "postgres"] },
+          settings: { enabledMcpMarketplaceIds: ["postgres"] },
         },
         ({ env, marketplace, discovery }) =>
           Effect.gen(function* () {
@@ -345,7 +392,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
 
         const baseLayer = Layer.mergeAll(
           ServerSettingsModule.layerTest({
-            enabledMcpMarketplaceIds: ["filesystem", "memory"],
+            enabledMcpMarketplaceIds: ["playwright", "deepwiki"],
           }),
           Layer.succeed(FileSystem.FileSystem, fileSystem),
           Layer.succeed(Path.Path, path),
@@ -365,14 +412,14 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
           const servers = yield* marketplace.servers({ cwd: "/repo", env });
           assert.deepEqual(
             servers.map((server) => server.id),
-            ["filesystem", "memory"],
+            ["playwright", "deepwiki"],
           );
 
           const result = yield* discoveryOption.value.discover;
           assert.isTrue(result.npxAvailable);
           assert.deepEqual(
             result.servers.map((item) => item.id),
-            ["filesystem", "memory", "postgres", "playwright", "deepwiki"],
+            ["postgres", "playwright", "deepwiki"],
           );
         }).pipe(
           Effect.provide(serviceLayer),
@@ -410,7 +457,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
         };
         const baseLayer = Layer.mergeAll(
           ServerSettingsModule.layerTest({
-            enabledMcpMarketplaceIds: ["filesystem", "postgres"],
+            enabledMcpMarketplaceIds: ["deepwiki", "postgres"],
           }),
           Layer.succeed(FileSystem.FileSystem, fileSystem),
           Layer.succeed(Path.Path, path),
@@ -428,7 +475,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
           const servers = yield* marketplace.servers({ cwd: "/repo", env });
           assert.deepEqual(
             servers.map((server) => server.id),
-            ["filesystem", "postgres"],
+            ["deepwiki", "postgres"],
           );
           const postgres = servers.find((server) => server.id === "postgres");
           assert.include(postgres?.env?.PATH ?? "", nodeBinDir);
@@ -464,7 +511,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
           const servers = yield* marketplace.servers({ cwd: "C:\\repo", env: winEnv });
           assert.deepEqual(
             servers.map((server) => server.id),
-            ["filesystem", "postgres"],
+            ["deepwiki", "postgres"],
           );
           const postgres = servers.find((server) => server.id === "postgres");
           assert.include(postgres?.env?.PATH ?? "", nodejsDir);
@@ -491,7 +538,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
         yield* fileSystem.chmod(path.join(binDir, "npx"), 0o755).pipe(Effect.ignore);
         yield* fileSystem.writeFileString(path.join(binDir, "npx.cmd"), "@echo off\r\n");
 
-        const allEnabled = ["filesystem", "memory", "postgres", "playwright", "deepwiki"] as const;
+        const allEnabled = ["postgres", "playwright", "deepwiki"] as const;
         const postgresRef = {
           kind: "secret-ref" as const,
           provider: SecretProviderId.make("op-1"),
@@ -515,7 +562,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
 
         const baseLayer = Layer.mergeAll(
           ServerSettingsModule.layerTest({
-            enabledMcpMarketplaceIds: [...allEnabled],
+            enabledMcpMarketplaceIds: allEnabled,
             mcpMarketplaceCredentials: {
               postgresDatabaseUrl: postgresRef,
             },
@@ -541,7 +588,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
             });
             assert.deepEqual(
               servers.map((server) => server.id),
-              ["filesystem"],
+              [],
             );
           }
           assert.equal(secretReadCount, 0);
@@ -555,7 +602,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
             });
             assert.deepEqual(
               recordedServers.map((server) => server.id),
-              ["filesystem"],
+              [],
             );
             assert.equal(secretReadCount, 0);
           }).pipe(Effect.ensuring(Effect.sync(() => clearThreadMarketplaceScope(threadId))));
@@ -575,11 +622,11 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
             env,
             subagent: true,
             role: "coder",
-            allowedMarketplaceIds: ["filesystem", "postgres"],
+            allowedMarketplaceIds: ["postgres"],
           });
           assert.deepEqual(
             explicitServers.map((server) => server.id),
-            ["filesystem", "postgres"],
+            ["postgres"],
           );
           assert.equal(secretReadCount, 1);
 
@@ -610,7 +657,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
           platform: "linux",
           binFiles: ["npx"],
           settings: {
-            enabledMcpMarketplaceIds: ["filesystem", "memory"],
+            enabledMcpMarketplaceIds: ["deepwiki"],
             mcpMarketplaceCredentials: {
               postgresDatabaseUrl: {
                 provider: SecretProviderId.make("op-1"),
@@ -629,11 +676,11 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
               env,
               subagent: true,
               role: "coder",
-              allowedMarketplaceIds: ["filesystem", "postgres"],
+              allowedMarketplaceIds: ["deepwiki", "postgres"],
             });
             assert.deepEqual(
               servers.map((server) => server.id),
-              ["filesystem"],
+              ["deepwiki"],
             );
           }),
       ),
@@ -647,13 +694,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
           platform: "linux",
           binFiles: ["npx"],
           settings: {
-            enabledMcpMarketplaceIds: [
-              "filesystem",
-              "memory",
-              "postgres",
-              "playwright",
-              "deepwiki",
-            ],
+            enabledMcpMarketplaceIds: ["postgres", "playwright", "deepwiki"],
             mcpMarketplaceCredentials: {
               postgresDatabaseUrl: "postgres://ro:pw@localhost/app",
             },
@@ -668,7 +709,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
             });
             assert.deepEqual(
               designerServers.map((server) => server.id),
-              ["filesystem", "playwright"],
+              ["playwright"],
             );
 
             const designNoBrowserServers = yield* marketplace.servers({
@@ -679,7 +720,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
             });
             assert.deepEqual(
               designNoBrowserServers.map((server) => server.id),
-              ["filesystem"],
+              [],
             );
 
             const researcherServers = yield* marketplace.servers({
@@ -689,7 +730,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
             });
             assert.deepEqual(
               researcherServers.map((server) => server.id),
-              ["filesystem", "deepwiki"],
+              ["deepwiki"],
             );
 
             const researchServers = yield* marketplace.servers({
@@ -699,7 +740,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
             });
             assert.deepEqual(
               researchServers.map((server) => server.id),
-              ["filesystem", "deepwiki"],
+              ["deepwiki"],
             );
 
             const orchestratorNoBrowserServers = yield* marketplace.servers({
@@ -710,7 +751,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
             });
             assert.deepEqual(
               orchestratorNoBrowserServers.map((server) => server.id),
-              ["filesystem", "memory", "postgres", "deepwiki"],
+              ["postgres", "deepwiki"],
             );
 
             const subagentOrchestratorServers = yield* marketplace.servers({
@@ -721,7 +762,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
             });
             assert.deepEqual(
               subagentOrchestratorServers.map((server) => server.id),
-              ["filesystem"],
+              [],
             );
 
             const threadId = ThreadId.make("thread:role-scoped-overrides");
@@ -735,7 +776,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
               });
               assert.deepEqual(
                 threadResearchServers.map((server) => server.id),
-                ["filesystem", "deepwiki"],
+                ["deepwiki"],
               );
 
               const threadDesignerBrowserServers = yield* marketplace.servers({
@@ -747,7 +788,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
               });
               assert.deepEqual(
                 threadDesignerBrowserServers.map((server) => server.id),
-                ["filesystem", "playwright"],
+                ["playwright"],
               );
 
               const threadDesignerNoBrowserServers = yield* marketplace.servers({
@@ -759,7 +800,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
               });
               assert.deepEqual(
                 threadDesignerNoBrowserServers.map((server) => server.id),
-                ["filesystem"],
+                [],
               );
             }).pipe(Effect.ensuring(Effect.sync(() => clearThreadMarketplaceScope(threadId))));
           }),

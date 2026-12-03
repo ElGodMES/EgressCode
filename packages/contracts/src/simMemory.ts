@@ -377,6 +377,7 @@ const requireProjectIdForProjectScope = Schema.makeFilter(
 
 export const SimMemoryRecord = Schema.Struct({
   ...SimMemoryFields.fields,
+  requestedModel: Schema.optional(SimMemoryModel),
   id: SimMemoryId,
   lessonId: SimMemoryLessonId,
   projectId: Schema.optional(ProjectId),

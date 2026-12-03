@@ -415,6 +415,27 @@ const failed = (expect: Parameters<typeof gradeSample>[0], run: SampleRun) =>
     .filter((check) => !check.pass)
     .map((check) => check.check);
 
+it("requires an absent model for the unknown Memory source eval", () => {
+  const testCase = NodeFS.readFileSync(
+    new URL("./cases/sim-memory.ndjson", import.meta.url),
+    "utf8",
+  )
+    .trim()
+    .split("\n")
+    .map(decodeDeviceCase)
+    .find((candidate) => candidate.id === "SIM-SOURCE-UNKNOWN")!;
+  const grade = (input: Record<string, unknown>) =>
+    failed(testCase.expect, {
+      calls: [{ step: 0, tool: "ec_lesson_add", input, failed: false }],
+      text: "",
+      stopReason: "end_turn",
+    });
+  const text = "Normalize invoice date boundaries in UTC.";
+  expect(grade({ text })).toEqual([]);
+  expect(grade({ text, model: null })).not.toEqual([]);
+  expect(grade({ text, model: "gpt-5" })).not.toEqual([]);
+});
+
 it("passes a good run and names every rule a bad run breaks", () => {
   const expect = {
     calls: [{ tool: "delegate_task", args: { task: "~FINDING", "target.options": "~max" } }],

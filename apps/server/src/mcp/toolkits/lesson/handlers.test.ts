@@ -1134,6 +1134,7 @@ it.effect("ec_lesson_add appends under today's UTC date and a read returns it", 
             id: lessonIdForText(normalized),
             date: "2026-11-18",
             text: normalized,
+            providerInstanceId: "codex",
             updatedAt: PINNED_ISO,
             occurrences: 1,
           },
@@ -1146,6 +1147,7 @@ it.effect("ec_lesson_add appends under today's UTC date and a read returns it", 
               id: lessonIdForText(normalized),
               date: "2026-11-18",
               text: normalized,
+              providerInstanceId: "codex",
             },
           ],
           truncated: false,
@@ -1155,7 +1157,7 @@ it.effect("ec_lesson_add appends under today's UTC date and a read returns it", 
         expect(onDisk).toContain("## 2026-11-18");
         expect(onDisk).toContain(`- ${lessonIdForText(normalized)} ${normalized}`);
         expect(onDisk).toContain(
-          `  <!-- ec_lesson: {"updatedAt":"${PINNED_ISO}","occurrences":1} -->`,
+          `  <!-- ec_lesson: {"updatedAt":"${PINNED_ISO}","occurrences":1,"providerInstanceId":"codex"} -->`,
         );
       }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: realRoot })));
     }),
@@ -1174,18 +1176,28 @@ it.effect(
 
         yield* pinClock;
         yield* Effect.gen(function* () {
-          const first = yield* call("ec_lesson_add", { text });
+          const source = { model: "claude-sonnet-4-5", providerInstanceId: "claude" };
+          const first = yield* call("ec_lesson_add", { text, ...source });
+          expect(first?.lesson).toMatchObject(source);
           yield* TestClock.adjust(Duration.hours(2));
           const laterIso = DateTime.formatIso(
             DateTime.makeUnsafe(PINNED_TIME + 2 * 60 * 60 * 1_000),
           );
 
-          const second = yield* call("ec_lesson_add", { text: `  ${text}  ` });
+          const rationale = "Record the new evidence without changing the original author.";
+          const second = yield* call("ec_lesson_add", {
+            text: `  ${text}  `,
+            model: "gpt-5",
+            providerInstanceId: "codex",
+            rationale,
+          });
           expect(second).toEqual({
             root: realRoot,
             deduplicated: true,
             lesson: {
               ...(first!.lesson as LessonEntry),
+              ...source,
+              rationale,
               updatedAt: laterIso,
               occurrences: 2,
             },
@@ -1194,7 +1206,7 @@ it.effect(
           const read = yield* call("ec_lesson_read", {});
           const { id, date, text: lessonText } = second!.lesson as LessonEntry;
           expect(read).toEqual({
-            lessons: [{ id, date, text: lessonText }],
+            lessons: [{ id, date, text: lessonText, ...source, rationale }],
             truncated: false,
           });
 
@@ -1202,11 +1214,47 @@ it.effect(
           const bullets = onDisk.split("\n").filter((line) => line.startsWith("- "));
           expect(bullets).toHaveLength(1);
           expect(onDisk).toContain(
-            `  <!-- ec_lesson: {"updatedAt":"${laterIso}","occurrences":2} -->`,
+            `  <!-- ec_lesson: {"updatedAt":"${laterIso}","occurrences":2,"model":"${source.model}","providerInstanceId":"${source.providerInstanceId}","rationale":"${rationale}"} -->`,
           );
         }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: realRoot })));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("ec_lesson_add preserves unknown source attribution on a duplicate", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-dup-unknown-" });
+      const root = yield* fs.realPath(workspaceRoot);
+      const text = "Keep source attribution unknown on legacy lessons.";
+      const id = lessonIdForText(text);
+
+      yield* pinClock;
+      yield* fs.makeDirectory(path.join(root, ".agents"), { recursive: true });
+      yield* fs.writeFileString(
+        path.join(root, ".agents", "lessons.md"),
+        `## 2026-11-18\n- ${id} ${text}\n`,
+      );
+      yield* Effect.gen(function* () {
+        const duplicate = yield* call("ec_lesson_add", {
+          text,
+          model: "gpt-5",
+          providerInstanceId: "codex",
+        });
+        expect(duplicate).toEqual({
+          root,
+          deduplicated: true,
+          lesson: { id, date: "2026-11-18", text, updatedAt: PINNED_ISO, occurrences: 2 },
+        });
+        expect(yield* call("ec_lesson_read", {})).toEqual({
+          lessons: [{ id, date: "2026-11-18", text }],
+          truncated: false,
+        });
+      }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: root })));
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("ec_lesson_add validates live caller even on an exact duplicate hit", () =>
@@ -1285,6 +1333,7 @@ it.effect(
               id: (original!.lesson as LessonEntry).id,
               date: "2026-11-18",
               text: "Always run the linter before committing a change.",
+              providerInstanceId: "codex",
               updatedAt: laterIso,
               occurrences: 2,
             },
@@ -1314,6 +1363,8 @@ it.effect(
               occurrences: 2,
             },
           });
+          expect(exactOverAmbiguous?.lesson).not.toHaveProperty("providerInstanceId");
+          expect(exactOverAmbiguous?.lesson).not.toHaveProperty("model");
 
           // Hash collision with unrelated text must not falsely merge and must allocate a distinct ID.
           const collidingText = "Distinct lesson colliding on short prefix";
@@ -1471,7 +1522,12 @@ it.effect(
         const fs = yield* FileSystem.FileSystem;
         const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-bounds-" });
         const realRoot = yield* fs.realPath(workspaceRoot);
-        const asReadEntry = ({ id, date, text }: LessonEntry) => ({ id, date, text });
+        const asReadEntry = ({ id, date, text }: LessonEntry) => ({
+          id,
+          date,
+          text,
+          providerInstanceId: "codex",
+        });
 
         yield* pinClock;
         yield* Effect.gen(function* () {

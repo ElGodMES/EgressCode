@@ -37,6 +37,8 @@ import {
   workEntryHiddenByToolCallVisibility,
   workEntryMcpWrapper,
 } from "@egresscode/client-runtime/work-log/presentation";
+import { getEcWsReadRunEnd } from "@egresscode/client-runtime/work-log/ec-ws-read-slices";
+import { isEcWsReplaceWorkEntry } from "@egresscode/client-runtime/work-log/tool-diff";
 import {
   deriveRevertTurnCountByUserMessageId,
   formatDuration,
@@ -550,6 +552,7 @@ type MessagesTimelineRowContent =
       createdAt: string;
       groupedEntries: WorkLogEntry[];
       isExpandedToolGroup: boolean;
+      workspaceReadRunIdByEntryId?: ReadonlyMap<string, string>;
       displayLabel?: string;
     }
   | {
@@ -1602,6 +1605,60 @@ function deriveTimelineTurnFolds(
   });
 }
 
+type TimelineWorkEntry = Extract<TimelineEntry, { kind: "work" }>;
+
+function deriveWorkspaceReadRunIds(entries: readonly TimelineEntry[]) {
+  const runIds = new Map<string, string>();
+  for (let start = 0; start < entries.length;) {
+    const end = getEcWsReadRunEnd(
+      entries,
+      start,
+      (entry) => (entry.kind === "work" ? entry.entry : null),
+      (first, next) =>
+        timelineEntryRunId(first) === timelineEntryRunId(next) &&
+        first.attempt?.id === next.attempt?.id,
+    );
+    const first = entries[start]!;
+    for (let index = start; index < end; index += 1) {
+      const entry = entries[index]!;
+      if (entry.kind === "work") runIds.set(entry.entry.id, first.id);
+    }
+    start = Math.max(start + 1, end);
+  }
+  return runIds;
+}
+
+function splitWorkRunAtWorkspaceEditGroups(entries: ReadonlyArray<TimelineWorkEntry>) {
+  const segments: Array<{ start: number; end: number; workspaceEditRun: boolean }> = [];
+  let segmentStart = 0;
+  let end = 0;
+  while (end < entries.length) {
+    const start = end;
+    if (!isEcWsReplaceWorkEntry(entries[end]!.entry)) {
+      end += 1;
+      continue;
+    }
+    const editRunId = entries[start]!.entry.runId ?? null;
+    while (
+      end < entries.length &&
+      (entries[end]!.entry.runId ?? null) === editRunId &&
+      isEcWsReplaceWorkEntry(entries[end]!.entry)
+    ) {
+      end += 1;
+    }
+    if (end - start < 2) continue;
+    if (segmentStart < start) {
+      segments.push({ start: segmentStart, end: start, workspaceEditRun: false });
+    }
+    segments.push({ start, end, workspaceEditRun: true });
+    segmentStart = end;
+  }
+  if (segmentStart < entries.length) {
+    segments.push({ start: segmentStart, end: entries.length, workspaceEditRun: false });
+  }
+  return segments;
+}
+
 export function deriveMessagesTimelineRows(input: {
   timelineEntries: ReadonlyArray<TimelineEntry>;
   pendingApprovalRequestIds?: ReadonlySet<RuntimeRequestId>;
@@ -1627,6 +1684,8 @@ export function deriveMessagesTimelineRows(input: {
   workspaceRoot?: string | undefined;
   revealedMessageId?: MessageId | null;
 }): MessagesTimelineRow[] {
+  // Visibility can hide boundaries that still separate read cards.
+  const workspaceReadRunIds = deriveWorkspaceReadRunIds(input.timelineEntries);
   const timelineEntries = timelineRowEntries(input);
   const embeddedResultRunIds = new Set<RunId>();
   for (const entry of timelineEntries) {
@@ -1694,6 +1753,18 @@ export function deriveMessagesTimelineRows(input: {
           ...(input.turnUsageByRunId ? { turnUsageByRunId: input.turnUsageByRunId } : {}),
         });
   const timelineEntryById = new Map(timelineEntries.map((entry) => [entry.id, entry]));
+  const restoredReadRowIds = new Set<string>();
+  const readRowId = (entryId: string, readRunId: string | undefined) => {
+    if (
+      readRunId === undefined ||
+      timelineEntryById.has(readRunId) ||
+      restoredReadRowIds.has(readRunId)
+    ) {
+      return entryId;
+    }
+    restoredReadRowIds.add(readRunId);
+    return readRunId;
+  };
   const collapsedEntryIds = new Set<string>();
   const collapsedFoldMemberIds = new Set<string>();
   for (const fold of foldsByAnchorEntryId.values()) {
@@ -1733,14 +1804,28 @@ export function deriveMessagesTimelineRows(input: {
     ? lastResponseBoundaryIndex(timelineEntries) + 1
     : timelineEntries.length;
 
-  const activeToolEntries: Array<Extract<TimelineEntry, { kind: "work" }>> = [];
+  const activeToolEntries: TimelineWorkEntry[] = [];
   if (input.isWorking && (unsettledRunId !== null || runlessWorkActive)) {
     let tailAttemptId: string | null | undefined;
     for (let index = timelineEntries.length - 1; index >= activeTurnHeaderIndex; index -= 1) {
       const entry = timelineEntries[index]!;
+      const nextWorkEntry = activeToolEntries.at(-1)?.entry;
+      const readRunId = entry.kind === "work" ? workspaceReadRunIds.get(entry.entry.id) : undefined;
       if (
         entry.kind !== "work" ||
-        entry.entry.tone === "error" ||
+        (nextWorkEntry &&
+          (entry.entry.runId ?? null) !== (nextWorkEntry.runId ?? null) &&
+          (isEcWsReplaceWorkEntry(entry.entry) || isEcWsReplaceWorkEntry(nextWorkEntry))) ||
+        (entry.entry.tone === "error" &&
+          !(
+            nextWorkEntry &&
+            isEcWsReplaceWorkEntry(nextWorkEntry) &&
+            isEcWsReplaceWorkEntry(entry.entry)
+          ) &&
+          !(
+            readRunId !== undefined &&
+            (nextWorkEntry === undefined || workspaceReadRunIds.get(nextWorkEntry.id) === readRunId)
+          )) ||
         entry.entry.sourceActivityKind === "runtime.error" ||
         entry.entry.itemType === "system_notice" ||
         entry.entry.itemType === "notification" ||
@@ -1765,6 +1850,22 @@ export function deriveMessagesTimelineRows(input: {
     }
   }
   activeToolEntries.reverse();
+  const lastWorkspaceEditRun = splitWorkRunAtWorkspaceEditGroups(activeToolEntries).findLast(
+    (segment) => segment.workspaceEditRun,
+  );
+  if (lastWorkspaceEditRun) {
+    const { start, end } = lastWorkspaceEditRun;
+    activeToolEntries.splice(0, end < activeToolEntries.length ? end : start);
+  }
+  const lastActiveEntry = activeToolEntries.at(-1);
+  const activeWorkspaceReadRunId =
+    lastActiveEntry && workspaceReadRunIds.get(lastActiveEntry.entry.id);
+  if (activeWorkspaceReadRunId !== undefined) {
+    const lastBoundary = activeToolEntries.findLastIndex(
+      ({ entry }) => workspaceReadRunIds.get(entry.id) !== activeWorkspaceReadRunId,
+    );
+    activeToolEntries.splice(0, lastBoundary + 1);
+  }
   const visibleActiveToolEntries = activeToolEntries.filter((entry) =>
     workEntryIsVisibleInGroup(entry.entry, true),
   );
@@ -1788,30 +1889,47 @@ export function deriveMessagesTimelineRows(input: {
     (entry) => entry.entry.itemType === "reasoning" && (entry.entry.detail?.trim() ?? "") !== "",
   );
   const activeWorkPlacementEntryId = latestVisibleToolEntry?.id;
+  const activeWorkspaceEditGroup =
+    visibleActiveToolEntries.length >= 2 &&
+    visibleActiveToolEntries.every(
+      ({ entry }) =>
+        isEcWsReplaceWorkEntry(entry) &&
+        (entry.runId ?? null) === (visibleActiveToolEntries[0]!.entry.runId ?? null),
+    );
   const activeWorkRow =
-    activeWorkAnchor && latestVisibleToolEntry && !latestToolFailed
-      ? (() => {
-          const groupId = workGroupId(activeWorkAnchor.id);
-          const displayEntry = (latestRunningToolEntry ?? latestVisibleToolEntry).entry;
-          const workLiveRunId = displayEntry.runId ?? unsettledRunId;
-          const workLiveActor =
-            workLiveRunId !== null ? input.turnActorsByRunId?.get(workLiveRunId) : undefined;
-          return {
-            kind: "work-live" as const,
-            id: latestToolKeepsActivityLive
-              ? LIVE_ACTIVITY_ROW_ID
-              : `work-live:${activeWorkAnchor.id}`,
-            createdAt: activeWorkAnchor.createdAt,
-            entry: displayEntry,
-            groupedEntries: visibleActiveToolEntries.map((entry) => entry.entry),
-            groupId,
-            expanded: input.expandedWorkGroupIds?.has(groupId) ?? false,
-            active: latestToolKeepsActivityLive,
-            ...(latestThoughtEntry ? { thought: latestThoughtEntry.entry } : {}),
-            ...(workLiveActor ? { actor: workLiveActor } : {}),
-          };
-        })()
-      : null;
+    activeWorkAnchor &&
+    (activeWorkspaceEditGroup ||
+      (activeWorkspaceReadRunId !== undefined && visibleActiveToolEntries.length > 0))
+      ? {
+          kind: "work" as const,
+          id: readRowId(activeWorkAnchor.id, activeWorkspaceReadRunId),
+          createdAt: activeWorkAnchor.createdAt,
+          groupedEntries: visibleActiveToolEntries.map(({ entry }) => entry),
+          isExpandedToolGroup: false,
+        }
+      : activeWorkAnchor && latestVisibleToolEntry && !latestToolFailed
+        ? (() => {
+            const groupId = workGroupId(activeWorkAnchor.id);
+            const displayEntry = (latestRunningToolEntry ?? latestVisibleToolEntry).entry;
+            const workLiveRunId = displayEntry.runId ?? unsettledRunId;
+            const workLiveActor =
+              workLiveRunId !== null ? input.turnActorsByRunId?.get(workLiveRunId) : undefined;
+            return {
+              kind: "work-live" as const,
+              id: latestToolKeepsActivityLive
+                ? LIVE_ACTIVITY_ROW_ID
+                : `work-live:${activeWorkAnchor.id}`,
+              createdAt: activeWorkAnchor.createdAt,
+              entry: displayEntry,
+              groupedEntries: visibleActiveToolEntries.map((entry) => entry.entry),
+              groupId,
+              expanded: input.expandedWorkGroupIds?.has(groupId) ?? false,
+              active: latestToolKeepsActivityLive,
+              ...(latestThoughtEntry ? { thought: latestThoughtEntry.entry } : {}),
+              ...(workLiveActor ? { actor: workLiveActor } : {}),
+            };
+          })()
+        : null;
   const activeWorkEntryIds = new Set(
     activeWorkRow !== null || latestToolFailed ? activeToolEntries.map((entry) => entry.id) : [],
   );
@@ -1913,6 +2031,10 @@ export function deriveMessagesTimelineRows(input: {
   const appendActiveWorkRows = () => {
     if (activeWorkRow === null) return;
     nextRows.push(activeWorkRow);
+    if (activeWorkRow.kind === "work") {
+      hasActivityRow ||= latestToolKeepsActivityLive || latestToolFailed;
+      return;
+    }
     hasActivityRow ||= activeWorkRow.active;
     if (activeWorkRow.expanded) {
       nextRows.push(
@@ -2053,7 +2175,9 @@ export function deriveMessagesTimelineRows(input: {
     }
 
     if (timelineEntry.kind === "work") {
+      const readRunId = workspaceReadRunIds.get(timelineEntry.entry.id);
       if (
+        readRunId !== undefined ||
         isPendingApproval(timelineEntry.entry) ||
         (timelineEntry.entry.runId != null && itemizedRunIds.has(timelineEntry.entry.runId)) ||
         (timelineEntry.entry.itemType === "error" &&
@@ -2065,26 +2189,67 @@ export function deriveMessagesTimelineRows(input: {
         timelineEntry.entry.itemType === "todo_list" ||
         timelineEntry.entry.questionAnswer !== undefined
       ) {
-        nextRows.push({
-          kind: "work",
-          id: timelineEntry.id,
-          createdAt: timelineEntry.createdAt,
-          groupedEntries: [timelineEntry.entry],
-          isExpandedToolGroup: false,
-        });
+        const groupedEntries = [timelineEntry.entry];
+        if (
+          (readRunId !== undefined || isEcWsReplaceWorkEntry(timelineEntry.entry)) &&
+          !isPendingApproval(timelineEntry.entry)
+        ) {
+          let cursor = index + 1;
+          for (; cursor < timelineEntries.length; cursor += 1) {
+            const next = timelineEntries[cursor];
+            if (
+              next?.kind !== "work" ||
+              (next.entry.runId ?? null) !== (timelineEntry.entry.runId ?? null) ||
+              next.attempt?.id !== timelineEntry.attempt?.id ||
+              (readRunId !== undefined
+                ? workspaceReadRunIds.get(next.entry.id) !== readRunId
+                : !isEcWsReplaceWorkEntry(next.entry)) ||
+              isPendingApproval(next.entry) ||
+              activeWorkEntryIds.has(next.id) ||
+              collapsedEntryIds.has(next.id) ||
+              collapsedSupersededEntryIds.has(next.id) ||
+              foldsByAnchorEntryId.has(next.id) ||
+              supersededFoldsByAnchorEntryId.has(next.id)
+            )
+              break;
+            groupedEntries.push(next.entry);
+          }
+          index = cursor - 1;
+        }
+        const visibleEntries =
+          readRunId === undefined
+            ? groupedEntries
+            : groupedEntries.filter((entry) =>
+                workEntryIsVisibleInGroup(entry, workEntryIsInActiveRun(entry)),
+              );
+        if (visibleEntries.length > 0) {
+          nextRows.push({
+            kind: "work",
+            id: readRowId(timelineEntry.id, readRunId),
+            createdAt: timelineEntry.createdAt,
+            groupedEntries: visibleEntries,
+            isExpandedToolGroup: false,
+          });
+          if (readRunId !== undefined)
+            hasActivityRow ||= visibleEntries.some(workEntryIsInActiveRun);
+        }
         continue;
       }
-      const groupedEntries = [timelineEntry.entry];
+      const workRun: TimelineWorkEntry[] = [timelineEntry];
       let cursor = index + 1;
       while (cursor < timelineEntries.length) {
         const nextEntry = timelineEntries[cursor];
+        const nextIsWorkspaceEdit =
+          nextEntry?.kind === "work" && isEcWsReplaceWorkEntry(nextEntry.entry);
         if (
           !nextEntry ||
           nextEntry.kind !== "work" ||
+          workspaceReadRunIds.has(nextEntry.entry.id) ||
           nextEntry.entry.sourceActivityKind === "context-compaction" ||
           (nextEntry.entry.itemType === "error" &&
             nextEntry.entry.toolLifecycleStatus === "failed") ||
-          nextEntry.entry.tone === "error" ||
+          (nextEntry.entry.tone === "error" &&
+            !(nextIsWorkspaceEdit && isEcWsReplaceWorkEntry(workRun.at(-1)!.entry))) ||
           nextEntry.entry.sourceActivityKind === "runtime.error" ||
           nextEntry.entry.itemType === "system_notice" ||
           nextEntry.entry.itemType === "notification" ||
@@ -2101,108 +2266,125 @@ export function deriveMessagesTimelineRows(input: {
         ) {
           break;
         }
-        groupedEntries.push(nextEntry.entry);
+        workRun.push(nextEntry);
         cursor += 1;
       }
-      const visibleGroupedEntries = groupedEntries.filter((entry) =>
-        workEntryIsVisibleInGroup(entry, workEntryIsInActiveRun(entry)),
-      );
-      if (visibleGroupedEntries.length > 0) {
-        const activeInProgressToolEntries = visibleGroupedEntries.filter(workEntryIsInActiveRun);
-        if (activeInProgressToolEntries.length > 0) {
-          const groupId = workGroupId(timelineEntry.id);
-          const expanded = input.expandedWorkGroupIds?.has(groupId) ?? false;
-          const latestActiveToolEntry = activeInProgressToolEntries.at(-1)!;
-          const liveRunId = latestActiveToolEntry.runId ?? unsettledRunId;
-          const actor = liveRunId === null ? undefined : input.turnActorsByRunId?.get(liveRunId);
-          nextRows.push({
-            kind: "work-live",
-            id: `work-live:${timelineEntry.id}`,
-            createdAt: timelineEntry.createdAt,
-            entry: latestActiveToolEntry,
-            groupedEntries: visibleGroupedEntries,
-            groupId,
-            expanded,
-            active: true,
-            ...(actor ? { actor } : {}),
-          });
-          hasActivityRow = true;
-          if (expanded) {
-            nextRows.push(
-              expandedWorkGroupRow(groupId, timelineEntry.createdAt, visibleGroupedEntries),
+      for (const { start, end } of splitWorkRunAtWorkspaceEditGroups(workRun)) {
+        const segmentAnchor = workRun[start]!;
+        const visibleGroupedEntries = workRun
+          .slice(start, end)
+          .map(({ entry }) => entry)
+          .filter((entry) => workEntryIsVisibleInGroup(entry, workEntryIsInActiveRun(entry)));
+        if (visibleGroupedEntries.length > 0) {
+          const activeInProgressToolEntries = visibleGroupedEntries.filter(workEntryIsInActiveRun);
+          if (
+            visibleGroupedEntries.length >= 2 &&
+            visibleGroupedEntries.every(isEcWsReplaceWorkEntry)
+          ) {
+            nextRows.push({
+              kind: "work",
+              id: segmentAnchor.id,
+              createdAt: segmentAnchor.createdAt,
+              groupedEntries: visibleGroupedEntries,
+              isExpandedToolGroup: false,
+            });
+            hasActivityRow ||= activeInProgressToolEntries.length > 0;
+          } else if (activeInProgressToolEntries.length > 0) {
+            const groupId = workGroupId(segmentAnchor.id);
+            const expanded = input.expandedWorkGroupIds?.has(groupId) ?? false;
+            const latestActiveToolEntry = activeInProgressToolEntries.at(-1)!;
+            const liveRunId = latestActiveToolEntry.runId ?? unsettledRunId;
+            const actor = liveRunId === null ? undefined : input.turnActorsByRunId?.get(liveRunId);
+            nextRows.push({
+              kind: "work-live",
+              id: `work-live:${segmentAnchor.id}`,
+              createdAt: segmentAnchor.createdAt,
+              entry: latestActiveToolEntry,
+              groupedEntries: visibleGroupedEntries,
+              groupId,
+              expanded,
+              active: true,
+              ...(actor ? { actor } : {}),
+            });
+            hasActivityRow = true;
+            if (expanded) {
+              nextRows.push(
+                expandedWorkGroupRow(groupId, segmentAnchor.createdAt, visibleGroupedEntries),
+              );
+            }
+          } else if (
+            visibleGroupedEntries.length === 1 &&
+            workLogEntryIsToolLike(visibleGroupedEntries[0]!)
+          ) {
+            const singleEntry = visibleGroupedEntries[0]!;
+            nextRows.push({
+              kind: "work",
+              id: segmentAnchor.id,
+              createdAt: segmentAnchor.createdAt,
+              groupedEntries: visibleGroupedEntries,
+              isExpandedToolGroup: false,
+              displayLabel:
+                toolGroupAction(singleEntry) === "edit"
+                  ? summarizeToolGroup(visibleGroupedEntries).summary
+                  : singleToolCallLabel(singleEntry),
+            });
+          } else {
+            const groupId = workGroupId(segmentAnchor.id);
+            const expanded = input.expandedWorkGroupIds?.has(groupId) ?? false;
+            const summaryKind = toolGroupSummaryKind(visibleGroupedEntries);
+            const primarySourceEntry = visibleGroupedEntries.find(
+              (entry) => entry.toolSource !== undefined,
             );
+            const primarySourceKey = primarySourceEntry?.toolSource?.key;
+            const primarySourceIcon = primarySourceKey
+              ? (visibleGroupedEntries.find(
+                  (entry) =>
+                    entry.toolSource?.key === primarySourceKey && entry.toolIcon !== undefined,
+                )?.toolIcon ?? primarySourceEntry?.toolSource?.icon)
+              : undefined;
+            const groupToolSurface =
+              primarySourceEntry?.toolSurface ??
+              visibleGroupedEntries.findLast((entry) => entry.toolSurface !== undefined)
+                ?.toolSurface;
+            const groupToolIcon =
+              primarySourceIcon ??
+              visibleGroupedEntries.findLast((entry) => entry.toolIcon !== undefined)?.toolIcon;
+            const latestToolEntry = visibleGroupedEntries.findLast(workLogEntryIsToolLike);
+            const singleEntry =
+              visibleGroupedEntries.length === 1 ? (visibleGroupedEntries[0] ?? null) : null;
+            nextRows.push({
+              kind: "work-toggle",
+              id: `work-toggle:${segmentAnchor.id}`,
+              createdAt: segmentAnchor.createdAt,
+              runId: segmentAnchor.entry.runId ?? null,
+              groupId,
+              hiddenCount: visibleGroupedEntries.length,
+              expanded,
+              summary:
+                singleEntry !== null && !workLogEntryIsToolLike(singleEntry)
+                  ? singleEntry.label
+                  : summarizeToolGroup(visibleGroupedEntries).summary,
+              summaryKind,
+              ...(groupToolSurface ? { toolSurface: groupToolSurface } : {}),
+              ...(groupToolIcon ? { toolIcon: groupToolIcon } : {}),
+              hasFailure:
+                latestToolEntry !== undefined &&
+                workEntryDisplayIndicatesToolFailure(latestToolEntry),
+            });
+            if (expanded) {
+              nextRows.push(
+                expandedWorkGroupRow(groupId, segmentAnchor.createdAt, visibleGroupedEntries),
+              );
+            }
           }
-        } else if (
-          visibleGroupedEntries.length === 1 &&
-          workLogEntryIsToolLike(visibleGroupedEntries[0]!)
-        ) {
-          const singleEntry = visibleGroupedEntries[0]!;
-          nextRows.push({
-            kind: "work",
-            id: timelineEntry.id,
-            createdAt: timelineEntry.createdAt,
-            groupedEntries: visibleGroupedEntries,
-            isExpandedToolGroup: false,
-            displayLabel:
-              toolGroupAction(singleEntry) === "edit"
-                ? summarizeToolGroup(visibleGroupedEntries).summary
-                : singleToolCallLabel(singleEntry),
-          });
-        } else {
-          const groupId = workGroupId(timelineEntry.id);
-          const expanded = input.expandedWorkGroupIds?.has(groupId) ?? false;
-          const summaryKind = toolGroupSummaryKind(visibleGroupedEntries);
-          const primarySourceEntry = visibleGroupedEntries.find(
-            (entry) => entry.toolSource !== undefined,
+          nextRows.push(
+            ...viewedImagesRows(
+              workGroupId(segmentAnchor.id),
+              segmentAnchor.createdAt,
+              visibleGroupedEntries,
+            ),
           );
-          const primarySourceKey = primarySourceEntry?.toolSource?.key;
-          const primarySourceIcon = primarySourceKey
-            ? (visibleGroupedEntries.find(
-                (entry) =>
-                  entry.toolSource?.key === primarySourceKey && entry.toolIcon !== undefined,
-              )?.toolIcon ?? primarySourceEntry?.toolSource?.icon)
-            : undefined;
-          const groupToolSurface =
-            primarySourceEntry?.toolSurface ??
-            visibleGroupedEntries.findLast((entry) => entry.toolSurface !== undefined)?.toolSurface;
-          const groupToolIcon =
-            primarySourceIcon ??
-            visibleGroupedEntries.findLast((entry) => entry.toolIcon !== undefined)?.toolIcon;
-          const latestToolEntry = visibleGroupedEntries.findLast(workLogEntryIsToolLike);
-          const singleEntry =
-            visibleGroupedEntries.length === 1 ? (visibleGroupedEntries[0] ?? null) : null;
-          nextRows.push({
-            kind: "work-toggle",
-            id: `work-toggle:${timelineEntry.id}`,
-            createdAt: timelineEntry.createdAt,
-            runId: timelineEntry.entry.runId ?? null,
-            groupId,
-            hiddenCount: visibleGroupedEntries.length,
-            expanded,
-            summary:
-              singleEntry !== null && !workLogEntryIsToolLike(singleEntry)
-                ? singleEntry.label
-                : summarizeToolGroup(visibleGroupedEntries).summary,
-            summaryKind,
-            ...(groupToolSurface ? { toolSurface: groupToolSurface } : {}),
-            ...(groupToolIcon ? { toolIcon: groupToolIcon } : {}),
-            hasFailure:
-              latestToolEntry !== undefined &&
-              workEntryDisplayIndicatesToolFailure(latestToolEntry),
-          });
-          if (expanded) {
-            nextRows.push(
-              expandedWorkGroupRow(groupId, timelineEntry.createdAt, visibleGroupedEntries),
-            );
-          }
         }
-        nextRows.push(
-          ...viewedImagesRows(
-            workGroupId(timelineEntry.id),
-            timelineEntry.createdAt,
-            visibleGroupedEntries,
-          ),
-        );
       }
       index = cursor - 1;
       continue;
@@ -2390,7 +2572,8 @@ export function deriveMessagesTimelineRows(input: {
     !setupOwnsWorkingSlot &&
     !hasActiveCompaction &&
     !compactionOnlyRunFinished &&
-    (latestToolFailed || (!hasActivityRow && !input.pendingApprovalRequestIds?.size))
+    ((latestToolFailed && activeWorkRow?.kind !== "work") ||
+      (!hasActivityRow && !input.pendingApprovalRequestIds?.size))
   ) {
     const failedGroupAnchor = latestToolFailed ? activeWorkAnchor : undefined;
     if (failedGroupAnchor) {
@@ -2432,6 +2615,20 @@ export function deriveMessagesTimelineRows(input: {
   );
   return result.map((row, index) => {
     const continuesWorkLog = timelineRowIsWorkLog(row) && timelineRowIsWorkLog(result[index + 1]);
+    if (row.kind === "work" && workspaceReadRunIds.size > 0) {
+      const workspaceReadRunIdByEntryId = new Map<string, string>();
+      for (const entry of row.groupedEntries) {
+        const runId = workspaceReadRunIds.get(entry.id);
+        if (runId !== undefined) workspaceReadRunIdByEntryId.set(entry.id, runId);
+      }
+      if (workspaceReadRunIdByEntryId.size > 0) {
+        return {
+          ...row,
+          workspaceReadRunIdByEntryId,
+          ...(continuesWorkLog ? { continuesWorkLog: true } : {}),
+        };
+      }
+    }
     if (row.kind === "work-live" && row.actor && index !== liveActorIndex) {
       return { ...row, hideActor: true, ...(continuesWorkLog ? { continuesWorkLog: true } : {}) };
     }
@@ -2900,6 +3097,7 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
       return (
         a.isExpandedToolGroup === bw.isExpandedToolGroup &&
         a.displayLabel === bw.displayLabel &&
+        shallow(a.workspaceReadRunIdByEntryId, bw.workspaceReadRunIdByEntryId) &&
         Equal.equals(a.groupedEntries, bw.groupedEntries)
       );
     }

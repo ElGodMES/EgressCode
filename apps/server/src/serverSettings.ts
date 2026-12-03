@@ -22,6 +22,7 @@ import {
   type SecretReference,
   withIdleCompaction,
 } from "@egresscode/contracts";
+import * as NodeUtil from "node:util";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -1158,6 +1159,7 @@ const make = Effect.gen(function* () {
       readonly providerInstanceId?: string;
       readonly environmentVariable?: string;
     }> = [];
+    let mutated = false;
     const rollback = Effect.suspend(() => rollbackSettingsSecretWrites(applied));
     return Effect.forEach(
       changes,
@@ -1175,6 +1177,7 @@ const make = Effect.gen(function* () {
                 }),
             ),
           );
+          if (change.kind === "write" || Option.isSome(previousValue)) mutated = true;
           // A store operation may mutate before reporting an error (for example chmod after rename).
           applied.push({ ...change, previousValue });
           yield* (
@@ -1197,7 +1200,7 @@ const make = Effect.gen(function* () {
       { discard: true },
     ).pipe(
       Effect.tapError(() => rollback),
-      Effect.as(rollback),
+      Effect.map(() => ({ rollback, mutated })),
     );
   };
 
@@ -1254,16 +1257,23 @@ const make = Effect.gen(function* () {
           current,
           withoutRemovedSecretProviderReferences(current, vettedProviders.settings),
         );
+        const normalizedCurrent = yield* normalizeServerSettings(current);
         const next = yield* normalizeServerSettings(persisted.settings);
+        const configExists = yield* readConfigExists;
+        const settingsUnchanged =
+          configExists && NodeUtil.isDeepStrictEqual(normalizedCurrent, next);
         const materializedNext = yield* Effect.uninterruptibleMask(() =>
           Effect.gen(function* () {
             yield* invalidateMaterialized;
-            const rollbackSecretChanges = yield* applySettingsSecretChanges(persisted.changes);
+            const { rollback: rollbackSecretChanges, mutated: secretsMutated } =
+              yield* applySettingsSecretChanges(persisted.changes);
             const materializedExit = yield* Effect.exit(materializeSettingsSecrets(next));
             if (Exit.isFailure(materializedExit)) {
               yield* rollbackSecretChanges;
               return yield* Effect.failCause(materializedExit.cause);
             }
+            if (!secretsMutated && settingsUnchanged) return materializedExit.value;
+
             const writeExit = yield* Effect.exit(writeSettingsAtomically(next));
             if (Exit.isFailure(writeExit)) {
               yield* rollbackSecretChanges;

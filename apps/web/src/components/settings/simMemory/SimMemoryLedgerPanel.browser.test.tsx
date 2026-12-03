@@ -48,6 +48,8 @@ import { act, render } from "../../../../test/render";
 import { buildSidebarProjectSnapshots } from "../../../sidebarProjectGrouping";
 import type { EnvironmentPresentation } from "../../../state/environments";
 import type { Project } from "../../../types";
+import { Dialog, DialogPopup, DialogTitle } from "~/components/ui/dialog";
+
 import { SettingsScopeProvider } from "../SettingsScopeContext";
 import { SimMemoryLedgerPanel } from "./SimMemoryLedgerPanel";
 import {
@@ -439,6 +441,60 @@ it("shows usable legacy records while a second environment is offline", async ()
   const sheet = page.getByRole("dialog", { name: "Memory record" });
   await expect.element(sheet.getByText("General", { exact: true })).toBeVisible();
   await expect.element(sheet.getByText("No model evidence recorded.")).toBeVisible();
+});
+
+it("opens Memory details and its editor above Settings", async () => {
+  setup({
+    localRecords: [
+      { ...legacy, model: "source-model" },
+      {
+        ...modern,
+        id: "provider-only",
+        text: "Wait for the disk snapshot",
+        requestedModel: "requested-only",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+      },
+    ],
+  });
+  await page.viewport(1280, 900);
+  await using screen = await render(
+    <Dialog open>
+      <DialogPopup className="max-h-[80vh] overflow-auto">
+        <DialogTitle>Settings</DialogTitle>
+        <Fixture />
+      </DialogPopup>
+    </Dialog>,
+  );
+  const card = screen.getByRole("button", { name: /Keep the disk copy/ });
+  await card.click();
+  const sheet = page.getByRole("dialog", { name: "Memory record" });
+  const revise = sheet.getByRole("button", { name: "Revise", exact: true });
+  await expect.element(revise).toBeVisible();
+  await vi.waitFor(() => {
+    const button = revise.element();
+    const { x, y, width, height } = button.getBoundingClientRect();
+    expect(button.contains(document.elementFromPoint(x + width / 2, y + height / 2))).toBe(true);
+  });
+  await expect.element(sheet.getByText("source-model", { exact: true })).toBeVisible();
+  await expect.element(sheet.getByText("No model evidence recorded.")).toBeVisible();
+
+  await revise.click();
+  const lesson = page.getByRole("textbox", { name: "Lesson" });
+  await lesson.click();
+  await expect.element(lesson).toHaveFocus();
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await sheet.getByRole("button", { name: "Close", exact: true }).click();
+  await expect.element(card.getByText("Source model", { exact: true })).toBeVisible();
+  await expect.element(card.getByText("source-model", { exact: true })).toBeVisible();
+  const providerCard = screen.getByRole("button", { name: /Wait for the disk snapshot/ });
+  await expect.element(providerCard.getByText("Source provider", { exact: true })).toBeVisible();
+  await expect.element(providerCard.getByText("codex", { exact: true })).toBeVisible();
+  await expect.element(providerCard.getByText("Requested model", { exact: true })).toBeVisible();
+  await expect.element(providerCard.getByText("requested-only", { exact: true })).toBeVisible();
+  await expect.element(providerCard.getByText("No model evidence recorded.")).toBeVisible();
+  await providerCard.click();
+  await expect.element(sheet.getByText("Requested model", { exact: true })).toBeVisible();
+  await expect.element(sheet.getByText("requested-only", { exact: true })).toBeVisible();
 });
 
 it("retries only the environment whose list failed without losing a working list", async () => {

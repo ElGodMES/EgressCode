@@ -58,7 +58,7 @@ export function SimMemoryDetailSheet({
         if (!nextOpen) onClose();
       }}
     >
-      <SheetPopup>
+      <SheetPopup layer="dialog">
         <SheetHeader className="shrink-0">
           <div className="min-w-0 pe-8">
             <SheetTitle>{gt("Memory record")}</SheetTitle>
@@ -112,6 +112,9 @@ export function SimMemoryDetailSheet({
                   value={<time dateTime={record.updatedAt}>{record.updatedAt}</time>}
                 />
                 {record.model && <DetailField label={gt("Source model")} value={record.model} />}
+                {record.requestedModel && (
+                  <DetailField label={gt("Requested model")} value={record.requestedModel} />
+                )}
                 {record.providerInstanceId && (
                   <DetailField label={gt("Source provider")} value={record.providerInstanceId} />
                 )}

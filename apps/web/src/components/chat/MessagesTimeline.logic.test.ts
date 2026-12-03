@@ -79,6 +79,421 @@ describe("resolveAssistantMessageCopyState", () => {
 });
 
 describe("deriveMessagesTimelineRows", () => {
+  describe("workspace read runs", () => {
+    const at = "2026-11-06T00:00:00Z";
+    const runId = RunId.make("read-run");
+    const work = (
+      id: string,
+      toolTitle = "eccode.ec_ws_read",
+      status: "completed" | "inProgress" | "failed" = "completed",
+      sourceRunId: RunId | null = runId,
+    ): Extract<TimelineEntry, { kind: "work" }> => ({
+      kind: "work",
+      id,
+      createdAt: at,
+      entry: {
+        id,
+        createdAt: at,
+        label: toolTitle,
+        toolTitle,
+        tone: status === "failed" ? "error" : "tool",
+        itemType: "dynamic_tool",
+        toolLifecycleStatus: status,
+        runId: sourceRunId,
+      },
+    });
+    const derive = (
+      timelineEntries: TimelineEntry[],
+      overrides: Partial<Parameters<typeof deriveMessagesTimelineRows>[0]> = {},
+    ) =>
+      deriveMessagesTimelineRows({
+        timelineEntries,
+        isWorking: false,
+        turnDiffSummaries: [],
+        supportsConversationRollback: false,
+        expandedRunIds: new Set([runId]),
+        ...overrides,
+      });
+    const workRows = (rows: MessagesTimelineRow[]) =>
+      rows
+        .filter((row) => row.kind === "work")
+        .map((row) => [row.id, row.groupedEntries.map((entry) => entry.id)]);
+
+    it("keeps the first card ID from the first live read through completion", () => {
+      const live = {
+        isWorking: true,
+        latestRun: { runId, status: "running" as const, startedAt: at, completedAt: null },
+      };
+      expect(workRows(derive([work("read-a", undefined, "inProgress")], live))).toEqual([
+        ["read-a", ["read-a"]],
+      ]);
+      expect(
+        workRows(derive([work("read-a"), work("read-b", undefined, "inProgress")], live)),
+      ).toEqual([["read-a", ["read-a", "read-b"]]]);
+      expect(workRows(derive([work("read-a"), work("read-b")]))).toEqual([
+        ["read-a", ["read-a", "read-b"]],
+      ]);
+    });
+
+    it("retains the read run anchor when successful earlier reads are hidden", () => {
+      const live = {
+        isWorking: true,
+        latestRun: { runId, status: "running" as const, startedAt: at, completedAt: null },
+        toolCallVisibility: "hideSuccessful" as const,
+      };
+      const original = work("read-a", undefined, "inProgress");
+      const first = work("read-a");
+      const running = work("read-b", undefined, "inProgress");
+      const failed = work("read-b", undefined, "failed");
+      expect(workRows(derive([original], live))).toEqual([["read-a", ["read-a"]]]);
+      const rows = derive([first, running], live);
+      expect(workRows(rows)).toEqual([["read-a", ["read-b"]]]);
+      expect(
+        rows.find((row) => row.kind === "work")?.workspaceReadRunIdByEntryId?.get("read-b"),
+      ).toBe("read-a");
+      expect(workRows(derive([first, failed], { toolCallVisibility: "hideSuccessful" }))).toEqual([
+        ["read-a", ["read-b"]],
+      ]);
+    });
+
+    it.each(["showAll", "hideSuccessful"] as const)(
+      "preserves boundaries around workspace edits and runless work with %s",
+      (toolCallVisibility) => {
+        const rows = derive(
+          [
+            work("read-a", undefined, "failed"),
+            work("read-b", undefined, "failed"),
+            work("edit-a", "Edited workspace files"),
+            work("edit-b", "Edited workspace files"),
+            work("read-c", undefined, "failed"),
+            work("read-d", undefined, "failed", null),
+            work("read-e", undefined, "failed", null),
+          ],
+          { toolCallVisibility },
+        );
+        expect(workRows(rows)).toEqual([
+          ["read-a", ["read-a", "read-b"]],
+          ...(toolCallVisibility === "showAll" ? [["edit-a", ["edit-a", "edit-b"]]] : []),
+          ["read-c", ["read-c"]],
+          ["read-d", ["read-d", "read-e"]],
+        ]);
+      },
+    );
+
+    it("does not join reads across an attempt change or a promptless restart", () => {
+      const firstAttempt = {
+        id: RunAttemptId.make("first-attempt"),
+        runId,
+        attemptOrdinal: 1,
+        rootNodeId: NodeId.make("first-node"),
+        status: "running" as const,
+        completedAt: null,
+      };
+      const restartedRunId = RunId.make("restarted-run");
+      const rows = derive(
+        [
+          { ...work("read-a"), attempt: firstAttempt },
+          {
+            ...work("read-b"),
+            attempt: { ...firstAttempt, id: RunAttemptId.make("next-attempt") },
+          },
+          work("read-c", undefined, "completed", restartedRunId),
+          work("read-d", undefined, "completed", restartedRunId),
+        ],
+        { expandedRunIds: new Set([runId, restartedRunId]) },
+      );
+      expect(workRows(rows)).toEqual([
+        ["read-a", ["read-a"]],
+        ["read-b", ["read-b"]],
+        ["read-c", ["read-c", "read-d"]],
+      ]);
+    });
+
+    it("keeps adjacent failed reads separate when zen hides the intervening assistant text", () => {
+      const intermediate: TimelineEntry = {
+        kind: "message",
+        id: "intermediate",
+        createdAt: at,
+        message: {
+          id: MessageId.make("intermediate"),
+          runId,
+          role: "assistant",
+          createdAt: at,
+          updatedAt: at,
+          text: "I will check another file.",
+          streaming: false,
+        },
+      };
+      const rows = derive(
+        [
+          work("read-a", undefined, "failed"),
+          intermediate,
+          work("read-b", undefined, "failed"),
+          {
+            ...intermediate,
+            id: "final",
+            message: { ...intermediate.message, id: MessageId.make("final") },
+          },
+        ],
+        { toolCallVisibility: "zen" },
+      );
+      expect(rows.some((row) => row.id === "intermediate")).toBe(false);
+      expect(workRows(rows)).toEqual([
+        ["read-a", ["read-a"]],
+        ["read-b", ["read-b"]],
+      ]);
+    });
+
+    it("preserves the read boundary in an expanded live section after filtering work", () => {
+      const live = {
+        isWorking: true,
+        latestRun: { runId, status: "running" as const, startedAt: at, completedAt: null },
+        expandedWorkGroupIds: new Set(["work-group:read-a"]),
+        toolCallVisibility: "hideSuccessful" as const,
+      };
+      const rows = derive(
+        [
+          work("read-a", undefined, "inProgress"),
+          work("hidden", "Edited workspace files"),
+          work("read-b", undefined, "inProgress"),
+          work("other", "Other tool", "inProgress"),
+        ],
+        live,
+      );
+      const expanded = rows.find((row) => row.kind === "work" && row.isExpandedToolGroup);
+      expect(expanded).toMatchObject({
+        groupedEntries: [{ id: "read-a" }, { id: "read-b" }, { id: "other" }],
+        workspaceReadRunIdByEntryId: new Map([
+          ["read-a", "read-a"],
+          ["read-b", "read-b"],
+        ]),
+      });
+    });
+  });
+  it.each([
+    ["edit-3", "error"],
+    ["read-1", "error"],
+    ["edit-3", "tool"],
+    ["read-1", "tool"],
+  ] as const)("keeps a failed edit visible before %s with %s tone", (lastId, tone) => {
+    const at = "2026-11-06T00:00:00Z";
+    const runId = RunId.make("edit-run");
+    const timelineEntries: TimelineEntry[] = ["edit-1", "edit-2", lastId].map((id) => ({
+      kind: "work",
+      id,
+      createdAt: at,
+      entry: {
+        id,
+        createdAt: at,
+        label: id === "read-1" ? "Read workspace files" : "Edited workspace files",
+        tone: id === "edit-2" ? tone : "tool",
+        runId,
+        itemType: "dynamic_tool",
+        toolLifecycleStatus: id === "edit-2" ? "failed" : "completed",
+      },
+    }));
+    const rows = deriveMessagesTimelineRows({
+      timelineEntries,
+      latestRun: null,
+      expandedRunIds: new Set([runId]),
+      isWorking: false,
+      activeTurnStartedAt: null,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    }).filter((row) => row.kind === "work" || row.kind === "work-toggle");
+
+    expect(rows).toHaveLength(lastId === "edit-3" ? 1 : 2);
+    expect(rows[0]).toMatchObject({
+      kind: "work",
+      groupedEntries: [
+        { id: "edit-1" },
+        { id: "edit-2", tone, toolLifecycleStatus: "failed" },
+        ...(lastId === "edit-3" ? [{ id: lastId }] : []),
+      ],
+      isExpandedToolGroup: false,
+    });
+    if (lastId === "read-1") {
+      expect(rows[1]).toMatchObject({ groupedEntries: [{ id: lastId }] });
+    }
+  });
+
+  it.each([false, true])(
+    "keeps a failed workspace edit group visible before the live read tail (leading read: %s)",
+    (leadingRead) => {
+      const at = "2026-11-06T00:00:00Z";
+      const runId = RunId.make("edit-run");
+      const ids = [...(leadingRead ? ["read-0"] : []), "edit-1", "edit-2", "read-1"];
+      const timelineEntries: TimelineEntry[] = ids.map((id) => ({
+        kind: "work",
+        id,
+        createdAt: at,
+        entry: {
+          id,
+          createdAt: at,
+          label: id.startsWith("read-") ? "Read workspace files" : "Edited workspace files",
+          tone: "tool",
+          runId,
+          itemType: "dynamic_tool",
+          toolLifecycleStatus:
+            id === "read-1" ? "inProgress" : id === "edit-2" ? "failed" : "completed",
+        },
+      }));
+      const rows = deriveMessagesTimelineRows({
+        timelineEntries,
+        latestRun: { runId, status: "running", startedAt: at, completedAt: null },
+        runningRunId: runId,
+        isWorking: true,
+        activeTurnStartedAt: at,
+        turnDiffSummaries: [],
+        supportsConversationRollback: false,
+      }).filter((row) => row.kind === "work" || row.kind === "work-live");
+      expect(rows).toMatchObject([
+        ...(leadingRead ? [{ kind: "work", groupedEntries: [{ id: "read-0" }] }] : []),
+        {
+          kind: "work",
+          groupedEntries: [{ id: "edit-1" }, { id: "edit-2", toolLifecycleStatus: "failed" }],
+          isExpandedToolGroup: false,
+        },
+        { kind: "work-live", groupedEntries: [{ id: "read-1" }] },
+      ]);
+      expect(new Set(rows.map((row) => row.id)).size).toBe(rows.length);
+    },
+  );
+
+  it.each([false, true])(
+    "groups an error-toned edit with the next running edit (leading read: %s)",
+    (leadingRead) => {
+      const at = "2026-11-06T00:00:00Z";
+      const runId = RunId.make("edit-run");
+      const ids = [...(leadingRead ? ["read"] : []), "failed-edit", "running-edit"];
+      const timelineEntries: TimelineEntry[] = ids.map((id) => ({
+        kind: "work",
+        id,
+        createdAt: at,
+        entry: {
+          id,
+          createdAt: at,
+          label: id === "read" ? "Read workspace files" : "Edited workspace files",
+          tone: id === "failed-edit" ? "error" : "tool",
+          runId,
+          itemType: "dynamic_tool",
+          toolLifecycleStatus:
+            id === "read" ? "completed" : id === "failed-edit" ? "failed" : "inProgress",
+        },
+      }));
+      const rows = deriveMessagesTimelineRows({
+        timelineEntries,
+        latestRun: { runId, status: "running", startedAt: at, completedAt: null },
+        runningRunId: runId,
+        isWorking: true,
+        activeTurnStartedAt: at,
+        turnDiffSummaries: [],
+        supportsConversationRollback: false,
+      }).filter(
+        (row) => row.kind === "work" || row.kind === "work-live" || row.kind === "work-toggle",
+      );
+      expect(rows).toMatchObject([
+        ...(leadingRead ? [{ kind: "work", groupedEntries: [{ id: "read" }] }] : []),
+        {
+          kind: "work",
+          groupedEntries: [
+            { id: "failed-edit", toolLifecycleStatus: "failed" },
+            { id: "running-edit", toolLifecycleStatus: "inProgress" },
+          ],
+          isExpandedToolGroup: false,
+        },
+      ]);
+    },
+  );
+
+  it.each(["inProgress", "failed"] as const)(
+    "shows a direct workspace edit group while the latest edit is %s",
+    (status) => {
+      const at = "2026-11-06T00:00:00Z";
+      const runId = RunId.make("edit-run");
+      function rowsFor(isWorking: boolean) {
+        const timelineEntries: TimelineEntry[] = ["edit-1", "edit-2"].map((id) => ({
+          kind: "work",
+          id,
+          createdAt: at,
+          entry: {
+            id,
+            createdAt: at,
+            label: "Edited workspace files",
+            tone: "tool",
+            runId,
+            itemType: "dynamic_tool",
+            toolLifecycleStatus: isWorking && id === "edit-2" ? status : "completed",
+          },
+        }));
+        return deriveMessagesTimelineRows({
+          timelineEntries,
+          latestRun: {
+            runId,
+            status: isWorking ? "running" : "completed",
+            startedAt: at,
+            completedAt: isWorking ? null : at,
+          },
+          runningRunId: isWorking ? runId : null,
+          expandedRunIds: new Set([runId]),
+          isWorking,
+          activeTurnStartedAt: isWorking ? at : null,
+          turnDiffSummaries: [],
+          supportsConversationRollback: false,
+        }).filter(
+          (row) =>
+            (row.kind.startsWith("work") && row.kind !== "working") || row.kind === "thinking",
+        );
+      }
+
+      const expectedGroup = {
+        kind: "work",
+        id: "edit-1",
+        groupedEntries: [{ id: "edit-1" }, { id: "edit-2" }],
+        isExpandedToolGroup: false,
+      };
+      expect(rowsFor(true)).toMatchObject([expectedGroup]);
+      expect(rowsFor(false)).toMatchObject([expectedGroup]);
+    },
+  );
+
+  it.each([false, true])("keeps a consecutive edit run in one row (itemized: %s)", (itemized) => {
+    const at = "2026-11-06T00:00:00Z";
+    const runId = RunId.make("edit-run");
+    const timelineEntries: TimelineEntry[] = ["edit-1", "edit-2", "read"].map((id, index) => ({
+      kind: "work",
+      id,
+      createdAt: at,
+      entry: {
+        id,
+        createdAt: at,
+        label: id === "read" ? "Read workspace files" : "Edited workspace files",
+        tone: itemized && index === 0 ? "error" : "tool",
+        runId,
+        itemType: "dynamic_tool",
+        toolLifecycleStatus: "completed",
+      },
+    }));
+    const rows = deriveMessagesTimelineRows({
+      timelineEntries,
+      latestRun: null,
+      expandedRunIds: new Set([runId]),
+      isWorking: false,
+      activeTurnStartedAt: null,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    });
+    expect(rows.filter((row) => row.kind === "work" || row.kind === "work-toggle")).toMatchObject([
+      {
+        kind: "work",
+        groupedEntries: [{ id: "edit-1" }, { id: "edit-2" }],
+        isExpandedToolGroup: false,
+      },
+      { kind: "work", groupedEntries: [{ id: "read" }] },
+    ]);
+    expect(new Set(rows.map((row) => row.id)).size).toBe(rows.length);
+  });
+
   it.each([
     ["html-render", "reply-run", true],
     ["mcp-app", "reply-run", true],
@@ -1826,6 +2241,61 @@ describe("deriveMessagesTimelineRows", () => {
       latestRun: { ...input.latestRun, turnEnded: true },
     });
     expect(ended.some((row) => row.kind === "thinking")).toBe(false);
+  });
+
+  it.each([2, 3])("separates workspace edits across a promptless restart (%i edits)", (count) => {
+    const runA = RunId.make("run-a");
+    const runB = RunId.make("run-b");
+    const at = "2026-01-01T00:00:00Z";
+    const edits: TimelineEntry[] = Array.from({ length: count }, (_, index) => {
+      const id = "edit-" + (index + 1);
+      return {
+        kind: "work",
+        id,
+        createdAt: at,
+        entry: {
+          id,
+          createdAt: at,
+          label: "Edited workspace files",
+          tone: "tool",
+          itemType: "dynamic_tool",
+          runId: index === 0 ? runA : runB,
+          toolLifecycleStatus: index === count - 1 ? "inProgress" : "completed",
+        },
+      };
+    });
+    const rows = deriveMessagesTimelineRows({
+      timelineEntries: [
+        {
+          kind: "message",
+          createdAt: at,
+          id: "prompt",
+          message: {
+            id: "prompt" as never,
+            role: "user",
+            runId: null,
+            text: "edit",
+            createdAt: at,
+            updatedAt: at,
+            streaming: false,
+          },
+        },
+        ...edits,
+      ],
+      latestRun: { runId: runB, status: "running", startedAt: at, completedAt: null },
+      isWorking: true,
+      activeTurnStartedAt: at,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+      expandedRunIds: new Set([runA, runB]),
+    });
+    const groups = rows.flatMap((row) =>
+      row.kind === "work" ? [row.groupedEntries.map((entry) => entry.id)] : [],
+    );
+    expect(groups.filter((group) => group.length >= 2)).toEqual(
+      count === 2 ? [] : [["edit-2", "edit-3"]],
+    );
+    expect(rows.some((row) => row.id === "edit-1")).toBe(true);
   });
 
   it("keeps a promptless restart in one active visual response", () => {

@@ -234,18 +234,6 @@ beforeEach(() => {
     installHint: "Install Node.js to provide npx.",
     servers: [
       {
-        id: "filesystem",
-        runtimeAvailable: true,
-        configStatus: "ready",
-        credentialSource: "none",
-      },
-      {
-        id: "memory",
-        runtimeAvailable: true,
-        configStatus: "ready",
-        credentialSource: "none",
-      },
-      {
         id: "postgres",
         runtimeAvailable: true,
         configStatus: "not_configured",
@@ -274,7 +262,7 @@ afterEach(() => {
 describe("McpServersSection", () => {
   it("renders all catalog servers and only attaches navigation to configurable rows", () => {
     const target = makeTarget("env-1", "Local", {
-      enabledMcpMarketplaceIds: ["filesystem", "postgres"],
+      enabledMcpMarketplaceIds: ["playwright", "postgres"],
     });
     act(() => root.render(<McpServersSection environments={[target]} canWrite={() => true} />));
 
@@ -285,27 +273,27 @@ describe("McpServersSection", () => {
     );
 
     const row = (name: string) => container.querySelector(`[data-row="${name}"]`)!;
-    expect(row("Filesystem").getAttribute("data-has-press")).toBe("false");
-    expect(row("Filesystem").getAttribute("data-ready")).toBe("true");
-    expect(row("Filesystem").getAttribute("data-separated")).toBe("false");
-    expect(container.querySelector('[data-row="Ponytail"]')).toBeNull();
-    expect(container.querySelector('[data-row="Superpowers"]')).toBeNull();
-    expect(row("Memory").getAttribute("data-has-press")).toBe("false");
-    expect(row("Memory").getAttribute("data-ready")).toBe("false");
-    expect(row("Memory").getAttribute("data-separated")).toBe("true");
+    expect(row("Playwright").getAttribute("data-has-press")).toBe("false");
+    expect(row("Playwright").getAttribute("data-ready")).toBe("true");
+    expect(row("Playwright").getAttribute("data-separated")).toBe("true");
+    expect(row("DeepWiki").getAttribute("data-has-press")).toBe("false");
+    expect(row("DeepWiki").getAttribute("data-ready")).toBe("false");
+    expect(row("Postgres").getAttribute("data-separated")).toBe("false");
+    expect(container.querySelector('[data-row="Filesystem"]')).toBeNull();
+    expect(container.querySelector('[data-row="Memory"]')).toBeNull();
     expect(container.querySelector('[data-row="GitHub"]')).toBeNull();
     expect(row("Postgres").getAttribute("data-has-press")).toBe("true");
     expect(row("Postgres").getAttribute("data-ready")).toBe("false");
-    expect(row("Playwright").getAttribute("data-has-press")).toBe("false");
-    expect(row("DeepWiki").getAttribute("data-has-press")).toBe("false");
+    expect(container.querySelector('[data-row="Ponytail"]')).toBeNull();
+    expect(container.querySelector('[data-row="Superpowers"]')).toBeNull();
     expect(row("Playwright").querySelector('[data-symbol="play"]')).not.toBeNull();
     expect(row("DeepWiki").querySelector('[data-symbol="globe"]')).not.toBeNull();
 
     // Enabled rows show both what the server does and its status.
-    expect(container.querySelector('[data-description="Filesystem"]')?.textContent).toBe(
-      "Read and write files in the thread folder.",
+    expect(container.querySelector('[data-description="Playwright"]')?.textContent).toBe(
+      "Browser automation through accessibility snapshots with Playwright MCP.",
     );
-    expect(container.querySelector('[data-status="Filesystem"]')?.textContent).toBe(
+    expect(container.querySelector('[data-status="Playwright"]')?.textContent).toBe(
       "Enabled · starts with agent sessions",
     );
     expect(container.querySelector('[data-description="Postgres"]')?.textContent).toBe(
@@ -316,10 +304,10 @@ describe("McpServersSection", () => {
     );
 
     // Disabled ready rows with no credentials show their catalog description and omit status.
-    expect(container.querySelector('[data-description="Memory"]')?.textContent).toBe(
-      "A knowledge graph the agent can keep across turns.",
+    expect(container.querySelector('[data-description="DeepWiki"]')?.textContent).toBe(
+      "Ask questions and read documentation for public repositories indexed on DeepWiki.",
     );
-    expect(container.querySelector('[data-status="Memory"]')).toBeNull();
+    expect(container.querySelector('[data-status="DeepWiki"]')).toBeNull();
 
     act(() => container.querySelector<HTMLButtonElement>('[data-press="Postgres"]')?.click());
     expect(mocks.navigate).toHaveBeenCalledWith("SettingsMcpServer", {
@@ -330,20 +318,20 @@ describe("McpServersSection", () => {
 
   it("persists enabledMcpMarketplaceIds via serverEnvironment.updateSettings on toggle", () => {
     const target = makeTarget("env-1", "Local", {
-      enabledMcpMarketplaceIds: ["filesystem"],
+      enabledMcpMarketplaceIds: ["playwright"],
     });
     act(() => root.render(<McpServersSection environments={[target]} canWrite={() => true} />));
 
-    const memorySwitch = container.querySelector<HTMLButtonElement>(
-      '[aria-label="Enable Memory MCP server"]',
+    const deepWikiSwitch = container.querySelector<HTMLButtonElement>(
+      '[aria-label="Enable DeepWiki MCP server"]',
     )!;
-    act(() => memorySwitch.click());
+    act(() => deepWikiSwitch.click());
 
     expect(mocks.updateSettings).toHaveBeenCalledWith({
       environmentId: "env-1",
       input: {
         patch: {
-          enabledMcpMarketplaceIds: ["filesystem", "memory"],
+          enabledMcpMarketplaceIds: ["playwright", "deepwiki"],
         },
       },
     });
@@ -355,13 +343,13 @@ describe("McpServersSection", () => {
       installHint: "Install Node.js to provide npx.",
       servers: [
         {
-          id: "filesystem",
+          id: "playwright",
           runtimeAvailable: false,
           configStatus: "unavailable",
           credentialSource: "none",
         },
         {
-          id: "memory",
+          id: "deepwiki",
           runtimeAvailable: false,
           configStatus: "unavailable",
           credentialSource: "none",
@@ -369,18 +357,18 @@ describe("McpServersSection", () => {
       ],
     };
     const target = makeTarget("env-1", "Local", {
-      enabledMcpMarketplaceIds: ["filesystem"],
+      enabledMcpMarketplaceIds: ["playwright"],
     });
     act(() => root.render(<McpServersSection environments={[target]} canWrite={() => true} />));
 
-    const filesystemSwitch = container.querySelector<HTMLButtonElement>(
-      '[aria-label="Enable Filesystem MCP server"]',
+    const playwrightSwitch = container.querySelector<HTMLButtonElement>(
+      '[aria-label="Enable Playwright MCP server"]',
     )!;
-    const memorySwitch = container.querySelector<HTMLButtonElement>(
-      '[aria-label="Enable Memory MCP server"]',
+    const deepWikiSwitch = container.querySelector<HTMLButtonElement>(
+      '[aria-label="Enable DeepWiki MCP server"]',
     )!;
-    expect(filesystemSwitch.disabled).toBe(false);
-    expect(memorySwitch.disabled).toBe(false);
+    expect(playwrightSwitch.disabled).toBe(false);
+    expect(deepWikiSwitch.disabled).toBe(false);
     expect(container.querySelector('[data-description="Postgres"]')?.textContent).toBe(
       "Read-only Postgres query access via @bytebase/dbhub. Uses DATABASE_URL as the connection string.",
     );
@@ -388,12 +376,12 @@ describe("McpServersSection", () => {
       "Install Node.js to provide npx.",
     );
 
-    act(() => memorySwitch.click());
+    act(() => deepWikiSwitch.click());
     expect(mocks.updateSettings).toHaveBeenCalledWith({
       environmentId: "env-1",
       input: {
         patch: {
-          enabledMcpMarketplaceIds: ["filesystem", "memory"],
+          enabledMcpMarketplaceIds: ["playwright", "deepwiki"],
         },
       },
     });
@@ -419,26 +407,26 @@ describe("McpServersSection", () => {
     const target = makeTarget("env-1", "Local", { enabledMcpMarketplaceIds: [] });
     act(() => root.render(<McpServersSection environments={[target]} canWrite={() => true} />));
 
-    const filesystemSwitch = container.querySelector<HTMLButtonElement>(
-      '[aria-label="Enable Filesystem MCP server"]',
+    const playwrightSwitch = container.querySelector<HTMLButtonElement>(
+      '[aria-label="Enable Playwright MCP server"]',
     )!;
-    const memorySwitch = container.querySelector<HTMLButtonElement>(
-      '[aria-label="Enable Memory MCP server"]',
+    const deepWikiSwitch = container.querySelector<HTMLButtonElement>(
+      '[aria-label="Enable DeepWiki MCP server"]',
     )!;
 
-    act(() => filesystemSwitch.click());
-    expect(filesystemSwitch.getAttribute("aria-checked")).toBe("true");
+    act(() => playwrightSwitch.click());
+    expect(playwrightSwitch.getAttribute("aria-checked")).toBe("true");
 
-    act(() => memorySwitch.click());
-    expect(memorySwitch.getAttribute("aria-checked")).toBe("true");
+    act(() => deepWikiSwitch.click());
+    expect(deepWikiSwitch.getAttribute("aria-checked")).toBe("true");
 
     expect(mocks.updateSettings).toHaveBeenNthCalledWith(1, {
       environmentId: "env-1",
-      input: { patch: { enabledMcpMarketplaceIds: ["filesystem"] } },
+      input: { patch: { enabledMcpMarketplaceIds: ["playwright"] } },
     });
     expect(mocks.updateSettings).toHaveBeenNthCalledWith(2, {
       environmentId: "env-1",
-      input: { patch: { enabledMcpMarketplaceIds: ["filesystem", "memory"] } },
+      input: { patch: { enabledMcpMarketplaceIds: ["playwright", "deepwiki"] } },
     });
 
     await act(async () => {
@@ -446,8 +434,8 @@ describe("McpServersSection", () => {
       resolveSecond(AsyncResult.failure(Cause.fail(new Error("Save failed"))));
     });
 
-    expect(filesystemSwitch.getAttribute("aria-checked")).toBe("true");
-    expect(memorySwitch.getAttribute("aria-checked")).toBe("false");
+    expect(playwrightSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(deepWikiSwitch.getAttribute("aria-checked")).toBe("false");
   });
 
   it("keeps rendering server rows with working switches when discovery fails", () => {
@@ -458,18 +446,18 @@ describe("McpServersSection", () => {
 
     const section = container.querySelector("section");
     expect(section?.getAttribute("data-section-footer")).toBe("Discovery RPC failed");
-    expect(container.querySelector('[data-row="Filesystem"]')).not.toBeNull();
-    expect(container.querySelector('[data-row="Memory"]')).not.toBeNull();
+    expect(container.querySelector('[data-row="Playwright"]')).not.toBeNull();
+    expect(container.querySelector('[data-row="DeepWiki"]')).not.toBeNull();
     expect(container.querySelector('[data-row="Postgres"]')).not.toBeNull();
 
-    const filesystemSwitch = container.querySelector<HTMLButtonElement>(
-      '[aria-label="Enable Filesystem MCP server"]',
+    const playwrightSwitch = container.querySelector<HTMLButtonElement>(
+      '[aria-label="Enable Playwright MCP server"]',
     )!;
-    expect(filesystemSwitch.disabled).toBe(false);
-    act(() => filesystemSwitch.click());
+    expect(playwrightSwitch.disabled).toBe(false);
+    act(() => playwrightSwitch.click());
     expect(mocks.updateSettings).toHaveBeenCalledWith({
       environmentId: "env-1",
-      input: { patch: { enabledMcpMarketplaceIds: ["filesystem"] } },
+      input: { patch: { enabledMcpMarketplaceIds: ["playwright"] } },
     });
 
     const scanAgain = [...container.querySelectorAll<HTMLButtonElement>("button")].find(

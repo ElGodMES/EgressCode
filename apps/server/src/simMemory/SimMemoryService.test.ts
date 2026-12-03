@@ -9,6 +9,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
 import * as ServerConfig from "../config.ts";
+import { computeRegisteredProjectLessonOverlayPath } from "../mcp/projectLessonStorage.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as Repository from "../persistence/SimMemoryRepository.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
@@ -126,6 +127,29 @@ const privateOperator = { ...operator, canManageGlobal: false, projectIds: [p] }
 const stranger = { ...privateOperator, projectIds: [q] };
 const fields = { text: "Run scoped checks", rootCause: "The repository is large" };
 const create = { requestId: "create", scope: "project" as const, projectId: p, fields };
+
+it.live("projects requested-model provenance separately from source and outcome evidence", () =>
+  Effect.gen(function* () {
+    const { sim, stateDir } = yield* fixture;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const overlay = computeRegisteredProjectLessonOverlayPath(stateDir, p, path);
+    yield* fs.makeDirectory(path.dirname(overlay), { recursive: true });
+    const lesson = "## 2026-11-10\n\n- [requested] Use the original disk snapshot.\n";
+    yield* fs.writeFileString(overlay, lesson);
+    const before = (yield* sim.list(operator, { projectIds: [p] })).records[0]!;
+    assert.isUndefined(before.requestedModel);
+    yield* fs.writeFileString(
+      overlay,
+      lesson + '  <!-- ec_lesson: {"requestedModel":"requested-codex"} -->\n',
+    );
+    const after = (yield* sim.list(operator, { projectIds: [p] })).records[0]!;
+    assert.equal(after.id, before.id);
+    assert.equal(after.requestedModel, "requested-codex");
+    assert.isUndefined(after.model);
+    assert.deepEqual(after.modelStats, []);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 it.live("checks project access before replay and keeps original receipts after later edits", () =>
   Effect.gen(function* () {

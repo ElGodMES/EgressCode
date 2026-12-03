@@ -14,6 +14,7 @@ import {
 } from "@egresscode/shared/toolOutput";
 import * as DateTime from "effect/DateTime";
 
+import { matchesEcWsReplaceRoot } from "./ecWsReplacePath.ts";
 import { isJsonToolText, parseJson } from "./jsonText.ts";
 import { isEcWsReplaceToolCall, parseToolDiffOutput, type ParsedToolDiff } from "./toolDiff.ts";
 
@@ -145,6 +146,7 @@ interface ToolCallLinesInput {
   readonly title?: string | null | undefined;
   readonly output?: string | null | undefined;
   readonly parsedDiff?: ParsedToolDiff | null | undefined;
+  readonly sharedEditRoot?: string | null | undefined;
   readonly status?: OrchestrationV2TurnItem["status"] | undefined;
   readonly failed?: boolean | undefined;
 }
@@ -217,9 +219,13 @@ export function toolCallLines(input: ToolCallLinesInput): {
   const args = unwrapMcpWrapperToolCall(input)?.argumentsRecord ?? input.args;
   if (isRecord(args) && !isSummarizedValue(args)) {
     const suppressed = suppressedReplaceArgKeys(input, args);
+    const omitRoot =
+      input.sharedEditRoot &&
+      isEcWsReplaceToolCall(input) &&
+      matchesEcWsReplaceRoot(args.root, input.sharedEditRoot);
     const entries = Object.entries(args).flatMap(
       ([key, value]): Array<readonly [string, string]> => {
-        if (value === undefined || suppressed?.has(key)) return [];
+        if (value === undefined || suppressed?.has(key) || (key === "root" && omitRoot)) return [];
         // An empty string or null can be the point of a call (a clear or reset), so show it.
         return [
           [
