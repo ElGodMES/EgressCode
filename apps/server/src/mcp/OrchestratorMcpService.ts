@@ -8,6 +8,7 @@ import {
   type CompletionReceiptCheck,
   type CompletionReceiptCheckSource,
   type CompletionReceiptSummary,
+  type ContextTransferId,
   DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY,
   DEFAULT_AGENT_ROLES,
   DEFAULT_USAGE_SAVER_SETTINGS,
@@ -766,58 +767,103 @@ export function formatHandoffPointer(input: {
 function compactTaskStatusSummary(summary: string | null): string | null {
   if (summary === null || Buffer.byteLength(summary, "utf8") <= 640) return summary;
   const bytes = Buffer.from(summary, "utf8");
-  let start = bytes.length - 384;
+  const blocker = /^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?Blocker(?:\*\*)?:[^\r\n]+/im
+    .exec(summary)?.[0]
+    .trim();
+  let start = bytes.length - (blocker === undefined ? 384 : 224);
   while ((bytes[start]! & 0xc0) === 0x80) start++;
+  const head = utf8Prefix(summary, 192).trimEnd();
+  const tail = bytes.toString("utf8", start).trimStart();
   const excerpt = [
-    utf8Prefix(summary, 192).trimEnd(),
+    head,
     "[Excerpt. For more, call task_status with includeFullTranscript: true.]",
-    bytes.toString("utf8", start).trimStart(),
+    ...(blocker === undefined || head.includes(blocker) || tail.includes(blocker)
+      ? []
+      : [clipUtf8(blocker, 160)]),
+    tail,
   ].join("\n");
   const verdict = parseReviewVerdict(summary);
   return verdict !== "unknown" && parseReviewVerdict(excerpt) !== verdict
-    ? `Verdict: ${verdict.toUpperCase()}\n${excerpt}`
+    ? "Verdict: " + verdict.toUpperCase() + "\n" + excerpt
     : excerpt;
 }
 
-// Bound the serialized task result, including JSON escapes, and keep retrieval guidance.
+// Bound the final JSON and keep the latest distinct report ahead of older transcript text.
 export function capTaskStatusForInline(
   result: OrchestratorMcpDelegateTaskResult,
   capBytes: number,
-): OrchestratorMcpDelegateTaskResult {
-  const serializedBytes = (value: OrchestratorMcpDelegateTaskResult) =>
-    Buffer.byteLength(JSON.stringify(value), "utf8");
-  if (serializedBytes(result) <= capBytes) return result;
+  summaryRunId = result.childRunId,
+): OrchestratorMcpDelegateTaskResult | undefined {
+  const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value), "utf8");
+  const fits = (value: OrchestratorMcpDelegateTaskResult) => jsonBytes(value) <= capBytes;
+  if (fits(result)) return result;
+
+  const original = result.summary;
+  const latest = result.latestTerminalSummary === original ? null : result.latestTerminalSummary;
   const where =
-    result.childThreadId === null ? (result.link ?? "the child thread") : `childThreadId ${result.childThreadId}`;
-  const transfer =
-    result.resultContextTransferId === null
-      ? ""
-      : ` or resultContextTransferId ${result.resultContextTransferId}`;
-  const hint = `[task_status truncated to the ${capBytes}-byte inline budget. Read the full output with ec_thread_read on ${where}${transfer}.]`;
-  // summary usually duplicates latestTerminalSummary, so only one carries text.
-  const useSummary = result.summary !== null;
-  const text = (useSummary ? result.summary : result.latestTerminalSummary) ?? "";
-  const withBody = (body: string): OrchestratorMcpDelegateTaskResult => {
-    const value = body.length === 0 ? hint : `${body}\n${hint}`;
-    return useSummary
-      ? { ...result, latestTerminalSummary: null, summary: value }
-      : { ...result, latestTerminalSummary: value };
-  };
-  let best = withBody("");
-  if (serializedBytes(best) > capBytes) return best;
-  let low = 0;
-  let high = Buffer.byteLength(text, "utf8");
-  while (low < high) {
-    const mid = Math.ceil((low + high) / 2);
-    const candidate = withBody(utf8Prefix(text, mid));
-    if (serializedBytes(candidate) <= capBytes) {
-      low = mid;
-      best = candidate;
-    } else {
-      high = mid - 1;
-    }
+    result.childThreadId === null
+      ? (result.link ?? "the child thread")
+      : "childThreadId " + result.childThreadId;
+  const hint = (runId: RunId | null, transferId: ContextTransferId | null) =>
+    "[task_status truncated to the " +
+    capBytes +
+    "-byte inline budget. Read the full output" +
+    (runId === null ? "" : " for run " + runId) +
+    " with ec_thread_read on " +
+    where +
+    (transferId === null ? "" : " or resultContextTransferId " + transferId) +
+    ".]";
+  const originalHint = hint(summaryRunId, result.resultContextTransferId);
+  const latestHint = hint(result.latestTerminalRunId, result.latestTerminalResultContextTransferId);
+  const smaller = (body: string | null, pointer: string) =>
+    body === null || jsonBytes(body) <= jsonBytes(pointer) ? body : pointer;
+
+  let envelope = result;
+  let receiptNote = "";
+  const withReports = (summary: string | null, latestTerminalSummary: string | null) => ({
+    ...envelope,
+    summary: receiptNote === "" ? summary : [summary, receiptNote].filter(Boolean).join("\n"),
+    latestTerminalSummary,
+  });
+  const reservedOriginal = smaller(original, originalHint);
+  const reservedLatest = smaller(latest, latestHint);
+  const receipt = result.receipt;
+  if (
+    receipt != null &&
+    (receipt.files.length > 0 || receipt.checks.length > 0) &&
+    !fits(withReports(reservedOriginal, latest))
+  ) {
+    envelope = { ...result, receipt: { ...receipt, files: [], checks: [] } };
+    receiptNote =
+      "[Receipt files and checks omitted from inline output. The durable receipt is unchanged. " +
+      "Use ec_diff with receiptId for the saved patch, if available.]";
   }
-  return best;
+  if (!fits(withReports(reservedOriginal, reservedLatest))) return undefined;
+
+  const fitReport = (
+    body: string | null,
+    pointer: string,
+    accepts: (candidate: string) => boolean,
+  ): string | null => {
+    if (body === null || accepts(body)) return body;
+    const withPointer = (prefix: string) =>
+      prefix.length === 0 ? pointer : prefix + "\n" + pointer;
+    let low = 0;
+    let high = Buffer.byteLength(body, "utf8");
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      if (accepts(withPointer(utf8Prefix(body, mid)))) low = mid;
+      else high = mid - 1;
+    }
+    return withPointer(utf8Prefix(body, low));
+  };
+  const fittedLatest = fitReport(latest, latestHint, (candidate) =>
+    fits(withReports(reservedOriginal, candidate)),
+  );
+  const fittedOriginal = fitReport(original, originalHint, (candidate) =>
+    fits(withReports(candidate, fittedLatest)),
+  );
+  return withReports(fittedOriginal, fittedLatest);
 }
 
 function normalizeReceiptFileEntry(workspaceRoot: string, rawPath: string): string | null {
@@ -6121,6 +6167,10 @@ const make = Effect.gen(function* () {
     acknowledgementOperation = "task-status-acknowledge",
     suppressDeliveredResult = false,
     controlTool?: "task_status" | "task_cancel",
+    present?: (
+      result: OrchestratorMcpDelegateTaskResult,
+      summaryRunId: RunId | null,
+    ) => Effect.Effect<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure>,
   ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
     yield* requireCapability(scope);
     const parent = yield* loadThreadRecords(scope.thread.threadId, ["subagents"], {
@@ -6164,7 +6214,13 @@ const make = Effect.gen(function* () {
       );
     }
     if (task.childThreadId === null) {
-      return yield* readRemoteTask(scope, task, acknowledgeTerminal, suppressDeliveredResult);
+      const result = yield* readRemoteTask(
+        scope,
+        task,
+        acknowledgeTerminal,
+        suppressDeliveredResult,
+      );
+      return present === undefined ? result : yield* present(result, result.childRunId);
     }
     const childControls = yield* threadManagement
       .getThreadRecords(
@@ -6341,13 +6397,15 @@ const make = Effect.gen(function* () {
           null);
     const resultTransfer = taskResultTransfer(scope.thread.threadId, childProjection, task) ?? null;
     const terminalStatus = terminalRun === undefined ? null : taskStatusForRun(terminalRun);
-    const derivedResultRunId = resultTransfer?.sourcePoint.runId ??
+    const derivedResultRunId =
+      resultTransfer?.sourcePoint.runId ??
       (task.result === null ? taskResultRun?.id : childRun?.id);
-    const latestTerminalSummary = alreadyDelivered || !canExposeTaskRunResult(terminalRun)
-      ? null
-      : derivedResult !== null && terminalRun.id === derivedResultRunId
-        ? derivedResult
-        : resultText(terminalRun);
+    const latestTerminalSummary =
+      alreadyDelivered || !canExposeTaskRunResult(terminalRun)
+        ? null
+        : derivedResult !== null && terminalRun.id === derivedResultRunId
+          ? derivedResult
+          : resultText(terminalRun);
     const resultContextTransferId = resultTransfer?.id ?? null;
     const latestTerminalResultContextTransferId = resultTransferForRun(terminalRun)?.id ?? null;
     const monitorRunIds = monitorUpdateRunIds(childControls.messages);
@@ -6567,7 +6625,7 @@ const make = Effect.gen(function* () {
           ),
         );
     }
-    return response;
+    return present === undefined ? response : yield* present(response, derivedResultRunId ?? null);
   });
 
   /**
@@ -6660,9 +6718,6 @@ const make = Effect.gen(function* () {
     const current = Option.isSome(delivered)
       ? delivered.value
       : yield* readTask(scope, taskId, true);
-    if (isTerminalTaskStatus(current.status)) {
-      waitDeliveredTaskRunByTaskId.set(taskId, current.latestTerminalRunId ?? current.childRunId);
-    }
     const result =
       Option.isNone(waited) && (current.status === "queued" || current.status === "running")
         ? { ...current, waitTimedOut: true }
@@ -6671,8 +6726,18 @@ const make = Effect.gen(function* () {
       providerInstanceId: scope.thread.providerInstanceId,
       providers,
     });
-    if (inlineCapBytes === undefined) return result;
-    return capTaskStatusForInline(result, inlineCapBytes);
+    const response =
+      inlineCapBytes === undefined ? result : capTaskStatusForInline(result, inlineCapBytes);
+    if (response === undefined) {
+      return yield* failure(
+        "orchestration_error",
+        "Task metadata exceeds the inline response budget.",
+      );
+    }
+    if (isTerminalTaskStatus(current.status)) {
+      waitDeliveredTaskRunByTaskId.set(taskId, current.latestTerminalRunId ?? current.childRunId);
+    }
+    return response;
   });
 
   type ReviewReceipt = Effect.Success<ReturnType<typeof listTeamCompletionReceiptRecords>>[number];
@@ -12707,30 +12772,42 @@ const make = Effect.gen(function* () {
     ) {
       const scope = yield* requireThreadScope(callerScope, "task_status");
       yield* recordMcpToolTelemetry(scope.thread.threadId, "task_status");
-      const result = yield* readTask(
+      return yield* readTask(
         scope,
         taskId,
         true,
         "task-status-acknowledge",
         !includeFullTranscript,
         "task_status",
-      );
-      const inlineCapBytes = callerInlineCapBytes({
-        providerInstanceId: scope.thread.providerInstanceId,
-        providers: yield* loadProviders,
-      });
-      return capTaskStatusForInline(
-        {
-          ...result,
-          summary: includeFullTranscript ? result.summary : compactTaskStatusSummary(result.summary),
-          latestTerminalSummary:
-            result.latestTerminalSummary === result.summary
-              ? null
-              : includeFullTranscript
-                ? result.latestTerminalSummary
-                : compactTaskStatusSummary(result.latestTerminalSummary),
-        },
-        inlineCapBytes,
+        (result, summaryRunId) =>
+          Effect.gen(function* () {
+            const inlineCapBytes = callerInlineCapBytes({
+              providerInstanceId: scope.thread.providerInstanceId,
+              providers: yield* loadProviders,
+            });
+            return (
+              capTaskStatusForInline(
+                {
+                  ...result,
+                  summary: includeFullTranscript
+                    ? result.summary
+                    : compactTaskStatusSummary(result.summary),
+                  latestTerminalSummary:
+                    result.latestTerminalSummary === result.summary
+                      ? null
+                      : includeFullTranscript
+                        ? result.latestTerminalSummary
+                        : compactTaskStatusSummary(result.latestTerminalSummary),
+                },
+                inlineCapBytes,
+                summaryRunId,
+              ) ??
+              (yield* failure(
+                "orchestration_error",
+                "Task metadata exceeds the inline response budget.",
+              ))
+            );
+          }),
       );
     }),
     cancelTask: Effect.fn("OrchestratorMcpService.cancelTask")(function* (callerScope, input) {

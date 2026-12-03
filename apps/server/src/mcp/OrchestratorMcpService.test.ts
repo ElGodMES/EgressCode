@@ -133,6 +133,7 @@ import {
   mutateTeamChecklist,
   mutateTeamScratchpad,
   readTeamChecklist,
+  readTeamCompletionReceiptPatch,
   readTeamDelegatedTaskBudgetHistory,
   readTeamDelegatedTaskContext,
   readTeamScratchpadNotes,
@@ -224,6 +225,7 @@ const decodePersistedTeammateBrief = Schema.decodeEffect(
 );
 const decodeDelegateTaskInput = Schema.decodeUnknownResult(OrchestratorMcpDelegateTaskInput);
 const decodeTaskStatusResult = Schema.decodeUnknownSync(OrchestratorMcpDelegateTaskResult);
+const decodeTaskStatusFailure = Schema.decodeUnknownEffect(OrchestratorMcpFailure);
 const decodeServerSettings = Schema.decodeUnknownResult(ServerSettingsContract);
 
 const layerOrchestratorService = OrchestratorMcpService.layer.pipe(
@@ -2197,9 +2199,9 @@ describe("OrchestratorMcpService provider resolution", () => {
     }),
   );
 
-  it.effect(
-    "fetches a wait-delivered result body once, keeps async/timeout/later-run reads, and scopes callers",
-    () =>
+  it.effect.each(["middle blocker", "distinct later report"] as const)(
+    "fetches a wait-delivered result body once and bounds task_status ($0)",
+    (scenario) =>
       Effect.gen(function* () {
         const asyncTaskId = NodeId.make("node:mcp-dedup-async");
         const remoteTaskId = NodeId.make("node:mcp-dedup-remote");
@@ -2232,9 +2234,22 @@ describe("OrchestratorMcpService provider resolution", () => {
           result,
         });
         const asyncBody = `${"Detail ".repeat(900)}\nVerdict: PASS`;
-        const remoteBody = `${"Detail ".repeat(3000)}\nBlocker: review evidence unavailable`;
+        const remoteBody =
+          scenario === "middle blocker"
+            ? "FAIL" +
+              "\nBefore blocker.".repeat(50) +
+              "\nBlocker: review evidence unavailable" +
+              "\nAfter blocker.".repeat(1300)
+            : "Detail ".repeat(3000) + "\nBlocker: review evidence unavailable";
+        const originalBody = 'é"\\\n'.repeat(4_000);
+        const laterReport = "FAIL: regression";
         const tasks = () => [
-          task(taskId, childThreadId, "completed", "done"),
+          task(
+            taskId,
+            childThreadId,
+            "completed",
+            laterRunStarted && scenario === "distinct later report" ? originalBody : "done",
+          ),
           task(asyncTaskId, asyncChildThreadId, "completed", asyncBody),
           task(
             timeoutTaskId,
@@ -2288,7 +2303,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                       id: MessageId.make("message:mcp-dedup-later"),
                       runId: laterRunId,
                       role: "assistant",
-                      text: "later run report",
+                      text: laterReport,
                       createdAt: DateTime.makeUnsafe(30),
                       updatedAt: DateTime.makeUnsafe(30),
                     },
@@ -2404,7 +2419,11 @@ describe("OrchestratorMcpService provider resolution", () => {
           const failed = yield* status(remoteTaskId);
           assert.equal(failed.status, "failed");
           assert.isNull(failed.childThreadId);
-          assert.include(failed.summary ?? "", "Blocker: review evidence unavailable");
+          if (scenario === "middle blocker") {
+            assert.include(failed.summary ?? "", "FAIL");
+            assert.include(failed.summary ?? "", "Blocker: review evidence unavailable");
+            assert.deepEqual(yield* status(remoteTaskId, false), failed);
+          }
           assert.isNull(failed.latestTerminalSummary);
           const remoteFull = yield* status(remoteTaskId, true);
           assert.isAtMost(Buffer.byteLength(JSON.stringify(remoteFull)), 16_384);
@@ -2457,8 +2476,22 @@ describe("OrchestratorMcpService provider resolution", () => {
           const readsBeforeLaterRun = yield* reads();
           const afterLaterRun = yield* status(taskId);
           assert.equal(afterLaterRun.latestTerminalRunId, laterRunId);
-          assert.equal(afterLaterRun.latestTerminalSummary, "later run report");
+          assert.equal(afterLaterRun.latestTerminalSummary, laterReport);
           assert.equal((yield* reads()) - readsBeforeLaterRun, 1);
+          if (scenario === "distinct later report") {
+            const fullLater = yield* status(taskId, true);
+            const bytes = Buffer.byteLength(JSON.stringify(fullLater), "utf8");
+            assert.isAtMost(bytes, 16_384);
+            assert.equal(fullLater.latestTerminalStatus, "completed");
+            assert.equal(
+              fullLater.latestTerminalSummary,
+              laterReport,
+              `serialized bytes: ${bytes}`,
+            );
+            assert.include(fullLater.summary ?? "", childRunId);
+            assert.notInclude(fullLater.summary ?? "", laterRunId);
+            assert.notMatch(fullLater.summary!, loneSurrogate);
+          }
 
           // Caller authorization still runs before any suppression decision.
           const otherThreadScope: McpInvocationScope = {
@@ -3012,7 +3045,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     const capped = OrchestratorMcpService.capTaskStatusForInline(
       { ...base, summary: huge, latestTerminalSummary: huge, resultContextTransferId: transferId },
       ACP_INLINE_CAP_BYTES,
-    );
+    )!;
     assert.isAtMost(serialized(capped), ACP_INLINE_CAP_BYTES);
     assert.isNull(capped.latestTerminalSummary);
     assert.isString(capped.summary);
@@ -3027,10 +3060,35 @@ describe("OrchestratorMcpService provider resolution", () => {
     const terminalOnly = OrchestratorMcpService.capTaskStatusForInline(
       { ...base, summary: null, latestTerminalSummary: "\u00e9".repeat(20_000) },
       ACP_INLINE_CAP_BYTES,
-    );
+    )!;
     assert.isAtMost(serialized(terminalOnly), ACP_INLINE_CAP_BYTES);
     assert.isNull(terminalOnly.summary);
     assert.include(terminalOnly.latestTerminalSummary!, "[task_status truncated");
+
+    const both = OrchestratorMcpService.capTaskStatusForInline(
+      {
+        ...base,
+        childRunId: RunId.make("run:original"),
+        latestTerminalRunId: RunId.make("run:latest"),
+        latestTerminalResultContextTransferId: ContextTransferId.make("transfer:latest"),
+        summary: huge,
+        latestTerminalSummary: "FAIL: regression\n" + huge,
+      },
+      ACP_REGISTRY_INLINE_CAP_BYTES,
+    )!;
+    assert.isAtMost(serialized(both), ACP_REGISTRY_INLINE_CAP_BYTES);
+    assert.include(both.summary!, "for run run:original");
+    assert.notInclude(both.summary!, "run:latest");
+    assert.include(both.latestTerminalSummary!, "FAIL: regression");
+    assert.include(both.latestTerminalSummary!, "for run run:latest");
+    assert.include(both.latestTerminalSummary!, "resultContextTransferId transfer:latest");
+
+    assert.isUndefined(
+      OrchestratorMcpService.capTaskStatusForInline(
+        { ...base, model: huge },
+        ACP_REGISTRY_INLINE_CAP_BYTES,
+      ),
+    );
   });
 
   it.effect(
@@ -3384,6 +3442,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         const attemptId = "attempt:mcp-wait-inline-cap";
         const rootNodeId = NodeId.make("node:mcp-wait-inline-cap-root");
         const oversizedSummary = "S".repeat(18_500);
+        const statusModelSelection = { instanceId: codexInstanceId, model: "gpt-5.4" };
         const task = {
           id: taskId,
           threadId: parentThreadId,
@@ -3407,7 +3466,7 @@ describe("OrchestratorMcpService provider resolution", () => {
               delegatedTaskId: taskId,
               activeAttemptId: attemptId,
               rootNodeId,
-              modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              modelSelection: statusModelSelection,
               requestedAt: DateTime.makeUnsafe(0),
               startedAt: DateTime.makeUnsafe(1_000),
               completedAt: DateTime.makeUnsafe(7_000),
@@ -3448,6 +3507,8 @@ describe("OrchestratorMcpService provider resolution", () => {
             hasReceipt: () => Effect.succeed(false),
             assertProviderInstanceEnabled: () => Effect.void,
             isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+            getThreadShell: (threadId) =>
+              Effect.succeed({ ...liveThreadShell(threadId), providerInstanceId: instanceId }),
             getThreadRecords: (threadId) =>
               Effect.succeed(
                 threadId === parentThreadId
@@ -3519,7 +3580,34 @@ describe("OrchestratorMcpService provider resolution", () => {
             outputTokens: 700,
             reasoningTokens: 120,
           });
-        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+          const toolkit = yield* OrchestratorToolkit;
+          const statusResult = (includeFullTranscript: boolean) =>
+            toolkit.handle("task_status", { taskId: result.taskId, includeFullTranscript }).pipe(
+              Stream.unwrap,
+              Stream.runCollect,
+              Effect.provideService(McpInvocationContext.McpInvocationContext, callerScope),
+              Effect.map((parts) => parts.at(-1)!.result),
+            );
+          const status = decodeTaskStatusResult(yield* statusResult(true));
+          const cap = expectedCapBytes ?? 16_384;
+          const statusBytes = Buffer.byteLength(JSON.stringify(status), "utf8");
+          assert.isAtMost(statusBytes, cap);
+          assert.isAbove(statusBytes, cap - 64);
+          assert.isNull(status.latestTerminalSummary);
+
+          statusModelSelection.model = oversizedSummary;
+          for (const full of [false, true]) {
+            const error = yield* decodeTaskStatusFailure(yield* statusResult(full));
+            assert.equal(error.code, "orchestration_error");
+            assert.isBelow(Buffer.byteLength(JSON.stringify(error), "utf8"), cap);
+          }
+        }).pipe(
+          Effect.provide(
+            McpToolAccess.HandlersLayer.layer(OrchestratorHandlers.layer).pipe(
+              Layer.provideMerge(layerOrchestratorService.pipe(Layer.provideMerge(dependencies))),
+            ),
+          ),
+        );
       }),
   );
 
@@ -30444,6 +30532,91 @@ describe("OrchestratorMcpService review attachment, receipt ordering, and TDD re
           }).pipe(Effect.provide(harness.layer));
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("bounds task_status receipt metadata without changing the durable receipt", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-status-receipt-" });
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-status-receipt-state-" }),
+          ),
+        );
+        const harness = yield* setupHarness(workspaceRoot, configLayer);
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const task = yield* service.delegateTask(scope, {
+            task: "Verify changes",
+            mode: "async",
+          });
+          const scratchpadScope = yield* teamScratchpadScope(parentThreadId);
+          const patch = "diff --git a/src/a.ts b/src/a.ts\n";
+          const durable = yield* recordTeamCompletionReceipt(
+            scratchpadScope,
+            {
+              id: "rcpt_status_metadata",
+              taskId: task.taskId,
+              childThreadId: task.childThreadId,
+              baseSha: null,
+              headSha: null,
+              root: workspaceRoot,
+              files: Array.from({ length: 512 }, (_, i) => "src/" + 'é"'.repeat(50) + i + ".ts"),
+              additions: 512,
+              deletions: 0,
+              status: "passed",
+              checks: [
+                {
+                  source: "test",
+                  exitCode: 0,
+                  errorCount: 0,
+                  warningCount: 0,
+                  summary: 'é"\\\n'.repeat(3000),
+                },
+              ],
+              completedAt: "2026-11-23T00:00:00.000Z",
+            },
+            { terminalKey: task.taskId + ":run:" + task.taskId + ":completed", patch },
+          );
+          yield* harness.settleTask(task.taskId, { status: "completed", result: "PASS" });
+          const toolkit = yield* OrchestratorToolkit;
+          const status = (includeFullTranscript?: boolean) =>
+            toolkit
+              .handle("task_status", {
+                taskId: task.taskId,
+                ...(includeFullTranscript === undefined ? {} : { includeFullTranscript }),
+              })
+              .pipe(
+                Stream.unwrap,
+                Stream.runCollect,
+                Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+                Effect.map((parts) => decodeTaskStatusResult(parts.at(-1)!.result)),
+              );
+          const compact = yield* status();
+          const full = yield* status(true);
+          assert.deepEqual(yield* status(false), compact);
+          for (const result of [compact, full]) {
+            assert.isAtMost(Buffer.byteLength(JSON.stringify(result), "utf8"), 16_384);
+            assert.equal(result.receipt?.id, durable.id);
+            assert.equal(result.receipt?.status, "passed");
+            assert.deepEqual(result.receipt?.files, []);
+            assert.deepEqual(result.receipt?.checks, []);
+            assert.include(result.summary ?? "", "PASS");
+            assert.isNull(result.latestTerminalSummary);
+          }
+          const saved = yield* readTeamCompletionReceiptPatch(parentThreadId, compact.receipt!.id);
+          assert.deepEqual(saved?.receipt, durable);
+          assert.equal(saved?.patch, patch);
+        }).pipe(
+          Effect.provide(
+            McpToolAccess.HandlersLayer.layer(OrchestratorHandlers.layer).pipe(
+              Layer.provideMerge(harness.layer),
+            ),
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect(
