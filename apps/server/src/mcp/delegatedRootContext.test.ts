@@ -1,7 +1,9 @@
 import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -29,7 +31,6 @@ import {
   readPendingPreinjectedLessonSeed,
   rekeyPendingPreinjectedLessonSeed,
   rememberPendingPreinjectedLessonSeed,
-  removePendingPreinjectedLessonSeed,
   resolveWorkspaceTargetRoot,
   selectWorkspaceRoot,
   takePendingPreinjectedLessonSeed,
@@ -1947,7 +1948,8 @@ describe("delegatedRootContext", () => {
             ),
           );
 
-          const normalSkipMonitor = yield* ExecutionTelemetryMonitor.makeExecutionTelemetryMonitor();
+          const normalSkipMonitor =
+            yield* ExecutionTelemetryMonitor.makeExecutionTelemetryMonitor();
           yield* Effect.gen(function* () {
             const skipScope = yield* teamScratchpadScope(
               ThreadId.make("thread:direct-skip-telemetry-normal"),
@@ -1986,7 +1988,7 @@ describe("delegatedRootContext", () => {
   );
 
   it.effect(
-    "preserves planned pending lesson seed on failed rekey write and recovers transfer on replay",
+    "rekey replay leaves failed publication alone and finishes cleanup only after a proven transfer",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -2050,15 +2052,16 @@ describe("delegatedRootContext", () => {
             Layer.succeed(FileSystem.FileSystem, faultInjectingFs),
           );
 
-          const persisted = yield* persistPendingPreinjectedLessonSeed(
+          const handle = yield* persistPendingPreinjectedLessonSeedHandle(
             plannedThreadId,
             plannedRunId,
             lessons,
           ).pipe(Effect.provide(baseEnv));
-          expect(persisted).toBe(true);
+          expect(handle).toBeDefined();
 
           failNextRename = true;
           const failedRekey = yield* rekeyPendingPreinjectedLessonSeed({
+            mode: "fresh",
             fromThreadId: plannedThreadId,
             fromRunId: plannedRunId,
             toThreadId: committedThreadId,
@@ -2085,16 +2088,39 @@ describe("delegatedRootContext", () => {
             ),
           ).toBeUndefined();
 
-          // Replay (`accepted: true`) omits `lessons` and recovers from planned sidecar.
+          // The accepted prompt, not the planned sidecar, is the startup fallback here.
           failNextRename = false;
           failSourceCleanup = true;
           const replayedRekey = yield* rekeyPendingPreinjectedLessonSeed({
+            mode: "replay",
             fromThreadId: plannedThreadId,
             fromRunId: plannedRunId,
             toThreadId: committedThreadId,
             toRunId: committedRunId,
           }).pipe(Effect.provide(failingEnv));
-          expect(replayedRekey).toBe(true);
+          expect(replayedRekey).toBe(false);
+          expect(
+            yield* readPendingPreinjectedLessonSeed(committedThreadId, committedRunId).pipe(
+              Effect.provide(baseEnv),
+            ),
+          ).toBeUndefined();
+          expect(
+            yield* readPendingPreinjectedLessonSeed(plannedThreadId, plannedRunId).pipe(
+              Effect.provide(baseEnv),
+            ),
+          ).toEqual(lessons);
+
+          expect(
+            yield* rekeyPendingPreinjectedLessonSeed({
+              mode: "fresh",
+              fromThreadId: plannedThreadId,
+              fromRunId: plannedRunId,
+              toThreadId: committedThreadId,
+              toRunId: committedRunId,
+              lessons,
+              expectedFrom: handle,
+            }).pipe(Effect.provide(failingEnv)),
+          ).toBe(true);
 
           // Both copies survive a failed source cleanup, including across a cold start.
           yield* takePendingPreinjectedLessonSeed(plannedThreadId, plannedRunId).pipe(
@@ -2114,8 +2140,40 @@ describe("delegatedRootContext", () => {
             ),
           ).toEqual(lessons);
 
+          const unreadableDestination = Layer.merge(
+            baseEnv,
+            Layer.succeed(FileSystem.FileSystem, {
+              ...fs,
+              readFileString: (file) =>
+                Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "readFileString",
+                    pathOrDescriptor: file,
+                    description: "Simulated unreadable committed sidecar",
+                  }),
+                ),
+            }),
+          );
+          expect(
+            yield* rekeyPendingPreinjectedLessonSeed({
+              mode: "replay",
+              fromThreadId: plannedThreadId,
+              fromRunId: plannedRunId,
+              toThreadId: committedThreadId,
+              toRunId: committedRunId,
+            }).pipe(Effect.provide(unreadableDestination)),
+          ).toBe(false);
+          expect(
+            yield* readPendingPreinjectedLessonSeed(plannedThreadId, plannedRunId).pipe(
+              Effect.provide(baseEnv),
+            ),
+          ).toEqual(lessons);
+
           // Replay can finish cleanup for the generation already committed.
           const secondReplay = yield* rekeyPendingPreinjectedLessonSeed({
+            mode: "replay",
             fromThreadId: plannedThreadId,
             fromRunId: plannedRunId,
             toThreadId: committedThreadId,
@@ -2184,6 +2242,7 @@ describe("delegatedRootContext", () => {
           ).toBe(true);
 
           const failedRekeyWithoutStorage = yield* rekeyPendingPreinjectedLessonSeed({
+            mode: "fresh",
             fromThreadId: plannedThreadId,
             fromRunId: plannedRunId,
             toThreadId: committedThreadId,
@@ -2207,15 +2266,16 @@ describe("delegatedRootContext", () => {
             ),
           ).toEqual(lessons);
 
-          // Replay rekey once storage services are available again.
+          // Restoring storage does not make the planned sidecar evidence of acceptance.
           expect(
             yield* rekeyPendingPreinjectedLessonSeed({
+              mode: "replay",
               fromThreadId: plannedThreadId,
               fromRunId: plannedRunId,
               toThreadId: committedThreadId,
               toRunId: committedRunId,
             }).pipe(Effect.provide(baseEnv)),
-          ).toBe(true);
+          ).toBe(false);
 
           yield* takePendingPreinjectedLessonSeed(plannedThreadId, plannedRunId).pipe(
             Effect.provide(baseEnv),
@@ -2227,12 +2287,12 @@ describe("delegatedRootContext", () => {
             yield* readPendingPreinjectedLessonSeed(committedThreadId, committedRunId).pipe(
               Effect.provide(baseEnv),
             ),
-          ).toEqual(lessons);
+          ).toBeUndefined();
           expect(
             yield* readPendingPreinjectedLessonSeed(plannedThreadId, plannedRunId).pipe(
               Effect.provide(baseEnv),
             ),
-          ).toBeUndefined();
+          ).toEqual(lessons);
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );
@@ -2370,6 +2430,7 @@ describe("delegatedRootContext", () => {
 
           expect(
             yield* rekeyPendingPreinjectedLessonSeed({
+              mode: "fresh",
               fromThreadId: plannedThreadId,
               fromRunId: plannedRunId,
               toThreadId: committedThreadId,
@@ -2378,8 +2439,24 @@ describe("delegatedRootContext", () => {
             }).pipe(Effect.provide(baseEnv)),
           ).toBe(true);
 
+          const replacementHandle = yield* readPendingPreinjectedLessonSeed(
+            plannedThreadId,
+            plannedRunId,
+          ).pipe(Effect.provide(baseEnv));
           expect(
             yield* rekeyPendingPreinjectedLessonSeed({
+              mode: "fresh",
+              fromThreadId: plannedThreadId,
+              fromRunId: plannedRunId,
+              toThreadId: committedThreadId,
+              toRunId: committedRunId,
+              lessons: seedB,
+              expectedFrom: replacementHandle,
+            }).pipe(Effect.provide(baseEnv)),
+          ).toBe(false);
+          expect(
+            yield* rekeyPendingPreinjectedLessonSeed({
+              mode: "replay",
               fromThreadId: plannedThreadId,
               fromRunId: plannedRunId,
               toThreadId: committedThreadId,
@@ -2423,17 +2500,19 @@ describe("delegatedRootContext", () => {
 
           expect(
             yield* rekeyPendingPreinjectedLessonSeed({
+              mode: "fresh",
               fromThreadId: plannedThread2,
               fromRunId: plannedRun2,
               toThreadId: committedThread2,
               toRunId: committedRun2,
-              lessons: handleA1,
+              lessons: seedA,
               expectedFrom: handleA1,
             }).pipe(Effect.provide(baseEnv)),
           ).toBe(true);
 
           expect(
             yield* rekeyPendingPreinjectedLessonSeed({
+              mode: "replay",
               fromThreadId: plannedThread2,
               fromRunId: plannedRun2,
               toThreadId: committedThread2,
@@ -2458,6 +2537,151 @@ describe("delegatedRootContext", () => {
           ).toEqual(seedA);
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each([false, true])(
+    "rekey replay after consumption preserves replacement (identical=%s)",
+    (identical) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const config = yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-replay-consumed-" }),
+          );
+          const provide = Effect.provide(Layer.succeedContext(config));
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const directory = path.join(
+            Context.get(config, ServerConfig.ServerConfig).stateDir,
+            "preinjected-lesson-seeds",
+          );
+          const keys = {
+            fromThreadId: "planned",
+            fromRunId: "run",
+            toThreadId: "committed",
+            toRunId: "run",
+          };
+          const seed = {
+            canonicalRoot: "/repo",
+            signature: "a",
+            role: "coder" as const,
+            lessonCount: 1,
+            truncated: false,
+            block: "Lesson A",
+          };
+          const handle = yield* persistPendingPreinjectedLessonSeedHandle(
+            "planned",
+            "run",
+            seed,
+          ).pipe(provide);
+          expect(handle).toBeDefined();
+          expect(
+            yield* rekeyPendingPreinjectedLessonSeed({
+              mode: "fresh",
+              ...keys,
+              lessons: seed,
+              expectedFrom: handle,
+            }).pipe(provide),
+          ).toBe(true);
+          const replacement = { ...seed, block: identical ? seed.block : "Lesson B" };
+          expect(
+            yield* persistPendingPreinjectedLessonSeed("planned", "run", replacement).pipe(provide),
+          ).toBe(true);
+          yield* takePendingPreinjectedLessonSeed("committed", "run").pipe(provide);
+          const delivered = yield* readPendingPreinjectedLessonSeed("committed", "run").pipe(
+            provide,
+          );
+          expect(delivered).toEqual(seed);
+          yield* consumePersistedPendingPreinjectedLessonSeed("committed", "run", delivered!).pipe(
+            provide,
+          );
+          yield* takePendingPreinjectedLessonSeed("planned", "run").pipe(provide);
+          const [filename] = yield* fs.readDirectory(directory);
+          const source = path.join(directory, filename!);
+          const original = yield* fs.readFileString(source);
+          expect
+            .soft(
+              yield* rekeyPendingPreinjectedLessonSeed({ ...keys, mode: "replay" }).pipe(provide),
+            )
+            .toBe(false);
+          yield* takePendingPreinjectedLessonSeed("committed", "run").pipe(provide);
+          yield* takePendingPreinjectedLessonSeed("planned", "run").pipe(provide);
+          expect
+            .soft(yield* readPendingPreinjectedLessonSeed("committed", "run").pipe(provide))
+            .toBeUndefined();
+          expect(yield* fs.readFileString(source).pipe(Effect.option)).toEqual(
+            Option.some(original),
+          );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each([false, true])("preserves identical legacy lesson bytes (foreign=%s)", (foreign) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const configA = yield* Layer.build(
+          ServerConfig.layerTest(process.cwd(), { prefix: "ec-legacy-a-" }),
+        );
+        const configB = foreign
+          ? yield* Layer.build(ServerConfig.layerTest(process.cwd(), { prefix: "ec-legacy-b-" }))
+          : configA;
+        const provideA = Effect.provide(Layer.succeedContext(configA));
+        const provideB = Effect.provide(Layer.succeedContext(configB));
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const threadId = "legacy";
+        const runId = "run";
+        const seed = {
+          canonicalRoot: "/repo",
+          signature: "a",
+          role: "coder" as const,
+          lessonCount: 1,
+          truncated: false,
+          block: "Lesson A",
+        };
+        const legacy = JSON.stringify({ threadId, runId, ...seed });
+        const hash = yield* Digest.Digest.use((digest) =>
+          digest.digestHex(
+            Digest.sha256,
+            new TextEncoder().encode(JSON.stringify([threadId, runId])),
+          ),
+        ).pipe(Effect.provide(Digest.layerWebCrypto));
+        const filename = `${hash}.json`;
+        const directoryA = path.join(
+          Context.get(configA, ServerConfig.ServerConfig).stateDir,
+          "preinjected-lesson-seeds",
+        );
+        const directoryB = path.join(
+          Context.get(configB, ServerConfig.ServerConfig).stateDir,
+          "preinjected-lesson-seeds",
+        );
+        const durableHandle = yield* persistPendingPreinjectedLessonSeedHandle(
+          threadId,
+          runId,
+          seed,
+        ).pipe(provideA);
+        expect(durableHandle).toBeDefined();
+        yield* takePendingPreinjectedLessonSeed(threadId, runId).pipe(provideA);
+        yield* fs.writeFileString(path.join(directoryA, filename), legacy);
+        const read = readPendingPreinjectedLessonSeed(threadId, runId);
+        const oldHandle = yield* read.pipe(provideA);
+        yield* fs.makeDirectory(directoryB, { recursive: true });
+        const replacement = path.join(directoryB, filename);
+        yield* fs.remove(replacement, { force: true });
+        yield* fs.writeFileString(replacement, legacy);
+        expect(oldHandle).toBeUndefined();
+        yield* consumePersistedPendingPreinjectedLessonSeed(threadId, runId, durableHandle!).pipe(
+          provideB,
+        );
+        yield* consumePersistedPendingPreinjectedLessonSeed(threadId, runId, { ...seed }).pipe(
+          provideB,
+        );
+        yield* takePendingPreinjectedLessonSeed(threadId, runId).pipe(provideB);
+        expect(yield* fs.readFileString(replacement).pipe(Effect.option)).toEqual(
+          Option.some(legacy),
+        );
+        expect(yield* read.pipe(provideB)).toBeUndefined();
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect("isolates pending lesson seed reads and mutations across state directories", () =>
@@ -2498,7 +2722,10 @@ describe("delegatedRootContext", () => {
           Effect.provide(envB),
         );
         expect(yield* read.pipe(Effect.provide(envB))).toEqual(seedB);
-        yield* removePendingPreinjectedLessonSeed(threadId, runId).pipe(Effect.provide(envB));
+        const handleB = yield* read.pipe(Effect.provide(envB));
+        yield* consumePersistedPendingPreinjectedLessonSeed(threadId, runId, handleB!).pipe(
+          Effect.provide(envB),
+        );
         expect(yield* read.pipe(Effect.provide(envB))).toBeUndefined();
         expect(yield* read.pipe(Effect.provide(envA))).toBe(handleA);
       }),

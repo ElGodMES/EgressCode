@@ -212,7 +212,6 @@ import {
   type PreinjectedRootContextSelection,
   rekeyPendingPreinjectedLessonSeed,
   rememberPendingPreinjectedLessonSeed,
-  removePendingPreinjectedLessonSeed,
   selectWorkspaceRoot,
 } from "./delegatedRootContext.ts";
 import type { SimMemoryDomain } from "@egresscode/contracts";
@@ -12522,7 +12521,6 @@ const make = Effect.gen(function* () {
                   receiptGitBaseline,
                   receiptWorktree,
                 });
-                const lessons = rootContext?.preinjectedLessons;
                 const childRunEvent = dispatched.storedEvents.find(
                   ({ event }) => event.type === "run.created" && event.threadId === childThreadId,
                 )?.event;
@@ -12543,33 +12541,35 @@ const make = Effect.gen(function* () {
                         preinjectedLessons,
                       ),
                     );
-                  } else {
-                    yield* provideSimSelectionStorage(
-                      removePendingPreinjectedLessonSeed(plannedChildThreadId, initialChildRunId),
-                    );
                   }
                 } else if (
                   childRunEvent?.type === "run.created" &&
                   (childThreadId !== plannedChildThreadId ||
                     childRunEvent.payload.id !== initialChildRunId)
                 ) {
-                  const shouldPropagateLessons =
-                    !accepted &&
-                    lessons !== undefined &&
-                    localLaunch.childMessage.includes(lessons.block);
-                  const expectedFromSeed = shouldPropagateLessons
-                    ? (plannedLessonSeedHandle ?? lessons)
-                    : undefined;
-                  yield* provideSimSelectionStorage(
-                    rekeyPendingPreinjectedLessonSeed({
-                      fromThreadId: plannedChildThreadId,
-                      fromRunId: initialChildRunId,
-                      toThreadId: childThreadId,
-                      toRunId: childRunEvent.payload.id,
-                      lessons: expectedFromSeed,
-                      expectedFrom: expectedFromSeed,
-                    }),
-                  );
+                  const keys = {
+                    fromThreadId: plannedChildThreadId,
+                    fromRunId: initialChildRunId,
+                    toThreadId: childThreadId,
+                    toRunId: childRunEvent.payload.id,
+                  };
+                  if (accepted) {
+                    yield* provideSimSelectionStorage(
+                      rekeyPendingPreinjectedLessonSeed({ ...keys, mode: "replay" }),
+                    );
+                  } else if (
+                    preinjectedLessons !== undefined &&
+                    localLaunch.childMessage.includes(preinjectedLessons.block)
+                  ) {
+                    yield* provideSimSelectionStorage(
+                      rekeyPendingPreinjectedLessonSeed({
+                        ...keys,
+                        mode: "fresh",
+                        lessons: preinjectedLessons,
+                        expectedFrom: plannedLessonSeedHandle,
+                      }),
+                    );
+                  }
                 }
                 if (!accepted) {
                   const agentId = childThreadId ?? undefined;

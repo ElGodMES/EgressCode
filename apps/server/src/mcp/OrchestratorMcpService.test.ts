@@ -85,6 +85,11 @@ import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ExecutionTelemetryMonitor from "../orchestration-v2/ExecutionTelemetryMonitor.ts";
 import { resolveEffectiveSubagentBudget } from "../orchestration-v2/SubagentTokenBudgetGuard.ts";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
+import {
+  persistPendingPreinjectedLessonSeed,
+  readPendingPreinjectedLessonSeed,
+  takePendingPreinjectedLessonSeed,
+} from "./delegatedRootContext.ts";
 import { buildAgentTeamLeadPrompt } from "@egresscode/shared/agentTeamSend";
 import { MAX_LINEAGE_DEPTH } from "@egresscode/shared/scratchpad";
 import * as LegacyV1ThreadImporter from "../orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
@@ -19918,6 +19923,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
       readonly onRemoteReply?: Effect.Effect<void, OrchestratorMcpFailure>;
       readonly afterRemoteDispatch?: Effect.Effect<void, OrchestratorMcpFailure>;
       readonly afterReceipt?: Effect.Effect<boolean>;
+      readonly nullLocalReceiptChild?: boolean;
       readonly onSubagentRecords?: (
         fields: ReadonlyArray<string> | undefined,
         filter: { readonly subagentIds?: ReadonlyArray<NodeId> } | undefined,
@@ -20161,7 +20167,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                         id,
                         threadId: testParentThreadId,
                         origin: "app_owned",
-                        childThreadId,
+                        childThreadId: options?.nullLocalReceiptChild ? null : childThreadId,
                         providerInstanceId: command.modelSelection.instanceId,
                         driver:
                           command.type === "delegated_task.remote.request"
@@ -24764,6 +24770,54 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
         assert.equal((yield* Ref.get(dispatchedRef)).length + remoteCalls.length, 3);
       }).pipe(Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))));
     }),
+  );
+
+  it.effect("preserves a planned lesson seed on a null-child delegation replay", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "ec-null-child-replay-" });
+        const config = Layer.succeedContext(
+          yield* Layer.build(ServerConfig.layerTest(workspace, { prefix: "ec-null-child-state-" })),
+        );
+        const { dependencies, planScope, dispatchedRef } = yield* makePlanDelegationFixture(
+          workspace,
+          { nullLocalReceiptChild: true },
+        );
+        const serviceLayer = OrchestratorMcpService.layer.pipe(
+          Layer.provideMerge(Layer.merge(dependencies, config)),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const request = {
+            role: "implementation" as const,
+            task: "Audit the release.",
+            clientRequestId: "null-child-replay",
+          };
+          const initial = yield* service.delegateTask(planScope, request);
+          const [dispatch] = yield* Ref.get(dispatchedRef);
+          assert.isDefined(dispatch);
+          const threadId = IdAllocator.derive.delegatedTaskThread({
+            commandId: dispatch!.commandId,
+          });
+          const runId = IdAllocator.derive.run({ threadId, ordinal: 1 });
+          const lessons = {
+            canonicalRoot: workspace,
+            signature: "replacement",
+            role: "coder" as const,
+            lessonCount: 1,
+            truncated: false,
+            block: "Newer planned lesson.",
+          };
+          assert.isTrue(yield* persistPendingPreinjectedLessonSeed(threadId, runId, lessons));
+          yield* takePendingPreinjectedLessonSeed(threadId, runId);
+          const replay = yield* service.delegateTask(planScope, request);
+          assert.equal(replay.taskId, initial.taskId);
+          assert.equal(replay.childThreadId, threadId);
+          assert.deepEqual(yield* readPendingPreinjectedLessonSeed(threadId, runId), lessons);
+        }).pipe(Effect.provide(serviceLayer));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect("preserves the committed role brief across a replay with a masked receipt", () =>
