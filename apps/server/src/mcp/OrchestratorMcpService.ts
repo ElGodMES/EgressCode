@@ -39,7 +39,7 @@ import {
   type OrchestratorMcpCreateThreadsResult,
   type OrchestratorMcpCreatedThread,
   type OrchestratorMcpDelegateTaskInput,
-  type OrchestratorMcpDelegateTaskResult,
+  OrchestratorMcpDelegateTaskResult,
   type OrchestratorMcpDeleteScheduledTaskInput,
   type OrchestratorMcpRequestSecretInput,
   type OrchestratorMcpRequestSecretResult,
@@ -64,7 +64,7 @@ import {
   type OrchestratorMcpThreadListItem,
   type OrchestratorMcpThreadListResult,
   type OrchestratorMcpThreadReadInput,
-  type OrchestratorMcpThreadReadResult,
+  OrchestratorMcpThreadReadResult,
   type OrchestratorMcpThreadRun,
   type OrchestratorMcpThreadSendInput,
   type OrchestratorMcpThreadSendResult,
@@ -840,67 +840,67 @@ export function capTaskStatusForInline(
   }
   if (!fits(withReports(reservedOriginal, reservedLatest))) return undefined;
 
-  const makeReport = (body: string | null, reserved: string | null, pointer: string) => {
-    const keyLines: string[] = [];
-    if (body === null || body === reserved) {
-      return { body, pointer, minimum: reserved, keyLines };
-    }
-    const first = body.split("\n", 1)[0]!.trim();
+  const reports = [
+    { field: "latestTerminalSummary", body: latest, reserved: reservedLatest, pointer: latestHint },
+    { field: "summary", body: original, reserved: reservedOriginal, pointer: originalHint },
+  ].flatMap(({ field, body, reserved, pointer }) => {
+    if (body === null || body === reserved) return [];
     const verdict = parseReviewVerdict(body);
-    if (verdict !== "unknown") {
-      keyLines.push(
-        parseReviewVerdict(first) === verdict
-          ? clipUtf8(first, 160)
-          : "Verdict: " + verdict.toUpperCase(),
-      );
+    return [
+      {
+        field: field === "summary" ? ("summary" as const) : ("latestTerminalSummary" as const),
+        body,
+        pointer,
+        verdict: verdict === "unknown" ? "" : "Verdict: " + verdict.toUpperCase(),
+        blocker: TASK_STATUS_BLOCKER_LINE.exec(body)?.[0].trim() ?? "",
+        keyLines: [] as string[],
+      },
+    ];
+  });
+  const excerpts = { summary: reservedOriginal, latestTerminalSummary: reservedLatest };
+  for (const report of reports) {
+    const { field, verdict, pointer, keyLines } = report;
+    if (verdict !== "" && fits(withReportsFor(field, [verdict, pointer].join("\n")))) {
+      keyLines.push(verdict);
+      excerpts[field] = [verdict, pointer].join("\n");
     }
-    const blocker = TASK_STATUS_BLOCKER_LINE.exec(body)?.[0].trim();
-    if (blocker !== undefined) keyLines.push(clipUtf8(blocker, 160));
-    const minimum = keyLines.length === 0 ? reserved : [...keyLines, pointer].join("\n");
-    return { body, pointer, minimum, keyLines };
-  };
-  const originalReport = makeReport(original, reservedOriginal, originalHint);
-  const latestReport = makeReport(latest, reservedLatest, latestHint);
-  // Reserve both reports' key lines before letting the latest report consume excerpt space.
-  const latestMinimum = fits(withReports(reservedOriginal, latestReport.minimum))
-    ? latestReport.minimum
-    : reservedLatest;
-  const originalMinimum = fits(withReports(originalReport.minimum, latestMinimum))
-    ? originalReport.minimum
-    : reservedOriginal;
+  }
+  for (const { field, blocker, pointer, keyLines } of reports) {
+    const prefix = fittingPrefix(blocker, (value) =>
+      fits(withReportsFor(field, [...keyLines, value, pointer].join("\n"))),
+    );
+    if (prefix !== "") {
+      keyLines.push(prefix);
+      excerpts[field] = [...keyLines, pointer].join("\n");
+    }
+  }
+  for (const { field, body, pointer, blocker, verdict, keyLines } of reports) {
+    if (fits(withReportsFor(field, body))) {
+      excerpts[field] = body;
+      continue;
+    }
+    const prose = body
+      .split(/\r?\n/)
+      .filter((line) => line.trim() !== blocker && line.trim() !== verdict)
+      .join("\n");
+    const prefix = fittingPrefix(prose, (value) =>
+      fits(withReportsFor(field, [...keyLines, value, pointer].join("\n"))),
+    );
+    if (prefix !== "") excerpts[field] = [...keyLines, prefix, pointer].join("\n");
+  }
+  return withReports(excerpts.summary, excerpts.latestTerminalSummary);
 
-  const fitReport = (
-    report: ReturnType<typeof makeReport>,
-    minimum: string | null,
-    accepts: (candidate: string) => boolean,
-  ): string | null => {
-    const { body, keyLines, pointer } = report;
-    if (body === null || accepts(body)) return body;
-    const keepKeyLines = minimum !== null && minimum === report.minimum && keyLines.length > 0;
-    const excerpt = keepKeyLines
-      ? body
-          .split(/\r?\n/)
-          .filter((line) => !keyLines.includes(clipUtf8(line.trim(), 160)))
-          .join("\n")
-      : body;
-    const withPointer = (prefix: string) =>
-      [...(keepKeyLines ? keyLines : []), ...(prefix === "" ? [] : [prefix]), pointer].join("\n");
-    let low = 0;
-    let high = Buffer.byteLength(excerpt, "utf8");
-    while (low < high) {
-      const mid = Math.ceil((low + high) / 2);
-      if (accepts(withPointer(utf8Prefix(excerpt, mid)))) low = mid;
-      else high = mid - 1;
-    }
-    return withPointer(utf8Prefix(excerpt, low));
-  };
-  const fittedLatest = fitReport(latestReport, latestMinimum, (candidate) =>
-    fits(withReports(originalMinimum, candidate)),
-  );
-  const fittedOriginal = fitReport(originalReport, originalMinimum, (candidate) =>
-    fits(withReports(candidate, fittedLatest)),
-  );
-  return withReports(fittedOriginal, fittedLatest);
+  function withReportsFor(field: keyof typeof excerpts, candidate: string) {
+    const next = { ...excerpts, [field]: candidate };
+    return withReports(next.summary, next.latestTerminalSummary);
+  }
+
+  function fittingPrefix(value: string, accepts: (prefix: string) => boolean) {
+    return utf8Prefix(
+      value,
+      longestFitting(1, Buffer.byteLength(value, "utf8"), (n) => accepts(utf8Prefix(value, n))),
+    );
+  }
 }
 
 function normalizeReceiptFileEntry(workspaceRoot: string, rawPath: string): string | null {
@@ -2007,6 +2007,8 @@ function endsTaskWait(result: OrchestratorMcpDelegateTaskResult): boolean {
 
 const isApprovalRequestKind = Schema.is(ProviderRequestKind);
 const isOrchestratorMcpFailure = Schema.is(OrchestratorMcpFailure);
+const isDelegateTaskResult = Schema.is(OrchestratorMcpDelegateTaskResult);
+const isThreadReadResult = Schema.is(OrchestratorMcpThreadReadResult);
 
 function pendingTaskApproval(
   child: Pick<OrchestrationV2ThreadProjection, "runs" | "nodes" | "runtimeRequests">,
@@ -6240,18 +6242,54 @@ const make = Effect.gen(function* () {
     },
   );
 
+  type TaskObservation = {
+    readonly task: OrchestrationV2Subagent;
+    readonly result: OrchestratorMcpDelegateTaskResult;
+    readonly summaryRunId: RunId | null;
+  };
+
+  const deliverTask = Effect.fn("OrchestratorMcpService.deliverTask")(function* <A>(
+    scope: McpThreadInvocationScope,
+    observation: TaskObservation,
+    operation: "task-status-acknowledge" | "thread-read-acknowledge",
+    prepare: () => Effect.Effect<A, OrchestratorMcpFailure>,
+  ) {
+    const response = yield* prepare();
+    yield* acknowledgeTaskStatus(scope, observation.task, observation.result.status, operation);
+    return response;
+  });
+
+  const prepareTaskResult = Effect.fn("OrchestratorMcpService.prepareTaskResult")(function* (
+    result: OrchestratorMcpDelegateTaskResult,
+    summaryRunId: RunId | null,
+    capBytes?: number,
+  ) {
+    const response =
+      capBytes === undefined ? result : capTaskStatusForInline(result, capBytes, summaryRunId);
+    if (response === undefined) {
+      return yield* failure(
+        "orchestration_error",
+        "Task metadata exceeds the inline response budget.",
+      );
+    }
+    if (!isDelegateTaskResult(response)) {
+      return yield* failure(
+        "orchestration_error",
+        "Unable to prepare a valid delegated task result.",
+      );
+    }
+    return response;
+  });
+
   const readTask = Effect.fn("OrchestratorMcpService.readTask")(function* (
     scope: McpThreadInvocationScope,
     taskId: NodeId,
-    acknowledgeTerminal = false,
-    acknowledgementOperation = "task-status-acknowledge",
-    suppressDeliveredResult = false,
-    controlTool?: "task_status" | "task_cancel",
-    present?: (
-      result: OrchestratorMcpDelegateTaskResult,
-      summaryRunId: RunId | null,
-    ) => Effect.Effect<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure>,
-  ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
+    options?: {
+      readonly suppressDeliveredResult?: boolean;
+      readonly controlTool?: "task_status" | "task_cancel";
+    },
+  ): Effect.fn.Return<TaskObservation, OrchestratorMcpFailure> {
+    const { suppressDeliveredResult = false, controlTool } = options ?? {};
     yield* requireCapability(scope);
     const parent = yield* loadThreadRecords(scope.thread.threadId, ["subagents"], {
       subagentIds: [taskId],
@@ -6295,11 +6333,7 @@ const make = Effect.gen(function* () {
     }
     if (task.childThreadId === null) {
       const result = yield* readRemoteTask(scope, task, suppressDeliveredResult);
-      const presented = present === undefined ? result : yield* present(result, result.childRunId);
-      if (acknowledgeTerminal) {
-        yield* acknowledgeTaskStatus(scope, task, result.status, acknowledgementOperation);
-      }
-      return presented;
+      return { task, result, summaryRunId: result.childRunId };
     }
     const childControls = yield* threadManagement
       .getThreadRecords(
@@ -6670,12 +6704,17 @@ const make = Effect.gen(function* () {
       endsTaskWait(result) || task.completionDelivery?.state === "disposed"
         ? result
         : { ...result, next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT };
-    const presented =
-      present === undefined ? response : yield* present(response, derivedResultRunId ?? null);
-    if (acknowledgeTerminal) {
-      yield* acknowledgeTaskStatus(scope, task, status, acknowledgementOperation);
-    }
-    return presented;
+    return { task, result: response, summaryRunId: derivedResultRunId ?? null };
+  });
+
+  const deliverDelegatedTask = Effect.fn("OrchestratorMcpService.deliverDelegatedTask")(function* (
+    scope: McpThreadInvocationScope,
+    taskId: NodeId,
+  ) {
+    const observation = yield* readTask(scope, taskId);
+    return yield* deliverTask(scope, observation, "task-status-acknowledge", () =>
+      prepareTaskResult(observation.result, observation.summaryRunId),
+    );
   });
 
   /**
@@ -6695,9 +6734,8 @@ const make = Effect.gen(function* () {
       acpWaitCapMs ?? maxWaitTimeoutMs,
       Math.max(1, requestedTimeoutMs ?? ORCHESTRATOR_MCP_DEFAULT_WAIT_TIMEOUT_MS),
     );
-    const terminalResult = (
-      waited: Option.Option<Option.Option<OrchestratorMcpDelegateTaskResult>>,
-    ) => Option.filter(Option.flatten(waited), (result) => isTerminalTaskStatus(result.status));
+    const terminalResult = (waited: Option.Option<Option.Option<TaskObservation>>) =>
+      Option.filter(Option.flatten(waited), ({ result }) => isTerminalTaskStatus(result.status));
     const shouldSkipWakeUpgrade = Effect.gen(function* () {
       const tasks = yield* loadTasks(scope.thread.threadId, [taskId]).pipe(Effect.option);
       const task = Option.getOrUndefined(tasks)?.find((candidate) => candidate.id === taskId);
@@ -6711,7 +6749,7 @@ const make = Effect.gen(function* () {
         return true;
       }
       const settled = yield* readTask(scope, taskId).pipe(Effect.option);
-      return Option.isSome(settled) && settled.value.workState === "result_available";
+      return Option.isSome(settled) && settled.value.result.workState === "result_available";
     });
     const upgradeWake = Effect.gen(function* () {
       if (yield* shouldSkipWakeUpgrade) return;
@@ -6765,9 +6803,8 @@ const make = Effect.gen(function* () {
       ),
     );
     const delivered = terminalResult(waited);
-    const current = Option.isSome(delivered)
-      ? delivered.value
-      : yield* readTask(scope, taskId, true);
+    const observation = Option.isSome(delivered) ? delivered.value : yield* readTask(scope, taskId);
+    const current = observation.result;
     const result =
       Option.isNone(waited) && (current.status === "queued" || current.status === "running")
         ? { ...current, waitTimedOut: true }
@@ -6776,14 +6813,9 @@ const make = Effect.gen(function* () {
       providerInstanceId: scope.thread.providerInstanceId,
       providers,
     });
-    const response =
-      inlineCapBytes === undefined ? result : capTaskStatusForInline(result, inlineCapBytes);
-    if (response === undefined) {
-      return yield* failure(
-        "orchestration_error",
-        "Task metadata exceeds the inline response budget.",
-      );
-    }
+    const response = yield* deliverTask(scope, observation, "task-status-acknowledge", () =>
+      prepareTaskResult(result, observation.summaryRunId, inlineCapBytes),
+    );
     if (isTerminalTaskStatus(current.status)) {
       waitDeliveredTaskRunByTaskId.set(taskId, current.latestTerminalRunId ?? current.childRunId);
     }
@@ -7025,7 +7057,7 @@ const make = Effect.gen(function* () {
             (task.childThreadId
               ? yield* deriveCompletedChildAssistantSummary(task, task.childThreadId)
               : !independentReviewer
-                ? (yield* readTask(scope, id)).summary
+                ? (yield* readTask(scope, id)).result.summary
                 : null))
           : undefined;
       if (!hasDelegatedFinalSummary(summary)) {
@@ -8332,13 +8364,13 @@ const make = Effect.gen(function* () {
       const afterSequence = yield* threadManagement
         .getThreadEventSequence(scope.thread.threadId)
         .pipe(Effect.mapError(streamError));
-      const initial = yield* readTask(scope, taskId, true);
-      if (endsTaskWait(initial)) {
+      const initial = yield* readTask(scope, taskId);
+      if (endsTaskWait(initial.result)) {
         return Option.some(initial);
       }
       // One stream per event type, so transcript events never fill a buffer.
       // A remote task has no child here; its completion lands on the parent.
-      const childThreadId = initial.childThreadId;
+      const childThreadId = initial.result.childThreadId;
       const wakeEvents =
         childThreadId === null
           ? TASK_WAKE_EVENTS.filter(({ thread }) => thread === "parent")
@@ -8366,8 +8398,8 @@ const make = Effect.gen(function* () {
         { concurrency: "unbounded" },
       ).pipe(
         Stream.mapError(streamError),
-        Stream.mapEffect(() => readTask(scope, taskId, true)),
-        Stream.filter(endsTaskWait),
+        Stream.mapEffect(() => readTask(scope, taskId)),
+        Stream.filter(({ result }) => endsTaskWait(result)),
         Stream.runHead,
       );
     },
@@ -10922,7 +10954,7 @@ const make = Effect.gen(function* () {
             : yield* remoteAdmission(undefined);
         return yield* input.mode === "wait"
           ? awaitTask(scope, taskId, taskId, input.timeoutMs)
-          : readTask(scope, taskId, true);
+          : deliverDelegatedTask(scope, taskId);
       }
       const admitLocalDelegation = Effect.fn("OrchestratorMcpService.admitLocalDelegation")(
         function* (checkRetry: CheckReviewRetry | undefined) {
@@ -12780,7 +12812,7 @@ const make = Effect.gen(function* () {
 
       return yield* delegateInput.mode === "wait"
         ? awaitTask(scope, taskId, key, delegateInput.timeoutMs)
-        : readTask(scope, taskId, true);
+        : deliverDelegatedTask(scope, taskId);
     }),
     taskStatus: Effect.fn("OrchestratorMcpService.taskStatus")(function* (
       callerScope,
@@ -12789,55 +12821,39 @@ const make = Effect.gen(function* () {
     ) {
       const scope = yield* requireThreadScope(callerScope, "task_status");
       yield* recordMcpToolTelemetry(scope.thread.threadId, "task_status");
-      return yield* readTask(
-        scope,
-        taskId,
-        true,
-        "task-status-acknowledge",
-        !includeFullTranscript,
-        "task_status",
-        (result, summaryRunId) =>
-          Effect.gen(function* () {
-            const inlineCapBytes = callerInlineCapBytes({
-              providerInstanceId: scope.thread.providerInstanceId,
-              providers: yield* loadProviders,
-            });
-            return (
-              capTaskStatusForInline(
-                {
-                  ...result,
-                  summary: includeFullTranscript
-                    ? result.summary
-                    : compactTaskStatusSummary(result.summary),
-                  latestTerminalSummary:
-                    result.latestTerminalSummary === result.summary
-                      ? null
-                      : includeFullTranscript
-                        ? result.latestTerminalSummary
-                        : compactTaskStatusSummary(result.latestTerminalSummary),
-                },
-                inlineCapBytes,
-                summaryRunId,
-              ) ??
-              (yield* failure(
-                "orchestration_error",
-                "Task metadata exceeds the inline response budget.",
-              ))
-            );
-          }),
+      const observation = yield* readTask(scope, taskId, {
+        suppressDeliveredResult: !includeFullTranscript,
+        controlTool: "task_status",
+      });
+      const { result, summaryRunId } = observation;
+      const inlineCapBytes = callerInlineCapBytes({
+        providerInstanceId: scope.thread.providerInstanceId,
+        providers: yield* loadProviders,
+      });
+      const present = includeFullTranscript
+        ? (summary: string | null) => summary
+        : compactTaskStatusSummary;
+      return yield* deliverTask(scope, observation, "task-status-acknowledge", () =>
+        prepareTaskResult(
+          {
+            ...result,
+            summary: present(result.summary),
+            latestTerminalSummary:
+              result.latestTerminalSummary === result.summary
+                ? null
+                : present(result.latestTerminalSummary),
+          },
+          summaryRunId,
+          inlineCapBytes,
+        ),
       );
     }),
     cancelTask: Effect.fn("OrchestratorMcpService.cancelTask")(function* (callerScope, input) {
       const scope = yield* requireThreadScope(callerScope, "task_cancel");
       yield* recordMcpToolTelemetry(scope.thread.threadId, "task_cancel");
-      const current = yield* readTask(
-        scope,
-        input.taskId,
-        false,
-        "task-status-acknowledge",
-        false,
-        "task_cancel",
-      );
+      const { result: current } = yield* readTask(scope, input.taskId, {
+        controlTool: "task_cancel",
+      });
       const childThreadId = current.childThreadId;
       const settleCancellation = Effect.gen(function* () {
         const context = yield* loadDelegatedTaskContext(scope.thread.threadId, input.taskId);
@@ -13520,11 +13536,22 @@ const make = Effect.gen(function* () {
         newestFirst,
         linked,
       );
-      if (linked && linkedReadBytes({ thread, recentRuns, items }) > LINKED_READ_PAYLOAD_BYTES) {
+      const response = {
+        thread,
+        recentRuns,
+        items,
+        nextPosition: items.at(-1)?.position ?? null,
+        hasMore: timeline.hasMore || (!newestFirst && items.length < timeline.items.length),
+        earlierPosition: timeline.hasEarlier || start > 0 ? (items[0]?.position ?? null) : null,
+      } satisfies OrchestratorMcpThreadReadResult;
+      if (linked && linkedReadBytes(response) > LINKED_READ_PAYLOAD_BYTES) {
         return yield* failure(
           "orchestration_error",
           "The activity metadata exceeds the thread read budget.",
         );
+      }
+      if (!isThreadReadResult(response)) {
+        return yield* failure("orchestration_error", "Unable to prepare a valid thread read page.");
       }
       const page = timeline.items.slice(start, start + items.length);
       const returnedRunIds = new Set(
@@ -13568,23 +13595,15 @@ const make = Effect.gen(function* () {
               target: { ...target, ...resultRecords },
             })
           ) {
-            yield* readTask(
-              scope as McpThreadInvocationScope,
-              task.id,
-              true,
-              "thread-read-acknowledge",
+            const caller = scope as McpThreadInvocationScope;
+            const observation = yield* readTask(caller, task.id);
+            yield* deliverTask(caller, observation, "thread-read-acknowledge", () =>
+              Effect.succeed(response),
             );
           }
         }
       }
-      return {
-        thread,
-        recentRuns,
-        items,
-        nextPosition: items.at(-1)?.position ?? null,
-        hasMore: timeline.hasMore || (!newestFirst && items.length < timeline.items.length),
-        earlierPosition: timeline.hasEarlier || start > 0 ? (items[0]?.position ?? null) : null,
-      } satisfies OrchestratorMcpThreadReadResult;
+      return response;
     }),
     sendToThread: Effect.fn("OrchestratorMcpService.sendToThread")(function* (scope, input) {
       const { parent, limits, target } = yield* loadScopedThread(scope, input.threadId, ["runs"]);
