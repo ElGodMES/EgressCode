@@ -134,6 +134,7 @@ function isEcWsReadToolIdentity(input: {
 export function isEcWsReadToolCall(input: {
   readonly toolName?: string | null | undefined;
   readonly title?: string | null | undefined;
+  readonly label?: string | null | undefined;
   readonly args?: unknown;
 }): boolean {
   const wrapper = unwrapMcpWrapperToolCall({
@@ -170,7 +171,7 @@ export function isEcWsReadWorkEntry(entry: WorkLogPresentationEntry): boolean {
   const wrapper = workEntryMcpWrapper(entry);
   return wrapper
     ? isEcWsReadWrapper(wrapper)
-    : isEcWsReadToolIdentity(workEntryToolIdentity(entry));
+    : isEcWsReadToolCall({ ...workEntryToolIdentity(entry), args: workEntryToolInput(entry) });
 }
 
 export function getEcWsReadRunEnd<T>(

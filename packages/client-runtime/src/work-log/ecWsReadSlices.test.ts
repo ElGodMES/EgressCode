@@ -21,16 +21,29 @@ describe("workspace read identity", () => {
     ["eccode", true],
     ["foreign", false],
   ] as const)("recognizes a JSON-string wrapper only for Egress Code (%s)", (server, expected) => {
+    const args = JSON.stringify({
+      ServerName: server,
+      ToolName: "ec_ws_read",
+      Arguments: { path: "src/app.ts" },
+    });
     expect(
       isEcWsReadToolCall({
         toolName: "call_mcp_tool",
-        args: JSON.stringify({
-          ServerName: server,
-          ToolName: "ec_ws_read",
-          Arguments: { path: "src/app.ts" },
-        }),
+        args,
       }),
     ).toBe(expected);
+    const entries = [
+      readEntry({ toolName: "ec_ws_read" }),
+      readEntry({ toolName: "call_mcp_tool", arguments: args }),
+    ];
+    expect(
+      getEcWsReadRunEnd(
+        entries,
+        0,
+        (entry) => entry,
+        () => true,
+      ),
+    ).toBe(expected ? 2 : 1);
   });
 
   it("recognizes direct and wrapped calls without usable args but rejects foreign servers", () => {
