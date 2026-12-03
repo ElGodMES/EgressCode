@@ -267,7 +267,7 @@
     },
     {
       "name": "fast-xml-parser",
-      "version": "5.7.3",
+      "version": "5.12.1",
       "license": "MIT",
       "sourceUrl": "https://github.com/NaturalIntelligence/fast-xml-parser"
     },
