@@ -1217,8 +1217,20 @@ export interface PreinjectedLessons {
 
 const MAX_PENDING_PREINJECTED_LESSON_SEEDS = 256;
 const pendingPreinjectedLessonSeeds = new Map<string, PreinjectedLessons>();
-const pendingPreinjectedLessonSeedKey = (threadId: string, runId: string) =>
-  JSON.stringify([threadId, runId]);
+const pendingPreinjectedLessonSeedStateDir = Effect.fn(
+  "DelegatedRootContext.pendingPreinjectedLessonSeedStateDir",
+)(function* () {
+  const config = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  if (Option.isNone(config) || !config.value.stateDir) return undefined;
+  const { stateDir } = config.value;
+  const fs = yield* Effect.serviceOption(FileSystem.FileSystem);
+  return Option.isSome(fs)
+    ? yield* fs.value.realPath(stateDir).pipe(Effect.orElseSucceed(() => stateDir))
+    : stateDir;
+});
+
+const pendingPreinjectedLessonSeedKey = (stateDir: string, threadId: string, runId: string) =>
+  JSON.stringify([stateDir, threadId, runId]);
 const pendingPreinjectedLessonSeedLocks = new Map<
   string,
   { semaphore: Semaphore.Semaphore; users: number }
@@ -1276,12 +1288,7 @@ function samePreinjectedLessonsContent(
   );
 }
 
-export function rememberPendingPreinjectedLessonSeed(
-  threadId: string,
-  runId: string,
-  lessons: PreinjectedLessons,
-): void {
-  const key = pendingPreinjectedLessonSeedKey(threadId, runId);
+function rememberPendingPreinjectedLessonSeedAtKey(key: string, lessons: PreinjectedLessons): void {
   pendingPreinjectedLessonSeeds.delete(key);
   pendingPreinjectedLessonSeeds.set(key, lessons);
   if (pendingPreinjectedLessonSeeds.size > MAX_PENDING_PREINJECTED_LESSON_SEEDS) {
@@ -1290,33 +1297,61 @@ export function rememberPendingPreinjectedLessonSeed(
   }
 }
 
-export function takePendingPreinjectedLessonSeed(
-  threadId: string,
-  runId: string,
-): PreinjectedLessons | undefined {
-  const key = pendingPreinjectedLessonSeedKey(threadId, runId);
-  const lessons = pendingPreinjectedLessonSeeds.get(key);
-  pendingPreinjectedLessonSeeds.delete(key);
-  return lessons;
-}
+export const rememberPendingPreinjectedLessonSeed = Effect.fn(
+  "DelegatedRootContext.rememberPendingPreinjectedLessonSeed",
+)(function* (threadId: string, runId: string, lessons: PreinjectedLessons) {
+  const stateDir = yield* pendingPreinjectedLessonSeedStateDir();
+  if (stateDir === undefined) return;
+  const key = pendingPreinjectedLessonSeedKey(stateDir, threadId, runId);
+  yield* withPendingPreinjectedLessonSeedLock(
+    key,
+    Effect.sync(() => rememberPendingPreinjectedLessonSeedAtKey(key, lessons)),
+  );
+});
 
-export function peekPendingPreinjectedLessonSeed(
-  threadId: string,
-  runId: string,
-): PreinjectedLessons | undefined {
-  return pendingPreinjectedLessonSeeds.get(pendingPreinjectedLessonSeedKey(threadId, runId));
-}
+export const takePendingPreinjectedLessonSeed = Effect.fn(
+  "DelegatedRootContext.takePendingPreinjectedLessonSeed",
+)(function* (threadId: string, runId: string) {
+  const stateDir = yield* pendingPreinjectedLessonSeedStateDir();
+  if (stateDir === undefined) return undefined;
+  const key = pendingPreinjectedLessonSeedKey(stateDir, threadId, runId);
+  return yield* withPendingPreinjectedLessonSeedLock(
+    key,
+    Effect.sync(() => {
+      const lessons = pendingPreinjectedLessonSeeds.get(key);
+      pendingPreinjectedLessonSeeds.delete(key);
+      return lessons;
+    }),
+  );
+});
 
-export function consumePendingPreinjectedLessonSeed(
-  threadId: string,
-  runId: string,
-  expected: PreinjectedLessons,
-): void {
-  const key = pendingPreinjectedLessonSeedKey(threadId, runId);
+export const peekPendingPreinjectedLessonSeed = Effect.fn(
+  "DelegatedRootContext.peekPendingPreinjectedLessonSeed",
+)(function* (threadId: string, runId: string) {
+  const stateDir = yield* pendingPreinjectedLessonSeedStateDir();
+  if (stateDir === undefined) return undefined;
+  return pendingPreinjectedLessonSeeds.get(
+    pendingPreinjectedLessonSeedKey(stateDir, threadId, runId),
+  );
+});
+
+function consumePendingPreinjectedLessonSeedAtKey(key: string, expected: PreinjectedLessons): void {
   if (pendingPreinjectedLessonSeeds.get(key) === expected) {
     pendingPreinjectedLessonSeeds.delete(key);
   }
 }
+
+export const consumePendingPreinjectedLessonSeed = Effect.fn(
+  "DelegatedRootContext.consumePendingPreinjectedLessonSeed",
+)(function* (threadId: string, runId: string, expected: PreinjectedLessons) {
+  const stateDir = yield* pendingPreinjectedLessonSeedStateDir();
+  if (stateDir === undefined) return;
+  const key = pendingPreinjectedLessonSeedKey(stateDir, threadId, runId);
+  yield* withPendingPreinjectedLessonSeedLock(
+    key,
+    Effect.sync(() => consumePendingPreinjectedLessonSeedAtKey(key, expected)),
+  );
+});
 
 const PendingPreinjectedLessonSeedRecord = Schema.Struct({
   threadId: Schema.String,
@@ -1339,23 +1374,13 @@ const encodePendingPreinjectedLessonSeed = Schema.encodeEffect(pendingPreinjecte
 
 const locatePendingPreinjectedLessonSeed = Effect.fn(
   "DelegatedRootContext.locatePendingPreinjectedLessonSeed",
-)(function* (threadId: string, runId: string) {
-  const config = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+)(function* (stateDir: string, threadId: string, runId: string) {
   const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
   const path = yield* Effect.serviceOption(Path.Path);
-  if (
-    Option.isNone(config) ||
-    typeof config.value.stateDir !== "string" ||
-    config.value.stateDir.length === 0 ||
-    Option.isNone(fileSystem) ||
-    Option.isNone(path)
-  ) {
-    return undefined;
-  }
-  const key = pendingPreinjectedLessonSeedKey(threadId, runId);
-  const directory = path.value.join(config.value.stateDir, "preinjected-lesson-seeds");
+  if (Option.isNone(fileSystem) || Option.isNone(path)) return undefined;
+  const directory = path.value.join(stateDir, "preinjected-lesson-seeds");
   const hash = yield* Digest.Digest.use((digest) =>
-    digest.digestHex(Digest.sha256, textEncoder.encode(key)),
+    digest.digestHex(Digest.sha256, textEncoder.encode(JSON.stringify([threadId, runId]))),
   ).pipe(Effect.provide(Digest.layerWebCrypto));
   return {
     fs: fileSystem.value,
@@ -1365,20 +1390,39 @@ const locatePendingPreinjectedLessonSeed = Effect.fn(
   };
 });
 
-export const persistPendingPreinjectedLessonSeedHandle = Effect.fn(
-  "DelegatedRootContext.persistPendingPreinjectedLessonSeedHandle",
+const writePendingPreinjectedLessonSeed = Effect.fn(
+  "DelegatedRootContext.writePendingPreinjectedLessonSeed",
 )(
-  function* (threadId: string, runId: string, lessons: PreinjectedLessons) {
-    const key = pendingPreinjectedLessonSeedKey(threadId, runId);
+  function* (
+    stateDir: string,
+    threadId: string,
+    runId: string,
+    lessons: PreinjectedLessons,
+    transfer?: { readonly sourceGeneration: string | undefined },
+  ) {
+    const key = pendingPreinjectedLessonSeedKey(stateDir, threadId, runId);
     return yield* withPendingPreinjectedLessonSeedLock(
       key,
       Effect.gen(function* () {
-        const location = yield* locatePendingPreinjectedLessonSeed(threadId, runId);
+        const location = yield* locatePendingPreinjectedLessonSeed(stateDir, threadId, runId);
         if (location === undefined) return undefined;
         const { fs, directory, file } = location;
-        const generation = yield* SecureRandom.SecureRandom.use((random) => random.uuidV4()).pipe(
-          Effect.provide(SecureRandom.layerWebCrypto),
-        );
+        if (transfer !== undefined && (yield* fs.exists(file))) {
+          const decoded = yield* decodePendingPreinjectedLessonSeed(yield* fs.readFileString(file));
+          if (decoded.threadId !== threadId || decoded.runId !== runId) return undefined;
+          return {
+            seed: undefined,
+            ownsSource:
+              transfer.sourceGeneration !== undefined &&
+              decoded.generation === transfer.sourceGeneration,
+          };
+        }
+        // Keep the source generation so replay can retry cleanup without touching a replacement.
+        const generation =
+          transfer?.sourceGeneration ??
+          (yield* SecureRandom.SecureRandom.use((random) => random.uuidV4()).pipe(
+            Effect.provide(SecureRandom.layerWebCrypto),
+          ));
         yield* fs.makeDirectory(directory, { recursive: true, mode: 0o700 });
         yield* Effect.scoped(
           Effect.gen(function* () {
@@ -1404,13 +1448,21 @@ export const persistPendingPreinjectedLessonSeedHandle = Effect.fn(
         );
         const cached: PreinjectedLessons = { ...lessons };
         recordPendingPreinjectedLessonSeedGeneration(key, cached, generation);
-        rememberPendingPreinjectedLessonSeed(threadId, runId, cached);
-        return cached;
+        rememberPendingPreinjectedLessonSeedAtKey(key, cached);
+        return { seed: cached, ownsSource: true };
       }),
     );
   },
   Effect.catchCause(() => Effect.undefined),
 );
+
+export const persistPendingPreinjectedLessonSeedHandle = Effect.fn(
+  "DelegatedRootContext.persistPendingPreinjectedLessonSeedHandle",
+)(function* (threadId: string, runId: string, lessons: PreinjectedLessons) {
+  const stateDir = yield* pendingPreinjectedLessonSeedStateDir();
+  if (stateDir === undefined) return undefined;
+  return (yield* writePendingPreinjectedLessonSeed(stateDir, threadId, runId, lessons))?.seed;
+});
 
 export const persistPendingPreinjectedLessonSeed = Effect.fn(
   "DelegatedRootContext.persistPendingPreinjectedLessonSeed",
@@ -1422,13 +1474,15 @@ export const readPendingPreinjectedLessonSeed = Effect.fn(
   "DelegatedRootContext.readPendingPreinjectedLessonSeed",
 )(
   function* (threadId: string, runId: string) {
-    const key = pendingPreinjectedLessonSeedKey(threadId, runId);
+    const stateDir = yield* pendingPreinjectedLessonSeedStateDir();
+    if (stateDir === undefined) return undefined;
+    const key = pendingPreinjectedLessonSeedKey(stateDir, threadId, runId);
     return yield* withPendingPreinjectedLessonSeedLock(
       key,
       Effect.gen(function* () {
-        const cached = peekPendingPreinjectedLessonSeed(threadId, runId);
+        const cached = pendingPreinjectedLessonSeeds.get(key);
         if (cached !== undefined) return cached;
-        const location = yield* locatePendingPreinjectedLessonSeed(threadId, runId);
+        const location = yield* locatePendingPreinjectedLessonSeed(stateDir, threadId, runId);
         if (location === undefined) return undefined;
         const raw = yield* location.fs.readFileString(location.file);
         const decoded = yield* decodePendingPreinjectedLessonSeed(raw);
@@ -1454,13 +1508,15 @@ export const readPendingPreinjectedLessonSeed = Effect.fn(
 export const removePendingPreinjectedLessonSeed = Effect.fn(
   "DelegatedRootContext.removePendingPreinjectedLessonSeed",
 )(function* (threadId: string, runId: string) {
-  const key = pendingPreinjectedLessonSeedKey(threadId, runId);
+  const stateDir = yield* pendingPreinjectedLessonSeedStateDir();
+  if (stateDir === undefined) return;
+  const key = pendingPreinjectedLessonSeedKey(stateDir, threadId, runId);
   yield* withPendingPreinjectedLessonSeedLock(
     key,
     Effect.gen(function* () {
-      takePendingPreinjectedLessonSeed(threadId, runId);
+      pendingPreinjectedLessonSeeds.delete(key);
       yield* Effect.gen(function* () {
-        const location = yield* locatePendingPreinjectedLessonSeed(threadId, runId);
+        const location = yield* locatePendingPreinjectedLessonSeed(stateDir, threadId, runId);
         if (location === undefined) return;
         yield* location.fs.remove(location.file, { force: true });
       }).pipe(Effect.ignoreCause);
@@ -1481,11 +1537,10 @@ export const rekeyPendingPreinjectedLessonSeed = Effect.fn(
   if (input.fromThreadId === input.toThreadId && input.fromRunId === input.toRunId) {
     return true;
   }
-  const fromKey = pendingPreinjectedLessonSeedKey(input.fromThreadId, input.fromRunId);
-  const existingFrom = yield* readPendingPreinjectedLessonSeed(
-    input.fromThreadId,
-    input.fromRunId,
-  );
+  const stateDir = yield* pendingPreinjectedLessonSeedStateDir();
+  if (stateDir === undefined) return false;
+  const fromKey = pendingPreinjectedLessonSeedKey(stateDir, input.fromThreadId, input.fromRunId);
+  const existingFrom = yield* readPendingPreinjectedLessonSeed(input.fromThreadId, input.fromRunId);
   const sourceSeed = input.lessons ?? existingFrom;
   if (sourceSeed === undefined) {
     return (yield* readPendingPreinjectedLessonSeed(input.toThreadId, input.toRunId)) !== undefined;
@@ -1497,17 +1552,23 @@ export const rekeyPendingPreinjectedLessonSeed = Effect.fn(
         ? existingFrom
         : pendingPreinjectedLessonSeedGenerations.get(input.lessons)?.has(fromKey)
           ? input.lessons
-          : existingFrom !== undefined &&
-              samePreinjectedLessonsContent(existingFrom, input.lessons)
+          : existingFrom !== undefined && samePreinjectedLessonsContent(existingFrom, input.lessons)
             ? existingFrom
             : undefined;
-  const written = yield* persistPendingPreinjectedLessonSeed(
+  const transfer = yield* writePendingPreinjectedLessonSeed(
+    stateDir,
     input.toThreadId,
     input.toRunId,
     sourceSeed,
+    {
+      sourceGeneration:
+        cleanupTarget === undefined
+          ? undefined
+          : pendingPreinjectedLessonSeedGenerations.get(cleanupTarget)?.get(fromKey),
+    },
   );
-  if (!written) return false;
-  if (cleanupTarget !== undefined) {
+  if (transfer === undefined) return false;
+  if (transfer.ownsSource && cleanupTarget !== undefined) {
     yield* consumePersistedPendingPreinjectedLessonSeed(
       input.fromThreadId,
       input.fromRunId,
@@ -1520,13 +1581,15 @@ export const rekeyPendingPreinjectedLessonSeed = Effect.fn(
 export const consumePersistedPendingPreinjectedLessonSeed = Effect.fn(
   "DelegatedRootContext.consumePersistedPendingPreinjectedLessonSeed",
 )(function* (threadId: string, runId: string, expected: PreinjectedLessons) {
-  const key = pendingPreinjectedLessonSeedKey(threadId, runId);
+  const stateDir = yield* pendingPreinjectedLessonSeedStateDir();
+  if (stateDir === undefined) return;
+  const key = pendingPreinjectedLessonSeedKey(stateDir, threadId, runId);
   yield* withPendingPreinjectedLessonSeedLock(
     key,
     Effect.gen(function* () {
-      consumePendingPreinjectedLessonSeed(threadId, runId, expected);
+      consumePendingPreinjectedLessonSeedAtKey(key, expected);
       yield* Effect.gen(function* () {
-        const location = yield* locatePendingPreinjectedLessonSeed(threadId, runId);
+        const location = yield* locatePendingPreinjectedLessonSeed(stateDir, threadId, runId);
         if (location === undefined) return;
         const raw = yield* location.fs.readFileString(location.file);
         const decoded = yield* decodePendingPreinjectedLessonSeed(raw);

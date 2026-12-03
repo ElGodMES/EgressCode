@@ -12353,10 +12353,12 @@ const make = Effect.gen(function* () {
                     ),
                   );
                   if (plannedLessonSeedHandle === undefined) {
-                    rememberPendingPreinjectedLessonSeed(
-                      plannedChildThreadId,
-                      initialChildRunId,
-                      preinjectedLessons,
+                    yield* provideSimSelectionStorage(
+                      rememberPendingPreinjectedLessonSeed(
+                        plannedChildThreadId,
+                        initialChildRunId,
+                        preinjectedLessons,
+                      ),
                     );
                   }
                 }
@@ -12411,10 +12413,12 @@ const make = Effect.gen(function* () {
                               ),
                             );
                           } else if (preinjectedLessons !== undefined) {
-                            consumePendingPreinjectedLessonSeed(
-                              plannedChildThreadId,
-                              initialChildRunId,
-                              preinjectedLessons,
+                            yield* provideSimSelectionStorage(
+                              consumePendingPreinjectedLessonSeed(
+                                plannedChildThreadId,
+                                initialChildRunId,
+                                preinjectedLessons,
+                              ),
                             );
                           }
                           clearThreadMarketplaceScope(plannedChildThreadId);
@@ -12532,10 +12536,12 @@ const make = Effect.gen(function* () {
                       ),
                     );
                   } else if (!accepted && preinjectedLessons !== undefined) {
-                    consumePendingPreinjectedLessonSeed(
-                      plannedChildThreadId,
-                      initialChildRunId,
-                      preinjectedLessons,
+                    yield* provideSimSelectionStorage(
+                      consumePendingPreinjectedLessonSeed(
+                        plannedChildThreadId,
+                        initialChildRunId,
+                        preinjectedLessons,
+                      ),
                     );
                   } else {
                     yield* provideSimSelectionStorage(

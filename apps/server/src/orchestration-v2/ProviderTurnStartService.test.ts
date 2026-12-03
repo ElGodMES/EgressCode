@@ -1886,11 +1886,11 @@ effectIt.effect.each([
       scenario === "refused pending" ||
       scenario === "superseded pending"
     ) {
-      rememberPendingPreinjectedLessonSeed(threadId, run.id, lessons);
+      yield* rememberPendingPreinjectedLessonSeed(threadId, run.id, lessons);
     } else if (scenario === "cold restart persisted") {
       yield* persistPendingPreinjectedLessonSeed(threadId, run.id, lessons);
-      expect(takePendingPreinjectedLessonSeed(threadId, run.id)).toEqual(lessons);
-      expect(peekPendingPreinjectedLessonSeed(threadId, run.id)).toBeUndefined();
+      expect(yield* takePendingPreinjectedLessonSeed(threadId, run.id)).toEqual(lessons);
+      expect(yield* peekPendingPreinjectedLessonSeed(threadId, run.id)).toBeUndefined();
       expect(yield* readPendingPreinjectedLessonSeed(threadId, run.id)).toEqual(lessons);
     }
     const store = yield* resolveWorkspaceRunState({ fallbackStateDir: stateDir });
@@ -1957,7 +1957,7 @@ effectIt.effect.each([
     }
     yield* harness.start.pipe(Effect.provide(registry));
     expect(harness.startTurn.mock.lastCall?.[0]?.message.text).toContain(lessons.block);
-    expect(takePendingPreinjectedLessonSeed(threadId, run.id)).toBeUndefined();
+    expect(yield* takePendingPreinjectedLessonSeed(threadId, run.id)).toBeUndefined();
     expect(yield* readPendingPreinjectedLessonSeed(threadId, run.id)).toBeUndefined();
     expect(checkLessonRead()).toMatchObject({ deduplicated: true, priorLessonCount: 1 });
   }).pipe(
@@ -2057,7 +2057,7 @@ effectIt.effect(
         });
         if (mode === "persisted") {
           yield* persistPendingPreinjectedLessonSeed(threadId, run.id, initialLessons);
-          takePendingPreinjectedLessonSeed(threadId, run.id);
+          yield* takePendingPreinjectedLessonSeed(threadId, run.id);
         }
         yield* harness.start.pipe(Effect.provide(registry));
         const liveReadCheck = store.checkLessonRead({
@@ -2336,7 +2336,7 @@ effectIt.effect.each(["direct", "pending"] as const)(
         ],
       });
       if (scenario === "pending") {
-        rememberPendingPreinjectedLessonSeed(threadId, run.id, lessons);
+        yield* rememberPendingPreinjectedLessonSeed(threadId, run.id, lessons);
       }
       yield* harness.start.pipe(Effect.provide(registry));
       const store = yield* resolveWorkspaceRunState({ fallbackStateDir: stateDir });

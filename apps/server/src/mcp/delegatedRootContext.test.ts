@@ -29,6 +29,7 @@ import {
   readPendingPreinjectedLessonSeed,
   rekeyPendingPreinjectedLessonSeed,
   rememberPendingPreinjectedLessonSeed,
+  removePendingPreinjectedLessonSeed,
   resolveWorkspaceTargetRoot,
   selectWorkspaceRoot,
   takePendingPreinjectedLessonSeed,
@@ -2013,8 +2014,21 @@ describe("delegatedRootContext", () => {
           };
 
           let failNextRename = false;
-          const failRenameFs: FileSystem.FileSystem = {
+          let failSourceCleanup = false;
+          const faultInjectingFs: FileSystem.FileSystem = {
             ...fs,
+            remove: (path, options) =>
+              failSourceCleanup && path.endsWith(".json")
+                ? Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "PermissionDenied",
+                      module: "FileSystem",
+                      method: "remove",
+                      pathOrDescriptor: path,
+                      description: "Simulated source cleanup failure after rekey",
+                    }),
+                  )
+                : fs.remove(path, options),
             rename: (fromPath, toPath) =>
               failNextRename
                 ? Effect.fail(
@@ -2033,7 +2047,7 @@ describe("delegatedRootContext", () => {
           const failingEnv = Layer.mergeAll(
             NodeServices.layer,
             configLayer,
-            Layer.succeed(FileSystem.FileSystem, failRenameFs),
+            Layer.succeed(FileSystem.FileSystem, faultInjectingFs),
           );
 
           const persisted = yield* persistPendingPreinjectedLessonSeed(
@@ -2054,8 +2068,12 @@ describe("delegatedRootContext", () => {
           expect(failedRekey).toBe(false);
 
           // Simulate cold restart after failed destination write.
-          takePendingPreinjectedLessonSeed(plannedThreadId, plannedRunId);
-          takePendingPreinjectedLessonSeed(committedThreadId, committedRunId);
+          yield* takePendingPreinjectedLessonSeed(plannedThreadId, plannedRunId).pipe(
+            Effect.provide(baseEnv),
+          );
+          yield* takePendingPreinjectedLessonSeed(committedThreadId, committedRunId).pipe(
+            Effect.provide(baseEnv),
+          );
           expect(
             yield* readPendingPreinjectedLessonSeed(plannedThreadId, plannedRunId).pipe(
               Effect.provide(baseEnv),
@@ -2069,17 +2087,22 @@ describe("delegatedRootContext", () => {
 
           // Replay (`accepted: true`) omits `lessons` and recovers from planned sidecar.
           failNextRename = false;
+          failSourceCleanup = true;
           const replayedRekey = yield* rekeyPendingPreinjectedLessonSeed({
             fromThreadId: plannedThreadId,
             fromRunId: plannedRunId,
             toThreadId: committedThreadId,
             toRunId: committedRunId,
-          }).pipe(Effect.provide(baseEnv));
+          }).pipe(Effect.provide(failingEnv));
           expect(replayedRekey).toBe(true);
 
-          // Clear in-memory cache again to prove durable committed sidecar & source removal.
-          takePendingPreinjectedLessonSeed(plannedThreadId, plannedRunId);
-          takePendingPreinjectedLessonSeed(committedThreadId, committedRunId);
+          // Both copies survive a failed source cleanup, including across a cold start.
+          yield* takePendingPreinjectedLessonSeed(plannedThreadId, plannedRunId).pipe(
+            Effect.provide(baseEnv),
+          );
+          yield* takePendingPreinjectedLessonSeed(committedThreadId, committedRunId).pipe(
+            Effect.provide(baseEnv),
+          );
           expect(
             yield* readPendingPreinjectedLessonSeed(committedThreadId, committedRunId).pipe(
               Effect.provide(baseEnv),
@@ -2089,9 +2112,9 @@ describe("delegatedRootContext", () => {
             yield* readPendingPreinjectedLessonSeed(plannedThreadId, plannedRunId).pipe(
               Effect.provide(baseEnv),
             ),
-          ).toBeUndefined();
+          ).toEqual(lessons);
 
-          // Second replay stays idempotent once committed sidecar exists and source is removed.
+          // Replay can finish cleanup for the generation already committed.
           const secondReplay = yield* rekeyPendingPreinjectedLessonSeed({
             fromThreadId: plannedThreadId,
             fromRunId: plannedRunId,
@@ -2099,7 +2122,14 @@ describe("delegatedRootContext", () => {
             toRunId: committedRunId,
           }).pipe(Effect.provide(baseEnv));
           expect(secondReplay).toBe(true);
-          takePendingPreinjectedLessonSeed(committedThreadId, committedRunId);
+          expect(
+            yield* readPendingPreinjectedLessonSeed(plannedThreadId, plannedRunId).pipe(
+              Effect.provide(baseEnv),
+            ),
+          ).toBeUndefined();
+          yield* takePendingPreinjectedLessonSeed(committedThreadId, committedRunId).pipe(
+            Effect.provide(baseEnv),
+          );
           expect(
             yield* readPendingPreinjectedLessonSeed(committedThreadId, committedRunId).pipe(
               Effect.provide(baseEnv),
@@ -2141,7 +2171,11 @@ describe("delegatedRootContext", () => {
           expect(
             yield* persistPendingPreinjectedLessonSeed(directThreadId, directRunId, lessons),
           ).toBe(false);
-          expect(peekPendingPreinjectedLessonSeed(directThreadId, directRunId)).toBeUndefined();
+          expect(
+            yield* peekPendingPreinjectedLessonSeed(directThreadId, directRunId).pipe(
+              Effect.provide(baseEnv),
+            ),
+          ).toBeUndefined();
 
           expect(
             yield* persistPendingPreinjectedLessonSeed(plannedThreadId, plannedRunId, lessons).pipe(
@@ -2157,10 +2191,16 @@ describe("delegatedRootContext", () => {
             lessons,
           });
           expect(failedRekeyWithoutStorage).toBe(false);
-          expect(peekPendingPreinjectedLessonSeed(committedThreadId, committedRunId)).toBeUndefined();
+          expect(
+            yield* peekPendingPreinjectedLessonSeed(committedThreadId, committedRunId).pipe(
+              Effect.provide(baseEnv),
+            ),
+          ).toBeUndefined();
 
           // Clear memory and confirm the planned sidecar is still intact on disk.
-          takePendingPreinjectedLessonSeed(plannedThreadId, plannedRunId);
+          yield* takePendingPreinjectedLessonSeed(plannedThreadId, plannedRunId).pipe(
+            Effect.provide(baseEnv),
+          );
           expect(
             yield* readPendingPreinjectedLessonSeed(plannedThreadId, plannedRunId).pipe(
               Effect.provide(baseEnv),
@@ -2177,8 +2217,12 @@ describe("delegatedRootContext", () => {
             }).pipe(Effect.provide(baseEnv)),
           ).toBe(true);
 
-          takePendingPreinjectedLessonSeed(plannedThreadId, plannedRunId);
-          takePendingPreinjectedLessonSeed(committedThreadId, committedRunId);
+          yield* takePendingPreinjectedLessonSeed(plannedThreadId, plannedRunId).pipe(
+            Effect.provide(baseEnv),
+          );
+          yield* takePendingPreinjectedLessonSeed(committedThreadId, committedRunId).pipe(
+            Effect.provide(baseEnv),
+          );
           expect(
             yield* readPendingPreinjectedLessonSeed(committedThreadId, committedRunId).pipe(
               Effect.provide(baseEnv),
@@ -2248,10 +2292,14 @@ describe("delegatedRootContext", () => {
           yield* consumePersistedPendingPreinjectedLessonSeed(threadId, runId, consumerARef!).pipe(
             Effect.provide(baseEnv),
           );
-          expect(peekPendingPreinjectedLessonSeed(threadId, runId)).toEqual(seedB);
+          expect(
+            yield* peekPendingPreinjectedLessonSeed(threadId, runId).pipe(Effect.provide(baseEnv)),
+          ).toEqual(seedB);
 
           // Simulate cold restart and confirm newer seed B is still on disk.
-          const currentBRef = takePendingPreinjectedLessonSeed(threadId, runId);
+          const currentBRef = yield* takePendingPreinjectedLessonSeed(threadId, runId).pipe(
+            Effect.provide(baseEnv),
+          );
           expect(currentBRef).toEqual(seedB);
           const restoredB = yield* readPendingPreinjectedLessonSeed(threadId, runId).pipe(
             Effect.provide(baseEnv),
@@ -2330,8 +2378,21 @@ describe("delegatedRootContext", () => {
             }).pipe(Effect.provide(baseEnv)),
           ).toBe(true);
 
-          takePendingPreinjectedLessonSeed(plannedThreadId, plannedRunId);
-          takePendingPreinjectedLessonSeed(committedThreadId, committedRunId);
+          expect(
+            yield* rekeyPendingPreinjectedLessonSeed({
+              fromThreadId: plannedThreadId,
+              fromRunId: plannedRunId,
+              toThreadId: committedThreadId,
+              toRunId: committedRunId,
+            }).pipe(Effect.provide(baseEnv)),
+          ).toBe(true);
+
+          yield* takePendingPreinjectedLessonSeed(plannedThreadId, plannedRunId).pipe(
+            Effect.provide(baseEnv),
+          );
+          yield* takePendingPreinjectedLessonSeed(committedThreadId, committedRunId).pipe(
+            Effect.provide(baseEnv),
+          );
           expect(
             yield* readPendingPreinjectedLessonSeed(plannedThreadId, plannedRunId).pipe(
               Effect.provide(baseEnv),
@@ -2371,8 +2432,20 @@ describe("delegatedRootContext", () => {
             }).pipe(Effect.provide(baseEnv)),
           ).toBe(true);
 
-          takePendingPreinjectedLessonSeed(plannedThread2, plannedRun2);
-          takePendingPreinjectedLessonSeed(committedThread2, committedRun2);
+          expect(
+            yield* rekeyPendingPreinjectedLessonSeed({
+              fromThreadId: plannedThread2,
+              fromRunId: plannedRun2,
+              toThreadId: committedThread2,
+              toRunId: committedRun2,
+            }).pipe(Effect.provide(baseEnv)),
+          ).toBe(true);
+          yield* takePendingPreinjectedLessonSeed(plannedThread2, plannedRun2).pipe(
+            Effect.provide(baseEnv),
+          );
+          yield* takePendingPreinjectedLessonSeed(committedThread2, committedRun2).pipe(
+            Effect.provide(baseEnv),
+          );
           expect(
             yield* readPendingPreinjectedLessonSeed(plannedThread2, plannedRun2).pipe(
               Effect.provide(baseEnv),
@@ -2385,6 +2458,51 @@ describe("delegatedRootContext", () => {
           ).toEqual(seedA);
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("isolates pending lesson seed reads and mutations across state directories", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const envA = Layer.succeedContext(
+          yield* Layer.build(ServerConfig.layerTest(process.cwd(), { prefix: "ec-seed-scope-a-" })),
+        );
+        const envB = Layer.succeedContext(
+          yield* Layer.build(ServerConfig.layerTest(process.cwd(), { prefix: "ec-seed-scope-b-" })),
+        );
+        const threadId = "thread-seed-scope";
+        const runId = "run-seed-scope";
+        const seedA = {
+          canonicalRoot: "/repo/same-root",
+          signature: "seed-a",
+          role: "coder" as const,
+          lessonCount: 1,
+          truncated: false,
+          block: "Lesson A",
+        };
+        const seedB = { ...seedA, signature: "seed-b", block: "Lesson B" };
+        const handleA = yield* persistPendingPreinjectedLessonSeedHandle(
+          threadId,
+          runId,
+          seedA,
+        ).pipe(Effect.provide(envA));
+        expect(handleA).toBeDefined();
+        const read = readPendingPreinjectedLessonSeed(threadId, runId);
+        expect.soft(yield* read.pipe(Effect.provide(envB))).toBeUndefined();
+        expect(
+          yield* persistPendingPreinjectedLessonSeed(threadId, runId, seedB).pipe(
+            Effect.provide(envB),
+          ),
+        ).toBe(true);
+        expect.soft(yield* read.pipe(Effect.provide(envA))).toEqual(seedA);
+        yield* consumePersistedPendingPreinjectedLessonSeed(threadId, runId, handleA!).pipe(
+          Effect.provide(envB),
+        );
+        expect(yield* read.pipe(Effect.provide(envB))).toEqual(seedB);
+        yield* removePendingPreinjectedLessonSeed(threadId, runId).pipe(Effect.provide(envB));
+        expect(yield* read.pipe(Effect.provide(envB))).toBeUndefined();
+        expect(yield* read.pipe(Effect.provide(envA))).toBe(handleA);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect(
@@ -2423,11 +2541,17 @@ describe("delegatedRootContext", () => {
             ].join("\n"),
           };
 
-          rememberPendingPreinjectedLessonSeed(threadId, runId, seedA);
-          const staleConsumerRef = peekPendingPreinjectedLessonSeed(threadId, runId);
+          yield* rememberPendingPreinjectedLessonSeed(threadId, runId, seedA).pipe(
+            Effect.provide(baseEnv),
+          );
+          const staleConsumerRef = yield* peekPendingPreinjectedLessonSeed(threadId, runId).pipe(
+            Effect.provide(baseEnv),
+          );
           expect(staleConsumerRef).toBe(seedA);
 
-          rememberPendingPreinjectedLessonSeed(threadId, runId, seedB);
+          yield* rememberPendingPreinjectedLessonSeed(threadId, runId, seedB).pipe(
+            Effect.provide(baseEnv),
+          );
           expect(
             yield* persistPendingPreinjectedLessonSeed(threadId, runId, seedA).pipe(
               Effect.provide(baseEnv),
@@ -2440,11 +2564,13 @@ describe("delegatedRootContext", () => {
             staleConsumerRef!,
           ).pipe(Effect.provide(baseEnv));
 
-          const activeMemorySeed = peekPendingPreinjectedLessonSeed(threadId, runId);
+          const activeMemorySeed = yield* peekPendingPreinjectedLessonSeed(threadId, runId).pipe(
+            Effect.provide(baseEnv),
+          );
           expect(activeMemorySeed).toEqual(seedA);
           expect(activeMemorySeed).not.toBe(staleConsumerRef);
 
-          takePendingPreinjectedLessonSeed(threadId, runId);
+          yield* takePendingPreinjectedLessonSeed(threadId, runId).pipe(Effect.provide(baseEnv));
           expect(
             yield* readPendingPreinjectedLessonSeed(threadId, runId).pipe(Effect.provide(baseEnv)),
           ).toEqual(seedA);
