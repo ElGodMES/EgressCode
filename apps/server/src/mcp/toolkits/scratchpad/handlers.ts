@@ -30,6 +30,7 @@ import {
   mutateTeamScratchpad,
   normalizeChecklistExpectedRevision,
   readTeamChecklist,
+  readTeamChecklistWithGeneration,
   readTeamScratchpadNotes,
   sha256Hex,
   resolveTeamThreadId,
@@ -558,8 +559,9 @@ const canonicalizeChecklistRootInput = Effect.fn(
 const applyChecklistMutation = Effect.fn("ScratchpadHandlers.applyChecklistMutation")(function* (
   scope: TeamScratchpadScope,
   input: Parameters<typeof mutateTeamChecklistWithTargets>[1],
+  options?: Parameters<typeof mutateTeamChecklistWithTargets>[2],
 ) {
-  const result = yield* mutateTeamChecklistWithTargets(scope, input).pipe(
+  const result = yield* mutateTeamChecklistWithTargets(scope, input, options).pipe(
     Effect.catchTags({
       ScratchpadValidationError: (error) =>
         Effect.fail(
@@ -1109,8 +1111,9 @@ const RECONCILED_CHECKLIST_NOTE =
   "All items at this revision have been read; this revision token can now authorize set or clear.";
 
 interface ChecklistReconciliationState {
-  readonly checklistPath: string;
   readonly revision: string;
+  readonly writeGeneration: number;
+  readonly fullLabelIds: Set<string>;
   readonly reconciledIds: Set<string>;
   readonly detailOffsetsById: Map<string, Set<number>>;
   complete: boolean;
@@ -1140,18 +1143,23 @@ const resolveChecklistReconciliationKey = Effect.fn(
 
 function getOrResetChecklistReconciliation(
   key: string,
-  checklistPath: string,
   revision: string,
+  writeGeneration: number,
 ): ChecklistReconciliationState {
   const existing = checklistReconciliationStates.get(key);
-  if (existing !== undefined && existing.revision === revision) {
+  if (
+    existing !== undefined &&
+    existing.revision === revision &&
+    existing.writeGeneration === writeGeneration
+  ) {
     checklistReconciliationStates.delete(key);
     checklistReconciliationStates.set(key, existing);
     return existing;
   }
   const fresh: ChecklistReconciliationState = {
-    checklistPath,
     revision,
+    writeGeneration,
+    fullLabelIds: new Set(),
     reconciledIds: new Set(),
     detailOffsetsById: new Map(),
     complete: false,
@@ -1164,16 +1172,6 @@ function getOrResetChecklistReconciliation(
     checklistReconciliationStates.delete(oldestKey);
   }
   return fresh;
-}
-
-function invalidateChecklistReconciliation(checklistPath: string, nextRevision?: string): void {
-  for (const [key, state] of checklistReconciliationStates) {
-    if (state.checklistPath !== checklistPath) continue;
-    // Preserve completed tokens only while the revision differs so stale retries hit revision_conflict.
-    if (!state.complete || nextRevision === undefined || state.revision === nextRevision) {
-      checklistReconciliationStates.delete(key);
-    }
-  }
 }
 
 function isCompleteChecklistItemObservation(
@@ -1206,7 +1204,18 @@ function recordChecklistDetailOffsets(
   for (let idx = start; idx < cappedEnd; idx++) {
     offsets.add(idx);
   }
-  if (offsets.size >= fullDetailCount) {
+}
+
+function maybePromoteReconciledChecklistItem(
+  state: ChecklistReconciliationState,
+  itemId: string,
+  fullDetailCount: number,
+): void {
+  if (!state.fullLabelIds.has(itemId)) return;
+  if (
+    fullDetailCount === 0 ||
+    (state.detailOffsetsById.get(itemId)?.size ?? 0) >= fullDetailCount
+  ) {
     state.reconciledIds.add(itemId);
     state.detailOffsetsById.delete(itemId);
   }
@@ -1214,16 +1223,16 @@ function recordChecklistDetailOffsets(
 
 function recordChecklistReadReconciliation(
   key: string | undefined,
-  checklistPath: string,
   revision: string,
+  writeGeneration: number,
   allItems: ReadonlyArray<OrchestrationV2ThreadScratchpadItem>,
   observation:
     | {
         readonly kind: "detail_page";
         readonly target: OrchestrationV2ThreadScratchpadItem;
         readonly start: number;
-        readonly advanceCount: number;
-        readonly returnedItemCount: number;
+        readonly completeEntryCount: number;
+        readonly deliveredFullLabel: boolean;
       }
     | {
         readonly kind: "list_or_target";
@@ -1232,38 +1241,39 @@ function recordChecklistReadReconciliation(
       },
 ): boolean {
   if (key === undefined) return false;
-  const state = getOrResetChecklistReconciliation(key, checklistPath, revision);
+  const state = getOrResetChecklistReconciliation(key, revision, writeGeneration);
   if (observation.kind === "detail_page") {
     const fullDetailCount = flattenChecklistItemDetails(observation.target).length;
-    if (fullDetailCount === 0) {
-      if (observation.returnedItemCount > 0) {
-        state.reconciledIds.add(observation.target.id);
-      }
-    } else if (observation.advanceCount > 0) {
+    if (observation.deliveredFullLabel) {
+      state.fullLabelIds.add(observation.target.id);
+    }
+    if (fullDetailCount > 0 && observation.completeEntryCount > 0) {
       recordChecklistDetailOffsets(
         state,
         observation.target.id,
         observation.start,
-        observation.start + observation.advanceCount,
+        observation.start + observation.completeEntryCount,
         fullDetailCount,
       );
     }
+    maybePromoteReconciledChecklistItem(state, observation.target.id, fullDetailCount);
   } else {
     const fullById = new Map(allItems.map((item) => [item.id, item]));
     for (const returned of observation.items) {
       const full = fullById.get(returned.id);
       if (full === undefined) continue;
+      const fullDetailCount = flattenChecklistItemDetails(full).length;
       if (isCompleteChecklistItemObservation(returned, full)) {
+        state.fullLabelIds.add(full.id);
         state.reconciledIds.add(full.id);
         state.detailOffsetsById.delete(full.id);
-      } else if (
-        observation.singleTargetId === full.id &&
-        returned.text === full.text &&
-        returned.owner === full.owner
-      ) {
-        const keptCount = flattenChecklistItemDetails(returned).length;
-        const fullDetailCount = flattenChecklistItemDetails(full).length;
-        recordChecklistDetailOffsets(state, full.id, 0, keptCount, fullDetailCount);
+      } else if (returned.text === full.text && returned.owner === full.owner) {
+        state.fullLabelIds.add(full.id);
+        if (observation.singleTargetId === full.id) {
+          const keptCount = flattenChecklistItemDetails(returned).length;
+          recordChecklistDetailOffsets(state, full.id, 0, keptCount, fullDetailCount);
+        }
+        maybePromoteReconciledChecklistItem(state, full.id, fullDetailCount);
       }
     }
   }
@@ -1271,23 +1281,37 @@ function recordChecklistReadReconciliation(
   return state.complete;
 }
 
-function hasReconciledChecklistRevision(
+function authorizePartialChecklistRevision(
   key: string | undefined,
-  normalizedRevision: string,
-): boolean {
-  if (key === undefined) return false;
+  context: {
+    readonly normalizedExpectedRevision: string;
+    readonly currentRevision: string;
+    readonly writeGeneration: number;
+  },
+): "authorized" | "conflict" | "unreconciled" {
+  if (key === undefined) return "unreconciled";
   const existing = checklistReconciliationStates.get(key);
-  return existing !== undefined && existing.revision === normalizedRevision && existing.complete;
+  if (
+    existing === undefined ||
+    !existing.complete ||
+    existing.revision !== context.normalizedExpectedRevision
+  ) {
+    return "unreconciled";
+  }
+  if (context.currentRevision !== existing.revision) {
+    return "conflict";
+  }
+  if (context.writeGeneration !== existing.writeGeneration) {
+    checklistReconciliationStates.delete(key);
+    return "unreconciled";
+  }
+  return "authorized";
 }
 
 const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input: ChecklistInput) {
   const capBytes = yield* resolveCallerInlineCapBytes();
   if (input.action === "extend_cap") {
     const response = yield* extendChecklistCap({ ...input, action: input.action });
-    const teamScope = yield* resolveCallerTeamScope().pipe(Effect.orElseSucceed(() => undefined));
-    if (teamScope !== undefined) {
-      invalidateChecklistReconciliation(teamScope.checklistPath, response.revision);
-    }
     const primaryIds = new Set(
       input.checklistItemId?.trim() ? [input.checklistItemId.trim()] : [],
     );
@@ -1301,12 +1325,17 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
   const scope = yield* resolveCallerTeamScope();
   const reconciliationKey = yield* resolveChecklistReconciliationKey(scope.checklistPath);
   if (input.action === "read") {
-    const result = yield* readTeamChecklist(scope);
+    const { checklist: result, writeGeneration } = yield* readTeamChecklistWithGeneration(scope);
     const ids = [input.id?.trim(), input.checklistItemId?.trim()].filter(
       (id): id is string => id !== undefined && id.length > 0,
     );
     const uniqueIds = [...new Set(ids)];
     const owner = input.owner?.trim();
+    const hasFilter =
+      uniqueIds.length > 0 ||
+      input.status !== undefined ||
+      input.onlyCompleted === true ||
+      owner !== undefined;
     const filtered = result.items.filter(
       (item) =>
         uniqueIds.every((id) => item.id === id) &&
@@ -1414,7 +1443,8 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
         nextDetailOffset?: number;
         note?: string;
       } = buildPage(kept);
-      let advanceCount = kept.length;
+      let completeEntryCount = kept.length;
+      let labelTruncated = baseTruncated;
       if (kept.length > 1 && jsonUtf8Bytes(response) > capBytes) {
         let lo = 1;
         let hi = kept.length - 1;
@@ -1434,11 +1464,10 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
           }
         }
         kept.length = bestCount;
-        advanceCount = bestCount;
+        completeEntryCount = bestCount;
         response = bestResponse;
       }
       if (kept.length === 1 && jsonUtf8Bytes(response) > capBytes) {
-        advanceCount = 1;
         const { note: _omittedNote, ...withoutNote } = response;
         if (jsonUtf8Bytes(withoutNote) <= capBytes) {
           response = withoutNote;
@@ -1451,6 +1480,7 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
           if (jsonUtf8Bytes(minimal) <= capBytes) {
             response = minimal;
           } else {
+            completeEntryCount = 0;
             response = buildCompactSingleEntryPage(kept[0]!, capBytes, (slice, extraNote) =>
               buildPage(slice, extraNote, 1),
             );
@@ -1458,11 +1488,11 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
         }
       }
       if (jsonUtf8Bytes(response) > capBytes) {
-        advanceCount = kept.length > 0 ? 1 : 0;
+        completeEntryCount = 0;
         response = buildPage(
           [],
           `Detail page exceeded the ${capBytes}-byte cap; omitting payload.`,
-          advanceCount,
+          kept.length > 0 ? 1 : 0,
         );
       }
       if (jsonUtf8Bytes(response) > capBytes) {
@@ -1478,6 +1508,8 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
           if (jsonUtf8Bytes(minimal) <= capBytes) {
             response = minimal;
           } else {
+            labelTruncated = true;
+            completeEntryCount = 0;
             const bareItem: OrchestrationV2ThreadScratchpadItem = {
               id: singleTarget.id,
               text: "",
@@ -1489,17 +1521,23 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
           }
         }
       }
+      const deliveredFullLabel =
+        !labelTruncated &&
+        response.items.length === 1 &&
+        response.items[0]!.id === singleTarget.id &&
+        response.items[0]!.text === singleTarget.text &&
+        response.items[0]!.owner === singleTarget.owner;
       const allReconciled = recordChecklistReadReconciliation(
         reconciliationKey,
-        scope.checklistPath,
         result.revision,
+        writeGeneration,
         result.items,
         {
           kind: "detail_page",
           target: singleTarget,
           start,
-          advanceCount,
-          returnedItemCount: response.items.length,
+          completeEntryCount,
+          deliveredFullLabel,
         },
       );
       if (
@@ -1535,12 +1573,12 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
       filtered,
       primaryIds,
       uniqueIds.length === 1,
-      filtered.length === result.items.length,
+      !hasFilter && filtered.length === result.items.length,
     );
     const allReconciled = recordChecklistReadReconciliation(
       reconciliationKey,
-      scope.checklistPath,
       result.revision,
+      writeGeneration,
       result.items,
       {
         kind: "list_or_target",
@@ -1589,32 +1627,19 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
         if (yield* isCallerIndependentReviewer(scope)) return undefined;
         return (yield* readTeamChecklist(scope)).items;
       }).pipe(Effect.catchCause(() => Effect.undefined));
-  const trimmedExpectedRevision = input.expectedRevision?.trim();
-  const normalizedExpectedRevision =
-    trimmedExpectedRevision !== undefined
-      ? normalizeChecklistExpectedRevision(trimmedExpectedRevision)
-      : undefined;
-  const effectiveExpectedRevision =
-    (input.action === "set" || input.action === "clear") &&
-    trimmedExpectedRevision !== undefined &&
-    trimmedExpectedRevision.endsWith(CHECKLIST_PARTIAL_REVISION_SUFFIX) &&
-    normalizedExpectedRevision !== undefined &&
-    hasReconciledChecklistRevision(reconciliationKey, normalizedExpectedRevision)
-      ? normalizedExpectedRevision
-      : input.expectedRevision;
-  const updated = yield* applyChecklistMutation(scope, {
-    ...input,
-    ...(effectiveExpectedRevision !== undefined
-      ? { expectedRevision: effectiveExpectedRevision }
-      : {}),
-    ...(canonicalRoot !== undefined ? { root: canonicalRoot } : {}),
-    ...(canonicalItems !== undefined ? { items: canonicalItems } : {}),
-    authorizedCandidateRoots: rootsContext?.realPathByAllowedRoot,
-    action: input.action,
-  });
-  invalidateChecklistReconciliation(
-    scope.checklistPath,
-    input.action === "set" || input.action === "clear" ? undefined : updated.revision,
+  const updated = yield* applyChecklistMutation(
+    scope,
+    {
+      ...input,
+      ...(canonicalRoot !== undefined ? { root: canonicalRoot } : {}),
+      ...(canonicalItems !== undefined ? { items: canonicalItems } : {}),
+      authorizedCandidateRoots: rootsContext?.realPathByAllowedRoot,
+      action: input.action,
+    },
+    {
+      authorizePartialRevision: (revisionContext) =>
+        authorizePartialChecklistRevision(reconciliationKey, revisionContext),
+    },
   );
   if (beforeItems !== undefined) {
     for (const after of updated.items) {

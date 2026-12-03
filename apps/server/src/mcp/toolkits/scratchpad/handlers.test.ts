@@ -1518,7 +1518,25 @@ it.effect(
             16_384,
           );
           expect(secondEvidencePage.nextDetailOffset).toBeUndefined();
+          expect(secondEvidencePage.note).not.toContain("All items at this revision have been read");
           expect(secondEvidencePage.items[0]?.verificationEvidence).toEqual([secondEvidence]);
+
+          for (const action of ["set", "clear"] as const) {
+            const blocked = yield* expectMcpFailure(
+              lastResult(
+                toolkit.handle("ec_checklist", {
+                  action,
+                  ...(action === "set" ? { items: [{ id: "replaced", text: "Blocked" }] } : {}),
+                  expectedRevision: secondEvidencePage.revision,
+                }),
+              ),
+            );
+            expect(blocked.message).toContain("partial checklist snapshot");
+          }
+          expect((yield* readTeamScratchpad(threadId)).checklist.map((item) => item.id)).toEqual([
+            longId,
+            oversizeItemId,
+          ]);
         }).pipe(Effect.provide(makeLayer(threadId, false)));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -1863,6 +1881,7 @@ it.effect(
           );
           expect(plainPaged.revision).toMatch(/:partial$/);
           expect(plainPaged.truncated).toBe(true);
+          expect(plainPaged.note).not.toContain("All items at this revision have been read");
           expect(plainPaged.items).toHaveLength(1);
           expect(plainPaged.items[0]?.id).toBe("oversized-plain");
           expect(plainPaged.items[0]?.text.endsWith("...[truncated]")).toBe(true);
@@ -1880,10 +1899,28 @@ it.effect(
             16_384,
           );
           expect(filesPaged.nextDetailOffset).toBeUndefined();
+          expect(filesPaged.note).not.toContain("All items at this revision have been read");
           expect(filesPaged.items).toHaveLength(1);
           expect(filesPaged.items[0]?.id).toBe("oversized-files");
           expect(filesPaged.items[0]?.text.endsWith("...[truncated]")).toBe(true);
           expect(filesPaged.items[0]?.files).toEqual(["src/a.ts", "src/b.ts"]);
+
+          for (const action of ["set", "clear"] as const) {
+            const blocked = yield* expectMcpFailure(
+              lastResult(
+                toolkit.handle("ec_checklist", {
+                  action,
+                  ...(action === "set" ? { items: [{ id: "replaced", text: "Blocked" }] } : {}),
+                  expectedRevision: filesPaged.revision,
+                }),
+              ),
+            );
+            expect(blocked.message).toContain("partial checklist snapshot");
+          }
+          expect((yield* readTeamScratchpad(threadId)).checklist.map((item) => item.id)).toEqual([
+            "oversized-plain",
+            "oversized-files",
+          ]);
         }).pipe(Effect.provide(makeLayer(threadId, false)));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -2136,6 +2173,252 @@ it.effect(
 );
 
 it.effect(
+  "ec_checklist isolates partial reconciliation across concurrent callers and direct store write generations",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-checklist-gen-reconcile-" }),
+          ),
+        );
+        const leadId = ThreadId.make("thread-checklist-gen-lead");
+        const childId = ThreadId.make("thread-checklist-gen-child");
+        const leadShell = liveThreadShell(leadId);
+        const childShell = {
+          ...liveThreadShell(childId),
+          lineage: {
+            rootThreadId: leadId,
+            parentThreadId: leadId,
+            relationshipToParent: "subagent" as const,
+            sideChat: false,
+          },
+        };
+        const makeLayer = makeCallerLayer(
+          { [leadId]: leadShell, [childId]: childShell },
+          configLayer,
+        );
+        const leadLayer = makeLayer(leadId, false);
+        const childLayer = makeLayer(childId, true);
+
+        const makeItems = (prefix: string) =>
+          Array.from({ length: 40 }, (_, index) => ({
+            id: `${prefix}-${index}`,
+            text: `${prefix} step ${index}: ${"detail ".repeat(65)}`,
+            status: "pending" as const,
+          }));
+        const initialItems = makeItems("item");
+        const callerBItems = makeItems("other");
+
+        const readPages = (
+          offsets: ReadonlyArray<{ readonly offset: number; readonly limit: number }>,
+        ) =>
+          Effect.gen(function* () {
+            const toolkit = yield* ScratchpadToolkit;
+            const pages = yield* Effect.forEach(offsets, ({ offset, limit }) =>
+              lastResult(toolkit.handle("ec_checklist", { action: "read", offset, limit })),
+            );
+            return pages.at(-1)!;
+          });
+
+        const allOffsets = [
+          { offset: 0, limit: 15 },
+          { offset: 15, limit: 15 },
+          { offset: 30, limit: 10 },
+        ] as const;
+
+        const seed = yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          return (yield* lastResult(
+            toolkit.handle("ec_checklist", { action: "set", items: initialItems }),
+          ))!;
+        }).pipe(Effect.provide(leadLayer));
+        const r1Base = seed.revision.replace(/:partial$/, "");
+
+        // Scenario A: Caller A reconciles R1, Caller B sets R2, Caller A gets revision_conflict (set & clear).
+        const leadPageR1 = yield* readPages(allOffsets).pipe(Effect.provide(leadLayer));
+        expect(leadPageR1.note).toContain("All items at this revision have been read");
+        const childPageR1 = yield* readPages(allOffsets).pipe(Effect.provide(childLayer));
+        expect(childPageR1.note).toContain("All items at this revision have been read");
+
+        const childSetR2 = yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          return (yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "set",
+              expectedRevision: childPageR1.revision,
+              items: callerBItems,
+            }),
+          ))!;
+        }).pipe(Effect.provide(childLayer));
+        expect(childSetR2.revision).not.toBe(leadPageR1.revision);
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          for (const action of ["set", "clear"] as const) {
+            const conflict = yield* expectMcpFailure(
+              lastResult(
+                toolkit.handle("ec_checklist", {
+                  action,
+                  ...(action === "set" ? { items: [{ id: "stale", text: "Conflict" }] } : {}),
+                  expectedRevision: leadPageR1.revision,
+                }),
+              ),
+            );
+            expect(conflict.message).toContain('"error":"revision_conflict"');
+          }
+        }).pipe(Effect.provide(leadLayer));
+
+        // Scenario B: Caller B restores R1 via set -> Caller A's stale R1:partial stays unreconciled.
+        const childPageR2 = yield* readPages(allOffsets).pipe(Effect.provide(childLayer));
+        const restoredByB = yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          return (yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "set",
+              expectedRevision: childPageR2.revision,
+              items: initialItems,
+            }),
+          ))!;
+        }).pipe(Effect.provide(childLayer));
+        expect(restoredByB.revision.replace(/:partial$/, "")).toBe(r1Base);
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          for (const action of ["set", "clear"] as const) {
+            const staleGen = yield* expectMcpFailure(
+              lastResult(
+                toolkit.handle("ec_checklist", {
+                  action,
+                  ...(action === "set" ? { items: [{ id: "restored", text: "Blocked" }] } : {}),
+                  expectedRevision: leadPageR1.revision,
+                }),
+              ),
+            );
+            expect(staleGen.message).toContain("partial checklist snapshot");
+          }
+        }).pipe(Effect.provide(leadLayer));
+
+        // Scenario C: Caller A reconciles new generation, Caller B clears -> Caller A gets revision_conflict.
+        const leadReconciledRestored = yield* readPages(allOffsets).pipe(Effect.provide(leadLayer));
+        expect(leadReconciledRestored.note).toContain("All items at this revision have been read");
+        const childReconciledRestored = yield* readPages(allOffsets).pipe(Effect.provide(childLayer));
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const cleared = (yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "clear",
+              expectedRevision: childReconciledRestored.revision,
+            }),
+          ))!;
+          expect(cleared.items).toEqual([]);
+        }).pipe(Effect.provide(childLayer));
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const conflictAfterClear = yield* expectMcpFailure(
+            lastResult(
+              toolkit.handle("ec_checklist", {
+                action: "set",
+                items: [{ id: "after-clear", text: "Should hit conflict" }],
+                expectedRevision: leadReconciledRestored.revision,
+              }),
+            ),
+          );
+          expect(conflictAfterClear.message).toContain('"error":"revision_conflict"');
+        }).pipe(Effect.provide(leadLayer));
+
+        // Scenario D: Direct store write and restoration mid-paging and post-reconciliation invalidate old generations.
+        const scope = yield* teamScratchpadScope(leadId).pipe(Effect.provide(configLayer));
+        const directSeed = yield* mutateTeamChecklist(scope, {
+          action: "set",
+          items: initialItems,
+        });
+
+        yield* readPages(allOffsets.slice(0, 2)).pipe(Effect.provide(leadLayer));
+        const directBounce = yield* mutateTeamChecklist(scope, {
+          action: "update_item",
+          id: "item-0",
+          text: "Direct store write",
+        });
+        expect(directBounce.revision).not.toBe(directSeed.revision);
+        const directRestore = yield* mutateTeamChecklist(scope, {
+          action: "update_item",
+          id: "item-0",
+          text: initialItems[0]!.text,
+        });
+        expect(directRestore.revision).toBe(directSeed.revision);
+
+        const postRestorePage3 = yield* readPages(allOffsets.slice(2)).pipe(
+          Effect.provide(leadLayer),
+        );
+        expect(postRestorePage3.note).not.toContain("All items at this revision have been read");
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          for (const action of ["set", "clear"] as const) {
+            const rejected = yield* expectMcpFailure(
+              lastResult(
+                toolkit.handle("ec_checklist", {
+                  action,
+                  ...(action === "set" ? { items: [{ id: "mid", text: "Blocked" }] } : {}),
+                  expectedRevision: postRestorePage3.revision,
+                }),
+              ),
+            );
+            expect(rejected.message).toContain("partial checklist snapshot");
+          }
+        }).pipe(Effect.provide(leadLayer));
+
+        const reReadPage2 = yield* readPages(allOffsets.slice(0, 2)).pipe(Effect.provide(leadLayer));
+        expect(reReadPage2.note).toContain("All items at this revision have been read");
+
+        const directPostBounce = yield* mutateTeamChecklist(scope, {
+          action: "update_item",
+          id: "item-0",
+          text: "Post reconciliation bounce",
+        });
+        expect(directPostBounce.revision).not.toBe(directSeed.revision);
+        const directPostRestore = yield* mutateTeamChecklist(scope, {
+          action: "update_item",
+          id: "item-0",
+          text: initialItems[0]!.text,
+        });
+        expect(directPostRestore.revision).toBe(directSeed.revision);
+
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          for (const action of ["set", "clear"] as const) {
+            const rejected = yield* expectMcpFailure(
+              lastResult(
+                toolkit.handle("ec_checklist", {
+                  action,
+                  ...(action === "set" ? { items: [{ id: "post", text: "Blocked" }] } : {}),
+                  expectedRevision: reReadPage2.revision,
+                }),
+              ),
+            );
+            expect(rejected.message).toContain("partial checklist snapshot");
+          }
+        }).pipe(Effect.provide(leadLayer));
+
+        const freshReconcile = yield* readPages(allOffsets).pipe(Effect.provide(leadLayer));
+        expect(freshReconcile.note).toContain("All items at this revision have been read");
+        const allowedAfterFresh = yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          return (yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "clear",
+              expectedRevision: freshReconcile.revision,
+            }),
+          ))!;
+        }).pipe(Effect.provide(leadLayer));
+        expect(allowedAfterFresh.items).toEqual([]);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
   "ec_checklist scopes omittedItemIds and totalItems to filtered matches and omits them on zero-match reads",
   () =>
     Effect.scoped(
@@ -2149,6 +2432,44 @@ it.effect(
         const makeLayer = makeCallerLayer({ [threadId]: liveThreadShell(threadId) }, configLayer);
         yield* Effect.gen(function* () {
           const toolkit = yield* ScratchpadToolkit;
+          const emptyUnfiltered = (yield* lastResult(
+            toolkit.handle("ec_checklist", { action: "read" }),
+          ))!;
+          expect(emptyUnfiltered).toEqual({
+            revision: expect.not.stringMatching(/:partial$/),
+            items: [],
+          });
+          for (const emptyZeroQuery of [
+            { action: "read" as const, id: "does-not-exist" },
+            { action: "read" as const, status: "blocked" as const },
+            { action: "read" as const, onlyCompleted: true },
+            { action: "read" as const, owner: "nobody" },
+          ]) {
+            const emptyZero = (yield* lastResult(
+              toolkit.handle("ec_checklist", emptyZeroQuery),
+            ))!;
+            expect(emptyZero).toEqual({
+              revision: expect.stringMatching(/:partial$/),
+              items: [],
+            });
+            expect(emptyZero.truncated).toBeUndefined();
+            expect(emptyZero.totalItems).toBeUndefined();
+            expect(emptyZero.omittedItemIds).toBeUndefined();
+            expect(emptyZero.note).toBeUndefined();
+            for (const action of ["set", "clear"] as const) {
+              const blocked = yield* expectMcpFailure(
+                lastResult(
+                  toolkit.handle("ec_checklist", {
+                    action,
+                    ...(action === "set" ? { items: [{ id: "empty", text: "Blocked" }] } : {}),
+                    expectedRevision: emptyZero.revision,
+                  }),
+                ),
+              );
+              expect(blocked.message).toContain("partial checklist snapshot");
+            }
+          }
+
           const pendingItems = Array.from({ length: 15 }, (_, index) => ({
             id: `pending-${index}`,
             text: `Pending task ${index}`,

@@ -138,6 +138,54 @@ interface FileLockState {
 
 // Shared across all invocation layers in the owning server process, keyed by canonical file path.
 const sharedFileLocks = Ref.makeUnsafe<ReadonlyMap<string, FileLockState>>(new Map());
+const MAX_CHECKLIST_WRITE_GENERATIONS = 4_096;
+let nextChecklistWriteGeneration = 0;
+const checklistWriteGenerations = new Map<string, number>();
+
+function getOrInitChecklistWriteGeneration(lockKey: string): number {
+  const existing = checklistWriteGenerations.get(lockKey);
+  if (existing !== undefined) {
+    checklistWriteGenerations.delete(lockKey);
+    checklistWriteGenerations.set(lockKey, existing);
+    return existing;
+  }
+  const initial = ++nextChecklistWriteGeneration;
+  checklistWriteGenerations.set(lockKey, initial);
+  while (checklistWriteGenerations.size > MAX_CHECKLIST_WRITE_GENERATIONS) {
+    const oldestKey = checklistWriteGenerations.keys().next().value;
+    if (oldestKey === undefined) break;
+    checklistWriteGenerations.delete(oldestKey);
+  }
+  return initial;
+}
+
+function bumpChecklistWriteGeneration(lockKey: string): number {
+  const next = ++nextChecklistWriteGeneration;
+  checklistWriteGenerations.delete(lockKey);
+  checklistWriteGenerations.set(lockKey, next);
+  while (checklistWriteGenerations.size > MAX_CHECKLIST_WRITE_GENERATIONS) {
+    const oldestKey = checklistWriteGenerations.keys().next().value;
+    if (oldestKey === undefined) break;
+    checklistWriteGenerations.delete(oldestKey);
+  }
+  return next;
+}
+
+const bumpChecklistWriteGenerationForFile = Effect.fn(
+  "TeamScratchpadStore.bumpChecklistWriteGenerationForFile",
+)(function* (filePath: string) {
+  const path = yield* Path.Path;
+  const baseName = path.basename(filePath);
+  const checklistPath =
+    baseName === TEAM_CHECKLIST_FILE_NAME
+      ? filePath
+      : baseName === TEAM_CHECKLIST_META_FILE_NAME
+        ? path.join(path.dirname(filePath), TEAM_CHECKLIST_FILE_NAME)
+        : undefined;
+  if (checklistPath === undefined) return;
+  const lockKey = yield* resolveCanonicalLockKey(checklistPath);
+  bumpChecklistWriteGeneration(lockKey);
+});
 
 /**
  * Test seam: runs inside the per-file mutation permit right after the
@@ -505,6 +553,7 @@ const publishTeamFile = Effect.fn("TeamScratchpadStore.publishTeamFile")(functio
   yield* assertConfinedTeamFile(scopeDir, filePath);
   if (options?.keepEmpty !== true && content.trim().length === 0) {
     yield* removeScratchpadFileStrict(filePath);
+    yield* bumpChecklistWriteGenerationForFile(filePath);
     return;
   }
 
@@ -537,6 +586,7 @@ const publishTeamFile = Effect.fn("TeamScratchpadStore.publishTeamFile")(functio
       );
     }),
   );
+  yield* bumpChecklistWriteGenerationForFile(filePath);
 });
 
 /**
@@ -552,6 +602,7 @@ const withTeamFileMutation = Effect.fn("TeamScratchpadStore.withTeamFileMutation
   filePath: string,
   mutate: (
     current: AuthoritativeScratchpadFile,
+    lockKey: string,
   ) => Effect.Effect<{ readonly nextContent?: string | undefined; readonly result: A }, E, R>,
 ) {
   const lockKey = yield* resolveCanonicalLockKey(filePath);
@@ -563,7 +614,7 @@ const withTeamFileMutation = Effect.fn("TeamScratchpadStore.withTeamFileMutation
         Effect.mapError((cause) => toStoreFailure("read", filePath, cause)),
       );
       yield* yield* TeamScratchpadMutationGate;
-      const outcome = yield* mutate(current);
+      const outcome = yield* mutate(current, lockKey);
       if (outcome.nextContent !== undefined) {
         yield* publishTeamFile(scopeDir, filePath, outcome.nextContent);
       }
@@ -1386,6 +1437,38 @@ export const readTeamChecklist = Effect.fn("TeamScratchpadStore.readTeamChecklis
       : { candidateReceiptRequired: candidateIndex?.selectedReceiptId != null }),
   };
 });
+
+export const readTeamChecklistWithGeneration = Effect.fn(
+  "TeamScratchpadStore.readTeamChecklistWithGeneration",
+)(function* (
+  scope: TeamScratchpadScope,
+  options?: { readonly strict?: boolean; readonly candidateItemId?: string },
+) {
+  const lockKey = yield* resolveCanonicalLockKey(scope.checklistPath);
+  return yield* withFileMutationLock(
+    lockKey,
+    Effect.gen(function* () {
+      const checklist = yield* readTeamChecklist(scope, options);
+      const writeGeneration = getOrInitChecklistWriteGeneration(lockKey);
+      return { checklist, writeGeneration };
+    }),
+  );
+});
+
+export type ChecklistPartialRevisionAuthorization = "authorized" | "conflict" | "unreconciled";
+
+export interface ChecklistPartialRevisionAuthorizationContext {
+  readonly expectedRevision: string;
+  readonly normalizedExpectedRevision: string;
+  readonly currentRevision: string;
+  readonly writeGeneration: number;
+}
+
+export interface MutateTeamChecklistOptions {
+  readonly authorizePartialRevision?: (
+    context: ChecklistPartialRevisionAuthorizationContext,
+  ) => ChecklistPartialRevisionAuthorization;
+}
 
 interface TeamChecklistItemInput extends Omit<ChecklistItemInput, "status"> {
   readonly status?: ChecklistItemStatus | undefined;
@@ -2804,6 +2887,7 @@ const runTeamChecklistMutation = Effect.fn("TeamScratchpadStore.runTeamChecklist
     rawInput: TeamChecklistMutationInput,
     shouldUpdate?: (item: TeamScratchpadChecklistItem) => boolean,
     candidateSettlement?: CandidateSettlement,
+    options?: MutateTeamChecklistOptions,
   ) {
     const normalizedInput: TeamChecklistMutationInput = {
       ...rawInput,
@@ -2818,7 +2902,7 @@ const runTeamChecklistMutation = Effect.fn("TeamScratchpadStore.runTeamChecklist
           }
         : {}),
     };
-    return yield* withTeamFileMutation(scope.dir, scope.checklistPath, (current) =>
+    return yield* withTeamFileMutation(scope.dir, scope.checklistPath, (current, lockKey) =>
       Effect.gen(function* () {
         const parsed = parseScratchpad(current.raw);
         const sidecar = yield* readChecklistSidecar(scope, { strict: true });
@@ -2850,10 +2934,39 @@ const runTeamChecklistMutation = Effect.fn("TeamScratchpadStore.runTeamChecklist
             };
           }
         }
+        let effectiveExpectedRevision = input.expectedRevision;
+        const trimmedExpected = input.expectedRevision?.trim();
+        if (
+          options?.authorizePartialRevision !== undefined &&
+          (input.action === "set" || input.action === "clear") &&
+          trimmedExpected !== undefined &&
+          trimmedExpected.endsWith(CHECKLIST_PARTIAL_REVISION_SUFFIX)
+        ) {
+          const normalizedExpectedRevision = normalizeChecklistExpectedRevision(trimmedExpected)!;
+          const decision = options.authorizePartialRevision({
+            expectedRevision: trimmedExpected,
+            normalizedExpectedRevision,
+            currentRevision,
+            writeGeneration: getOrInitChecklistWriteGeneration(lockKey),
+          });
+          if (decision === "authorized") {
+            effectiveExpectedRevision = normalizedExpectedRevision;
+          } else if (decision === "conflict") {
+            return yield* formatChecklistRevisionError(
+              "Checklist revision conflict. Reconcile with the current items and retry with the current revision.",
+              {
+                error: "revision_conflict",
+                expectedRevision: trimmedExpected,
+                currentRevision,
+              },
+              formatChecklistItems(previousMerged),
+            );
+          }
+        }
         const revisionError = checkChecklistRevision({
           action: input.action,
           requireWhenPopulated: input.action === "set" || input.action === "clear",
-          expectedRevision: input.expectedRevision,
+          expectedRevision: effectiveExpectedRevision,
           current,
           currentRevision,
           currentItems: previousMerged,
@@ -3475,8 +3588,12 @@ const runTeamChecklistMutation = Effect.fn("TeamScratchpadStore.runTeamChecklist
 
 export const mutateTeamChecklistWithTargets = Effect.fn(
   "TeamScratchpadStore.mutateTeamChecklistWithTargets",
-)(function* (scope: TeamScratchpadScope, rawInput: TeamChecklistMutationInput) {
-  return yield* runTeamChecklistMutation(scope, rawInput);
+)(function* (
+  scope: TeamScratchpadScope,
+  rawInput: TeamChecklistMutationInput,
+  options?: MutateTeamChecklistOptions,
+) {
+  return yield* runTeamChecklistMutation(scope, rawInput, undefined, undefined, options);
 });
 
 export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChecklist")(function* (
