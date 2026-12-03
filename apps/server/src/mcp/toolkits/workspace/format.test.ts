@@ -285,6 +285,9 @@ describe("read block formatting extensions", () => {
       },
     ];
 
+    const deferrable = inputs.map((input) => ({ ...input, nextStartLine: input.endLine + 1 }));
+    expect(formatCappedReadBlocks(deferrable, 420)).toContain("re-read with start_line=10]");
+
     const notices = [
       "src/a.ts [fn alpha L10-L15] [omitted: batch output cap reached; re-read with start_line=10]",
       "src/b.ts [fn beta L20-L25] [omitted: batch output cap reached; re-read with start_line=20]",

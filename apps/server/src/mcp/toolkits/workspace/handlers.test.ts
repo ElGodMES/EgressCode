@@ -6324,7 +6324,35 @@ it.effect(
           ),
         );
 
-        // Single oversized line (>cap with multi-byte UTF-8 or JSON escapes) clips safely and advances cursor.
+        const lastLine = `+${'😀"\\'.repeat(5_000)}`;
+        yield* Effect.gen(function* () {
+          let cursor = "0";
+          let combined = "";
+          for (let i = 0; i < 6; i++) {
+            const page = expectText(yield* call("ec_diff", { cursor }));
+            expect(serializedBytes(page)).toBeLessThanOrEqual(16_384);
+            const [header, fragment] = page.split("\n");
+            combined += fragment;
+            const next = /next_cursor=(0:\d+)/.exec(header!)?.[1];
+            if (next === undefined) {
+              expect(header).not.toContain("line_truncated");
+              break;
+            }
+            expect(next).not.toBe(cursor);
+            cursor = next;
+          }
+          expect(combined).toBe(lastLine);
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              workspaceRoot,
+              vcsRun: diffOnlyVcs(`${lastLine}\n`),
+            }),
+          ),
+        );
+
+        // Single oversized lines clip safely at ACP caps.
         const hugeLine = `+${"😀".repeat(3_500)}`;
         const followLine = "+after_huge";
         const hugeEscapedLine = `+${'"\\'.repeat(4_000)}`;
@@ -6357,11 +6385,19 @@ it.effect(
             yield* Effect.gen(function* () {
               const page1 = expectText(yield* call("ec_diff", {}));
               expect(serializedBytes(page1)).toBeLessThanOrEqual(cap);
-              const [header1, clippedBody] = page1.split("\n");
+              const [header1, fragment] = page1.split("\n");
               expect(header1).toBe(
-                "diff L1-1/2 (working, truncated, line_truncated, next_cursor=1)",
+                `diff L1-1/2 (working, truncated, line_truncated, next_cursor=0:${fragment!.length})`,
               );
-              expect(clippedBody?.endsWith("…")).toBe(true);
+              expect(line1.startsWith(fragment!)).toBe(true);
+              const continued = expectText(
+                yield* call("ec_diff", { cursor: `0:${fragment!.length}` }),
+              );
+              expect(serializedBytes(continued)).toBeLessThanOrEqual(cap);
+              expect(continued.split("\n")[1]).toMatch(/^./u);
+              expect(line1.slice(fragment!.length).startsWith(continued.split("\n")[1]!)).toBe(
+                true,
+              );
 
               const page2 = expectText(yield* call("ec_diff", { cursor: "1" }));
               expect(page2).toBe(`diff L2-2/2 (working, offset=1)\n${line2}`);
@@ -8131,6 +8167,16 @@ it.live(
           yield* runGit(["commit", "--allow-empty", "-m", "move base"]);
           yield* runGit(["branch", "-f", "review-base", "HEAD"]);
           expect(yield* call("ec_diff", base)).toContain("data.txt");
+
+          yield* runGit(["rm", "--cached", "data.txt"]);
+          expect(yield* call("ec_diff", base)).toContain("data.txt");
+          yield* fs.writeFileString(
+            dataPath,
+            `base\n${addedRows.join("\n").replace("r1\n", "z1\n")}\n`,
+          );
+          expect(yield* call("ec_diff", base)).toContain("data.txt");
+          yield* runGit(["reset", "HEAD", "--", "data.txt"]);
+          yield* fs.writeFileString(dataPath, `base\n${addedRows.join("\n")}\n`);
         }).pipe(Effect.provide(liveLayer));
 
         for (const [callerId, providerSessionId] of [

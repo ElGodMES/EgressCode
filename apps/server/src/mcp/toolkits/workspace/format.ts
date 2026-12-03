@@ -118,6 +118,7 @@ export interface FormatDiffInput {
   readonly statOnly: boolean;
   readonly lines: ReadonlyArray<string>;
   readonly offset: number;
+  readonly column?: number | undefined;
   readonly totalLines: number;
   readonly processTruncated: boolean;
   readonly invalidUtf8: boolean;
@@ -244,9 +245,7 @@ const formatOmittedReadStub = (input: FormatReadBlockInput): string => {
     truncated: true,
     byteTruncated: true,
     ...(input.symbolHeader !== undefined ? { symbolTruncated: true } : {}),
-    nextStartLine:
-      input.nextStartLine ??
-      (input.totalLines > 0 && input.startLine <= input.totalLines ? input.startLine : undefined),
+    nextStartLine: input.startLine <= input.totalLines ? input.startLine : undefined,
     lines: [],
   });
 };
@@ -794,10 +793,7 @@ export const formatReplaceResult = (input: FormatReplaceInput): string => {
   ].join("\n");
 };
 
-const formatDiff = (
-  input: FormatDiffInput,
-  options?: { readonly lineClipped?: boolean | undefined },
-): string => {
+const formatDiff = (input: FormatDiffInput, fragmentCursor?: string): string => {
   if (input.notGitRepository === true) {
     return "0 diff lines (not a git repository)";
   }
@@ -817,18 +813,18 @@ const formatDiff = (
   const startLine = input.offset + 1;
   const endLine = input.offset + input.lines.length;
   const hasMoreLines = endLine < input.totalLines;
-  const truncated = hasMoreLines || input.processTruncated || options?.lineClipped === true;
-  const nextCursor = hasMoreLines ? String(endLine) : undefined;
+  const truncated = hasMoreLines || input.processTruncated || fragmentCursor !== undefined;
+  const nextCursor = fragmentCursor ?? (hasMoreLines ? String(endLine) : undefined);
   const flags = [...baseFlags];
   if (input.offset > 0) flags.push(`offset=${input.offset}`);
   if (truncated) flags.push("truncated");
   if (input.processTruncated) flags.push("output_truncated");
-  if (options?.lineClipped === true) flags.push("line_truncated");
+  if (fragmentCursor !== undefined) flags.push("line_truncated");
   if (input.invalidUtf8) flags.push("invalid_utf8");
   if (nextCursor !== undefined) flags.push(`next_cursor=${nextCursor}`);
   const header = `diff L${startLine}-${endLine}/${input.totalLines} (${flags.join(", ")})`;
   const rows = [header, ...input.lines];
-  if (input.processTruncated && !hasMoreLines) {
+  if (input.processTruncated && !hasMoreLines && fragmentCursor === undefined) {
     rows.push("[truncated]");
   }
   return rows.join("\n");
@@ -859,23 +855,25 @@ export const formatCappedDiffResult = (input: FormatDiffInput, maxBytes?: number
     return candidateForCount(low);
   }
 
-  const template = formatDiff({ ...input, lines: ["…"] }, { lineClipped: true });
-  if (serializedStringBytes(template) > maxBytes) {
-    return sliceSerializedUtf8Prefix(template, maxBytes);
-  }
-  let low = 0;
-  let high = Math.min(utf8ByteLength(input.lines[0]!), maxBytes);
-  let best = template;
+  const firstLine = input.lines[0]!;
+  const column = input.column ?? 0;
+  let low = 1;
+  let high = Math.min(utf8ByteLength(firstLine), maxBytes);
+  let best: string | undefined;
   while (low <= high) {
     const mid = (low + high) >>> 1;
-    const clipped = sliceUtf8Prefix(input.lines[0]!, mid);
-    const candidate = formatDiff({ ...input, lines: [`${clipped}…`] }, { lineClipped: true });
+    const fragment = sliceUtf8Prefix(firstLine, mid);
+    const cursor =
+      fragment.length === firstLine.length
+        ? String(input.offset + 1)
+        : `${input.offset}:${column + fragment.length}`;
+    const candidate = formatDiff({ ...input, lines: [fragment] }, cursor);
     if (serializedStringBytes(candidate) <= maxBytes) {
-      best = candidate;
+      if (fragment.length > 0) best = candidate;
       low = mid + 1;
     } else {
       high = mid - 1;
     }
   }
-  return best;
+  return best ?? sliceSerializedUtf8Prefix(uncapped, maxBytes);
 };

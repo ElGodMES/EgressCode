@@ -1,10 +1,9 @@
-// @effect-diagnostics nodeBuiltinImport:off - SHA-256 of bounded Git and file content
-import * as NodeCrypto from "node:crypto";
-
 import { OrchestratorMcpFailure } from "@egresscode/contracts";
 import { isAbsolutePath } from "@egresscode/shared/path";
 import { normalizeUtf8ProcessOutput } from "@egresscode/shared/shell";
+import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
+import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
@@ -33,8 +32,17 @@ const ioFailure = (message: string) =>
 
 export const diffCacheKey = (value: ReadonlyArray<unknown>): string => JSON.stringify(value);
 
-export const diffFingerprint = (value: ReadonlyArray<unknown>): string =>
-  NodeCrypto.createHash("sha256").update(diffCacheKey(value)).digest("hex");
+const digestDiffBytes = Effect.fn("WorkspaceDiff.digestDiffBytes")(
+  function* (bytes: Uint8Array) {
+    const digest = yield* Digest.Digest;
+    return Hex.encode(yield* digest.digest(Digest.sha256, bytes));
+  },
+  Effect.provide(Digest.layerWebCrypto),
+  Effect.orElseSucceed(() => undefined),
+);
+
+export const diffFingerprint = (value: ReadonlyArray<unknown>) =>
+  digestDiffBytes(new TextEncoder().encode(diffCacheKey(value)));
 
 export interface DiffReadCache {
   readonly runState: WorkspaceRunStateShape;
@@ -85,22 +93,40 @@ export interface RunWorkspaceDiffInput {
   readonly inlineCapBytes?: number | undefined;
 }
 
-const parseDiffCursor = Effect.fn("WorkspaceDiff.parseDiffCursor")(function* (
+export const parseDiffCursor = Effect.fn("WorkspaceDiff.parseDiffCursor")(function* (
   cursor: string | undefined,
 ) {
-  if (cursor === undefined) return 0;
-  if (!/^(?:0|[1-9]\d*)$/.test(cursor)) {
+  if (cursor === undefined) return { offset: 0, column: 0 };
+  const parts = /^(0|[1-9]\d*)(?::([1-9]\d*))?$/.exec(cursor);
+  if (parts === null) {
     return yield* invalidRequest(
-      `Invalid pagination cursor '${cursor}'. Expected a non-negative integer next_cursor.`,
+      `Invalid pagination cursor '${cursor}'. Use the returned next_cursor.`,
     );
   }
-  const parsed = Number(cursor);
-  if (!Number.isSafeInteger(parsed)) {
+  const offset = Number(parts[1]);
+  const column = Number(parts[2] ?? 0);
+  if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(column)) {
     return yield* invalidRequest(
       `Invalid pagination cursor '${cursor}'. Cursor exceeds safe integer bounds.`,
     );
   }
-  return parsed;
+  return { offset, column };
+});
+
+export const sliceDiffPageLines = Effect.fn("WorkspaceDiff.sliceDiffPageLines")(function* (
+  lines: ReadonlyArray<string>,
+  offset: number,
+  column: number,
+  maxLines: number,
+) {
+  const page = lines.slice(offset, offset + maxLines);
+  if (column === 0) return page;
+  const line = page[0];
+  if (line === undefined || column >= line.length || (line.codePointAt(column - 1) ?? 0) > 0xffff) {
+    return yield* invalidRequest(`Invalid diff line continuation '${offset}:${column}'.`);
+  }
+  page[0] = line.slice(column);
+  return page;
 });
 
 const validateBaseRef = Effect.fn("WorkspaceDiff.validateBaseRef")(function* (
@@ -398,16 +424,16 @@ const collectUntrackedDiff = Effect.fn("WorkspaceDiff.collectUntrackedDiff")(fun
   const untrackedPaths = parseUntrackedPaths(lsResult.stdout, lsResult.stdoutTruncated);
   const digests: Array<readonly [string, string]> = [];
   let fingerprintComplete = true;
-  const addFingerprint = (
+  const addFingerprint = Effect.fn("WorkspaceDiff.addUntrackedFingerprint")(function* (
     relPath: string,
     read: { bytes: Uint8Array; truncated: boolean } | undefined,
-  ) => {
-    if (read === undefined || read.truncated) {
-      fingerprintComplete = false;
-    } else {
-      digests.push([relPath, NodeCrypto.createHash("sha256").update(read.bytes).digest("hex")]);
-    }
-  };
+  ) {
+    if (!fingerprintComplete) return;
+    const digest =
+      read === undefined || read.truncated ? undefined : yield* digestDiffBytes(read.bytes);
+    if (digest === undefined) fingerprintComplete = false;
+    else digests.push([relPath, digest]);
+  });
   let processTruncated = lsResult.stdoutTruncated;
   let invalidUtf8 = lsResult.stdoutInvalidUtf8 === true;
   if (untrackedPaths.length === 0) {
@@ -478,6 +504,8 @@ const collectUntrackedDiff = Effect.fn("WorkspaceDiff.collectUntrackedDiff")(fun
   for (const relPath of untrackedPaths) {
     if (input.baseRef !== undefined) {
       if (baseRefTrackedPaths?.has(relPath)) {
+        // The tracked deletion does not represent the bytes of the untracked file.
+        fingerprintComplete = false;
         continue;
       }
       if (baseRefTrackedPaths === undefined || baseRefNameOnlyTruncated) {
@@ -514,7 +542,7 @@ const collectUntrackedDiff = Effect.fn("WorkspaceDiff.collectUntrackedDiff")(fun
     if (input.statOnly) {
       const readLimit = MAX_UNTRACKED_DIFF_BYTES;
       const read = yield* readBoundedFileBytes(fileSystem, absPath, readLimit);
-      addFingerprint(relPath, read);
+      yield* addFingerprint(relPath, read);
       if (read === undefined) continue;
       fileCount += 1;
       const sniff = read.bytes.subarray(0, Math.min(read.bytes.byteLength, BINARY_SNIFF_BYTES));
@@ -546,7 +574,7 @@ const collectUntrackedDiff = Effect.fn("WorkspaceDiff.collectUntrackedDiff")(fun
       break;
     }
     const read = yield* readBoundedFileBytes(fileSystem, absPath, remainingBytes);
-    addFingerprint(relPath, read);
+    yield* addFingerprint(relPath, read);
     if (read === undefined) continue;
     fileCount += 1;
 
@@ -589,7 +617,9 @@ const collectUntrackedDiff = Effect.fn("WorkspaceDiff.collectUntrackedDiff")(fun
     statRows,
     fileCount,
     insertions,
-    fingerprint: fingerprintComplete ? diffFingerprint([lsResult.stdout, digests]) : undefined,
+    fingerprint: fingerprintComplete
+      ? yield* diffFingerprint([lsResult.stdout, digests])
+      : undefined,
     processTruncated,
     invalidUtf8,
   };
@@ -615,7 +645,7 @@ export const runWorkspaceDiff = Effect.fn("WorkspaceDiff.runWorkspaceDiff")(func
   if (staged && baseRef !== undefined) {
     return yield* invalidRequest("Cannot combine 'staged' with 'baseRef'.");
   }
-  const offset = yield* parseDiffCursor(input.cursor);
+  const { offset, column } = yield* parseDiffCursor(input.cursor);
   const maxLines = yield* validateDiffMaxLines(input.maxLines);
   const paths = yield* validateDiffPaths(input.rootAbsolute, input.paths);
   const statOnly = input.statOnly === true;
@@ -764,13 +794,14 @@ export const runWorkspaceDiff = Effect.fn("WorkspaceDiff.runWorkspaceDiff")(func
         : trackedLines;
   }
 
-  const pageLines = allLines.slice(offset, offset + maxLines);
+  const pageLines = yield* sliceDiffPageLines(allLines, offset, column, maxLines);
   const page = formatCappedDiffResult(
     {
       scope,
       statOnly,
       lines: pageLines,
       offset,
+      column,
       totalLines: allLines.length,
       processTruncated,
       invalidUtf8,
@@ -804,11 +835,20 @@ export const runWorkspaceDiff = Effect.fn("WorkspaceDiff.runWorkspaceDiff")(func
   )
     return page;
 
-  const fingerprint = diffFingerprint([full.stdout, result.stdout, untrackedFingerprint]);
+  const fingerprint = yield* diffFingerprint([full.stdout, result.stdout, untrackedFingerprint]);
   return deliverDiffPage(
     input.cache,
     input.rootAbsolute,
-    diffCacheKey([paths, scope, resolvedBase, statOnly, offset, maxLines, input.inlineCapBytes]),
+    diffCacheKey([
+      paths,
+      scope,
+      resolvedBase,
+      statOnly,
+      offset,
+      column,
+      maxLines,
+      input.inlineCapBytes,
+    ]),
     fingerprint,
     page,
     allLines.length,

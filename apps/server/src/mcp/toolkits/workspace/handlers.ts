@@ -100,7 +100,9 @@ import {
   deliverDiffPage,
   diffCacheKey,
   diffFingerprint,
+  parseDiffCursor,
   runWorkspaceDiff,
+  sliceDiffPageLines,
   type DiffReadCache,
 } from "./diff.ts";
 import {
@@ -3309,20 +3311,7 @@ const runSavedReceiptDiff = Effect.fn("WorkspaceHandlers.runSavedReceiptDiff")(f
       "Cannot combine 'receiptId' with 'baseRef', 'baseSha', 'staged', or 'root'.",
     );
   }
-  const cursor = input.cursor ?? "0";
-  const cursorParts = /^(0|[1-9]\d*)(?::([1-9]\d*))?$/.exec(cursor);
-  if (cursorParts === null) {
-    return yield* invalidRequest(
-      `Invalid pagination cursor '${cursor}'. Use the returned next_cursor.`,
-    );
-  }
-  const offset = Number(cursorParts[1]);
-  const column = Number(cursorParts[2] ?? 0);
-  if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(column)) {
-    return yield* invalidRequest(
-      `Invalid pagination cursor '${cursor}'. Cursor exceeds safe integer bounds.`,
-    );
-  }
+  const { offset, column } = yield* parseDiffCursor(input.cursor);
 
   const invocation = yield* McpInvocationContext.McpInvocationContext;
   const callerId = invocation.thread?.threadId;
@@ -3432,23 +3421,13 @@ const runSavedReceiptDiff = Effect.fn("WorkspaceHandlers.runSavedReceiptDiff")(f
     }
   }
   const maxLines = input.maxLines ?? DEFAULT_DIFF_MAX_LINES;
-  const pageLines = lines.slice(offset, offset + maxLines);
-  if (column > 0) {
-    const line = pageLines[0];
-    if (
-      line === undefined ||
-      column >= line.length ||
-      (line.codePointAt(column - 1) ?? 0) > 0xffff
-    ) {
-      return yield* invalidRequest(`Invalid saved receipt line continuation '${cursor}'.`);
-    }
-    pageLines[0] = line.slice(column);
-  }
+  const pageLines = yield* sliceDiffPageLines(lines, offset, column, maxLines);
   const page = {
     scope: `receipt=${receiptId}`,
     statOnly,
     lines: pageLines,
     offset,
+    column,
     totalLines: lines.length,
     processTruncated: incomplete,
     invalidUtf8: false,
@@ -3463,28 +3442,16 @@ const runSavedReceiptDiff = Effect.fn("WorkspaceHandlers.runSavedReceiptDiff")(f
     maxLines,
     maxPageBytes,
   ]);
-  const fingerprint = incomplete ? undefined : diffFingerprint([patch, exactFiles, receipt.files]);
-  const deliver = (text: string) =>
-    deliverDiffPage(cache, receipt.root, scopeKey, fingerprint, text, lines.length);
-  const rendered = formatCappedDiffResult(page, maxPageBytes);
-  if (!rendered.split("\n", 1)[0]!.includes(", line_truncated")) {
-    return deliver(rendered);
-  }
-
-  // Allow space to replace a line cursor with a line-and-column cursor.
-  const [header, clipped] = formatCappedDiffResult(page, maxPageBytes - 40).split("\n", 2);
-  if (
-    header === undefined ||
-    clipped === undefined ||
-    !clipped.endsWith("…") ||
-    clipped.length < 2
-  ) {
-    return deliver(rendered);
-  }
-  const fragment = clipped.slice(0, -1);
-  const next = `${offset}:${column + fragment.length}`;
-  return deliver(
-    `${header.replace(/(?:, next_cursor=\d+)?\)$/, `, next_cursor=${next})`)}\n${fragment}`,
+  const fingerprint = incomplete
+    ? undefined
+    : yield* diffFingerprint([patch, exactFiles, receipt.files]);
+  return deliverDiffPage(
+    cache,
+    receipt.root,
+    scopeKey,
+    fingerprint,
+    formatCappedDiffResult(page, maxPageBytes),
+    lines.length,
   );
 });
 
