@@ -138,6 +138,9 @@ overrides:
   "node-forge@^1": 1.4.4
   "terser@^5": 5.51.3
   "ws@^7": 7.5.14
+  # GHSA-ph3c-p786-j4rp affects tar 7 before 7.5.24.
+  "app-builder-lib>tar@^7": 7.5.24
+  "node-gyp>tar@^7": 7.5.24
   # Keep jsdom's optional peer consistent so Vite+ has one test-runner instance.
   "@exodus/bytes>@noble/hashes": "1.8.0"
   # Earlier React Navigation declarations create a circular type alias in TypeScript 7.
