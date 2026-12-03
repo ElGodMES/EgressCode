@@ -27,19 +27,20 @@ function makeSecretResolver(values: Readonly<Record<string, string>>) {
   });
 }
 
-const withHarness = Effect.fn("marketplaceMcp.test.withHarness")(function* <A, E>(
+const withHarness = Effect.fn("marketplaceMcp.test.withHarness")(function* <A, E, R>(
   input: {
     readonly settings?: Partial<ServerSettings>;
     readonly platform?: NodeJS.Platform;
     readonly extraEnv?: NodeJS.ProcessEnv;
     readonly binFiles?: ReadonlyArray<string>;
     readonly secretValues?: Readonly<Record<string, string>>;
+    readonly failConfigCreation?: boolean;
   },
   body: (ctx: {
     readonly env: NodeJS.ProcessEnv;
     readonly marketplace: MarketplaceMcp.MarketplaceMcp["Service"];
     readonly discovery: ServerMarketplaceMcp.McpServersDiscovery["Service"];
-  }) => Effect.Effect<A, E>,
+  }) => Effect.Effect<A, E, R>,
 ) {
   const platform = input.platform ?? "linux";
   const fileSystem = yield* FileSystem.FileSystem;
@@ -56,7 +57,19 @@ const withHarness = Effect.fn("marketplaceMcp.test.withHarness")(function* <A, E
   };
   const baseLayer = Layer.mergeAll(
     ServerSettingsModule.layerTest(input.settings),
-    Layer.succeed(FileSystem.FileSystem, fileSystem),
+    Layer.succeed(
+      FileSystem.FileSystem,
+      input.failConfigCreation === true
+        ? {
+            ...fileSystem,
+            makeTempFileScoped: (options) =>
+              fileSystem.makeTempFileScoped({
+                ...options,
+                directory: path.join(binDir, "missing"),
+              }),
+          }
+        : fileSystem,
+    ),
     Layer.succeed(Path.Path, path),
     makeSecretResolver(input.secretValues ?? {}),
   );
@@ -228,6 +241,25 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
     },
   );
 
+  it.effect("omits Postgres when its read-only config cannot be created", () =>
+    withHarness(
+      {
+        binFiles: ["npx"],
+        failConfigCreation: true,
+        extraEnv: { DATABASE_URL: "postgres://localhost/app" },
+        settings: { enabledMcpMarketplaceIds: ["postgres", "deepwiki"] },
+      },
+      ({ env, marketplace }) =>
+        Effect.gen(function* () {
+          const servers = yield* marketplace.servers({ cwd: "/repo", env });
+          assert.deepEqual(
+            servers.map((server) => server.id),
+            ["deepwiki"],
+          );
+        }),
+    ),
+  );
+
   it.effect("resolves Postgres credentials in precedence order and passes DSN via env only", () =>
     Effect.gen(function* () {
       // 1. Settings URL outranks DATABASE_URL env var.
@@ -248,13 +280,24 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
             const servers = yield* marketplace.servers({ cwd: "/repo", env });
             assert.equal(servers.length, 1);
             assert.equal(servers[0]?.id, "postgres");
-            assert.deepEqual(servers[0]?.args, [
+            const args = servers[0]?.args;
+            const configPath = args?.[5];
+            assert.deepEqual(args?.slice(0, 5), [
               "-y",
-              "@bytebase/dbhub",
+              "@bytebase/dbhub@2.1.0",
               "--transport",
               "stdio",
-              "--readonly",
+              "--config",
             ]);
+            assert.isDefined(configPath);
+            const path = yield* Path.Path;
+            const fs = yield* FileSystem.FileSystem;
+            assert.isTrue(path.isAbsolute(configPath));
+            const config = yield* fs.readFileString(configPath);
+            assert.include(config, 'dsn = "${DSN}"');
+            assert.include(config, "readonly = true");
+            assert.include(config, 'name = "search_objects"');
+            assert.notInclude(config, "postgres://");
             assert.equal(servers[0]?.env?.DSN, "postgres://settings:pw@localhost/settingsdb");
             assert.equal(
               servers[0]?.env?.DATABASE_URL,

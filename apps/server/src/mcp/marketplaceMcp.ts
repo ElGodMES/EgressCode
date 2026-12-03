@@ -22,6 +22,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Scope from "effect/Scope";
 
 import * as ServerSettingsModule from "../serverSettings.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
@@ -31,6 +32,22 @@ export const NPX_INSTALL_HINT =
   "Install Node.js (which includes npx) and ensure npx is on the server PATH.";
 
 const UNRESOLVED_SECRET_DETAIL = "Saved secret reference could not be resolved.";
+
+const POSTGRES_DBHUB_CONFIG = [
+  "[[sources]]",
+  'id = "default"',
+  'dsn = "${DSN}"',
+  "",
+  "[[tools]]",
+  'name = "execute_sql"',
+  'source = "default"',
+  "readonly = true",
+  "",
+  "[[tools]]",
+  'name = "search_objects"',
+  'source = "default"',
+  "",
+].join("\n");
 
 interface ResolvedCredential {
   readonly value: string | undefined;
@@ -181,6 +198,24 @@ const makeMarketplaceMcp = Effect.gen(function* () {
       Effect.provideService(Path.Path, path),
     );
 
+  const scope = yield* Scope.Scope;
+  // Provider sessions can outlive the call that resolves their launch arguments.
+  const postgresConfigPath = yield* Effect.cached(
+    Effect.gen(function* () {
+      const configPath = yield* fileSystem.makeTempFileScoped({ prefix: "ec-dbhub-" });
+      const absolutePath = path.resolve(configPath);
+      yield* fileSystem.writeFileString(absolutePath, POSTGRES_DBHUB_CONFIG);
+      return absolutePath;
+    }).pipe(
+      Scope.provide(scope),
+      Effect.catch(() =>
+        Effect.logWarning("Postgres MCP disabled: could not create read-only DBHub config.").pipe(
+          Effect.as(undefined),
+        ),
+      ),
+    ),
+  );
+
   return MarketplaceMcp.MarketplaceMcp.of({
     servers: Effect.fn("MarketplaceMcp.MarketplaceMcp.servers")(function* (input) {
       const settings = yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => null));
@@ -236,6 +271,8 @@ const makeMarketplaceMcp = Effect.gen(function* () {
         platform,
         npxAvailable,
         credentials,
+        postgresConfigPath:
+          npxAvailable && postgres?.value !== undefined ? yield* postgresConfigPath : undefined,
         ...mergedScope,
       });
     }),

@@ -10,7 +10,9 @@ the device in front of you when you use a remote environment.
 ## Available servers
 
 - **Postgres** gives read-only query access through `@bytebase/dbhub`. Set a connection string in
-  its settings page or provide `DATABASE_URL` on the server machine.
+  its settings page or provide `DATABASE_URL` on the server machine. Use a Postgres role with
+  only the read permissions you want agents to have. Egress Code configures DBHub in read-only
+  mode and passes the connection string through the child process environment.
 - **Playwright** provides browser automation through `@playwright/mcp`.
 - **DeepWiki** connects to `https://mcp.deepwiki.com/mcp` for questions and documentation about
   public repositories indexed by DeepWiki.
