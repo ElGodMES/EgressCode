@@ -141,6 +141,10 @@ overrides:
   # GHSA-ph3c-p786-j4rp affects tar 7 before 7.5.24.
   "app-builder-lib>tar@^7": 7.5.24
   "node-gyp>tar@^7": 7.5.24
+  # Use the existing patched XML parser and KaTeX across the affected consumers.
+  "dbus-next@0.10.2>xml2js": 0.6.0
+  "micromark-extension-llm-math@3.1.0>katex": 0.18.10
+  "react-native-enriched-markdown>katex": 0.18.10
   # Keep jsdom's optional peer consistent so Vite+ has one test-runner instance.
   "@exodus/bytes>@noble/hashes": "1.8.0"
   # Earlier React Navigation declarations create a circular type alias in TypeScript 7.
