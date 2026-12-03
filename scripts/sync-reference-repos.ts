@@ -9,6 +9,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { Command, Flag } from "effect/cli";
@@ -340,6 +341,7 @@ export const applyReferenceRepoSync = Effect.fn("applyReferenceRepoSync")(functi
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const platform = yield* HostProcess.Platform;
   const { repo, ref } = plan;
   const target = path.join(rootDir, repo.prefix);
   const parent = path.dirname(target);
@@ -390,8 +392,20 @@ export const applyReferenceRepoSync = Effect.fn("applyReferenceRepoSync")(functi
         yield* checkLockDirectory;
         yield* checkDirectory(checkout);
         yield* fs.remove(path.join(checkout, ".git"), { recursive: true });
-        yield* checkLockDirectory;
-        yield* publishSnapshot(checkout, target, backup);
+        // Windows can briefly deny a rename after checkout. Roll back before each retry
+        // so the previous snapshot remains available during the delay.
+        yield* checkLockDirectory.pipe(
+          Effect.andThen(publishSnapshot(checkout, target, backup)),
+          Effect.retry({
+            while: (error) =>
+              platform === "win32" &&
+              error._tag === "PlatformError" &&
+              error.reason.method === "rename" &&
+              (error.reason._tag === "PermissionDenied" || error.reason._tag === "Busy"),
+            schedule: Schedule.exponential("50 millis"),
+            times: 6,
+          }),
+        );
       }),
     (_, exit) =>
       Effect.gen(function* () {

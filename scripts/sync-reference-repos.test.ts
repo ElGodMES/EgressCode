@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { referenceRepos } from "./lib/reference-repos.ts";
@@ -204,6 +205,44 @@ it.live("excludes a competing refresh until the first one finishes", () =>
     assert.equal(yield* fs.readFileString(path.join(target, "content")), "pinned contents");
     assert.deepEqual(yield* fs.readDirectory(path.dirname(target)), [path.basename(target)]);
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.each([false, true])(
+  "publishes after Windows briefly denies the directory rename (existing snapshot: %s)",
+  (existingSnapshot) =>
+    Effect.gen(function* () {
+      const { fs, path, target, hydrate } = yield* makeFixture();
+      const stale = path.join(target, "stale");
+      if (existingSnapshot) {
+        yield* fs.makeDirectory(target, { recursive: true });
+        yield* fs.writeFileString(stale, "previous cache");
+      }
+
+      let denyNextInstall = true;
+      yield* hydrate().pipe(
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          rename: (from, to) =>
+            Effect.suspend(() => {
+              if (to !== target || !denyNextInstall) return fs.rename(from, to);
+              denyNextInstall = false;
+              return Effect.fail(
+                PlatformError.systemError({
+                  _tag: "PermissionDenied",
+                  module: "FileSystem",
+                  method: "rename",
+                  pathOrDescriptor: from,
+                }),
+              );
+            }),
+        }),
+      );
+
+      assert.equal(yield* fs.readFileString(path.join(target, "content")), "pinned contents");
+      assert.isFalse(yield* fs.exists(stale));
+      assert.deepEqual(yield* fs.readDirectory(path.dirname(target)), [path.basename(target)]);
+    }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.live.each([false, true])(
