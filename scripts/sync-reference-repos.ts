@@ -223,6 +223,7 @@ export const planReferenceRepoSync = Effect.fn("planReferenceRepoSync")(function
     cloneArgs: [
       "clone",
       "--quiet",
+      "--no-checkout",
       "--depth=1",
       "--no-tags",
       "--single-branch",
@@ -385,6 +386,7 @@ export const applyReferenceRepoSync = Effect.fn("applyReferenceRepoSync")(functi
             stderr: `Expected ${repo.commit}, found HEAD ${head} and tag ${tag}.`,
           });
         }
+        yield* runGit(plan, checkout, ["checkout", "--detach", repo.commit]);
         yield* checkLockDirectory;
         yield* checkDirectory(checkout);
         yield* fs.remove(path.join(checkout, ".git"), { recursive: true });

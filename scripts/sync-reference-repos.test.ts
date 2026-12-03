@@ -115,6 +115,38 @@ it.live("hydrates the exact tagged commit repeatedly without changing the worksp
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.live("checks out files only after verifying the pinned HEAD and tag", () =>
+  Effect.gen(function* () {
+    const { fs, hydrate, plan } = yield* makeFixture();
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const operations: Array<Array<string>> = [];
+    const observeGit = Effect.provideService(
+      ChildProcessSpawner.ChildProcessSpawner,
+      ChildProcessSpawner.make((command) =>
+        Effect.gen(function* () {
+          if (ChildProcess.isStandardCommand(command)) {
+            const { args, options } = command;
+            const index = args.findIndex((arg) => arg === "rev-parse" || arg === "checkout");
+            if (index !== -1) operations.push(args.slice(index).map(String));
+            if (args.includes("rev-parse") && options.cwd) {
+              assert.deepEqual(yield* fs.readDirectory(options.cwd), [".git"]);
+            }
+          }
+          return yield* spawner.spawn(command);
+        }),
+      ),
+    );
+    const verify = ["rev-parse", "HEAD", `refs/tags/${plan.ref}^{commit}`];
+    const wrongPin = { ...plan, repo: { ...plan.repo, commit: "0".repeat(40) } };
+    yield* hydrate(wrongPin).pipe(observeGit, Effect.flip);
+    assert.deepEqual(operations, [verify]);
+
+    operations.length = 0;
+    yield* hydrate().pipe(observeGit);
+    assert.deepEqual(operations, [verify, ["checkout", "--detach", plan.repo.commit]]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.live(
   "rejects a directory link at the cache root or snapshot without modifying its destination",
   () =>
@@ -265,6 +297,7 @@ it.layer(NodeServices.layer)("sync-reference-repos", (it) => {
       assert.deepStrictEqual(plan.cloneArgs, [
         "clone",
         "--quiet",
+        "--no-checkout",
         "--depth=1",
         "--no-tags",
         "--single-branch",
