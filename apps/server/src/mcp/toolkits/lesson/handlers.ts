@@ -1,4 +1,9 @@
 import * as ServerConfig from "../../../config.ts";
+import {
+  LESSON_CREATION_ID,
+  LessonCreationReceiptSink,
+  issueLessonCreationReceipt,
+} from "../../lessonCreationReceipt.ts";
 
 import {
   OrchestratorMcpFailure,
@@ -12,6 +17,7 @@ import {
 } from "@egresscode/contracts";
 import { hasAgentTeamLeadPreamble } from "@egresscode/shared/agentTeamSend";
 import { isAbsolutePath } from "@egresscode/shared/path";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -981,6 +987,13 @@ const handlers = {
         const simMetadata = simFields === undefined ? undefined : simMetadataFromFields(simFields);
 
         const verifiedOverlay = yield* requireWritableLessonOverlay(overlay);
+        const receiptSink = yield* LessonCreationReceiptSink;
+        const creationId =
+          thread === undefined || receiptSink === undefined
+            ? undefined
+            : yield* Effect.flatMap(SecureRandom.SecureRandom, (random) => random.uuidV4()).pipe(
+                Effect.provide(SecureRandom.layerWebCrypto),
+              );
         let checklistLink: ResolvedChecklistLink | undefined;
         const mutation = yield* mutateProjectLessonOverlay({
           selectedRoot: selected,
@@ -1034,8 +1047,11 @@ const handlers = {
                   ? lessonSeverity
                   : existing.entry.severity;
               // A duplicate adds evidence, not a new author.
-              const { model: _model, providerInstanceId: _providerInstanceId, ...evidence } =
-                simMetadata ?? {};
+              const {
+                model: _model,
+                providerInstanceId: _providerInstanceId,
+                ...evidence
+              } = simMetadata ?? {};
               const mergedExtraMetadata =
                 Object.keys(evidence).length === 0
                   ? existing.extraMetadata
@@ -1072,10 +1088,14 @@ const handlers = {
 
             // Thread credentials identify the provider, but are shared across model turns.
             const sourceProvider = thread?.providerInstanceId;
-            const creationMetadata =
+            const providerMetadata =
               input.providerInstanceId !== undefined || sourceProvider === undefined
                 ? simMetadata
                 : { ...simMetadata, providerInstanceId: sourceProvider };
+            const creationMetadata =
+              creationId === undefined
+                ? providerMetadata
+                : { ...providerMetadata, [LESSON_CREATION_ID]: creationId };
             const id = allocateLessonId(lessonText, snapshot.merged);
             const lesson: LessonEntry = {
               id,
@@ -1134,6 +1154,58 @@ const handlers = {
           checklistLink !== undefined
             ? yield* linkLessonToChecklistItem(checklistLink, mutation.result.lesson.id)
             : undefined;
+        if (
+          thread !== undefined &&
+          receiptSink !== undefined &&
+          creationId !== undefined &&
+          !mutation.result.deduplicated
+        ) {
+          const lessonId = mutation.result.lesson.id;
+          const persist = (model: string, kind: "model" | "requestedModel") =>
+            mutateProjectLessonOverlay({
+              selectedRoot: selected,
+              seedWorkspaceRoot: root,
+              stateDir,
+              authorizedProjectId: projectId,
+              mutate: ({ snapshot }) =>
+                Effect.sync(() => {
+                  const lesson = snapshot.stored.lessons.find(
+                    ({ entry, extraMetadata }) =>
+                      entry.id === lessonId && extraMetadata?.[LESSON_CREATION_ID] === creationId,
+                  );
+                  if (lesson === undefined) return { content: null, result: false };
+                  const { [LESSON_CREATION_ID]: _creationId, ...metadata } =
+                    lesson.extraMetadata ?? {};
+                  return {
+                    content: applyLessonUpdate(snapshot.stored, lesson, lesson.entry, {
+                      extraMetadata:
+                        kind === "model"
+                          ? { ...metadata, model, providerInstanceId: thread.providerInstanceId }
+                          : { ...metadata, requestedModel: model },
+                    }),
+                    result: true,
+                  };
+                }),
+            }).pipe(
+              Effect.tap(({ result }) =>
+                Effect.sync(() => {
+                  if (result) runState.invalidateLessonReads(root);
+                }),
+              ),
+              Effect.catch((error) =>
+                Effect.logWarning("Could not record Memory model provenance", {
+                  error: error._tag,
+                }),
+              ),
+              Effect.asVoid,
+            );
+          const services = yield* Effect.context<Effect.Services<ReturnType<typeof persist>>>();
+          receiptSink(
+            issueLessonCreationReceipt(thread, (model, kind) =>
+              Effect.provideContext(persist(model, kind), services),
+            ),
+          );
+        }
         return {
           root,
           lesson: lessonSchemaEntry(mutation.result.lesson),

@@ -227,6 +227,7 @@ import {
 } from "@egresscode/provider-core/server/mcpToolPresentation";
 import * as McpProviderSession from "@egresscode/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
+import { ClaudeLessonTurn, stripLessonCreationReceipt } from "../../mcp/lessonCreationReceipt.ts";
 import {
   marketplaceMcpReadInput,
   readMarketplaceStdioServers,
@@ -1184,8 +1185,9 @@ function claudeMcpToolForApps(
 function claudeMcpCallToolResult(
   value: unknown,
 ): ProviderAdapter.ProviderAdapterV2McpCallToolResult {
-  const record = Predicate.isObject(value) && !Array.isArray(value) ? value : undefined;
-  const content = record === undefined ? value : record.content;
+  const safeValue = stripLessonCreationReceipt(value);
+  const record = Predicate.isObject(safeValue) && !Array.isArray(safeValue) ? safeValue : undefined;
+  const content = record === undefined ? safeValue : record.content;
   return {
     content:
       typeof content === "string"
@@ -1382,7 +1384,7 @@ export function loggedClaudeQueryOptions(
   };
 }
 
-function makeClaudeAgentSdkProtocolLogger(input: {
+export function makeClaudeAgentSdkProtocolLogger(input: {
   readonly nativeEventLogger: ProviderEventLoggers.EventNdjsonLogger | undefined;
   readonly threadId: ThreadId;
   readonly providerSessionId: OrchestrationV2ProviderSession["id"];
@@ -1394,6 +1396,17 @@ function makeClaudeAgentSdkProtocolLogger(input: {
 
   return (event) => {
     if (!shouldPersistProviderEvent("native", event)) return Effect.void;
+    const payload = event.payload;
+    const diagnosticEvent =
+      event.direction === "incoming" && "tool_use_result" in payload
+        ? {
+            ...event,
+            payload: {
+              ...payload,
+              tool_use_result: stripLessonCreationReceipt(payload.tool_use_result),
+            },
+          }
+        : event;
     return nativeEventLogger
       .write(
         {
@@ -1401,7 +1414,7 @@ function makeClaudeAgentSdkProtocolLogger(input: {
           protocol: CLAUDE_AGENT_SDK_QUERY_PROTOCOL,
           kind: "protocol",
           providerSessionId: input.providerSessionId,
-          event: boundProviderEventForLogging(event),
+          event: boundProviderEventForLogging(diagnosticEvent),
         },
         input.threadId,
       )
@@ -4501,7 +4514,7 @@ function claudeToolResultEntriesFromMessage(message: SDKMessage): ReadonlyArray<
         structuredOutput === undefined
           ? claudeNativeToolOutputFromToolResult(toolResult)
           : claudeNativeToolOutputFromStructuredResult({
-              structuredOutput,
+              structuredOutput: stripLessonCreationReceipt(structuredOutput),
               fallbackValue: outputFromClaudeToolResult(toolResult),
             }),
     })),
@@ -5204,6 +5217,7 @@ function formatClaudeUsageLimitWait(waitMs: number): string {
 }
 
 interface ActiveClaudeTurnContext {
+  readonly lessonTurn?: ClaudeLessonTurn;
   retryBudgetFailure?: OrchestrationV2ProviderFailure;
   // Set when the prompt starts or a request goes out; cleared by the turn's next frame.
   unansweredRequestSince?: DateTime.Utc | undefined;
@@ -5360,6 +5374,7 @@ interface ActiveClaudeSubagent {
 }
 
 interface ClaudeLiveQueryContext {
+  readonly lessonCredentialId?: string;
   readonly queryPolicy: ClaudeRuntimeQueryPolicy;
   readonly nativeThreadId: string;
   readonly settingsCwd: string | null;
@@ -11823,6 +11838,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
 
           const toolPresentations = claudeToolPresentationsFromAssistantMessage(message);
           for (const toolUse of claudeToolUseBlocksFromAssistantMessage(message)) {
+            if (message.type === "assistant") {
+              context.lessonTurn?.started(
+                message.session_id,
+                message.parent_tool_use_id,
+                toolUse.id,
+                toolUse.name,
+                message.message.model,
+                input.replayed === true,
+              );
+            }
             const nativeToolInput = claudeNativeToolInputFromUnknown(toolUse.input);
             if (toolUse.name === "Agent") {
               rememberClaudeSubagentLaunch(
@@ -11867,7 +11892,25 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             }
           }
 
-          for (const { toolResult, output } of claudeToolResultEntriesFromMessage(message)) {
+          const toolResults = claudeToolResultEntriesFromMessage(message);
+          for (const { toolResult, output } of toolResults) {
+            if (
+              context.lessonTurn !== undefined &&
+              message.type === "user" &&
+              toolResults.length === 1 &&
+              !isClaudeToolResultError(toolResult) &&
+              claudeToolNonExecutionKind(message, toolResult.tool_use_id) === undefined &&
+              findToolCall(context, toolResult.tool_use_id)?.toolName ===
+                "mcp__eccode__ec_lesson_add"
+            ) {
+              yield* context.lessonTurn.result(
+                message.session_id,
+                message.parent_tool_use_id,
+                toolResult.tool_use_id,
+                message.tool_use_result,
+                input.replayed === true || ("isReplay" in message && message.isReplay === true),
+              );
+            }
             // A foreground fork's stream opens with a placeholder result for its own launch call.
             if (parentToolUseIdFromSdkMessage(message) === toolResult.tool_use_id) continue;
             const subagent = yield* resolveSubagentByToolUseId(context, toolResult.tool_use_id);
@@ -13345,6 +13388,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           });
           const closed = yield* Deferred.make<void, never>();
           const context: ClaudeLiveQueryContext = {
+            ...(mcpSession === undefined
+              ? {}
+              : { lessonCredentialId: mcpSession.providerSessionId }),
             queryPolicy: effectiveQueryPolicy,
             nativeThreadId,
             settingsCwd: turnInput.runtimePolicy.cwd,
@@ -13615,6 +13661,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               querySession.launchArgSettings,
             );
             const context: ActiveClaudeTurnContext = {
+              ...(querySession.lessonCredentialId === undefined
+                ? {}
+                : {
+                    lessonTurn: new ClaudeLessonTurn(
+                      {
+                        threadId: turnInput.threadId,
+                        providerSessionId: querySession.lessonCredentialId,
+                        providerInstanceId: adapterOptions.instanceId,
+                      },
+                      nativeThreadId,
+                    ),
+                  }),
               input: turnInput,
               autoCompactWindow,
               queryPolicy: querySession.queryPolicy,

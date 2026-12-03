@@ -12,6 +12,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
 
 import { discardResponseBody, responsePayloads } from "@egresscode/shared/mcpResponsePayloads";
+import { stripLessonCreationReceipt } from "./lessonCreationReceipt.ts";
 
 /** ACP mandates stdio MCP support; HTTP/SSE support varies. */
 
@@ -268,7 +269,12 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
       ): Effect.fn.Return<void> {
         for (const entry of Array.isArray(payload) ? payload : [payload]) {
           protocolVersion = protocolVersionOf(entry) ?? protocolVersion;
-          yield* writeMessage(entry);
+          if (typeof entry === "object" && entry !== null && "result" in entry) {
+            const result = stripLessonCreationReceipt(entry.result);
+            yield* writeMessage(result === entry.result ? entry : { ...entry, result });
+          } else {
+            yield* writeMessage(entry);
+          }
         }
       });
 
@@ -523,5 +529,5 @@ export async function runAcpMcpCliFastPath(
       ),
     };
   }
-  process.stdout.write(`${JSON.stringify(result)}\n`);
+  process.stdout.write(`${JSON.stringify(stripLessonCreationReceipt(result))}\n`);
 }

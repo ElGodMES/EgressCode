@@ -46,7 +46,7 @@ export const MCP_MARKETPLACE_SERVERS: readonly McpMarketplaceServer[] = [
     description:
       "Read-only Postgres query access via @bytebase/dbhub. Uses DATABASE_URL as the connection string.",
     command: "npx",
-    args: ["-y", "@bytebase/dbhub", "--transport", "stdio", "--readonly"],
+    args: ["-y", "@bytebase/dbhub@2.1.0", "--transport", "stdio"],
     runtime: "npx",
   },
   {
@@ -272,6 +272,7 @@ export function marketplaceStdioServers(
     readonly platform?: NodeJS.Platform | undefined;
     readonly npxAvailable?: boolean | undefined;
     readonly credentials?: McpMarketplaceResolvedCredentials | undefined;
+    readonly postgresConfigPath?: string | undefined;
   } & McpMarketplaceScopeInput,
 ): readonly MarketplaceStdioServer[] {
   // Pure/browser-safe default; Effect callers inject `yield* HostProcess.Platform`.
@@ -285,11 +286,11 @@ export function marketplaceStdioServers(
     const command = resolveMarketplaceCommand(server.command, platform);
     if (id === "postgres") {
       const url = resolvePostgresUrl(env, platform, input.credentials);
-      if (url === undefined) continue;
+      if (url === undefined || input.postgresConfigPath === undefined) continue;
       servers.push({
         id,
         command,
-        args: [...server.args],
+        args: [...server.args, "--config", input.postgresConfigPath],
         runtime: server.runtime,
         env: buildSpawnEnv(env, platform, { DSN: url, DATABASE_URL: url }),
       });

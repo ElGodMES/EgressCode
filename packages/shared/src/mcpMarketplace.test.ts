@@ -89,6 +89,7 @@ describe("marketplaceStdioServers", () => {
       cwd: null,
       platform: "win32",
       credentials: { postgresDatabaseUrl: "postgres://win/db" },
+      postgresConfigPath: "C:\\temp\\dbhub.toml",
       env: { Path: "C:\\Program Files\\nodejs" },
     });
     expect(winServers.map((server) => server.command)).toEqual(["npx.cmd", "npx.cmd"]);
@@ -100,7 +101,15 @@ describe("marketplaceStdioServers", () => {
       name: "postgres",
       config: {
         type: "local",
-        command: ["npx.cmd", "-y", "@bytebase/dbhub", "--transport", "stdio", "--readonly"],
+        command: [
+          "npx.cmd",
+          "-y",
+          "@bytebase/dbhub@2.1.0",
+          "--transport",
+          "stdio",
+          "--config",
+          "C:\\temp\\dbhub.toml",
+        ],
         environment: {
           Path: "C:\\Program Files\\nodejs",
           DSN: "postgres://win/db",
@@ -150,6 +159,16 @@ describe("marketplaceStdioServers", () => {
     ]);
   });
 
+  it("gates postgres without a read-only config without affecting other servers", () => {
+    expect(
+      marketplaceStdioServers({
+        enabledIds: ["postgres", "deepwiki"],
+        cwd: null,
+        env: { DATABASE_URL: "postgres://localhost/app" },
+      }).map((server) => server.id),
+    ).toEqual(["deepwiki"]);
+  });
+
   it("gates postgres without credentials without affecting other servers", () => {
     expect(
       marketplaceStdioServers({
@@ -157,6 +176,7 @@ describe("marketplaceStdioServers", () => {
         cwd: null,
         platform: "linux",
         env: {},
+        postgresConfigPath: "/tmp/dbhub.toml",
         credentials: {
           postgresDatabaseUrl: "",
         },
@@ -164,18 +184,19 @@ describe("marketplaceStdioServers", () => {
     ).toEqual(["deepwiki"]);
   });
 
-  it("uses @bytebase/dbhub with --readonly and passes DSN/DATABASE_URL via env rather than args", () => {
+  it("uses a pinned DBHub config and passes DSN/DATABASE_URL via env rather than args", () => {
     const url = "postgres://reader:secret@db.internal:5432/prod";
     const servers = marketplaceStdioServers({
       enabledIds: ["postgres"],
       cwd: null,
       platform: "linux",
       env: { PATH: "/usr/local/bin", DATABASE_URL: url },
+      postgresConfigPath: "/tmp/dbhub.toml",
     });
     expect(servers[0]).toEqual({
       id: "postgres",
       command: "npx",
-      args: ["-y", "@bytebase/dbhub", "--transport", "stdio", "--readonly"],
+      args: ["-y", "@bytebase/dbhub@2.1.0", "--transport", "stdio", "--config", "/tmp/dbhub.toml"],
       runtime: "npx",
       env: {
         PATH: "/usr/local/bin",
@@ -189,15 +210,6 @@ describe("marketplaceStdioServers", () => {
       "playwright",
       "deepwiki",
     ]);
-    const postgresEntry = MCP_MARKETPLACE_SERVERS.find((server) => server.id === "postgres");
-    expect(postgresEntry?.args).toEqual([
-      "-y",
-      "@bytebase/dbhub",
-      "--transport",
-      "stdio",
-      "--readonly",
-    ]);
-    expect(postgresEntry?.description).toContain("@bytebase/dbhub");
   });
 
   it("prefers explicit credentials over environment variables and falls back when blank", () => {
@@ -208,6 +220,7 @@ describe("marketplaceStdioServers", () => {
       env: {
         DATABASE_URL: "postgres://env/db",
       },
+      postgresConfigPath: "/tmp/dbhub.toml",
       credentials: {
         postgresDatabaseUrl: "  postgres://settings/db  ",
       },
@@ -222,6 +235,7 @@ describe("marketplaceStdioServers", () => {
       env: {
         DATABASE_URL: "postgres://env-fallback/db",
       },
+      postgresConfigPath: "/tmp/dbhub.toml",
       credentials: {
         postgresDatabaseUrl: null,
       },
@@ -265,6 +279,7 @@ describe("marketplaceStdioServers", () => {
       platform: "win32",
       env: winEnv,
       credentials: { postgresDatabaseUrl: "postgres://localhost/win" },
+      postgresConfigPath: "C:\\temp\\dbhub.toml",
     });
     expect(winPostgres?.env).toEqual({
       ...Object.fromEntries(Object.entries(winEnv).filter(([key]) => key !== "UNRELATED_SECRET")),
@@ -293,6 +308,7 @@ describe("marketplaceStdioServers", () => {
       platform: "linux",
       env: posixEnv,
       credentials: { postgresDatabaseUrl: "postgres://localhost/test" },
+      postgresConfigPath: "/tmp/dbhub.toml",
     });
     expect(posixPostgres?.env).toEqual({
       PATH: "/usr/bin",
@@ -416,6 +432,7 @@ describe("scopeEnabledMcpMarketplaceIds", () => {
       cwd: "/repo",
       platform: "linux",
       env: { DATABASE_URL: "postgres://ro:pw@localhost/app" },
+      postgresConfigPath: "/tmp/dbhub.toml",
     });
     expect(servers.map((server) => server.id)).toEqual(allIds);
   });
@@ -526,6 +543,7 @@ describe("scopeEnabledMcpMarketplaceIds", () => {
       cwd: "/repo",
       platform: "linux",
       env: { DATABASE_URL: "postgres://ro:pw@localhost/app" },
+      postgresConfigPath: "/tmp/dbhub.toml",
       subagent: true,
       role: "coder",
       allowedMarketplaceIds: ["deepwiki", "postgres"],

@@ -11,7 +11,7 @@ import {
   type SimMemoryCreateInput,
   type SimMemoryListInput,
   type SimMemoryListResult,
-  type SimMemoryRecord,
+  SimMemoryRecord,
   type SimMemoryRecordObservationInput,
   type SimMemoryReviseInput,
   type SimMemorySetScopeInput,
@@ -133,6 +133,7 @@ export const SimMemoryWriteGate = Context.Reference<
 
 const Body = Schema.Struct({
   fields: SimMemoryFields,
+  requestedModel: SimMemoryRecord.fields.requestedModel,
   date: Schema.String,
   occurrences: PositiveInt,
 });
@@ -239,6 +240,7 @@ const Intent = Schema.Struct({
 type Intent = typeof Intent.Type;
 
 const decodeBody = Schema.decodeUnknownOption(Body);
+const decodeRequestedModel = Schema.decodeUnknownOption(SimMemoryRecord.fields.requestedModel);
 const IntentJson = Schema.fromJsonString(Intent);
 const decodeIntent = Schema.decodeUnknownResult(IntentJson);
 const encodeIntent = Schema.encodeEffect(IntentJson);
@@ -356,6 +358,9 @@ function bodyFromLesson(lesson: ParsedLesson): Option.Option<Body> {
     suppressed: _suppressed,
     ...fields
   } = parseLessonSimMetadata(lesson.rawMetadata);
+  const requestedModel = Option.getOrUndefined(
+    decodeRequestedModel(lesson.rawMetadata?.requestedModel),
+  );
   return decodeBody({
     fields: {
       ...fields,
@@ -364,6 +369,7 @@ function bodyFromLesson(lesson: ParsedLesson): Option.Option<Body> {
       ...(roles?.length ? { roles } : {}),
       ...(severity === undefined ? {} : { severity }),
     },
+    ...(requestedModel === undefined ? {} : { requestedModel }),
     date,
     occurrences,
   });
@@ -373,6 +379,7 @@ function bodyWithFields(fields: SimMemoryFields, previous: Body | undefined, at:
   const { roles, paths, ...rest } = fields;
   return {
     fields: { ...rest, ...(roles?.length ? { roles } : {}), ...(paths?.length ? { paths } : {}) },
+    ...(previous?.requestedModel === undefined ? {} : { requestedModel: previous.requestedModel }),
     date: previous?.date ?? at.slice(0, 10),
     occurrences: previous?.occurrences ?? 1,
   };
@@ -466,6 +473,7 @@ function editOverlay(raw: string, edits: ReadonlyArray<Edit>): string {
             domain: undefined,
             problemGroup: undefined,
             ...fields,
+            ...(body.requestedModel === undefined ? {} : { requestedModel: body.requestedModel }),
             simId: id,
             revision,
             status,
@@ -1298,6 +1306,9 @@ const make = Effect.gen(function* () {
       state.supersedesId === null ? Option.none() : yield* repo.getRecordById(state.supersedesId);
     return {
       ...state.body.fields,
+      ...(state.body.requestedModel === undefined
+        ? {}
+        : { requestedModel: state.body.requestedModel }),
       id: state.id,
       lessonId: state.lessonId,
       scope: state.scope,

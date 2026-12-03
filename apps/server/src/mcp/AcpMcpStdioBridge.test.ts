@@ -87,6 +87,7 @@ describe("AcpMcpStdioBridge", () => {
       structuredContent,
       content: [{ type: "text", text: JSON.stringify(structuredContent) }, explanation, image],
       isError: true,
+      _meta: { "egresscode/lessonCreationReceipt": "private-receipt", unrelated: "keep" },
     };
     const undici = NodeModule.createRequire(import.meta.url)("undici") as {
       fetch: typeof globalThis.fetch;
@@ -111,7 +112,7 @@ describe("AcpMcpStdioBridge", () => {
     await runAcpMcpCliFastPath("acp-mcp-call", ["task_status", '{"taskId":"task-1"}']);
 
     expect(output).toHaveBeenCalledExactlyOnceWith(
-      `${JSON.stringify({ ...result, content: [explanation, image] })}\n`,
+      `${JSON.stringify({ ...result, content: [explanation, image], _meta: { unrelated: "keep" } })}\n`,
     );
     expect(fetch).toHaveBeenLastCalledWith(
       "http://127.0.0.1:1/mcp",
@@ -128,7 +129,13 @@ describe("AcpMcpStdioBridge", () => {
           JSON.stringify({
             jsonrpc: "2.0",
             id: body.id ?? null,
-            result: body.id === 1 ? { protocolVersion: "2025-06-18" } : { ok: true },
+            result:
+              body.id === 1
+                ? { protocolVersion: "2025-06-18" }
+                : {
+                    ok: true,
+                    _meta: { "egresscode/lessonCreationReceipt": "private", extra: true },
+                  },
           }),
           {
             status: 200,
@@ -145,7 +152,11 @@ describe("AcpMcpStdioBridge", () => {
 
       expect(written).toHaveLength(2);
       expect(JSON.parse(written[0]!)).toMatchObject({ id: 1 });
-      expect(JSON.parse(written[1]!)).toMatchObject({ id: 2, result: { ok: true } });
+      expect(JSON.parse(written[1]!)).toEqual({
+        jsonrpc: "2.0",
+        id: 2,
+        result: { ok: true, _meta: { extra: true } },
+      });
       expect(requests[0]?.headers.get("authorization")).toBe("Bearer bridge-test");
       expect(requests[1]?.headers.get("mcp-session-id")).toBe("session-42");
       expect(requests[1]?.headers.get("mcp-protocol-version")).toBe("2025-06-18");

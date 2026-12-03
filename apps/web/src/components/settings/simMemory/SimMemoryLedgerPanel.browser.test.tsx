@@ -451,13 +451,15 @@ it("opens Memory details and its editor above Settings", async () => {
         ...modern,
         id: "provider-only",
         text: "Wait for the disk snapshot",
+        requestedModel: "requested-only",
         providerInstanceId: ProviderInstanceId.make("codex"),
       },
     ],
   });
+  await page.viewport(1280, 900);
   await using screen = await render(
     <Dialog open>
-      <DialogPopup>
+      <DialogPopup className="max-h-[80vh] overflow-auto">
         <DialogTitle>Settings</DialogTitle>
         <Fixture />
       </DialogPopup>
@@ -487,7 +489,12 @@ it("opens Memory details and its editor above Settings", async () => {
   const providerCard = screen.getByRole("button", { name: /Wait for the disk snapshot/ });
   await expect.element(providerCard.getByText("Source provider", { exact: true })).toBeVisible();
   await expect.element(providerCard.getByText("codex", { exact: true })).toBeVisible();
+  await expect.element(providerCard.getByText("Requested model", { exact: true })).toBeVisible();
+  await expect.element(providerCard.getByText("requested-only", { exact: true })).toBeVisible();
   await expect.element(providerCard.getByText("No model evidence recorded.")).toBeVisible();
+  await providerCard.click();
+  await expect.element(sheet.getByText("Requested model", { exact: true })).toBeVisible();
+  await expect.element(sheet.getByText("requested-only", { exact: true })).toBeVisible();
 });
 
 it("retries only the environment whose list failed without losing a working list", async () => {
