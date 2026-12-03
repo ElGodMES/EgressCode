@@ -171,7 +171,12 @@ import {
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 
-import { CodexLessonTurn } from "../../mcp/lessonCreationReceipt.ts";
+import {
+  CodexLessonTurn,
+  LESSON_CREATION_RECEIPT,
+  stripLessonCreationReceipt,
+  stripLessonCreationReceiptMeta,
+} from "../../mcp/lessonCreationReceipt.ts";
 
 const CODEX_PROVIDER = ProviderDriverKind.make("codex");
 const CODEX_CAPACITY_MAX_RETRIES = 5;
@@ -535,6 +540,20 @@ export interface CodexDynamicToolProjection extends McpToolPresentation {
   readonly input: unknown;
   readonly output?: unknown;
   readonly status: OrchestrationV2TurnItem["status"];
+}
+
+function codexThreadSnapshotPayload(thread: CodexSchema.V2ThreadReadResponse["thread"]) {
+  return {
+    ...thread,
+    turns: thread.turns.map((turn) => ({
+      ...turn,
+      items: turn.items.map((item) =>
+        item.type === "mcpToolCall"
+          ? { ...item, result: stripLessonCreationReceipt(item.result) }
+          : item,
+      ),
+    })),
+  };
 }
 
 function codexMcpToolOutput(
@@ -1803,10 +1822,12 @@ function redactCodexProtocolValue(value: unknown): unknown {
     }
   }
   return Object.fromEntries(
-    Object.entries(value).map(([key, nested]) => [
-      key,
-      isSensitiveCodexProtocolKey(key) ? "[REDACTED]" : redactCodexProtocolValue(nested),
-    ]),
+    Object.entries(value)
+      .filter(([key]) => key !== LESSON_CREATION_RECEIPT)
+      .map(([key, nested]) => [
+        key,
+        isSensitiveCodexProtocolKey(key) ? "[REDACTED]" : redactCodexProtocolValue(nested),
+      ]),
   );
 }
 
@@ -8023,7 +8044,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   ? {}
                   : { structuredContent: response.structuredContent }),
                 ...(response.isError === true ? { isError: true } : {}),
-                ...(response._meta === undefined ? {} : { _meta: response._meta }),
+                ...(response._meta === undefined
+                  ? {}
+                  : { _meta: stripLessonCreationReceiptMeta(response._meta) }),
               };
             },
             Effect.mapError(mcpAppsError("Codex MCP tool call failed.")),
@@ -8969,7 +8992,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 providerTurns: [],
                 messages: [],
                 runtimeRequests: [],
-                providerPayload: response.thread,
+                providerPayload: codexThreadSnapshotPayload(response.thread),
               };
             },
             (effect, threadInput) =>
@@ -9045,7 +9068,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 providerTurns: [],
                 messages: [],
                 runtimeRequests: [],
-                providerPayload: response.thread,
+                providerPayload: codexThreadSnapshotPayload(response.thread),
               };
             },
             (effect, threadInput) =>

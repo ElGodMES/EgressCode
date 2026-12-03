@@ -98,6 +98,38 @@ it.effect("does not record mismatched sessions, errors, absent results or defaul
   }),
 );
 
+it.effect.each([
+  "sonnet",
+  "OPUS",
+  "haiku",
+  "fable",
+  "sonnet[1m]",
+  "opusplan",
+  "claude-sonnet-latest",
+  "provider-default",
+])("does not use ambiguous Claude model %s as an exact source", (alias) =>
+  Effect.gen(function* () {
+    const confirmed: string[] = [];
+    const receipt = issueLessonCreationReceipt(caller, (model) =>
+      Effect.sync(() => {
+        confirmed.push(model);
+      }),
+    );
+    const turn = new ClaudeLessonTurn(caller, "native-session");
+    turn.started("native-session", null, "tool", "mcp__eccode__ec_lesson_add", alias, false);
+    yield* turn.result(
+      "native-session",
+      null,
+      "tool",
+      {
+        _meta: { [LESSON_CREATION_RECEIPT]: receipt },
+      },
+      false,
+    );
+    expect(confirmed).toEqual([]);
+  }),
+);
+
 it.effect("uses only the root Claude assistant model for the matching genuine SDK result", () =>
   Effect.gen(function* () {
     const claude = { ...caller, providerInstanceId: "claude" };
@@ -134,7 +166,7 @@ it.effect("uses only the root Claude assistant model for the matching genuine SD
       null,
       "tool",
       "mcp__eccode__ec_lesson_add",
-      "claude-executing",
+      "claude-sonnet-4-6",
       false,
     );
     yield* turn.result("native-session", null, "tool", result, true);
@@ -143,6 +175,6 @@ it.effect("uses only the root Claude assistant model for the matching genuine SD
     expect(confirmed).toEqual([]);
     yield* turn.result("native-session", null, "tool", result, false);
     yield* turn.result("native-session", null, "tool", result, false);
-    expect(confirmed).toEqual(["model=claude-executing"]);
+    expect(confirmed).toEqual(["model=claude-sonnet-4-6"]);
   }),
 );

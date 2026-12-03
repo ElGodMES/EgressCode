@@ -1980,7 +1980,11 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
                     mergedServices,
                   );
                   if (role !== "inspector" || scope?.thread === undefined) {
-                    if (name !== "ec_lesson_add" || scope?.thread === undefined) {
+                    if (
+                      name !== "ec_lesson_add" ||
+                      scope?.thread?.nativeLessonReceipts !== true ||
+                      scope.client !== undefined
+                    ) {
                       return yield* options.handle(sanitized.args);
                     }
                     let receipt: string | undefined;

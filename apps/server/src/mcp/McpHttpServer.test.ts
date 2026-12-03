@@ -3583,7 +3583,12 @@ const checkLessonRootSpelling = (
         } as ServerEnvironment.ServerEnvironment["Service"]),
         Effect.provide(NodeCrypto.layer),
       );
-      const credential = yield* registry.issue({ threadId, providerInstanceId });
+      const credential = yield* registry.issue({
+        threadId,
+        providerInstanceId,
+        nativeLessonReceipts: true,
+      });
+      const unsupportedCredential = yield* registry.issue({ threadId, providerInstanceId });
       const ancestor = ThreadId.make("lesson-http-ancestor");
       let useProjectDefault = false;
       let proof: { projectId: ProjectId; root: string } | undefined = { projectId, root: alias };
@@ -3673,12 +3678,13 @@ const checkLessonRootSpelling = (
       const call = Effect.fn("test.callLesson")(function* (
         name: string,
         args: Record<string, unknown>,
+        authorization = credential.config.authorizationHeader,
       ) {
         const version = "2026-07-28";
         const response = yield* client.post("/mcp", {
           headers: {
             accept: "application/json, text/event-stream",
-            authorization: credential.config.authorizationHeader,
+            authorization,
             "mcp-protocol-version": version,
             "mcp-method": "tools/call",
             "mcp-name": name,
@@ -3724,6 +3730,13 @@ const checkLessonRootSpelling = (
         }
       }
       expect(probes).toEqual([]);
+      const unsupported = yield* call(
+        "ec_lesson_add",
+        { root: registered, text: "Lesson from a generic thread credential." },
+        unsupportedCredential.config.authorizationHeader,
+      );
+      expect(unsupported.isError, unsupported.content[0]?.text).toBe(false);
+      expect(unsupported._meta?.[LESSON_CREATION_RECEIPT]).toBeUndefined();
       const addLesson = Effect.fn("test.addLesson")(function* (text: string, model?: string) {
         const added = yield* call("ec_lesson_add", { root: registered, text, model });
         expect(added.isError, added.content[0]?.text).toBe(false);

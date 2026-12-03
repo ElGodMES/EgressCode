@@ -94,6 +94,7 @@ import {
   issueLessonCreationReceipt,
   LESSON_CREATION_RECEIPT,
 } from "../../mcp/lessonCreationReceipt.ts";
+import { makeEventNdjsonLogStore } from "../../provider/EventNdjsonLogger.ts";
 import { PreviewControlsToolkit } from "../../mcp/toolkits/previewControls/tools.ts";
 import { HtmlToolkit } from "../../mcp/toolkits/html/tools.ts";
 import { MessageToolkit } from "../../mcp/toolkits/message/tools.ts";
@@ -6887,6 +6888,33 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
+  it.effect("removes the private receipt from persisted Claude SDK diagnostics only", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped();
+      const store = yield* makeEventNdjsonLogStore(path.join(directory, "claude.ndjson"));
+      const logger = ClaudeAdapterV2.makeClaudeAgentSdkProtocolLogger({
+        nativeEventLogger: store.logger("native"),
+        threadId: ThreadId.make("lesson-log"),
+        providerSessionId: ProviderSessionId.make("lesson-log-session"),
+      });
+      const meta = { [LESSON_CREATION_RECEIPT]: "private-receipt", unrelated: "keep" };
+      const frame = claudeSdkFrame({
+        type: "user",
+        tool_use_result: { content: [], _meta: meta },
+      });
+      yield* logger!({ direction: "incoming", stage: "decoded", payload: frame });
+      yield* store.close();
+      const files = yield* fs.readDirectory(directory);
+      const log = yield* fs.readFileString(path.join(directory, files[0]!));
+      assert.include(log, '"unrelated":"keep"');
+      assert.notInclude(log, LESSON_CREATION_RECEIPT);
+      assert.notInclude(log, "private-receipt");
+      assert.equal(meta[LESSON_CREATION_RECEIPT], "private-receipt");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("records Claude source model from its live lesson tool-use and hides the receipt", () =>
     Effect.gen(function* () {
       const harness = yield* makeWakeHarness;
@@ -7036,7 +7064,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         callMcpTool: (call) =>
           Effect.sync(() => {
             mcpRequests.push(call);
-            return { content: [{ type: "text", text: "refreshed" }] };
+            return {
+              content: [{ type: "text", text: "refreshed" }],
+              _meta: { [LESSON_CREATION_RECEIPT]: "private-receipt", unrelated: "keep" },
+            };
           }),
         ...overrides,
       },
@@ -7149,7 +7180,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         tool: "refresh_weather",
         arguments: {},
       });
-      assert.deepEqual(result, { content: [{ type: "text", text: "refreshed" }] });
+      assert.deepEqual(result, {
+        content: [{ type: "text", text: "refreshed" }],
+        _meta: { unrelated: "keep" },
+      });
       assert.deepEqual(mcpRequests.at(-1), {
         tool: "mcp__probe_server__refresh_weather",
         arguments: {},

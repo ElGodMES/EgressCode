@@ -57,12 +57,22 @@ function eligibleModel(model: string) {
     : undefined;
 }
 
+// Claude SDK can echo a routing alias instead of reporting a concrete backend model ID.
+const concreteClaudeModelId =
+  /^(?:(?:[a-z-]+\.)?anthropic\.)?claude-(?:\d+(?:-\d+)*-(?:sonnet|opus|haiku|fable)(?:-\d+)*|(?:sonnet|opus|haiku|fable)-\d+(?:-\d+)*)(?:-v\d+(?::\d+)?|@\d{8})?$/;
+
+export function stripLessonCreationReceiptMeta(value: unknown): unknown {
+  const meta = record(value);
+  if (meta === undefined || !Object.hasOwn(meta, LESSON_CREATION_RECEIPT)) return value;
+  const { [LESSON_CREATION_RECEIPT]: _receipt, ...rest } = meta;
+  return rest;
+}
+
 export function stripLessonCreationReceipt(value: unknown): unknown {
   const result = record(value);
-  const meta = record(result?._meta);
-  if (meta === undefined || !(LESSON_CREATION_RECEIPT in meta)) return value;
-  const { [LESSON_CREATION_RECEIPT]: _receipt, ...rest } = meta;
-  return { ...result, _meta: rest };
+  if (result === undefined) return value;
+  const meta = stripLessonCreationReceiptMeta(result._meta);
+  return meta === result._meta ? value : { ...result, _meta: meta };
 }
 
 function discard(receipt: string) {
@@ -188,8 +198,11 @@ export class ClaudeLessonTurn {
     )
       return;
     const executing = eligibleModel(model);
-    if (executing === undefined) return;
     const previous = this.tools.get(toolUseId);
+    if (executing === undefined || !concreteClaudeModelId.test(executing)) {
+      if (previous !== undefined) this.tools.set(toolUseId, null);
+      return;
+    }
     this.tools.set(toolUseId, previous === undefined || previous === executing ? executing : null);
   }
 

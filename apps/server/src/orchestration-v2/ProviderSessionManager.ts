@@ -621,6 +621,7 @@ export const layerWithOptions = (
       const prepareMcpSession = (
         threadId: ThreadId,
         providerInstanceId: ProviderInstanceId,
+        driver: ProviderAdapter.ProviderAdapterV2["Service"]["driver"],
       ): Effect.Effect<PreparedMcpCredential> =>
         options.configureMcp === false
           ? mcpSessions
@@ -664,6 +665,7 @@ export const layerWithOptions = (
                         )
                     : undefined);
                 const allowedMarketplaceIds = recordedScope?.allowedMarketplaceIds;
+                const nativeLessonReceipts = driver === "codex" || driver === "claudeAgent";
                 const existing = yield* mcpSessions.read(threadId);
                 if (existing !== undefined) {
                   // Reserve before async validation so release cannot revoke between validation and reservation.
@@ -691,6 +693,7 @@ export const layerWithOptions = (
                     resolved !== undefined &&
                     resolved.thread.threadId === threadId &&
                     resolved.thread.providerInstanceId === providerInstanceId &&
+                    (resolved.thread.nativeLessonReceipts === true) === nativeLessonReceipts &&
                     resolved.capabilities.has("preview") === browserToolsAvailable &&
                     resolved.capabilities.has("device") === deviceToolsAvailable &&
                     resolved.capabilities.has("resolved-roster") === rosterResolved &&
@@ -711,6 +714,7 @@ export const layerWithOptions = (
                   browserToolsAvailable,
                   capabilities,
                   subagent,
+                  ...(nativeLessonReceipts ? { nativeLessonReceipts: true } : {}),
                 });
                 yield* mcpSessions.set({
                   ...credential.config,
@@ -1888,7 +1892,11 @@ export const layerWithOptions = (
               return { mcpCredentialId: undefined, issued: false } satisfies PreparedMcpCredential;
             }
             // Invalidate the loaded-thread cache when a capability flip reissues the credential.
-            const prepared = yield* prepareMcpSession(input.threadId, input.providerInstanceId);
+            const prepared = yield* prepareMcpSession(
+              input.threadId,
+              input.providerInstanceId,
+              attached.runtime.driver,
+            );
             preparedForCleanup = prepared;
             if (prepared.mcpCredentialId !== undefined || prepared.issued) {
               yield* Ref.update(sessions, (current) => {
@@ -3178,6 +3186,7 @@ export const layerWithOptions = (
               const prepared = yield* prepareMcpSession(
                 input.threadId,
                 input.modelSelection.instanceId,
+                adapter.driver,
               );
               const mcpCredentialId = prepared.mcpCredentialId;
               let reservationDropped = mcpCredentialId === undefined;

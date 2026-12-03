@@ -460,6 +460,20 @@ describe("CodexAdapterV2 native protocol logging", () => {
       assert.notInclude(postgresLog, "postgres://");
       assert.notInclude(postgresLog, "secret");
       assert.include(postgresLog, "[REDACTED]");
+      const meta = { [LESSON_CREATION_RECEIPT]: "private-receipt", unrelated: "keep" };
+      yield* protocolLogger({
+        direction: "incoming",
+        stage: "decoded",
+        payload: {
+          id: 5,
+          result: { thread: { turns: [{ items: [{ result: { _meta: meta } }] }] } },
+        },
+      });
+      const historyLog = JSON.stringify(writes.at(-1)?.event);
+      assert.include(historyLog, '"unrelated":"keep"');
+      assert.notInclude(historyLog, LESSON_CREATION_RECEIPT);
+      assert.notInclude(historyLog, "private-receipt");
+      assert.equal(meta[LESSON_CREATION_RECEIPT], "private-receipt");
       assert.equal(writes[0]?.threadId, threadId);
       assert.deepEqual(writes[0]?.event, {
         provider: "codex",

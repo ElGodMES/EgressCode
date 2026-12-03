@@ -1185,8 +1185,9 @@ function claudeMcpToolForApps(
 function claudeMcpCallToolResult(
   value: unknown,
 ): ProviderAdapter.ProviderAdapterV2McpCallToolResult {
-  const record = Predicate.isObject(value) && !Array.isArray(value) ? value : undefined;
-  const content = record === undefined ? value : record.content;
+  const safeValue = stripLessonCreationReceipt(value);
+  const record = Predicate.isObject(safeValue) && !Array.isArray(safeValue) ? safeValue : undefined;
+  const content = record === undefined ? safeValue : record.content;
   return {
     content:
       typeof content === "string"
@@ -1383,7 +1384,7 @@ export function loggedClaudeQueryOptions(
   };
 }
 
-function makeClaudeAgentSdkProtocolLogger(input: {
+export function makeClaudeAgentSdkProtocolLogger(input: {
   readonly nativeEventLogger: ProviderEventLoggers.EventNdjsonLogger | undefined;
   readonly threadId: ThreadId;
   readonly providerSessionId: OrchestrationV2ProviderSession["id"];
@@ -1395,6 +1396,17 @@ function makeClaudeAgentSdkProtocolLogger(input: {
 
   return (event) => {
     if (!shouldPersistProviderEvent("native", event)) return Effect.void;
+    const payload = event.payload;
+    const diagnosticEvent =
+      event.direction === "incoming" && "tool_use_result" in payload
+        ? {
+            ...event,
+            payload: {
+              ...payload,
+              tool_use_result: stripLessonCreationReceipt(payload.tool_use_result),
+            },
+          }
+        : event;
     return nativeEventLogger
       .write(
         {
@@ -1402,7 +1414,7 @@ function makeClaudeAgentSdkProtocolLogger(input: {
           protocol: CLAUDE_AGENT_SDK_QUERY_PROTOCOL,
           kind: "protocol",
           providerSessionId: input.providerSessionId,
-          event: boundProviderEventForLogging(event),
+          event: boundProviderEventForLogging(diagnosticEvent),
         },
         input.threadId,
       )

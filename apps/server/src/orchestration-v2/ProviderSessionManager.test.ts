@@ -1386,7 +1386,7 @@ it.effect("ProviderSessionManagerV2 cleans up an open interrupted mid-handshake"
       const issued = (yield* Ref.get(mcpConfigs)).at(-1);
       const token = issued?.authorizationHeader.replace(/^Bearer\s+/, "");
       assert.isDefined(token);
-      assert.isDefined(yield* registry.resolve(token!));
+      assert.equal((yield* registry.resolve(token!))?.thread.nativeLessonReceipts, true);
 
       yield* Fiber.interrupt(opening);
 
