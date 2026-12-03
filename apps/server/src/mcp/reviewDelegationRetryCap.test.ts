@@ -7,6 +7,7 @@ import {
   formatHandoffContext,
 } from "./delegatedTaskModes.ts";
 import {
+  checklistDelegationLimits,
   MAX_ITEM_IMPLEMENTATION_FIXES,
   MAX_ITEM_REVIEW_PASSES,
   MAX_STALLED_REVIEW_ATTEMPTS,
@@ -98,10 +99,14 @@ describe("reviewDelegationRetryCap", () => {
     );
   });
 
-  it("allows 100 review passes and 12 implementation fixes without raising the stall limit", () => {
+  it("clamps historical grants without raising the stalled-review limit", () => {
     assert.equal(MAX_STALLED_REVIEW_ATTEMPTS, 2);
-    assert.equal(MAX_ITEM_REVIEW_PASSES, 100);
-    assert.equal(MAX_ITEM_IMPLEMENTATION_FIXES, 12);
+    assert.equal(MAX_ITEM_REVIEW_PASSES, 6);
+    assert.equal(MAX_ITEM_IMPLEMENTATION_FIXES, 4);
+    assert.deepEqual(
+      checklistDelegationLimits({ capExtensions: [{ reviewIncrement: 100, fixIncrement: 6 }] }),
+      { review: 12, fix: 8 },
+    );
   });
 
   it("classifies explicit review/audit roles, owner roles, and prompt role markers", () => {

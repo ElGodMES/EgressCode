@@ -5808,13 +5808,13 @@ it.effect("extends only the named checklist item's cap and keeps its verificatio
             yield* confirmChecklistCapContinuation(scope, request);
           }
         }).pipe(Effect.provide(configLayer));
-      const first = yield* request({});
+      const first = yield* request({ additionalReviewRounds: 2, additionalFixRounds: 0 });
       expect(first.items[0]?.capRequest?.grant).toMatchObject({
-        reviewIncrement: 8,
-        fixIncrement: 6,
+        reviewIncrement: 2,
+        fixIncrement: 0,
       });
       yield* approve(first.items[0]!.capRequest!.requestId);
-      const result = yield* request({ additionalReviewRounds: 100, additionalFixRounds: 6 });
+      const result = yield* request({});
       expect(result.extension).toBe("awaiting_user");
       expect(result.items[0]?.capExtensions).toHaveLength(1);
       const pending = (yield* read)!.items[0]!.capRequest!;
@@ -5826,8 +5826,8 @@ it.effect("extends only the named checklist item's cap and keeps its verificatio
       expect(stored[0]?.capExtensions?.[1]).toEqual({
         recordedAt: isoAtOffsetMs(0),
         reason: extendCapInput.reason,
-        reviewIncrement: 100,
-        fixIncrement: 6,
+        reviewIncrement: 4,
+        fixIncrement: 4,
       });
       expect(stored[0]?.verificationRetryCount).toBe(1);
       expect(stored[1]).toEqual(first.items[1]);

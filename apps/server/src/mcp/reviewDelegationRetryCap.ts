@@ -15,8 +15,33 @@ import {
 } from "./delegatedTaskModes.ts";
 
 export const MAX_STALLED_REVIEW_ATTEMPTS = 2;
-export const MAX_ITEM_REVIEW_PASSES = 100;
-export const MAX_ITEM_IMPLEMENTATION_FIXES = 12;
+export const MAX_ITEM_REVIEW_PASSES = 6;
+export const MAX_ITEM_IMPLEMENTATION_FIXES = 4;
+export const MAX_ITEM_TOTAL_REVIEW_PASSES = 12;
+export const MAX_ITEM_TOTAL_IMPLEMENTATION_FIXES = 8;
+
+export function checklistDelegationLimits(item: {
+  readonly capExtensions?: ReadonlyArray<{
+    readonly reviewIncrement: number;
+    readonly fixIncrement: number;
+  }> | undefined;
+}) {
+  let review = MAX_ITEM_REVIEW_PASSES;
+  let fix = MAX_ITEM_IMPLEMENTATION_FIXES;
+  for (const grant of item.capExtensions ?? []) {
+    review = Math.min(review + grant.reviewIncrement, MAX_ITEM_TOTAL_REVIEW_PASSES);
+    fix = Math.min(fix + grant.fixIncrement, MAX_ITEM_TOTAL_IMPLEMENTATION_FIXES);
+  }
+  return { review, fix };
+}
+
+export function checklistDelegationHeadroom(item: Parameters<typeof checklistDelegationLimits>[0]) {
+  const limits = checklistDelegationLimits(item);
+  return {
+    review: MAX_ITEM_TOTAL_REVIEW_PASSES - limits.review,
+    fix: MAX_ITEM_TOTAL_IMPLEMENTATION_FIXES - limits.fix,
+  };
+}
 
 interface IndependentReviewVerdict {
   readonly taskId: NodeId;

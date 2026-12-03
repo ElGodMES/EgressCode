@@ -1386,6 +1386,8 @@ it.effect("appends item cap grants and keeps them through later writes", () =>
         checklistItemId: "target",
         expectedRevision: attempt.revision,
         reason,
+        reviewIncrement: 2,
+        fixIncrement: 1,
       });
       expect(first.revision).not.toBe(attempt.revision);
       expect(first.items[0]).toEqual({
@@ -1395,8 +1397,8 @@ it.effect("appends item cap grants and keeps them through later writes", () =>
           {
             recordedAt,
             reason: reason.trim(),
-            reviewIncrement: 8,
-            fixIncrement: 6,
+            reviewIncrement: 2,
+            fixIncrement: 1,
           },
         ],
       });
@@ -1572,10 +1574,14 @@ it.effect.each(["self_granted", "declined"] as const)(
         }
         const repeat = yield* requestChecklistCapExtension(
           scope,
-          { ...input, reviewIncrement: 100 },
+          { ...input, reason: "Verify a new patch", reviewIncrement: 1, fixIncrement: 0 },
           () => Effect.succeed(true),
-        );
-        expect(repeat.extension).toBe("awaiting_user");
+        ).pipe(Effect.result);
+        if (history === "self_granted") {
+          expect(repeat._tag).toBe("Failure");
+        } else {
+          expect(repeat._tag === "Success" && repeat.success.extension).toBe("awaiting_user");
+        }
       }).pipe(
         Effect.provide(
           ServerConfig.ServerConfig.layerTest(process.cwd(), { prefix: "ec-cap-restore-" }).pipe(
@@ -1688,8 +1694,8 @@ it.effect("raises a full item ceiling only by an approved one-fix proposal", () 
         approveChecklistCap(scope, {
           checklistItemId,
           reason: `Progress on review finding ${++requestNumber}.`,
-          reviewIncrement: 0,
-          fixIncrement: requestNumber === 1 ? 6 : requestNumber === 2 ? 2 : 1,
+          reviewIncrement: requestNumber <= 6 ? 1 : 0,
+          fixIncrement: requestNumber <= 6 ? 0 : 1,
           expectedRevision,
         });
       for (let i = 0; i < 7; i++) {
@@ -1708,7 +1714,7 @@ it.effect("raises a full item ceiling only by an approved one-fix proposal", () 
       expect(failure?.failure.code).toBe("invalid_request");
       const overage = yield* requestChecklistCapExtension(
         scope,
-        { checklistItemId: "target", reason: "Request two more fixes", fixIncrement: 2 },
+        { checklistItemId: "target", reason: "Request two more fixes", reviewIncrement: 0, fixIncrement: 2 },
         false,
       ).pipe(Effect.flip);
       expect(overage.message).toContain("maximum of 8 cap extensions");
@@ -1722,14 +1728,14 @@ it.effect("raises a full item ceiling only by an approved one-fix proposal", () 
         fixIncrement: 1,
         expectedRevision: persisted.revision,
       };
-      let fixesUsed = 26;
+      let fixesUsed = 6;
       const usage = (item: (typeof persisted.items)[number]) =>
         Effect.succeed({
-          reviews: { used: 11, limit: 100 },
+          reviews: { used: 6, limit: 12 },
           fixes: {
             used: fixesUsed,
             limit:
-              12 + (item.capExtensions ?? []).reduce((sum, grant) => sum + grant.fixIncrement, 0),
+              4 + (item.capExtensions ?? []).reduce((sum, grant) => sum + grant.fixIncrement, 0),
           },
         });
       const propose = requestChecklistCapExtension(scope, input, () => Effect.succeed(true), usage);
@@ -1768,7 +1774,7 @@ it.effect("raises a full item ceiling only by an approved one-fix proposal", () 
       expect(yield* readTeamChecklist(scope)).toEqual(approved);
       expect(yield* retryWithoutRevision).toMatchObject({ extension: "granted" });
       expect(yield* readTeamChecklist(scope)).toEqual(approved);
-      fixesUsed = 27;
+      fixesUsed = 7;
       const next = yield* retryWithoutRevision;
       expect(next.extension).toBe("awaiting_user");
       expect(yield* retryWithoutRevision).toEqual(next);
@@ -1777,8 +1783,8 @@ it.effect("raises a full item ceiling only by an approved one-fix proposal", () 
       expect(nextRequest.status).toBe("pending");
       expect(nextRequest.allowance).toEqual({
         extensions: { used: 9, limit: 9, proposedLimit: 10 },
-        reviews: { used: 11, limit: 100, proposedLimit: 100 },
-        fixes: { used: 27, limit: 27, proposedLimit: 28 },
+        reviews: { used: 6, limit: 12, proposedLimit: 12 },
+        fixes: { used: 7, limit: 7, proposedLimit: 8 },
       });
       expect(next.items[0]?.capExtensionLimit).toBe(9);
       expect(next.items[0]?.capExtensions).toHaveLength(9);
@@ -1912,6 +1918,13 @@ it.effect("binds decisions to the proposed item, amounts and state across replay
         reason: "Verify final patch",
       };
       const before = yield* readTeamChecklist(scope);
+      const overCap = yield* requestChecklistCapExtension(
+        scope,
+        { ...input, reviewIncrement: 7, fixIncrement: 1 },
+        false,
+      ).pipe(Effect.result);
+      expect(overCap._tag).toBe("Failure");
+      expect(yield* readTeamChecklist(scope)).toEqual(before);
       const propose = requestChecklistCapExtension(
         scope,
         { ...input, expectedRevision: before.revision },
@@ -2015,10 +2028,10 @@ it.effect("rejects a malformed recorded cap grant without rewriting the sidecar"
         action: "set",
         items: [{ id: "target", text: "Apply review feedback" }],
       });
-      const extend = (reason: string) =>
-        approveChecklistCap(scope, { checklistItemId: "target", reason });
+      const extend = (reason: string, reviewIncrement: number, fixIncrement: number) =>
+        approveChecklistCap(scope, { checklistItemId: "target", reason, reviewIncrement, fixIncrement });
       for (let i = 0; i < 8; i++) {
-        yield* extend(`Review finding ${i} resolved.`);
+        yield* extend(`Review finding ${i} resolved.`, i < 6 ? 1 : 0, i < 6 ? 0 : 1);
       }
       const metaPath = path.join(scope.dir, "checklist-meta.json");
       const valid = yield* fs.readFileString(metaPath);
@@ -2027,7 +2040,7 @@ it.effect("rejects a malformed recorded cap grant without rewriting the sidecar"
       yield* fs.writeFileString(metaPath, corrupt);
       const before = yield* fs.readFile(metaPath);
 
-      const result = yield* extend("Ninth grant.").pipe(Effect.result);
+      const result = yield* extend("Ninth grant.", 0, 1).pipe(Effect.result);
 
       expect({
         outcome: result._tag,

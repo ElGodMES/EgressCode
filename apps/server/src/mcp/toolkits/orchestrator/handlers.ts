@@ -100,11 +100,11 @@ const handlers = {
       service.delegateTask(scope, input, access),
     ),
   ),
-  task_status: McpToolAccess.actsAsCaller(({ taskId }) =>
+  task_status: McpToolAccess.actsAsCaller(({ taskId, includeFullTranscript }) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.taskStatus(scope, taskId);
+      return yield* service.taskStatus(scope, taskId, includeFullTranscript);
     }),
   ),
   task_cancel: McpToolAccess.actsAsCaller((input) =>

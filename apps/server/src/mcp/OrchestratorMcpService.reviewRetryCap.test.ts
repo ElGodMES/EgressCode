@@ -1795,7 +1795,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           const input = {
             ...(advances ? {} : { expectedRevision: (yield* readTeamChecklist(team)).revision }),
             checklistItemId: "parser",
-            reviewIncrement: 100,
+            reviewIncrement: 1,
             fixIncrement: 0,
             reason: "Complete review",
           };
@@ -1817,7 +1817,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           assert.equal(result.extension, advances ? "granted" : "awaiting_user");
           assert.deepEqual(
             result.items[0]?.capExtensions?.map((grant) => grant.reviewIncrement) ?? [],
-            advances ? [100] : [],
+            advances ? [1] : [],
           );
           if (scenario === "reversed" || missingCommit || scenario === "inline receipt") {
             const request = result.items[0]!.capRequest!;
@@ -1830,7 +1830,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             const approved = yield* readTeamChecklist(team);
             assert.deepEqual(
               approved.items[0]?.capExtensions?.map((grant) => grant.reviewIncrement),
-              [100],
+              [1],
             );
           }
           return team;
@@ -1865,11 +1865,11 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             }
             const input = {
               checklistItemId: "parser",
-              reviewIncrement: 100,
+              reviewIncrement: 1,
               fixIncrement: 0,
               reason: "Complete review",
             };
-            const next = yield* service.requestChecklistCapExtension(scope, input);
+            const next = yield* service.requestChecklistCapExtension(scope, { ...input, reason: "Check a new patch" });
             assert.equal(next.extension, "awaiting_user");
             assert.notEqual(next.items[0]?.capRequest?.requestId, before.requestId);
             assert.deepEqual(next.items[0]?.capExtensions, [before.grant]);
@@ -1901,7 +1901,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             items: [{ id: "item-review-cap", text: "Iterative fixes", status: "in_progress" }],
           });
 
-          for (let pass = 1; pass <= 100; pass += 1) {
+          for (let pass = 1; pass <= 6; pass += 1) {
             const rev = yield* service.delegateTask(scope, {
               role: "review",
               checklistItemId: "item-review-cap",
@@ -1921,13 +1921,13 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
               mode: "async",
               clientRequestId,
             });
-          const firstBlocked = yield* requestReview("review-cap-101").pipe(Effect.flip);
+          const firstBlocked = yield* requestReview("review-cap-7").pipe(Effect.flip);
           assert.equal(firstBlocked.code, "invalid_request");
           assert.deepEqual(firstBlocked.cap, {
             kind: "review",
             checklistItemId: "item-review-cap",
-            count: 100,
-            limit: 100,
+            count: 6,
+            limit: 6,
           });
           assert.include(firstBlocked.message, "concrete progress without repeating errors");
           assert.include(firstBlocked.message, "may self-extend once");
@@ -1990,7 +1990,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           );
 
           const admissions = yield* Effect.forEach(
-            ["review-cap-101", "review-cap-racing"],
+            ["review-cap-7", "review-cap-racing"],
             (id) =>
               requestReview(id).pipe(
                 Effect.match({
@@ -2007,8 +2007,8 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           assert.deepEqual(rejected[0]?.error.cap, {
             kind: "review",
             checklistItemId: "item-review-cap",
-            count: 101,
-            limit: 101,
+            count: 7,
+            limit: 7,
           });
           assert.include(
             rejected[0]?.error.message,
@@ -2017,7 +2017,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           assert.notInclude(rejected[0]?.error.message, "self-extend");
           const replay = yield* requestReview(admitted[0]!.id);
           assert.equal(replay.taskId, admitted[0]!.task.taskId);
-          assert.equal(harness.getDispatchCount(), 101);
+          assert.equal(harness.getDispatchCount(), 7);
         }).pipe(Effect.provide(harness.serviceLayer));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -2038,11 +2038,23 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           for (let grant = 0; grant < 8; grant++) {
             yield* approveChecklistCap(scratchpadScope, {
               checklistItemId,
-              reason: `Approved fix extension ${grant}.`,
-              reviewIncrement: 0,
-              fixIncrement: 1,
+              reason: `Approved extension ${grant}.`,
+              reviewIncrement: grant < 6 ? 1 : 0,
+              fixIncrement: grant < 6 ? 0 : 1,
             });
           }
+          const fs = yield* FileSystem.FileSystem;
+          const metaPath = (yield* Path.Path).join(scratchpadScope.dir, "checklist-meta.json");
+          const sidecar = JSON.parse(yield* fs.readFileString(metaPath)) as {
+            items: Record<string, { capExtensions: { reviewIncrement: number }[] }>;
+          };
+          sidecar.items[checklistItemId]!.capExtensions[0]!.reviewIncrement = 100;
+          yield* fs.writeFileString(metaPath, JSON.stringify(sidecar));
+          assert.equal(
+            (yield* readTeamChecklist(scratchpadScope)).items[0]?.capExtensions?.[0]?.reviewIncrement,
+            100,
+          );
+
           const requestReview = (pass: number) =>
             service.delegateTask(scope, {
               role: "review",
@@ -2051,24 +2063,24 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
               mode: "async",
               clientRequestId: `terminal-review-cap-${pass}`,
             });
-          for (let pass = 1; pass <= 100; pass++) {
+          for (let pass = 1; pass <= 12; pass++) {
             const review = yield* requestReview(pass);
             harness.settleTask(review.taskId, "completed", `Verdict: FAIL\n- Issue ${pass}`);
           }
 
           harness.advanceParentTurn();
-          const blocked = yield* requestReview(101).pipe(Effect.flip);
+          const blocked = yield* requestReview(13).pipe(Effect.flip);
           assert.equal(blocked.code, "invalid_request");
           assert.deepEqual(blocked.cap, {
             kind: "review",
             checklistItemId,
-            count: 100,
-            limit: 100,
+            count: 12,
+            limit: 12,
           });
           assert.include(blocked.message, "has reached the maximum of 8 cap extensions");
           assert.include(blocked.message, "Split or revise the checklist item");
           assert.notInclude(blocked.message, "extend_cap");
-          assert.equal(harness.getDispatchCount(), 100);
+          assert.equal(harness.getDispatchCount(), 12);
         }).pipe(Effect.provide(harness.serviceLayer));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -2092,7 +2104,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           const input = {
             checklistItemId,
             reason: "Verify the parser",
-            reviewIncrement: 2,
+            reviewIncrement: 1,
             fixIncrement: 0,
           };
           const first = yield* service.requestChecklistCapExtension(scope, input);
@@ -2102,10 +2114,12 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             yield* service.requestChecklistCapExtension(scope, {
               ...input,
               reason: `Grant ${index}`,
+              reviewIncrement: index < 6 ? 1 : 0,
+              fixIncrement: index < 6 ? 0 : 1,
             });
           }
           const rejected = yield* Effect.flip(
-            service.requestChecklistCapExtension(scope, { ...input, reason: "Over ceiling" }),
+            service.requestChecklistCapExtension(scope, { ...input, reason: "Over ceiling", reviewIncrement: 0, fixIncrement: 2 }),
           );
           assert.include(rejected.message, "maximum of 8 cap extensions");
           const ceiling = {
@@ -3117,11 +3131,11 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
                 { id: "docs", text: "Document the fix", dependsOn: [checklistItemId] },
               ],
             });
-            for (const [index, fixIncrement] of [6, 2, 1, 1, 1, 1, 1, 1].entries()) {
+            for (const [index, fixIncrement] of [0, 0, 0, 0, 0, 0, 1, 1].entries()) {
               yield* approveChecklistCap(team, {
                 checklistItemId,
                 reason: `Earlier fix grant ${index + 1}`,
-                reviewIncrement: 0,
+                reviewIncrement: fixIncrement === 0 ? 1 : 0,
                 fixIncrement,
               });
             }
@@ -3143,9 +3157,9 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
                 clientRequestId: `s2-fix-${round}`,
               });
             let activeFix: NodeId | undefined;
-            for (let round = 1; round <= 26; round++) {
+            for (let round = 1; round <= 6; round++) {
               const fixed = yield* requestFix(round);
-              if (round === 26 && scenario !== "unchanged") activeFix = fixed.taskId;
+              if (round === 6 && scenario !== "unchanged") activeFix = fixed.taskId;
               else harness.settleTask(fixed.taskId, "completed", "Implemented.");
               yield* mutateTeamChecklist(team, {
                 action: "update",
@@ -3153,8 +3167,8 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
                 status: "pending",
               });
             }
-            const blocked = { kind: "fix", checklistItemId, count: 26, limit: 26 };
-            const exhausted = yield* requestFix(27).pipe(Effect.flip);
+            const blocked = { kind: "fix", checklistItemId, count: 6, limit: 6 };
+            const exhausted = yield* requestFix(7).pipe(Effect.flip);
             assert.deepEqual(exhausted.cap, blocked);
             assert.include(exhausted.message, 'action: "extend_cap"');
             assert.include(exhausted.message, "additionalFixRounds: 1, additionalReviewRounds: 0");
@@ -3170,11 +3184,11 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             assert.equal(first.extension, "awaiting_user");
             assert.deepEqual(request.allowance, {
               extensions: { used: 8, limit: 8, proposedLimit: 9 },
-              reviews: { used: 1, limit: 100, proposedLimit: 100 },
-              fixes: { used: 26, limit: 26, proposedLimit: 27 },
+              reviews: { used: 1, limit: 12, proposedLimit: 12 },
+              fixes: { used: 6, limit: 6, proposedLimit: 7 },
             });
             assert.deepEqual(yield* service.requestChecklistCapExtension(scope, input), first);
-            const waiting = yield* requestFix(27).pipe(Effect.flip);
+            const waiting = yield* requestFix(7).pipe(Effect.flip);
             assert.deepEqual(waiting.cap, blocked);
             assert.include(waiting.message, "Wait for the operator's decision in Mission Control");
             assert.notInclude(waiting.message, "extend_cap");
@@ -3199,13 +3213,13 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
               assert.equal(after.items[0]?.capRequest?.status, "stale");
               assert.equal(after.items[0]?.capRequest?.requestId, request.requestId);
               assert.deepEqual(after.items[0]?.capExtensions, first.items[0]?.capExtensions);
-              assert.equal(harness.getDispatchCount(), 27);
+              assert.equal(harness.getDispatchCount(), 7);
               assert.include((yield* approve.pipe(Effect.flip)).message, "stale");
               assert.equal(continuationCount, 0);
               assert.deepEqual(yield* readTeamChecklist(team), after);
               const renewed = yield* service.requestChecklistCapExtension(scope, input);
               assert.notEqual(renewed.items[0]?.capRequest?.requestId, request.requestId);
-              assert.equal(renewed.items[0]?.capRequest?.allowance?.fixes?.used, 25);
+              assert.equal(renewed.items[0]?.capRequest?.allowance?.fixes?.used, 5);
               return;
             }
             yield* approve;
@@ -3214,7 +3228,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             assert.equal(approvedReplay.extension, "granted");
             assert.equal(approvedReplay.items[0]?.capRequest?.requestId, request.requestId);
             assert.lengthOf(approvedReplay.items[0]!.capExtensions!, 9);
-            assert.equal(harness.getDispatchCount(), 27);
+            assert.equal(harness.getDispatchCount(), 7);
 
             const dependent = yield* service
               .delegateTask(scope, {
@@ -3231,9 +3245,9 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
               id: checklistItemId,
               status: "blocked",
             });
-            const held = yield* requestFix(27).pipe(Effect.flip);
+            const held = yield* requestFix(7).pipe(Effect.flip);
             assert.include(held.message, "blocked");
-            assert.equal(harness.getDispatchCount(), 27);
+            assert.equal(harness.getDispatchCount(), 7);
             yield* mutateTeamChecklist(team, {
               action: "update",
               id: checklistItemId,
@@ -3241,7 +3255,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             });
 
             const attempts = yield* Effect.forEach(
-              [27, 28],
+              [7, 8],
               (round) =>
                 requestFix(round).pipe(
                   Effect.match({
@@ -3255,26 +3269,44 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             const rejected = attempts.filter((entry) => "error" in entry);
             assert.lengthOf(admitted, 1);
             assert.lengthOf(rejected, 1);
-            assert.deepEqual(rejected[0]?.error.cap, { ...blocked, count: 27, limit: 27 });
+            assert.deepEqual(rejected[0]?.error.cap, { ...blocked, count: 7, limit: 7 });
             const replay = yield* requestFix(admitted[0]!.round);
             assert.equal(replay.taskId, admitted[0]!.task.taskId);
-            const spent = yield* requestFix(29).pipe(Effect.flip);
+            const spent = yield* requestFix(9).pipe(Effect.flip);
             assert.include(spent.message, "(9/9)");
             assert.deepEqual(spent.cap, {
               ...blocked,
-              count: 27,
-              limit: 27,
+              count: 7,
+              limit: 7,
             });
             const next = yield* service.requestChecklistCapExtension(scope, input);
             assert.equal(next.extension, "awaiting_user");
             assert.notEqual(next.items[0]?.capRequest?.requestId, request.requestId);
             assert.deepEqual(next.items[0]?.capRequest?.allowance, {
               extensions: { used: 9, limit: 9, proposedLimit: 10 },
-              reviews: { used: 1, limit: 100, proposedLimit: 100 },
-              fixes: { used: 27, limit: 27, proposedLimit: 28 },
+              reviews: { used: 1, limit: 12, proposedLimit: 12 },
+              fixes: { used: 7, limit: 7, proposedLimit: 8 },
             });
             assert.lengthOf(next.items[0]!.capExtensions!, 9);
-            assert.equal(harness.getDispatchCount(), 28);
+            yield* service.decideChecklistCapExtension({
+              threadId: parentThreadId,
+              checklistItemId,
+              requestId: next.items[0]!.capRequest!.requestId,
+              decision: "approve",
+            });
+            harness.settleTask(replay.taskId, "completed", "Implemented.");
+            yield* mutateTeamChecklist(team, { action: "update", id: checklistItemId, status: "pending" });
+            const eighth = yield* requestFix(9);
+            harness.settleTask(eighth.taskId, "completed", "Implemented.");
+            yield* mutateTeamChecklist(team, { action: "update", id: checklistItemId, status: "pending" });
+            const absolute = yield* requestFix(10).pipe(Effect.flip);
+            assert.deepEqual(absolute.cap, { ...blocked, count: 8, limit: 8 });
+            assert.notInclude(absolute.message, "extend_cap");
+            const impossible = yield* service
+              .requestChecklistCapExtension(scope, { ...input, reason: "One more fix" })
+              .pipe(Effect.flip);
+            assert.include(impossible.message, "total delegation ceilings");
+            assert.equal(harness.getDispatchCount(), 9);
           }).pipe(Effect.provide(harness.serviceLayer));
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
@@ -3320,7 +3352,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             id: checklistItemId,
             status: "pending",
           });
-          for (let round = 1; round <= 11; round += 1) {
+          for (let round = 1; round <= 3; round += 1) {
             const completed = yield* delegateFix(`completed-fix-${round}`);
             harness.settleTask(completed.taskId, "completed", "Implemented.");
             yield* mutateTeamChecklist(scratchpadScope, {
@@ -3335,14 +3367,14 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
         yield* Effect.gen(function* () {
           yield* delegateFix("active-fix");
           const blocked = yield* delegateFix("excess-fix").pipe(Effect.flip);
-          assert.deepEqual(blocked.cap, { kind: "fix", checklistItemId, count: 12, limit: 12 });
-          assert.equal(harness.getDispatchCount(), 14);
+          assert.deepEqual(blocked.cap, { kind: "fix", checklistItemId, count: 4, limit: 4 });
+          assert.equal(harness.getDispatchCount(), 6);
         }).pipe(Effect.provide(Layer.fresh(harness.serviceLayer)));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("blocks a thirteenth fix after an independent FAIL across parent runs", () =>
+  it.effect("blocks a fifth fix after an independent FAIL across parent runs", () =>
     Effect.scoped(
       Effect.gen(function* () {
         const harness = yield* makeSplitHarness();
@@ -3403,7 +3435,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           yield* completeImplementation(second.taskId);
           const persisted = yield* readTeamDelegatedTaskContext(scratchpadScope, second.taskId);
           assert.equal(persisted?.fixForReviewTaskId, review.taskId);
-          for (let round = 3; round <= 12; round += 1) {
+          for (let round = 3; round <= 4; round += 1) {
             const next = yield* delegateImplementation(`fix-${round}`);
             yield* completeImplementation(next.taskId);
           }
@@ -3412,8 +3444,8 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
 
         harness.advanceParentTurn();
         yield* Effect.gen(function* () {
-          const blocked = yield* delegateImplementation("fix-13").pipe(Effect.flip);
-          assert.deepEqual(blocked.cap, { kind: "fix", checklistItemId, count: 12, limit: 12 });
+          const blocked = yield* delegateImplementation("fix-5").pipe(Effect.flip);
+          assert.deepEqual(blocked.cap, { kind: "fix", checklistItemId, count: 4, limit: 4 });
           assert.include(blocked.message, "may self-extend once");
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
           const handoffOnly = yield* service
@@ -3422,12 +3454,12 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
               handoffTaskIds: [firstFix],
               task: "Implement one more parser fix.",
               mode: "async",
-              clientRequestId: "fix-13-handoff",
+              clientRequestId: "fix-5-handoff",
             })
             .pipe(Effect.flip);
           assert.deepEqual(handoffOnly.cap, blocked.cap);
           assert.equal((yield* delegateImplementation("fix-two")).taskId, secondFix);
-          assert.equal(harness.getDispatchCount(), 14);
+          assert.equal(harness.getDispatchCount(), 6);
           const unrelated = yield* delegateImplementation("other-original", "other-item");
           assert.isString(unrelated.taskId);
 
@@ -3438,8 +3470,8 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             reviewIncrement: 0,
             fixIncrement: 1,
           });
-          const thirteenth = yield* delegateImplementation("fix-13");
-          harness.settleTask(thirteenth.taskId, "completed", "Implemented.");
+          const fifth = yield* delegateImplementation("fix-5");
+          harness.settleTask(fifth.taskId, "completed", "Implemented.");
           for (let attempt = 0; attempt < 3; attempt += 1) {
             yield* recordChecklistVerificationAttempt(scratchpadScope, {
               id: checklistItemId,
@@ -3451,10 +3483,10 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             checklistItemId,
             reason: "Approved a further fix",
           });
-          const stillTripped = yield* delegateImplementation("fix-14").pipe(Effect.flip);
+          const stillTripped = yield* delegateImplementation("fix-6").pipe(Effect.flip);
           assert.include(stillTripped.message, "circuit breaker tripped");
           assert.isUndefined(stillTripped.cap);
-          assert.equal(harness.getDispatchCount(), 16);
+          assert.equal(harness.getDispatchCount(), 8);
         }).pipe(Effect.provide(Layer.fresh(harness.serviceLayer)));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -3491,7 +3523,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           });
           const review = yield* delegate("review", "initial-fail");
           harness.settleTask(review.taskId, "completed", "Verdict: FAIL");
-          for (const id of Array.from({ length: 12 }, (_, i) => `fix-${i + 1}`)) {
+          for (const id of Array.from({ length: 4 }, (_, i) => `fix-${i + 1}`)) {
             const fix = yield* delegate("implementation", id);
             harness.settleTask(fix.taskId, "completed", "Implemented.");
             yield* mutateTeamChecklist(scratchpadScope, {
@@ -3517,10 +3549,10 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           const blockedCap = yield* delegate("implementation", "excess-fix").pipe(
             Effect.match({ onSuccess: () => undefined, onFailure: (error) => error.cap }),
           );
-          assert.deepEqual(blockedCap, { kind: "fix", checklistItemId, count: 12, limit: 12 });
-          assert.equal(harness.getDispatchCount(), 14);
+          assert.deepEqual(blockedCap, { kind: "fix", checklistItemId, count: 4, limit: 4 });
+          assert.equal(harness.getDispatchCount(), 6);
 
-          for (const id of Array.from({ length: 99 }, (_, i) => `followup-review-${i + 1}`)) {
+          for (const id of Array.from({ length: 5 }, (_, i) => `followup-review-${i + 1}`)) {
             const review = yield* delegate("review", id);
             harness.settleTask(review.taskId, "completed", "Verdict: PASS");
           }
@@ -3528,13 +3560,13 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           assert.deepEqual(reviewCap.cap, {
             kind: "review",
             checklistItemId,
-            count: 100,
-            limit: 100,
+            count: 6,
+            limit: 6,
           });
           const ordinary = yield* delegate("implementation", "ordinary-after-genuine-pass");
           const context = yield* readTeamDelegatedTaskContext(scratchpadScope, ordinary.taskId);
           assert.isNull(context?.fixForReviewTaskId);
-          assert.equal(harness.getDispatchCount(), 114);
+          assert.equal(harness.getDispatchCount(), 12);
         }).pipe(Effect.provide(Layer.fresh(harness.serviceLayer)));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -3579,7 +3611,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           });
           const review = yield* delegate("review", "initial-fail");
           harness.settleTask(review.taskId, "completed", "Verdict: FAIL");
-          for (const id of Array.from({ length: 12 }, (_, i) => `fix-${i + 1}`)) {
+          for (const id of Array.from({ length: 4 }, (_, i) => `fix-${i + 1}`)) {
             const fix = yield* delegate("implementation", id);
             harness.settleTask(fix.taskId, "completed", "Implemented.");
             yield* resetItem;
@@ -3603,10 +3635,10 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           const blockedCap = yield* delegate("implementation", "excess-fix").pipe(
             Effect.match({ onSuccess: () => undefined, onFailure: (error) => error.cap }),
           );
-          assert.deepEqual(blockedCap, { kind: "fix", checklistItemId, count: 12, limit: 12 });
-          assert.equal(harness.getDispatchCount(), 14);
+          assert.deepEqual(blockedCap, { kind: "fix", checklistItemId, count: 4, limit: 4 });
+          assert.equal(harness.getDispatchCount(), 6);
 
-          for (const id of Array.from({ length: 98 }, (_, i) => `followup-review-${i + 1}`)) {
+          for (const id of Array.from({ length: 4 }, (_, i) => `followup-review-${i + 1}`)) {
             const review = yield* delegate("review", id);
             harness.settleTask(review.taskId, "completed", "Verdict: PASS");
           }
@@ -3614,13 +3646,13 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           assert.deepEqual(reviewCap.cap, {
             kind: "review",
             checklistItemId,
-            count: 100,
-            limit: 100,
+            count: 6,
+            limit: 6,
           });
           const ordinary = yield* delegate("implementation", "ordinary-after-genuine-pass");
           const context = yield* readTeamDelegatedTaskContext(scratchpadScope, ordinary.taskId);
           assert.isNull(context?.fixForReviewTaskId);
-          assert.equal(harness.getDispatchCount(), 113);
+          assert.equal(harness.getDispatchCount(), 11);
         }).pipe(Effect.provide(Layer.fresh(harness.serviceLayer)));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -3655,7 +3687,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           harness.settleTask(review.taskId, "completed", "Verdict: FAIL");
           for (const { id, title, task } of [
             { id: "legacy-title-fix", title: legacyTitle, task: "Fix it." },
-            ...Array.from({ length: 11 }, (_, i) => ({
+            ...Array.from({ length: 3 }, (_, i) => ({
               id: `legacy-task-fix-${i + 1}`,
               title: "Parser fix",
               task: "Implementer: change the parser",
@@ -3687,8 +3719,8 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           const blockedCap = yield* delegate("implementation", "legacy-extra-fix").pipe(
             Effect.match({ onSuccess: () => undefined, onFailure: (error) => error.cap }),
           );
-          assert.deepEqual(blockedCap, { kind: "fix", checklistItemId, count: 12, limit: 12 });
-          assert.equal(harness.getDispatchCount(), 13);
+          assert.deepEqual(blockedCap, { kind: "fix", checklistItemId, count: 4, limit: 4 });
+          assert.equal(harness.getDispatchCount(), 5);
         }).pipe(Effect.provide(Layer.fresh(harness.serviceLayer)));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -3731,7 +3763,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
               clientRequestId: "roleless-fix-review",
             });
             harness.settleTask(review.taskId, "completed", "Verdict: FAIL");
-            for (const requestId of Array.from({ length: 12 }, (_, i) => `fix-${i + 1}`)) {
+            for (const requestId of Array.from({ length: 4 }, (_, i) => `fix-${i + 1}`)) {
               const fix = yield* service.delegateTask(scope, {
                 role: "implementation",
                 checklistItemId,
@@ -3764,8 +3796,8 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             assert.deepEqual(
               { cap: blocked, localDispatches: harness.getDispatchCount(), linkedDispatches },
               {
-                cap: { kind: "fix", checklistItemId, count: 12, limit: 12 },
-                localDispatches: 13,
+                cap: { kind: "fix", checklistItemId, count: 4, limit: 4 },
+                localDispatches: 5,
                 linkedDispatches: 0,
               },
             );
@@ -3824,7 +3856,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             });
             harness.settleTask(review.taskId, "completed", "Verdict: FAIL");
             let handoffTaskId = review.taskId;
-            for (let round = 1; round <= 12; round += 1) {
+            for (let round = 1; round <= 4; round += 1) {
               const fix = yield* service.delegateTask(scope, {
                 role: "implementation",
                 handoffTaskIds: [handoffTaskId],
@@ -3833,14 +3865,14 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
                 clientRequestId: `unreadable-handoff-fix-${round}`,
               });
               harness.settleTask(fix.taskId, "completed", "Implemented.");
-              if (round >= 11) handoffTaskId = fix.taskId;
+              if (round >= 3) handoffTaskId = fix.taskId;
             }
             yield* recordTeamCompletionReceipt(
               scratchpadScope,
               decodeCompletionReceipt({
                 id: `rcpt_${handoffTaskId}`,
                 taskId: handoffTaskId,
-                childThreadId: ThreadId.make("thread:split-child-13"),
+                childThreadId: ThreadId.make("thread:split-child-5"),
                 ownerRole: "implementation",
                 baseSha: null,
                 headSha: null,
@@ -3934,7 +3966,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             failScope = false;
             assert.deepEqual(
               { localDispatches: harness.getDispatchCount(), linkedDispatches },
-              { localDispatches: 13, linkedDispatches: 0 },
+              { localDispatches: 5, linkedDispatches: 0 },
             );
             if (fault === "contexts") assert.equal(contextReads, 2);
             assert.equal(blocked?.code, "orchestration_error");
@@ -3949,13 +3981,13 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
 
             if (metaBefore === undefined) {
               const retry = yield* request.pipe(Effect.flip);
-              assert.deepEqual(retry.cap, { kind: "fix", checklistItemId, count: 12, limit: 12 });
-              assert.equal(harness.getDispatchCount(), 13);
+              assert.deepEqual(retry.cap, { kind: "fix", checklistItemId, count: 4, limit: 4 });
+              assert.equal(harness.getDispatchCount(), 5);
             } else if (route === "local") {
               const retry = yield* request;
               const context = yield* readTeamDelegatedTaskContext(scratchpadScope, retry.taskId);
               assert.isString(context?.fixForReviewTaskId);
-              assert.equal(harness.getDispatchCount(), 14);
+              assert.equal(harness.getDispatchCount(), 6);
             } else {
               const retry = yield* request.pipe(Effect.flip);
               assert.include(retry.message, "circuit breaker tripped");
@@ -4033,7 +4065,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
               },
             ],
           });
-          for (const clientRequestId of Array.from({ length: 12 }, (_, i) => `fix-${i + 1}`)) {
+          for (const clientRequestId of Array.from({ length: 4 }, (_, i) => `fix-${i + 1}`)) {
             const fix = yield* service.delegateTask(scope, {
               role: "implementation",
               handoffTaskIds: [review.taskId],
@@ -4080,7 +4112,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           );
           assert.deepEqual(
             { localDispatches: harness.getDispatchCount(), linkedDispatches },
-            { localDispatches: 13, linkedDispatches: 0 },
+            { localDispatches: 5, linkedDispatches: 0 },
           );
           assert.equal(blocked?.code, "orchestration_error");
           assert.match(blocked?.message ?? "", /delegation budget.*retry/i);
@@ -4091,10 +4123,10 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           failReads = false;
           yield* fs.writeFileString(contextsPath, contextsBefore);
           const retry = yield* request.pipe(Effect.flip);
-          assert.deepEqual(retry.cap, { kind: "fix", checklistItemId, count: 12, limit: 12 });
+          assert.deepEqual(retry.cap, { kind: "fix", checklistItemId, count: 4, limit: 4 });
           assert.deepEqual(
             { localDispatches: harness.getDispatchCount(), linkedDispatches },
-            { localDispatches: 13, linkedDispatches: 0 },
+            { localDispatches: 5, linkedDispatches: 0 },
           );
         }).pipe(Effect.provide(Layer.fresh(harness.serviceLayer)));
       }),
@@ -4159,7 +4191,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           harness.settleTask(first.taskId, "completed", "Implemented.", {
             recordedDelegation: { title: "Parser update", prompt: "Fix it." },
           });
-          for (let round = 2; round < 12; round += 1) {
+          for (let round = 2; round < 4; round += 1) {
             const fix = yield* delegate("implementation", `same-time-fix-${round}`, first.taskId);
             harness.settleTask(fix.taskId, "completed", "Implemented.");
           }
@@ -4169,7 +4201,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             "same-time-extra-fix",
             first.taskId,
           ).pipe(Effect.match({ onSuccess: () => undefined, onFailure: (error) => error.cap }));
-          assert.deepEqual(blocked, { kind: "fix", checklistItemId, count: 12, limit: 12 });
+          assert.deepEqual(blocked, { kind: "fix", checklistItemId, count: 4, limit: 4 });
           const scratchpadScope = yield* teamScratchpadScope(parentThreadId);
           const ordinaryContext = yield* readTeamDelegatedTaskContext(scratchpadScope, ordinary);
           const fixContext = yield* readTeamDelegatedTaskContext(scratchpadScope, last.taskId);
@@ -4178,7 +4210,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           assert.isUndefined(fixContext?.ownerRole);
           assert.isUndefined(fixContext?.checklistItemId);
           assert.equal(fixContext?.fixForReviewTaskId, review.taskId);
-          assert.equal(harness.getDispatchCount(), 16);
+          assert.equal(harness.getDispatchCount(), 8);
         }).pipe(Effect.provide(Layer.fresh(harness.serviceLayer)));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -4208,7 +4240,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
               });
             const initial = yield* delegate("review", "initial-review");
             harness.settleTask(initial.taskId, "completed", "Verdict: FAIL");
-            for (const requestId of Array.from({ length: 12 }, (_, i) => `fix-${i + 1}`)) {
+            for (const requestId of Array.from({ length: 4 }, (_, i) => `fix-${i + 1}`)) {
               const fix = yield* delegate("implementation", requestId);
               harness.settleTask(fix.taskId, "completed", "Implemented.");
               yield* mutateTeamChecklist(scratchpadScope, {
@@ -4220,7 +4252,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
 
             const first = yield* delegate("review", "first-tied-review");
             const second = yield* delegate("review", "second-tied-review");
-            const completedAt = DateTime.makeUnsafe(DateTime.toEpochMillis(baseTime) + 15_500);
+            const completedAt = DateTime.makeUnsafe(DateTime.toEpochMillis(baseTime) + 7_500);
             const secondVerdict = firstVerdict === "PASS" ? "FAIL" : "PASS";
             harness.settleTask(first.taskId, "completed", `Verdict: ${firstVerdict}`, {
               completedAt,
@@ -4233,8 +4265,8 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             const blockedCap = yield* delegate("implementation", "extra-fix").pipe(
               Effect.match({ onSuccess: () => undefined, onFailure: (error) => error.cap }),
             );
-            assert.deepEqual(blockedCap, { kind: "fix", checklistItemId, count: 12, limit: 12 });
-            assert.equal(harness.getDispatchCount(), 15);
+            assert.deepEqual(blockedCap, { kind: "fix", checklistItemId, count: 4, limit: 4 });
+            assert.equal(harness.getDispatchCount(), 7);
 
             const later = yield* delegate("review", "later-review");
             harness.settleTask(later.taskId, "completed", "Verdict: PASS");
@@ -4340,7 +4372,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
       ).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("enforces the handoff-only 100-pass ceiling locally and on linked environments", () =>
+  it.effect("enforces the handoff-only six-pass ceiling locally and on linked environments", () =>
     Effect.scoped(
       Effect.gen(function* () {
         let remoteDispatches = 0;
@@ -4362,7 +4394,7 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             items: [
               {
                 id: "item-handoff-review-cap",
-                text: "Handoff-only 100-pass ceiling check",
+                text: "Handoff-only six-pass ceiling check",
                 status: "pending",
               },
             ],
@@ -4371,13 +4403,13 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           const coderAtCap = yield* service.delegateTask(scope, {
             role: "implementation",
             checklistItemId: "item-handoff-review-cap",
-            task: "Implement 100-pass item",
+            task: "Implement six-pass item",
             mode: "async",
             clientRequestId: "ho-coder-cap",
           });
           harness.settleTask(coderAtCap.taskId, "completed", "Done.");
 
-          for (let pass = 1; pass <= 100; pass += 1) {
+          for (let pass = 1; pass <= 6; pass += 1) {
             const rev = yield* service.delegateTask(scope, {
               role: "review",
               handoffTaskIds: [coderAtCap.taskId],
@@ -4392,13 +4424,13 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             .delegateTask(scope, {
               role: "review",
               handoffTaskIds: [coderAtCap.taskId],
-              task: "Review pass 101",
+              task: "Review pass 7",
               mode: "async",
-              clientRequestId: "ho-rev-cap-101",
+              clientRequestId: "ho-rev-cap-7",
             })
             .pipe(Effect.flip);
           assert.equal(capBlocked.code, "invalid_request");
-          assert.include(capBlocked.message, "limit: 100");
+          assert.include(capBlocked.message, "limit: 6");
           assert.match(capBlocked.message, /escalate/i);
 
           harness.advanceParentTurn();
@@ -4415,8 +4447,8 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           assert.deepEqual(linkedBlocked.cap, {
             kind: "review",
             checklistItemId: "item-handoff-review-cap",
-            count: 100,
-            limit: 100,
+            count: 6,
+            limit: 6,
           });
           assert.equal(remoteDispatches, 0);
           assert.equal(harness.getDispatchCount(), MAX_ITEM_REVIEW_PASSES + 1);
