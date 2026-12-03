@@ -150,9 +150,10 @@ overrides:
   "@ts-morph/common@0.29.1>minimatch": 11.0.8
   "app-builder-lib@26.16.1>minimatch": 11.0.8
   "glob@14.0.6>minimatch": 11.0.8
-  # GHSA-ph3c-p786-j4rp affects tar 7 before 7.5.24.
-  "app-builder-lib>tar@^7": 7.5.24
-  "node-gyp>tar@^7": 7.5.24
+  # GHSA-7c32-79xj-j3jp affects tar before 8.0.2.
+  "app-builder-lib@26.16.1>tar": 8.0.2
+  "node-gyp@12.4.0>tar": 8.0.2
+  node-gyp: 12.4.0
   # Use the existing patched XML parser and KaTeX across the affected consumers.
   "dbus-next@0.10.2>xml2js": 0.6.0
   "micromark-extension-llm-math@3.1.0>katex": 0.18.10
@@ -294,6 +295,7 @@ patchedDependencies:
   # Observe the owned host exit independently of descendants retaining its stdio.
   "@muse-code/sdk@1.4.6": patches/@muse-code__sdk@1.4.6.patch
   app-builder-lib@26.16.1: patches/app-builder-lib@26.16.1.patch
+  node-gyp@12.4.0: patches/node-gyp@12.4.0.patch
   # The spawner takes an injected spawn function (and uses it for taskkill) so Windows launches
   # can run on worker threads: apps/server/src/process/SpawnWorker.ts.
   "@effect/platform-node-shared@4.1.5": patches/@effect__platform-node-shared@4.1.5.patch
