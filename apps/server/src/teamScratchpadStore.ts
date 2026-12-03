@@ -1346,6 +1346,49 @@ const formatChecklistRevisionError = (
   return new OrchestratorMcpFailure({ code: "invalid_request", message });
 };
 
+const formatAmbiguousChecklistSelectorMessage = (
+  selector: string,
+  matchingIds: ReadonlyArray<string>,
+  maxBytes = 8_192,
+): string => {
+  const effectiveMaxBytes = Math.max(512, Math.min(8_192, maxBytes));
+  const wireBytes = (message: string) =>
+    utf8ByteLength(JSON.stringify(new OrchestratorMcpFailure({ code: "invalid_request", message })));
+  const fullMessage = `Ambiguous checklist selector '${selector}' matched multiple items (${matchingIds.join(", ")}). Pass an exact 'id' instead.`;
+  if (wireBytes(fullMessage) <= effectiveMaxBytes) return fullMessage;
+
+  let displaySelector = selector;
+  if (displaySelector.length > 128) {
+    let end = 128;
+    if (
+      displaySelector.charCodeAt(end - 1) >= 0xd800 &&
+      displaySelector.charCodeAt(end - 1) <= 0xdbff
+    ) {
+      end -= 1;
+    }
+    displaySelector = `${displaySelector.slice(0, end)}...[truncated]`;
+  }
+  const renderSample = (sample: ReadonlyArray<string>, omitted: number) =>
+    sample.length > 0
+      ? `Ambiguous checklist selector '${displaySelector}' matched ${matchingIds.length} items (${sample.join(", ")}, and ${omitted} more omitted). Pass an exact 'id' or call ec_checklist(action="read") to inspect item ids.`
+      : `Ambiguous checklist selector '${displaySelector}' matched ${matchingIds.length} items (${matchingIds.length} omitted). Pass an exact 'id' or call ec_checklist(action="read") to inspect item ids.`;
+
+  let lo = 0;
+  let hi = matchingIds.length - 1;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (
+      wireBytes(renderSample(matchingIds.slice(0, mid), matchingIds.length - mid)) <=
+      effectiveMaxBytes
+    ) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return renderSample(matchingIds.slice(0, lo), matchingIds.length - lo);
+};
+
 const checkChecklistRevision = (input: {
   readonly action: string;
   readonly requireWhenPopulated: boolean;
@@ -3396,8 +3439,14 @@ const runTeamChecklistMutation = Effect.fn("TeamScratchpadStore.runTeamChecklist
         if (!updated.matched) {
           return yield* new ScratchpadValidationError({
             message:
-              updated.error ??
-              `No checklist item matched '${input.id ?? input.text ?? ""}'. Call ec_checklist with action 'read' to inspect item ids.`,
+              updated.reason === "ambiguous" && updated.matchingIds !== undefined
+                ? formatAmbiguousChecklistSelectorMessage(
+                    input.id?.trim() || input.text?.trim() || "",
+                    updated.matchingIds,
+                    options?.maxErrorBytes,
+                  )
+                : (updated.error ??
+                  `No checklist item matched '${input.id ?? input.text ?? ""}'. Call ec_checklist with action 'read' to inspect item ids.`),
           });
         }
         nextChecklist = updated.items;

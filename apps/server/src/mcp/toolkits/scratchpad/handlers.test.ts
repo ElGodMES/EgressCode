@@ -1013,6 +1013,7 @@ it.effect(
           expect(ambiguous.code).toBe("invalid_request");
           expect(ambiguous.message).toContain("Ambiguous");
           expect(ambiguous.message).toContain(id2);
+          expect(Buffer.byteLength(JSON.stringify(ambiguous), "utf8")).toBeLessThanOrEqual(16_384);
           expect(yield* fs.readFileString(checklistPath)).toBe(beforeAmbiguous);
 
           // Unique substring legacy `update` still works and preserves sibling in_progress status.
@@ -1325,6 +1326,86 @@ it.effect.each([
           expect(payload.omittedItemCount).toBe(16 - payload.items.length);
           expect(payload.omittedItemCount).toBeGreaterThan(0);
           expect(payload.note).toContain('ec_checklist(action="read", offset=');
+        }).pipe(Effect.provide(makeLayer(threadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([
+  { label: "acpRegistry 7,680B", providerInstanceId: "acpRegistry", count: 120, capBytes: 7_680 },
+  { label: "universal 16,384B", providerInstanceId: "codex", count: 250, capBytes: 16_384 },
+] as const)(
+  "ec_checklist bounds ambiguous and oversized validation errors within $label",
+  ({ count, capBytes, providerInstanceId }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-checklist-ambiguous-cap-" }),
+          ),
+        );
+        const threadId = ThreadId.make(`thread-checklist-ambiguous-${providerInstanceId}`);
+        const shell: OrchestrationV2ThreadShell = {
+          ...liveThreadShell(threadId),
+          providerInstanceId: ProviderInstanceId.make(providerInstanceId),
+        };
+        const makeLayer = makeCallerLayer({ [threadId]: shell }, configLayer);
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const scope = yield* teamScratchpadScope(threadId);
+          const items = Array.from({ length: count }, (_, index) => ({
+            id: `id-${String(index).padStart(3, "0")}-${"a".repeat(57)}`,
+            text: `Review step ${index}`,
+            status: "pending" as const,
+            ...(index > 0 ? { parentId: `id-000-${"a".repeat(57)}` } : {}),
+          }));
+          yield* mutateTeamChecklist(scope, { action: "set", items });
+          const beforeRaw = yield* fs.readFileString(scope.checklistPath);
+
+          const ambiguous = yield* expectMcpFailure(
+            lastResult(
+              toolkit.handle("ec_checklist", {
+                action: "update",
+                text: "Review",
+                status: "completed",
+              }),
+            ),
+          );
+          expect(ambiguous.code).toBe("invalid_request");
+          expect(Buffer.byteLength(JSON.stringify(ambiguous), "utf8")).toBeLessThanOrEqual(
+            capBytes,
+          );
+          expect(ambiguous.message).toContain("Ambiguous");
+          expect(ambiguous.message).toContain(`matched ${count} items`);
+          expect(ambiguous.message).toContain(items[0]!.id);
+          expect(ambiguous.message).not.toContain(items.at(-1)!.id);
+          const omittedMatch = ambiguous.message.match(/and (\d+) more omitted/);
+          expect(omittedMatch).not.toBeNull();
+          const omittedCount = Number(omittedMatch![1]);
+          expect(omittedCount).toBeGreaterThan(0);
+          expect(omittedCount).toBeLessThan(count);
+          expect(items.filter((item) => ambiguous.message.includes(item.id)).length).toBe(
+            count - omittedCount,
+          );
+          expect(yield* fs.readFileString(scope.checklistPath)).toBe(beforeRaw);
+
+          const incompleteChildren = yield* expectMcpFailure(
+            lastResult(
+              toolkit.handle("ec_checklist", {
+                action: "update_item",
+                id: items[0]!.id,
+                status: "completed",
+              }),
+            ),
+          );
+          expect(incompleteChildren.code).toBe("invalid_request");
+          expect(Buffer.byteLength(JSON.stringify(incompleteChildren), "utf8")).toBeLessThanOrEqual(
+            capBytes,
+          );
+          expect(incompleteChildren.message).toContain("child subtasks are not completed");
+          expect(incompleteChildren.message.endsWith("...[truncated]")).toBe(true);
+          expect(yield* fs.readFileString(scope.checklistPath)).toBe(beforeRaw);
         }).pipe(Effect.provide(makeLayer(threadId, false)));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),

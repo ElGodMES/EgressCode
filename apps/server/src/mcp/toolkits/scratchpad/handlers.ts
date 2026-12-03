@@ -561,13 +561,17 @@ const applyChecklistMutation = Effect.fn("ScratchpadHandlers.applyChecklistMutat
   input: Parameters<typeof mutateTeamChecklistWithTargets>[1],
   options?: Parameters<typeof mutateTeamChecklistWithTargets>[2],
 ) {
+  const capBytes = options?.maxErrorBytes;
+  const bound = (failure: OrchestratorMcpFailure) =>
+    capBytes === undefined ? failure : boundMcpFailureForCaller(failure, capBytes);
   const result = yield* mutateTeamChecklistWithTargets(scope, input, options).pipe(
     Effect.catchTags({
       ScratchpadValidationError: (error) =>
         Effect.fail(
-          new OrchestratorMcpFailure({ code: "invalid_request", message: error.message }),
+          bound(new OrchestratorMcpFailure({ code: "invalid_request", message: error.message })),
         ),
     }),
+    Effect.mapError(bound),
   );
   return {
     revision: result.checklist.revision,
@@ -691,6 +695,22 @@ function fitStringFieldByJsonBytes(
     end -= 1;
   }
   return `${value.slice(0, end)}${suffix}`;
+}
+
+function boundMcpFailureForCaller(
+  failure: OrchestratorMcpFailure,
+  capBytes: number,
+): OrchestratorMcpFailure {
+  if (jsonUtf8Bytes(failure) <= capBytes) return failure;
+  const suffix = "...[truncated]";
+  const boundedMessage =
+    fitStringFieldByJsonBytes(
+      failure.message,
+      suffix,
+      (message) =>
+        jsonUtf8Bytes(new OrchestratorMcpFailure({ code: failure.code, message })) <= capBytes,
+    ) ?? suffix;
+  return new OrchestratorMcpFailure({ code: failure.code, message: boundedMessage });
 }
 
 function stripChecklistArrayDetails(
