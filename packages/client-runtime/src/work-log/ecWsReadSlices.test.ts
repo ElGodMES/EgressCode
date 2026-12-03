@@ -3,10 +3,160 @@ import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 import type { WorkLogPresentationEntry } from "./presentation.ts";
 import {
+  getEcWsReadRunEnd,
+  isEcWsReadWorkEntry,
+  parseEcWsReadResult,
   parseEcWsReadSlicesFromToolCall,
   parseEcWsReadSlicesFromWorkEntry,
   resolveEcWsReadTimestampMs,
 } from "./ecWsReadSlices.ts";
+
+function readEntry(toolData?: unknown): WorkLogPresentationEntry {
+  return { id: "read", createdAt: "", tone: "tool", label: "Tool", toolData };
+}
+
+describe("workspace read identity", () => {
+  it("recognizes direct and wrapped calls without usable args but rejects foreign servers", () => {
+    expect(
+      isEcWsReadWorkEntry(
+        readEntry({
+          toolName: "eccode.ec_ws_read",
+          arguments: { truncated: true, summary: "arguments omitted" },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      isEcWsReadWorkEntry(
+        readEntry({
+          toolName: "call_mcp_tool",
+          arguments: { ServerName: "eccode", ToolName: "ec_ws_read", Arguments: "malformed" },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      isEcWsReadWorkEntry(
+        readEntry({
+          server: "foreign",
+          tool: "ec_ws_read",
+          output: "src/a.ts L1-1/1 (typescript, 4B)\n1| text",
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it("stops on the first non-read or section boundary", () => {
+    const read = readEntry({ toolName: "ec_ws_read" });
+    const items = [
+      { section: 1, entry: null },
+      { section: 1, entry: read },
+      { section: 1, entry: read },
+      { section: 1, entry: null },
+      { section: 1, entry: read },
+      { section: 2, entry: read },
+    ];
+    const end = (start: number) =>
+      getEcWsReadRunEnd(
+        items,
+        start,
+        (item) => item.entry,
+        (first, next) => first.section === next.section,
+      );
+    expect([end(0), end(1), end(4), end(6)]).toEqual([0, 3, 5, 6]);
+  });
+});
+
+describe("parseEcWsReadResult", () => {
+  it("keeps ambiguous repeated-symbol notices out of file targets in mixed batches", () => {
+    const source = "src/a.ts L1-1/1 (typescript, 4B)\n1| text";
+    const stub =
+      "src/parser.ts symbol parseConfig L40-85 [already read earlier in this run (covered by L40-85); reuse earlier output]";
+    expect(parseEcWsReadResult(source + "\n\n" + stub)).toMatchObject([
+      { kind: "source" },
+      { kind: "raw", rawText: stub, slice: { rawPath: "" } },
+    ]);
+  });
+
+  it("retains a partial-dedup notice above the remaining source", () => {
+    const note = "[src/a.ts L1-2 already read earlier in this run]";
+    const source = "src/a.ts L3-3/4 (typescript, 20B)\n3| remaining";
+    const rawText = note + "\n" + source;
+    expect(parseEcWsReadResult(rawText)).toMatchObject([
+      { kind: "source", rawText, note, lines: [{ number: 3, text: "remaining" }] },
+    ]);
+  });
+
+  it("rejects multipart text when the joined result exceeds the cap", () => {
+    const source = "a.txt L1-1/1 (text, 1B)\n1| a";
+    const output = (size: number) => ({
+      content: [
+        { type: "text", text: source },
+        { type: "text", text: "x".repeat(size - source.length - 2) },
+      ],
+    });
+    expect(parseEcWsReadResult(output(128 * 1024))).not.toBeNull();
+    expect(parseEcWsReadResult(output(128 * 1024 + 1))).toBeNull();
+  });
+
+  it("decodes formatter blocks without losing numbered whitespace or raw diagnostics", () => {
+    const source =
+      "src/a.ts [fn build L2-L8] L3-5/12 (typescript, 88B, truncated, next_start_line=6)\r\n3|   tab\t \r\n4| \r\n5| 5| text";
+    const dedup =
+      "src/a.ts: already read earlier in this run at L3-L5; pass force: true to re-read [stall_warning: 3 repeated reads/searches without progress]";
+    const diagnostic = "Unable to read file\n  underlying detail  ";
+    const rawBlocks = [
+      source,
+      dedup,
+      diagnostic,
+      "empty.txt L1-0/0 (text, 0B)",
+      "src/a.ts L13-12/12 (typescript, 88B, truncated)",
+      "src/a.ts [fn build L2-L8] [omitted: batch output cap reached; re-read with start_line=2]",
+    ];
+    const blocks = parseEcWsReadResult({
+      content: [{ type: "text", text: rawBlocks.join("\n\n") }],
+    });
+    expect(blocks?.map(({ rawText }) => rawText)).toEqual(rawBlocks);
+    expect(blocks?.map(({ kind }) => kind)).toEqual([
+      "source",
+      "dedup",
+      "raw",
+      "empty",
+      "past-eof",
+      "omitted",
+    ]);
+    expect(blocks?.[0]).toMatchObject({
+      slice: { rawPath: "src/a.ts", symbol: "build", startLine: 3, endLine: 5 },
+      lines: [
+        { number: 3, text: "  tab\t " },
+        { number: 4, text: "" },
+        { number: 5, text: "5| text" },
+      ],
+      note: "truncated, next_start_line=6",
+    });
+    expect(blocks?.[1]?.note).toContain("[stall_warning:");
+    expect(blocks?.[5]?.slice).toMatchObject({ symbol: "build", startLine: 2 });
+    expect(new Set(blocks?.map(({ slice }) => slice.key)).size).toBe(rawBlocks.length);
+  });
+
+  it("leaves unframed, incomplete, summarized, and failed output for the raw inspector", () => {
+    const source = "a.txt L2-2/3 (text, 12B, truncated)\n2| value";
+    for (const output of [
+      "read failed",
+      "a.txt L1-2/2 (text, 10B)\n1| value",
+      "a.txt L1-2/2 (text, 10B)\n1| value\n3| wrong number",
+      "a.txt L1-1/1 (this is not metadata)\n1| value",
+      { isError: true, content: [{ type: "text", text: source }] },
+      { truncated: true, summary: source, text: source },
+      {
+        content: [
+          { type: "text", text: source },
+          { type: "image", data: "opaque" },
+        ],
+      },
+    ]) {
+      expect(parseEcWsReadResult(output)).toBeNull();
+    }
+  });
+});
 
 describe("parseEcWsReadSlicesFromToolCall", () => {
   it("masks a provider spill in the chip but retains the original slice target", () => {
