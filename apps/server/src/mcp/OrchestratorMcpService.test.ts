@@ -24,6 +24,7 @@ import {
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   type OrchestratorMcpCapabilitiesResult,
   OrchestratorMcpDelegateTaskInput,
+  OrchestratorMcpDelegateTaskResult,
   OrchestratorMcpFailure,
   type OrchestratorMcpListScheduledTasksInput,
   type Project,
@@ -222,6 +223,7 @@ const decodePersistedTeammateBrief = Schema.decodeEffect(
   ),
 );
 const decodeDelegateTaskInput = Schema.decodeUnknownResult(OrchestratorMcpDelegateTaskInput);
+const decodeTaskStatusResult = Schema.decodeUnknownSync(OrchestratorMcpDelegateTaskResult);
 const decodeServerSettings = Schema.decodeUnknownResult(ServerSettingsContract);
 
 const layerOrchestratorService = OrchestratorMcpService.layer.pipe(
@@ -2200,6 +2202,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     () =>
       Effect.gen(function* () {
         const asyncTaskId = NodeId.make("node:mcp-dedup-async");
+        const remoteTaskId = NodeId.make("node:mcp-dedup-remote");
         const timeoutTaskId = NodeId.make("node:mcp-dedup-timeout");
         const asyncChildThreadId = ThreadId.make("thread:mcp-dedup-async-child");
         const timeoutChildThreadId = ThreadId.make("thread:mcp-dedup-timeout-child");
@@ -2228,15 +2231,27 @@ describe("OrchestratorMcpService provider resolution", () => {
           status,
           result,
         });
+        const asyncBody = `${"Detail ".repeat(900)}\nVerdict: PASS`;
+        const remoteBody = `${"Detail ".repeat(3000)}\nBlocker: review evidence unavailable`;
         const tasks = () => [
           task(taskId, childThreadId, "completed", "done"),
-          task(asyncTaskId, asyncChildThreadId, "completed", "async done"),
+          task(asyncTaskId, asyncChildThreadId, "completed", asyncBody),
           task(
             timeoutTaskId,
             timeoutChildThreadId,
             timeoutSettled ? "completed" : "running",
             timeoutSettled ? "timeout done" : null,
           ),
+          {
+            ...task(remoteTaskId, childThreadId, "completed", remoteBody),
+            status: "failed" as const,
+            childThreadId: null,
+            remoteChild: {
+              environmentId: EnvironmentId.make("environment:acme"),
+              threadId: ThreadId.make("thread:remote-acme"),
+              label: "Acme review",
+            },
+          },
         ];
         const run = (
           id: RunId,
@@ -2288,6 +2303,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             hasReceipt: () => Effect.succeed(false),
             assertProviderInstanceEnabled: () => Effect.void,
             isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+            getThreadShell: (threadId) => Effect.succeed(liveThreadShell(threadId)),
             getThreadRecords: (threadId, _fields, filter) =>
               // The terminal result body is the records call that names run ids.
               (filter?.turnItemRunIds !== undefined || filter?.messageRunIds !== undefined
@@ -2358,10 +2374,43 @@ describe("OrchestratorMcpService provider resolution", () => {
           yield* service.taskStatus(scope, taskId);
           assert.equal((yield* reads()) - beforeWait, 1);
 
-          // A task that never came back through mode:wait still returns its result.
-          const asyncResult = yield* service.taskStatus(scope, asyncTaskId);
-          assert.equal(asyncResult.summary, "async done");
+          const toolkit = yield* OrchestratorToolkit;
+          const status = (taskId: NodeId, includeFullTranscript?: boolean) =>
+            toolkit
+              .handle("task_status", {
+                taskId,
+                ...(includeFullTranscript === undefined ? {} : { includeFullTranscript }),
+              })
+              .pipe(
+                Stream.unwrap,
+                Stream.runCollect,
+                Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+                Effect.map((parts) => decodeTaskStatusResult(parts.at(-1)!.result)),
+              );
+          const asyncResult = yield* status(asyncTaskId);
+          assert.include(asyncResult.summary ?? "", "Verdict: PASS");
+          assert.notInclude(asyncResult.summary ?? "", "Detail ".repeat(100));
           assert.equal((yield* reads()) - beforeWait, 2);
+          assert.deepEqual(yield* status(asyncTaskId, false), asyncResult);
+          const full = yield* status(asyncTaskId, true);
+          assert.equal(full.summary, asyncBody);
+          assert.isNull(full.latestTerminalSummary);
+          assert.isBelow(
+            Buffer.byteLength(JSON.stringify(asyncResult)),
+            Buffer.byteLength(JSON.stringify(full)),
+          );
+          assert.equal((yield* status(taskId, true)).summary, "done");
+
+          const failed = yield* status(remoteTaskId);
+          assert.equal(failed.status, "failed");
+          assert.isNull(failed.childThreadId);
+          assert.include(failed.summary ?? "", "Blocker: review evidence unavailable");
+          assert.isNull(failed.latestTerminalSummary);
+          const remoteFull = yield* status(remoteTaskId, true);
+          assert.isAtMost(Buffer.byteLength(JSON.stringify(remoteFull)), 16_384);
+          assert.isDefined(remoteFull.link);
+          assert.include(remoteFull.summary ?? "", remoteFull.link!);
+          assert.isNull(remoteFull.latestTerminalSummary);
 
           // A wait that timed out did not deliver, so the completed body is fetched.
           const timedOut = yield* service
@@ -2395,14 +2444,18 @@ describe("OrchestratorMcpService provider resolution", () => {
             prompt,
             `<handoff_context chars="${`### Handoff (${taskId})\ndone`.length}">\n### Handoff (${taskId})\ndone\n</handoff_context>\n\nContinue from the handoff`,
           );
+          const running = yield* status(timeoutTaskId);
+          assert.equal(running.status, "running");
+          assert.isNull(running.summary);
+          assert.isDefined(running.next);
           timeoutSettled = true;
-          const afterTimeout = yield* service.taskStatus(scope, timeoutTaskId);
+          const afterTimeout = yield* status(timeoutTaskId);
           assert.equal(afterTimeout.summary, "timeout done");
 
           // A terminal run newer than the delivered one fetches its own body.
           laterRunStarted = true;
           const readsBeforeLaterRun = yield* reads();
-          const afterLaterRun = yield* service.taskStatus(scope, taskId);
+          const afterLaterRun = yield* status(taskId);
           assert.equal(afterLaterRun.latestTerminalRunId, laterRunId);
           assert.equal(afterLaterRun.latestTerminalSummary, "later run report");
           assert.equal((yield* reads()) - readsBeforeLaterRun, 1);
@@ -2423,7 +2476,13 @@ describe("OrchestratorMcpService provider resolution", () => {
             .taskStatus({ ...scope, capabilities: new Set(["worktree"]) }, taskId)
             .pipe(Effect.flip);
           assert.equal(denied.code, "capability_denied");
-        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+        }).pipe(
+          Effect.provide(
+            McpToolAccess.HandlersLayer.layer(OrchestratorHandlers.layer).pipe(
+              Layer.provideMerge(layerOrchestratorService.pipe(Layer.provideMerge(dependencies))),
+            ),
+          ),
+        );
       }),
   );
 

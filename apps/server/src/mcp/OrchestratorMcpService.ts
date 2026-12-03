@@ -197,7 +197,7 @@ import {
 } from "./McpInvocationContext.ts";
 import * as Metrics from "../observability/Metrics.ts";
 import * as ServerConfig from "../config.ts";
-import { acpCallerInlineCapBytes, acpCallerWaitCapMs } from "./acpCallers.ts";
+import { acpCallerInlineCapBytes, acpCallerWaitCapMs, callerInlineCapBytes } from "./acpCallers.ts";
 import {
   consumePendingPreinjectedLessonSeed,
   consumePersistedPendingPreinjectedLessonSeed,
@@ -763,8 +763,23 @@ export function formatHandoffPointer(input: {
     .join("\n");
 }
 
-// ACP harnesses have a 10 KiB inline response budget. Bound the serialized
-// task_status payload (JSON escapes included) and say where the rest lives.
+function compactTaskStatusSummary(summary: string | null): string | null {
+  if (summary === null || Buffer.byteLength(summary, "utf8") <= 640) return summary;
+  const bytes = Buffer.from(summary, "utf8");
+  let start = bytes.length - 384;
+  while ((bytes[start]! & 0xc0) === 0x80) start++;
+  const excerpt = [
+    utf8Prefix(summary, 192).trimEnd(),
+    "[Excerpt. For more, call task_status with includeFullTranscript: true.]",
+    bytes.toString("utf8", start).trimStart(),
+  ].join("\n");
+  const verdict = parseReviewVerdict(summary);
+  return verdict !== "unknown" && parseReviewVerdict(excerpt) !== verdict
+    ? `Verdict: ${verdict.toUpperCase()}\n${excerpt}`
+    : excerpt;
+}
+
+// Bound the serialized task result, including JSON escapes, and keep retrieval guidance.
 export function capTaskStatusForInline(
   result: OrchestratorMcpDelegateTaskResult,
   capBytes: number,
@@ -773,12 +788,12 @@ export function capTaskStatusForInline(
     Buffer.byteLength(JSON.stringify(value), "utf8");
   if (serializedBytes(result) <= capBytes) return result;
   const where =
-    result.childThreadId === null ? "the child thread" : `childThreadId ${result.childThreadId}`;
+    result.childThreadId === null ? (result.link ?? "the child thread") : `childThreadId ${result.childThreadId}`;
   const transfer =
     result.resultContextTransferId === null
       ? ""
       : ` or resultContextTransferId ${result.resultContextTransferId}`;
-  const hint = `[task_status truncated to the ${capBytes}-byte ACP inline budget. Read the full output with ec_thread_read on ${where}${transfer}.]`;
+  const hint = `[task_status truncated to the ${capBytes}-byte inline budget. Read the full output with ec_thread_read on ${where}${transfer}.]`;
   // summary usually duplicates latestTerminalSummary, so only one carries text.
   const useSummary = result.summary !== null;
   const text = (useSummary ? result.summary : result.latestTerminalSummary) ?? "";
@@ -1242,6 +1257,7 @@ export interface OrchestratorMcpServiceShape {
   readonly taskStatus: (
     scope: McpInvocationScope,
     taskId: NodeId,
+    includeFullTranscript?: boolean,
   ) => Effect.Effect<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure>;
   readonly cancelTask: (
     scope: McpInvocationScope,
@@ -6326,11 +6342,13 @@ const make = Effect.gen(function* () {
           null);
     const resultTransfer = taskResultTransfer(scope.thread.threadId, childProjection, task) ?? null;
     const terminalStatus = terminalRun === undefined ? null : taskStatusForRun(terminalRun);
-    const latestTerminalSummary = canExposeTaskRunResult(terminalRun)
-      ? terminalRun.id === childRun?.id
+    const derivedResultRunId = resultTransfer?.sourcePoint.runId ??
+      (task.result === null ? taskResultRun?.id : childRun?.id);
+    const latestTerminalSummary = alreadyDelivered || !canExposeTaskRunResult(terminalRun)
+      ? null
+      : derivedResult !== null && terminalRun.id === derivedResultRunId
         ? derivedResult
-        : resultText(terminalRun)
-      : null;
+        : resultText(terminalRun);
     const resultContextTransferId = resultTransfer?.id ?? null;
     const latestTerminalResultContextTransferId = resultTransferForRun(terminalRun)?.id ?? null;
     const monitorRunIds = monitorUpdateRunIds(childControls.messages);
@@ -12682,7 +12700,11 @@ const make = Effect.gen(function* () {
         ? awaitTask(scope, taskId, key, delegateInput.timeoutMs)
         : readTask(scope, taskId, true);
     }),
-    taskStatus: Effect.fn("OrchestratorMcpService.taskStatus")(function* (callerScope, taskId) {
+    taskStatus: Effect.fn("OrchestratorMcpService.taskStatus")(function* (
+      callerScope,
+      taskId,
+      includeFullTranscript = false,
+    ) {
       const scope = yield* requireThreadScope(callerScope, "task_status");
       yield* recordMcpToolTelemetry(scope.thread.threadId, "task_status");
       const result = yield* readTask(
@@ -12690,15 +12712,26 @@ const make = Effect.gen(function* () {
         taskId,
         true,
         "task-status-acknowledge",
-        true,
+        !includeFullTranscript,
         "task_status",
       );
-      const inlineCapBytes = acpCallerInlineCapBytes({
+      const inlineCapBytes = callerInlineCapBytes({
         providerInstanceId: scope.thread.providerInstanceId,
         providers: yield* loadProviders,
       });
-      if (inlineCapBytes === undefined) return result;
-      return capTaskStatusForInline(result, inlineCapBytes);
+      return capTaskStatusForInline(
+        {
+          ...result,
+          summary: includeFullTranscript ? result.summary : compactTaskStatusSummary(result.summary),
+          latestTerminalSummary:
+            result.latestTerminalSummary === result.summary
+              ? null
+              : includeFullTranscript
+                ? result.latestTerminalSummary
+                : compactTaskStatusSummary(result.latestTerminalSummary),
+        },
+        inlineCapBytes,
+      );
     }),
     cancelTask: Effect.fn("OrchestratorMcpService.cancelTask")(function* (callerScope, input) {
       const scope = yield* requireThreadScope(callerScope, "task_cancel");
