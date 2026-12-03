@@ -12,6 +12,7 @@ import {
   turnItemNeedsDetailFetch,
 } from "@egresscode/client-runtime/work-log/item-detail";
 import {
+  isWindowsAbsolutePath,
   normalizeProjectPathForComparison,
   resolveWorkspaceFilePath,
 } from "@egresscode/shared/path";
@@ -30,6 +31,15 @@ import { TimelineRowCtx, WorkGroupViewCtx, type TimelineWorkEntry } from "./time
 import { V2ItemInspector } from "./V2ItemInspector";
 import { WorkLogButton, WorkLogDetails } from "./WorkLog";
 
+function readPathKey(path: string): string {
+  const normalized = normalizeProjectPathForComparison(path);
+  const separator = isWindowsAbsolutePath(normalized) ? "\\" : "/";
+  return normalized
+    .split(separator)
+    .filter((segment) => segment !== ".")
+    .join(separator);
+}
+
 function describeRead(
   entry: TimelineWorkEntry,
   workspaceRoot: string | undefined,
@@ -38,9 +48,7 @@ function describeRead(
   const item = entry.projectedItem?.item ?? entry.structuredPayload;
   const targets = parseEcWsReadSlicesFromWorkEntry(entry, { workspaceRoot });
   const roots = new Map(
-    targets?.flatMap(({ cwd }) =>
-      cwd === null ? [] : [[normalizeProjectPathForComparison(cwd), cwd] as const],
-    ),
+    targets?.flatMap(({ cwd }) => (cwd === null ? [] : [[readPathKey(cwd), cwd] as const])),
   );
   const root =
     roots.size === 1 && targets?.every(({ cwd }) => cwd !== null)
@@ -61,12 +69,10 @@ function describeRead(
       const matchingTargets = targets?.filter(
         ({ rawPath, cwd }) =>
           cwd !== null &&
-          normalizeProjectPathForComparison(resolveWorkspaceFilePath(rawPath, cwd)) ===
-            normalizeProjectPathForComparison(resolveWorkspaceFilePath(block.slice.rawPath, cwd)),
+          readPathKey(resolveWorkspaceFilePath(rawPath, cwd)) ===
+            readPathKey(resolveWorkspaceFilePath(block.slice.rawPath, cwd)),
       );
-      const matchingRoots = new Set(
-        matchingTargets?.map(({ cwd }) => normalizeProjectPathForComparison(cwd!)),
-      );
+      const matchingRoots = new Set(matchingTargets?.map(({ cwd }) => readPathKey(cwd!)));
       const cwd = matchingRoots.size === 1 ? matchingTargets?.[0]?.cwd : undefined;
       return [{ index, slice: block.slice, cwd }];
     }) ?? [];
@@ -98,7 +104,6 @@ export function EcWsReadGroupRow({
   const gt = useGT();
   const m = useMessages();
   const [expanded, setExpanded] = useState(() => groupView?.state.expandedEntries.has(id) ?? false);
-  const [hasExpanded, setHasExpanded] = useState(expanded);
   const [selection, setSelection] = useState<string>();
   const { activeThreadEnvironmentId: environmentId, turnItemSource: source } = ctx;
   const root = workspaceRoot ?? ctx.markdownCwd;
@@ -106,8 +111,8 @@ export function EcWsReadGroupRow({
     Atom.make((get) =>
       items.map((entry) => {
         const projected = entry.projectedItem;
-        if (!hasExpanded || !projected || !turnItemNeedsDetailFetch(projected.item)) {
-          return describeRead(entry, root, hasExpanded);
+        if (!expanded || !projected || !turnItemNeedsDetailFetch(projected.item)) {
+          return describeRead(entry, root, expanded);
         }
         const input = {
           threadId: projected.sourceThreadId,
@@ -136,10 +141,8 @@ export function EcWsReadGroupRow({
     ? new Set(
         knownPaths.map(({ rawPath, cwd }) =>
           JSON.stringify([
-            cwd === null ? null : normalizeProjectPathForComparison(cwd),
-            normalizeProjectPathForComparison(
-              cwd === null ? rawPath : resolveWorkspaceFilePath(rawPath, cwd),
-            ),
+            cwd === null ? null : readPathKey(cwd),
+            readPathKey(cwd === null ? rawPath : resolveWorkspaceFilePath(rawPath, cwd)),
           ]),
         ),
       ).size
@@ -159,7 +162,7 @@ export function EcWsReadGroupRow({
     structuredReads.every(
       ({ root, recorded }) =>
         root !== undefined &&
-        normalizeProjectPathForComparison(root) === normalizeProjectPathForComparison(sharedRoot) &&
+        readPathKey(root) === readPathKey(sharedRoot) &&
         recorded.every(({ cwd }) => cwd !== undefined),
     );
   const choices = expanded
@@ -197,7 +200,6 @@ export function EcWsReadGroupRow({
   const toggle = () => {
     const next = !expanded;
     setExpanded(next);
-    if (next) setHasExpanded(true);
     if (groupView) {
       if (next) groupView.state.expandedEntries.add(id);
       else groupView.state.expandedEntries.delete(id);

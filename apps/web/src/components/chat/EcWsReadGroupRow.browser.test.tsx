@@ -229,3 +229,43 @@ it("selects by recorded block position even when the request order differs", asy
   await expect.element(screen.getByText("permission denied", { exact: true })).toBeVisible();
   expect(screen.container.querySelector('[data-ws-read-source-line="3"]')).toBeNull();
 });
+
+it("does not fetch a read that arrives after a group is collapsed", async () => {
+  const fetched = item(recorded);
+  const detail = vi.fn(() => Atom.make(Effect.succeed({ item: fetched.item })));
+  const source: TurnItemSource = {
+    detail,
+    commandOutput: () => {
+      throw new Error("Expected recorded item detail");
+    },
+  };
+  const entries = [entry("first"), entry("second")];
+  await using screen = await render(section(entries, ["first", "first"], false, source));
+  const group = screen.getByRole("button", { name: /Read workspace files \(2\)/ });
+  await group.click();
+  await expect.element(group).toHaveAttribute("aria-expanded", "true");
+  await group.click();
+  await expect.element(group).toHaveAttribute("aria-expanded", "false");
+  const omitted = entry("third", {
+    ...fetched,
+    item: { ...fetched.item, output: null, outputOmitted: true },
+  });
+  await screen.rerender(section([...entries, omitted], ["first", "first", "first"], false, source));
+  const updated = screen.getByRole("button", { name: /Read workspace files \(3\)/ });
+  await expect.element(updated).toHaveAttribute("aria-expanded", "false");
+  expect(detail).not.toHaveBeenCalled();
+  await updated.click();
+  expect(detail).toHaveBeenCalled();
+});
+
+it("counts equivalent relative paths once and retains the current-file action", async () => {
+  const entries = [
+    entry("first", item(recorded, "completed", { root, path: "./src/app.ts" })),
+    entry("second"),
+  ];
+  await using screen = await render(section(entries, ["first", "first"]));
+  const group = screen.getByRole("button", { name: /Read workspace files \(2\)/ });
+  await expect.element(group.getByText("1 file", { exact: true })).toBeVisible();
+  await group.click();
+  await expect.element(screen.getByRole("button", { name: /^Preview src\/app\.ts/ })).toBeVisible();
+});
