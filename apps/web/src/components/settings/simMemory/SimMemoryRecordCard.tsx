@@ -32,6 +32,7 @@ export function SimMemoryRecordCard({
   const status = effectiveSimMemoryStatus(record);
   const stats = summarizeSimMemoryRecordStats(record);
   const group = effectiveSimMemoryProblemGroup(record);
+  const source = record.model ?? record.providerInstanceId;
 
   return (
     <button
@@ -57,6 +58,14 @@ export function SimMemoryRecordCard({
           {showEnvironmentBadge && <RecordLabel>{environmentLabel ?? environmentId}</RecordLabel>}
           {record.scope === "project" && projectLabel && <RecordLabel>{projectLabel}</RecordLabel>}
         </span>
+        {source && (
+          <span className="flex flex-wrap gap-x-1.5 text-xs wrap-anywhere">
+            <span className="text-muted-foreground">
+              {record.model ? gt("Source model") : gt("Source provider")}
+            </span>
+            <span>{source}</span>
+          </span>
+        )}
         <span className="flex flex-wrap gap-x-3 gap-y-1 text-xs tabular-nums text-muted-foreground wrap-anywhere">
           <span>{gt("Revision {revision}", { revision: record.revision })}</span>
           {stats.modelCount === 0 ? (

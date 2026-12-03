@@ -193,7 +193,8 @@ export const LessonToolkit = Toolkit.make(
     .annotate(Tool.OpenWorld, false)
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("ec_lesson_add", {
-    description: "Record a lesson.",
+    description:
+      "Record a lesson. Set model only to the exact provider-reported model that executed this turn. Omit it if unknown. Do not guess or use the requested or UI model.",
     parameters: Schema.Struct({
       text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500)),
       root: WorkspaceRoot,

@@ -926,6 +926,7 @@ const handlers = {
   ec_lesson_add: McpToolAccess.actsAsCaller(
     (input: Tool.Parameters<typeof LessonToolkit.tools.ec_lesson_add>) =>
       Effect.gen(function* () {
+        const { thread } = yield* McpInvocationContext.McpInvocationContext;
         const { root, selected, overlay, stateDir, projectId } = yield* resolveLessonRoot(
           input.root,
         );
@@ -1032,10 +1033,13 @@ const handlers = {
                 lessonSeverityRank(lessonSeverity) >= lessonSeverityRank(existing.entry.severity)
                   ? lessonSeverity
                   : existing.entry.severity;
+              // A duplicate adds evidence, not a new author.
+              const { model: _model, providerInstanceId: _providerInstanceId, ...evidence } =
+                simMetadata ?? {};
               const mergedExtraMetadata =
-                simMetadata === undefined
+                Object.keys(evidence).length === 0
                   ? existing.extraMetadata
-                  : { ...existing.extraMetadata, ...simMetadata };
+                  : { ...existing.extraMetadata, ...evidence };
               const updated: LessonEntry = {
                 ...existing.entry,
                 updatedAt,
@@ -1066,6 +1070,12 @@ const handlers = {
               };
             }
 
+            // Thread credentials identify the provider, but are shared across model turns.
+            const sourceProvider = thread?.providerInstanceId;
+            const creationMetadata =
+              input.providerInstanceId !== undefined || sourceProvider === undefined
+                ? simMetadata
+                : { ...simMetadata, providerInstanceId: sourceProvider };
             const id = allocateLessonId(lessonText, snapshot.merged);
             const lesson: LessonEntry = {
               id,
@@ -1076,12 +1086,12 @@ const handlers = {
               ...(lessonRoles.length > 0 ? { roles: lessonRoles } : {}),
               ...(lessonPaths.length > 0 ? { paths: lessonPaths } : {}),
               ...(lessonSeverity !== undefined ? { severity: lessonSeverity } : {}),
-              ...(simMetadata !== undefined ? { extraMetadata: simMetadata } : {}),
+              ...(creationMetadata !== undefined ? { extraMetadata: creationMetadata } : {}),
             };
             const nextContent = applyLessonInsert(
               snapshot.stored,
               lesson,
-              simMetadata !== undefined ? { extraMetadata: simMetadata } : {},
+              creationMetadata !== undefined ? { extraMetadata: creationMetadata } : {},
             );
             const content =
               !snapshot.overlay.exists && nextContent.length > 0 && !nextContent.endsWith("\n")

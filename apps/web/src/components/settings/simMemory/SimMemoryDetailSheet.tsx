@@ -58,7 +58,7 @@ export function SimMemoryDetailSheet({
         if (!nextOpen) onClose();
       }}
     >
-      <SheetPopup>
+      <SheetPopup layer="dialog">
         <SheetHeader className="shrink-0">
           <div className="min-w-0 pe-8">
             <SheetTitle>{gt("Memory record")}</SheetTitle>

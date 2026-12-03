@@ -10,6 +10,10 @@ import {
   DeviceId,
   DeviceOperationError,
   EnvironmentId,
+  MessageId,
+  NodeId,
+  type OrchestrationV2ProviderTurn,
+  type OrchestrationV2Run,
   type OrchestrationV2Subagent,
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
@@ -17,12 +21,16 @@ import {
   ProjectId,
   ProviderInstanceId,
   ProviderInteractionMode,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
   RunId,
   RuntimeMode,
   ThreadId,
 } from "@egresscode/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -2731,6 +2739,10 @@ const makeWorkspaceSupportLayer = (input: {
   readonly threadProjects: Readonly<Record<string, ProjectId>>;
   readonly threadWorktrees?: Readonly<Record<string, string>>;
   readonly parentOf?: (id: ThreadId) => ThreadId | undefined;
+  readonly lessonTurnRecords?: (id: ThreadId) => {
+    readonly runs: readonly OrchestrationV2Run[];
+    readonly providerTurns: readonly OrchestrationV2ProviderTurn[];
+  };
   readonly lessonRuns?: (id: ThreadId) => ReadonlyArray<{
     ordinal: number;
     workspacePreparation: { type: "root"; root?: string };
@@ -2793,7 +2805,10 @@ const makeWorkspaceSupportLayer = (input: {
     Layer.mock(ThreadManagementService.ThreadManagementService)({
       getThreadShell: (id) => Effect.succeed(threadShell(id)),
       getThreadRecords: (id) =>
-        Effect.succeed(McpToolAccessTestkit.idleThreadProjection(threadShell(id))),
+        Effect.succeed({
+          ...McpToolAccessTestkit.idleThreadProjection(threadShell(id)),
+          ...input.lessonTurnRecords?.(id),
+        }),
       getProjectThreadRecords: ({ threadId }) =>
         Effect.succeed({
           thread: null,
@@ -3519,6 +3534,50 @@ const checkLessonRootSpelling = (
         },
       });
       let ancestorOnly = false;
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const attemptId = RunAttemptId.make("lesson-author-attempt");
+      let executedModel: string | undefined;
+      const run: OrchestrationV2Run = {
+        threadId,
+        id: RunId.make("lesson-author-run"),
+        ordinal: 1,
+        status: "running",
+        providerInstanceId,
+        modelSelection: { instanceId: providerInstanceId, model: "requested-model" },
+        activeAttemptId: attemptId,
+        providerThreadId: null,
+        userMessageId: MessageId.make("lesson-author-message"),
+        rootNodeId: null,
+        requestedAt: DateTime.makeUnsafe("2026-11-10T00:00:00Z"),
+        startedAt: null,
+        completedAt: null,
+        checkpointId: null,
+        contextHandoffId: null,
+      };
+      let currentRun = run;
+      const providerTurn = (
+        ordinal: number,
+        runAttemptId: RunAttemptId,
+        model?: string,
+      ): OrchestrationV2ProviderTurn => ({
+        id: ProviderTurnId.make(`lesson-turn-${ordinal}`),
+        providerThreadId: ProviderThreadId.make("lesson-provider-thread"),
+        nodeId: NodeId.make("lesson-provider-node"),
+        ordinal,
+        runAttemptId,
+        nativeTurnRef: null,
+        status: "running",
+        startedAt: null,
+        completedAt: null,
+        ...(model === undefined ? {} : { model }),
+      });
+      const registry = yield* McpSessionRegistry.__testing.make().pipe(
+        Effect.provideService(ServerEnvironment.ServerEnvironment, {
+          getEnvironmentId: Effect.succeed(environmentId),
+        } as ServerEnvironment.ServerEnvironment["Service"]),
+        Effect.provide(NodeCrypto.layer),
+      );
+      const credential = yield* registry.issue({ threadId, providerInstanceId });
       const ancestor = ThreadId.make("lesson-http-ancestor");
       let useProjectDefault = false;
       let proof: { projectId: ProjectId; root: string } | undefined = { projectId, root: alias };
@@ -3527,6 +3586,13 @@ const checkLessonRootSpelling = (
         threadProjects: { [threadId]: projectId, [ancestor]: projectId },
         parentOf: (id) => (ancestorOnly && id === threadId ? ancestor : undefined),
         ...(!posix && { threadWorktrees: { [threadId]: alias } }),
+        lessonTurnRecords: (id) => ({
+          runs: id === threadId ? [currentRun] : [],
+          providerTurns: [
+            providerTurn(1, attemptId, "executed-model"),
+            providerTurn(2, RunAttemptId.make("lesson-next-attempt"), executedModel),
+          ],
+        }),
         lessonRuns: (id) =>
           ancestorOnly && id === threadId
             ? []
@@ -3585,13 +3651,7 @@ const checkLessonRootSpelling = (
               mapped ? mappedState : { prefix: "ec-lesson-http-state-" },
             ),
             ServerSettings.layerTest(),
-            Layer.mock(McpSessionRegistry.McpSessionRegistry)({
-              resolve: () =>
-                Effect.succeed({
-                  ...invocation,
-                  capabilities: new Set(["orchestration" as const]),
-                }),
-            }),
+            Layer.succeed(McpSessionRegistry.McpSessionRegistry, registry),
           ).pipe(
             Layer.provideMerge(Layer.succeed(FileSystem.FileSystem, checkedFs)),
             Layer.provideMerge(support),
@@ -3612,7 +3672,7 @@ const checkLessonRootSpelling = (
         const response = yield* client.post("/mcp", {
           headers: {
             accept: "application/json, text/event-stream",
-            authorization: "Bearer lesson-test",
+            authorization: credential.config.authorizationHeader,
             "mcp-protocol-version": version,
             "mcp-method": "tools/call",
             "mcp-name": name,
@@ -3654,8 +3714,57 @@ const checkLessonRootSpelling = (
         }
       }
       expect(probes).toEqual([]);
-      const added = yield* call("ec_lesson_add", { root: registered, text: "Overlay lesson." });
-      expect.soft(added.isError, added.content[0]?.text).toBe(false);
+      const addLesson = Effect.fn("test.addLesson")(function* (text: string, model?: string) {
+        const added = yield* call("ec_lesson_add", { root: registered, text, model });
+        expect(added.isError, added.content[0]?.text).toBe(false);
+        return decodeJsonText(added.content[0]!.text) as {
+          lesson: unknown;
+          deduplicated: boolean;
+        };
+      });
+      const { lesson: explicit } = yield* addLesson("Overlay lesson.", "known-model");
+      expect.soft(explicit).toMatchObject({ model: "known-model", providerInstanceId });
+
+      // The same credential cannot tell whether a call belongs to this run or its predecessor.
+      currentRun = {
+        ...run,
+        id: RunId.make("lesson-next-run"),
+        ordinal: 2,
+        activeAttemptId: RunAttemptId.make("lesson-next-attempt"),
+        modelSelection: { instanceId: providerInstanceId, model: "next-requested-model" },
+      };
+      executedModel = "next-executed-model";
+      const { lesson: delayed } = yield* addLesson(
+        "Do not attribute a delayed call to the next run.",
+      );
+      expect.soft(delayed).toMatchObject({ providerInstanceId });
+      expect.soft(delayed).not.toHaveProperty("model");
+      executedModel = undefined;
+      const { lesson: unreported } = yield* addLesson("Do not use the requested snapshot.");
+      expect.soft(unreported).toMatchObject({ providerInstanceId });
+      expect.soft(unreported).not.toHaveProperty("model");
+
+      const repeated = yield* addLesson("Overlay lesson.");
+      expect.soft(repeated).toMatchObject({
+        deduplicated: true,
+        lesson: { model: "known-model", providerInstanceId },
+      });
+      currentRun = { ...currentRun, status: "completed" };
+      const { lesson: finished } = yield* addLesson("Provider identity persists after completion.");
+      expect.soft(finished).toMatchObject({ providerInstanceId });
+      expect.soft(finished).not.toHaveProperty("model");
+
+      for (const [query, expected] of [
+        ["Overlay lesson.", { model: "known-model", occurrences: 2 }],
+        ["Do not attribute a delayed call", {}],
+        ["Do not use the requested snapshot", {}],
+      ] as const) {
+        const stored = yield* call("ec_lesson_search", { root: registered, query });
+        const { lessons } = decodeJsonText(stored.content[0]!.text) as { lessons: unknown[] };
+        expect(lessons).toHaveLength(1);
+        expect.soft(lessons[0]).toMatchObject({ providerInstanceId, ...expected });
+        if (!("model" in expected)) expect.soft(lessons[0]).not.toHaveProperty("model");
+      }
       for (const invalid of [
         undefined,
         { projectId, root: unknown },
