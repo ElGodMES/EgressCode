@@ -37,6 +37,7 @@ import {
   workEntryHiddenByToolCallVisibility,
   workEntryMcpWrapper,
 } from "@egresscode/client-runtime/work-log/presentation";
+import { getEcWsReadRunEnd } from "@egresscode/client-runtime/work-log/ec-ws-read-slices";
 import { isEcWsReplaceWorkEntry } from "@egresscode/client-runtime/work-log/tool-diff";
 import {
   deriveRevertTurnCountByUserMessageId,
@@ -551,6 +552,7 @@ type MessagesTimelineRowContent =
       createdAt: string;
       groupedEntries: WorkLogEntry[];
       isExpandedToolGroup: boolean;
+      workspaceReadRunIdByEntryId?: ReadonlyMap<string, string>;
       displayLabel?: string;
     }
   | {
@@ -1605,6 +1607,27 @@ function deriveTimelineTurnFolds(
 
 type TimelineWorkEntry = Extract<TimelineEntry, { kind: "work" }>;
 
+function deriveWorkspaceReadRunIds(entries: readonly TimelineEntry[]) {
+  const runIds = new Map<string, string>();
+  for (let start = 0; start < entries.length;) {
+    const end = getEcWsReadRunEnd(
+      entries,
+      start,
+      (entry) => (entry.kind === "work" ? entry.entry : null),
+      (first, next) =>
+        timelineEntryRunId(first) === timelineEntryRunId(next) &&
+        first.attempt?.id === next.attempt?.id,
+    );
+    const first = entries[start]!;
+    for (let index = start; index < end; index += 1) {
+      const entry = entries[index]!;
+      if (entry.kind === "work") runIds.set(entry.entry.id, first.id);
+    }
+    start = Math.max(start + 1, end);
+  }
+  return runIds;
+}
+
 function splitWorkRunAtWorkspaceEditGroups(entries: ReadonlyArray<TimelineWorkEntry>) {
   const segments: Array<{ start: number; end: number; workspaceEditRun: boolean }> = [];
   let segmentStart = 0;
@@ -1661,6 +1684,8 @@ export function deriveMessagesTimelineRows(input: {
   workspaceRoot?: string | undefined;
   revealedMessageId?: MessageId | null;
 }): MessagesTimelineRow[] {
+  // Visibility can hide boundaries that still separate read cards.
+  const workspaceReadRunIds = deriveWorkspaceReadRunIds(input.timelineEntries);
   const timelineEntries = timelineRowEntries(input);
   const embeddedResultRunIds = new Set<RunId>();
   for (const entry of timelineEntries) {
@@ -1773,6 +1798,7 @@ export function deriveMessagesTimelineRows(input: {
     for (let index = timelineEntries.length - 1; index >= activeTurnHeaderIndex; index -= 1) {
       const entry = timelineEntries[index]!;
       const nextWorkEntry = activeToolEntries.at(-1)?.entry;
+      const readRunId = entry.kind === "work" ? workspaceReadRunIds.get(entry.entry.id) : undefined;
       if (
         entry.kind !== "work" ||
         (nextWorkEntry &&
@@ -1783,6 +1809,10 @@ export function deriveMessagesTimelineRows(input: {
             nextWorkEntry &&
             isEcWsReplaceWorkEntry(nextWorkEntry) &&
             isEcWsReplaceWorkEntry(entry.entry)
+          ) &&
+          !(
+            readRunId !== undefined &&
+            (nextWorkEntry === undefined || workspaceReadRunIds.get(nextWorkEntry.id) === readRunId)
           )) ||
         entry.entry.sourceActivityKind === "runtime.error" ||
         entry.entry.itemType === "system_notice" ||
@@ -1815,6 +1845,15 @@ export function deriveMessagesTimelineRows(input: {
     const { start, end } = lastWorkspaceEditRun;
     activeToolEntries.splice(0, end < activeToolEntries.length ? end : start);
   }
+  const lastActiveEntry = activeToolEntries.at(-1);
+  const activeWorkspaceReadRunId =
+    lastActiveEntry && workspaceReadRunIds.get(lastActiveEntry.entry.id);
+  if (activeWorkspaceReadRunId !== undefined) {
+    const lastBoundary = activeToolEntries.findLastIndex(
+      ({ entry }) => workspaceReadRunIds.get(entry.id) !== activeWorkspaceReadRunId,
+    );
+    activeToolEntries.splice(0, lastBoundary + 1);
+  }
   const visibleActiveToolEntries = activeToolEntries.filter((entry) =>
     workEntryIsVisibleInGroup(entry.entry, true),
   );
@@ -1846,7 +1885,9 @@ export function deriveMessagesTimelineRows(input: {
         (entry.runId ?? null) === (visibleActiveToolEntries[0]!.entry.runId ?? null),
     );
   const activeWorkRow =
-    activeWorkAnchor && activeWorkspaceEditGroup
+    activeWorkAnchor &&
+    (activeWorkspaceEditGroup ||
+      (activeWorkspaceReadRunId !== undefined && visibleActiveToolEntries.length > 0))
       ? {
           kind: "work" as const,
           id: activeWorkAnchor.id,
@@ -2122,7 +2163,9 @@ export function deriveMessagesTimelineRows(input: {
     }
 
     if (timelineEntry.kind === "work") {
+      const readRunId = workspaceReadRunIds.get(timelineEntry.entry.id);
       if (
+        readRunId !== undefined ||
         isPendingApproval(timelineEntry.entry) ||
         (timelineEntry.entry.runId != null && itemizedRunIds.has(timelineEntry.entry.runId)) ||
         (timelineEntry.entry.itemType === "error" &&
@@ -2136,7 +2179,7 @@ export function deriveMessagesTimelineRows(input: {
       ) {
         const groupedEntries = [timelineEntry.entry];
         if (
-          isEcWsReplaceWorkEntry(timelineEntry.entry) &&
+          (readRunId !== undefined || isEcWsReplaceWorkEntry(timelineEntry.entry)) &&
           !isPendingApproval(timelineEntry.entry)
         ) {
           let cursor = index + 1;
@@ -2146,7 +2189,9 @@ export function deriveMessagesTimelineRows(input: {
               next?.kind !== "work" ||
               (next.entry.runId ?? null) !== (timelineEntry.entry.runId ?? null) ||
               next.attempt?.id !== timelineEntry.attempt?.id ||
-              !isEcWsReplaceWorkEntry(next.entry) ||
+              (readRunId !== undefined
+                ? workspaceReadRunIds.get(next.entry.id) !== readRunId
+                : !isEcWsReplaceWorkEntry(next.entry)) ||
               isPendingApproval(next.entry) ||
               activeWorkEntryIds.has(next.id) ||
               collapsedEntryIds.has(next.id) ||
@@ -2159,13 +2204,23 @@ export function deriveMessagesTimelineRows(input: {
           }
           index = cursor - 1;
         }
-        nextRows.push({
-          kind: "work",
-          id: timelineEntry.id,
-          createdAt: timelineEntry.createdAt,
-          groupedEntries,
-          isExpandedToolGroup: false,
-        });
+        const visibleEntries =
+          readRunId === undefined
+            ? groupedEntries
+            : groupedEntries.filter((entry) =>
+                workEntryIsVisibleInGroup(entry, workEntryIsInActiveRun(entry)),
+              );
+        if (visibleEntries.length > 0) {
+          nextRows.push({
+            kind: "work",
+            id: timelineEntry.id,
+            createdAt: timelineEntry.createdAt,
+            groupedEntries: visibleEntries,
+            isExpandedToolGroup: false,
+          });
+          if (readRunId !== undefined)
+            hasActivityRow ||= visibleEntries.some(workEntryIsInActiveRun);
+        }
         continue;
       }
       const workRun: TimelineWorkEntry[] = [timelineEntry];
@@ -2177,6 +2232,7 @@ export function deriveMessagesTimelineRows(input: {
         if (
           !nextEntry ||
           nextEntry.kind !== "work" ||
+          workspaceReadRunIds.has(nextEntry.entry.id) ||
           nextEntry.entry.sourceActivityKind === "context-compaction" ||
           (nextEntry.entry.itemType === "error" &&
             nextEntry.entry.toolLifecycleStatus === "failed") ||
@@ -2504,7 +2560,7 @@ export function deriveMessagesTimelineRows(input: {
     !setupOwnsWorkingSlot &&
     !hasActiveCompaction &&
     !compactionOnlyRunFinished &&
-    ((latestToolFailed && !activeWorkspaceEditGroup) ||
+    ((latestToolFailed && activeWorkRow?.kind !== "work") ||
       (!hasActivityRow && !input.pendingApprovalRequestIds?.size))
   ) {
     const failedGroupAnchor = latestToolFailed ? activeWorkAnchor : undefined;
@@ -2547,6 +2603,20 @@ export function deriveMessagesTimelineRows(input: {
   );
   return result.map((row, index) => {
     const continuesWorkLog = timelineRowIsWorkLog(row) && timelineRowIsWorkLog(result[index + 1]);
+    if (row.kind === "work" && workspaceReadRunIds.size > 0) {
+      const workspaceReadRunIdByEntryId = new Map<string, string>();
+      for (const entry of row.groupedEntries) {
+        const runId = workspaceReadRunIds.get(entry.id);
+        if (runId !== undefined) workspaceReadRunIdByEntryId.set(entry.id, runId);
+      }
+      if (workspaceReadRunIdByEntryId.size > 0) {
+        return {
+          ...row,
+          workspaceReadRunIdByEntryId,
+          ...(continuesWorkLog ? { continuesWorkLog: true } : {}),
+        };
+      }
+    }
     if (row.kind === "work-live" && row.actor && index !== liveActorIndex) {
       return { ...row, hideActor: true, ...(continuesWorkLog ? { continuesWorkLog: true } : {}) };
     }
@@ -3015,6 +3085,7 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
       return (
         a.isExpandedToolGroup === bw.isExpandedToolGroup &&
         a.displayLabel === bw.displayLabel &&
+        shallow(a.workspaceReadRunIdByEntryId, bw.workspaceReadRunIdByEntryId) &&
         Equal.equals(a.groupedEntries, bw.groupedEntries)
       );
     }

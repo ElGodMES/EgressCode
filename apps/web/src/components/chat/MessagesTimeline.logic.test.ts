@@ -79,6 +79,176 @@ describe("resolveAssistantMessageCopyState", () => {
 });
 
 describe("deriveMessagesTimelineRows", () => {
+  describe("workspace read runs", () => {
+    const at = "2026-11-06T00:00:00Z";
+    const runId = RunId.make("read-run");
+    const work = (
+      id: string,
+      toolTitle = "eccode.ec_ws_read",
+      status: "completed" | "inProgress" | "failed" = "completed",
+      sourceRunId: RunId | null = runId,
+    ): Extract<TimelineEntry, { kind: "work" }> => ({
+      kind: "work",
+      id,
+      createdAt: at,
+      entry: {
+        id,
+        createdAt: at,
+        label: toolTitle,
+        toolTitle,
+        tone: status === "failed" ? "error" : "tool",
+        itemType: "dynamic_tool",
+        toolLifecycleStatus: status,
+        runId: sourceRunId,
+      },
+    });
+    const derive = (
+      timelineEntries: TimelineEntry[],
+      overrides: Partial<Parameters<typeof deriveMessagesTimelineRows>[0]> = {},
+    ) =>
+      deriveMessagesTimelineRows({
+        timelineEntries,
+        isWorking: false,
+        turnDiffSummaries: [],
+        supportsConversationRollback: false,
+        expandedRunIds: new Set([runId]),
+        ...overrides,
+      });
+    const workRows = (rows: MessagesTimelineRow[]) =>
+      rows
+        .filter((row) => row.kind === "work")
+        .map((row) => [row.id, row.groupedEntries.map((entry) => entry.id)]);
+
+    it("keeps the first card ID from the first live read through completion", () => {
+      const live = {
+        isWorking: true,
+        latestRun: { runId, status: "running" as const, startedAt: at, completedAt: null },
+      };
+      expect(workRows(derive([work("read-a", undefined, "inProgress")], live))).toEqual([
+        ["read-a", ["read-a"]],
+      ]);
+      expect(
+        workRows(derive([work("read-a"), work("read-b", undefined, "inProgress")], live)),
+      ).toEqual([["read-a", ["read-a", "read-b"]]]);
+      expect(workRows(derive([work("read-a"), work("read-b")]))).toEqual([
+        ["read-a", ["read-a", "read-b"]],
+      ]);
+    });
+
+    it.each(["showAll", "hideSuccessful"] as const)(
+      "preserves boundaries around workspace edits and runless work with %s",
+      (toolCallVisibility) => {
+        const rows = derive(
+          [
+            work("read-a", undefined, "failed"),
+            work("read-b", undefined, "failed"),
+            work("edit-a", "Edited workspace files"),
+            work("edit-b", "Edited workspace files"),
+            work("read-c", undefined, "failed"),
+            work("read-d", undefined, "failed", null),
+            work("read-e", undefined, "failed", null),
+          ],
+          { toolCallVisibility },
+        );
+        expect(workRows(rows)).toEqual([
+          ["read-a", ["read-a", "read-b"]],
+          ...(toolCallVisibility === "showAll" ? [["edit-a", ["edit-a", "edit-b"]]] : []),
+          ["read-c", ["read-c"]],
+          ["read-d", ["read-d", "read-e"]],
+        ]);
+      },
+    );
+
+    it("does not join reads across an attempt change or a promptless restart", () => {
+      const firstAttempt = {
+        id: RunAttemptId.make("first-attempt"),
+        runId,
+        attemptOrdinal: 1,
+        rootNodeId: NodeId.make("first-node"),
+        status: "running" as const,
+        completedAt: null,
+      };
+      const restartedRunId = RunId.make("restarted-run");
+      const rows = derive(
+        [
+          { ...work("read-a"), attempt: firstAttempt },
+          {
+            ...work("read-b"),
+            attempt: { ...firstAttempt, id: RunAttemptId.make("next-attempt") },
+          },
+          work("read-c", undefined, "completed", restartedRunId),
+          work("read-d", undefined, "completed", restartedRunId),
+        ],
+        { expandedRunIds: new Set([runId, restartedRunId]) },
+      );
+      expect(workRows(rows)).toEqual([
+        ["read-a", ["read-a"]],
+        ["read-b", ["read-b"]],
+        ["read-c", ["read-c", "read-d"]],
+      ]);
+    });
+
+    it("keeps adjacent failed reads separate when zen hides the intervening assistant text", () => {
+      const intermediate: TimelineEntry = {
+        kind: "message",
+        id: "intermediate",
+        createdAt: at,
+        message: {
+          id: MessageId.make("intermediate"),
+          runId,
+          role: "assistant",
+          createdAt: at,
+          updatedAt: at,
+          text: "I will check another file.",
+          streaming: false,
+        },
+      };
+      const rows = derive(
+        [
+          work("read-a", undefined, "failed"),
+          intermediate,
+          work("read-b", undefined, "failed"),
+          {
+            ...intermediate,
+            id: "final",
+            message: { ...intermediate.message, id: MessageId.make("final") },
+          },
+        ],
+        { toolCallVisibility: "zen" },
+      );
+      expect(rows.some((row) => row.id === "intermediate")).toBe(false);
+      expect(workRows(rows)).toEqual([
+        ["read-a", ["read-a"]],
+        ["read-b", ["read-b"]],
+      ]);
+    });
+
+    it("preserves the read boundary in an expanded live section after filtering work", () => {
+      const live = {
+        isWorking: true,
+        latestRun: { runId, status: "running" as const, startedAt: at, completedAt: null },
+        expandedWorkGroupIds: new Set(["work-group:read-a"]),
+        toolCallVisibility: "hideSuccessful" as const,
+      };
+      const rows = derive(
+        [
+          work("read-a", undefined, "inProgress"),
+          work("hidden", "Edited workspace files"),
+          work("read-b", undefined, "inProgress"),
+          work("other", "Other tool", "inProgress"),
+        ],
+        live,
+      );
+      const expanded = rows.find((row) => row.kind === "work" && row.isExpandedToolGroup);
+      expect(expanded).toMatchObject({
+        groupedEntries: [{ id: "read-a" }, { id: "read-b" }, { id: "other" }],
+        workspaceReadRunIdByEntryId: new Map([
+          ["read-a", "read-a"],
+          ["read-b", "read-b"],
+        ]),
+      });
+    });
+  });
   it.each([
     ["edit-3", "error"],
     ["read-1", "error"],
