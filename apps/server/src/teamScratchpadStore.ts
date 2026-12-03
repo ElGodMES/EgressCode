@@ -1284,7 +1284,7 @@ const checkChecklistRevision = (input: {
       return new OrchestratorMcpFailure({
         code: "invalid_request",
         message:
-          "A partial checklist snapshot cannot authorize a replacement. Use a complete checklist revision or pass the partial token to an item-scoped mutation.",
+          "A partial checklist snapshot cannot authorize a replacement until every item of this revision has been read in full. Reconcile remaining items and details at this revision and retry, or pass the partial token to an item-scoped mutation.",
       });
     }
     const expectedRevision = normalizeChecklistExpectedRevision(expected)!;
