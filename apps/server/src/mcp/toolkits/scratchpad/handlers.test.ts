@@ -1216,7 +1216,7 @@ it.effect.each([
         const payload = JSON.parse(failure.message.slice(failure.message.indexOf("{")));
         expect(payload).toMatchObject({
           error,
-          currentRevision: revision,
+          currentRevision: `${revision}:partial`,
           ...(expectedRevision === undefined ? {} : { expectedRevision }),
           truncated: true,
           totalItems: 40,
@@ -1224,6 +1224,20 @@ it.effect.each([
         expect(payload.omittedItemCount).toBe(40 - payload.items.length);
         expect(payload.omittedItemCount).toBeGreaterThan(0);
         expect(payload.note).toContain('ec_checklist(action="read", offset=');
+        const partialRetryFailure = yield* expectMcpFailure(
+          lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "set",
+              items: payload.items.map(({ id, text, status }: { id: string; text: string; status: "pending" }) => ({
+                id,
+                text,
+                status,
+              })),
+              expectedRevision: payload.currentRevision,
+            }),
+          ),
+        );
+        expect(partialRetryFailure.message).toContain("partial checklist snapshot");
         expect((yield* readTeamScratchpad(threadId)).checklist).toEqual(items);
       }).pipe(Effect.provide(makeLayer(threadId, false)));
     }),
@@ -1316,12 +1330,12 @@ it.effect(
           expect(Buffer.byteLength(JSON.stringify(targeted), "utf8")).toBeLessThanOrEqual(16_384);
           expect(targeted.revision).toMatch(/:partial$/);
           expect(targeted.truncated).toBe(true);
-          expect(targeted.detailTotal).toBe(files.length);
+          expect(targeted.detailTotal).toBe(files.length + 2);
           const retainedFiles = targeted.items[0]?.files ?? [];
           expect(retainedFiles.length).toBeGreaterThan(50);
           expect(retainedFiles.length).toBeLessThan(files.length);
           expect(retainedFiles).toEqual(files.slice(0, retainedFiles.length));
-          expect(targeted.nextDetailOffset).toBe(retainedFiles.length);
+          expect(targeted.nextDetailOffset).toBe(retainedFiles.length + 2);
 
           const recoveredFromInitial = [...retainedFiles];
           let nextOffset: number | undefined = targeted.nextDetailOffset;
@@ -1337,7 +1351,7 @@ it.effect(
             expect(Buffer.byteLength(JSON.stringify(page), "utf8")).toBeLessThanOrEqual(16_384);
             expect(page.revision).toMatch(/:partial$/);
             expect(page.truncated).toBe(true);
-            expect(page.detailTotal).toBe(files.length);
+            expect(page.detailTotal).toBe(files.length + 2);
             recoveredFromInitial.push(...(page.items[0]?.files ?? []));
             nextOffset = page.nextDetailOffset;
           }
@@ -1358,7 +1372,7 @@ it.effect(
             expect(Buffer.byteLength(JSON.stringify(page), "utf8")).toBeLessThanOrEqual(16_384);
             expect(page.revision).toMatch(/:partial$/);
             expect(page.truncated).toBe(true);
-            expect(page.detailTotal).toBe(files.length);
+            expect(page.detailTotal).toBe(files.length + 2);
             recoveredFromZero.push(...(page.items[0]?.files ?? []));
             offset = page.nextDetailOffset;
           }
@@ -1501,6 +1515,108 @@ it.effect(
           );
           expect(secondEvidencePage.nextDetailOffset).toBeUndefined();
           expect(secondEvidencePage.items[0]?.verificationEvidence).toEqual([secondEvidence]);
+        }).pipe(Effect.provide(makeLayer(threadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_checklist terminates offset=0 cursor loops and recovers multibyte verifyCmd/acceptanceCriteria",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-checklist-multibyte-" }),
+          ),
+        );
+        const threadId = ThreadId.make("thread-checklist-multibyte");
+        const makeLayer = makeCallerLayer({ [threadId]: liveThreadShell(threadId) }, configLayer);
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const scope = yield* teamScratchpadScope(threadId);
+          const verifyCmd = "い".repeat(2_000);
+          const acceptanceCriteria = "あ".repeat(4_000);
+          yield* mutateTeamChecklist(scope, {
+            action: "set",
+            items: [
+              { id: "sibling", text: "Sibling item", status: "pending" },
+              {
+                id: "boundary-evidence",
+                text: "Boundary receipt",
+                status: "pending",
+                verificationEvidence: [
+                  {
+                    kind: "test",
+                    passed: true,
+                    summary: "Boundary summary",
+                    receiptId: "r".repeat(16_100),
+                    recordedAt: isoAtOffsetMs(1000),
+                  },
+                ],
+              },
+              {
+                id: "multibyte-scalar",
+                text: "Multibyte scalar details",
+                status: "in_progress",
+                verifyCmd,
+                acceptanceCriteria,
+              },
+            ],
+          });
+
+          // P2 (offset=0 cursor termination): bare 16,100-char receiptId read drops evidence -> offset=0 -> terminates.
+          const boundaryInitial = (yield* lastResult(
+            toolkit.handle("ec_checklist", { action: "read", id: "boundary-evidence" }),
+          ))!;
+          expect(Buffer.byteLength(JSON.stringify(boundaryInitial), "utf8")).toBeLessThanOrEqual(
+            16_384,
+          );
+          expect(boundaryInitial.detailTotal).toBe(1);
+          expect(boundaryInitial.nextDetailOffset).toBe(0);
+
+          const boundaryPage = (yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "read",
+              id: "boundary-evidence",
+              offset: boundaryInitial.nextDetailOffset!,
+            }),
+          ))!;
+          expect(Buffer.byteLength(JSON.stringify(boundaryPage), "utf8")).toBeLessThanOrEqual(
+            16_384,
+          );
+          expect(boundaryPage.nextDetailOffset).toBeUndefined();
+          expect(boundaryPage.items[0]?.verificationEvidence?.[0]?.summary).toBe("Boundary summary");
+
+          // P2 (scalar recovery): 6,000B verifyCmd + 12,000B acceptanceCriteria both recover <= 16,384B.
+          const scalarInitial = (yield* lastResult(
+            toolkit.handle("ec_checklist", { action: "read", id: "multibyte-scalar" }),
+          ))!;
+          expect(Buffer.byteLength(JSON.stringify(scalarInitial), "utf8")).toBeLessThanOrEqual(
+            16_384,
+          );
+          expect(scalarInitial.detailTotal).toBe(2);
+          let recoveredVerifyCmd = scalarInitial.items[0]?.verifyCmd;
+          let recoveredCriteria = scalarInitial.items[0]?.acceptanceCriteria;
+          let cursor: number | undefined = scalarInitial.nextDetailOffset;
+          expect(cursor).toBeDefined();
+          for (let step = 0; step < 5 && cursor !== undefined; step++) {
+            const offsetArg: number = cursor;
+            const page = (yield* lastResult(
+              toolkit.handle("ec_checklist", {
+                action: "read",
+                id: "multibyte-scalar",
+                offset: offsetArg,
+              }),
+            ))!;
+            expect(Buffer.byteLength(JSON.stringify(page), "utf8")).toBeLessThanOrEqual(16_384);
+            recoveredVerifyCmd ??= page.items[0]?.verifyCmd;
+            recoveredCriteria ??= page.items[0]?.acceptanceCriteria;
+            cursor = page.nextDetailOffset;
+          }
+          expect(cursor).toBeUndefined();
+          expect(recoveredVerifyCmd).toBe(verifyCmd);
+          expect(recoveredCriteria).toBe(acceptanceCriteria);
         }).pipe(Effect.provide(makeLayer(threadId, false)));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),

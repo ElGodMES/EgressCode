@@ -1212,6 +1212,18 @@ const buildChecklistResult = (
   };
 };
 
+export const CHECKLIST_PARTIAL_REVISION_SUFFIX = ":partial";
+
+export function normalizeChecklistExpectedRevision(
+  expectedRevision: string | undefined,
+): string | undefined {
+  if (expectedRevision === undefined) return undefined;
+  const trimmed = expectedRevision.trim();
+  return trimmed.endsWith(CHECKLIST_PARTIAL_REVISION_SUFFIX)
+    ? trimmed.slice(0, -CHECKLIST_PARTIAL_REVISION_SUFFIX.length)
+    : trimmed;
+}
+
 const formatChecklistRevisionError = (
   summary: string,
   metadata: {
@@ -1226,8 +1238,12 @@ const formatChecklistRevisionError = (
   const wireBytes = (message: string) => utf8ByteLength(JSON.stringify(message));
   let message = messageFor({ ...metadata, items });
   if (wireBytes(message) > maxBytes) {
+    const partialRevision = metadata.currentRevision.endsWith(CHECKLIST_PARTIAL_REVISION_SUFFIX)
+      ? metadata.currentRevision
+      : `${metadata.currentRevision}${CHECKLIST_PARTIAL_REVISION_SUFFIX}`;
     const payload = {
       ...metadata,
+      currentRevision: partialRevision,
       items: [] as TeamScratchpadChecklistItem[],
       truncated: true,
       totalItems: items.length,
@@ -1250,18 +1266,6 @@ const formatChecklistRevisionError = (
   }
   return new OrchestratorMcpFailure({ code: "invalid_request", message });
 };
-
-export const CHECKLIST_PARTIAL_REVISION_SUFFIX = ":partial";
-
-export function normalizeChecklistExpectedRevision(
-  expectedRevision: string | undefined,
-): string | undefined {
-  if (expectedRevision === undefined) return undefined;
-  const trimmed = expectedRevision.trim();
-  return trimmed.endsWith(CHECKLIST_PARTIAL_REVISION_SUFFIX)
-    ? trimmed.slice(0, -CHECKLIST_PARTIAL_REVISION_SUFFIX.length)
-    : trimmed;
-}
 
 const checkChecklistRevision = (input: {
   readonly action: string;

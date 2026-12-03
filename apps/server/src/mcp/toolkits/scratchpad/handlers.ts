@@ -698,7 +698,22 @@ function stripChecklistArrayDetails(
   return rest;
 }
 
+const SCALAR_DETAIL_FIELDS = [
+  "root",
+  "baseSha",
+  "parentId",
+  "discoveredFromId",
+  "blockedReason",
+  "failureReason",
+  "lessonDistillationStatus",
+  "distilledLessonId",
+  "verifyCmd",
+  "acceptanceCriteria",
+] as const;
+type ChecklistScalarDetailField = (typeof SCALAR_DETAIL_FIELDS)[number];
+
 type ChecklistDetailSliceEntry =
+  | { readonly field: ChecklistScalarDetailField; readonly value: string }
   | { readonly field: "files"; readonly value: string }
   | { readonly field: "dependsOn"; readonly value: string }
   | {
@@ -709,7 +724,15 @@ type ChecklistDetailSliceEntry =
 function flattenChecklistItemDetails(
   item: OrchestrationV2ThreadScratchpadItem,
 ): ChecklistDetailSliceEntry[] {
+  const scalars: ChecklistDetailSliceEntry[] = [];
+  for (const field of SCALAR_DETAIL_FIELDS) {
+    const value = item[field];
+    if (value !== undefined) {
+      scalars.push({ field, value });
+    }
+  }
   return [
+    ...scalars,
     ...(item.files ?? []).map((value) => ({ field: "files" as const, value })),
     ...(item.dependsOn ?? []).map((value) => ({ field: "dependsOn" as const, value })),
     ...(item.verificationEvidence ?? []).map((value) => ({
@@ -721,7 +744,8 @@ function flattenChecklistItemDetails(
 
 function assignChecklistDetailSlice(
   entries: ReadonlyArray<ChecklistDetailSliceEntry>,
-): Partial<Pick<OrchestrationV2ThreadScratchpadItem, "files" | "dependsOn" | "verificationEvidence">> {
+): Partial<OrchestrationV2ThreadScratchpadItem> {
+  const scalars: Record<string, string> = {};
   const files: string[] = [];
   const dependsOn: string[] = [];
   const verificationEvidence: Array<
@@ -730,9 +754,11 @@ function assignChecklistDetailSlice(
   for (const entry of entries) {
     if (entry.field === "files") files.push(entry.value);
     else if (entry.field === "dependsOn") dependsOn.push(entry.value);
-    else verificationEvidence.push(entry.value);
+    else if (entry.field === "verificationEvidence") verificationEvidence.push(entry.value);
+    else scalars[entry.field] = entry.value;
   }
   return {
+    ...scalars,
     ...(files.length > 0 ? { files } : {}),
     ...(dependsOn.length > 0 ? { dependsOn } : {}),
     ...(verificationEvidence.length > 0 ? { verificationEvidence } : {}),
@@ -912,6 +938,24 @@ function capChecklistForInline<
     }
   };
 
+  const trimPrimaryScalars = () => {
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (!overCap()) break;
+      const candidate = items[i]!;
+      if (!primaryIds.has(candidate.id)) continue;
+      const working: { -readonly [K in keyof OrchestrationV2ThreadScratchpadItem]: OrchestrationV2ThreadScratchpadItem[K] } = {
+        ...candidate,
+      };
+      for (let f = SCALAR_DETAIL_FIELDS.length - 1; f >= 0; f--) {
+        if (!overCap()) break;
+        const field = SCALAR_DETAIL_FIELDS[f]!;
+        if (working[field] === undefined) continue;
+        delete working[field];
+        items[i] = { ...working };
+      }
+    }
+  };
+
   discardGroup((item) => !activeIds.has(item.id));
   transformGroup(
     (item) => activeIds.has(item.id) && !primaryIds.has(item.id),
@@ -920,7 +964,7 @@ function capChecklistForInline<
   transformGroup((item) => activeIds.has(item.id) && !primaryIds.has(item.id), slimChecklistItem);
   discardGroup((item) => activeIds.has(item.id) && !primaryIds.has(item.id));
   trimPrimaryArrays();
-  transformGroup((item) => primaryIds.has(item.id), stripChecklistArrayDetails);
+  trimPrimaryScalars();
   transformGroup((item) => primaryIds.has(item.id), slimChecklistItem);
   discardGroup((item) => primaryIds.has(item.id));
 
@@ -983,11 +1027,7 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
     );
     const singleTarget =
       uniqueIds.length === 1 && filtered.length === 1 ? filtered[0] : undefined;
-    const shouldPageSingleItemDetails =
-      singleTarget !== undefined &&
-      input.offset !== undefined &&
-      (input.offset > 0 ||
-        jsonUtf8Bytes({ revision: result.revision, items: [singleTarget] }) > capBytes);
+    const shouldPageSingleItemDetails = singleTarget !== undefined && input.offset !== undefined;
     if (shouldPageSingleItemDetails) {
       const fullEntries = flattenChecklistItemDetails(singleTarget);
       const start = Math.min(input.offset ?? 0, fullEntries.length);
