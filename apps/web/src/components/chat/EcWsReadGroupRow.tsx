@@ -34,10 +34,13 @@ import { WorkLogButton, WorkLogDetails } from "./WorkLog";
 function readPathKey(path: string): string {
   const normalized = normalizeProjectPathForComparison(path);
   const separator = isWindowsAbsolutePath(normalized) ? "\\" : "/";
-  return normalized
+  const withoutDots = normalized
     .split(separator)
     .filter((segment) => segment !== ".")
     .join(separator);
+  return normalizeProjectPathForComparison(
+    withoutDots || (normalized.startsWith(separator) ? separator : ""),
+  );
 }
 
 function describeRead(

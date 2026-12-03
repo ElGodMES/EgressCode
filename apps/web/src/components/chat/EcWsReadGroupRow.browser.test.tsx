@@ -269,3 +269,16 @@ it("counts equivalent relative paths once and retains the current-file action", 
   await group.click();
   await expect.element(screen.getByRole("button", { name: /^Preview src\/app\.ts/ })).toBeVisible();
 });
+
+it("preserves a shared filesystem root when a read spells it with a dot segment", async () => {
+  const entries = [
+    entry("first", item(recorded, "completed", { root: "/", path })),
+    entry("second", item(recorded, "completed", { root: "/.", path })),
+  ];
+  await using screen = await render(section(entries, ["first", "first"]));
+  const group = screen.getByRole("button", { name: /Read workspace files \(2\)/ });
+  expect(group.element().textContent).toContain("1 file");
+  await group.click();
+  await expect.element(screen.getByText("/", { exact: true })).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: /^Preview src\/app\.ts/ })).toBeVisible();
+});
