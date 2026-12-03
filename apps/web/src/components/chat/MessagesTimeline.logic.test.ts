@@ -135,6 +135,27 @@ describe("deriveMessagesTimelineRows", () => {
       ]);
     });
 
+    it("retains the read run anchor when successful earlier reads are hidden", () => {
+      const live = {
+        isWorking: true,
+        latestRun: { runId, status: "running" as const, startedAt: at, completedAt: null },
+        toolCallVisibility: "hideSuccessful" as const,
+      };
+      const original = work("read-a", undefined, "inProgress");
+      const first = work("read-a");
+      const running = work("read-b", undefined, "inProgress");
+      const failed = work("read-b", undefined, "failed");
+      expect(workRows(derive([original], live))).toEqual([["read-a", ["read-a"]]]);
+      const rows = derive([first, running], live);
+      expect(workRows(rows)).toEqual([["read-a", ["read-b"]]]);
+      expect(
+        rows.find((row) => row.kind === "work")?.workspaceReadRunIdByEntryId?.get("read-b"),
+      ).toBe("read-a");
+      expect(workRows(derive([first, failed], { toolCallVisibility: "hideSuccessful" }))).toEqual([
+        ["read-a", ["read-b"]],
+      ]);
+    });
+
     it.each(["showAll", "hideSuccessful"] as const)(
       "preserves boundaries around workspace edits and runless work with %s",
       (toolCallVisibility) => {

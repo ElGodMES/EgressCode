@@ -1753,6 +1753,18 @@ export function deriveMessagesTimelineRows(input: {
           ...(input.turnUsageByRunId ? { turnUsageByRunId: input.turnUsageByRunId } : {}),
         });
   const timelineEntryById = new Map(timelineEntries.map((entry) => [entry.id, entry]));
+  const restoredReadRowIds = new Set<string>();
+  const readRowId = (entryId: string, readRunId: string | undefined) => {
+    if (
+      readRunId === undefined ||
+      timelineEntryById.has(readRunId) ||
+      restoredReadRowIds.has(readRunId)
+    ) {
+      return entryId;
+    }
+    restoredReadRowIds.add(readRunId);
+    return readRunId;
+  };
   const collapsedEntryIds = new Set<string>();
   const collapsedFoldMemberIds = new Set<string>();
   for (const fold of foldsByAnchorEntryId.values()) {
@@ -1890,7 +1902,7 @@ export function deriveMessagesTimelineRows(input: {
       (activeWorkspaceReadRunId !== undefined && visibleActiveToolEntries.length > 0))
       ? {
           kind: "work" as const,
-          id: activeWorkAnchor.id,
+          id: readRowId(activeWorkAnchor.id, activeWorkspaceReadRunId),
           createdAt: activeWorkAnchor.createdAt,
           groupedEntries: visibleActiveToolEntries.map(({ entry }) => entry),
           isExpandedToolGroup: false,
@@ -2213,7 +2225,7 @@ export function deriveMessagesTimelineRows(input: {
         if (visibleEntries.length > 0) {
           nextRows.push({
             kind: "work",
-            id: timelineEntry.id,
+            id: readRowId(timelineEntry.id, readRunId),
             createdAt: timelineEntry.createdAt,
             groupedEntries: visibleEntries,
             isExpandedToolGroup: false,
