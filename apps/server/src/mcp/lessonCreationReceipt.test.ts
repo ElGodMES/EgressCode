@@ -106,6 +106,10 @@ it.effect.each([
   "sonnet[1m]",
   "opusplan",
   "claude-sonnet-latest",
+  "claude-sonnet-4-5",
+  "claude-opus-4-5",
+  "claude-3-5-sonnet",
+  "claude-opus-4",
   "provider-default",
 ])("does not use ambiguous Claude model %s as an exact source", (alias) =>
   Effect.gen(function* () {
@@ -130,51 +134,58 @@ it.effect.each([
   }),
 );
 
-it.effect("uses only the root Claude assistant model for the matching genuine SDK result", () =>
-  Effect.gen(function* () {
-    const claude = { ...caller, providerInstanceId: "claude" };
-    const confirmed: string[] = [];
-    const receipt = issueLessonCreationReceipt(claude, (model, kind) =>
-      Effect.sync(() => {
-        confirmed.push(kind + "=" + model);
-      }),
-    );
-    const result = { _meta: { [LESSON_CREATION_RECEIPT]: receipt } };
-    const turn = new ClaudeLessonTurn(claude, "native-session");
-    turn.started("other-session", null, "tool", "mcp__eccode__ec_lesson_add", "wrong", false);
-    turn.started(
-      "native-session",
-      "subagent",
-      "tool",
-      "mcp__eccode__ec_lesson_add",
-      "wrong",
-      false,
-    );
-    turn.started("native-session", null, "tool", "mcp__eccode__ec_lesson_add", "replayed", true);
-    turn.started(
-      "native-session",
-      null,
-      "tool",
-      "mcp__eccode__ec_lesson_add",
-      "<synthetic>",
-      false,
-    );
-    yield* turn.result("native-session", null, "tool", result, false);
-    expect(confirmed).toEqual([]);
-    turn.started(
-      "native-session",
-      null,
-      "tool",
-      "mcp__eccode__ec_lesson_add",
-      "claude-sonnet-4-6",
-      false,
-    );
-    yield* turn.result("native-session", null, "tool", result, true);
-    yield* turn.result("native-session", null, "wrong-tool", result, false);
-    yield* turn.result("native-session", null, "tool", { content: [{ text: receipt }] }, false);
-    expect(confirmed).toEqual([]);
-    yield* turn.result("native-session", null, "tool", result, false);
-    yield* turn.result("native-session", null, "tool", result, false);
-    expect(confirmed).toEqual(["model=claude-sonnet-4-6"]);
-  }),
+it.effect.each([
+  "claude-sonnet-4-6",
+  "claude-sonnet-5",
+  "claude-sonnet-4-5-20250929",
+  "claude-3-5-sonnet-20241022",
+])(
+  "uses only the root Claude assistant model %s for the matching genuine SDK result",
+  (sourceModel) =>
+    Effect.gen(function* () {
+      const claude = { ...caller, providerInstanceId: "claude" };
+      const confirmed: string[] = [];
+      const receipt = issueLessonCreationReceipt(claude, (model, kind) =>
+        Effect.sync(() => {
+          confirmed.push(kind + "=" + model);
+        }),
+      );
+      const result = { _meta: { [LESSON_CREATION_RECEIPT]: receipt } };
+      const turn = new ClaudeLessonTurn(claude, "native-session");
+      turn.started("other-session", null, "tool", "mcp__eccode__ec_lesson_add", "wrong", false);
+      turn.started(
+        "native-session",
+        "subagent",
+        "tool",
+        "mcp__eccode__ec_lesson_add",
+        "wrong",
+        false,
+      );
+      turn.started("native-session", null, "tool", "mcp__eccode__ec_lesson_add", "replayed", true);
+      turn.started(
+        "native-session",
+        null,
+        "tool",
+        "mcp__eccode__ec_lesson_add",
+        "<synthetic>",
+        false,
+      );
+      yield* turn.result("native-session", null, "tool", result, false);
+      expect(confirmed).toEqual([]);
+      turn.started(
+        "native-session",
+        null,
+        "tool",
+        "mcp__eccode__ec_lesson_add",
+        sourceModel,
+        false,
+      );
+      yield* turn.result("native-session", null, "tool", result, true);
+      yield* turn.result("native-session", null, "wrong-tool", result, false);
+      yield* turn.result("native-session", null, "tool", { content: [{ text: receipt }] }, false);
+      expect(confirmed).toEqual([]);
+      yield* turn.result("native-session", null, "tool", result, false);
+      yield* turn.result("native-session", null, "tool", result, false);
+      expect(confirmed).toEqual([`model=${sourceModel}`]);
+    }),
 );

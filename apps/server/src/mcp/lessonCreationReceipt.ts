@@ -57,9 +57,19 @@ function eligibleModel(model: string) {
     : undefined;
 }
 
-// Claude SDK can echo a routing alias instead of reporting a concrete backend model ID.
-const concreteClaudeModelId =
-  /^(?:(?:[a-z-]+\.)?anthropic\.)?claude-(?:\d+(?:-\d+)*-(?:sonnet|opus|haiku|fable)(?:-\d+)*|(?:sonnet|opus|haiku|fable)-\d+(?:-\d+)*)(?:-v\d+(?::\d+)?|@\d{8})?$/;
+const datedClaudeModelId =
+  /^(?:(?:[a-z-]+\.)?anthropic\.)?claude-(?:\d+(?:-\d+)*-(?:sonnet|opus|haiku|fable|mythos)|(?:sonnet|opus|haiku|fable|mythos)-\d+(?:-\d+)*)(?:-|@)\d{8}(?:-v\d+(?::\d+)?)?$/;
+const datelessClaudeModelId =
+  /^(?:(?:[a-z-]+\.)?anthropic\.)?claude-(?:sonnet|opus|haiku|fable|mythos)-(\d+)(?:-(\d+))?(?:-v\d+(?::\d+)?)?$/;
+
+function isConcreteClaudeModelId(model: string) {
+  if (datedClaudeModelId.test(model)) return true;
+  const version = datelessClaudeModelId.exec(model);
+  if (version === null) return false;
+  // Anthropic introduced canonical dateless snapshots in 4.6. Earlier dateless IDs can be aliases.
+  const major = Number(version[1]);
+  return major >= 5 || (major === 4 && Number(version[2]) >= 6);
+}
 
 export function stripLessonCreationReceiptMeta(value: unknown): unknown {
   const meta = record(value);
@@ -199,7 +209,7 @@ export class ClaudeLessonTurn {
       return;
     const executing = eligibleModel(model);
     const previous = this.tools.get(toolUseId);
-    if (executing === undefined || !concreteClaudeModelId.test(executing)) {
+    if (executing === undefined || !isConcreteClaudeModelId(executing)) {
       if (previous !== undefined) this.tools.set(toolUseId, null);
       return;
     }
