@@ -27,6 +27,20 @@ a new browser.
 
 Prefer a container? See [Dev container](../internals/devcontainer.md) for VS Code and Codespaces setup.
 
+## Reference snapshots
+
+After `vp i`, run `vp run sync:repos --repo effect` from the repository root to read the upstream
+Effect guide at `.repos/effect/LLMS.md`. Use `--repo alchemy-effect` for `.repos/alchemy-effect/`,
+or omit `--repo` to fetch both. The same commands work in sparse checkouts. Git ignores `.repos/`,
+and each sync replaces the selected snapshot.
+
+When bumping `catalog.effect` or `catalog.alchemy` in `pnpm-workspace.yaml`, update `pinnedVersion`
+and `commit` in the [reference manifest](../../scripts/lib/reference-repos.ts) in the same change.
+Look up the upstream release tag (`effect@<version>` for Effect or `v<version>` for Alchemy) with
+`git ls-remote --tags <repository> "refs/tags/<tag>" "refs/tags/<tag>^{}"`. Use the full commit
+SHA from the `^{}` line for an annotated tag or the tag line for a lightweight tag. Run the sync
+for that reference to verify the tag and checked-out commit against the new pin.
+
 ## Forge mirror (optional)
 
 GitHub is the source of truth. [source.tanstack.com/@ElGodMES/EgressCode](https://source.tanstack.com/@ElGodMES/EgressCode)
