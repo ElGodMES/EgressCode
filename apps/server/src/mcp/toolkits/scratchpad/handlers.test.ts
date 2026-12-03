@@ -1521,7 +1521,7 @@ it.effect(
 );
 
 it.effect(
-  "ec_checklist terminates offset=0 cursor loops and recovers multibyte verifyCmd/acceptanceCriteria",
+  "ec_checklist terminates offset=0 cursor loops without truncating 16,100-char receiptId and recovers multibyte scalars/capExtensions",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -1532,11 +1532,11 @@ it.effect(
         );
         const threadId = ThreadId.make("thread-checklist-multibyte");
         const makeLayer = makeCallerLayer({ [threadId]: liveThreadShell(threadId) }, configLayer);
+        const boundaryReceiptId = "r".repeat(16_100);
         yield* Effect.gen(function* () {
           const toolkit = yield* ScratchpadToolkit;
           const scope = yield* teamScratchpadScope(threadId);
-          const verifyCmd = "い".repeat(2_000);
-          const acceptanceCriteria = "あ".repeat(4_000);
+          // Exact 2-item fixture with 16,100-char receiptId preserves full receiptId on offset=0 page.
           yield* mutateTeamChecklist(scope, {
             action: "set",
             items: [
@@ -1550,22 +1550,14 @@ it.effect(
                     kind: "test",
                     passed: true,
                     summary: "Boundary summary",
-                    receiptId: "r".repeat(16_100),
+                    receiptId: boundaryReceiptId,
                     recordedAt: isoAtOffsetMs(1000),
                   },
                 ],
               },
-              {
-                id: "multibyte-scalar",
-                text: "Multibyte scalar details",
-                status: "in_progress",
-                verifyCmd,
-                acceptanceCriteria,
-              },
             ],
           });
 
-          // P2 (offset=0 cursor termination): bare 16,100-char receiptId read drops evidence -> offset=0 -> terminates.
           const boundaryInitial = (yield* lastResult(
             toolkit.handle("ec_checklist", { action: "read", id: "boundary-evidence" }),
           ))!;
@@ -1586,11 +1578,23 @@ it.effect(
             16_384,
           );
           expect(boundaryPage.nextDetailOffset).toBeUndefined();
-          expect(boundaryPage.items[0]?.verificationEvidence?.[0]?.summary).toBe("Boundary summary");
+          expect(boundaryPage.items[0]?.verificationEvidence?.[0]?.receiptId).toBe(
+            boundaryReceiptId,
+          );
 
-          // P2 (scalar recovery): 6,000B verifyCmd + 12,000B acceptanceCriteria both recover <= 16,384B.
+          // Scalar recovery: 6,000B verifyCmd + 12,000B acceptanceCriteria both recover <= 16,384B.
+          const verifyCmd = "い".repeat(2_000);
+          const acceptanceCriteria = "あ".repeat(4_000);
+          yield* mutateTeamChecklist(scope, {
+            action: "add_item",
+            text: "Multibyte scalar details",
+            status: "in_progress",
+            verifyCmd,
+            acceptanceCriteria,
+          });
+          const scalarId = (yield* readTeamScratchpad(threadId)).checklist.at(-1)!.id;
           const scalarInitial = (yield* lastResult(
-            toolkit.handle("ec_checklist", { action: "read", id: "multibyte-scalar" }),
+            toolkit.handle("ec_checklist", { action: "read", id: scalarId }),
           ))!;
           expect(Buffer.byteLength(JSON.stringify(scalarInitial), "utf8")).toBeLessThanOrEqual(
             16_384,
@@ -1605,7 +1609,7 @@ it.effect(
             const page = (yield* lastResult(
               toolkit.handle("ec_checklist", {
                 action: "read",
-                id: "multibyte-scalar",
+                id: scalarId,
                 offset: offsetArg,
               }),
             ))!;
@@ -1620,6 +1624,56 @@ it.effect(
         }).pipe(Effect.provide(makeLayer(threadId, false)));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("ec_checklist pages oversized capExtensions history individually under 16,384 bytes", () =>
+  Effect.gen(function* () {
+    const { asLead, configLayer, leadId } = yield* checklistCapFixture();
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const scope = yield* teamScratchpadScope(leadId).pipe(Effect.provide(configLayer));
+    const metaPath = path.join(scope.dir, "checklist-meta.json");
+    const expectedExtensions = Array.from({ length: 6 }, (_, index) => ({
+      recordedAt: isoAtOffsetMs(index * 1000),
+      reason: `${String(index)}:${"あ".repeat(998)}`,
+      reviewIncrement: 2,
+      fixIncrement: 1,
+    }));
+    const existingMeta = JSON.parse(yield* fs.readFileString(metaPath)) as {
+      version: number;
+      items: Record<string, Record<string, unknown>>;
+    };
+    existingMeta.items.target = {
+      ...existingMeta.items.target,
+      capExtensions: expectedExtensions,
+    };
+    yield* fs.writeFileString(metaPath, JSON.stringify(existingMeta, null, 2));
+
+    yield* Effect.gen(function* () {
+      const toolkit = yield* ScratchpadToolkit;
+      const initial = (yield* lastResult(
+        toolkit.handle("ec_checklist", { action: "read", id: "target" }),
+      ))!;
+      expect(Buffer.byteLength(JSON.stringify(initial), "utf8")).toBeLessThanOrEqual(16_384);
+      expect(initial.revision).toMatch(/:partial$/);
+      expect(initial.truncated).toBe(true);
+      const collected = [...(initial.items[0]?.capExtensions ?? [])];
+      expect(collected.length).toBeLessThan(expectedExtensions.length);
+      let cursor: number | undefined = initial.nextDetailOffset;
+      expect(cursor).toBeDefined();
+      for (let step = 0; step < 10 && cursor !== undefined; step++) {
+        const offsetArg: number = cursor;
+        const page = (yield* lastResult(
+          toolkit.handle("ec_checklist", { action: "read", id: "target", offset: offsetArg }),
+        ))!;
+        expect(Buffer.byteLength(JSON.stringify(page), "utf8")).toBeLessThanOrEqual(16_384);
+        collected.push(...(page.items[0]?.capExtensions ?? []));
+        cursor = page.nextDetailOffset;
+      }
+      expect(cursor).toBeUndefined();
+      expect(collected).toEqual(expectedExtensions);
+    }).pipe(Effect.provide(asLead));
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect(

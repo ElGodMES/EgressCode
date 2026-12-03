@@ -693,75 +693,99 @@ function stripChecklistArrayDetails(
     files: _files,
     dependsOn: _dependsOn,
     verificationEvidence: _verificationEvidence,
+    capExtensions: _capExtensions,
     ...rest
   } = item;
   return rest;
 }
 
-const SCALAR_DETAIL_FIELDS = [
+const SINGLE_DETAIL_FIELDS = [
   "root",
   "baseSha",
   "parentId",
   "discoveredFromId",
   "blockedReason",
   "failureReason",
+  "capExtensionLimit",
+  "verificationRetryCount",
+  "consecutiveSameRootErrorCount",
+  "lastRootErrorSignature",
+  "circuitBreakerTripped",
+  "circuitBreakerSummary",
   "lessonDistillationStatus",
   "distilledLessonId",
+  "capRequest",
   "verifyCmd",
   "acceptanceCriteria",
 ] as const;
-type ChecklistScalarDetailField = (typeof SCALAR_DETAIL_FIELDS)[number];
+type ChecklistSingleDetailField = (typeof SINGLE_DETAIL_FIELDS)[number];
+type ChecklistCapExtensionEntry = NonNullable<
+  OrchestrationV2ThreadScratchpadItem["capExtensions"]
+>[number];
 
 type ChecklistDetailSliceEntry =
-  | { readonly field: ChecklistScalarDetailField; readonly value: string }
+  | {
+      readonly field: ChecklistSingleDetailField;
+      readonly value: NonNullable<OrchestrationV2ThreadScratchpadItem[ChecklistSingleDetailField]>;
+    }
   | { readonly field: "files"; readonly value: string }
   | { readonly field: "dependsOn"; readonly value: string }
   | {
       readonly field: "verificationEvidence";
       readonly value: NonNullable<OrchestrationV2ThreadScratchpadItem["verificationEvidence"]>[number];
-    };
+    }
+  | { readonly field: "capExtensions"; readonly value: ChecklistCapExtensionEntry };
 
 function flattenChecklistItemDetails(
   item: OrchestrationV2ThreadScratchpadItem,
 ): ChecklistDetailSliceEntry[] {
-  const scalars: ChecklistDetailSliceEntry[] = [];
-  for (const field of SCALAR_DETAIL_FIELDS) {
+  const singles: ChecklistDetailSliceEntry[] = [];
+  for (const field of SINGLE_DETAIL_FIELDS) {
     const value = item[field];
     if (value !== undefined) {
-      scalars.push({ field, value });
+      singles.push({
+        field,
+        value: value as NonNullable<OrchestrationV2ThreadScratchpadItem[ChecklistSingleDetailField]>,
+      });
     }
   }
   return [
-    ...scalars,
+    ...singles,
     ...(item.files ?? []).map((value) => ({ field: "files" as const, value })),
     ...(item.dependsOn ?? []).map((value) => ({ field: "dependsOn" as const, value })),
     ...(item.verificationEvidence ?? []).map((value) => ({
       field: "verificationEvidence" as const,
       value,
     })),
+    ...(item.capExtensions ?? []).map((value) => ({ field: "capExtensions" as const, value })),
   ];
 }
 
 function assignChecklistDetailSlice(
   entries: ReadonlyArray<ChecklistDetailSliceEntry>,
 ): Partial<OrchestrationV2ThreadScratchpadItem> {
-  const scalars: Record<string, string> = {};
+  const singles: {
+    -readonly [K in keyof OrchestrationV2ThreadScratchpadItem]?: OrchestrationV2ThreadScratchpadItem[K];
+  } = {};
   const files: string[] = [];
   const dependsOn: string[] = [];
   const verificationEvidence: Array<
     NonNullable<OrchestrationV2ThreadScratchpadItem["verificationEvidence"]>[number]
   > = [];
+  const capExtensions: ChecklistCapExtensionEntry[] = [];
   for (const entry of entries) {
     if (entry.field === "files") files.push(entry.value);
     else if (entry.field === "dependsOn") dependsOn.push(entry.value);
     else if (entry.field === "verificationEvidence") verificationEvidence.push(entry.value);
-    else scalars[entry.field] = entry.value;
+    else if (entry.field === "capExtensions") capExtensions.push(entry.value);
+    else (singles as Record<string, unknown>)[entry.field] = entry.value;
   }
   return {
-    ...scalars,
+    ...singles,
     ...(files.length > 0 ? { files } : {}),
     ...(dependsOn.length > 0 ? { dependsOn } : {}),
     ...(verificationEvidence.length > 0 ? { verificationEvidence } : {}),
+    ...(capExtensions.length > 0 ? { capExtensions } : {}),
   };
 }
 
@@ -823,7 +847,20 @@ function buildCompactSingleEntryPage(
         }
       }
     }
-  } else {
+  } else if (entry.field === "capExtensions") {
+    const shrunk = fitStringFieldByJsonBytes(entry.value.reason, suffix, (reason) =>
+      fitsSlice({
+        field: "capExtensions",
+        value: { ...entry.value, reason },
+      }),
+    );
+    if (shrunk !== undefined) {
+      return buildResponse(
+        [{ field: "capExtensions", value: { ...entry.value, reason: shrunk } }],
+        truncatedNote,
+      );
+    }
+  } else if (typeof entry.value === "string") {
     const shrunk = fitStringFieldByJsonBytes(entry.value, suffix, (text) =>
       fitsSlice({ field: entry.field, value: text } as ChecklistDetailSliceEntry),
     );
@@ -915,7 +952,7 @@ function capChecklistForInline<
     }
   };
   const trimPrimaryArrays = () => {
-    const arrayFields = ["verificationEvidence", "dependsOn", "files"] as const;
+    const arrayFields = ["capExtensions", "verificationEvidence", "dependsOn", "files"] as const;
     for (let i = items.length - 1; i >= 0; i--) {
       if (!overCap()) break;
       const candidate = items[i]!;
@@ -946,9 +983,9 @@ function capChecklistForInline<
       const working: { -readonly [K in keyof OrchestrationV2ThreadScratchpadItem]: OrchestrationV2ThreadScratchpadItem[K] } = {
         ...candidate,
       };
-      for (let f = SCALAR_DETAIL_FIELDS.length - 1; f >= 0; f--) {
+      for (let f = SINGLE_DETAIL_FIELDS.length - 1; f >= 0; f--) {
         if (!overCap()) break;
-        const field = SCALAR_DETAIL_FIELDS[f]!;
+        const field = SINGLE_DETAIL_FIELDS[f]!;
         if (working[field] === undefined) continue;
         delete working[field];
         items[i] = { ...working };
@@ -1067,6 +1104,18 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
         response = buildPage(kept);
       }
       if (kept.length === 1 && jsonUtf8Bytes(response) > capBytes) {
+        const { note: _omittedNote, ...withoutNote } = response;
+        if (jsonUtf8Bytes(withoutNote) <= capBytes) {
+          return withoutNote;
+        }
+        const {
+          totalItems: _omittedTotal,
+          detailTotal: _omittedDetailTotal,
+          ...minimal
+        } = withoutNote;
+        if (jsonUtf8Bytes(minimal) <= capBytes) {
+          return minimal;
+        }
         response = buildCompactSingleEntryPage(kept[0]!, capBytes, (slice, extraNote) =>
           buildPage(slice, extraNote, 1),
         );
