@@ -66,6 +66,15 @@ describe("workspace read identity", () => {
 });
 
 describe("parseEcWsReadResult", () => {
+  it("retains recorded file metadata for the inspector", () => {
+    expect(
+      parseEcWsReadResult("src/app.ts L3-4/10 (typescript, 42B)\n3| const a = 1;\n4| a;")?.[0],
+    ).toMatchObject({
+      totalLines: 10,
+      language: "typescript",
+      bytes: 42,
+    });
+  });
   it("keeps ambiguous repeated-symbol notices out of file targets in mixed batches", () => {
     const source = "src/a.ts L1-1/1 (typescript, 4B)\n1| text";
     const stub =

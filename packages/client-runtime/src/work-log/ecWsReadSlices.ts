@@ -44,6 +44,9 @@ export interface EcWsReadResultBlock {
   readonly lines: ReadonlyArray<{ readonly number: number; readonly text: string }>;
   readonly note: string | null;
   readonly rawText: string;
+  readonly totalLines?: number;
+  readonly language?: string;
+  readonly bytes?: number;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -121,6 +124,15 @@ function isEcWsReadToolIdentity(input: {
     if (candidate && resolveEcMcpToolId(candidate) === EC_WS_READ_TOOL_ID) return true;
   }
   return false;
+}
+
+export function isEcWsReadToolCall(input: {
+  readonly toolName?: string | null | undefined;
+  readonly title?: string | null | undefined;
+  readonly args?: unknown;
+}): boolean {
+  const wrapper = unwrapMcpWrapperToolCall(input);
+  return wrapper ? isEcWsReadWrapper(wrapper) : isEcWsReadToolIdentity(input);
 }
 
 function isEcWsReadWrapper(wrapper: { serverName: string; toolName: string }): boolean {
@@ -386,7 +398,7 @@ function parseOutputHeaderLine(
 }
 
 const READ_RESULT_METADATA_PATTERN =
-  /^[^,\s]+, \d+B(?:, ((?:truncated|symbol_truncated|batch_line_cap|line_truncated|next_start_line=[1-9]\d*)(?:, (?:truncated|symbol_truncated|batch_line_cap|line_truncated|next_start_line=[1-9]\d*))*))?$/;
+  /^(?<language>[^,\s]+), (?<bytes>\d+)B(?:, (?<flags>(?:truncated|symbol_truncated|batch_line_cap|line_truncated|next_start_line=[1-9]\d*)(?:, (?:truncated|symbol_truncated|batch_line_cap|line_truncated|next_start_line=[1-9]\d*))*))?$/;
 const NUMBERED_READ_LINE_PATTERN = /^([1-9]\d*)\| (.*)$/s;
 const COMPLETE_DEDUP_PATTERN =
   /^.+: (already read earlier in this (?:run|conversation) at L\d+-L?\d+; pass force: true to re-read(?: \[stall_warning: [^\]]+\])?)$/;
@@ -433,14 +445,23 @@ function parseReadResultBlock(
     const start = readPositiveInt(Number(startText));
     const end = readNonNegativeInt(Number(endText));
     const total = readNonNegativeInt(Number(totalText));
-    const flags = READ_RESULT_METADATA_PATTERN.exec(metadata ?? "");
-    if (start === undefined || end === undefined || total === undefined || flags === null) {
+    const groups = READ_RESULT_METADATA_PATTERN.exec(metadata ?? "")?.groups;
+    const language = groups?.language;
+    const bytes = readNonNegativeInt(Number(groups?.bytes));
+    if (
+      start === undefined ||
+      end === undefined ||
+      total === undefined ||
+      !language ||
+      bytes === undefined
+    ) {
       return null;
     }
 
-    const note = [omission, flags[1]].filter(Boolean).join("\n") || null;
+    const recordedMetadata = { totalLines: total, language, bytes };
+    const note = [omission, groups?.flags].filter(Boolean).join("\n") || null;
     if (rows.length === 0 && start - 1 === total && end === total) {
-      return { ...block, kind: total === 0 ? "empty" : "past-eof", note };
+      return { ...block, ...recordedMetadata, kind: total === 0 ? "empty" : "past-eof", note };
     }
     if (end < start || end > total || rows.length !== end - start + 1) return null;
 
@@ -450,7 +471,7 @@ function parseReadResultBlock(
       if (!row || Number(row[1]) !== start + offset) return null;
       lines.push({ number: start + offset, text: row[2]! });
     }
-    return { ...block, kind: "source", lines, note };
+    return { ...block, ...recordedMetadata, kind: "source", lines, note };
   }
 
   if (rows.length > 0 || omission !== undefined) return null;
