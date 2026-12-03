@@ -58,8 +58,7 @@ export function EcWsReplaceGroupRow({
   };
   const view = { segment, workspaceRoot, expanded, toggle, onInitialOutputReady };
   const needsHydration =
-    (expanded || hasExpanded) &&
-    (!summary.allHaveFilePaths || !summary.allHaveDiffStats) &&
+    (expanded || (hasExpanded && (!summary.allHaveFilePaths || !summary.allHaveDiffStats))) &&
     items.some(
       (entry) => entry.projectedItem && turnItemNeedsDetailFetch(entry.projectedItem.item),
     );
@@ -99,7 +98,7 @@ function HydratedEcWsReplaceGroupRow(props: GroupViewProps) {
                 input,
               }),
           );
-          return AsyncResult.isSuccess(detail) && detail.value.item
+          return AsyncResult.isSuccess(detail) && detail.value.item?.type === projected.item.type
             ? withFetchedEcWsReplaceTurnItem(entry, detail.value.item)
             : entry;
         }),
@@ -121,6 +120,10 @@ function EcWsReplaceGroupRowView({
   const m = useMessages();
   const gt = useGT();
   const fileCount = formatEcWsReplaceGroupFileCount(summary.fileCount, m);
+  const sharedRootArgs =
+    expanded && summary.sharedRoot
+      ? toolCallLines({ args: { root: summary.sharedRoot } }).args
+      : null;
   const Chevron = expanded ? ChevronDownIcon : ChevronRightIcon;
   return (
     <WorkLogRow
@@ -170,10 +173,17 @@ function EcWsReplaceGroupRowView({
     >
       {expanded ? (
         <WorkLogDetails kind="panel">
-          {items.map((workEntry) => (
+          {sharedRootArgs ? (
+            <div className="mb-2.5 text-xs" data-ws-replace-group-root>
+              <ToolCallArgs args={sharedRootArgs} renderCodeBlock={renderEditArgumentBlock} />
+            </div>
+          ) : null}
+          {items.map((workEntry, index) => (
             <div
               key={workEntry.id}
-              className="mb-2.5 border-t border-border/40 pt-2.5 first:border-t-0 first:pt-0 last:mb-0"
+              className={
+                index === 0 ? "mb-2.5" : "mb-2.5 border-t border-border/40 pt-2.5 last:mb-0"
+              }
             >
               {workEntry.projectedItem ? (
                 <V2ItemInspector
@@ -181,13 +191,14 @@ function EcWsReplaceGroupRowView({
                   environmentId={ctx.activeThreadEnvironmentId}
                   cwd={ctx.markdownCwd}
                   workspaceRoot={workspaceRoot}
+                  sharedEditRoot={summary.sharedRoot}
                   onOpenToolDiff={ctx.onOpenToolDiff}
                   onImageExpand={ctx.onImageExpand}
                   source={ctx.turnItemSource}
                   onInitialOutputReady={onInitialOutputReady}
                 />
               ) : (
-                <UnprojectedEditDetails workEntry={workEntry} />
+                <UnprojectedEditDetails workEntry={workEntry} sharedEditRoot={summary.sharedRoot} />
               )}
             </div>
           ))}
@@ -197,7 +208,17 @@ function EcWsReplaceGroupRowView({
   );
 }
 
-function UnprojectedEditDetails({ workEntry }: { workEntry: TimelineWorkEntry }) {
+function renderEditArgumentBlock(value: string) {
+  return <pre className="whitespace-pre-wrap">{value}</pre>;
+}
+
+function UnprojectedEditDetails({
+  workEntry,
+  sharedEditRoot,
+}: {
+  workEntry: TimelineWorkEntry;
+  sharedEditRoot: string | null;
+}) {
   const meta = extractEcWsReplaceEntryMeta(workEntry);
   const { outputText, parsedDiff, failed, inProgress } = meta;
   const toolName = workEntry.toolTitle ?? "ec_ws_replace";
@@ -206,6 +227,7 @@ function UnprojectedEditDetails({ workEntry }: { workEntry: TimelineWorkEntry })
     args: workEntryToolInput(workEntry),
     output: outputText,
     parsedDiff,
+    sharedEditRoot,
     failed,
     ...(inProgress ? { status: "running" } : {}),
   });
@@ -215,7 +237,7 @@ function UnprojectedEditDetails({ workEntry }: { workEntry: TimelineWorkEntry })
         <ToolCallArgs
           args={call.args}
           toolName={toolName}
-          renderCodeBlock={(value) => <pre className="whitespace-pre-wrap">{value}</pre>}
+          renderCodeBlock={renderEditArgumentBlock}
         />
       ) : null}
       {call.argsText ? <pre className="whitespace-pre-wrap">{call.argsText}</pre> : null}

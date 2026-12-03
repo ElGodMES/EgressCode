@@ -11,6 +11,44 @@ import {
 } from "./ecWsReplaceGroups.ts";
 import type { WorkLogPresentationEntry } from "./presentation.ts";
 
+it.each([
+  ["C:/workspace", "C:\\workspace\\.", "C:/workspace"],
+  ["C:/workspace", "c:\\workspace\\.", "C:/workspace"],
+  ["C:/workspace", "c:\\Workspace\\.", null],
+  ["/workspace", "/workspace/.", "/workspace"],
+  ["/workspace", "/Workspace", null],
+  ["/workspace", "/workspace/sub", null],
+  ["/workspace\\sub", "/workspace/sub", null],
+  ["//workspace\\sub", "//workspace/sub", null],
+  ["///server/share", "/server/share", null],
+  ["\\\\server\\share\\.", "//server/share", "//server/share"],
+  ["\\\\?\\C:\\workspace\\.", "//?/C:/workspace", null],
+  ["\\\\.\\C:\\workspace", "//./C:/workspace", null],
+  ["/workspace ", "/workspace", null],
+  ["/workspace", undefined, null],
+  ["relative", "relative", null],
+] as const)("hoists explicit matching roots %s and %s", (firstRoot, secondRoot, sharedRoot) => {
+  const entries = [firstRoot, secondRoot].map((root, index) =>
+    edit(String(index), { toolData: { input: { path: "src/a.ts", root } } }),
+  );
+  expect(summarizeEcWsReplaceGroup(entries, "/workspace").sharedRoot).toBe(sharedRoot);
+});
+
+it.each(["/workspace/sub/..", "C:\\workspace\\sub\\..", "\\workspace", "/workspace\0"])(
+  "does not hoist a failed root argument %s",
+  (rejectedRoot) => {
+    const successfulRoot = rejectedRoot.startsWith("C:") ? "C:/workspace" : "/workspace";
+    const failed = edit("failed", {
+      toolLifecycleStatus: "failed",
+      toolData: { input: { path: "src/a.ts", root: rejectedRoot } },
+    });
+    const successful = edit("successful", {
+      toolData: { input: { path: "src/b.ts", root: successfulRoot } },
+    });
+    expect(summarizeEcWsReplaceGroup([failed, successful], successfulRoot).sharedRoot).toBeNull();
+  },
+);
+
 it("deduplicates lexical aliases within the default root", () => {
   const entries = [
     { path: "src/a.ts" },
@@ -27,6 +65,7 @@ it("deduplicates lexical aliases within the default root", () => {
 
 it.each([
   ["/repo-a", "/repo-b", 2],
+  ["/repo-a", "/repo-a", 1],
   [undefined, "/repo-a", 1],
 ] as const)(
   "counts projected edits at roots %s and %s as %i files",
@@ -58,6 +97,7 @@ it.each([
       });
     });
     expect(summarizeEcWsReplaceGroup(entries, "/repo-a")).toMatchObject({
+      sharedRoot: null,
       fileCount,
       allHaveFilePaths: true,
       additions: 4,
@@ -206,6 +246,7 @@ it("reports exact completed totals alongside failed, running, stopped, and decli
   ]);
   expect(summary).toEqual({
     editCount: 5,
+    sharedRoot: null,
     filePaths: ["src/f.ts", "test.ts"],
     fileCount: 2,
     allHaveFilePaths: true,

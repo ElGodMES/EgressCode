@@ -45,6 +45,7 @@ interface V2ItemInspectorProps {
   readonly environmentId: EnvironmentId;
   readonly cwd?: string | undefined;
   readonly workspaceRoot?: string | undefined;
+  readonly sharedEditRoot?: string | null | undefined;
   readonly onOpenToolDiff?: ((target: ToolCallDiffTarget) => void) | undefined;
   readonly onImageExpand?: ((preview: ExpandedImagePreview) => void) | undefined;
   readonly source?: TurnItemSource | undefined;
@@ -230,6 +231,7 @@ export function FetchedToolOutput(props: {
 function ToolCallBody(
   props: ToolOutputState & {
     readonly command?: string;
+    readonly sharedEditRoot?: string | null | undefined;
     readonly exitCode?: number | undefined;
     /** Replaces fetched output. */
     readonly outputSlot?: ReactNode;
@@ -423,6 +425,7 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
           toolName={item.toolName}
           title={item.title}
           args={item.input}
+          sharedEditRoot={props.sharedEditRoot}
           status={item.status}
           failed={ecToolResultIndicatesFailure(item.output)}
           {...outputState}

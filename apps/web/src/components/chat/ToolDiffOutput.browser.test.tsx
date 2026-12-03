@@ -337,13 +337,137 @@ it.each(["completed", "running"] as const)(
     await expect.element(group).toBeVisible();
     await group.click();
     expect(
-      Array.from(screen.container.querySelectorAll("[data-tool-call-args]"), (args) =>
-        Array.from(args.querySelectorAll("dt"), (dt) => dt.textContent),
+      Array.from(screen.container.querySelectorAll("[data-v2-item-inspector]"), (inspector) =>
+        Array.from(inspector.querySelectorAll("dt"), (dt) => dt.textContent),
       ),
-    ).toEqual([
-      firstStatus === "completed" ? ["root"] : ["root", "path", "old", "new"],
-      ["root", "path", "old", "new"],
-    ]);
+    ).toEqual([firstStatus === "completed" ? [] : ["path", "old", "new"], ["path", "old", "new"]]);
+  },
+);
+
+it("shows one root above a failed attempt and a successful diff only while expanded", async () => {
+  await using screen = await render(
+    workSection(
+      [
+        replaceEntry("first", "failed", "/workspace/.", "src/first.ts"),
+        replaceEntry("second", "completed", "/workspace", "src/second.ts"),
+      ],
+      false,
+    ),
+  );
+  const group = screen.getByRole("button", { name: /Edited workspace files \(2\)/ });
+  const roots = () =>
+    [...screen.container.querySelectorAll("dt")]
+      .filter((term) => term.textContent === "root")
+      .map((term) => term.nextElementSibling?.textContent);
+  expect(roots()).toEqual([]);
+  await group.click();
+  expect(roots()).toEqual(["/workspace"]);
+  expect(
+    screen.container.querySelector("[data-ws-replace-group-root]")?.nextElementSibling?.textContent,
+  ).toContain("src/first.ts");
+  await expect.element(screen.getByText("No matching text", { exact: true })).toBeVisible();
+  expect(screen.container.querySelector("[data-tool-diff-output]")?.textContent).toContain(
+    "src/second.ts",
+  );
+  expect(
+    Array.from(
+      screen.container.querySelectorAll("[data-v2-item-inspector] dt"),
+      (term) => term.textContent,
+    ),
+  ).toEqual(["path", "old", "new"]);
+  await group.getByText("Edited workspace files (2)", { exact: true }).click();
+  expect(roots()).toEqual([]);
+});
+
+it.each([
+  ["/workspace/sub/..", "/workspace"],
+  ["\\workspace", "/workspace"],
+  ["/workspace\\sub", "/workspace/sub"],
+  ["//workspace\\sub", "//workspace/sub"],
+  ["///server/share", "/server/share"],
+  ["\\\\?\\C:\\workspace\\.", "//?/C:/workspace"],
+  ["/workspace ", "/workspace"],
+  ["c:\\Workspace\\.", "C:/workspace"],
+])(
+  "keeps distinct root arguments on a failed edit and a successful edit (%s)",
+  async (first, second) => {
+    await using screen = await render(
+      workSection(
+        [replaceEntry("first", "failed", first), replaceEntry("second", "completed", second)],
+        false,
+      ),
+    );
+    await screen.getByRole("button", { name: /Edited workspace files \(2\)/ }).click();
+    expect(screen.container.querySelector("[data-ws-replace-group-root]")).toBeNull();
+    expect(
+      Array.from(
+        screen.container.querySelectorAll("[data-v2-item-inspector]"),
+        (inspector) =>
+          [...inspector.querySelectorAll("dt")].find((term) => term.textContent === "root")
+            ?.nextElementSibling?.textContent,
+      ),
+    ).toEqual([first, second]);
+  },
+);
+
+it.each([false, true])("masks a spill root in workspace edits (grouped: %s)", async (grouped) => {
+  const spill = "/tmp/.system_generated/steps/4/output.txt";
+  const entries = [replaceEntry("first", "completed", spill)];
+  if (grouped) entries.push(replaceEntry("second", "completed", spill));
+  await using screen = await render(workSection(entries, false));
+  await screen.getByRole("button", { name: /workspace files/i }).click();
+  await expect
+    .element(screen.getByText("truncated output (step 4)", { exact: true }))
+    .toBeVisible();
+  expect(screen.container.textContent).not.toContain(spill);
+  expect(screen.container.querySelector("[data-ws-replace-group-root]") !== null).toBe(grouped);
+});
+
+it.each([
+  ["/workspace", ["/workspace"], true],
+  ["/workspace-other", ["/workspace", "/workspace-other"], false],
+  ["/workspace ", ["/workspace", "/workspace "], false],
+  [null, ["/workspace"], false],
+] as const)(
+  "resolves group root from hydrated edit input %s",
+  async (secondRoot, roots, shared) => {
+    const first = replaceEntry("first");
+    const second = replaceEntry("second", "completed", secondRoot);
+    const projectedItem = second.projectedItem!;
+    if (projectedItem.item.type !== "dynamic_tool") throw new Error("Expected a tool item");
+    const item = {
+      ...projectedItem.item,
+      input: { truncated: true },
+      output: { ecWsReplace: { path, root: "/workspace", additions: 1, deletions: 1 } },
+      outputOmitted: true,
+    };
+    const loaded = Promise.withResolvers<OrchestrationV2GetTurnItemResult>();
+    const detail = Atom.make(Effect.promise(() => loaded.promise));
+    const source: TurnItemSource = {
+      detail: () => detail,
+      commandOutput: () => {
+        throw new Error("Expected tool details");
+      },
+    };
+    await using screen = await render(
+      workSection(
+        [first, { ...second, projectedItem: { ...projectedItem, item }, structuredPayload: item }],
+        false,
+        source,
+      ),
+    );
+    await screen.getByRole("button", { name: /Edited workspace files \(2\)/ }).click();
+    expect(screen.container.querySelector("[data-ws-replace-group-root]")).toBeNull();
+    loaded.resolve({ item: projectedItem.item });
+    await vi.waitFor(() => {
+      expect(screen.container.querySelectorAll("[data-tool-diff-output]")).toHaveLength(2);
+      expect(screen.container.querySelector("[data-ws-replace-group-root]") !== null).toBe(shared);
+      expect(
+        [...screen.container.querySelectorAll("dt")]
+          .filter((term) => term.textContent === "root")
+          .map((term) => term.nextElementSibling?.textContent),
+      ).toEqual(roots);
+    });
   },
 );
 
@@ -535,8 +659,12 @@ it("shows fetched running arguments until the completed edit diff arrives", asyn
 
   await expect.element(screen.getByText(/Replacement input preview/)).toBeVisible();
   expect(argNames()).toEqual([]);
+  expect(screen.container.querySelector("[data-ws-replace-group-root]")).toBeNull();
   live.resolve({ item: running.projectedItem!.item });
-  await vi.waitFor(() => expect(argNames()).toEqual(["root", "path", "old", "new"]));
+  await vi.waitFor(() => expect(argNames()).toEqual(["path", "old", "new"]));
+  expect(screen.container.querySelector("[data-ws-replace-group-root]")?.textContent).toContain(
+    root,
+  );
   expect(inspectors()[1]?.querySelector("[data-tool-diff-output]")).toBeNull();
 
   expect(group.element().textContent).toContain("2 files");
@@ -552,7 +680,10 @@ it("shows fetched running arguments until the completed edit diff arrives", asyn
     expect(
       inspectors()[1]?.querySelector('[data-diff-line-kind="addition"]')?.textContent,
     ).toContain("after");
-    expect(argNames()).toEqual(["root"]);
+    expect(argNames()).toEqual([]);
+    expect(screen.container.querySelector("[data-ws-replace-group-root]")?.textContent).toContain(
+      root,
+    );
   });
   await expect.element(header.getByText("+2", { exact: true })).toBeVisible();
   await expect.element(header.getByText("-2", { exact: true })).toBeVisible();
@@ -584,7 +715,7 @@ it.each([false, true])(
         screen.container.querySelectorAll("[data-tool-call-args] dt"),
         (dt) => dt.textContent,
       ),
-    ).toEqual(["root", "root", "root"]);
+    ).toEqual(["root"]);
   },
 );
 
@@ -612,7 +743,7 @@ it("splits edits at other tools and keeps full arguments for unsuccessful edits"
     Array.from(screen.container.querySelectorAll("[data-tool-call-args]"), (args) =>
       Array.from(args.querySelectorAll("dt"), (dt) => dt.textContent),
     ),
-  ).toEqual([["root"], ["root", "path", "old", "new"], ["root", "path", "old", "new"]]);
+  ).toEqual([["root"], ["path", "old", "new"], ["path", "old", "new"]]);
 });
 
 it("opens an ACP diff classified as a read in the diff inspector", async () => {
