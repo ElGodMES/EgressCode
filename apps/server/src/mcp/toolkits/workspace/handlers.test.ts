@@ -112,6 +112,8 @@ const notGit = (
 
 const makeLayer = (input: {
   readonly callerId?: ThreadId;
+  readonly providerSessionId?: string;
+  readonly runId?: () => string;
   readonly providerInstanceId?: ProviderInstanceId;
   readonly providers?: ReadonlyArray<Pick<ServerProvider, "instanceId" | "driver">>;
   readonly subagent?: boolean;
@@ -259,7 +261,7 @@ const makeLayer = (input: {
               ? undefined
               : {
                   threadId: input.callerId,
-                  providerSessionId: `provider:${input.callerId}`,
+                  providerSessionId: input.providerSessionId ?? `provider:${input.callerId}`,
                   providerInstanceId: input.providerInstanceId ?? ProviderInstanceId.make("codex"),
                   subagent: input.subagent ?? input.delegatedRole !== undefined,
                 },
@@ -275,7 +277,10 @@ const makeLayer = (input: {
           getThreadRecords: (id) =>
             Effect.succeed({
               thread: shells[id] ?? null,
-              runs: [],
+              runs:
+                input.runId === undefined
+                  ? []
+                  : [{ id: input.runId(), status: "running", ordinal: 1 }],
               subagents: id === parentThreadId ? subagentsByParent : [],
               messages: [],
             } as never),
@@ -2027,9 +2032,9 @@ it.effect(
 
           const first = expectText(yield* call("ec_ws_read", { path: "big.txt" }));
           const firstLines = first.split("\n");
-          expect(firstLines[0]).toMatch(/^big\.txt L1-500\/600 \(text, \d+B, truncated\)$/);
+          expect(firstLines[0]).toMatch(/^big\.txt L1-200\/600 \(text, \d+B, truncated\)$/);
           expect(firstLines[1]).toBe("1| line 1");
-          expect(firstLines.at(-1)).toBe("500| line 500");
+          expect(firstLines.at(-1)).toBe("200| line 200");
 
           const ranged = expectText(
             yield* call("ec_ws_read", {
@@ -2100,7 +2105,7 @@ it.effect(
             /^big\.txt L20-20\/600 \(text, \d+B, truncated\)$/,
           );
 
-          // Legacy single-file read is NOT capped by the 64 KiB batch output cap.
+          // Single-file reads use the same serialized cap as batch reads.
           const wideLines = Array.from(
             { length: 100 },
             (_, index) => `${index}:${"x".repeat(800)}`,
@@ -2112,7 +2117,8 @@ it.effect(
           const legacyLargeOutput = expectText(
             yield* call("ec_ws_read", { path: "wide.txt", start_line: 1, max_lines: 100 }),
           );
-          expect(Buffer.byteLength(legacyLargeOutput, "utf8")).toBeGreaterThan(64 * 1024);
+          expect(Buffer.byteLength(JSON.stringify(legacyLargeOutput))).toBeLessThanOrEqual(16_384);
+          expect(legacyLargeOutput.split("\n", 1)[0]).toContain("next_start_line=");
 
           const traversal = yield* call("ec_ws_read", { path: "../outside.txt" });
           expect(traversal).toMatchObject({ code: "invalid_request" });
@@ -2198,13 +2204,13 @@ it.effect(
           expect(sourceCapExceeded).toMatchObject({ code: "invalid_request" });
           expect(String((sourceCapExceeded as { message: string }).message)).toContain("reads[1]");
 
-          // 128 KiB batch output cap enforced on UTF-8 bytes.
-          const outputCapExceeded = yield* call("ec_ws_read", {
-            reads: [{ path: "wide.txt", start_line: 1, max_lines: 135 }],
-          });
-          expect(outputCapExceeded).toMatchObject({ code: "invalid_request" });
-          expect(String((outputCapExceeded as { message: string }).message)).toContain("reads[0]");
-          expect(String((outputCapExceeded as { message: string }).message)).toContain("131072");
+          const capped = expectText(
+            yield* call("ec_ws_read", {
+              reads: [{ path: "wide.txt", start_line: 1, max_lines: 135 }],
+            }),
+          );
+          expect(Buffer.byteLength(JSON.stringify(capped))).toBeLessThanOrEqual(16_384);
+          expect(capped.split("\n", 1)[0]).toContain("next_start_line=");
 
           // Reject empty reads, >12 slices, neither form, mixed form, and escape inside batch.
           expect(yield* call("ec_ws_read", { reads: [] })).toMatchObject({
@@ -4836,7 +4842,7 @@ it.effect(
 );
 
 it.effect(
-  "ec_ws_read caps single and batched responses at ACP_INLINE_CAP_BYTES for antigravity and acpRegistry callers while leaving other callers uncapped",
+  "ec_ws_read caps single and batched responses at ACP_INLINE_CAP_BYTES for antigravity and acpRegistry callers with a larger cap for other callers",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -4988,7 +4994,7 @@ it.effect(
           ),
         );
 
-        // 3. Non-ACP callers (codex, custom claudeAgent, and unregistered provider) keep full responses.
+        // 3. Non-ACP callers (codex, custom claudeAgent, and unregistered provider) use the universal cap.
         for (const nonAcpLayer of [
           makeLayer({
             callerId: parentThreadId,
@@ -5012,9 +5018,9 @@ it.effect(
             const uncappedSingle = expectText(
               yield* call("ec_ws_read", { path: "src/large.ts", max_lines: 200 }),
             );
-            expect(Buffer.byteLength(uncappedSingle, "utf8")).toBeGreaterThan(ACP_INLINE_CAP_BYTES);
-            expect(uncappedSingle.split("\n")[0]).toMatch(/^src\/large\.ts L1-200\/200 /);
-            expect(uncappedSingle).not.toContain("next_start_line=");
+            expect(Buffer.byteLength(JSON.stringify(uncappedSingle))).toBeLessThanOrEqual(16_384);
+            expect(uncappedSingle.split("\n")[0]).toMatch(/^src\/large\.ts L1-\d+\/200 /);
+            expect(uncappedSingle).toContain("next_start_line=");
 
             const uncappedBatch = expectText(
               yield* call("ec_ws_read", {
@@ -5025,8 +5031,8 @@ it.effect(
                 ],
               }),
             );
-            expect(Buffer.byteLength(uncappedBatch, "utf8")).toBeGreaterThan(ACP_INLINE_CAP_BYTES);
-            expect(uncappedBatch).toContain("src/part3.ts L1-60/60");
+            expect(Buffer.byteLength(JSON.stringify(uncappedBatch))).toBeLessThanOrEqual(16_384);
+            expect(uncappedBatch).toContain("src/part3.ts L1-");
           }).pipe(Effect.provide(nonAcpLayer));
         }
       }),
@@ -5329,6 +5335,7 @@ it.live(
         ];
         const windowsPatch = [...windowsFileLines, ...windowsOtherLines].join("\n");
         const largeReceiptId = "rcpt_large";
+        const longReceiptLine = ('"\\' + "🌱").repeat(3_000);
         const lastFile = path.join(workspaceRoot, "z-last.txt");
         const largeDelta = yield* Effect.gen(function* () {
           const { execute } = yield* GitVcsDriver.GitVcsDriver;
@@ -5378,7 +5385,7 @@ it.live(
           const contents = `${"x".repeat(150)}\n`.repeat(400);
           yield* fs.writeFileString(
             path.join(workspaceRoot, "a-first.txt"),
-            `${"🌱".repeat(3_000)}\n${contents}`,
+            `${longReceiptLine}\n${contents}`,
           );
           yield* fs.writeFileString(path.join(workspaceRoot, "b-second.txt"), contents);
           yield* fs.writeFileString(lastFile, "after\nextra\n");
@@ -5498,11 +5505,17 @@ it.live(
           expect(page.split("\n").slice(1)).toEqual(first);
           const last = expectText(yield* call("ec_diff", { receiptId, cursor: "6", maxLines: 6 }));
           expect(last.split("\n").slice(1)).toEqual(second);
-          for (const prefix of ["src/", "./src", "a/../src"]) {
-            const filtered = expectText(yield* call("ec_diff", { receiptId, paths: [prefix] }));
-            expect(filtered.split("\n").slice(1)).toEqual(first);
+          const filtered = expectText(yield* call("ec_diff", { receiptId, paths: ["src/"] }));
+          expect(filtered.split("\n").slice(1)).toEqual(first);
+          for (const prefix of ["./src", "a/../src"]) {
+            expect(yield* call("ec_diff", { receiptId, paths: [prefix] })).toContain(
+              "Diff is unchanged",
+            );
+            expect(yield* call("ec_diff", { receiptId, paths: [prefix], force: true })).toBe(
+              filtered,
+            );
           }
-          expect(yield* call("ec_diff", { receiptId, paths: ["."] })).toBe(full);
+          expect(yield* call("ec_diff", { receiptId, paths: ["."], force: true })).toBe(full);
           const stat = expectText(
             yield* call("ec_diff", { receiptId, paths: ["src/app one.ts"], statOnly: true }),
           );
@@ -5611,7 +5624,7 @@ it.live(
           const bounded = expectText(
             yield* call("ec_diff", { receiptId: largeReceiptId, maxLines: 500 }),
           );
-          expect(Buffer.byteLength(JSON.stringify(bounded))).toBeLessThanOrEqual(64 * 1024);
+          expect(Buffer.byteLength(JSON.stringify(bounded))).toBeLessThanOrEqual(16_384);
           expect(bounded.split("\n")[0]).toContain("next_cursor=");
           do {
             const output = expectText(
@@ -5621,9 +5634,11 @@ it.live(
                 maxLines: 150,
               }),
             );
+            expect(Buffer.byteLength(JSON.stringify(output))).toBeLessThanOrEqual(16_384);
             const [header, ...rows] = output.split("\n");
+            if (nextCursor?.includes(":")) pages.push((pages.pop() ?? "") + (rows.shift() ?? ""));
             pages.push(...rows);
-            nextCursor = /next_cursor=(\d+)/.exec(header!)?.[1];
+            nextCursor = /next_cursor=([\d:]+)/.exec(header!)?.[1];
           } while (nextCursor !== undefined);
           const lastPatch = pages.slice(pages.indexOf(lastChange));
           expect(lastPatch.slice(0, 3)).toEqual([
@@ -5668,7 +5683,7 @@ it.live(
               "ec_diff",
               sanitizeToolArguments(
                 "ec_diff",
-                { receiptId: posixReceiptId, paths: ["C:/guide.md"] },
+                { receiptId: posixReceiptId, paths: ["C:/guide.md"], force: true },
                 { defaultRoot: workspaceRoot, allowedRoots: [workspaceRoot], platform: "win32" },
               ).args,
             ),
@@ -5711,7 +5726,11 @@ it.live(
             "src\\",
           ]) {
             const windowsSelected = expectText(
-              yield* call("ec_diff", { receiptId: windowsReceiptId, paths: [winPath] }),
+              yield* call("ec_diff", {
+                receiptId: windowsReceiptId,
+                paths: [winPath],
+                force: true,
+              }),
             );
             expect(windowsSelected.split("\n").slice(1)).toEqual(windowsFileLines);
           }
@@ -5798,7 +5817,7 @@ it.live(
             pages.push(...rows);
             cursor = /next_cursor=([\d:]+)/.exec(header!)?.[1];
           } while (cursor !== undefined);
-          expect(pages).toContain(`+${"🌱".repeat(3_000)}`);
+          expect(pages).toContain(`+${longReceiptLine}`);
           const section = largeDelta.patch.split("\ndiff --git a/b-second.txt")[0]!;
           expect(pages.join("\n")).toBe(section);
         }).pipe(
@@ -5915,7 +5934,7 @@ it.effect(
               "+export const v = 2;",
             ].join("\n"),
           );
-          const diffCall = calls.findLast((entry) => entry.args.includes("diff"));
+          const diffCall = calls.findLast((entry) => entry.operation === "WorkspaceHandlers.diff");
           const lsFilesCall = calls.findLast((entry) => entry.args.includes("ls-files"));
           expect(diffCall?.command).toBe("git");
           expect(diffCall?.args).toEqual([
@@ -5952,7 +5971,12 @@ it.effect(
           );
           expect(stagedStat.split("\n")[0]).toBe("diff L1-2/2 (staged, stat)");
           expect(stagedStat).toContain("1 file changed");
-          expect(calls.slice(callsBeforeStaged).map((entry) => entry.args)).toEqual([
+          expect(
+            calls
+              .slice(callsBeforeStaged)
+              .filter((entry) => entry.operation === "WorkspaceHandlers.diff")
+              .map((entry) => entry.args),
+          ).toEqual([
             [
               "-c",
               "core.quotePath=false",
@@ -6283,13 +6307,13 @@ it.effect(
           }
         }
 
-        // Non-ACP caller receives all 80 wide lines (>10 KiB) in one uncapped page.
         yield* Effect.gen(function* () {
-          const uncapped = expectText(yield* call("ec_diff", {}));
-          expect(Buffer.byteLength(uncapped, "utf8")).toBeGreaterThan(ACP_INLINE_CAP_BYTES);
-          const [header, ...body] = uncapped.split("\n");
-          expect(header).toBe("diff L1-80/80 (working)");
-          expect(body).toEqual(wideLines);
+          const first = expectText(yield* call("ec_diff", {}));
+          expect(serializedBytes(first)).toBeLessThanOrEqual(16_384);
+          const [header, ...body] = first.split("\n");
+          expect(header).toContain(`next_cursor=${body.length}`);
+          const last = expectText(yield* call("ec_diff", { cursor: String(body.length) }));
+          expect([...body, ...last.split("\n").slice(1)]).toEqual(wideLines);
         }).pipe(
           Effect.provide(
             makeLayer({
@@ -7103,7 +7127,7 @@ it.effect(
 );
 
 it.effect(
-  "ec_ws_read enforces 500-line default, 1500-line slice cap, 12-slice batch limit, and 4500-line batch ceiling",
+  "ec_ws_read enforces 200-line default, 1500-line slice cap, 12-slice batch limit, and 4500-line batch ceiling",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -7112,21 +7136,18 @@ it.effect(
         const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-read-limits-" });
         const fileNames = Array.from({ length: MAX_BATCH_READ_SLICES }, (_, i) => `f${i + 1}.txt`);
         for (const name of fileNames) {
-          yield* fs.writeFileString(
-            path.join(workspaceRoot, name),
-            Array.from({ length: 1600 }, (_, i) => `${name}:l${i + 1}`).join("\n") + "\n",
-          );
+          yield* fs.writeFileString(path.join(workspaceRoot, name), "x\n".repeat(1600));
         }
 
         yield* Effect.gen(function* () {
-          // Default unbounded-range read returns 500 lines.
+          // A read without an explicit range uses the 200-line default.
           const def = expectText(yield* call("ec_ws_read", { path: "f1.txt" }));
           const defLines = def.split("\n");
           expect(defLines[0]).toMatch(
             new RegExp(`^f1\\.txt L1-${DEFAULT_READ_LINES}\\/1600 \\(text, \\d+B, truncated\\)$`),
           );
           expect(defLines).toHaveLength(DEFAULT_READ_LINES + 1);
-          expect(defLines.at(-1)).toBe(`${DEFAULT_READ_LINES}| f1.txt:l${DEFAULT_READ_LINES}`);
+          expect(defLines.at(-1)).toBe(`${DEFAULT_READ_LINES}| x`);
 
           // Single read delivers all 1500 short lines.
           const fullSingle = expectText(
@@ -7142,7 +7163,7 @@ it.effect(
             new RegExp(`^f1\\.txt L1-${MAX_READ_LINES}\\/1600 \\(text, \\d+B, truncated\\)$`),
           );
           expect(fullSingleLines).toHaveLength(MAX_READ_LINES + 1);
-          expect(fullSingleLines.at(-1)).toBe(`${MAX_READ_LINES}| f1.txt:l${MAX_READ_LINES}`);
+          expect(fullSingleLines.at(-1)).toBe(`${MAX_READ_LINES}| x`);
 
           // One-slice batch read also delivers all 1500 short lines.
           const fullBatchOne = expectText(
@@ -7162,7 +7183,7 @@ it.effect(
             new RegExp(`^f1\\.txt L1-${MAX_READ_LINES}\\/1600 \\(text, \\d+B, truncated\\)$`),
           );
           expect(fullBatchOneLines).toHaveLength(MAX_READ_LINES + 1);
-          expect(fullBatchOneLines.at(-1)).toBe(`${MAX_READ_LINES}| f1.txt:l${MAX_READ_LINES}`);
+          expect(fullBatchOneLines.at(-1)).toBe(`${MAX_READ_LINES}| x`);
 
           const fullBatch = expectText(
             yield* call("ec_ws_read", {
@@ -7176,8 +7197,9 @@ it.effect(
           expect(fullBatch).toHaveLength(3);
           for (const [index, block] of fullBatch.entries()) {
             const lines = block.split("\n");
-            expect(lines).toHaveLength(1501);
-            expect(lines.at(-1)).toBe(`1500| f${index + 1}.txt:l1500`);
+            expect(lines.length).toBeLessThan(1501);
+            expect(lines[0]).toContain(`f${index + 1}.txt L1-`);
+            expect(lines[0]).toContain(`next_start_line=${lines.length}`);
             expect(lines[0]).not.toContain("batch_line_cap");
           }
 
@@ -7224,32 +7246,20 @@ it.effect(
             (sum, block) => sum + (block.split("\n").length - 1),
             0,
           );
-          expect(totalEmittedLines).toBe(4500);
+          expect(totalEmittedLines).toBeLessThan(4500);
+          expect(Buffer.byteLength(JSON.stringify(cappedBatch))).toBeLessThanOrEqual(16_384);
           for (let index = 0; index < 4; index += 1) {
             const blockLines = blocks[index]!.split("\n");
-            expect(blockLines[0]).toMatch(
-              new RegExp(
-                `^f${index + 1}\\.txt L1-555\\/1600 \\(text, \\d+B, truncated, batch_line_cap, next_start_line=556\\)$`,
-              ),
-            );
-            expect(blockLines).toHaveLength(556);
+            expect(blockLines[0]).toContain("batch_line_cap");
+            expect(blockLines[0]).toContain(`next_start_line=${blockLines.length}`);
           }
-          for (let index = 4; index < MAX_BATCH_READ_SLICES; index += 1) {
-            const expectedCount = requestedBySlice[index]!;
-            const blockLines = blocks[index]!.split("\n");
-            expect(blockLines[0]).toMatch(
-              new RegExp(
-                `^f${index + 1}\\.txt L1-${expectedCount}\\/1600 \\(text, \\d+B, truncated\\)$`,
-              ),
-            );
-            expect(blockLines).toHaveLength(expectedCount + 1);
-            expect(blocks[index]).not.toContain("batch_line_cap");
-          }
+          expect(blocks.slice(4).every((block) => !block.includes("batch_line_cap"))).toBe(true);
+          const next = blocks[3]!.split("\n").length;
           const followUp = expectText(
-            yield* call("ec_ws_read", { path: "f4.txt", start_line: 556, max_lines: 5 }),
+            yield* call("ec_ws_read", { path: "f4.txt", start_line: next, max_lines: 5 }),
           );
           expect(followUp).not.toContain("already read earlier");
-          expect(followUp).toContain("556| f4.txt:l556");
+          expect(followUp).toContain(`${next}| x`);
         }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -7323,15 +7333,16 @@ it.effect(
           expect(mixed).toContain("service.ts [method OrderService.process L11-L13] L11-13/14");
           expect(mixed).toContain("12|     return computeTotal(id.length, 1);");
 
-          // Oversized symbol (>1500 lines) truncates at 1500 with symbol_truncated + next_start_line=1501.
+          // The wire cap can truncate a large symbol before the line ceiling.
           const oversized = expectText(
             yield* call("ec_ws_read", { path: "hugeFn.ts", symbol: "megaProcessor" }),
           );
           const oversizedLines = oversized.split("\n");
           expect(oversizedLines[0]).toMatch(
-            /^hugeFn\.ts \[fn megaProcessor L1-L1523\] L1-1500\/1523 \(typescript, \d+B, truncated, symbol_truncated, next_start_line=1501\)$/,
+            /^hugeFn\.ts \[fn megaProcessor L1-L1523\] L1-\d+\/1523 \(typescript, \d+B, truncated, symbol_truncated, next_start_line=\d+\)$/,
           );
-          expect(oversizedLines).toHaveLength(1501);
+          expect(oversizedLines.length).toBeLessThan(1501);
+          expect(oversizedLines[0]).toContain(`next_start_line=${oversizedLines.length}`);
 
           // Combining symbol with start_line or end_line fails cleanly.
           expect(
@@ -7453,6 +7464,65 @@ it.effect(
         }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("workspace read caps the serialized response and preserves continuation", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-wire-cap-" });
+      yield* fs.writeFileString(
+        path.join(workspaceRoot, "wide.txt"),
+        Array.from({ length: 100 }, () => ('"\\' + "\u{1f642}").repeat(40)).join("\n"),
+      );
+      yield* fs.copyFile(
+        path.join(workspaceRoot, "wide.txt"),
+        path.join(workspaceRoot, "copy.txt"),
+      );
+      for (const [provider, cap] of [
+        ["codex", 16_384],
+        ["antigravity", ACP_INLINE_CAP_BYTES],
+        ["acpRegistry", ACP_REGISTRY_INLINE_CAP_BYTES],
+      ] as const) {
+        yield* Effect.gen(function* () {
+          const page = expectText(yield* call("ec_ws_read", { path: "wide.txt", force: true }));
+          expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(cap);
+          const next = /next_start_line=(\d+)/.exec(page.split("\n", 1)[0]!)?.[1];
+          expect(next).toBeDefined();
+          const continued = expectText(
+            yield* call("ec_ws_read", {
+              reads: [{ path: "wide.txt", StartLine: Number(next), EndLine: 100, MaxLines: 1 }],
+              force: true,
+            }),
+          );
+          expect(continued.split("\n")[1]).toContain(`${next}| `);
+          expect(continued.split("\n")).toHaveLength(2);
+
+          const batch = expectText(
+            yield* call("ec_ws_read", {
+              reads: [{ path: "wide.txt" }, { path: "copy.txt" }],
+              force: true,
+            }),
+          );
+          expect(Buffer.byteLength(JSON.stringify(batch))).toBeLessThanOrEqual(cap);
+          const blocks = batch.split("\n\n");
+          expect(blocks).toHaveLength(2);
+          expect(
+            blocks.every((block) => /next_start_line=\d+/.test(block.split("\n", 1)[0]!)),
+          ).toBe(true);
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              workspaceRoot,
+              providerInstanceId: ProviderInstanceId.make(provider),
+            }),
+          ),
+        );
+      }
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect(
@@ -8004,11 +8074,85 @@ it.live(
         const addedRows = Array.from({ length: 4650 }, (_, index) => `r${index + 1}`);
         yield* fs.writeFileString(dataPath, `base\n${addedRows.join("\n")}\n`);
 
+        let runId = "run:first";
         const liveLayer = makeLayer({
           callerId: parentThreadId,
+          runId: () => runId,
           workspaceRoot,
           vcsRun: (input) => vcs.run(input),
         });
+
+        yield* Effect.gen(function* () {
+          const firstRead = expectText(
+            yield* call("ec_ws_read", { path: "data.txt", end_line: 2 }),
+          );
+          const first = expectText(yield* call("ec_diff", { maxLines: 2 }));
+          runId = "run:second";
+          expect(
+            yield* call("ec_ws_read", { reads: [{ path: "data.txt", endLine: 2 }] }),
+          ).toContain("already read");
+          expect(yield* call("ec_ws_read", { path: "data.txt", end_line: 2, force: true })).toBe(
+            firstRead,
+          );
+          const replay = expectText(yield* call("ec_diff", { maxLines: 2 }));
+          expect(replay).toContain("Diff is unchanged");
+          expect(yield* call("ec_diff", { maxLines: 2, force: true })).toBe(first);
+          expect(yield* call("ec_diff", { maxLines: 2, cursor: "2" })).toContain("diff L3-4/");
+
+          const stat = { statOnly: true, paths: ["data.txt"] };
+          expect(yield* call("ec_diff", stat)).toContain("data.txt");
+          yield* fs.writeFileString(
+            dataPath,
+            `base\n${addedRows.join("\n").replace("r1\n", "z1\n")}\n`,
+          );
+          expect(yield* call("ec_diff", stat)).toContain("data.txt");
+          expect(yield* call("ec_diff", stat)).toContain("Diff is unchanged");
+
+          const staged = { ...stat, staged: true };
+          yield* runGit(["add", "data.txt"]);
+          expect(yield* call("ec_diff", staged)).toContain("data.txt");
+          yield* fs.writeFileString(dataPath, `base\n${addedRows.join("\n")}\n`);
+          yield* runGit(["add", "data.txt"]);
+          expect(yield* call("ec_diff", staged)).toContain("data.txt");
+          yield* runGit(["reset", "HEAD", "--", "data.txt"]);
+
+          const extra = path.join(workspaceRoot, "extra.txt");
+          const untracked = { statOnly: true, paths: ["extra.txt"] };
+          yield* fs.writeFileString(extra, "a\n");
+          expect(yield* call("ec_diff", untracked)).toContain("extra.txt");
+          yield* fs.writeFileString(extra, "b\n");
+          expect(yield* call("ec_diff", untracked)).toContain("extra.txt");
+          expect(yield* call("ec_diff", untracked)).toContain("Diff is unchanged");
+          yield* fs.remove(extra);
+
+          const base = { ...stat, baseRef: "review-base" };
+          yield* runGit(["branch", "review-base"]);
+          expect(yield* call("ec_diff", base)).toContain("data.txt");
+          yield* runGit(["commit", "--allow-empty", "-m", "move base"]);
+          yield* runGit(["branch", "-f", "review-base", "HEAD"]);
+          expect(yield* call("ec_diff", base)).toContain("data.txt");
+        }).pipe(Effect.provide(liveLayer));
+
+        for (const [callerId, providerSessionId] of [
+          [parentThreadId, "other-session"],
+          [siblingThreadId, `provider:${parentThreadId}`],
+        ] as const) {
+          yield* Effect.gen(function* () {
+            expect(yield* call("ec_diff", { maxLines: 2 })).toContain("diff L1-2/");
+            expect(yield* call("ec_ws_read", { path: "data.txt", end_line: 2 })).toContain("2| r1");
+          }).pipe(
+            Effect.provide(
+              makeLayer({
+                callerId,
+                providerSessionId,
+                runId: () => runId,
+                workspaceRoot,
+                shells: { [callerId]: { ...liveThreadShell(callerId), projectId } },
+                vcsRun: (input) => vcs.run(input),
+              }),
+            ),
+          );
+        }
 
         const fullDiffBody = yield* Effect.gen(function* () {
           const defaultPage = expectText(yield* call("ec_diff", {}));
@@ -8021,26 +8165,24 @@ it.live(
           expect(totalLines).toBeGreaterThan(MAX_DIFF_MAX_LINES);
           expect(defaultBody).toHaveLength(DEFAULT_DIFF_MAX_LINES);
 
-          const page1 = expectText(yield* call("ec_diff", { maxLines: MAX_DIFF_MAX_LINES }));
-          const [page1Header, ...page1Body] = page1.split("\n");
-          expect(page1Header).toBe(
-            `diff L1-${MAX_DIFF_MAX_LINES}/${totalLines} (working, truncated, next_cursor=${MAX_DIFF_MAX_LINES})`,
-          );
-          expect(page1Body).toHaveLength(MAX_DIFF_MAX_LINES);
-
-          const page2 = expectText(
-            yield* call("ec_diff", {
-              cursor: String(MAX_DIFF_MAX_LINES),
-              maxLines: MAX_DIFF_MAX_LINES,
-            }),
-          );
-          const [page2Header, ...page2Body] = page2.split("\n");
-          expect(page2Header).toBe(
-            `diff L${MAX_DIFF_MAX_LINES + 1}-${totalLines}/${totalLines} (working, offset=${MAX_DIFF_MAX_LINES})`,
-          );
-          expect(page2Body).toHaveLength(totalLines - MAX_DIFF_MAX_LINES);
-
-          const combined = [...page1Body, ...page2Body];
+          const combined: string[] = [];
+          let offset = 0;
+          while (offset < totalLines) {
+            const page = expectText(
+              yield* call("ec_diff", {
+                maxLines: MAX_DIFF_MAX_LINES,
+                ...(offset === 0 ? {} : { cursor: String(offset) }),
+              }),
+            );
+            expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(16_384);
+            const [header, ...body] = page.split("\n");
+            expect(header).toContain(`diff L${offset + 1}-${offset + body.length}/${totalLines}`);
+            expect(body.length).toBeGreaterThan(0);
+            expect(body.length).toBeLessThanOrEqual(MAX_DIFF_MAX_LINES);
+            combined.push(...body);
+            offset += body.length;
+            if (offset < totalLines) expect(header).toContain(`next_cursor=${offset}`);
+          }
           expect(combined).toHaveLength(totalLines);
           const addedInDiff = combined.filter((line) => /^\+r\d+$/.test(line));
           expect(addedInDiff).toEqual(addedRows.map((row) => `+${row}`));

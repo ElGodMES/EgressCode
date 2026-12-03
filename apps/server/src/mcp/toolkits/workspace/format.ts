@@ -125,7 +125,10 @@ export interface FormatDiffInput {
 }
 
 const utf8ByteLength = (value: string): number => Buffer.byteLength(value, "utf8");
-const serializedStringBytes = (value: string): number => utf8ByteLength(JSON.stringify(value));
+export const serializedStringBytes = (value: string): number =>
+  utf8ByteLength(JSON.stringify(value));
+
+const escapedStringBytes = (value: string): number => serializedStringBytes(value) - 2;
 
 /** Slices a string to at most `maxBytes` UTF-8 bytes without splitting surrogate pairs. */
 const sliceUtf8Prefix = (value: string, maxBytes: number): string => {
@@ -254,19 +257,19 @@ export const fitReadBlockToByteCap = (
   allowZeroLines = false,
 ): string => {
   const uncapped = formatReadBlock(input);
-  if (utf8ByteLength(uncapped) <= maxBytes) return uncapped;
+  if (serializedStringBytes(uncapped) <= maxBytes) return uncapped;
   if (input.dedupStub !== undefined || input.lines.length === 0) {
-    return sliceUtf8Prefix(uncapped, maxBytes);
+    return sliceSerializedUtf8Prefix(uncapped, maxBytes);
   }
 
   const candidateForCount = (count: number): string => formatTruncatedReadCandidate(input, count);
 
-  if (utf8ByteLength(candidateForCount(1)) <= maxBytes) {
+  if (serializedStringBytes(candidateForCount(1)) <= maxBytes) {
     let low = 1;
     let high = input.lines.length - 1;
     while (low < high) {
       const mid = (low + high + 1) >>> 1;
-      if (utf8ByteLength(candidateForCount(mid)) <= maxBytes) {
+      if (serializedStringBytes(candidateForCount(mid)) <= maxBytes) {
         low = mid;
       } else {
         high = mid - 1;
@@ -277,7 +280,9 @@ export const fitReadBlockToByteCap = (
 
   if (allowZeroLines) {
     const stub = formatOmittedReadStub(input);
-    return utf8ByteLength(stub) <= maxBytes ? stub : sliceUtf8Prefix(stub, maxBytes);
+    return serializedStringBytes(stub) <= maxBytes
+      ? stub
+      : sliceSerializedUtf8Prefix(stub, maxBytes);
   }
 
   const clippedHeader = formatReadBlock({
@@ -290,11 +295,11 @@ export const fitReadBlockToByteCap = (
     lines: [],
   });
   const linePrefix = `${clippedHeader}\n${input.startLine}| `;
-  const textBudget = maxBytes - utf8ByteLength(linePrefix) - utf8ByteLength("…");
+  const textBudget = maxBytes - serializedStringBytes(linePrefix) - escapedStringBytes("…");
   if (textBudget <= 0) {
-    return sliceUtf8Prefix(clippedHeader, maxBytes);
+    return sliceSerializedUtf8Prefix(clippedHeader, maxBytes);
   }
-  return `${linePrefix}${sliceUtf8Prefix(input.lines[0]!, textBudget)}…`;
+  return `${linePrefix}${sliceSerializedUtf8Prefix(input.lines[0]!, textBudget + 2)}…`;
 };
 
 export const formatCappedReadBlocks = (
@@ -304,19 +309,31 @@ export const formatCappedReadBlocks = (
   if (inputs.length === 0) return "";
   const uncappedBlocks = inputs.map((item) => formatReadBlock(item));
   const uncappedJoined = uncappedBlocks.join("\n\n");
-  if (utf8ByteLength(uncappedJoined) <= maxBytes) return uncappedJoined;
+  if (serializedStringBytes(uncappedJoined) <= maxBytes) return uncappedJoined;
 
-  const uncappedBytes = uncappedBlocks.map(utf8ByteLength);
-  const sepTotalBytes = Math.max(0, inputs.length - 1) * 2;
+  const uncappedBytes = uncappedBlocks.map(escapedStringBytes);
+  const sepTotalBytes = (inputs.length - 1) * escapedStringBytes("\n\n");
+  if (sepTotalBytes + 2 > maxBytes) return "";
   const rendered = new Array<string>(inputs.length);
-  let remainingBytes = maxBytes - sepTotalBytes;
+  let remainingBytes = maxBytes - sepTotalBytes - 2;
+  const stubBytesTotal = inputs.reduce(
+    (sum, item, index) =>
+      item.dedupStub !== undefined || item.lines.length === 0 ? sum + uncappedBytes[index]! : sum,
+    0,
+  );
+  const stubBudget =
+    stubBytesTotal > remainingBytes
+      ? Math.floor(Math.max(0, remainingBytes) / inputs.length)
+      : undefined;
   let unlocked: number[] = [];
 
   for (let index = 0; index < inputs.length; index += 1) {
     const item = inputs[index]!;
     if (item.dedupStub !== undefined || item.lines.length === 0) {
-      rendered[index] = uncappedBlocks[index]!;
-      remainingBytes -= uncappedBytes[index]!;
+      const block = uncappedBlocks[index]!;
+      rendered[index] =
+        stubBudget === undefined ? block : sliceSerializedUtf8Prefix(block, stubBudget + 2);
+      remainingBytes -= escapedStringBytes(rendered[index]!);
     } else {
       unlocked.push(index);
     }
@@ -346,9 +363,14 @@ export const formatCappedReadBlocks = (
     const baseShare = Math.floor(positiveRemaining / oversizedCount);
     const remainder = positiveRemaining % oversizedCount;
     const shares = unlocked.map((_, pos) => baseShare + (pos < remainder ? 1 : 0));
-    const stubBytes = unlocked.map((idx) => utf8ByteLength(formatOmittedReadStub(inputs[idx]!)));
+    const stubBytes = unlocked.map((idx) =>
+      escapedStringBytes(formatOmittedReadStub(inputs[idx]!)),
+    );
     const minOneLineBytes = unlocked.map((idx) =>
-      Math.min(uncappedBytes[idx]!, utf8ByteLength(formatTruncatedReadCandidate(inputs[idx]!, 1))),
+      Math.min(
+        uncappedBytes[idx]!,
+        escapedStringBytes(formatTruncatedReadCandidate(inputs[idx]!, 1)),
+      ),
     );
     const reserves = unlocked.map((_, pos) =>
       shares[pos]! >= minOneLineBytes[pos]! ? shares[pos]! : stubBytes[pos]!,
@@ -369,14 +391,13 @@ export const formatCappedReadBlocks = (
         maxAvailable >= minOneLineBytes[pos]!
           ? minOneLineBytes[pos]!
           : maxAvailable;
-      const block = fitReadBlockToByteCap(inputs[idx]!, budget, allowZeroLines);
+      const block = fitReadBlockToByteCap(inputs[idx]!, budget + 2, allowZeroLines);
       rendered[idx] = block;
-      leftoverBytes = Math.max(0, leftoverBytes - utf8ByteLength(block));
+      leftoverBytes = Math.max(0, leftoverBytes - escapedStringBytes(block));
     }
   }
 
-  const joined = rendered.join("\n\n");
-  return utf8ByteLength(joined) <= maxBytes ? joined : sliceUtf8Prefix(joined, maxBytes);
+  return rendered.join("\n\n");
 };
 
 export const countReadBlockContentLines = (text: string): number => {

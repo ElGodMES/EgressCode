@@ -142,7 +142,8 @@ export const WorkspaceToolkit = Toolkit.make(
   }).annotate(UnadvertisedAliases, new Set(["include_diagnostics", "includeDiagnostics"])),
   workspaceTool("ec_ws_read", {
     title: "Read slices",
-    description: "Read slices/symbol; omit `<line>| ` in ec_ws_replace.",
+    description:
+      "Read slices/symbol. 1-based start_line, inclusive end_line, max_lines overrides (default 200). Omit `<line>| ` in ec_ws_replace.",
     parameters: {
       root: WorkspaceRoot,
       path: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000))),
@@ -223,6 +224,7 @@ export const WorkspaceToolkit = Toolkit.make(
       ),
       staged: Schema.optional(Schema.Boolean),
       statOnly: Schema.optional(Schema.Boolean),
+      force: Schema.optional(Schema.Boolean),
       cursor: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256))),
       maxLines: Schema.optional(
         Schema.Int.check(

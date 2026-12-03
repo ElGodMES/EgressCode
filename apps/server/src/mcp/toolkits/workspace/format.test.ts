@@ -285,14 +285,30 @@ describe("read block formatting extensions", () => {
       },
     ];
 
-    const micro = formatCappedReadBlocks(inputs, 420);
-    expect(Buffer.byteLength(micro, "utf8")).toBeLessThanOrEqual(420);
-    expect(micro).not.toMatch(/L(10-9|20-19|30-29)\//);
-    expect(micro).toContain(
+    const notices = [
+      "src/a.ts [fn alpha L10-L15] [omitted: batch output cap reached; re-read with start_line=10]",
       "src/b.ts [fn beta L20-L25] [omitted: batch output cap reached; re-read with start_line=20]",
-    );
-    expect(micro).toContain(
+    ];
+    const delivered = [
+      ...notices,
+      `src/c.ts L30-30/100 (typescript, 1000B, truncated, next_start_line=31)\n30| ${inputs[2]!.lines[0]}`,
+    ].join("\n\n");
+    const exactCap = Buffer.byteLength(JSON.stringify(delivered), "utf8");
+    expect(formatCappedReadBlocks(inputs, 420)).toBe(delivered);
+    expect(formatCappedReadBlocks(inputs, exactCap)).toBe(delivered);
+
+    const underflowCap = exactCap - 1;
+    const underflow = formatCappedReadBlocks(inputs, underflowCap);
+    expect(Buffer.byteLength(JSON.stringify(underflow), "utf8")).toBeLessThanOrEqual(underflowCap);
+    expect(underflow.split("\n\n")).toEqual([
+      ...notices,
       "src/c.ts [omitted: batch output cap reached; re-read with start_line=30]",
+    ]);
+
+    const separatorCap = 9;
+    const belowSeparators = formatCappedReadBlocks(inputs, separatorCap);
+    expect(Buffer.byteLength(JSON.stringify(belowSeparators), "utf8")).toBeLessThanOrEqual(
+      separatorCap,
     );
   });
 

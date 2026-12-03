@@ -36,7 +36,7 @@ import * as WorkspaceEntries from "../../../workspace/WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "../../../workspace/WorkspaceFileSystem.ts";
 import { openWorkspaceAuthority } from "../../../workspace/WorkspacePublisher.ts";
 import * as HostProcess from "@egresscode/shared/HostProcess";
-import { acpCallerInlineCapBytes } from "../../acpCallers.ts";
+import { acpCallerInlineCapBytes, callerInlineCapBytes } from "../../acpCallers.ts";
 import {
   delegatedReceiptPatchFile,
   includeDelegatedReceiptPatchFiles,
@@ -62,13 +62,13 @@ import {
 } from "../../WorkspaceRunState.ts";
 import {
   countReadBlockContentLines,
+  serializedStringBytes,
   countSearchResultLines,
   fitReadBlockToByteCap,
   formatCappedDiffResult,
   formatCappedReadBlocks,
   formatCappedSearchResult,
   formatMapResult,
-  formatReadBlock,
   formatRecentResult,
   formatReplaceResult,
   formatSymbolsResult,
@@ -96,8 +96,15 @@ import {
   scanRustBindings,
   scanTypeScriptBindings,
 } from "./symbolsAndDiagnostics.ts";
-import { runWorkspaceDiff } from "./diff.ts";
 import {
+  deliverDiffPage,
+  diffCacheKey,
+  diffFingerprint,
+  runWorkspaceDiff,
+  type DiffReadCache,
+} from "./diff.ts";
+import {
+  DEFAULT_DIFF_MAX_LINES,
   DEFAULT_READ_LINES,
   MAX_BATCH_READ_LINES,
   MAX_BATCH_READ_SLICES,
@@ -116,7 +123,7 @@ const MAX_MATCHES_PER_FILE = 1_000;
 const MAX_SEARCH_FILE_BYTES = 512 * 1024;
 const MAX_READ_FILE_BYTES = 8 * 1024 * 1024;
 const MAX_BATCH_READ_SOURCE_BYTES = MAX_READ_FILE_BYTES;
-const MAX_BATCH_READ_OUTPUT_BYTES = 128 * 1024;
+const UNIVERSAL_INLINE_CAP_BYTES = callerInlineCapBytes({ providerInstanceId: undefined });
 const INSPECTOR_WARNING_RESERVE_BYTES = 160;
 const MAX_CONTEXT_LINE_CHARS = 400;
 const MAX_SYMBOL_HITS = 50;
@@ -3289,7 +3296,8 @@ function formatSavedReceiptStatPath(file: string): string {
 const runSavedReceiptDiff = Effect.fn("WorkspaceHandlers.runSavedReceiptDiff")(function* (
   receiptId: string,
   input: Tool.Parameters<typeof WorkspaceToolkit.tools.ec_diff>,
-  inlineCapBytes: number | undefined,
+  inlineCapBytes: number,
+  cache: DiffReadCache,
 ) {
   if (
     input.baseRef !== undefined ||
@@ -3362,7 +3370,7 @@ const runSavedReceiptDiff = Effect.fn("WorkspaceHandlers.runSavedReceiptDiff")(f
   if (patchLines.at(-1) === "") patchLines.pop();
   let lines = patchLines;
   const filtered = paths.length > 0 && !paths.includes(".");
-  let incomplete = false;
+  const incomplete = patchLines.includes("[... delegated receipt patch truncated ...]");
   if (statOnly || filtered) {
     const matches = (file: string) =>
       !filtered || paths.some((prefix) => file === prefix || file.startsWith(`${prefix}/`));
@@ -3370,7 +3378,6 @@ const runSavedReceiptDiff = Effect.fn("WorkspaceHandlers.runSavedReceiptDiff")(f
     let section: string[] | undefined;
     for (const line of patchLines) {
       if (line === "[... delegated receipt patch truncated ...]") {
-        incomplete = true;
         break;
       }
       if (line.startsWith("diff --git ")) {
@@ -3424,7 +3431,8 @@ const runSavedReceiptDiff = Effect.fn("WorkspaceHandlers.runSavedReceiptDiff")(f
       );
     }
   }
-  const pageLines = lines.slice(offset, offset + (input.maxLines ?? 200));
+  const maxLines = input.maxLines ?? DEFAULT_DIFF_MAX_LINES;
+  const pageLines = lines.slice(offset, offset + maxLines);
   if (column > 0) {
     const line = pageLines[0];
     if (
@@ -3445,13 +3453,22 @@ const runSavedReceiptDiff = Effect.fn("WorkspaceHandlers.runSavedReceiptDiff")(f
     processTruncated: incomplete,
     invalidUtf8: false,
   };
-  const maxPageBytes = Math.min(
-    inlineCapBytes ?? SAVED_RECEIPT_DIFF_PAGE_BYTES,
-    SAVED_RECEIPT_DIFF_PAGE_BYTES,
-  );
+  const maxPageBytes = Math.min(inlineCapBytes, SAVED_RECEIPT_DIFF_PAGE_BYTES);
+  const scopeKey = diffCacheKey([
+    receiptId,
+    paths,
+    statOnly,
+    offset,
+    column,
+    maxLines,
+    maxPageBytes,
+  ]);
+  const fingerprint = incomplete ? undefined : diffFingerprint([patch, exactFiles, receipt.files]);
+  const deliver = (text: string) =>
+    deliverDiffPage(cache, receipt.root, scopeKey, fingerprint, text, lines.length);
   const rendered = formatCappedDiffResult(page, maxPageBytes);
   if (!rendered.split("\n", 1)[0]!.includes(", line_truncated")) {
-    return rendered;
+    return deliver(rendered);
   }
 
   // Allow space to replace a line cursor with a line-and-column cursor.
@@ -3462,11 +3479,13 @@ const runSavedReceiptDiff = Effect.fn("WorkspaceHandlers.runSavedReceiptDiff")(f
     !clipped.endsWith("…") ||
     clipped.length < 2
   ) {
-    return rendered;
+    return deliver(rendered);
   }
   const fragment = clipped.slice(0, -1);
   const next = `${offset}:${column + fragment.length}`;
-  return `${header.replace(/(?:, next_cursor=\d+)?\)$/, `, next_cursor=${next})`)}\n${fragment}`;
+  return deliver(
+    `${header.replace(/(?:, next_cursor=\d+)?\)$/, `, next_cursor=${next})`)}\n${fragment}`,
+  );
 });
 
 const handlers = {
@@ -3796,13 +3815,10 @@ const handlers = {
               : invalidRequest(`${sliceLabel}: ${rootSelection.error.message}`);
           });
 
-          const rawInlineCapBytes = yield* resolveCallerInlineCapBytes();
-          const effectiveInlineCapBytes =
-            rawInlineCapBytes === undefined
-              ? undefined
-              : isInspector
-                ? Math.max(256, rawInlineCapBytes - INSPECTOR_WARNING_RESERVE_BYTES)
-                : rawInlineCapBytes;
+          const capBytes = (yield* resolveCallerInlineCapBytes()) ?? UNIVERSAL_INLINE_CAP_BYTES;
+          const effectiveInlineCapBytes = isInspector
+            ? capBytes - INSPECTOR_WARNING_RESERVE_BYTES
+            : capBytes;
 
           interface PendingReadRecord {
             readonly canonicalRoot: string;
@@ -3832,6 +3848,7 @@ const handlers = {
               runState.recordReadSlice({
                 runKey: caller.runKey,
                 threadId: caller.threadId,
+                sessionKey: caller.sessionKey,
                 canonicalRoot: record.canonicalRoot,
                 relPath: record.relPath,
                 displayPath: record.displayPath,
@@ -3846,7 +3863,8 @@ const handlers = {
               caller.runKey,
               countReadBlockContentLines(formatted),
             );
-            return usage.softWarning === undefined ? formatted : `${formatted}${usage.softWarning}`;
+            const warned = `${formatted}${usage.softWarning ?? ""}`;
+            return serializedStringBytes(warned) <= capBytes ? warned : formatted;
           };
 
           if (!hasReads) {
@@ -3897,6 +3915,7 @@ const handlers = {
                 ? runState.checkReadSlice({
                     runKey: caller.runKey,
                     threadId: caller.threadId,
+                    sessionKey: caller.sessionKey,
                     canonicalRoot: scope.root,
                     relPath: scope.relative,
                     displayPath: scope.relative,
@@ -3935,10 +3954,7 @@ const handlers = {
                   lines: plan.lines,
                 };
 
-            const formatted =
-              effectiveInlineCapBytes === undefined
-                ? formatReadBlock(blockInput)
-                : fitReadBlockToByteCap(blockInput, effectiveInlineCapBytes);
+            const formatted = fitReadBlockToByteCap(blockInput, effectiveInlineCapBytes);
             const pendingRecords: PendingReadRecord[] =
               !dedup.deduplicated && plan.lines.length > 0
                 ? [
@@ -4046,6 +4062,7 @@ const handlers = {
               const runDedup = runState.checkReadSlice({
                 runKey: caller.runKey,
                 threadId: caller.threadId,
+                sessionKey: caller.sessionKey,
                 canonicalRoot: scope.root,
                 relPath: scope.relative,
                 displayPath: scope.relative,
@@ -4231,55 +4248,36 @@ const handlers = {
               };
             });
 
-            if (effectiveInlineCapBytes !== undefined) {
-              let formatted = formatCappedReadBlocks(blockInputs, effectiveInlineCapBytes);
-              const renderedBlocks = formatted.split("\n\n");
-              let stubEndAdjusted = false;
-              for (const entry of prepared) {
-                const covered = intraCoveredBy[entry.index];
-                if (covered === undefined) continue;
-                const ownerRendered = renderedBlocks[covered.byIndex];
-                const ownerRows = ownerRendered === undefined ? [] : ownerRendered.split("\n");
-                const ownerContentLines =
-                  ownerRows.length > 1 && !ownerRows[0]!.includes("line_truncated")
-                    ? ownerRows.length - 1
-                    : 0;
-                const ownerActualEnd = covered.startLine + ownerContentLines - 1;
-                if (ownerContentLines === 0 || ownerActualEnd < entry.plan.endLine) {
-                  intraDedupDisabled.add(entry.index);
-                  needsRetry = true;
-                } else if (ownerActualEnd !== (resolvedIntraEnd[entry.index] ?? covered.endLine)) {
-                  blockInputs[entry.index] = {
-                    ...blockInputs[entry.index]!,
-                    dedupStub: `${entry.scope.relative}: already read earlier in this run at L${covered.startLine}-L${ownerActualEnd}; pass force: true to re-read`,
-                  };
-                  stubEndAdjusted = true;
-                }
+            let formatted = formatCappedReadBlocks(blockInputs, effectiveInlineCapBytes);
+            const renderedBlocks = formatted.split("\n\n");
+            let stubEndAdjusted = false;
+            for (const entry of prepared) {
+              const covered = intraCoveredBy[entry.index];
+              if (covered === undefined) continue;
+              const ownerRendered = renderedBlocks[covered.byIndex];
+              const ownerRows = ownerRendered === undefined ? [] : ownerRendered.split("\n");
+              const ownerContentLines =
+                ownerRows.length > 1 && !ownerRows[0]!.includes("line_truncated")
+                  ? ownerRows.length - 1
+                  : 0;
+              const ownerActualEnd = covered.startLine + ownerContentLines - 1;
+              if (ownerContentLines === 0 || ownerActualEnd < entry.plan.endLine) {
+                intraDedupDisabled.add(entry.index);
+                needsRetry = true;
+              } else if (ownerActualEnd !== (resolvedIntraEnd[entry.index] ?? covered.endLine)) {
+                blockInputs[entry.index] = {
+                  ...blockInputs[entry.index]!,
+                  dedupStub: `${entry.scope.relative}: already read earlier in this run at L${covered.startLine}-L${ownerActualEnd}; pass force: true to re-read`,
+                };
+                stubEndAdjusted = true;
               }
-              if (needsRetry) continue;
-              if (stubEndAdjusted) {
-                formatted = formatCappedReadBlocks(blockInputs, effectiveInlineCapBytes);
-              }
-              finalBlockInputs = blockInputs;
-              finalFormatted = formatted;
-              break;
             }
-
-            let aggregateOutputBytes = 0;
-            const blocks: string[] = [];
-            for (let index = 0; index < blockInputs.length; index += 1) {
-              const block = formatReadBlock(blockInputs[index]!);
-              const addedBytes = Buffer.byteLength(block, "utf8") + (blocks.length > 0 ? 2 : 0);
-              if (aggregateOutputBytes + addedBytes > MAX_BATCH_READ_OUTPUT_BYTES) {
-                return yield* invalidRequest(
-                  `${prepared[index]!.sliceLabel}: batch output exceeds the ${MAX_BATCH_READ_OUTPUT_BYTES}-byte limit (${aggregateOutputBytes + addedBytes} bytes). Narrow line ranges (start_line/end_line/max_lines) or split into smaller batches.`,
-                );
-              }
-              aggregateOutputBytes += addedBytes;
-              blocks.push(block);
+            if (needsRetry) continue;
+            if (stubEndAdjusted) {
+              formatted = formatCappedReadBlocks(blockInputs, effectiveInlineCapBytes);
             }
             finalBlockInputs = blockInputs;
-            finalFormatted = blocks.join("\n\n");
+            finalFormatted = formatted;
             break;
           }
 
@@ -4444,15 +4442,19 @@ const handlers = {
   ec_diff: McpToolAccess.readsAsCaller(
     (input: Tool.Parameters<typeof WorkspaceToolkit.tools.ec_diff>) =>
       Effect.gen(function* () {
-        const inlineCapBytes = yield* resolveCallerInlineCapBytes();
+        const inlineCapBytes = (yield* resolveCallerInlineCapBytes()) ?? UNIVERSAL_INLINE_CAP_BYTES;
+        const runState = yield* resolveWorkspaceRunState();
+        const caller = yield* resolveWorkspaceCallerIdentity(runState);
+        const cache = { runState, caller, force: input.force === true };
         if (input.receiptId !== undefined) {
-          return yield* runSavedReceiptDiff(input.receiptId, input, inlineCapBytes);
+          return yield* runSavedReceiptDiff(input.receiptId, input, inlineCapBytes, cache);
         }
         if (input.paths?.includes("")) {
           return yield* invalidRequest("Diff paths must not be empty.");
         }
         const root = yield* resolveGitWorkspaceRoot(input.root);
         return yield* runWorkspaceDiff({
+          cache,
           rootAbsolute: root,
           paths: input.paths,
           baseRef: input.baseRef,
