@@ -27,6 +27,8 @@ const stub = "src/app.ts: already read earlier in this run at L3-L4; pass force:
 function item(
   output: unknown,
   status: OrchestrationV2ProjectedTurnItem["item"]["status"] = "completed",
+  input: unknown = { root, path },
+  toolName = "ec_ws_read",
 ) {
   const threadId = ThreadId.make("thread");
   const itemId = TurnItemId.make("read");
@@ -51,8 +53,8 @@ function item(
       completedAt: null,
       updatedAt: DateTime.makeUnsafe("2026-11-09T00:00:00Z"),
       type: "dynamic_tool",
-      toolName: "ec_ws_read",
-      input: { root, path },
+      toolName,
+      input,
       output,
     },
   } satisfies OrchestrationV2ProjectedTurnItem;
@@ -89,6 +91,69 @@ it("renders hydrated recorded source with exact whitespace and highlighted line 
   expect(
     Array.from(code?.querySelectorAll("[aria-hidden]") ?? [], (line) => line.textContent),
   ).toEqual(["3", "4"]);
+});
+
+it("renders recorded source for a JSON-string Egress Code wrapper", async () => {
+  const input = JSON.stringify({
+    ServerName: "eccode",
+    ToolName: "ec_ws_read",
+    Arguments: { root, path, force: true },
+  });
+  await using screen = await render(
+    <V2ItemInspector
+      projectedItem={item(recorded, "completed", input, "call_mcp_tool")}
+      environmentId={environmentId}
+      hideReadRoot
+    />,
+  );
+  await expect.element(screen.getByText(header, { exact: true })).toBeVisible();
+  await expect.element(screen.getByText("force", { exact: true })).toBeVisible();
+  await expect.element(screen.getByText(root, { exact: true })).not.toBeInTheDocument();
+  await expect.element(screen.getByText("path", { exact: true })).not.toBeInTheDocument();
+});
+
+it("retains nested roots and unrepresented arguments even for successful reads", async () => {
+  const input = { root, force: true, reads: [{ path, root: "/other-workspace" }], max_lines: 50 };
+  await using screen = await render(
+    <V2ItemInspector
+      projectedItem={item(recorded, "completed", input)}
+      environmentId={environmentId}
+    />,
+  );
+  await expect.element(screen.getByText("force", { exact: true })).toBeVisible();
+  await expect.element(screen.getByText(/other-workspace/)).toBeVisible();
+  await expect.element(screen.getByText("max_lines", { exact: true })).toBeVisible();
+});
+
+it("shows the recorded symbol kind and declaration range in the source header", async () => {
+  const symbolHeader = "src/app.ts [fn build L2-L8] L3-4/10 (typescript, 42B)";
+  await using screen = await render(
+    <V2ItemInspector
+      projectedItem={item(recorded.replace(header, symbolHeader))}
+      environmentId={environmentId}
+    />,
+  );
+  await expect.element(screen.getByText(symbolHeader, { exact: true })).toBeVisible();
+});
+
+it("preserves a sibling source notice in batch order without expanding that source", async () => {
+  const note = "truncated, next_start_line=5";
+  const other = "src/other.ts L1-1/1 (typescript, 2B)";
+  const mixed = [recorded.replace("42B)", `42B, ${note})`), other + "\n1| x;"].join("\n\n");
+  await using screen = await render(
+    <V2ItemInspector
+      projectedItem={item(mixed)}
+      environmentId={environmentId}
+      readSliceIndex={1}
+    />,
+  );
+  await expect.element(screen.getByText(note, { exact: true })).toBeVisible();
+  const output = screen.container.querySelector("[data-ws-read-output]");
+  expect(Array.from(output?.children ?? [], (child) => child.textContent)).toEqual([
+    header + note,
+    other + "1x;\n",
+  ]);
+  expect(output?.querySelector('[data-ws-read-source-line="3"]')).toBeNull();
 });
 
 it("selects a recorded slice without hiding mixed notices", async () => {

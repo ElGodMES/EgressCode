@@ -44,6 +44,7 @@ export interface EcWsReadResultBlock {
   readonly lines: ReadonlyArray<{ readonly number: number; readonly text: string }>;
   readonly note: string | null;
   readonly rawText: string;
+  readonly symbolAnnotation?: string | undefined;
   readonly totalLines?: number;
   readonly language?: string;
   readonly bytes?: number;
@@ -69,6 +70,10 @@ function asArgsRecord(value: unknown): Record<string, unknown> | undefined {
   if (isPlainRecord(value)) return value;
   if (typeof value === "string") return parseJsonRecord(value);
   return undefined;
+}
+
+export function normalizeEcWsReadToolArgs(value: unknown): unknown {
+  return asArgsRecord(value) ?? value;
 }
 
 function isSummarizedValue(value: unknown): boolean {
@@ -131,7 +136,10 @@ export function isEcWsReadToolCall(input: {
   readonly title?: string | null | undefined;
   readonly args?: unknown;
 }): boolean {
-  const wrapper = unwrapMcpWrapperToolCall(input);
+  const wrapper = unwrapMcpWrapperToolCall({
+    ...input,
+    args: normalizeEcWsReadToolArgs(input.args),
+  });
   return wrapper ? isEcWsReadWrapper(wrapper) : isEcWsReadToolIdentity(input);
 }
 
@@ -307,7 +315,7 @@ function parseSliceRecord(
 const DEFERRED_OMITTED_HEADER_PATTERN =
   /^(.+?)(?: \[(\S+) (.+?) L\d+-L\d+\])? \[omitted: batch output cap reached; re-read with start_line=(\d+)\](?: \(.*\))?$/;
 const STANDARD_READ_HEADER_PATTERN =
-  /^(.+?)(?: \[(\S+) (.+?) L\d+-L\d+\])? L(\d+)-(\d+)\/(\d+) \((.*)\)$/;
+  /^(.+?)(?: (\[\S+ (.+?) L\d+-L\d+\]))? L(\d+)-(\d+)\/(\d+) \((.*)\)$/;
 const PAST_EOF_HEADER_PATTERN =
   /^(.+?)(?: \[(\S+) (.+?) L\d+-L\d+\])? \[past_eof(?::[^\]]*)?\](?: \(.*\))?$/;
 const DEDUP_COLON_STUB_PATTERN =
@@ -441,7 +449,7 @@ function parseReadResultBlock(
   const block = { slice, rawText, lines: [] };
   const standard = STANDARD_READ_HEADER_PATTERN.exec(header);
   if (standard !== null) {
-    const [, , , , startText, endText, totalText, metadata] = standard;
+    const [, , symbolAnnotation, , startText, endText, totalText, metadata] = standard;
     const start = readPositiveInt(Number(startText));
     const end = readNonNegativeInt(Number(endText));
     const total = readNonNegativeInt(Number(totalText));
@@ -458,7 +466,7 @@ function parseReadResultBlock(
       return null;
     }
 
-    const recordedMetadata = { totalLines: total, language, bytes };
+    const recordedMetadata = { symbolAnnotation, totalLines: total, language, bytes };
     const note = [omission, groups?.flags].filter(Boolean).join("\n") || null;
     if (rows.length === 0 && start - 1 === total && end === total) {
       return { ...block, ...recordedMetadata, kind: total === 0 ? "empty" : "past-eof", note };

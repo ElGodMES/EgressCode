@@ -75,12 +75,9 @@ export function EcWsReadOutput({
   readonly sliceIndex?: number | undefined;
 }) {
   const selected = sliceIndex === undefined ? undefined : blocks[sliceIndex];
-  const visibleBlocks = isSourceBlock(selected)
-    ? blocks.filter((block) => block === selected || !isSourceBlock(block))
-    : blocks;
   return (
     <div className="space-y-2" data-ws-read-output>
-      {visibleBlocks.map((block) => {
+      {blocks.map((block) => {
         if (block.kind !== "source" && block.kind !== "empty") {
           return (
             <pre key={block.slice.key} className="max-h-80 overflow-auto whitespace-pre-wrap">
@@ -88,17 +85,21 @@ export function EcWsReadOutput({
             </pre>
           );
         }
-        const { displayPath, symbol, startLine, endLine } = block.slice;
+        const showLines = !isSourceBlock(selected) || block === selected;
+        if (!showLines && !block.note) return null;
+        const { displayPath, startLine, endLine } = block.slice;
         const range = `L${startLine ?? 1}-${endLine ?? 0}/${block.totalLines}`;
+        const location = block.symbolAnnotation
+          ? `${displayPath} ${block.symbolAnnotation}`
+          : displayPath;
         const fallback = <NumberedLines block={block} />;
         return (
           <div key={block.slice.key} className="overflow-hidden rounded-md border border-border/45">
             <div className="bg-muted/20 px-2 py-1 text-muted-foreground">
-              {displayPath}
-              {symbol ? ` symbol ${symbol}` : ""} {range} ({block.language}, {block.bytes}B)
+              {`${location} ${range} (${block.language}, ${block.bytes}B)`}
             </div>
             {block.note ? <pre className="whitespace-pre-wrap px-2">{block.note}</pre> : null}
-            {block.lines.length > 0 ? (
+            {showLines && block.lines.length > 0 ? (
               <RenderErrorBoundary fallback={fallback} resetKeys={[block.language]}>
                 <Suspense fallback={fallback}>
                   <HighlightedLines block={block} />

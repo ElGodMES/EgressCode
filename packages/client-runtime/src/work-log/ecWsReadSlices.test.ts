@@ -4,6 +4,7 @@ import { describe, expect, it } from "vite-plus/test";
 import type { WorkLogPresentationEntry } from "./presentation.ts";
 import {
   getEcWsReadRunEnd,
+  isEcWsReadToolCall,
   isEcWsReadWorkEntry,
   parseEcWsReadResult,
   parseEcWsReadSlicesFromToolCall,
@@ -16,6 +17,22 @@ function readEntry(toolData?: unknown): WorkLogPresentationEntry {
 }
 
 describe("workspace read identity", () => {
+  it.each([
+    ["eccode", true],
+    ["foreign", false],
+  ] as const)("recognizes a JSON-string wrapper only for Egress Code (%s)", (server, expected) => {
+    expect(
+      isEcWsReadToolCall({
+        toolName: "call_mcp_tool",
+        args: JSON.stringify({
+          ServerName: server,
+          ToolName: "ec_ws_read",
+          Arguments: { path: "src/app.ts" },
+        }),
+      }),
+    ).toBe(expected);
+  });
+
   it("recognizes direct and wrapped calls without usable args but rejects foreign servers", () => {
     expect(
       isEcWsReadWorkEntry(
@@ -134,6 +151,7 @@ describe("parseEcWsReadResult", () => {
     ]);
     expect(blocks?.[0]).toMatchObject({
       slice: { rawPath: "src/a.ts", symbol: "build", startLine: 3, endLine: 5 },
+      symbolAnnotation: "[fn build L2-L8]",
       lines: [
         { number: 3, text: "  tab\t " },
         { number: 4, text: "" },

@@ -7,6 +7,7 @@ import type {
 } from "@egresscode/contracts";
 import {
   isEcWsReadToolCall,
+  normalizeEcWsReadToolArgs,
   parseEcWsReadResult,
 } from "@egresscode/client-runtime/work-log/ec-ws-read-slices";
 import { ecToolResultIndicatesFailure } from "@egresscode/client-runtime/ecToolSummary";
@@ -240,7 +241,8 @@ function ToolCallBody(
     readonly exitCode?: number | undefined;
     /** Replaces fetched output. */
     readonly outputSlot?: ReactNode;
-    readonly readArgs?: "root" | "without-root" | "none" | undefined;
+    readonly hideReadRoot?: boolean | undefined;
+    readonly representedReadPath?: string | undefined;
   },
 ) {
   const parsedDiff =
@@ -248,17 +250,9 @@ function ToolCallBody(
       ? parseToolDiffOutput(props.output, props)
       : null;
   const call = toolCallLines({ ...props, parsedDiff });
-  const args = call.args?.filter(([key]) => {
-    switch (props.readArgs) {
-      case "root":
-        return key === "root";
-      case "without-root":
-        return key !== "root";
-      case "none":
-        return false;
-      default:
-        return true;
-    }
+  const args = call.args?.filter(([key, value]) => {
+    if (key === "root" && props.hideReadRoot) return false;
+    return key !== "path" || value !== props.representedReadPath;
   });
   return (
     <div className={cn("space-y-1.5", monoClassName)}>
@@ -273,9 +267,7 @@ function ToolCallBody(
           )}
         />
       ) : null}
-      {call.argsText && props.readArgs !== "none" && props.readArgs !== "root" ? (
-        <StructuredValue value={call.argsText} highlightJson />
-      ) : null}
+      {call.argsText ? <StructuredValue value={call.argsText} highlightJson /> : null}
       {props.outputSlot ?? <ToolOutput {...props} parsedDiff={parsedDiff} />}
       {props.exitCode !== undefined && props.exitCode !== 0 ? (
         <div className="text-destructive">
@@ -303,9 +295,11 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
   );
   const item = fetched.item;
   const outputState = fetched.output;
+  const dynamicArgs =
+    item.type === "dynamic_tool" ? normalizeEcWsReadToolArgs(item.input) : undefined;
   const isWorkspaceRead =
     item.type === "dynamic_tool" &&
-    isEcWsReadToolCall({ toolName: item.toolName, title: item.title, args: item.input });
+    isEcWsReadToolCall({ toolName: item.toolName, title: item.title, args: dynamicArgs });
   const readBlocks =
     isWorkspaceRead &&
     item.status === "completed" &&
@@ -313,10 +307,10 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
     !ecToolResultIndicatesFailure(item.output)
       ? parseEcWsReadResult(item.output, { workspaceRoot: props.workspaceRoot })
       : null;
-  const sourceOnly = readBlocks?.every(
-    (block) => block.kind === "source" || block.kind === "empty",
-  );
   const showRead = readBlocks?.some((block) => block.kind === "source" || block.kind === "empty");
+  const onlySlice = showRead && readBlocks?.length === 1 ? readBlocks[0]?.slice : undefined;
+  const representedReadPath =
+    onlySlice && onlySlice.rawPath === onlySlice.displayPath ? onlySlice.displayPath : undefined;
   useInitialOutputReady(streamsOutput || outputState.pending, props.onInitialOutputReady);
   return (
     <div className="space-y-2 text-xs" data-v2-item-inspector={item.type}>
@@ -458,18 +452,9 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
         <ToolCallBody
           toolName={item.toolName}
           title={item.title}
-          args={item.input}
-          readArgs={
-            isWorkspaceRead
-              ? sourceOnly
-                ? props.hideReadRoot
-                  ? "none"
-                  : "root"
-                : props.hideReadRoot
-                  ? "without-root"
-                  : undefined
-              : undefined
-          }
+          args={showRead ? dynamicArgs : item.input}
+          hideReadRoot={isWorkspaceRead && props.hideReadRoot}
+          representedReadPath={representedReadPath}
           outputSlot={
             showRead && readBlocks ? (
               <EcWsReadOutput blocks={readBlocks} sliceIndex={props.readSliceIndex} />
