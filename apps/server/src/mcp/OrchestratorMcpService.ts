@@ -281,8 +281,8 @@ import {
   resolveCallerDelegatedRole,
 } from "./delegatedRoleLineage.ts";
 import {
-  MAX_ITEM_IMPLEMENTATION_FIXES,
-  MAX_ITEM_REVIEW_PASSES,
+  checklistDelegationHeadroom,
+  checklistDelegationLimits,
   MAX_STALLED_REVIEW_ATTEMPTS,
   classifyChecklistReview,
   countImplementationFixes,
@@ -5191,16 +5191,6 @@ const make = Effect.gen(function* () {
     };
   });
 
-  function checklistDelegationLimits(item: Pick<TeamScratchpadChecklistItem, "capExtensions">) {
-    let review = MAX_ITEM_REVIEW_PASSES;
-    let fix = MAX_ITEM_IMPLEMENTATION_FIXES;
-    for (const grant of item.capExtensions ?? []) {
-      review += grant.reviewIncrement;
-      fix += grant.fixIncrement;
-    }
-    return { review, fix };
-  }
-
   function checklistCapSlotUsage(
     item: TeamScratchpadChecklistItem,
     { reviewCount, fixes }: Effect.Success<ReturnType<typeof checklistBudgetUsage>>,
@@ -5223,11 +5213,17 @@ const make = Effect.gen(function* () {
     }
     const used = item.capExtensions?.length ?? 0;
     const ceiling = reachedChecklistCapExtensionLimit(used, item.capExtensionLimit);
+    const headroom = checklistDelegationHeadroom(item);
     const id = quoteChecklistItemId(item.id);
     const stale =
       item.capRequest?.status === "stale" ? "Reread the checklist before proposing again. " : "";
     if (ceiling !== undefined) {
-      if (kind === "fix" && used === ceiling && Number.isSafeInteger(ceiling + 1)) {
+      if (
+        kind === "fix" &&
+        headroom.fix > 0 &&
+        used === ceiling &&
+        Number.isSafeInteger(ceiling + 1)
+      ) {
         return (
           stale +
           `The extension limit is exhausted (${used}/${ceiling}). The active lead may request one fix via ec_checklist(action: "extend_cap", checklistItemId: ${id}, additionalFixRounds: 1, additionalReviewRounds: 0, reason: "<remaining finding>"). Retry delegate_task on granted. On awaiting_user, wait for Mission Control.`
@@ -5235,12 +5231,15 @@ const make = Effect.gen(function* () {
       }
       return `It has reached the maximum of ${ceiling} cap extensions for this request. The active lead cannot override this limit. Split or revise the checklist item.`;
     }
+    if (headroom[kind] === 0) {
+      return `The total ${kind} ceiling is exhausted. Split or revise the checklist item.`;
+    }
     if (used === 0 && item.capRequest === undefined) {
-      return `The active lead may request exact rounds via ec_checklist(action: "extend_cap", checklistItemId: ${id}, reason: "<progress summary>"). Outside Full access, the lead may self-extend once when the server verifies exhaustion and concrete progress without repeating errors. Retry delegate_task on granted. On awaiting_user, escalate to Mission Control and wait.`;
+      return `The active lead may request up to ${headroom.review} review and ${headroom.fix} fix rounds via ec_checklist(action: "extend_cap", checklistItemId: ${id}, reason: "<progress summary>"). Outside Full access, the lead may self-extend once when the server verifies exhaustion and concrete progress without repeating errors. Retry delegate_task on granted. On awaiting_user, escalate to Mission Control and wait.`;
     }
     return (
       stale +
-      `The active lead may request exact rounds via ec_checklist(action: "extend_cap", checklistItemId: ${id}, reason: "<reason>"). Retry delegate_task on granted. On awaiting_user, wait for Mission Control approval.`
+      `The active lead may request up to ${headroom.review} review and ${headroom.fix} fix rounds via ec_checklist(action: "extend_cap", checklistItemId: ${id}, reason: "<reason>"). Retry delegate_task on granted. On awaiting_user, wait for Mission Control approval.`
     );
   }
 
@@ -8646,13 +8645,14 @@ const make = Effect.gen(function* () {
               requestChecklistCapExtension(
                 team.scope,
                 input,
-                (item) =>
+                (item, grant) =>
                   Effect.gen(function* () {
                     const { attempts, reviewCount, fixes, contexts, tasks } = yield* budget;
+                    const limits = checklistDelegationLimits(item);
                     const exhausted =
-                      ((input.reviewIncrement ?? 8) > 0 && reviewCount >= MAX_ITEM_REVIEW_PASSES) ||
-                      ((input.fixIncrement ?? 6) > 0 &&
-                        fixes.count >= MAX_ITEM_IMPLEMENTATION_FIXES &&
+                      (grant.reviewIncrement > 0 && reviewCount >= limits.review) ||
+                      (grant.fixIncrement > 0 &&
+                        fixes.count >= limits.fix &&
                         fixes.fixForReviewTaskId !== undefined);
                     const rounds = exhausted ? advancingReview(attempts) : undefined;
                     if (!rounds) return false;

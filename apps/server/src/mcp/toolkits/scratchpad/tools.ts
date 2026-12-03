@@ -144,7 +144,7 @@ export const ScratchpadToolkit = Toolkit.make(
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("ec_checklist", {
     description:
-      "Lead extend_cap: item, reason, >0 (default +8 reviews/+6 fixes). Restricted first grant needs exhaustion/progress. Ceiling: +1 fix only. awaiting_user: wait.",
+      "Lead extend_cap: item, reason, rounds (default remaining to 12 reviews/8 fixes). Restricted first grant needs exhaustion/progress. awaiting_user: wait.",
     parameters: Schema.Struct({
       ...ChecklistMetadataParams,
       action: Schema.Literals([

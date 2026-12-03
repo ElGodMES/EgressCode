@@ -96,7 +96,7 @@ import {
 } from "./mcp/delegatedTaskReceiptGitState.ts";
 import { sanitizeWinPath } from "./mcp/McpArgumentSanitizer.ts";
 import { isIndependentReviewerRole } from "./mcp/delegatedTaskModes.ts";
-import { parseReviewVerdict } from "./mcp/reviewDelegationRetryCap.ts";
+import { checklistDelegationHeadroom, parseReviewVerdict } from "./mcp/reviewDelegationRetryCap.ts";
 import { unavailable } from "./mcp/threadAccess.ts";
 import * as ThreadManagementService from "./orchestration-v2/ThreadManagementService.ts";
 import {
@@ -2397,7 +2397,12 @@ export const requestChecklistCapExtension = Effect.fn(
 )(function* (
   scope: TeamScratchpadScope,
   input: ChecklistCapExtensionInput,
-  verifyProgress: false | ((item: ChecklistItem) => Effect.Effect<boolean, OrchestratorMcpFailure>),
+  verifyProgress:
+    | false
+    | ((
+        item: TeamScratchpadChecklistItem,
+        grant: OrchestrationV2ChecklistCapExtension,
+      ) => Effect.Effect<boolean, OrchestratorMcpFailure>),
   readSlotUsage?: ReadChecklistCapSlotUsage,
   allowFullAccessApproval?: Effect.Effect<boolean, OrchestratorMcpFailure>,
 ) {
@@ -2409,25 +2414,29 @@ export const requestChecklistCapExtension = Effect.fn(
       const item = items.find((candidate) => candidate.id === id);
       if (!id || !item)
         return yield* invalidCapRequest("Pass an existing checklistItemId for 'extend_cap'.");
-      const grant = decodeCapExtension({
-        recordedAt: DateTime.formatIso(yield* DateTime.now),
-        reason: input.reason?.trim(),
-        reviewIncrement: input.reviewIncrement ?? 8,
-        fixIncrement: input.fixIncrement ?? 6,
-      });
-      if (Option.isNone(grant))
-        return yield* invalidCapRequest(
-          "'extend_cap' requires a non-blank reason and integer increments (reviews 0 to 100, fixes 0 to 6, at least one positive).",
-        );
       const meta = new Map(sidecar.meta);
       const entry = meta.get(id);
+      const grants = entry?.capExtensions ?? [];
+      const headroom = checklistDelegationHeadroom({ capExtensions: grants });
+      const reason = input.reason?.trim();
       const prior = entry?.capRequest;
       const revision = checklistRevision(current.raw, sidecar.raw);
       const expectedRevision = normalizeChecklistExpectedRevision(input.expectedRevision);
-      const matchesGrant = (candidate: OrchestrationV2ChecklistCapExtension) =>
-        candidate.reason === grant.value.reason &&
-        candidate.reviewIncrement === grant.value.reviewIncrement &&
-        candidate.fixIncrement === grant.value.fixIncrement;
+      const matchesGrant = (candidate: Pick<ChecklistCapRequest, "grant" | "allowance">) => {
+        const used = candidate.allowance?.extensions.used;
+        const defaults = checklistDelegationHeadroom({
+          capExtensions: used === undefined ? [] : grants.slice(0, used),
+        });
+        const { grant } = candidate;
+        // Completed legacy proposals may have used the old +8/+6 defaults.
+        return (
+          grant.reason === reason &&
+          (grant.reviewIncrement === (input.reviewIncrement ?? defaults.review) ||
+            (input.reviewIncrement === undefined && grant.reviewIncrement === 8)) &&
+          (grant.fixIncrement === (input.fixIncrement ?? defaults.fix) ||
+            (input.fixIncrement === undefined && grant.fixIncrement === 6))
+        );
+      };
       const result = (extension: "awaiting_user" | "granted", raw: string) => ({
         extension,
         ...buildChecklistResult(
@@ -2443,13 +2452,13 @@ export const requestChecklistCapExtension = Effect.fn(
         expectedRevision !== undefined &&
         ((prior?.status === "self_granted" &&
           prior.originRevision === expectedRevision &&
-          matchesGrant(prior.grant)) ||
+          matchesGrant(prior)) ||
           Object.values(entry?.capDecisionReceipts ?? {}).some(
             (receipt) =>
               typeof receipt !== "string" &&
               (receipt.status === "approved" || receipt.status === "self_granted") &&
               receipt.originRevision === expectedRevision &&
-              matchesGrant(receipt.grant),
+              matchesGrant(receipt),
           ))
       ) {
         return { result: result("granted", sidecar.raw) };
@@ -2466,19 +2475,26 @@ export const requestChecklistCapExtension = Effect.fn(
         if (!matchesCapSlotUsage(prior.allowance, yield* readUsage(), "limit")) {
           return yield* staleChecklistCapRequest(scope, sidecar.metaPath, meta, prior);
         }
-        if (matchesGrant(prior.grant)) {
+        if (matchesGrant(prior)) {
+          if (
+            prior.grant.reviewIncrement > headroom.review ||
+            prior.grant.fixIncrement > headroom.fix
+          ) {
+            return yield* invalidCapRequest(
+              "Checklist cap request exceeds the total delegation ceilings.",
+            );
+          }
           return { result: result("awaiting_user", sidecar.raw) };
         }
       }
-      const grants = entry?.capExtensions ?? [];
       const latestGrant = grants.at(-1);
       if (
         expectedRevision === undefined &&
         prior?.status === "self_granted" &&
         grants.length === 1 &&
         latestGrant?.recordedAt === prior.grant.recordedAt &&
-        matchesGrant(latestGrant) &&
-        matchesGrant(prior.grant) &&
+        matchesGrant({ ...prior, grant: latestGrant }) &&
+        matchesGrant(prior) &&
         matchesCapSlotUsage(prior.allowance, yield* readUsage(), "proposedLimit", prior.grant)
       ) {
         return { result: result("granted", sidecar.raw) };
@@ -2497,7 +2513,7 @@ export const requestChecklistCapExtension = Effect.fn(
       const approvedAllowance =
         expectedRevision === undefined &&
         prior?.status === "approved" &&
-        matchesGrant(prior.grant)
+        matchesGrant(prior)
           ? prior.allowance
           : undefined;
       const retryUsage = approvedAllowance === undefined ? undefined : yield* readUsage();
@@ -2505,12 +2521,7 @@ export const requestChecklistCapExtension = Effect.fn(
         retryUsage !== undefined &&
         approvedAllowance !== undefined &&
         grants.length === approvedAllowance.extensions.used + 1 &&
-        (grant.value.reviewIncrement === 0 ||
-          (approvedAllowance.reviews?.used === retryUsage.reviews.used &&
-            approvedAllowance.reviews.proposedLimit === retryUsage.reviews.limit)) &&
-        (grant.value.fixIncrement === 0 ||
-          (approvedAllowance.fixes?.used === retryUsage.fixes.used &&
-            approvedAllowance.fixes.proposedLimit === retryUsage.fixes.limit))
+        matchesCapSlotUsage(approvedAllowance, retryUsage, "proposedLimit", prior?.grant)
       ) {
         return { result: result("granted", sidecar.raw) };
       }
@@ -2520,6 +2531,24 @@ export const requestChecklistCapExtension = Effect.fn(
       ) {
         return yield* invalidCapRequest(
           "The previous cap was approved, but the lead continuation is pending. Retry it in Mission Control before requesting another extension for this item.",
+        );
+      }
+      const reviewIncrement = input.reviewIncrement ?? headroom.review;
+      const fixIncrement = input.fixIncrement ?? headroom.fix;
+      const grant = decodeCapExtension({
+        recordedAt: DateTime.formatIso(yield* DateTime.now),
+        reason,
+        reviewIncrement,
+        fixIncrement,
+      });
+      if (reviewIncrement > headroom.review || fixIncrement > headroom.fix) {
+        return yield* invalidCapRequest(
+          `Checklist item '${id}' cannot exceed the total delegation ceilings. Remaining rounds: ${headroom.review} reviews and ${headroom.fix} fixes.`,
+        );
+      }
+      if (Option.isNone(grant)) {
+        return yield* invalidCapRequest(
+          "'extend_cap' requires a non-blank reason and non-negative integer increments with at least one positive round.",
         );
       }
       const proposedLimit = proposedChecklistCapExtensionLimit(grants.length, limit, grant.value);
@@ -2536,7 +2565,7 @@ export const requestChecklistCapExtension = Effect.fn(
         prior === undefined &&
         !entry?.circuitBreakerTripped &&
         (entry?.consecutiveSameRootErrorCount ?? 0) < 2 &&
-        (yield* verifyProgress(item));
+        (yield* verifyProgress(mergeChecklistWithSidecar([item], meta)[0]!, grant.value));
       const status = fullAccessGrant ? "approved" : selfGrant ? "self_granted" : "pending";
       const request = {
         requestId: NodeCrypto.randomUUID(),
@@ -2645,6 +2674,15 @@ export const decideChecklistCapExtension = Effect.fn(
         return yield* invalidCapRequest("Checklist cap request is stale or already decided.");
       const grants = entry.capExtensions ?? [];
       if (status === "approved") {
+        const headroom = checklistDelegationHeadroom(entry);
+        if (
+          request.grant.reviewIncrement > headroom.review ||
+          request.grant.fixIncrement > headroom.fix
+        ) {
+          return yield* invalidCapRequest(
+            "Checklist cap request exceeds the total delegation ceilings.",
+          );
+        }
         const limit = approvedChecklistCapExtensionLimit(entry);
         const proposedLimit = proposedChecklistCapExtensionLimit(
           grants.length,
