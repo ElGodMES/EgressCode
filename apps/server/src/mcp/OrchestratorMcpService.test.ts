@@ -3434,14 +3434,30 @@ describe("OrchestratorMcpService provider resolution", () => {
       driver: ProviderDriverKind.make("codex"),
       expectedCapBytes: undefined,
     },
+    ...(["local acknowledgement", "linked acknowledgement", "blocker"] as const).map(
+      (scenario) => ({
+        name: scenario,
+        scenario,
+        instanceId: acpRegistryInstanceId,
+        driver: ProviderDriverKind.make("acpRegistry"),
+        expectedCapBytes: ACP_REGISTRY_INLINE_CAP_BYTES,
+      }),
+    ),
   ] as const)(
-    "applies acpCallerInlineCapBytes via capTaskStatusForInline on synchronous delegate_task (mode: wait) for $name while preserving telemetry",
-    ({ instanceId, driver, expectedCapBytes }) =>
+    "applies acpCallerInlineCapBytes to delegate results and task_status ($name)",
+    (variant) =>
       Effect.gen(function* () {
+        const { instanceId, driver, expectedCapBytes } = variant;
         const childRunId = RunId.make("run:mcp-wait-inline-cap");
         const attemptId = "attempt:mcp-wait-inline-cap";
         const rootNodeId = NodeId.make("node:mcp-wait-inline-cap-root");
         const oversizedSummary = "S".repeat(18_500);
+        const linkedTaskId = NodeId.make("node:mcp-wait-inline-linked");
+        const completionDelivery = new Map(
+          [taskId, linkedTaskId].map((id) => [id, "pending" as "pending" | "acknowledged"]),
+        );
+        let linkedModel = oversizedSummary;
+        let statusSummary = oversizedSummary;
         const statusModelSelection = { instanceId: codexInstanceId, model: "gpt-5.4" };
         const task = {
           id: taskId,
@@ -3456,6 +3472,25 @@ describe("OrchestratorMcpService provider resolution", () => {
           status: "completed",
           result: oversizedSummary,
         };
+        const projectedTasks = () => [
+          {
+            ...task,
+            result: statusSummary,
+            completionDelivery: { state: completionDelivery.get(taskId)! },
+          },
+          {
+            ...task,
+            id: linkedTaskId,
+            childThreadId: null,
+            model: linkedModel,
+            completionDelivery: { state: completionDelivery.get(linkedTaskId)! },
+            remoteChild: {
+              environmentId: EnvironmentId.make("environment:wait-inline-linked"),
+              threadId: ThreadId.make("thread:wait-inline-linked"),
+              label: "Linked worker",
+            },
+          },
+        ];
         const child = {
           ...childProjection,
           runs: [
@@ -3513,7 +3548,7 @@ describe("OrchestratorMcpService provider resolution", () => {
               Effect.succeed(
                 threadId === parentThreadId
                   ? (() => {
-                      const baseParent = parentProjection([task], {
+                      const baseParent = parentProjection(projectedTasks(), {
                         instanceId,
                         model: "gpt-5.4",
                       });
@@ -3530,11 +3565,19 @@ describe("OrchestratorMcpService provider resolution", () => {
             getThreadEventSequence: () => Effect.succeed(0),
             delegatedTaskResultPending: () => Effect.succeed(false),
             streamStoredEventsFrom: () => Stream.never,
-            dispatch: () =>
-              Effect.succeed({
-                sequence: 1,
-                storedEvents: [{ event: { type: "subagent.updated", payload: task } }],
-              } as never),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                if (
+                  command.type === "delegated_task.completion-delivery.acknowledge" &&
+                  command.observedByRunId === parentRunId
+                ) {
+                  completionDelivery.set(command.taskId, "acknowledged");
+                }
+                return {
+                  sequence: 1,
+                  storedEvents: [{ event: { type: "subagent.updated", payload: task } }],
+                } as never;
+              }),
           }),
           ServerSettings.layerTest(),
           providerRegistryLayer([
@@ -3557,6 +3600,56 @@ describe("OrchestratorMcpService provider resolution", () => {
         );
         yield* Effect.gen(function* () {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const toolkit = yield* OrchestratorToolkit;
+          const statusResult = (id: NodeId, includeFullTranscript: boolean) =>
+            toolkit.handle("task_status", { taskId: id, includeFullTranscript }).pipe(
+              Stream.unwrap,
+              Stream.runCollect,
+              Effect.provideService(McpInvocationContext.McpInvocationContext, callerScope),
+              Effect.map((parts) => parts.at(-1)!.result),
+            );
+          const cap = expectedCapBytes ?? 16_384;
+          if ("scenario" in variant && variant.scenario !== "blocker") {
+            const id = variant.scenario === "local acknowledgement" ? taskId : linkedTaskId;
+            statusModelSelection.model = oversizedSummary;
+            for (const full of [false, true]) {
+              const error = yield* decodeTaskStatusFailure(yield* statusResult(id, full));
+              assert.equal(error.code, "orchestration_error");
+              assert.include(error.message, "Task metadata exceeds the inline response budget");
+              assert.equal(completionDelivery.get(id), "pending", id);
+              assert.isBelow(Buffer.byteLength(JSON.stringify(error), "utf8"), cap);
+            }
+            statusModelSelection.model = "gpt-5.4";
+            linkedModel = "gpt-5.4";
+            const delivered = decodeTaskStatusResult(yield* statusResult(id, false));
+            assert.isAtMost(Buffer.byteLength(JSON.stringify(delivered)), cap);
+            assert.equal(completionDelivery.get(id), "acknowledged", id);
+            return;
+          }
+
+          if ("scenario" in variant && variant.scenario === "blocker") {
+            const blocker = "Blocker: review evidence unavailable";
+            statusSummary =
+              "FAIL\n" +
+              "Before blocker.\n".repeat(60) +
+              blocker +
+              "\n" +
+              "After blocker.\n".repeat(60);
+            const compact = decodeTaskStatusResult(yield* statusResult(taskId, false));
+            const metadataBytes = Buffer.byteLength(JSON.stringify({ ...compact, summary: "" }));
+            statusModelSelection.model += "M".repeat(cap - metadataBytes - 230);
+            const fitted = decodeTaskStatusResult(yield* statusResult(taskId, false));
+            assert.equal(Buffer.byteLength(JSON.stringify(fitted)), cap);
+            assert.include(fitted.summary ?? "", "FAIL");
+            assert.include(fitted.summary ?? "", blocker);
+            assert.include(fitted.summary ?? "", "for run " + childRunId);
+            assert.include(
+              fitted.summary ?? "",
+              "ec_thread_read on childThreadId " + childThreadId,
+            );
+            return;
+          }
+
           const result = yield* service.delegateTask(callerScope, {
             task: "Produce large summary.",
             mode: "wait",
@@ -3580,16 +3673,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             outputTokens: 700,
             reasoningTokens: 120,
           });
-          const toolkit = yield* OrchestratorToolkit;
-          const statusResult = (includeFullTranscript: boolean) =>
-            toolkit.handle("task_status", { taskId: result.taskId, includeFullTranscript }).pipe(
-              Stream.unwrap,
-              Stream.runCollect,
-              Effect.provideService(McpInvocationContext.McpInvocationContext, callerScope),
-              Effect.map((parts) => parts.at(-1)!.result),
-            );
-          const status = decodeTaskStatusResult(yield* statusResult(true));
-          const cap = expectedCapBytes ?? 16_384;
+          const status = decodeTaskStatusResult(yield* statusResult(result.taskId, true));
           const statusBytes = Buffer.byteLength(JSON.stringify(status), "utf8");
           assert.isAtMost(statusBytes, cap);
           assert.isAbove(statusBytes, cap - 64);
@@ -3597,7 +3681,7 @@ describe("OrchestratorMcpService provider resolution", () => {
 
           statusModelSelection.model = oversizedSummary;
           for (const full of [false, true]) {
-            const error = yield* decodeTaskStatusFailure(yield* statusResult(full));
+            const error = yield* decodeTaskStatusFailure(yield* statusResult(result.taskId, full));
             assert.equal(error.code, "orchestration_error");
             assert.isBelow(Buffer.byteLength(JSON.stringify(error), "utf8"), cap);
           }
