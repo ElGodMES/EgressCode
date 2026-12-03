@@ -66,6 +66,12 @@ export function SimMemoryRecordCard({
             <span>{source}</span>
           </span>
         )}
+        {record.requestedModel && (
+          <span className="flex flex-wrap gap-x-1.5 text-xs wrap-anywhere">
+            <span className="text-muted-foreground">{gt("Requested model")}</span>
+            <span>{record.requestedModel}</span>
+          </span>
+        )}
         <span className="flex flex-wrap gap-x-3 gap-y-1 text-xs tabular-nums text-muted-foreground wrap-anywhere">
           <span>{gt("Revision {revision}", { revision: record.revision })}</span>
           {stats.modelCount === 0 ? (

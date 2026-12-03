@@ -171,6 +171,8 @@ import {
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
 
+import { CodexLessonTurn } from "../../mcp/lessonCreationReceipt.ts";
+
 const CODEX_PROVIDER = ProviderDriverKind.make("codex");
 const CODEX_CAPACITY_MAX_RETRIES = 5;
 // How long Stop waits for Codex to end the turn before the user is offered Force stop.
@@ -1314,6 +1316,7 @@ function failureResetAt(
 }
 
 interface ActiveCodexTurnContext {
+  readonly lessonTurn?: CodexLessonTurn;
   hookStopReason?: string;
   capacityRetryAttempt?: number;
   capacityRetryPending?: Deferred.Deferred<ActiveCodexTurnContext | undefined>;
@@ -2191,6 +2194,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           new Map<ProviderThreadId, Extract<OrchestrationV2TurnItem, { type: "error" }>>(),
         );
         const activeTurns = yield* Ref.make(new Map<string, ActiveCodexTurnContext>());
+        const lessonRequests = new WeakMap<
+          ProviderAdapter.ProviderAdapterV2TurnInput,
+          {
+            readonly credentialId: string;
+            readonly nativeThreadId: string;
+            readonly model: string;
+          }
+        >();
+        const completedLessonTurns = new Map<string, CodexLessonTurn>();
         // Codex reports MCP startup on thread start, usually before the turn context exists.
         const mcpStartupFailures = new Map<string, Map<string, string>>();
         const turnTokenUsageByThread = new Map<string, CodexTurnTokenUsageState>();
@@ -2589,7 +2601,22 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             driver: CODEX_PROVIDER,
             nativeTurnId: input.nativeTurnId,
           });
+          const lessonRequest = lessonRequests.get(input.turnInput);
           const context: ActiveCodexTurnContext = {
+            ...(lessonRequest === undefined
+              ? {}
+              : {
+                  lessonTurn: new CodexLessonTurn(
+                    {
+                      threadId: input.turnInput.threadId,
+                      providerSessionId: lessonRequest.credentialId,
+                      providerInstanceId: adapterOptions.instanceId,
+                    },
+                    lessonRequest.nativeThreadId,
+                    input.nativeTurnId,
+                    lessonRequest.model,
+                  ),
+                }),
             ...(input.waitForNativeStart ? { nativeStartReady: yield* Deferred.make<void>() } : {}),
             input: input.turnInput,
             projectionAppThread: input.turnInput.appThread,
@@ -5666,6 +5693,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               return;
             }
             const resolved = yield* resolveItemEventContext(payload.turnId);
+            if (payload.item.type === "mcpToolCall") {
+              const lessonTurn =
+                resolved?.context.lessonTurn ?? completedLessonTurns.get(payload.turnId);
+              if (lessonTurn !== undefined) {
+                yield* lessonTurn.result(payload.threadId, payload.turnId, payload.item);
+              }
+            }
             if (resolved === undefined) {
               return;
             }
@@ -7463,6 +7497,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                       : { failureErrorInfo: payload.turn.error.codexErrorInfo }),
                   }),
             };
+            const lessonTurn = context.lessonTurn;
+            if (lessonTurn !== undefined) {
+              yield* lessonTurn.complete(payload.threadId, payload.turn.id, status === "completed");
+              completedLessonTurns.set(payload.turn.id, lessonTurn);
+              if (completedLessonTurns.size > 64) {
+                const oldest = completedLessonTurns.keys().next();
+                if (!oldest.done) completedLessonTurns.delete(oldest.value);
+              }
+            }
             if (!(yield* retryCapacityFailure(terminal))) yield* finalizeCodexTurn(terminal);
           }),
         );
@@ -7697,6 +7740,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ...(turnInput.appContext === undefined ? {} : { appContext: turnInput.appContext }),
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),
             });
+            if (mcpSession !== undefined && typeof turnStartParams.model === "string") {
+              lessonRequests.set(turnInput, {
+                credentialId: mcpSession.providerSessionId,
+                nativeThreadId: threadId,
+                model: turnStartParams.model,
+              });
+            }
             yield* Ref.update(pendingRootTurns, (current) => {
               const updated = new Map(current);
               updated.set(threadId, turnInput);

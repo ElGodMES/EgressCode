@@ -112,6 +112,9 @@ export function SimMemoryDetailSheet({
                   value={<time dateTime={record.updatedAt}>{record.updatedAt}</time>}
                 />
                 {record.model && <DetailField label={gt("Source model")} value={record.model} />}
+                {record.requestedModel && (
+                  <DetailField label={gt("Requested model")} value={record.requestedModel} />
+                )}
                 {record.providerInstanceId && (
                   <DetailField label={gt("Source provider")} value={record.providerInstanceId} />
                 )}

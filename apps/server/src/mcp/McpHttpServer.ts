@@ -140,6 +140,7 @@ import * as ScratchpadHandlers from "./toolkits/scratchpad/handlers.ts";
 import { ScratchpadToolkit } from "./toolkits/scratchpad/tools.ts";
 import * as LessonHandlers from "./toolkits/lesson/handlers.ts";
 import { LessonToolkit } from "./toolkits/lesson/tools.ts";
+import { LESSON_CREATION_RECEIPT, LessonCreationReceiptSink } from "./lessonCreationReceipt.ts";
 import * as BuildHintHandlers from "./toolkits/buildHint/handlers.ts";
 import { BuildHintToolkit } from "./toolkits/buildHint/tools.ts";
 import * as WorkspaceHandlers from "./toolkits/workspace/handlers.ts";
@@ -1979,7 +1980,26 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
                     mergedServices,
                   );
                   if (role !== "inspector" || scope?.thread === undefined) {
-                    return yield* options.handle(sanitized.args);
+                    if (name !== "ec_lesson_add" || scope?.thread === undefined) {
+                      return yield* options.handle(sanitized.args);
+                    }
+                    let receipt: string | undefined;
+                    const result = yield* options.handle(sanitized.args).pipe(
+                      Effect.provideService(LessonCreationReceiptSink, (value) => {
+                        receipt = value;
+                      }),
+                    );
+                    if (
+                      receipt === undefined ||
+                      result instanceof McpSchema.InputRequired ||
+                      result.isError === true
+                    ) {
+                      return result;
+                    }
+                    return new McpSchema.CallToolResult({
+                      ...result,
+                      _meta: { ...result._meta, [LESSON_CREATION_RECEIPT]: receipt },
+                    });
                   }
                   const threads = Context.getOption(
                     mergedServices,

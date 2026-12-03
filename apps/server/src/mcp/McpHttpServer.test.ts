@@ -80,6 +80,8 @@ import { MCP_TOOL_EXPOSURE_HEADER } from "@egresscode/provider-core/server/mcpSe
 import { runAcpMcpStdioBridge } from "./AcpMcpStdioBridge.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
+import { CodexLessonTurn, LESSON_CREATION_RECEIPT } from "./lessonCreationReceipt.ts";
+import { applyLessonRemove, parseLessonsDocument } from "./projectLessonStorage.ts";
 import {
   MAX_BATCH_READ_LINES,
   MAX_BATCH_READ_SLICES,
@@ -3489,6 +3491,7 @@ const checkLessonRootSpelling = (
         }
         return !posix && value === alias ? workspace : value;
       };
+      let writtenOverlay: string | undefined;
       const checkedFs = FileSystem.FileSystem.of({
         ...fs,
         realPath: (value) => {
@@ -3513,7 +3516,10 @@ const checkLessonRootSpelling = (
               ? options
               : { ...options, directory: guarded(options.directory) },
           ),
-        rename: (from, to) => fs.rename(guarded(from), guarded(to)),
+        rename: (from, to) => {
+          if (to.endsWith("lessons.md")) writtenOverlay = guarded(to);
+          return fs.rename(guarded(from), guarded(to));
+        },
         remove: (value, options) => fs.remove(guarded(value), options),
         writeFile: (value, data, options) => fs.writeFile(guarded(value), data, options),
         writeFileString: (value, data, options) =>
@@ -3697,7 +3703,11 @@ const checkLessonRootSpelling = (
         });
         expect(response.status).toBe(200);
         const body = (yield* response.json) as {
-          result: { isError: boolean; content: { text: string }[] };
+          result: {
+            isError: boolean;
+            content: { text: string }[];
+            _meta?: Record<string, unknown>;
+          };
         };
         return body.result;
       });
@@ -3717,12 +3727,18 @@ const checkLessonRootSpelling = (
       const addLesson = Effect.fn("test.addLesson")(function* (text: string, model?: string) {
         const added = yield* call("ec_lesson_add", { root: registered, text, model });
         expect(added.isError, added.content[0]?.text).toBe(false);
-        return decodeJsonText(added.content[0]!.text) as {
-          lesson: unknown;
+        const decoded = decodeJsonText(added.content[0]!.text) as {
+          lesson: { id: string };
           deduplicated: boolean;
         };
+        expect(added.content[0]!.text).not.toContain(LESSON_CREATION_RECEIPT);
+        expect(added.content[0]!.text).not.toContain("creationId");
+        expect(added._meta?.[LESSON_CREATION_RECEIPT]).toEqual(
+          decoded.deduplicated ? undefined : expect.any(String),
+        );
+        return { ...decoded, nativeResult: added };
       });
-      const { lesson: explicit } = yield* addLesson("Overlay lesson.", "known-model");
+      const { lesson: explicit, nativeResult } = yield* addLesson("Overlay lesson.", "known-model");
       expect.soft(explicit).toMatchObject({ model: "known-model", providerInstanceId });
 
       // The same credential cannot tell whether a call belongs to this run or its predecessor.
@@ -3734,6 +3750,45 @@ const checkLessonRootSpelling = (
         modelSelection: { instanceId: providerInstanceId, model: "next-requested-model" },
       };
       executedModel = "next-executed-model";
+      const native = new CodexLessonTurn(
+        { threadId, providerInstanceId, providerSessionId: credential.config.providerSessionId },
+        "native-thread",
+        "previous-turn",
+        "previous-requested-model",
+      );
+      const completeItem = (result: typeof nativeResult) =>
+        native.result("native-thread", "previous-turn", {
+          type: "mcpToolCall",
+          server: "eccode",
+          tool: "ec_lesson_add",
+          status: "completed",
+          result,
+        });
+      expect(writtenOverlay).toBeDefined();
+      const readOverlay = () => fs.readFileString(writtenOverlay!);
+      yield* completeItem(nativeResult);
+      expect(yield* readOverlay()).not.toContain("previous-requested-model");
+      yield* native.complete("native-thread", "previous-turn", true);
+      const storedExplicit = parseLessonsDocument(yield* readOverlay()).lessons.find(
+        ({ entry }) => entry.id === explicit.id,
+      );
+      expect(storedExplicit?.extraMetadata).toMatchObject({
+        model: "known-model",
+        requestedModel: "previous-requested-model",
+        providerInstanceId,
+      });
+
+      const stale = yield* addLesson("Keep a recreated lesson unattributed.");
+      const beforeDelete = parseLessonsDocument(yield* readOverlay());
+      const removed = beforeDelete.lessons.find(({ entry }) => entry.id === stale.lesson.id)!;
+      yield* fs.writeFileString(writtenOverlay!, applyLessonRemove(beforeDelete, removed));
+      const recreated = yield* addLesson("Keep a recreated lesson unattributed.");
+      expect(recreated.lesson.id).toBe(stale.lesson.id);
+      const beforeReplay = yield* readOverlay();
+      yield* completeItem(stale.nativeResult);
+      yield* completeItem(nativeResult);
+      expect(yield* readOverlay()).toBe(beforeReplay);
+
       const { lesson: delayed } = yield* addLesson(
         "Do not attribute a delayed call to the next run.",
       );

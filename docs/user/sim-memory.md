@@ -17,6 +17,15 @@ turns and records outcomes from verification, reviews, completion receipts, and 
 team checklist. You can also add evidence with **Record observation** in Settings
 or `ec_lesson_record_observation`.
 
+A lesson saved by a native Codex turn can show **Requested model**. This is the
+model Egress Code asked Codex to use for that turn. Codex can reroute the request,
+so the value does not identify the model that ran the tool and does not count as
+model evidence.
+
+For Claude, Memory can show **Source model** when the SDK identifies the model
+that issued the successful lesson tool call. The source model is kept separate
+from verification or review outcomes.
+
 ## Where lessons live
 
 - The project seed is `.agents/lessons.md` in the checkout. It can be committed to Git

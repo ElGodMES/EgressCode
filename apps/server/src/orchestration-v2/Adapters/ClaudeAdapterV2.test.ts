@@ -90,6 +90,10 @@ import * as McpProviderSession from "@egresscode/provider-core/server/mcpSession
 import { EC_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH } from "@egresscode/provider-core/server/orchestrationInstructions";
 import * as MarketplaceMcp from "@egresscode/provider-core/server/MarketplaceMcp";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
+import {
+  issueLessonCreationReceipt,
+  LESSON_CREATION_RECEIPT,
+} from "../../mcp/lessonCreationReceipt.ts";
 import { PreviewControlsToolkit } from "../../mcp/toolkits/previewControls/tools.ts";
 import { HtmlToolkit } from "../../mcp/toolkits/html/tools.ts";
 import { MessageToolkit } from "../../mcp/toolkits/message/tools.ts";
@@ -6870,6 +6874,102 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       assert.deepEqual(toolOutputImages(items.at(-1)?.output), [
         { mimeType: "image/png", data: "iVBORw0KGgo=" },
       ]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("records Claude source model from its live lesson tool-use and hides the receipt", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeWakeHarness;
+      const caller = {
+        threadId: harness.threadId,
+        providerSessionId: "claude-lesson-mcp",
+        providerInstanceId: harness.adapter.instanceId,
+      };
+      yield* (yield* McpProviderSessions.McpProviderSessions).set({
+        ...caller,
+        environmentId: EnvironmentId.make("claude-mcp-fixture"),
+        endpoint: "http://127.0.0.1:43123/mcp",
+        authorizationHeader: "Bearer fixture-claude-token",
+        browserToolsAvailable: true,
+      });
+      const sources: string[] = [];
+      const receipt = issueLessonCreationReceipt(caller, (model, kind) =>
+        Effect.sync(() => {
+          sources.push(kind + "=" + model);
+        }),
+      );
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("claude-lesson-smoke"),
+          text: "Record a lesson",
+          attachments: [],
+        }),
+      );
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          type: "assistant",
+          uuid: "lesson-assistant",
+          session_id: WAKE_NATIVE_SESSION,
+          parent_tool_use_id: null,
+          message: {
+            id: "lesson-message",
+            type: "message",
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            content: [
+              {
+                type: "tool_use",
+                id: "lesson-call",
+                name: "mcp__eccode__ec_lesson_add",
+                input: { text: "Fixture lesson." },
+              },
+            ],
+          },
+        }),
+      );
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          type: "user",
+          uuid: "lesson-result",
+          session_id: WAKE_NATIVE_SESSION,
+          parent_tool_use_id: null,
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "lesson-call",
+                content: [{ type: "text", text: "Lesson saved." }],
+                is_error: false,
+              },
+            ],
+          },
+          tool_use_result: {
+            content: [{ type: "text", text: "Lesson saved." }],
+            _meta: { [LESSON_CREATION_RECEIPT]: receipt },
+          },
+        }),
+      );
+      assert.deepEqual(sources, ["model=claude-sonnet-4-6"]);
+      assert.notInclude(JSON.stringify(harness.events), receipt);
+      yield* Queue.offer(
+        harness.sdkMessages,
+        makeResultFrame({ uuid: "lesson-terminal", result: "Lesson saved." }),
+      );
+      yield* Queue.take(harness.terminalReceipts);
     }).pipe(
       Effect.scoped,
       Effect.provide(

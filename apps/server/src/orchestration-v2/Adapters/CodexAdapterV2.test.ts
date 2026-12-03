@@ -68,6 +68,10 @@ import * as HostProcess from "@egresscode/shared/HostProcess";
 import packageJson from "../../../package.json" with { type: "json" };
 import * as MarketplaceMcp from "@egresscode/provider-core/server/MarketplaceMcp";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
+import {
+  issueLessonCreationReceipt,
+  LESSON_CREATION_RECEIPT,
+} from "../../mcp/lessonCreationReceipt.ts";
 import * as ProviderEventLoggers from "@egresscode/provider-core/server/ProviderEventLoggers";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
 import * as EffectWorker from "../EffectWorker.ts";
@@ -3224,14 +3228,68 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
-  it.effect("records the model Codex reports on the root provider turn", () =>
+  it.effect("keeps the lesson's requested model distinct from the Codex reroute", () =>
     Effect.gen(function* () {
+      const scenario = "codex-reported-model";
+      const caller = {
+        threadId: ThreadId.make(`thread-${scenario}`),
+        providerSessionId: "mcp-reported-model",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+      };
+      yield* (yield* McpProviderSessions.McpProviderSessions).set({
+        ...caller,
+        environmentId: EnvironmentId.make("environment-codex-mcp"),
+        endpoint: "http://127.0.0.1:43123/mcp",
+        authorizationHeader: "Bearer fixture-codex-token",
+        browserToolsAvailable: true,
+      });
+      const requestedModels: string[] = [];
+      const receipt = issueLessonCreationReceipt(caller, (model) =>
+        Effect.sync(() => {
+          requestedModels.push(model);
+        }),
+      );
       const nativeThreadId = "reported-model-thread";
       const nativeTurnId = "reported-model-turn";
+      const nativeStart = yield* CodexAdapterV2.buildCodexTurnStartParams({
+        nativeThreadId,
+        codexInput: [{ type: "text", text: "say hi" }],
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        modelSelection: CODEX_TEST_MODEL_SELECTION,
+        hasEcMcp: true,
+      });
+      const preamble = codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "say hi" });
       const transcript = makeCodexReplayTranscript({
-        scenario: "codex-reported-model",
+        scenario,
         entries: [
-          ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "say hi" }),
+          ...preamble.slice(0, 5),
+          {
+            type: "expect_outbound",
+            label: "turn/start",
+            frame: { id: 3, method: "turn/start", params: nativeStart },
+          },
+          ...preamble.slice(6),
+          {
+            type: "emit_inbound",
+            label: "lesson-result",
+            frame: {
+              method: "item/completed",
+              params: {
+                threadId: nativeThreadId,
+                turnId: nativeTurnId,
+                completedAtMs: 0,
+                item: {
+                  id: "lesson-item",
+                  type: "mcpToolCall",
+                  server: "eccode",
+                  tool: "ec_lesson_add",
+                  arguments: { text: "Fixture lesson." },
+                  status: "completed",
+                  result: { content: [], _meta: { [LESSON_CREATION_RECEIPT]: receipt } },
+                },
+              },
+            },
+          },
           {
             type: "emit_inbound",
             label: "rerouted",
@@ -3240,7 +3298,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               params: {
                 threadId: nativeThreadId,
                 turnId: nativeTurnId,
-                fromModel: "gpt-6-astra",
+                fromModel: CODEX_TEST_MODEL_SELECTION.model,
                 toModel: "gpt-5.6-sol",
                 reason: "highRiskCyberActivity",
               },
@@ -3278,6 +3336,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       if (completed?.type !== "provider_turn.updated") return;
       assert.deepEqual(completed.providerTurn.turnTokenUsage?.models, ["gpt-5.6-sol"]);
       assert.equal(completed.providerTurn.model, "gpt-5.6-sol");
+      assert.deepEqual(requestedModels, [CODEX_TEST_MODEL_SELECTION.model]);
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
