@@ -37,15 +37,17 @@ for product direction, craft, and terminology.
 
 ## Monorepo Map & Architecture
 
-- `apps/server` owns WebSocket, providers, orchestration, and checkpoints. Read
-  [Effect services](docs/internals/effect-services.md) and `.repos/effect/LLMS.md` first.
+- `apps/server` owns WebSocket, providers, orchestration, and checkpoints. Start with
+  [Effect services](docs/internals/effect-services.md). For upstream guidance, run
+  `vp run sync:repos --repo effect` from the repo root, then read `.repos/effect/LLMS.md`.
 - `apps/web` is React/Vite, `apps/desktop` is Electron/IPC, `apps/mobile` is React Native
   with its own navigation, and `apps/marketing` is the site.
 - `packages/contracts` defines wire types and small helpers. `packages/shared` exports runtime
   utilities by subpath. `packages/client-runtime` shares client behavior, `packages/provider-core`
   shares provider interfaces, and `oxlint-plugin-eccode` defines repo lint rules.
-- Read `.repos/` without editing or importing it. Sync matching bumps via `vpr sync:repos`.
-  For sparse checkouts use `git show origin/main:.repos/<path>`.
+- Treat `.repos/` as a read-only reference cache and keep it out of product imports. When bumping
+  Effect or Alchemy, update its version and commit in `scripts/lib/reference-repos.ts` alongside the catalog.
+  See [Reference snapshots](docs/operations/development.md#reference-snapshots).
 
 Typed WebSocket requests become commands. The V2 orchestrator serializes commands and decides events
 without I/O. The sink commits events, projections, receipts, and outbox effects together.
