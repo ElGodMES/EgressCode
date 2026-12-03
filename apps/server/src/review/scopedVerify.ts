@@ -14,6 +14,12 @@ import {
   toWorkspaceRelativePosixPath,
   type VerifyDiagnostic,
 } from "./verificationDiagnostics.ts";
+import {
+  fitJsonPrefix,
+  jsonUtf8Bytes,
+  prefixByCodeUnits,
+  suffixByCodeUnits,
+} from "./verificationOutput.ts";
 
 export const DEFAULT_SCOPED_VERIFY_MAX_BYTES = 32_768;
 
@@ -33,31 +39,6 @@ export interface ParsedScopedVerifyOutput {
   readonly failures: ReadonlyArray<ScopedVerifyFailure>;
 }
 
-const utf8ByteLength = (value: string): number => Buffer.byteLength(value, "utf8");
-
-/** Slices a string to at most `maxBytes` UTF-8 bytes without splitting surrogate pairs. */
-const sliceUtf8Prefix = (value: string, maxBytes: number): string => {
-  if (maxBytes <= 0) return "";
-  if (utf8ByteLength(value) <= maxBytes) return value;
-  let low = 0;
-  let high = Math.min(value.length, maxBytes);
-  while (low < high) {
-    const mid = (low + high + 1) >>> 1;
-    if (utf8ByteLength(value.slice(0, mid)) <= maxBytes) {
-      low = mid;
-    } else {
-      high = mid - 1;
-    }
-  }
-  if (low > 0) {
-    const code = value.charCodeAt(low - 1);
-    if (code >= 0xd800 && code <= 0xdbff) {
-      low -= 1;
-    }
-  }
-  return value.slice(0, low);
-};
-
 const stripAnsi = (value: string): string => value.replace(ANSI_ESCAPE, "");
 
 const splitCleanLines = (output: Uint8Array | string): ReadonlyArray<string> =>
@@ -66,8 +47,7 @@ const splitCleanLines = (output: Uint8Array | string): ReadonlyArray<string> =>
 const verbatimFailureTail = (stdout: string, stderr: string): string => {
   const combined = [stderr.trim(), stdout.trim()].filter((part) => part.length > 0).join("\n");
   const stripped = stripAnsi(combined).trim();
-  if (stripped.length <= MAX_FALLBACK_FAILURE_CHARS) return stripped;
-  return stripped.slice(stripped.length - MAX_FALLBACK_FAILURE_CHARS);
+  return suffixByCodeUnits(stripped, MAX_FALLBACK_FAILURE_CHARS);
 };
 
 export function validateScopedVerifyFiles(
@@ -154,7 +134,7 @@ export function formatScopedVerifyCommand(
     })
     .join(" && ");
   if (rendered.length <= MAX_COMMAND_DISPLAY_CHARS) return rendered;
-  return `${rendered.slice(0, MAX_COMMAND_DISPLAY_CHARS - 3)}...`;
+  return `${prefixByCodeUnits(rendered, MAX_COMMAND_DISPLAY_CHARS - 3)}...`;
 }
 
 const diagnosticToFailure = (diag: VerifyDiagnostic): ScopedVerifyFailure => ({
@@ -723,54 +703,25 @@ export function parseScopedCheckChangedOutput(input: {
   };
 }
 
-const jsonUtf8Bytes = (value: unknown): number => utf8ByteLength(JSON.stringify(value));
-
-const fitSingleFailureToBudget = (
+function fitSingleFailureToBudget(
   failure: ScopedVerifyFailure,
-  buildEnvelope: (entry: ScopedVerifyFailure) => ScopedVerifyResult,
   maxBytes: number,
-): ScopedVerifyFailure => {
-  const suffix = "\n... [truncated]";
-  const trimField = (
-    text: string,
-    makeEntry: (next: string | undefined) => ScopedVerifyFailure,
-  ): string | undefined => {
-    if (jsonUtf8Bytes(buildEnvelope(makeEntry(text))) <= maxBytes) return text;
-    if (jsonUtf8Bytes(buildEnvelope(makeEntry(suffix.trim()))) > maxBytes) return undefined;
-    let low = 0;
-    let high = utf8ByteLength(text);
-    while (low < high) {
-      const mid = (low + high + 1) >>> 1;
-      const candidate = `${sliceUtf8Prefix(text, mid)}${suffix}`;
-      if (jsonUtf8Bytes(buildEnvelope(makeEntry(candidate))) <= maxBytes) {
-        low = mid;
-      } else {
-        high = mid - 1;
-      }
+): ScopedVerifyFailure {
+  const entry = { ...failure };
+  for (const field of ["assertionDiff", "testName", "code", "message", "file"] as const) {
+    if (jsonUtf8Bytes(entry) <= maxBytes) break;
+    const value = entry[field];
+    if (value === undefined) continue;
+    entry[field] = "";
+    const available = maxBytes - jsonUtf8Bytes(entry);
+    if (available >= 0) {
+      entry[field] = fitJsonPrefix(value, available, "\n... [truncated]");
+      break;
     }
-    return `${sliceUtf8Prefix(text, low)}${suffix}`;
-  };
-
-  let next: ScopedVerifyFailure = failure;
-  if (next.assertionDiff !== undefined && jsonUtf8Bytes(buildEnvelope(next)) > maxBytes) {
-    const fittedDiff = trimField(next.assertionDiff, (diff) => {
-      const { assertionDiff: _dropped, ...rest } = next;
-      return diff === undefined ? rest : { ...rest, assertionDiff: diff };
-    });
-    const { assertionDiff: _dropped, ...rest } = next;
-    next = fittedDiff === undefined ? rest : { ...rest, assertionDiff: fittedDiff };
+    if (field !== "message" && field !== "file") delete entry[field];
   }
-
-  if (jsonUtf8Bytes(buildEnvelope(next)) > maxBytes) {
-    const fittedMessage = trimField(next.message, (msg) => ({
-      ...next,
-      message: msg ?? "... [truncated]",
-    }));
-    next = { ...next, message: fittedMessage ?? "... [truncated]" };
-  }
-
-  return next;
-};
+  return entry;
+}
 
 export function paginateAndCapScopedVerifyResult(params: {
   readonly passed: boolean;
@@ -806,10 +757,7 @@ export function paginateAndCapScopedVerifyResult(params: {
     }
     return parts.length > 0 ? parts.join(" ") : undefined;
   };
-  const baseCommand =
-    utf8ByteLength(params.command) > Math.floor(maxBytes / 3)
-      ? `${sliceUtf8Prefix(params.command, Math.max(32, Math.floor(maxBytes / 3) - 3))}...`
-      : params.command;
+  const baseCommand = fitJsonPrefix(params.command, Math.floor(maxBytes / 3), "...");
 
   const baseEnvelope = {
     passed: params.passed,
@@ -819,18 +767,27 @@ export function paginateAndCapScopedVerifyResult(params: {
     counts: params.counts,
   };
 
+  const fitPageHeader = (
+    minimumFailures: ScopedVerifyResult["failures"],
+    truncated: boolean,
+    hint: string | undefined,
+    compactHint?: string,
+  ): ScopedVerifyResult => {
+    const base = { ...baseEnvelope, command: "", failures: minimumFailures, truncated };
+    let page: ScopedVerifyResult = hint === undefined ? base : { ...base, continuationHint: hint };
+    if (jsonUtf8Bytes(page) > maxBytes) {
+      page = compactHint === undefined ? base : { ...base, continuationHint: compactHint };
+    }
+    return { ...page, command: fitJsonPrefix(baseCommand, maxBytes - jsonUtf8Bytes(page), "...") };
+  };
+
   if (params.offset >= totalFailures) {
     const cursorDetail =
       params.offset > 0 && totalFailures > 0
         ? `Cursor offset ${params.offset} is past the end of ${totalFailures} failure(s).`
         : undefined;
     const hint = formatHint(cursorDetail, rawTruncated);
-    return {
-      ...baseEnvelope,
-      failures: [],
-      truncated: rawTruncated,
-      ...(hint !== undefined ? { continuationHint: hint } : {}),
-    };
+    return fitPageHeader([], rawTruncated, hint);
   }
 
   const remaining = params.allFailures.slice(params.offset);
@@ -879,22 +836,20 @@ export function paginateAndCapScopedVerifyResult(params: {
     };
   }
 
-  // First failure alone exceeds maxBytes: trim its assertionDiff/message so callers still make progress.
-  const firstHint = makeHint(1);
-  const fittedFirst = fitSingleFailureToBudget(
-    remaining[0]!,
-    (entry) => ({
-      ...baseEnvelope,
-      failures: [entry],
-      truncated: true,
-      continuationHint: firstHint,
-    }),
-    maxBytes,
-  );
-  return {
-    ...baseEnvelope,
-    failures: [fittedFirst],
-    truncated: true,
-    continuationHint: firstHint,
+  const first = remaining[0]!;
+  const minimum = {
+    file: "",
+    message: "",
+    ...(first.line !== undefined ? { line: first.line } : {}),
+    ...(first.column !== undefined ? { column: first.column } : {}),
   };
+  const next = params.offset + 1;
+  const page = fitPageHeader(
+    [minimum],
+    true,
+    makeHint(1),
+    next < totalFailures ? `Re-run with cursor="${next}".` : undefined,
+  );
+  const entryBytes = maxBytes - jsonUtf8Bytes(page) + jsonUtf8Bytes(minimum);
+  return { ...page, failures: [fitSingleFailureToBudget(first, entryBytes)] };
 }

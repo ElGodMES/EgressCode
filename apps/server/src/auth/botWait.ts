@@ -28,7 +28,7 @@ export const waitForBotThreadReply = Effect.fn("environment.bot.waitForBotThread
     const loadMessages = () =>
       threads.getThreadSnapshot(input.threadId).pipe(
         Effect.map((snapshot) => snapshot.projection.messages),
-        Effect.catch((error) => (isThreadNotFound(error) ? Effect.fail(error) : Effect.die(error))),
+        Effect.catchIf((error) => !isThreadNotFound(error), Effect.die),
       );
 
     const baselineMessages = yield* loadMessages();
@@ -50,15 +50,19 @@ export const waitForBotThreadReply = Effect.fn("environment.bot.waitForBotThread
       },
     ).pipe(Effect.forkChild);
 
-    const disconnect = Effect.callback<void, never>((resume) => {
+    const disconnect = Effect.callback<never, never>((resume) => {
       try {
-        const incoming = NodeHttpServerRequest.toIncomingMessage(request);
+        const response = NodeHttpServerRequest.toServerResponse(request);
         const onClose = () => {
-          resume(Effect.interrupt);
+          if (!response.writableEnded) resume(Effect.interrupt);
         };
-        incoming.on("close", onClose);
+        if (response.destroyed) {
+          onClose();
+          return Effect.void;
+        }
+        response.once("close", onClose);
         return Effect.sync(() => {
-          incoming.off("close", onClose);
+          response.off("close", onClose);
         });
       } catch {
         return Effect.void;
@@ -72,11 +76,11 @@ export const waitForBotThreadReply = Effect.fn("environment.bot.waitForBotThread
       return { message: immediate, timedOut: false };
     }
 
-    const result = yield* Effect.race(
+    const result = yield* Effect.raceAllFirst([
       Queue.take(mailbox).pipe(Effect.map((message) => ({ message, timedOut: false as const }))),
       Effect.sleep(input.timeoutMs).pipe(Effect.as({ message: null, timedOut: true as const })),
-      disconnect.pipe(Effect.as({ message: null, timedOut: true as const })),
-    ).pipe(Effect.ensuring(Fiber.interrupt(listener)));
+      disconnect,
+    ]).pipe(Effect.ensuring(Fiber.interrupt(listener)));
     return result;
   },
 );

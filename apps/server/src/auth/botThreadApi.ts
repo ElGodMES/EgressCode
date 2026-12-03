@@ -9,6 +9,7 @@ import type {
 } from "@egresscode/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 const BOT_ET_ZONE = "America/New_York" as const;
 const BOT_MESSAGE_PAGE_DEFAULT = 50;
 const BOT_MESSAGE_PAGE_MAX = 200;
@@ -90,9 +91,10 @@ export function mapBotConversationMessage(message: OrchestrationV2ConversationMe
 
 export type BotConversationMessageWire = ReturnType<typeof mapBotConversationMessage>;
 
-export class BotInvalidMessageCursorError extends Error {
-  override readonly name = "BotInvalidMessageCursorError";
-}
+export class BotInvalidMessageCursorError extends Schema.TaggedError<
+  BotInvalidMessageCursorError,
+  { readonly brand: unique symbol }
+>()("BotInvalidMessageCursorError", {}) {}
 
 export function pageBotThreadMessages(input: {
   readonly messages: ReadonlyArray<OrchestrationV2ConversationMessage>;
@@ -177,9 +179,15 @@ export function selectDefaultBotProjectShell(
   const pool = pinned.length > 0 ? pinned : active;
   const sorted = [...pool].sort((left, right) => {
     if (pinned.length > 0) {
-      return DateTime.Order(right.pinnedAt!, left.pinnedAt!);
+      return DateTime.Order(
+        DateTime.makeUnsafe(right.pinnedAt!),
+        DateTime.makeUnsafe(left.pinnedAt!),
+      );
     }
-    return DateTime.Order(right.updatedAt, left.updatedAt);
+    return DateTime.Order(
+      DateTime.makeUnsafe(right.updatedAt),
+      DateTime.makeUnsafe(left.updatedAt),
+    );
   });
   return sorted[0];
 }

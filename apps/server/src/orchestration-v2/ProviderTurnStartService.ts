@@ -45,7 +45,10 @@ import {
   sanitizeRationaleSummary,
 } from "@egresscode/provider-core/adaptiveRouter";
 import type { AdaptiveInstructionOptions } from "@egresscode/provider-core/server/orchestrationInstructions";
-import { hasAgentTeamLeadPreamble, initialAgentTeamRequest } from "@egresscode/shared/agentTeamSend";
+import {
+  hasAgentTeamLeadPreamble,
+  initialAgentTeamRequest,
+} from "@egresscode/shared/agentTeamSend";
 import {
   delegatedRoleFromPrompt,
   normalizeDelegatedRole,
@@ -2522,7 +2525,9 @@ export const layer: Layer.Layer<
         ).pipe(Effect.orElseSucceed(() => null));
         const teamScope =
           teamThreadId !== null
-            ? yield* teamScratchpadScope(teamThreadId).pipe(Effect.catchCause(() => Effect.undefined))
+            ? yield* teamScratchpadScope(teamThreadId).pipe(
+                Effect.catchCause(() => Effect.undefined),
+              )
             : undefined;
         const delegatedTaskId = effectiveDelegatedTaskId(run, projection.thread);
         let taskContextReadFailed = false;
@@ -2622,10 +2627,7 @@ export const layer: Layer.Layer<
             break;
           }
           if (
-            isIndependentReviewerTask(
-              matchedTask,
-              matchedTask.title ?? currentLineageThread.title,
-            )
+            isIndependentReviewerTask(matchedTask, matchedTask.title ?? currentLineageThread.title)
           ) {
             lineageIndependentReviewer = true;
             if (depth === 0 && matchedTask.assignedRole !== undefined) {
@@ -3224,15 +3226,6 @@ export const layer: Layer.Layer<
         const nativeSessionLacksKeptTurns =
           !session.providerSession.capabilities.checkpointing.providerCanRollbackConversation &&
           nativeSessionMissesKeptTurns(projection, providerThread, run);
-        // Dispatch prepares no import handoff for a session import: its history is in the native session.
-        const importedNativeSession =
-          projection.thread.historyOrigin === "v1_import" &&
-          !projection.providerTurns.some((turn) => turn.providerThreadId === providerThread.id) &&
-          !projection.contextHandoffs.some(
-            (handoff) =>
-              handoff.toProviderThreadId === providerThread.id &&
-              handoff.strategy === "manual_context",
-          );
         const resumed = yield* Effect.result(
           uncertainDelivery || nativeSessionLacksKeptTurns
             ? Effect.fail(
@@ -3251,7 +3244,6 @@ export const layer: Layer.Layer<
                 threadId: projection.thread.id,
                 modelSelection: run.modelSelection,
                 runtimePolicy: resolvedRuntimePolicy,
-                importedNativeSession,
               }),
         );
         const previousRun = projection.runs.findLast(

@@ -51,6 +51,25 @@ import {
   parseScopedTypecheckOutput,
   parseScopedVitestOutput,
 } from "./scopedVerify.ts";
+import { diffFindingLogTail } from "./verificationOutput.ts";
+
+it("builds the finding log suffix without reading entries outside the tail", () => {
+  const first = { file: "one.ts", line: 7, rule: "out_of_scope_file", message: "first" } as const;
+  const last = { file: "two.ts", rule: "diff_evidence_incomplete", message: "last" } as const;
+  assert.strictEqual(
+    diffFindingLogTail([first, last], "lint output"),
+    "lint output\none.ts:7 [out_of_scope_file] first\ntwo.ts [diff_evidence_incomplete] last",
+  );
+
+  const older = {
+    ...first,
+    get message(): string {
+      throw new Error("Read finding before the retained suffix");
+    },
+  };
+  const suffix = "x".repeat(3_999);
+  assert.strictEqual(diffFindingLogTail([older, { ...last, message: "🙂" + suffix }]), suffix);
+});
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
@@ -561,7 +580,7 @@ describe("ReviewVerificationService", () => {
           return Effect.succeed(
             makeStaticHandle({
               exitCode: 1,
-              stderr: "Custom task gate failed on invariant “Δ → 0”\n",
+              stderr: "🚀" + "Custom task gate failed on invariant “Δ → 0”".padEnd(3_999, "x"),
             }),
           );
         });
@@ -618,6 +637,8 @@ describe("ReviewVerificationService", () => {
 
         const verifyCmdDiag = result.diagnostics.find((diag) => diag.source === "verify_cmd")!;
         assert.include(verifyCmdDiag.message, "“Δ → 0”");
+        const tail = result.checks.find((check) => check.source === "verify_cmd")!.logTail!;
+        assert.isTrue(tail.isWellFormed());
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
@@ -1127,6 +1148,33 @@ describe("ReviewVerificationService", () => {
         assert.strictEqual(collectedNames[19], "suite > failing test 20");
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it("fits escaped commands and oversized failure identities inside the serialized page budget", () => {
+    const escaped = '🚀漢"\\\n\t\u0000'.repeat(500);
+    const failure = { testName: escaped, file: "src/check.test.ts", message: "Check failed" };
+    const options = {
+      passed: false,
+      exitCode: 1,
+      durationMs: 2,
+      command: escaped,
+      counts: { total: 2, passed: 0, failed: 2, skipped: 0, errors: 2, warnings: 0 },
+      allFailures: [failure, { file: "src/next.test.ts", message: "Second failure" }] as const,
+      maxBytes: 512,
+    };
+    const first = paginateAndCapScopedVerifyResult({ ...options, offset: 0 });
+    assert.isAtMost(Buffer.byteLength(JSON.stringify(first)), options.maxBytes);
+    assert.lengthOf(first.failures, 1);
+    assert.equal(first.failures[0]?.file, failure.file);
+    assert.equal(first.failures[0]?.message, failure.message);
+    assert.isTrue(first.command.isWellFormed());
+    assert.include(first.continuationHint ?? "", 'cursor="1"');
+    const next = paginateAndCapScopedVerifyResult({ ...options, offset: 1 });
+    assert.isAtMost(Buffer.byteLength(JSON.stringify(next)), options.maxBytes);
+    assert.deepEqual(next.failures, [options.allFailures[1]]);
+    const end = paginateAndCapScopedVerifyResult({ ...options, offset: 2 });
+    assert.isAtMost(Buffer.byteLength(JSON.stringify(end)), options.maxBytes);
+    assert.deepEqual(end.failures, []);
+  });
 
   it.effect("verify rejects unsafe files, flag injection, bad cursor, and invalid testName", () =>
     Effect.gen(function* () {
@@ -3177,9 +3225,15 @@ describe("ReviewVerificationService", () => {
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.live(
-    "executes git reset --hard <baseSha> and git clean -fd in a real isolated git worktree when circuit breaker trips",
-    () =>
+  const trackedPath = TrimmedNonEmptyString.make("tracked.ts");
+  it.live.each([
+    { paths: [trackedPath] },
+    { scopedOnly: true },
+    { paths: [trackedPath], scopedOnly: false },
+    { paths: [trackedPath], scopedOnly: true },
+  ] as const)(
+    "reserves checklist retries and worktree rollback for full diff checks after three identical failures (partial input %j)",
+    (partialScope) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
@@ -3211,13 +3265,15 @@ describe("ReviewVerificationService", () => {
         yield* runGit(mainRepo, ["config", "user.email", "test@example.com"]);
         yield* runGit(mainRepo, ["config", "user.name", "Test User"]);
         yield* fs.writeFileString(path.join(mainRepo, "tracked.ts"), "export const v = 1;\n");
-        yield* runGit(mainRepo, ["add", "tracked.ts"]);
+        yield* fs.writeFileString(path.join(mainRepo, "sibling.txt"), "base\n");
+        yield* runGit(mainRepo, ["add", "tracked.ts", "sibling.txt"]);
         yield* runGit(mainRepo, ["commit", "-m", "initial clean commit"]);
         const baseSha = yield* runGit(mainRepo, ["rev-parse", "HEAD"]);
         yield* runGit(mainRepo, ["worktree", "add", "-b", "wt-breaker", worktreeDir, baseSha]);
 
         // Dirty the isolated worktree with a tracked edit AND an untracked file
         yield* fs.writeFileString(path.join(worktreeDir, "tracked.ts"), "export const v = 999;\n");
+        yield* fs.writeFileString(path.join(worktreeDir, "sibling.txt"), "pending edit\n");
         yield* fs.writeFileString(path.join(worktreeDir, "stray-untracked.tmp"), "junk\n");
         // Also leave a local edit in mainRepo to confirm mainRepo is untouched
         yield* fs.writeFileString(path.join(mainRepo, "main-keep.tmp"), "keep-main\n");
@@ -3286,6 +3342,30 @@ describe("ReviewVerificationService", () => {
           ),
           Layer.provide(configLayer),
           Layer.provideMerge(NodeServices.layer),
+        );
+
+        const before = yield* readTeamChecklist(scope);
+        yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          for (const attempt of [1, 2, 3]) {
+            const result = yield* service.verifyDiff(
+              {
+                runId: TrimmedNonEmptyString.make(`partial-${attempt}`),
+                cwd: TrimmedNonEmptyString.make(worktreeDir),
+                ...partialScope,
+              },
+              { teamScope: scope, checklistItemId: "item-wt-breaker" },
+            );
+            assert.strictEqual(result.status, "failed");
+          }
+        }).pipe(Effect.provide(testLayer));
+        assert.deepStrictEqual(
+          {
+            items: (yield* readTeamChecklist(scope)).items,
+            sibling: yield* fs.readFileString(path.join(worktreeDir, "sibling.txt")),
+            untracked: yield* fs.exists(path.join(worktreeDir, "stray-untracked.tmp")),
+          },
+          { items: before.items, sibling: "pending edit\n", untracked: true },
         );
 
         let thirdResult: Awaited<ReturnType<typeof Effect.runPromise>> | undefined;

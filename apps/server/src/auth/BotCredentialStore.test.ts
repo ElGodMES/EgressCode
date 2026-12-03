@@ -3,10 +3,9 @@ import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as EffectNodePath from "@effect/platform-node/NodePath";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as NodeFS from "node:fs";
-import * as NodeOS from "node:os";
-import * as NodePath from "node:path";
+import * as Path from "effect/Path";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
@@ -14,32 +13,30 @@ import * as BotCredentialStore from "./BotCredentialStore.ts";
 
 it.effect("persists, reloads from disk with ISO timestamps, and verifies bot credentials", () =>
   Effect.gen(function* () {
-    const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "bot-cred-test-"));
-    const configLayer = Layer.succeed(ServerConfig.ServerConfig, {
-      stateDir: tmpDir,
-    } as unknown as ServerConfig.ServerConfig);
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const tmpDir = yield* fs.makeTempDirectoryScoped({ prefix: "bot-cred-test-" });
+    const configLayer = ServerConfig.layerTest(process.cwd(), tmpDir);
 
-    const secretStoreLayer = Layer.succeed(ServerSecretStore.ServerSecretStore, {
+    const secretStoreLayer = Layer.mock(ServerSecretStore.ServerSecretStore)({
       getOrCreateRandom: () => Effect.succeed(new Uint8Array(32)),
-    } as unknown as ServerSecretStore.ServerSecretStore);
+    });
 
     const storeLayer = BotCredentialStore.layer.pipe(
-      Layer.provide(configLayer),
+      Layer.provideMerge(configLayer),
       Layer.provide(secretStoreLayer),
-      Layer.provide(NodeFileSystem.layer),
-      Layer.provide(EffectNodePath.layer),
       Layer.provide(NodeCrypto.layer),
     );
 
     yield* Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
       const store = yield* BotCredentialStore.BotCredentialStore;
-      const { record, token } = yield* store.mint({ name: "Procury", scope: "read" });
-      expect(record.name).toBe("Procury");
+      const { record, token } = yield* store.mint({ name: "Test Bot", scope: "read" });
+      expect(record.name).toBe("Test Bot");
       expect(record.scope).toBe("read");
 
-      const fileContents = NodeFS.readFileSync(
-        NodePath.join(tmpDir, "bot-credentials.json"),
-        "utf8",
+      const fileContents = yield* fs.readFileString(
+        path.join(config.stateDir, "bot-credentials.json"),
       );
       const onDisk = JSON.parse(fileContents);
       expect(Array.isArray(onDisk)).toBe(true);
@@ -47,10 +44,8 @@ it.effect("persists, reloads from disk with ISO timestamps, and verifies bot cre
 
       yield* store.reload();
       const verified = yield* store.verify(token);
-      expect(verified.name).toBe("Procury");
+      expect(verified.name).toBe("Test Bot");
       expect(verified.scope).toBe("read");
     }).pipe(Effect.provide(storeLayer));
-
-    NodeFS.rmSync(tmpDir, { recursive: true, force: true });
-  }),
+  }).pipe(Effect.provide(Layer.merge(NodeFileSystem.layer, EffectNodePath.layer))),
 );

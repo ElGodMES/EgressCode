@@ -8,6 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Context from "effect/Context";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
+import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as HttpRouter from "effect/http/HttpRouter";
@@ -158,6 +159,7 @@ const unknownThreadId = ThreadId.make("thread-bot-unknown");
 const postDispatchState = {
   calls: [] as Array<Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>>,
   failDispatch: false,
+  failAudit: false,
   knownThreadIds: new Set([botThreadId]),
   auditPath: NodePath.join(
     NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "bot-post-audit-")),
@@ -171,17 +173,21 @@ const layerBotPostAuditTest = Layer.succeed(
   BotPostAudit.BotPostAudit,
   BotPostAudit.BotPostAudit.of({
     append: (input) =>
-      Effect.sync(() => {
-        const line = {
-          botName: input.botName,
-          recordedAt: "2026-01-15T10:00:00.000-05:00",
-          threadId: input.threadId,
-          messageId: input.messageId,
-          textLength: input.textLength,
-        };
-        auditLinesState.push(line);
-        NodeFS.appendFileSync(postDispatchState.auditPath, `${JSON.stringify(line)}\n`, "utf8");
-      }),
+      postDispatchState.failAudit
+        ? Effect.fail(
+            PlatformError.badArgument({ module: "FileSystem", method: "writeFileString" }),
+          )
+        : Effect.sync(() => {
+            const line = {
+              botName: input.botName,
+              recordedAt: "2026-01-15T10:00:00.000-05:00",
+              threadId: input.threadId,
+              messageId: input.messageId,
+              textLength: input.textLength,
+            };
+            auditLinesState.push(line);
+            NodeFS.appendFileSync(postDispatchState.auditPath, `${JSON.stringify(line)}\n`, "utf8");
+          }),
     readLines: () => Effect.succeed([...auditLinesState]),
     reload: () =>
       Effect.sync(() => {
@@ -772,6 +778,20 @@ it.effect("posts bot messages with prefix, audit, and sendWithoutTeam modes", ()
             messageId: string;
           };
 
+          postDispatchState.failAudit = true;
+          const accepted = yield* post(true).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                postDispatchState.failAudit = false;
+              }),
+            ),
+          );
+          expect(accepted.status).toBe(200);
+          expect(postDispatchState.calls).toHaveLength(1);
+          expect(yield* Effect.promise(() => accepted.json())).toEqual({
+            messageId: postDispatchState.calls[0]?.messageId,
+          });
+
           const lines = [...auditLinesState];
           expect(lines).toHaveLength(3);
           auditLinesState.length = 0;
@@ -1232,6 +1252,26 @@ it.effect("creates bot thread with formatted prefix, audit, and ensures idempote
           expect(launchState.launchedThreads.size).toBe(2);
           // And audit log has 3 records (team create, plain create, retry)
           expect(auditLinesState).toHaveLength(3);
+
+          postDispatchState.failAudit = true;
+          try {
+            const accepted = await env.handler(
+              new Request("http://127.0.0.1/bot/v1/threads", {
+                method: "POST",
+                headers: {
+                  authorization: `Bearer ${token}`,
+                  "content-type": "application/json",
+                },
+                body: encodeJson({ ...createPayload, commandId: "bot-cmd-audit-failed" }),
+              }),
+            );
+            expect(accepted.status).toBe(200);
+            expect(await accepted.json()).toMatchObject({ threadId: "bot-cmd-audit-failed" });
+            expect(launchState.launchedThreads.size).toBe(3);
+            expect(auditLinesState).toHaveLength(3);
+          } finally {
+            postDispatchState.failAudit = false;
+          }
         }),
       (env) => Effect.promise(() => env.dispose()),
     );

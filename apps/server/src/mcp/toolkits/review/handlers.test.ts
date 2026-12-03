@@ -134,26 +134,30 @@ const delegatedSubagentRecords = delegatedRoles.map(
     }) as OrchestrationV2Subagent,
 );
 
-const mockThreadManagement = Layer.mock(ThreadManagementService.ThreadManagementService)({
-  getThreadShell: (threadId) => Effect.succeed(shellFor(threadId)),
-  getThreadRecords: (threadId, _fields, filter) =>
-    Effect.succeed({
-      ...idleThreadProjection(shellFor(threadId)),
-      subagents:
-        threadId === orchestratorThreadId
-          ? delegatedSubagentRecords.filter(
-              (task) =>
-                task.childThreadId !== null &&
-                filter?.subagentChildThreadIds?.includes(task.childThreadId) === true,
-            )
-          : [],
-    }),
-  getProjectThreadRecords: (input) =>
-    Effect.succeed({
-      ...idleThreadProjection(shellFor(input.threadId)),
-      subagents: input.threadId === orchestratorThreadId ? delegatedSubagentRecords : [],
-    }),
-});
+const threadManagementFor = (providerInstanceId = ProviderInstanceId.make("codex")) => {
+  const shell = (threadId: ThreadId) => ({ ...shellFor(threadId), providerInstanceId });
+  return Layer.mock(ThreadManagementService.ThreadManagementService)({
+    getThreadShell: (threadId) => Effect.succeed(shell(threadId)),
+    getThreadRecords: (threadId, _fields, filter) =>
+      Effect.succeed({
+        ...idleThreadProjection(shell(threadId)),
+        subagents:
+          threadId === orchestratorThreadId
+            ? delegatedSubagentRecords.filter(
+                (task) =>
+                  task.childThreadId !== null &&
+                  filter?.subagentChildThreadIds?.includes(task.childThreadId) === true,
+              )
+            : [],
+      }),
+    getProjectThreadRecords: (input) =>
+      Effect.succeed({
+        ...idleThreadProjection(shell(input.threadId)),
+        subagents: input.threadId === orchestratorThreadId ? delegatedSubagentRecords : [],
+      }),
+  });
+};
+const mockThreadManagement = threadManagementFor();
 
 const mockProject = Layer.mock(ProjectService.ProjectService)({
   getById: (id) =>
@@ -249,6 +253,94 @@ it.effect.each([
         }
       }
     }),
+);
+
+const unicodeEvidence = '漢🚀"\\\n\t\u0000e\u0301';
+
+it.effect.each([
+  ["codex", 16_384],
+  ["antigravity", ACP_INLINE_CAP_BYTES],
+  ["devin", ACP_REGISTRY_INLINE_CAP_BYTES],
+  ["unregistered", 16_384],
+] as const)("ec_verify_diff fits the serialized caller budget for %s", ([instance, capBytes]) =>
+  Effect.gen(function* () {
+    const provider = ProviderInstanceId.make(instance);
+    const summary = {
+      source: "test" as const,
+      status: "failed" as const,
+      exitCode: 1,
+      durationMs: 10,
+      errorCount: 30,
+      warningCount: 1,
+      outOfScopeErrorCount: 2,
+    };
+    const result: ReviewVerifyDiffResult = {
+      runId: TrimmedNonEmptyString.make("test-run"),
+      cwd: TrimmedNonEmptyString.make("/workspace/verify-repo"),
+      status: "failed",
+      startedAt: "2026-11-22T00:00:00.000Z",
+      completedAt: "2026-11-22T00:00:01.000Z",
+      checks: [{ ...summary, logTail: unicodeEvidence.repeat(4_000) + "final line" }],
+      diagnostics: Array.from({ length: 30 }, (_, index) => ({
+        id: TrimmedNonEmptyString.make(String(index)),
+        source: "test",
+        severity: "error",
+        file: "src/demo.test.ts",
+        message: unicodeEvidence.repeat(30),
+      })),
+      truncated: false,
+    };
+    const run = (value: ReviewVerifyDiffResult) =>
+      Effect.gen(function* () {
+        const built = yield* ReviewToolkit;
+        const response = yield* built
+          .handle("ec_verify_diff", {})
+          .pipe(Stream.unwrap, Stream.run(Sink.last()), Effect.flatMap(Effect.fromOption));
+        return yield* decodeReviewVerifyDiffResult(response.result);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            McpToolAccess.HandlersLayer.layer(ReviewHandlers.layer),
+            threadManagementFor(provider),
+            mockProject,
+            mockSettings,
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.mock(ReviewVerificationService.ReviewVerificationService)({
+              verifyDiff: () => Effect.succeed(value),
+            }),
+          ),
+        ),
+        Effect.provideService(
+          McpInvocationContext.McpInvocationContext,
+          scopeFor(coderThreadId, provider),
+        ),
+      );
+    const fitted = yield* run(result);
+    expect(Buffer.byteLength(JSON.stringify(fitted), "utf8")).toBeLessThanOrEqual(capBytes);
+    expect(fitted).toMatchObject({ status: "failed", checks: [summary], truncated: true });
+    const tail = fitted.checks[0]!.logTail!;
+    expect(tail.endsWith("final line")).toBe(true);
+    expect(tail.isWellFormed()).toBe(true);
+    expect(result.checks[0]!.logTail!.endsWith(tail)).toBe(true);
+    expect(fitted.diagnostics.length).toBeGreaterThan(0);
+    expect(fitted.diagnostics).toEqual(result.diagnostics.slice(0, fitted.diagnostics.length));
+
+    const small = {
+      ...result,
+      checks: [{ ...summary, logTail: unicodeEvidence }],
+      diagnostics: [],
+    };
+    const extraBytes = capBytes - Buffer.byteLength(JSON.stringify(small), "utf8");
+    const atLimit = {
+      ...small,
+      checks: [{ ...summary, logTail: unicodeEvidence + "x".repeat(extraBytes) }],
+    };
+    expect(yield* run(atLimit)).toEqual(atLimit);
+    const tooLarge = { ...result, cwd: TrimmedNonEmptyString.make("x".repeat(capBytes)) };
+    const failure = yield* run(tooLarge).pipe(Effect.result);
+    expect(failure).toMatchObject({ failure: { code: "orchestration_error" } });
+  }),
 );
 
 it.effect("ec_verify_diff maps ReviewVerificationError into OrchestratorMcpFailure", () =>
@@ -512,7 +604,7 @@ it.effect.each([
             files: ["apps/server/src/ws.test.ts"],
             testName: "handles ping",
           });
-          expect(seen[0]?.maxBytes).toBeUndefined();
+          expect(seen[0]?.maxBytes).toBe(16_384);
           expect(outcome.success.result).toMatchObject({ passed: true, exitCode: 0 });
         }
       }
@@ -529,27 +621,7 @@ it.effect("ec_verify applies ACP_INLINE_CAP_BYTES for ACP callers and maps error
     ) => {
       const layer = Layer.mergeAll(
         McpToolAccess.HandlersLayer.layer(ReviewHandlers.layer),
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
-          getThreadShell: (threadId) =>
-            Effect.succeed({ ...shellFor(threadId), providerInstanceId }),
-          getThreadRecords: (threadId, _fields, filter) =>
-            Effect.succeed({
-              ...idleThreadProjection({ ...shellFor(threadId), providerInstanceId }),
-              subagents:
-                threadId === orchestratorThreadId
-                  ? delegatedSubagentRecords.filter(
-                      (task) =>
-                        task.childThreadId !== null &&
-                        filter?.subagentChildThreadIds?.includes(task.childThreadId) === true,
-                    )
-                  : [],
-            }),
-          getProjectThreadRecords: (input) =>
-            Effect.succeed({
-              ...idleThreadProjection({ ...shellFor(input.threadId), providerInstanceId }),
-              subagents: input.threadId === orchestratorThreadId ? delegatedSubagentRecords : [],
-            }),
-        }),
+        threadManagementFor(providerInstanceId),
         mockProject,
         mockSettings,
         NodeServices.layer,
@@ -1289,7 +1361,17 @@ it.effect(
               status: "passed" as const,
               startedAt: "2026-11-22T00:00:00.000Z",
               completedAt: "2026-11-22T00:00:01.000Z",
-              checks: [],
+              checks: [
+                {
+                  source: "verify_cmd" as const,
+                  status: "passed" as const,
+                  exitCode: 0,
+                  durationMs: 1,
+                  errorCount: 0,
+                  warningCount: 0,
+                  logTail: unicodeEvidence.repeat(2_000),
+                },
+              ],
               diagnostics: [],
               truncated: false,
               candidateReceipt: { ...candidateReceipt, checklistItemId: binding.checklistItemId },
@@ -1435,7 +1517,9 @@ it.effect(
       expect(verificationCalls).toHaveLength(0);
 
       yield* retargetCheckout(original);
-      expect(yield* selectCandidate()).toMatchObject({ success: { result: { candidateReceipt } } });
+      const selectedResult = Result.getOrThrow(yield* selectCandidate()).result;
+      expect(selectedResult).toMatchObject({ candidateReceipt, status: "passed", truncated: true });
+      expect(Buffer.byteLength(JSON.stringify(selectedResult))).toBeLessThanOrEqual(16_384);
       expect(verificationCalls).toMatchObject([{ root: originalCanonicalRoot }]);
       expect(candidateDispatches.at(-1)).toEqual(verificationCalls.at(-1));
       const parity = yield* readTeamChecklist(seededScope, {
@@ -1471,7 +1555,9 @@ it.effect(
       }).pipe(
         Effect.provideService(ReviewVerificationService.CandidateVerificationBackend, backend),
       );
-      expect(replayResult).toMatchObject({ success: { result: { candidateReceipt } } });
+      const replayedResult = Result.getOrThrow(replayResult).result;
+      expect(replayedResult).toMatchObject({ candidateReceipt, status: "passed", truncated: true });
+      expect(Buffer.byteLength(JSON.stringify(replayedResult))).toBeLessThanOrEqual(16_384);
       expect(seen).toHaveLength(0);
 
       const readEvidence = (callerId: ThreadId, digest: string, checklistItemId = pinnedItem.id) =>
@@ -1563,7 +1649,8 @@ it.effect(
       const reviewerDefault = yield* runDiff(reviewerThreadId);
       expect(Result.isSuccess(reviewerDefault)).toBe(true);
       expect(seen).toHaveLength(2);
-      expect(seen[1]?.input.verifyCmd).toBe(pinnedItem.verifyCmd);
+      expect(seen[1]?.input.verifyCmd).toBeUndefined();
+      expect(seen[1]?.options?.checklistVerifyCmd).toBe(pinnedItem.verifyCmd);
       expect(seen[1]?.options?.isIndependentReviewer).toBe(true);
       expect(seen[1]?.options?.checklistItemId).toBe(pinnedItem.id);
 
@@ -1988,11 +2075,36 @@ it.effect(
         expect(value.failures).toEqual([]);
       }
 
+      const scoped = yield* Effect.gen(function* () {
+        const built = yield* ReviewToolkit;
+        const response = yield* built
+          .handle("ec_verify_diff", {
+            paths: [TrimmedNonEmptyString.make("logo.svg")],
+            scopedOnly: true,
+          })
+          .pipe(Stream.unwrap, Stream.run(Sink.last()), Effect.flatMap(Effect.fromOption));
+        return yield* decodeReviewVerifyDiffResult(response.result);
+      }).pipe(
+        Effect.provide(layer),
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scopeFor(coderThreadId)),
+      );
+      expect(scoped.status).toBe("passed");
+      expect(scoped.checks).toContainEqual(
+        expect.objectContaining({
+          source: "verify_cmd",
+          status: "skipped",
+          exitCode: null,
+        }),
+      );
+
       const reviewerFailingVerifyDiff = yield* Effect.gen(function* () {
         const built = yield* ReviewToolkit;
         return yield* built
           .handle("ec_verify_diff", {
             checklistItemId: TrimmedNonEmptyString.make("item-zerodep-win"),
+            paths: [TrimmedNonEmptyString.make("logo.svg")],
+            scopedOnly: true,
             verifyCmd: TrimmedNonEmptyString.make(failingVerifyCmd),
           })
           .pipe(
@@ -2031,6 +2143,10 @@ it.effect(
         (entry) => entry.id === "item-zerodep-win",
       );
       expect(reviewerItemAfterFail?.verificationRetryCount ?? 0).toBe(0);
+      const coderItemAfterScope = checklistAfterReviewerFail.items.find(
+        (entry) => entry.id === "item-zerodep-coder-fail",
+      );
+      expect(coderItemAfterScope?.verificationEvidence ?? []).toEqual([]);
 
       const coderFailingVerifyDiff = yield* Effect.gen(function* () {
         const built = yield* ReviewToolkit;

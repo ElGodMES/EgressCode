@@ -327,7 +327,13 @@ describe("SIM outcome attribution", () => {
     }).pipe(Effect.provide(node)),
   );
 
-  it.live("records scoped and diff verdicts but ignores reviewer verification", () =>
+  const target = TrimmedNonEmptyString.make("target.ts");
+  it.live.each([
+    { paths: [target] },
+    { scopedOnly: true },
+    { paths: [target], scopedOnly: false },
+    { paths: [target], scopedOnly: true },
+  ] as const)("records verification outcomes for full diffs only (%j)", (partialScope) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -387,7 +393,8 @@ describe("SIM outcome attribution", () => {
                 stdoutTruncated: false,
                 stderrTruncated: false,
               }),
-            listReviewChangedPaths: () => Effect.succeed({ worktreeRoot: root, files: [] }),
+            listReviewChangedPaths: () =>
+              Effect.succeed({ worktreeRoot: root, files: ["target.ts"] }),
           }),
         ),
         Layer.provide(Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner)),
@@ -396,15 +403,31 @@ describe("SIM outcome attribution", () => {
       yield* Effect.gen(function* () {
         const service = yield* Verify.ReviewVerificationService;
         const cwd = TrimmedNonEmptyString.make(root);
-        const target = TrimmedNonEmptyString.make("target.ts");
         const scoped = { mode: "typecheck", cwd, files: [target] } as const;
-        const diff = {
-          runId: TrimmedNonEmptyString.make("diff-check"),
-          cwd,
-          paths: [target],
-          scopedOnly: true,
-        };
-        const options = { verifiedRun: coder };
+        const diff = { runId: TrimmedNonEmptyString.make("diff-check"), cwd };
+        const partial = { ...diff, ...partialScope };
+        const command = TrimmedNonEmptyString.make("node --version");
+        const options = { verifiedRun: coder, checklistVerifyCmd: command };
+        const passingPartial = yield* service.verifyDiff(partial, options);
+        output = "target.ts(1,1): error TS2322: Target failed";
+        const failingPartial = yield* service.verifyDiff(
+          { ...partial, verifyCmd: command },
+          options,
+        );
+        assert.equal(passingPartial.status, "passed");
+        assert.equal(failingPartial.status, "failed");
+        assert.deepEqual(
+          {
+            inheritedCommand: passingPartial.checks.find((check) => check.source === "verify_cmd")
+              ?.status,
+            explicitCommand: failingPartial.checks.find((check) => check.source === "verify_cmd")
+              ?.status,
+            simOutcomes: outcomes.map(({ result }) => result),
+          },
+          { inheritedCommand: "skipped", explicitCommand: "failed", simOutcomes: [] },
+        );
+
+        output = "";
         yield* service.verify(scoped, options);
         const passingDiff = yield* service.verifyDiff(diff, options);
         assert.equal(

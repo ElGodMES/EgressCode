@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
@@ -28,13 +29,14 @@ export class BotPostAudit extends Context.Service<
       readonly threadId: ThreadId;
       readonly messageId: MessageId;
       readonly textLength: number;
-    }) => Effect.Effect<void>;
+    }) => Effect.Effect<void, PlatformError.PlatformError>;
     readonly readLines: () => Effect.Effect<ReadonlyArray<BotPostAuditLine>>;
-    readonly reload: () => Effect.Effect<void>;
+    readonly reload: () => Effect.Effect<void, PlatformError.PlatformError | Schema.SchemaError>;
   }
->()("BotPostAudit") {}
+>()("ec/auth/BotPostAudit") {}
 
 const decodeLine = Schema.decodeUnknownSync(BotPostAuditLine);
+const decodeStoredLine = Schema.decodeUnknownEffect(Schema.fromJsonString(BotPostAuditLine));
 
 const serializeLine = (line: BotPostAuditLine) =>
   JSON.stringify({
@@ -59,11 +61,13 @@ const make = Effect.gen(function* () {
       return;
     }
     const contents = yield* fileSystem.readFileString(storePath);
-    const lines = contents
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0)
-      .map((line) => decodeLine(JSON.parse(line)));
+    const lines = yield* Effect.forEach(
+      contents
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0),
+      (line) => decodeStoredLine(line),
+    );
     yield* SynchronizedRef.set(linesRef, lines);
   });
 

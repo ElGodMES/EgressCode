@@ -91,7 +91,7 @@ import {
   type SealedSnapshot,
   type SnapshotSelectionBinding,
 } from "./candidateSnapshot.ts";
-import { scanForbiddenDiffPatterns, type ForbiddenDiffViolation } from "./forbiddenDiffPatterns.ts";
+import { scanForbiddenDiffPatterns } from "./forbiddenDiffPatterns.ts";
 import {
   DEFAULT_SCOPED_VERIFY_MAX_BYTES,
   formatScopedVerifyCommand,
@@ -118,9 +118,15 @@ import {
   type VerifyDiagnostic,
   type VerifyDiagnosticsResult,
 } from "./verificationDiagnostics.ts";
+import {
+  diffFindingLogTail,
+  MAX_LOG_TAIL_CHARS,
+  prefixByCodeUnits,
+  suffixByCodeUnits,
+  type VerificationDiffFinding,
+} from "./verificationOutput.ts";
 
 const MAX_STEP_OUTPUT_BYTES = 4 * 1024 * 1024;
-const MAX_LOG_TAIL_CHARS = 4_000;
 const ANSI_ESCAPE =
   /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b\[[0-9;:?]*[ -/]*[@-~]|\u001b[()][0-9AB]/g;
 
@@ -402,10 +408,15 @@ function extractLogTail(stdoutText: string, stderrText: string): string | undefi
     .filter((part) => part.length > 0)
     .join("\n");
   const stripped = stripAnsi(combined).trim();
-  if (stripped.length === 0) return undefined;
-  return stripped.length <= MAX_LOG_TAIL_CHARS
-    ? stripped
-    : stripped.slice(stripped.length - MAX_LOG_TAIL_CHARS);
+  return suffixByCodeUnits(stripped, MAX_LOG_TAIL_CHARS) || undefined;
+}
+
+function appendLogTail(previous: string | undefined, message: string): string {
+  if (!previous || message.length >= MAX_LOG_TAIL_CHARS) {
+    return suffixByCodeUnits(message, MAX_LOG_TAIL_CHARS);
+  }
+  const suffix = message.length > 0 ? `\n${message}` : "";
+  return suffixByCodeUnits(previous, MAX_LOG_TAIL_CHARS - suffix.length) + suffix;
 }
 
 function summarizeCommandFailure(
@@ -419,7 +430,7 @@ function summarizeCommandFailure(
       .map((line) => line.trim())
       .find((line) => line.length > 0);
     if (firstNonEmpty !== undefined) {
-      return firstNonEmpty.slice(0, 400);
+      return prefixByCodeUnits(firstNonEmpty, 400);
     }
   }
   return `${source} check exited with code ${exitCode}.`;
@@ -593,15 +604,6 @@ interface SpawnedStepOutput {
   readonly stderrText: string;
   readonly outputTruncated: boolean;
 }
-
-type VerificationDiffFinding =
-  | ForbiddenDiffViolation
-  | {
-      readonly file: string;
-      readonly line?: never;
-      readonly rule: "diff_evidence_incomplete";
-      readonly message: string;
-    };
 
 function toForbiddenDiffDiagnostic(violation: VerificationDiffFinding): ReviewDiagnosticItem {
   return {
@@ -837,6 +839,7 @@ export class CandidateVerificationBackend extends Context.Service<
 >()("ec/review/ReviewVerificationService/CandidateVerificationBackend") {}
 
 export interface VerificationProtocolOptions {
+  readonly checklistVerifyCmd?: string;
   readonly verifiedRun?: SimMemoryService.SimRunRef | undefined;
   readonly candidateBinding?: CandidateBinding;
   readonly teamThreadId?: ThreadId;
@@ -1709,7 +1712,7 @@ const runCandidateGate = Effect.fn("CandidateVerification.runGate")(function* (p
             durationMs,
             errorCount: 1,
             warningCount: 0,
-            logTail: aborted.slice(-MAX_LOG_TAIL_CHARS),
+            logTail: suffixByCodeUnits(aborted, MAX_LOG_TAIL_CHARS),
           });
         }
         continue;
@@ -1773,9 +1776,10 @@ const runCandidateGate = Effect.fn("CandidateVerification.runGate")(function* (p
           durationMs,
           errorCount: stored ? errorCount : errorCount + 1,
           warningCount: parsed?.warningCount ?? 0,
-          logTail: normalizeUtf8ProcessOutput(output)
-            .replace(ANSI_ESCAPE, "")
-            .slice(-MAX_LOG_TAIL_CHARS),
+          logTail: suffixByCodeUnits(
+            stripAnsi(normalizeUtf8ProcessOutput(output)),
+            MAX_LOG_TAIL_CHARS,
+          ),
         });
       }
     }
@@ -1794,9 +1798,6 @@ const runCandidateGate = Effect.fn("CandidateVerification.runGate")(function* (p
   );
 
   if (scan.findings.length > 0) {
-    const violationLog = scan.findings
-      .map((v) => `${v.file}${v.line !== undefined ? `:${v.line}` : ""} [${v.rule}] ${v.message}`)
-      .join("\n");
     const lintIndex = results.findIndex((check) => check.source === "lint");
     const lint = lintIndex >= 0 ? results[lintIndex] : undefined;
     const merged: ReviewVerifyCheckResult = {
@@ -1809,10 +1810,7 @@ const runCandidateGate = Effect.fn("CandidateVerification.runGate")(function* (p
       durationMs: (lint?.durationMs ?? 0) + scopeDurationMs,
       errorCount: (lint?.errorCount ?? 0) + scan.findings.length,
       warningCount: lint?.warningCount ?? 0,
-      logTail: [lint?.logTail, violationLog]
-        .filter((part): part is string => part !== undefined && part.length > 0)
-        .join("\n")
-        .slice(-MAX_LOG_TAIL_CHARS),
+      logTail: diffFindingLogTail(scan.findings, lint?.logTail),
     };
     if (lintIndex >= 0) results[lintIndex] = merged;
     else results.push(merged);
@@ -2452,7 +2450,9 @@ export const make = Effect.gen(function* () {
     if (result.stdoutTruncated) return { error: "Git output was truncated." };
     if (Number(result.exitCode) !== (options?.expectedExitCode ?? 0)) {
       return {
-        error: result.stderr.trim().slice(-MAX_LOG_TAIL_CHARS) || `Git exited ${result.exitCode}.`,
+        error:
+          suffixByCodeUnits(result.stderr.trim(), MAX_LOG_TAIL_CHARS) ||
+          `Git exited ${result.exitCode}.`,
       };
     }
     return { stdout: result.stdout };
@@ -3294,6 +3294,8 @@ export const make = Effect.gen(function* () {
       const explicitPaths =
         normalizedPaths !== undefined && normalizedPaths.length > 0 ? normalizedPaths : undefined;
       const hasExplicitPaths = explicitPaths !== undefined;
+      // Only a full diff run can record a checklist attempt or SIM outcome.
+      const isPartialRun = hasExplicitPaths || input.scopedOnly === true;
       const diffWorkspace = yield* loadDiffWorkspace(
         candidateCwd,
         input.baseRef,
@@ -3609,8 +3611,18 @@ export const make = Effect.gen(function* () {
         currentSource = null;
       }
 
-      const normalizedVerifyCmd =
-        input.verifyCmd !== undefined ? normalizeVerifyCmdForShell(input.verifyCmd) : undefined;
+      const verifyCmd = input.verifyCmd ?? options?.checklistVerifyCmd;
+      const skipChecklistCommand =
+        isPartialRun && input.verifyCmd === undefined && options?.checklistVerifyCmd !== undefined;
+      const normalizedVerifyCmd = skipChecklistCommand
+        ? {
+            kind: "skip" as const,
+            reason:
+              "Path-scoped verification skipped the linked checklist command. Supply verifyCmd to include it.",
+          }
+        : verifyCmd !== undefined
+          ? normalizeVerifyCmdForShell(verifyCmd)
+          : undefined;
       if (normalizedVerifyCmd?.kind === "skip") {
         completedChecks.push({
           source: "verify_cmd",
@@ -3695,18 +3707,9 @@ export const make = Effect.gen(function* () {
       });
       if (forbiddenViolations.length > 0) {
         appendDiagnostics(forbiddenViolations.map(toForbiddenDiffDiagnostic), false);
-        const violationLog = forbiddenViolations
-          .map(
-            (v) => `${v.file}${v.line !== undefined ? `:${v.line}` : ""} [${v.rule}] ${v.message}`,
-          )
-          .join("\n");
         const lintCheckIndex = completedChecks.findIndex((check) => check.source === "lint");
         if (lintCheckIndex >= 0) {
           const existingLint = completedChecks[lintCheckIndex]!;
-          const mergedTail = [existingLint.logTail, violationLog]
-            .filter((part): part is string => part !== undefined && part.length > 0)
-            .join("\n")
-            .slice(-MAX_LOG_TAIL_CHARS);
           completedChecks[lintCheckIndex] = {
             ...existingLint,
             status: "failed",
@@ -3715,7 +3718,7 @@ export const make = Effect.gen(function* () {
                 ? 1
                 : existingLint.exitCode,
             errorCount: existingLint.errorCount + forbiddenViolations.length,
-            logTail: mergedTail,
+            logTail: diffFindingLogTail(forbiddenViolations, existingLint.logTail),
           };
         } else {
           completedChecks.push({
@@ -3725,7 +3728,7 @@ export const make = Effect.gen(function* () {
             durationMs: 0,
             errorCount: forbiddenViolations.length,
             warningCount: 0,
-            logTail: violationLog.slice(-MAX_LOG_TAIL_CHARS),
+            logTail: diffFindingLogTail(forbiddenViolations),
           });
         }
       }
@@ -3734,18 +3737,20 @@ export const make = Effect.gen(function* () {
       const rootErrorSignature = anyFailed
         ? deriveDiffRootErrorSignature(collectedDiagnostics, completedChecks)
         : "";
-      const breakerOutcome = yield* recordVerificationProtocolOutcome({
-        protocolContext,
-        effectiveRoot,
-        passed: !anyFailed,
-        rootErrorSignature,
-        evidenceKind: "diff_verified",
-        summary: anyFailed
-          ? rootErrorSignature || "verifyDiff failed"
-          : `verifyDiff passed (${completedChecks.length} checks)`,
-        command:
-          normalizedVerifyCmd?.kind === "run" ? normalizedVerifyCmd.command : "ec_verify_diff",
-      });
+      const breakerOutcome = isPartialRun
+        ? undefined
+        : yield* recordVerificationProtocolOutcome({
+            protocolContext,
+            effectiveRoot,
+            passed: !anyFailed,
+            rootErrorSignature,
+            evidenceKind: "diff_verified",
+            summary: anyFailed
+              ? rootErrorSignature || "verifyDiff failed"
+              : `verifyDiff passed (${completedChecks.length} checks)`,
+            command:
+              normalizedVerifyCmd?.kind === "run" ? normalizedVerifyCmd.command : "ec_verify_diff",
+          });
       if (
         anyFailed &&
         breakerOutcome !== undefined &&
@@ -3767,10 +3772,10 @@ export const make = Effect.gen(function* () {
         const failedIdx = completedChecks.findIndex((check) => check.status === "failed");
         if (failedIdx >= 0) {
           const failedCheck = completedChecks[failedIdx]!;
-          const combinedTail = [failedCheck.logTail, breakerOutcome.circuitBreakerSummary]
-            .filter((part): part is string => part !== undefined && part.length > 0)
-            .join("\n")
-            .slice(-MAX_LOG_TAIL_CHARS);
+          const combinedTail = appendLogTail(
+            failedCheck.logTail,
+            breakerOutcome.circuitBreakerSummary,
+          );
           completedChecks[failedIdx] = {
             ...failedCheck,
             logTail: combinedTail,
@@ -3780,6 +3785,7 @@ export const make = Effect.gen(function* () {
 
       const completedAt = DateTime.formatIso(yield* DateTime.now);
       if (
+        !isPartialRun &&
         options?.isIndependentReviewer !== true &&
         options?.verifiedRun !== undefined &&
         (anyFailed || completedChecks.length > 0)
