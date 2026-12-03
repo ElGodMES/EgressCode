@@ -207,6 +207,7 @@ import {
   loadPreinjectedRootContextWithSelection,
   persistPendingPreinjectedLessonSeed,
   type PreinjectedRootContextSelection,
+  rekeyPendingPreinjectedLessonSeed,
   removePendingPreinjectedLessonSeed,
   selectWorkspaceRoot,
 } from "./delegatedRootContext.ts";
@@ -12496,36 +12497,35 @@ const make = Effect.gen(function* () {
                   receiptGitBaseline,
                   receiptWorktree,
                 });
+                const lessons = rootContext?.preinjectedLessons;
+                const childRunEvent = dispatched.storedEvents.find(
+                  ({ event }) => event.type === "run.created" && event.threadId === childThreadId,
+                )?.event;
+                if (childThreadId === null) {
+                  yield* provideSimSelectionStorage(
+                    removePendingPreinjectedLessonSeed(plannedChildThreadId, initialChildRunId),
+                  );
+                } else if (
+                  childRunEvent?.type === "run.created" &&
+                  (childThreadId !== plannedChildThreadId ||
+                    childRunEvent.payload.id !== initialChildRunId)
+                ) {
+                  yield* provideSimSelectionStorage(
+                    rekeyPendingPreinjectedLessonSeed({
+                      fromThreadId: plannedChildThreadId,
+                      fromRunId: initialChildRunId,
+                      toThreadId: childThreadId,
+                      toRunId: childRunEvent.payload.id,
+                      lessons:
+                        !accepted &&
+                        lessons !== undefined &&
+                        localLaunch.childMessage.includes(lessons.block)
+                          ? lessons
+                          : undefined,
+                    }),
+                  );
+                }
                 if (!accepted) {
-                  const lessons = rootContext?.preinjectedLessons;
-                  const childRunEvent = dispatched.storedEvents.find(
-                    ({ event }) => event.type === "run.created" && event.threadId === childThreadId,
-                  )?.event;
-                  if (childThreadId === null) {
-                    yield* provideSimSelectionStorage(
-                      removePendingPreinjectedLessonSeed(plannedChildThreadId, initialChildRunId),
-                    );
-                  } else if (
-                    childRunEvent?.type === "run.created" &&
-                    (childThreadId !== plannedChildThreadId ||
-                      childRunEvent.payload.id !== initialChildRunId)
-                  ) {
-                    yield* provideSimSelectionStorage(
-                      removePendingPreinjectedLessonSeed(plannedChildThreadId, initialChildRunId),
-                    );
-                    if (
-                      lessons !== undefined &&
-                      localLaunch.childMessage.includes(lessons.block)
-                    ) {
-                      yield* provideSimSelectionStorage(
-                        persistPendingPreinjectedLessonSeed(
-                          childThreadId,
-                          childRunEvent.payload.id,
-                          lessons,
-                        ),
-                      );
-                    }
-                  }
                   const agentId = childThreadId ?? undefined;
                   yield* recordMcpToolTelemetry(scope.thread.threadId, "delegate_task", agentId);
                   yield* recordDelegationCommTelemetry(

@@ -2582,12 +2582,9 @@ export const layer: Layer.Layer<
             }
             break;
           }
-          const parentId: ThreadId | null =
-            currentLineageThread.lineage.relationshipToParent === "subagent"
-              ? currentLineageThread.lineage.parentThreadId
-              : null;
-          if (parentId === null) break;
-          if (depth === MAX_LINEAGE_DEPTH || visitedLineage.has(parentId)) {
+          if (currentLineageThread.lineage.relationshipToParent !== "subagent") break;
+          const parentId: ThreadId | null = currentLineageThread.lineage.parentThreadId;
+          if (parentId === null || depth === MAX_LINEAGE_DEPTH || visitedLineage.has(parentId)) {
             lineageLookupFailed = true;
             break;
           }

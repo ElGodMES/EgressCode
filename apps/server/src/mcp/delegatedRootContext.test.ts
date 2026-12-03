@@ -22,8 +22,12 @@ import {
   loadPreinjectedRootContext,
   loadPreinjectedRootContextWithSelection,
   ORCHESTRATOR_PREINJECTED_TOOL_NAMES,
+  persistPendingPreinjectedLessonSeed,
+  readPendingPreinjectedLessonSeed,
+  rekeyPendingPreinjectedLessonSeed,
   resolveWorkspaceTargetRoot,
   selectWorkspaceRoot,
+  takePendingPreinjectedLessonSeed,
   utf8ByteLength,
 } from "./delegatedRootContext.ts";
 import { NodeId, ProjectId, ThreadId } from "@egresscode/contracts";
@@ -1972,6 +1976,131 @@ describe("delegatedRootContext", () => {
               ),
             ),
           );
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "preserves planned pending lesson seed on failed rekey write and recovers transfer on replay",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const configLayer = Layer.succeedContext(
+            yield* Layer.build(
+              ServerConfig.layerTest(process.cwd(), { prefix: "ec-rekey-lesson-seed-" }),
+            ),
+          );
+          const plannedThreadId = "thread-rekey-planned";
+          const plannedRunId = "run-rekey-planned";
+          const committedThreadId = "thread-rekey-committed";
+          const committedRunId = "run-rekey-committed";
+          const lessons = {
+            canonicalRoot: "/repo/rekey-test",
+            signature: "seedhash:overlayhash",
+            role: "coder" as const,
+            lessonCount: 2,
+            truncated: false,
+            block: [
+              "### Lessons (.agents/lessons.md, showing 2 top-ranked of 2 total)",
+              "- [deadbeef] Validate paths before disk writes.",
+              "- [cafebabe] Preserve planned seed until committed rename succeeds.",
+            ].join("\n"),
+          };
+
+          let failNextRename = false;
+          const failRenameFs: FileSystem.FileSystem = {
+            ...fs,
+            rename: (fromPath, toPath) =>
+              failNextRename
+                ? Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "PermissionDenied",
+                      module: "FileSystem",
+                      method: "rename",
+                      pathOrDescriptor: toPath,
+                      description: "Simulated destination rename failure during rekey",
+                    }),
+                  )
+                : fs.rename(fromPath, toPath),
+          };
+
+          const baseEnv = Layer.mergeAll(NodeServices.layer, configLayer);
+          const failingEnv = Layer.mergeAll(
+            NodeServices.layer,
+            configLayer,
+            Layer.succeed(FileSystem.FileSystem, failRenameFs),
+          );
+
+          const persisted = yield* persistPendingPreinjectedLessonSeed(
+            plannedThreadId,
+            plannedRunId,
+            lessons,
+          ).pipe(Effect.provide(baseEnv));
+          expect(persisted).toBe(true);
+
+          failNextRename = true;
+          const failedRekey = yield* rekeyPendingPreinjectedLessonSeed({
+            fromThreadId: plannedThreadId,
+            fromRunId: plannedRunId,
+            toThreadId: committedThreadId,
+            toRunId: committedRunId,
+            lessons,
+          }).pipe(Effect.provide(failingEnv));
+          expect(failedRekey).toBe(false);
+
+          // Simulate cold restart after failed destination write.
+          takePendingPreinjectedLessonSeed(plannedThreadId, plannedRunId);
+          takePendingPreinjectedLessonSeed(committedThreadId, committedRunId);
+          expect(
+            yield* readPendingPreinjectedLessonSeed(plannedThreadId, plannedRunId).pipe(
+              Effect.provide(baseEnv),
+            ),
+          ).toEqual(lessons);
+          expect(
+            yield* readPendingPreinjectedLessonSeed(committedThreadId, committedRunId).pipe(
+              Effect.provide(baseEnv),
+            ),
+          ).toBeUndefined();
+
+          // Replay (`accepted: true`) omits `lessons` and recovers from planned sidecar.
+          failNextRename = false;
+          const replayedRekey = yield* rekeyPendingPreinjectedLessonSeed({
+            fromThreadId: plannedThreadId,
+            fromRunId: plannedRunId,
+            toThreadId: committedThreadId,
+            toRunId: committedRunId,
+          }).pipe(Effect.provide(baseEnv));
+          expect(replayedRekey).toBe(true);
+
+          // Clear in-memory cache again to prove durable committed sidecar & source removal.
+          takePendingPreinjectedLessonSeed(plannedThreadId, plannedRunId);
+          takePendingPreinjectedLessonSeed(committedThreadId, committedRunId);
+          expect(
+            yield* readPendingPreinjectedLessonSeed(committedThreadId, committedRunId).pipe(
+              Effect.provide(baseEnv),
+            ),
+          ).toEqual(lessons);
+          expect(
+            yield* readPendingPreinjectedLessonSeed(plannedThreadId, plannedRunId).pipe(
+              Effect.provide(baseEnv),
+            ),
+          ).toBeUndefined();
+
+          // Second replay stays idempotent once committed sidecar exists and source is removed.
+          const secondReplay = yield* rekeyPendingPreinjectedLessonSeed({
+            fromThreadId: plannedThreadId,
+            fromRunId: plannedRunId,
+            toThreadId: committedThreadId,
+            toRunId: committedRunId,
+          }).pipe(Effect.provide(baseEnv));
+          expect(secondReplay).toBe(true);
+          takePendingPreinjectedLessonSeed(committedThreadId, committedRunId);
+          expect(
+            yield* readPendingPreinjectedLessonSeed(committedThreadId, committedRunId).pipe(
+              Effect.provide(baseEnv),
+            ),
+          ).toEqual(lessons);
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

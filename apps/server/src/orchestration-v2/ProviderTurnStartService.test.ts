@@ -2090,6 +2090,195 @@ effectIt.effect(
 );
 
 effectIt.effect(
+  "seeds startup lessons under the provider-thread cache key without suppressing tail edits on truncated bullets during sidecar-less cold restart",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fileSystem.makeTempDirectoryScoped();
+      const seedDir = path.join(root, ".agents");
+      const lessonsFile = path.join(seedDir, "lessons.md");
+      yield* fileSystem.makeDirectory(seedDir);
+      const longPrefix = `Validate long paths: ${"a".repeat(1600)}`;
+      yield* fileSystem.writeFileString(
+        lessonsFile,
+        `## 2026-11-18\n- [deadbeef] ${longPrefix} ORIGINAL_TAIL\n  <!-- ec_lesson: {"roles":["coder"]} -->\n`,
+      );
+      const task = "Act as the implementation sub-agent for this task.\n\nValidate long paths.";
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const fixture = { fileSystem, path, worktreePath: root, stateDir };
+      const initial = makeLocalCommandHarness({ ...fixture, text: task }).projection();
+      const projectId = initial.thread.projectId;
+      const registry = Layer.mock(ProjectStore.ProjectStoreV2)({
+        list: () => Effect.succeed([{ projectId, workspaceRoot: root } as ProjectStore.ProjectRow]),
+      });
+      const binding = { root, projectId };
+      const initialSelection = yield* createDelegatedRootContextLoader()
+        .loadWithSelection({ root, task, role: "coder", lessonRootBinding: binding })
+        .pipe(Effect.provide(registry));
+      expect(initialSelection.text).toBeDefined();
+      expect(initialSelection.text!).toContain("...");
+      expect(initialSelection.text!).not.toContain("ORIGINAL_TAIL");
+
+      yield* fileSystem.writeFileString(
+        lessonsFile,
+        `## 2026-11-18\n- [deadbeef] ${longPrefix} UPDATED_TAIL\n  <!-- ec_lesson: {"roles":["coder"]} -->\n`,
+      );
+      const liveSelection = yield* createDelegatedRootContextLoader()
+        .loadWithSelection({ root, task, role: "coder", lessonRootBinding: binding })
+        .pipe(Effect.provide(registry));
+      const liveLessons = liveSelection.preinjectedLessons;
+      expect(liveLessons).toBeDefined();
+      if (liveLessons === undefined) return;
+
+      const harness = makeLocalCommandHarness({
+        ...fixture,
+        text: `${task}\n\n${initialSelection.text}`,
+      });
+      const projection = harness.projection();
+      const threadId = projection.thread.id;
+      const run = projection.runs[0]!;
+      const parent = ThreadId.make("lesson-seed-truncated-parent");
+      harness.setProjection({
+        ...projection,
+        thread: {
+          ...projection.thread,
+          lineage: {
+            parentThreadId: parent,
+            relationshipToParent: "subagent",
+            rootThreadId: parent,
+          },
+        },
+        runs: [
+          { ...run, workspacePreparation: { type: "root", root }, lessonRootBinding: binding },
+        ],
+      });
+      yield* harness.start.pipe(Effect.provide(registry));
+      const store = yield* resolveWorkspaceRunState({ fallbackStateDir: stateDir });
+      const checkResult = store.checkLessonRead({
+        runKey: undefined,
+        threadId,
+        sessionKey: `provider-thread:${projection.providerThreads[0]!.id}`,
+        canonicalRoot: liveLessons.canonicalRoot,
+        displayRoot: root,
+        signature: liveLessons.signature,
+        role: "coder",
+        paths: [],
+        status: "active",
+        includeRevised: true,
+        domain: undefined,
+        problemGroup: undefined,
+        model: undefined,
+        limit: 60,
+        maxBytes: 32_768,
+      });
+      expect(checkResult).toMatchObject({ deduplicated: false });
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "lesson-seed-truncated-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+);
+
+effectIt.effect(
+  "seeds startup lessons under the provider-thread cache key across sidecar-less cold restart for multiple unchanged lessons",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fileSystem.makeTempDirectoryScoped();
+      const seedDir = path.join(root, ".agents");
+      yield* fileSystem.makeDirectory(seedDir);
+      yield* fileSystem.writeFileString(
+        path.join(root, "AGENTS.md"),
+        "# Workspace Rules\nKeep edits small.\n",
+      );
+      yield* fileSystem.writeFileString(
+        path.join(seedDir, "lessons.md"),
+        [
+          "## 2026-11-18",
+          "- [deadbeef] Validate workspace paths before opening files.",
+          '  <!-- ec_lesson: {"roles":["coder"]} -->',
+          "- [cafebabe] Check role isolation across subagent restarts.",
+          '  <!-- ec_lesson: {"roles":["coder"]} -->',
+          "",
+        ].join("\n"),
+      );
+      const task =
+        "Act as the implementation sub-agent for this task.\n\nValidate workspace paths and check role isolation.";
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const fixture = { fileSystem, path, worktreePath: root, stateDir };
+      const initial = makeLocalCommandHarness({ ...fixture, text: task }).projection();
+      const projectId = initial.thread.projectId;
+      const registry = Layer.mock(ProjectStore.ProjectStoreV2)({
+        list: () => Effect.succeed([{ projectId, workspaceRoot: root } as ProjectStore.ProjectRow]),
+      });
+      const binding = { root, projectId };
+      const selection = yield* createDelegatedRootContextLoader()
+        .loadWithSelection({ root, task, role: "coder", lessonRootBinding: binding })
+        .pipe(Effect.provide(registry));
+      const lessons = selection.preinjectedLessons;
+      expect(lessons, selection.text).toBeDefined();
+      if (lessons === undefined) return;
+      expect(lessons.lessonCount).toBe(2);
+      expect(selection.text).toContain("showing 2 top-ranked of 2 total");
+
+      const harness = makeLocalCommandHarness({
+        ...fixture,
+        text: `${task}\n\n${selection.text}`,
+      });
+      const projection = harness.projection();
+      const threadId = projection.thread.id;
+      const run = projection.runs[0]!;
+      const parent = ThreadId.make("lesson-seed-multi-parent");
+      harness.setProjection({
+        ...projection,
+        thread: {
+          ...projection.thread,
+          lineage: {
+            parentThreadId: parent,
+            relationshipToParent: "subagent",
+            rootThreadId: parent,
+          },
+        },
+        runs: [
+          { ...run, workspacePreparation: { type: "root", root }, lessonRootBinding: binding },
+        ],
+      });
+      yield* harness.start.pipe(Effect.provide(registry));
+      const store = yield* resolveWorkspaceRunState({ fallbackStateDir: stateDir });
+      const checkResult = store.checkLessonRead({
+        runKey: undefined,
+        threadId,
+        sessionKey: `provider-thread:${projection.providerThreads[0]!.id}`,
+        canonicalRoot: lessons.canonicalRoot,
+        displayRoot: root,
+        signature: lessons.signature,
+        role: "coder",
+        paths: [],
+        status: "active",
+        includeRevised: true,
+        domain: undefined,
+        problemGroup: undefined,
+        model: undefined,
+        limit: 60,
+        maxBytes: 32_768,
+      });
+      expect(checkResult).toMatchObject({ deduplicated: true, priorLessonCount: 2 });
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "lesson-seed-multi-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+);
+
+effectIt.effect(
   "injects the assigned checklist for an isolated worktree independent reviewer",
   () =>
     Effect.gen(function* () {
@@ -2733,9 +2922,9 @@ effectIt.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-effectIt.effect(
-  "omits peer scratchpad notes on an isolated worktree nested coder when a higher ancestor lacks a matching subagent assignment",
-  () =>
+effectIt.effect.each(["missing ancestor assignment", "null parentThreadId on subagent ancestor"] as const)(
+  "omits peer scratchpad notes on an isolated worktree nested coder on broken ancestor lineage (%s)",
+  (scenario) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -2748,8 +2937,9 @@ effectIt.effect(
       const stateDir = yield* fileSystem.makeTempDirectoryScoped();
       const grandparent = ThreadId.make("isolated-grandparent-missing-subagent");
       const parent = ThreadId.make("isolated-parent-missing-ancestor-edge");
+      const teamRoot = scenario === "missing ancestor assignment" ? grandparent : parent;
       const taskId = NodeId.make("task-nested-coder");
-      const scope = yield* teamScratchpadScope(grandparent).pipe(
+      const scope = yield* teamScratchpadScope(teamRoot).pipe(
         Effect.provideService(ServerConfig.ServerConfig, {
           stateDir,
         } as ServerConfig.ServerConfig["Service"]),
@@ -2770,25 +2960,37 @@ effectIt.effect(
         isolation: "worktree",
         task: "Implement nested fix.",
       });
+      const parentLineage =
+        scenario === "missing ancestor assignment"
+          ? ({
+              parentThreadId: grandparent,
+              rootThreadId: grandparent,
+              relationshipToParent: "subagent",
+            } as const)
+          : ({
+              parentThreadId: null,
+              rootThreadId: parent,
+              relationshipToParent: "subagent",
+            } as const);
       const harness = makeLocalCommandHarness({
         text: coderPrompt,
         teamAncestors: [
           {
             id: parent,
-            lineage: {
-              parentThreadId: grandparent,
-              rootThreadId: grandparent,
-              relationshipToParent: "subagent",
-            },
+            lineage: parentLineage,
           },
-          {
-            id: grandparent,
-            lineage: {
-              parentThreadId: null,
-              rootThreadId: grandparent,
-              relationshipToParent: null,
-            },
-          },
+          ...(scenario === "missing ancestor assignment"
+            ? [
+                {
+                  id: grandparent,
+                  lineage: {
+                    parentThreadId: null,
+                    rootThreadId: grandparent,
+                    relationshipToParent: null,
+                  },
+                },
+              ]
+            : []),
         ],
         fileSystem,
         path,
@@ -2809,7 +3011,7 @@ effectIt.effect(
           ...initial.thread,
           lineage: {
             parentThreadId: parent,
-            rootThreadId: grandparent,
+            rootThreadId: teamRoot,
             relationshipToParent: "subagent",
           },
         },
@@ -2825,11 +3027,7 @@ effectIt.effect(
               ...initial.thread,
               id: parent,
               title: "Intermediate reviewer",
-              lineage: {
-                parentThreadId: grandparent,
-                rootThreadId: grandparent,
-                relationshipToParent: "subagent",
-              },
+              lineage: parentLineage,
             },
             subagents: [
               {
@@ -2845,7 +3043,7 @@ effectIt.effect(
             ],
           });
         }
-        if (id === grandparent) {
+        if (scenario === "missing ancestor assignment" && id === grandparent) {
           return Effect.succeed({
             ...initial,
             thread: {
@@ -2866,7 +3064,9 @@ effectIt.effect(
 
       yield* harness.start;
       expect(queriedAncestors).toContain(parent);
-      expect(queriedAncestors).toContain(grandparent);
+      if (scenario === "missing ancestor assignment") {
+        expect(queriedAncestors).toContain(grandparent);
+      }
       const prompt = harness.startTurn.mock.lastCall?.[0]?.message.text;
       expect(prompt).toContain(PREINJECTED_ROOT_CONTEXT_GUIDANCE);
       expect(prompt).toContain("Follow nested ancestor worktree rules.");

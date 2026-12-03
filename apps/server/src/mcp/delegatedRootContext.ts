@@ -1142,6 +1142,11 @@ function extractTaskWordStems(task: string): ReadonlySet<string> {
   return stems;
 }
 
+function isLosslessLessonBullet(lesson: Pick<ParsedRootLesson, "id" | "text">): boolean {
+  const prefix = lesson.id !== undefined ? `- [${lesson.id}] ` : "- ";
+  return utf8ByteLength(`${prefix}${lesson.text}`) <= SINGLE_LESSON_MAX_BYTES;
+}
+
 function formatLessonBullet(lesson: Pick<ParsedRootLesson, "id" | "text">): string {
   const prefix = lesson.id !== undefined ? `- [${lesson.id}] ` : "- ";
   const full = `${prefix}${lesson.text}`;
@@ -1302,11 +1307,13 @@ const locatePendingPreinjectedLessonSeed = Effect.fn(
 
 export const persistPendingPreinjectedLessonSeed = Effect.fn(
   "DelegatedRootContext.persistPendingPreinjectedLessonSeed",
-)(function* (threadId: string, runId: string, lessons: PreinjectedLessons) {
-  rememberPendingPreinjectedLessonSeed(threadId, runId, lessons);
-  yield* Effect.gen(function* () {
+)(
+  function* (threadId: string, runId: string, lessons: PreinjectedLessons) {
     const location = yield* locatePendingPreinjectedLessonSeed(threadId, runId);
-    if (location === undefined) return;
+    if (location === undefined) {
+      rememberPendingPreinjectedLessonSeed(threadId, runId, lessons);
+      return true;
+    }
     const { fs, directory, file } = location;
     yield* fs.makeDirectory(directory, { recursive: true, mode: 0o700 });
     yield* Effect.scoped(
@@ -1330,8 +1337,11 @@ export const persistPendingPreinjectedLessonSeed = Effect.fn(
         yield* fs.rename(temporary, file);
       }),
     );
-  }).pipe(Effect.ignoreCause);
-});
+    rememberPendingPreinjectedLessonSeed(threadId, runId, lessons);
+    return true;
+  },
+  Effect.catchCause(() => Effect.succeed(false)),
+);
 
 export const readPendingPreinjectedLessonSeed = Effect.fn(
   "DelegatedRootContext.readPendingPreinjectedLessonSeed",
@@ -1366,6 +1376,33 @@ export const removePendingPreinjectedLessonSeed = Effect.fn(
     if (location === undefined) return;
     yield* location.fs.remove(location.file, { force: true });
   }).pipe(Effect.ignoreCause);
+});
+
+export const rekeyPendingPreinjectedLessonSeed = Effect.fn(
+  "DelegatedRootContext.rekeyPendingPreinjectedLessonSeed",
+)(function* (input: {
+  readonly fromThreadId: string;
+  readonly fromRunId: string;
+  readonly toThreadId: string;
+  readonly toRunId: string;
+  readonly lessons?: PreinjectedLessons | undefined;
+}) {
+  if (input.fromThreadId === input.toThreadId && input.fromRunId === input.toRunId) {
+    return true;
+  }
+  const sourceSeed =
+    input.lessons ?? (yield* readPendingPreinjectedLessonSeed(input.fromThreadId, input.fromRunId));
+  if (sourceSeed === undefined) {
+    return (yield* readPendingPreinjectedLessonSeed(input.toThreadId, input.toRunId)) !== undefined;
+  }
+  const written = yield* persistPendingPreinjectedLessonSeed(
+    input.toThreadId,
+    input.toRunId,
+    sourceSeed,
+  );
+  if (!written) return false;
+  yield* removePendingPreinjectedLessonSeed(input.fromThreadId, input.fromRunId);
+  return true;
 });
 
 export const consumePersistedPendingPreinjectedLessonSeed = Effect.fn(
@@ -1758,8 +1795,8 @@ function sameRenderedBulletMultiset(
 
 const PREINJECTED_WORKSPACE_CONTEXT_RE =
   /<preinjected_workspace_context root="([^"]+)">\r?\n([\s\S]*?)\r?\n<\/preinjected_workspace_context>/g;
-const PREINJECTED_LESSONS_SECTION_RE =
-  /^### Lessons \(\.agents\/lessons\.md, showing (\d+) top-ranked of (\d+) total\)\n([\s\S]*?)(?=\n\n### |$)/m;
+const PREINJECTED_LESSONS_HEADER_RE =
+  /(?:^|\n)### Lessons \(\.agents\/lessons\.md, showing (\d+) top-ranked of (\d+) total\)\n/;
 
 export const reconstructPreinjectedLessonsFromPrompt = Effect.fn(
   "DelegatedRootContext.reconstructPreinjectedLessonsFromPrompt",
@@ -1782,12 +1819,16 @@ export const reconstructPreinjectedLessonsFromPrompt = Effect.fn(
       const extractedRoot = unescapeXmlAttribute(match[1]!);
       if (exactLessonRootPath(extractedRoot, path.sep) !== expectedRoot) continue;
       const inner = match[2]!.replace(/\r\n/g, "\n");
-      const sectionMatch = PREINJECTED_LESSONS_SECTION_RE.exec(inner);
-      if (sectionMatch === null) continue;
-      const shownCount = Number(sectionMatch[1]);
-      const totalCount = Number(sectionMatch[2]);
-      const body = sectionMatch[3]!.trimEnd();
-      const block = sectionMatch[0]!.trimEnd();
+      const headerMatch = PREINJECTED_LESSONS_HEADER_RE.exec(inner);
+      if (headerMatch === null) continue;
+      const headerStart = headerMatch.index + (headerMatch[0].startsWith("\n") ? 1 : 0);
+      const bodyStart = headerMatch.index + headerMatch[0].length;
+      const nextSectionOffset = inner.indexOf("\n\n### ", bodyStart);
+      const sectionEnd = nextSectionOffset === -1 ? inner.length : nextSectionOffset;
+      const shownCount = Number(headerMatch[1]);
+      const totalCount = Number(headerMatch[2]);
+      const block = inner.slice(headerStart, sectionEnd).trimEnd();
+      const body = inner.slice(bodyStart, sectionEnd).trimEnd();
       if (
         !Number.isSafeInteger(shownCount) ||
         shownCount <= 0 ||
@@ -1826,6 +1867,7 @@ export const reconstructPreinjectedLessonsFromPrompt = Effect.fn(
       if (totalCount !== entries.length) continue;
       const eligible = entries.filter((entry) => isEligibleLessonForRole(entry, input.role));
       if (shownCount !== eligible.length) continue;
+      if (eligible.some((entry) => !isLosslessLessonBullet(entry))) continue;
       const expectedBullets = eligible.map((entry) =>
         escapeXmlText(formatLessonBullet(entry)).replace(/\r\n/g, "\n").trimEnd(),
       );
