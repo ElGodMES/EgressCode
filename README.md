@@ -17,6 +17,7 @@
   <a href="#what-is-egress-code">What &amp; Why</a> ·
   <a href="#features">Features</a> ·
   <a href="#adaptive-agent-teams-and-mission-control">Agent Teams</a> ·
+  <a href="#sim-memory-and-cross-model-lesson-transfer">SIM Memory</a> ·
   <a href="#connect-a-coding-agent">Supported Agents</a> ·
   <a href="#zero-token-dev-and-ai-testing">Zero-Token Testing</a> ·
   <a href="#credits-and-acknowledgments">Credits</a> ·
@@ -153,9 +154,30 @@ Egress Code replaces fragile single-prompt loops with structured multi-agent orc
 - **Safe concurrency & resilience:** Isolated Git worktrees, file reservations (`advisory` or `enforce`), automatic provider failover on usage limits, and operator-approved cap extensions.
 
 <p align="center">
-  <img src="./.github/readme/adaptive-teams.webp" width="100%" alt="Egress Code Settings > Threads > Agent team panel showing Team priority with Team 1 Preferred and Team 2 Fallback, and Team 1 expanded with configurable Orchestrator and Planner roles" />
+  <img src="./.github/readme/adaptive-teams.webp" width="100%" alt="Settings → Threads → Agent team with Memory under Agents in the sidebar. The priority list shows T.GCD (Preferred), T.Gemini (Fallback), T.Devin, T.Codex, T.SWE, T.Claude, and T.Best. T.GCD is expanded to show its configured Orchestrator and Planner roles." />
   <br />
-  <sub><code>Settings → Threads → Agent team</code>: <code>Team priority</code> with <code>Team 1 Preferred</code> / <code>Team 2 Fallback</code> and configurable <code>Orchestrator</code> and <code>Planner</code> roles.</sub>
+  <sub>In <code>Settings → Threads → Agent team</code>, seven teams are ranked with <code>T.GCD</code> preferred and <code>T.Gemini</code> as fallback. <code>T.GCD</code> is expanded to show its <code>Orchestrator</code> and <code>Planner</code> configuration, and <code>Memory</code> appears under <code>Agents</code> in the sidebar.</sub>
+</p>
+
+<p align="center">
+  <img src="./.github/readme/team-switcher-showcase.webp" height="250" alt="Composer team picker showing Single agent and seven named teams beside the T.GCD roster with models and effort levels." />
+  <img src="./.github/readme/team-roster-popover.webp" height="250" alt="Active team pill below the T.GCD popover showing all ten roles and their assigned models." />
+  <br />
+  <sub>Switch between <code>Single agent</code> and multi-provider teams from the composer. The live roster preview shows 10 roles: Orchestrator, Planner, Coder, Designer, Reviewer, Inspector, Performance Inspector, Integration Specialist, Security Reviewer, and Debugger.</sub>
+</p>
+
+### SIM Memory and Cross-Model Lesson Transfer
+
+SIM memory carries lessons into future agent turns and shows which lessons hold up across models.
+
+- **Live lesson ledger (`Settings → Agents → Memory`).** On web and desktop, browse, search, group, and filter lessons from project seeds (`.agents/lessons.md`), private project overlays, and environment-wide global rules. Create, revise, supersede, promote to global, retire, or reactivate records. [SIM memory](./docs/user/sim-memory.md)
+- **Automatic turn injection & MCP sync.** SIM memory injects relevant lessons into live turns and stays in sync with `ec_lesson_read`, `ec_lesson_search`, `ec_lesson_add`, `ec_lesson_revise`, and `ec_lesson_record_observation`.
+- **Cross-model transfer evidence.** Track active and global rule counts, confirmed transfers, regressions, and per-model pass rates. Evidence comes from verification runs, reviews, completion receipts, and manual observations.
+
+<p align="center">
+  <img src="./.github/readme/sim-memory.webp" width="100%" alt="Settings → Agents → Memory showing the live SIM memory ledger with summary cards for active and global rules, confirmed transfers, regressions, and pass rate above search, filters, and grouped lesson records." />
+  <br />
+  <sub>The live SIM memory ledger in <code>Settings → Agents → Memory</code> shows transfer and pass-rate summaries alongside searchable, filterable lesson groups.</sub>
 </p>
 
 ### Multi-Provider Control Plane and Usage Saver
@@ -167,9 +189,9 @@ Manage every local and remote harness from one place without token markups:
 - **Usage & Limits analytics:** Track cross-provider tokens, cache savings, and cumulative subagent time with 92-day local retention ([usage analytics](./docs/user/usage.md), [ACP agents](./docs/user/providers-acp.md)).
 
 <p align="center">
-  <img src="./.github/readme/providers-control-plane.webp" width="100%" alt="Egress Code Settings > Providers panel on Workstation showing authenticated Codex and Claude instances alongside Replay (dev), + Add provider, and per-instance runtime and shadow-home paths" />
+  <img src="./.github/readme/providers-control-plane.webp" width="100%" alt="Settings → Providers lists authenticated Codex, Claude, Cursor, OpenCode, and Antigravity, with Devin marked Available and + Add provider below. The selected Codex instance shows its blurred account email, Runtime, Shadow home path, and Environment variables, with Usage providers below." />
   <br />
-  <sub><code>Settings → Providers</code> on <code>Workstation</code>: authenticated BYO-subscription <code>Codex</code> and <code>Claude</code> instances alongside <code>Replay (dev)</code>, <code>+ Add provider</code>, and per-instance runtime/shadow-home paths.</sub>
+  <sub>In <code>Settings → Providers</code>, authenticated Codex, Claude, Cursor, OpenCode, and Antigravity appear alongside Devin, which is marked <code>Available</code>, and <code>+ Add provider</code>. The selected Codex instance shows its runtime, shadow home, and environment variables, with <code>Usage providers</code> below.</sub>
 </p>
 
 ### MCP Marketplace, Checkpoints, and 6-Forge Source Control
@@ -213,7 +235,7 @@ node apps/server/src/bin.ts thread start --base-dir .ec \
 ## Documentation
 
 - [Install and first run](./docs/user/install.md)
-- [Adaptive execution & Usage Saver](./docs/user/adaptive-execution-and-usage-saver.md)
+- [Adaptive execution & Usage Saver](./docs/user/adaptive-execution-and-usage-saver.md) & [SIM memory](./docs/user/sim-memory.md)
 - [Remote access](./docs/user/remote-access.md) & [Background service](./docs/user/background-service.md)
 - [Source control](./docs/user/source-control.md) & [MCP marketplace](./docs/user/mcp-marketplace.md)
 - [Visual replies](./docs/user/html-renders.md), [Device panel](./docs/user/devices.md) & [Voice input](./docs/user/voice-input.md)
