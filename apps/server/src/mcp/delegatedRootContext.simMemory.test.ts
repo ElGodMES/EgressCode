@@ -226,6 +226,43 @@ effectIt.live(
 );
 
 effectIt.live(
+  "does not attach preinjectedLessons when SIM renders registered checkout lessons for a different bound worktree",
+  () =>
+    Effect.gen(function* () {
+      const { fs, path, root, layer } = yield* fixture;
+      const worktreeRoot = path.join(path.dirname(root), "first-worktree");
+      yield* fs.makeDirectory(path.join(worktreeRoot, ".agents"), { recursive: true });
+      yield* fs.writeFileString(
+        path.join(root, ".agents", "lessons.md"),
+        "## 2026-01-01\n\n- [aaaaaaaa] registered checkout websocket advice\n",
+      );
+      yield* fs.writeFileString(
+        path.join(worktreeRoot, ".agents", "lessons.md"),
+        "## 2026-01-01\n\n- [bbbbbbbb] worktree only websocket advice\n",
+      );
+      yield* Effect.gen(function* () {
+        const loader = createDelegatedRootContextLoader();
+        const worktreeSelected = yield* loader.loadWithSelection({
+          root: worktreeRoot,
+          task: "websocket",
+          projectId: projectA,
+          lessonRootBinding: { root: worktreeRoot, projectId: projectA },
+        });
+        expect(worktreeSelected.text).toContain("registered checkout websocket advice");
+        expect(worktreeSelected.text).not.toContain("worktree only websocket advice");
+        expect(worktreeSelected.preinjectedLessons).toBeUndefined();
+
+        const registeredSelected = yield* loader.loadWithSelection({
+          root,
+          task: "websocket",
+          projectId: projectA,
+        });
+        expect(registeredSelected.preinjectedLessons).toBeDefined();
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+effectIt.live(
   "uses the target model's transfer evidence and tracks complete rendered bullets",
   () =>
     Effect.gen(function* () {

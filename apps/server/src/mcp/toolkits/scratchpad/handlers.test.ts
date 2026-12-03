@@ -1883,6 +1883,73 @@ it.effect(
     ).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect(
+  "ec_checklist caps a 100x100 bulk set mutation without quadratic JSON re-serialization",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-checklist-bulk-set-cap-" }),
+          ),
+        );
+        const threadId = ThreadId.make("thread-checklist-bulk-set-cap");
+        const makeLayer = makeCallerLayer({ [threadId]: liveThreadShell(threadId) }, configLayer);
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const scope = yield* teamScratchpadScope(threadId);
+          const bulkItems = Array.from({ length: 100 }, (_, itemIndex) => ({
+            id: `item-${String(itemIndex).padStart(2, "0")}`,
+            text: `Bulk task ${itemIndex}`,
+            status: "pending" as const,
+            files: Array.from(
+              { length: 100 },
+              (__, fileIndex) =>
+                `src/pkg-${String(itemIndex).padStart(2, "0")}/mod-${String(fileIndex).padStart(2, "0")}/${"a".repeat(42)}.ts`,
+            ),
+          }));
+
+          const stringifySpy = vi.spyOn(JSON, "stringify");
+          const { bulkResult, stringifyCalls, totalSerializedChars } = yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "set",
+              items: bulkItems,
+            }),
+          ).pipe(
+            Effect.map((result) => {
+              let serialized = 0;
+              for (const entry of stringifySpy.mock.results) {
+                if (entry.type === "return" && typeof entry.value === "string") {
+                  serialized += entry.value.length;
+                }
+              }
+              return {
+                bulkResult: result,
+                stringifyCalls: stringifySpy.mock.calls.length,
+                totalSerializedChars: serialized,
+              };
+            }),
+            Effect.ensuring(Effect.sync(() => stringifySpy.mockRestore())),
+          );
+
+          expect(Buffer.byteLength(JSON.stringify(bulkResult), "utf8")).toBeLessThanOrEqual(
+            16_384,
+          );
+          expect(bulkResult?.revision).toMatch(/:partial$/);
+          expect(bulkResult?.truncated).toBe(true);
+          expect(bulkResult?.totalItems).toBe(100);
+          expect(bulkResult?.items.length ?? 0).toBeGreaterThan(0);
+          expect(stringifyCalls).toBeLessThan(2_000);
+          expect(totalSerializedChars).toBeLessThan(10_000_000);
+
+          const stored = yield* readTeamChecklist(scope);
+          expect(stored.items).toHaveLength(100);
+          expect(stored.items[99]?.files).toHaveLength(100);
+        }).pipe(Effect.provide(makeLayer(threadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("ec_checklist persists typed metadata and validates DAG mutations atomically", () =>
   Effect.scoped(
     Effect.gen(function* () {

@@ -60,6 +60,7 @@ import {
   exactLessonRootPath,
   LESSON_SEED_PATH,
   mergeProjectLessons,
+  normalizeLessonText,
   parseLessonsDocument,
   resolveRegisteredProjectLessonPath,
 } from "./projectLessonStorage.ts";
@@ -1154,6 +1155,7 @@ function escapeXmlText(value: string): string {
 }
 
 function isInactiveLesson(lesson: LessonEntry): boolean {
+  if (lesson.extraMetadata?.suppressed === true) return true;
   const status = metadataString(lesson.extraMetadata?.status);
   return status === "superseded" || status === "retired";
 }
@@ -2402,6 +2404,7 @@ export function createDelegatedRootContextLoader(options?: {
         ...lessons,
         lessonCanonicalRoot: canonicalRoot,
         lessonSignature: `${lessons.seed.contentHash}:${lessons.overlay.contentHash}`,
+        isRegisteredProjectRoot: overlayPath !== undefined,
       };
     },
     Effect.catchCause(() => Effect.undefined),
@@ -2454,9 +2457,24 @@ export function createDelegatedRootContextLoader(options?: {
                 ? (snapshot.lessons ?? []).map(unboundLesson)
                 : []),
             ];
-        if (before !== undefined && entries.length > 0) {
+        if (before !== undefined && before.isRegisteredProjectRoot && entries.length > 0) {
           const after = yield* readProjectSnapshot;
-          if (before.lessonSignature === after?.lessonSignature) lessonSnapshot = before;
+          const renderedById = new Map<string, Set<string>>();
+          for (const entry of entries) {
+            if (isInactiveLesson(entry)) continue;
+            const text = normalizeLessonText(entry.text);
+            const texts = renderedById.get(entry.id);
+            if (texts === undefined) renderedById.set(entry.id, new Set([text]));
+            else texts.add(text);
+          }
+          const coversSnapshot = before.lessons.every(
+            (lesson) =>
+              isInactiveLesson(lesson) ||
+              renderedById.get(lesson.id)?.has(normalizeLessonText(lesson.text)) === true,
+          );
+          if (before.lessonSignature === after?.lessonSignature && coversSnapshot) {
+            lessonSnapshot = before;
+          }
         }
       } else {
         const fallbackLessons = fallbackSnapshot === undefined ? [] : fallbackSnapshot.lessons;

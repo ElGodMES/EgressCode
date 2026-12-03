@@ -30,6 +30,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
@@ -38,6 +39,10 @@ import * as TestClock from "effect/testing/TestClock";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as ServerConfig from "../../../config.ts";
+import * as Repository from "../../../persistence/SimMemoryRepository.ts";
+import * as Sqlite from "../../../persistence/Sqlite.ts";
+import * as Sim from "../../../simMemory/SimMemoryService.ts";
+import { createDelegatedRootContextLoader } from "../../delegatedRootContext.ts";
 import { resolveRegisteredProjectLessonPath } from "../../projectLessonStorage.ts";
 import * as ProjectStore from "../../../orchestration-v2/ProjectStore.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
@@ -319,6 +324,14 @@ const makeLayer = (input: {
       list:
         input.listRegistrations ??
         (() => Effect.succeed([makeRegistration(projectId, input.workspaceRoot)])),
+      get: (id) => {
+        const list = input.listRegistrations
+          ? input.listRegistrations()
+          : Effect.succeed([makeRegistration(projectId, input.workspaceRoot)]);
+        return Effect.map(list, (rows) =>
+          Option.fromUndefinedOr(rows.find((row) => row.projectId === id)),
+        );
+      },
     }),
     Layer.succeed(VcsProcess.VcsProcess, VcsProcess.VcsProcess.of({ run: notGit })),
     Layer.succeed(
@@ -566,6 +579,151 @@ it.effect("reuses startup and cross-run lessons only in the same provider conver
       }).pipe(Effect.provide(parent));
     }),
   ).pipe(Effect.provide(Layer.merge(NodeServices.layer, WorkspaceRunState.layerTest()))),
+);
+
+it.live(
+  "does not suppress first ec_lesson_read in a bound worktree when SIM startup lists distinct registered checkout lessons",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const baseDir = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+        const registeredRoot = path.join(baseDir, "registered");
+        const worktreeRoot = path.join(baseDir, "worktree");
+        yield* fs.makeDirectory(path.join(registeredRoot, ".agents"), { recursive: true });
+        yield* fs.makeDirectory(path.join(worktreeRoot, ".agents"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(registeredRoot, ".agents", "lessons.md"),
+          "## 2026-11-18\n- aaaaaaaa registered checkout websocket advice.\n",
+        );
+        yield* fs.writeFileString(
+          path.join(worktreeRoot, ".agents", "lessons.md"),
+          "## 2026-11-18\n- bbbbbbbb worktree only websocket advice.\n",
+        );
+
+        const state = yield* WorkspaceRunState;
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(registeredRoot, { prefix: "ec-lesson-sim-worktree-" }).pipe(
+              Layer.provide(NodeServices.layer),
+            ),
+          ),
+        );
+        const listRegistrations = () => Effect.succeed([makeRegistration(projectId, registeredRoot)]);
+        const projectStoreLayer = Layer.mock(ProjectStore.ProjectStoreV2)({
+          list: listRegistrations,
+          get: (id) =>
+            Effect.succeed(
+              Option.fromUndefinedOr(
+                id === projectId ? makeRegistration(projectId, registeredRoot) : undefined,
+              ),
+            ),
+        });
+        const simLayer = Sim.layer.pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(
+              Repository.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
+              projectStoreLayer,
+              configLayer,
+              NodeServices.layer,
+            ),
+          ),
+        );
+
+        const providerThreadId = ProviderThreadId.make("conversation-sim-worktree");
+        const runs = () => [
+          {
+            id: RunId.make("run-1"),
+            providerThreadId,
+            status: "running",
+            ordinal: 1,
+            requestedAt: PINNED_UTC,
+          } as OrchestrationV2Run,
+        ];
+
+        const loader = createDelegatedRootContextLoader();
+        const worktreeSelection = yield* loader
+          .loadWithSelection({
+            root: worktreeRoot,
+            task: "websocket",
+            projectId,
+            lessonRootBinding: { root: worktreeRoot, projectId },
+          })
+          .pipe(Effect.provide(simLayer));
+        expect(worktreeSelection.preinjectedLessons).toBeUndefined();
+        if (worktreeSelection.preinjectedLessons !== undefined) {
+          state.seedPreinjectedLessonRead({
+            threadId: parentThreadId,
+            sessionKey: `provider-thread:${providerThreadId}`,
+            canonicalRoot: worktreeSelection.preinjectedLessons.canonicalRoot,
+            signature: worktreeSelection.preinjectedLessons.signature,
+            role: worktreeSelection.preinjectedLessons.role,
+            truncated: worktreeSelection.preinjectedLessons.truncated,
+            lessonCount: worktreeSelection.preinjectedLessons.lessonCount,
+          });
+        }
+
+        const worktreeLayer = makeLayer({
+          callerId: parentThreadId,
+          workspaceRoot: worktreeRoot,
+          runs,
+          configLayer,
+          listRegistrations,
+        });
+        const firstWorktreeRead = yield* call("ec_lesson_read", {}).pipe(
+          Effect.provide(worktreeLayer),
+        );
+        expect(firstWorktreeRead?.deduplicated).toBeUndefined();
+        expect(firstWorktreeRead?.lessons).toEqual([
+          expect.objectContaining({
+            id: "bbbbbbbb",
+            text: "worktree only websocket advice.",
+          }),
+        ]);
+        const secondWorktreeRead = yield* call("ec_lesson_read", {}).pipe(
+          Effect.provide(worktreeLayer),
+        );
+        expect(secondWorktreeRead).toMatchObject({
+          lessons: [],
+          deduplicated: true,
+        });
+
+        const registeredSelection = yield* loader
+          .loadWithSelection({
+            root: registeredRoot,
+            task: "websocket",
+            projectId,
+          })
+          .pipe(Effect.provide(simLayer));
+        expect(registeredSelection.preinjectedLessons).toBeDefined();
+        if (registeredSelection.preinjectedLessons !== undefined) {
+          state.seedPreinjectedLessonRead({
+            threadId: parentThreadId,
+            sessionKey: `provider-thread:${providerThreadId}`,
+            canonicalRoot: registeredSelection.preinjectedLessons.canonicalRoot,
+            signature: registeredSelection.preinjectedLessons.signature,
+            role: registeredSelection.preinjectedLessons.role,
+            truncated: registeredSelection.preinjectedLessons.truncated,
+            lessonCount: registeredSelection.preinjectedLessons.lessonCount,
+          });
+        }
+        const registeredLayer = makeLayer({
+          callerId: parentThreadId,
+          workspaceRoot: registeredRoot,
+          runs,
+          configLayer,
+          listRegistrations,
+        });
+        const firstRegisteredRead = yield* call("ec_lesson_read", {}).pipe(
+          Effect.provide(registeredLayer),
+        );
+        expect(firstRegisteredRead).toMatchObject({
+          lessons: [],
+          deduplicated: true,
+        });
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeServices.layer, WorkspaceRunState.layerTest()))),
 );
 
 it.effect("deduplicates unchanged lesson reads across equivalent roots and concurrent calls", () =>

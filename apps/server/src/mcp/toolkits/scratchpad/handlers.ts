@@ -937,12 +937,32 @@ function capChecklistForInline<
     nextDetailOffset?: number;
     note: string;
   };
-  const overCap = () => jsonUtf8Bytes(partial) > capBytes;
+  const baseBytes = jsonUtf8Bytes({ ...partial, items: [] });
+  const itemBytes = items.map((item) => jsonUtf8Bytes(item));
+  let itemsContentBytes = 0;
+  for (const bytes of itemBytes) itemsContentBytes += bytes;
+  const totalBytes = () =>
+    baseBytes + itemsContentBytes + (items.length > 1 ? items.length - 1 : 0);
+  const overCap = () => totalBytes() > capBytes;
+  const removeItemAt = (index: number) => {
+    itemsContentBytes -= itemBytes[index]!;
+    items.splice(index, 1);
+    itemBytes.splice(index, 1);
+  };
+  const replaceItemAt = (
+    index: number,
+    next: OrchestrationV2ThreadScratchpadItem,
+    nextBytes = jsonUtf8Bytes(next),
+  ) => {
+    itemsContentBytes += nextBytes - itemBytes[index]!;
+    items[index] = next;
+    itemBytes[index] = nextBytes;
+  };
   const discardGroup = (predicate: (item: OrchestrationV2ThreadScratchpadItem) => boolean) => {
     for (let i = items.length - 1; i >= 0; i--) {
       if (!overCap()) break;
       if (!predicate(items[i]!)) continue;
-      items.splice(i, 1);
+      removeItemAt(i);
     }
   };
   const transformGroup = (
@@ -952,7 +972,7 @@ function capChecklistForInline<
     for (let i = items.length - 1; i >= 0; i--) {
       if (!overCap()) break;
       if (!predicate(items[i]!)) continue;
-      items[i] = transform(items[i]!);
+      replaceItemAt(i, transform(items[i]!));
     }
   };
   const trimPrimaryArrays = () => {
@@ -961,20 +981,47 @@ function capChecklistForInline<
       if (!overCap()) break;
       const candidate = items[i]!;
       if (!primaryIds.has(candidate.id)) continue;
-      const working = { ...candidate };
+      const working: {
+        -readonly [K in keyof OrchestrationV2ThreadScratchpadItem]: OrchestrationV2ThreadScratchpadItem[K];
+      } = { ...candidate };
       for (const field of arrayFields) {
         const current = working[field];
         if (!overCap() || current === undefined || current.length === 0) continue;
-        const copy = [...current];
-        while (copy.length > 0 && overCap()) {
-          copy.pop();
-          if (copy.length === 0) {
-            delete working[field];
-          } else {
-            (working as Record<string, unknown>)[field] = copy;
-          }
-          items[i] = { ...working };
+        const withoutField: typeof working = { ...working };
+        delete withoutField[field];
+        const withoutFieldBytes = jsonUtf8Bytes(withoutField);
+        const envelopeWithoutItem = totalBytes() - itemBytes[i]!;
+        if (envelopeWithoutItem + withoutFieldBytes > capBytes) {
+          delete working[field];
+          replaceItemAt(i, withoutField, withoutFieldBytes);
+          continue;
         }
+        const allowedItemBytes = capBytes - envelopeWithoutItem;
+        let lo = 0;
+        let hi = current.length - 1;
+        let bestItem: OrchestrationV2ThreadScratchpadItem = withoutField;
+        let bestBytes = withoutFieldBytes;
+        while (lo < hi) {
+          const mid = Math.ceil((lo + hi) / 2);
+          const nextCandidate = {
+            ...working,
+            [field]: current.slice(0, mid),
+          } as OrchestrationV2ThreadScratchpadItem;
+          const nextBytes = jsonUtf8Bytes(nextCandidate);
+          if (nextBytes <= allowedItemBytes) {
+            lo = mid;
+            bestItem = nextCandidate;
+            bestBytes = nextBytes;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        if (lo === 0) {
+          delete working[field];
+        } else {
+          (working as Record<string, unknown>)[field] = current.slice(0, lo);
+        }
+        replaceItemAt(i, bestItem, bestBytes);
       }
     }
   };
@@ -984,7 +1031,15 @@ function capChecklistForInline<
       if (!overCap()) break;
       const candidate = items[i]!;
       if (!primaryIds.has(candidate.id)) continue;
-      const working: { -readonly [K in keyof OrchestrationV2ThreadScratchpadItem]: OrchestrationV2ThreadScratchpadItem[K] } = {
+      const slim = slimChecklistItem(candidate);
+      const slimBytes = jsonUtf8Bytes(slim);
+      if (totalBytes() - itemBytes[i]! + slimBytes > capBytes) {
+        replaceItemAt(i, slim, slimBytes);
+        continue;
+      }
+      const working: {
+        -readonly [K in keyof OrchestrationV2ThreadScratchpadItem]: OrchestrationV2ThreadScratchpadItem[K];
+      } = {
         ...candidate,
       };
       for (let f = SINGLE_DETAIL_FIELDS.length - 1; f >= 0; f--) {
@@ -992,7 +1047,7 @@ function capChecklistForInline<
         const field = SINGLE_DETAIL_FIELDS[f]!;
         if (working[field] === undefined) continue;
         delete working[field];
-        items[i] = { ...working };
+        replaceItemAt(i, { ...working });
       }
     }
   };
@@ -1160,9 +1215,26 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
         return buildPageWithBase(baseItem, slice, combinedNote, advanceCount);
       };
       let response = buildPage(kept);
-      while (kept.length > 1 && jsonUtf8Bytes(response) > capBytes) {
-        kept.pop();
-        response = buildPage(kept);
+      if (kept.length > 1 && jsonUtf8Bytes(response) > capBytes) {
+        let lo = 1;
+        let hi = kept.length - 1;
+        let bestCount = 1;
+        let bestResponse = buildPage(kept.slice(0, 1));
+        if (jsonUtf8Bytes(bestResponse) <= capBytes) {
+          while (lo < hi) {
+            const mid = Math.ceil((lo + hi) / 2);
+            const candidate = buildPage(kept.slice(0, mid));
+            if (jsonUtf8Bytes(candidate) <= capBytes) {
+              lo = mid;
+              bestCount = mid;
+              bestResponse = candidate;
+            } else {
+              hi = mid - 1;
+            }
+          }
+        }
+        kept.length = bestCount;
+        response = bestResponse;
       }
       if (kept.length === 1 && jsonUtf8Bytes(response) > capBytes) {
         const { note: _omittedNote, ...withoutNote } = response;
