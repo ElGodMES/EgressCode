@@ -2798,155 +2798,166 @@ const candidateSettlementOutcome = Effect.fn("TeamScratchpadStore.candidateSettl
   },
 );
 
-export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChecklist")(function* (
-  scope: TeamScratchpadScope,
-  rawInput: TeamChecklistMutationInput,
-  shouldUpdate?: (item: TeamScratchpadChecklistItem) => boolean,
-  candidateSettlement?: CandidateSettlement,
-) {
-  const normalizedInput: TeamChecklistMutationInput = {
-    ...rawInput,
-    ...(rawInput.root !== undefined ? { root: canonicalizeOptionalTeamRoot(rawInput.root) } : {}),
-    ...(rawInput.items !== undefined
-      ? {
-          items: rawInput.items.map((item) =>
-            item.root !== undefined
-              ? { ...item, root: canonicalizeOptionalTeamRoot(item.root) }
+const runTeamChecklistMutation = Effect.fn("TeamScratchpadStore.runTeamChecklistMutation")(
+  function* (
+    scope: TeamScratchpadScope,
+    rawInput: TeamChecklistMutationInput,
+    shouldUpdate?: (item: TeamScratchpadChecklistItem) => boolean,
+    candidateSettlement?: CandidateSettlement,
+  ) {
+    const normalizedInput: TeamChecklistMutationInput = {
+      ...rawInput,
+      ...(rawInput.root !== undefined ? { root: canonicalizeOptionalTeamRoot(rawInput.root) } : {}),
+      ...(rawInput.items !== undefined
+        ? {
+            items: rawInput.items.map((item) =>
+              item.root !== undefined
+                ? { ...item, root: canonicalizeOptionalTeamRoot(item.root) }
+                : item,
+            ),
+          }
+        : {}),
+    };
+    return yield* withTeamFileMutation(scope.dir, scope.checklistPath, (current) =>
+      Effect.gen(function* () {
+        const parsed = parseScratchpad(current.raw);
+        const sidecar = yield* readChecklistSidecar(scope, { strict: true });
+        const existing: ReturnType<typeof parseScratchpad> = {
+          ...parsed,
+          checklist: parsed.checklist.map((item) =>
+            sidecar.meta.get(item.id)?.circuitBreakerTripped === true
+              ? clearTrippedChecklistClaim(item)
               : item,
           ),
-        }
-      : {}),
-  };
-  return yield* withTeamFileMutation(scope.dir, scope.checklistPath, (current) =>
-    Effect.gen(function* () {
-      const parsed = parseScratchpad(current.raw);
-      const sidecar = yield* readChecklistSidecar(scope, { strict: true });
-      const existing: ReturnType<typeof parseScratchpad> = {
-        ...parsed,
-        checklist: parsed.checklist.map((item) =>
-          sidecar.meta.get(item.id)?.circuitBreakerTripped === true
-            ? clearTrippedChecklistClaim(item)
-            : item,
-        ),
-      };
-      const previousMerged = mergeChecklistWithSidecar(existing.checklist, sidecar.meta);
-      const currentRevision = checklistRevision(current.raw, sidecar.raw);
-      let input = normalizedInput;
+        };
+        const previousMerged = mergeChecklistWithSidecar(existing.checklist, sidecar.meta);
+        const currentRevision = checklistRevision(current.raw, sidecar.raw);
+        let input = normalizedInput;
 
-      if (shouldUpdate !== undefined) {
-        const item = previousMerged.find((candidate) => candidate.id === input.id);
-        if (item === undefined || !shouldUpdate(item)) {
-          return {
-            result: buildChecklistResult(
-              scope.checklistPath,
-              current.raw,
-              previousMerged,
-              sidecar.raw,
-            ),
-          };
-        }
-      }
-      const revisionError = checkChecklistRevision({
-        action: input.action,
-        requireWhenPopulated: input.action === "set" || input.action === "clear",
-        expectedRevision: input.expectedRevision,
-        current,
-        currentRevision,
-        currentItems: previousMerged,
-      });
-      if (revisionError !== null) {
-        return yield* revisionError;
-      }
-      const ownId =
-        input.action === "add" || input.action === "add_item" ? undefined : input.id?.trim();
-      if (
-        hasForgedCandidateEvidence(
-          ownId === undefined ? undefined : sidecar.meta.get(ownId),
-          input.verificationEvidence,
-        ) ||
-        (input.items ?? []).some((item) =>
-          hasForgedCandidateEvidence(
-            item.id === undefined ? undefined : sidecar.meta.get(item.id.trim()),
-            item.verificationEvidence,
-          ),
-        )
-      ) {
-        return yield* new OrchestratorMcpFailure({
-          code: "invalid_request",
-          message: FORGED_CANDIDATE_EVIDENCE_MESSAGE,
-        });
-      }
-
-      let nextChecklist: ReadonlyArray<ChecklistItem> = existing.checklist;
-      const nextSidecar = new Map<string, ChecklistItemSidecarMeta>(sidecar.meta);
-      const explicitEvidenceItemIds = new Set<string>();
-      let acceptedCandidateReview: typeof CandidateReviewOutcome.Type | undefined;
-      if (candidateSettlement !== undefined && input.id !== undefined) {
-        const id = input.id;
-        const item = previousMerged.find((entry) => entry.id === id);
-        const meta = nextSidecar.get(id);
-        const index = meta?.candidateIndex;
-        if (meta === undefined || index?.selectedReceiptId == null) {
-          return {
-            result: buildChecklistResult(
-              scope.checklistPath,
-              current.raw,
-              previousMerged,
-              sidecar.raw,
-            ),
-          };
-        }
-        const priorOutcome = index.reviewOutcomes.find(
-          ({ settlementKey }) => settlementKey === candidateSettlement.settlementKey,
-        );
-        // A recorded pass may still need to publish the checklist update. Negative outcomes are final.
-        const outcome =
-          priorOutcome !== undefined && priorOutcome.outcome !== "pass"
-            ? undefined
-            : yield* candidateSettlementOutcome(scope, item, meta, candidateSettlement);
-        if (
-          outcome !== undefined &&
-          priorOutcome === undefined &&
-          (item !== undefined || outcome.targetReceiptId !== undefined)
-        ) {
-          nextSidecar.set(id, {
-            ...meta,
-            candidateIndex: { ...index, reviewOutcomes: [...index.reviewOutcomes, outcome] },
-          });
-        } else if (
-          outcome !== undefined &&
-          outcome.outcome !== "pass" &&
-          priorOutcome?.outcome === "pass" &&
-          item?.status !== "completed"
-        ) {
-          // The interrupted pass never reached checklist.md; withdraw it instead of keeping stale approval.
-          const stale = (entry: VerificationEvidence) =>
-            entry.kind === "independent_review" &&
-            priorOutcome.replayReceiptId !== undefined &&
-            entry.candidateReceiptId === priorOutcome.replayReceiptId;
-          const verificationEvidence = meta.verificationEvidence?.filter((entry) => !stale(entry));
-          nextSidecar.set(id, {
-            ...meta,
-            verificationEvidence,
-            candidateIndex: {
-              ...index,
-              priorEvidence: index.priorEvidence.filter((entry) => !stale(entry)),
-              reviewOutcomes: index.reviewOutcomes.map((entry) =>
-                entry === priorOutcome ? outcome : entry,
-              ),
-            },
-          });
-        }
-        if (outcome?.outcome !== "pass") {
-          expireChangedCapRequests(current.raw, nextSidecar);
-          const raw = encodeChecklistMetaJson(nextSidecar);
-          if (raw !== sidecar.raw) {
-            yield* publishTeamFile(scope.dir, sidecar.metaPath, raw);
+        if (shouldUpdate !== undefined) {
+          const item = previousMerged.find((candidate) => candidate.id === input.id);
+          if (item === undefined || !shouldUpdate(item)) {
+            return {
+              result: {
+                checklist: buildChecklistResult(
+                  scope.checklistPath,
+                  current.raw,
+                  previousMerged,
+                  sidecar.raw,
+                ),
+                mutatedItemIds: [] as ReadonlyArray<string>,
+              },
+            };
           }
-          return {
-            result: buildChecklistResult(scope.checklistPath, current.raw, previousMerged, raw),
-          };
         }
+        const revisionError = checkChecklistRevision({
+          action: input.action,
+          requireWhenPopulated: input.action === "set" || input.action === "clear",
+          expectedRevision: input.expectedRevision,
+          current,
+          currentRevision,
+          currentItems: previousMerged,
+        });
+        if (revisionError !== null) {
+          return yield* revisionError;
+        }
+        const ownId =
+          input.action === "add" || input.action === "add_item" ? undefined : input.id?.trim();
+        if (
+          hasForgedCandidateEvidence(
+            ownId === undefined ? undefined : sidecar.meta.get(ownId),
+            input.verificationEvidence,
+          ) ||
+          (input.items ?? []).some((item) =>
+            hasForgedCandidateEvidence(
+              item.id === undefined ? undefined : sidecar.meta.get(item.id.trim()),
+              item.verificationEvidence,
+            ),
+          )
+        ) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: FORGED_CANDIDATE_EVIDENCE_MESSAGE,
+          });
+        }
+
+        let nextChecklist: ReadonlyArray<ChecklistItem> = existing.checklist;
+        const mutatedItemIds: string[] = [];
+        const nextSidecar = new Map<string, ChecklistItemSidecarMeta>(sidecar.meta);
+        const explicitEvidenceItemIds = new Set<string>();
+        let acceptedCandidateReview: typeof CandidateReviewOutcome.Type | undefined;
+        if (candidateSettlement !== undefined && input.id !== undefined) {
+          const id = input.id;
+          const item = previousMerged.find((entry) => entry.id === id);
+          const meta = nextSidecar.get(id);
+          const index = meta?.candidateIndex;
+          if (meta === undefined || index?.selectedReceiptId == null) {
+            return {
+              result: {
+                checklist: buildChecklistResult(
+                  scope.checklistPath,
+                  current.raw,
+                  previousMerged,
+                  sidecar.raw,
+                ),
+                mutatedItemIds: [] as ReadonlyArray<string>,
+              },
+            };
+          }
+          const priorOutcome = index.reviewOutcomes.find(
+            ({ settlementKey }) => settlementKey === candidateSettlement.settlementKey,
+          );
+          // A recorded pass may still need to publish the checklist update. Negative outcomes are final.
+          const outcome =
+            priorOutcome !== undefined && priorOutcome.outcome !== "pass"
+              ? undefined
+              : yield* candidateSettlementOutcome(scope, item, meta, candidateSettlement);
+          if (
+            outcome !== undefined &&
+            priorOutcome === undefined &&
+            (item !== undefined || outcome.targetReceiptId !== undefined)
+          ) {
+            nextSidecar.set(id, {
+              ...meta,
+              candidateIndex: { ...index, reviewOutcomes: [...index.reviewOutcomes, outcome] },
+            });
+          } else if (
+            outcome !== undefined &&
+            outcome.outcome !== "pass" &&
+            priorOutcome?.outcome === "pass" &&
+            item?.status !== "completed"
+          ) {
+            // The interrupted pass never reached checklist.md; withdraw it instead of keeping stale approval.
+            const stale = (entry: VerificationEvidence) =>
+              entry.kind === "independent_review" &&
+              priorOutcome.replayReceiptId !== undefined &&
+              entry.candidateReceiptId === priorOutcome.replayReceiptId;
+            const verificationEvidence = meta.verificationEvidence?.filter((entry) => !stale(entry));
+            nextSidecar.set(id, {
+              ...meta,
+              verificationEvidence,
+              candidateIndex: {
+                ...index,
+                priorEvidence: index.priorEvidence.filter((entry) => !stale(entry)),
+                reviewOutcomes: index.reviewOutcomes.map((entry) =>
+                  entry === priorOutcome ? outcome : entry,
+                ),
+              },
+            });
+          }
+          if (outcome?.outcome !== "pass") {
+            expireChangedCapRequests(current.raw, nextSidecar);
+            const raw = encodeChecklistMetaJson(nextSidecar);
+            if (raw !== sidecar.raw) {
+              yield* publishTeamFile(scope.dir, sidecar.metaPath, raw);
+            }
+            return {
+              result: {
+                checklist: buildChecklistResult(scope.checklistPath, current.raw, previousMerged, raw),
+                mutatedItemIds: [] as ReadonlyArray<string>,
+              },
+            };
+          }
         acceptedCandidateReview = outcome;
         const reviewEvidence: VerificationEvidence | undefined =
           priorOutcome === undefined
@@ -3022,6 +3033,7 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
         nextChecklist = added.items;
         const created = added.items[added.items.length - 1];
         if (created !== undefined) {
+          mutatedItemIds.push(created.id);
           const metaError = applyPatchToSidecar(created.id, input);
           if (metaError !== null) return yield* failFromMetaError(metaError);
         }
@@ -3039,7 +3051,8 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
         });
         if (!patched.ok) return yield* new ScratchpadValidationError({ message: patched.error });
         nextChecklist = patched.items;
-        const metaError = applyPatchToSidecar(input.id.trim(), input);
+        mutatedItemIds.push(patched.item.id);
+        const metaError = applyPatchToSidecar(patched.item.id, input);
         if (metaError !== null) return yield* failFromMetaError(metaError);
       } else if (input.action === "reassign_item") {
         if (input.id === undefined || input.id.trim().length === 0) {
@@ -3068,6 +3081,7 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
         });
         if (!patched.ok) return yield* new ScratchpadValidationError({ message: patched.error });
         nextChecklist = patched.items;
+        mutatedItemIds.push(targetId);
         const prevMeta = nextSidecar.get(targetId);
         const nowIso = DateTime.formatIso(yield* DateTime.now);
         const nextOwner =
@@ -3145,6 +3159,7 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
         const built = buildItemsWithStableIds(input.items ?? [], allocateId, input.reason);
         if (!built.ok) return yield* failFromMetaError(built);
         nextChecklist = built.items;
+        for (const { id } of built.items) mutatedItemIds.push(id);
         nextSidecar.clear();
         for (const [id, meta] of built.sidecar) {
           nextSidecar.set(id, meta);
@@ -3218,6 +3233,7 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
           working = added.items;
           const created = working[working.length - 1];
           if (created !== undefined) {
+            mutatedItemIds.push(created.id);
             const metaError = applyPatchToSidecar(created.id, {
               ...itemInput,
               reason: input.reason,
@@ -3239,15 +3255,12 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
         }
         nextChecklist = updated.items;
         const matchedItem =
-          input.id !== undefined && input.id.trim().length > 0
+          updated.items.find((candidate, index) => candidate !== existing.checklist[index]) ??
+          (input.id !== undefined && input.id.trim().length > 0
             ? updated.items.find((candidate) => candidate.id === input.id!.trim())
-            : updated.items.find(
-                (candidate, index) =>
-                  candidate !== existing.checklist[index] ||
-                  (input.text !== undefined &&
-                    candidate.text.toLowerCase() === input.text.trim().toLowerCase()),
-              );
+            : undefined);
         if (matchedItem !== undefined) {
+          mutatedItemIds.push(matchedItem.id);
           const metaError = applyPatchToSidecar(matchedItem.id, input);
           if (metaError !== null) {
             return yield* failFromMetaError(metaError);
@@ -3450,10 +3463,30 @@ export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChec
 
       return {
         nextContent: !current.exists || content !== current.raw ? content : undefined,
-        result: buildChecklistResult(scope.checklistPath, content, mergedNext, nextMetaRaw),
+        result: {
+          checklist: buildChecklistResult(scope.checklistPath, content, mergedNext, nextMetaRaw),
+          mutatedItemIds: mutatedItemIds as ReadonlyArray<string>,
+        },
       };
     }),
   );
+  },
+);
+
+export const mutateTeamChecklistWithTargets = Effect.fn(
+  "TeamScratchpadStore.mutateTeamChecklistWithTargets",
+)(function* (scope: TeamScratchpadScope, rawInput: TeamChecklistMutationInput) {
+  return yield* runTeamChecklistMutation(scope, rawInput);
+});
+
+export const mutateTeamChecklist = Effect.fn("TeamScratchpadStore.mutateTeamChecklist")(function* (
+  scope: TeamScratchpadScope,
+  rawInput: TeamChecklistMutationInput,
+  shouldUpdate?: (item: TeamScratchpadChecklistItem) => boolean,
+  candidateSettlement?: CandidateSettlement,
+) {
+  return (yield* runTeamChecklistMutation(scope, rawInput, shouldUpdate, candidateSettlement))
+    .checklist;
 });
 
 const emptyCandidateIndex = (): CandidateIndex => ({

@@ -25,7 +25,7 @@ import {
 } from "../../../simMemory/simRunOutcomeHelpers.ts";
 import {
   findTeamDelegatedTaskContextByChildThread,
-  mutateTeamChecklist,
+  mutateTeamChecklistWithTargets,
   mutateTeamScratchpad,
   normalizeChecklistExpectedRevision,
   readTeamChecklist,
@@ -556,9 +556,9 @@ const canonicalizeChecklistRootInput = Effect.fn(
 
 const applyChecklistMutation = Effect.fn("ScratchpadHandlers.applyChecklistMutation")(function* (
   scope: TeamScratchpadScope,
-  input: Parameters<typeof mutateTeamChecklist>[1],
+  input: Parameters<typeof mutateTeamChecklistWithTargets>[1],
 ) {
-  const result = yield* mutateTeamChecklist(scope, input).pipe(
+  const result = yield* mutateTeamChecklistWithTargets(scope, input).pipe(
     Effect.catchTags({
       ScratchpadValidationError: (error) =>
         Effect.fail(
@@ -566,7 +566,11 @@ const applyChecklistMutation = Effect.fn("ScratchpadHandlers.applyChecklistMutat
         ),
     }),
   );
-  return { revision: result.revision, items: result.items };
+  return {
+    revision: result.checklist.revision,
+    items: result.checklist.items,
+    mutatedItemIds: result.mutatedItemIds,
+  };
 });
 
 type ChecklistInput = Tool.Parameters<typeof ScratchpadToolkit.tools.ec_checklist>;
@@ -1009,7 +1013,9 @@ function capChecklistForInline<
     const keptDetailCount =
       items.length === 1 && items[0]!.id === originalSingleItem.id
         ? flattenChecklistItemDetails(items[0]!).length
-        : originalDetailTotal;
+        : items.length === 0
+          ? 0
+          : originalDetailTotal;
     if (keptDetailCount < originalDetailTotal) {
       partial.detailTotal = originalDetailTotal;
       partial.nextDetailOffset = keptDetailCount;
@@ -1073,15 +1079,15 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
           ? fullEntries.length
           : Math.min(start + input.limit, fullEntries.length);
       const kept = fullEntries.slice(start, end);
-      const baseItem = slimChecklistItem(singleTarget);
-      const buildPage = (
+      const buildPageWithBase = (
+        itemBase: ReturnType<typeof slimChecklistItem>,
         slice: ReadonlyArray<ChecklistDetailSliceEntry>,
         extraNote?: string,
         advanceCount = slice.length,
       ) => {
         const nextOffset = start + advanceCount;
         const pageItem: OrchestrationV2ThreadScratchpadItem = {
-          ...baseItem,
+          ...itemBase,
           ...assignChecklistDetailSlice(slice),
         };
         const hasMore = nextOffset < fullEntries.length;
@@ -1097,6 +1103,61 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
           ...(hasMore ? { nextDetailOffset: nextOffset } : {}),
           note: extraNote === undefined ? rangeNote : `${extraNote} ${rangeNote}`,
         };
+      };
+      const rawBase = slimChecklistItem(singleTarget);
+      let baseItem = rawBase;
+      const baseOnlyNote = `Item summary fields truncated to fit ${capBytes}-byte cap.`;
+      const baseCheckAdvance = kept.length > 0 ? 1 : 0;
+      const baseFitsSinglePage =
+        jsonUtf8Bytes(buildPageWithBase(rawBase, [], undefined, baseCheckAdvance)) <= capBytes &&
+        (kept.length === 0 ||
+          jsonUtf8Bytes(rawBase) <= Math.min(capBytes, 4_096) ||
+          jsonUtf8Bytes(buildPageWithBase(rawBase, [kept[0]!], undefined, 1)) <= capBytes);
+      let baseTruncated = false;
+      if (!baseFitsSinglePage) {
+        baseTruncated = true;
+        const suffix = "...[truncated]";
+        const workingBase: {
+          id: string;
+          text: string;
+          status: OrchestrationV2ThreadScratchpadItem["status"];
+          owner?: string;
+        } = { ...rawBase };
+        if (workingBase.owner !== undefined && jsonUtf8Bytes(workingBase.owner) > 256) {
+          const shrunkOwner = fitStringFieldByJsonBytes(
+            workingBase.owner,
+            suffix,
+            (owner) => jsonUtf8Bytes(owner) <= 256,
+          );
+          if (shrunkOwner !== undefined) workingBase.owner = shrunkOwner;
+          else delete workingBase.owner;
+        }
+        const baseDetailBudget =
+          fullEntries.length > 0
+            ? Math.min(capBytes, Math.max(256, Math.floor(capBytes / 4)), 2_048)
+            : capBytes;
+        const shrunkText = fitStringFieldByJsonBytes(workingBase.text, suffix, (text) => {
+          const candidate = { ...workingBase, text };
+          return (
+            jsonUtf8Bytes(candidate) <= baseDetailBudget &&
+            jsonUtf8Bytes(buildPageWithBase(candidate, [], baseOnlyNote, baseCheckAdvance)) <=
+              capBytes
+          );
+        });
+        workingBase.text = shrunkText ?? "";
+        baseItem = workingBase;
+      }
+      const buildPage = (
+        slice: ReadonlyArray<ChecklistDetailSliceEntry>,
+        extraNote?: string,
+        advanceCount = slice.length,
+      ) => {
+        const combinedNote = baseTruncated
+          ? extraNote === undefined
+            ? baseOnlyNote
+            : `${baseOnlyNote} ${extraNote}`
+          : extraNote;
+        return buildPageWithBase(baseItem, slice, combinedNote, advanceCount);
       };
       let response = buildPage(kept);
       while (kept.length > 1 && jsonUtf8Bytes(response) > capBytes) {
@@ -1126,6 +1187,27 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
           `Detail page exceeded the ${capBytes}-byte cap; omitting payload.`,
           kept.length > 0 ? 1 : 0,
         );
+      }
+      if (jsonUtf8Bytes(response) > capBytes) {
+        const { note: _omittedNote, ...withoutNote } = response;
+        if (jsonUtf8Bytes(withoutNote) <= capBytes) {
+          return withoutNote;
+        }
+        const {
+          totalItems: _omittedTotal,
+          detailTotal: _omittedDetailTotal,
+          ...minimal
+        } = withoutNote;
+        if (jsonUtf8Bytes(minimal) <= capBytes) {
+          return minimal;
+        }
+        const bareItem: OrchestrationV2ThreadScratchpadItem = {
+          id: singleTarget.id,
+          text: "",
+          status: singleTarget.status,
+        };
+        const bareMinimal = { ...minimal, items: [bareItem] };
+        return jsonUtf8Bytes(bareMinimal) <= capBytes ? bareMinimal : { ...minimal, items: [] };
       }
       return response;
     }
@@ -1234,28 +1316,18 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
       });
     }
   }
-  const primaryIds = new Set(
-    input.action === "set"
-      ? updated.items.map((item) => item.id)
-      : input.action === "add" || input.action === "add_item"
-        ? updated.items
-            .slice(-(input.action === "add" ? input.items?.length || 1 : 1))
-            .map((item) => item.id)
-        : updated.items
-            .filter(
-              (item) =>
-                item.id === input.id?.trim() ||
-                (input.action === "update" &&
-                  !input.id?.trim() &&
-                  item.text.toLowerCase() === input.text?.trim().toLowerCase()),
-            )
-            .map((item) => item.id),
-  );
+  const primaryIds = new Set(updated.mutatedItemIds);
   const activeIds = new Set(primaryIds);
   for (const item of updated.items) {
     if (item.status === "in_progress") activeIds.add(item.id);
   }
-  return capChecklistForInline(updated, capBytes, activeIds, updated.items, primaryIds);
+  return capChecklistForInline(
+    { revision: updated.revision, items: updated.items },
+    capBytes,
+    activeIds,
+    updated.items,
+    primaryIds,
+  );
 });
 
 const handlers = {

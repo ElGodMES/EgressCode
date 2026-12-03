@@ -1733,6 +1733,156 @@ it.effect(
     ).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect(
+  "ec_checklist preserves updated item metadata when action=update resolves a unique substring selector",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-checklist-substring-update-" }),
+          ),
+        );
+        const threadId = ThreadId.make("thread-checklist-substring-update");
+        const makeLayer = makeCallerLayer({ [threadId]: liveThreadShell(threadId) }, configLayer);
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const scope = yield* teamScratchpadScope(threadId);
+          yield* mutateTeamChecklist(scope, {
+            action: "set",
+            items: [
+              {
+                id: "item-startup",
+                text: "Verify startup lessons",
+                status: "in_progress",
+                files: ["src/startup.ts"],
+                verifyCmd: "vp test run startup",
+              },
+              {
+                id: "item-other",
+                text: "Other pending step",
+                status: "pending",
+                files: ["src/other.ts"],
+              },
+            ],
+          });
+
+          const byTextSubstring = (yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "update",
+              text: "startup",
+              status: "pending",
+            }),
+          ))!;
+          expect(byTextSubstring.items.find((item) => item.id === "item-startup")).toEqual({
+            id: "item-startup",
+            text: "Verify startup lessons",
+            status: "pending",
+            files: ["src/startup.ts"],
+            verifyCmd: "vp test run startup",
+          });
+          expect(byTextSubstring.items.find((item) => item.id === "item-other")).toEqual({
+            id: "item-other",
+            text: "Other pending step",
+            status: "pending",
+          });
+
+          const byIdSubstringRename = (yield* lastResult(
+            toolkit.handle("ec_checklist", {
+              action: "update",
+              id: "startup",
+              text: "Verify startup lessons renamed",
+              status: "pending",
+            }),
+          ))!;
+          expect(byIdSubstringRename.items.find((item) => item.id === "item-startup")).toEqual({
+            id: "item-startup",
+            text: "Verify startup lessons renamed",
+            status: "pending",
+            files: ["src/startup.ts"],
+            verifyCmd: "vp test run startup",
+          });
+        }).pipe(Effect.provide(makeLayer(threadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_checklist bounds oversized persisted Markdown item labels within 16,384 bytes on targeted reads and detail paging",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-checklist-oversized-md-" }),
+          ),
+        );
+        const threadId = ThreadId.make("thread-checklist-oversized-md");
+        const makeLayer = makeCallerLayer({ [threadId]: liveThreadShell(threadId) }, configLayer);
+        yield* Effect.gen(function* () {
+          const toolkit = yield* ScratchpadToolkit;
+          const scope = yield* teamScratchpadScope(threadId);
+          yield* fs.makeDirectory(scope.dir, { recursive: true });
+          const persistedMarkdown = serializeScratchpad({
+            checklist: [
+              {
+                id: "oversized-plain",
+                text: "x".repeat(17_500),
+                status: "pending",
+              },
+              {
+                id: "oversized-files",
+                text: "y".repeat(17_500),
+                status: "pending",
+                files: ["src/a.ts", "src/b.ts"],
+              },
+            ],
+            notes: "",
+          });
+          yield* fs.writeFileString(scope.checklistPath, persistedMarkdown);
+
+          const plainBare = (yield* lastResult(
+            toolkit.handle("ec_checklist", { action: "read", id: "oversized-plain" }),
+          ))!;
+          expect(Buffer.byteLength(JSON.stringify(plainBare), "utf8")).toBeLessThanOrEqual(16_384);
+          expect(plainBare.revision).toMatch(/:partial$/);
+          expect(plainBare.truncated).toBe(true);
+
+          const plainPaged = (yield* lastResult(
+            toolkit.handle("ec_checklist", { action: "read", id: "oversized-plain", offset: 0 }),
+          ))!;
+          expect(Buffer.byteLength(JSON.stringify(plainPaged), "utf8")).toBeLessThanOrEqual(
+            16_384,
+          );
+          expect(plainPaged.revision).toMatch(/:partial$/);
+          expect(plainPaged.truncated).toBe(true);
+          expect(plainPaged.items).toHaveLength(1);
+          expect(plainPaged.items[0]?.id).toBe("oversized-plain");
+          expect(plainPaged.items[0]?.text.endsWith("...[truncated]")).toBe(true);
+
+          const filesBare = (yield* lastResult(
+            toolkit.handle("ec_checklist", { action: "read", id: "oversized-files" }),
+          ))!;
+          expect(Buffer.byteLength(JSON.stringify(filesBare), "utf8")).toBeLessThanOrEqual(16_384);
+          expect(filesBare.nextDetailOffset).toBe(0);
+
+          const filesPaged = (yield* lastResult(
+            toolkit.handle("ec_checklist", { action: "read", id: "oversized-files", offset: 0 }),
+          ))!;
+          expect(Buffer.byteLength(JSON.stringify(filesPaged), "utf8")).toBeLessThanOrEqual(
+            16_384,
+          );
+          expect(filesPaged.nextDetailOffset).toBeUndefined();
+          expect(filesPaged.items).toHaveLength(1);
+          expect(filesPaged.items[0]?.id).toBe("oversized-files");
+          expect(filesPaged.items[0]?.text.endsWith("...[truncated]")).toBe(true);
+          expect(filesPaged.items[0]?.files).toEqual(["src/a.ts", "src/b.ts"]);
+        }).pipe(Effect.provide(makeLayer(threadId, false)));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("ec_checklist persists typed metadata and validates DAG mutations atomically", () =>
   Effect.scoped(
     Effect.gen(function* () {
