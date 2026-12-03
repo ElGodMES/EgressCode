@@ -69,7 +69,7 @@ const ExpectedRevisionParam = Schema.optional(Schema.String.check(Schema.isMaxLe
 
 export const ScratchpadToolkit = Toolkit.make(
   Tool.make("ec_scratchpad", {
-    description: "Read/write team scratchpad.",
+    description: "Team notes.",
     parameters: Schema.Struct({
       action: Schema.Literals(["read", "append", "write", "clear"]),
       note: Schema.optional(
@@ -144,7 +144,7 @@ export const ScratchpadToolkit = Toolkit.make(
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("ec_checklist", {
     description:
-      "Lead extend_cap: item, reason, rounds (default remaining to 12 reviews/8 fixes). Restricted first grant needs exhaustion/progress. awaiting_user: wait.",
+      "Lead extend_cap: item, reason, rounds (default to 12 reviews/8 fixes). First restricted grant: exhaustion/progress. awaiting_user: wait.",
     parameters: Schema.Struct({
       ...ChecklistMetadataParams,
       action: Schema.Literals([

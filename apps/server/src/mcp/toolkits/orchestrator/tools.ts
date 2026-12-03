@@ -101,7 +101,7 @@ const DelegateTaskTool = Tool.make("delegate_task", {
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
 const TaskStatusTool = Tool.make("task_status", {
-  description: "Read compact task status. Set includeFullTranscript for more. Don't poll.",
+  description: "Compact by default. Optional includeFullTranscript. Don't poll.",
   parameters: OrchestratorMcpTaskStatusInput,
   success: OrchestratorMcpDelegateTaskResult,
   failure: OrchestratorMcpFailure,

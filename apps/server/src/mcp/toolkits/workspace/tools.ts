@@ -102,7 +102,7 @@ export const WorkspaceToolkit = Toolkit.make(
   }),
   workspaceTool("ec_ws_search", {
     title: "Search workspace",
-    description: "Search workspace text.",
+    description: "Text search.",
     parameters: {
       query: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500))),
       pattern: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500))),
@@ -128,7 +128,7 @@ export const WorkspaceToolkit = Toolkit.make(
   }).annotate(UnadvertisedAliases, new Set(["pattern", "caseSensitive", "contextLines"])),
   workspaceTool("ec_ws_symbols", {
     title: "Workspace symbols",
-    description: "Rust/TS symbols.",
+    description: "Rust/TS.",
     parameters: {
       name: Schema.optional(Schema.String.check(Schema.isMaxLength(256))),
       root: WorkspaceRoot,
@@ -143,7 +143,7 @@ export const WorkspaceToolkit = Toolkit.make(
   workspaceTool("ec_ws_read", {
     title: "Read slices",
     description:
-      "Read slices/symbol. 1-based start_line, inclusive end_line, max_lines overrides (default 200). Omit `<line>| ` in ec_ws_replace.",
+      "1-based start_line, inclusive end_line. max_lines wins, default 200. Strip `<line>| ` before replacing.",
     parameters: {
       root: WorkspaceRoot,
       path: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000))),
@@ -180,7 +180,7 @@ export const WorkspaceToolkit = Toolkit.make(
   workspaceTool("ec_ws_replace", {
     title: "Replace text",
     mutation: true,
-    description: "Replace text. Empty old creates new files only.",
+    description: "Empty old: create only.",
     parameters: {
       root: WorkspaceRoot,
       path: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000)),
@@ -211,7 +211,7 @@ export const WorkspaceToolkit = Toolkit.make(
   }),
   workspaceTool("ec_diff", {
     title: "Git diff",
-    description: "Git diff.",
+    description: "Diff.",
     parameters: {
       root: WorkspaceRoot,
       paths: Schema.optional(
