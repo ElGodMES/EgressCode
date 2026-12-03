@@ -1905,6 +1905,28 @@ describe("delegatedRootContext", () => {
             const snapshot = yield* monitor.getSnapshot(teamScope.teamThreadId);
             expect(snapshot.contextInjectionBytes).toBe(Buffer.byteLength(result.text!, "utf8"));
             expect(snapshot.contextInjectionBytes).toBeGreaterThan(0);
+
+            const skipMonitor = yield* ExecutionTelemetryMonitor.makeExecutionTelemetryMonitor();
+            const skipScope = yield* teamScratchpadScope(
+              ThreadId.make("thread:direct-skip-telemetry"),
+            );
+            const skippedFallback = yield* loadPreinjectedRootContextWithSelection(loader, {
+              root,
+              teamScope: skipScope,
+              role: "coder",
+              task: "Inspect workspace.",
+              skipTelemetry: true,
+            }).pipe(
+              Effect.provideService(
+                ExecutionTelemetryMonitor.ExecutionTelemetryMonitor,
+                skipMonitor,
+              ),
+            );
+            expect(skippedFallback.text).toBeDefined();
+            expect(skippedFallback.text!).not.toContain("<preinjected_team_state");
+            expect(
+              (yield* skipMonitor.getSnapshot(skipScope.teamThreadId)).contextInjectionBytes,
+            ).toBe(0);
           }).pipe(
             Effect.provide(
               Layer.mergeAll(
@@ -1912,6 +1934,41 @@ describe("delegatedRootContext", () => {
                 configLayer,
                 Layer.succeed(FileSystem.FileSystem, failingFs),
                 Layer.succeed(ExecutionTelemetryMonitor.ExecutionTelemetryMonitor, monitor),
+              ),
+            ),
+          );
+
+          const normalSkipMonitor = yield* ExecutionTelemetryMonitor.makeExecutionTelemetryMonitor();
+          yield* Effect.gen(function* () {
+            const skipScope = yield* teamScratchpadScope(
+              ThreadId.make("thread:direct-skip-telemetry-normal"),
+            );
+            yield* mutateTeamChecklist(skipScope, {
+              action: "add_item",
+              text: "Verify skipTelemetry normal path",
+              status: "in_progress",
+            });
+            const loader = createDelegatedRootContextLoader();
+            const normalResult = yield* loadPreinjectedRootContextWithSelection(loader, {
+              root,
+              teamScope: skipScope,
+              role: "coder",
+              task: "Inspect workspace.",
+              skipTelemetry: true,
+            });
+            expect(normalResult.text).toContain("<preinjected_team_state>");
+            expect(
+              (yield* normalSkipMonitor.getSnapshot(skipScope.teamThreadId)).contextInjectionBytes,
+            ).toBe(0);
+          }).pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                NodeServices.layer,
+                configLayer,
+                Layer.succeed(
+                  ExecutionTelemetryMonitor.ExecutionTelemetryMonitor,
+                  normalSkipMonitor,
+                ),
               ),
             ),
           );

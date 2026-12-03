@@ -20,6 +20,7 @@ import {
   normalizeProjectPathForComparison,
   normalizeProjectPathForDispatch,
 } from "@egresscode/shared/path";
+import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -1141,7 +1142,7 @@ function extractTaskWordStems(task: string): ReadonlySet<string> {
   return stems;
 }
 
-function formatLessonBullet(lesson: ParsedRootLesson): string {
+function formatLessonBullet(lesson: Pick<ParsedRootLesson, "id" | "text">): string {
   const prefix = lesson.id !== undefined ? `- [${lesson.id}] ` : "- ";
   const full = `${prefix}${lesson.text}`;
   if (utf8ByteLength(full) <= SINGLE_LESSON_MAX_BYTES) return full;
@@ -1208,13 +1209,15 @@ export interface PreinjectedLessons {
 
 const MAX_PENDING_PREINJECTED_LESSON_SEEDS = 256;
 const pendingPreinjectedLessonSeeds = new Map<string, PreinjectedLessons>();
+const pendingPreinjectedLessonSeedKey = (threadId: string, runId: string) =>
+  JSON.stringify([threadId, runId]);
 
 export function rememberPendingPreinjectedLessonSeed(
   threadId: string,
   runId: string,
   lessons: PreinjectedLessons,
 ): void {
-  const key = JSON.stringify([threadId, runId]);
+  const key = pendingPreinjectedLessonSeedKey(threadId, runId);
   pendingPreinjectedLessonSeeds.delete(key);
   pendingPreinjectedLessonSeeds.set(key, lessons);
   if (pendingPreinjectedLessonSeeds.size > MAX_PENDING_PREINJECTED_LESSON_SEEDS) {
@@ -1227,7 +1230,7 @@ export function takePendingPreinjectedLessonSeed(
   threadId: string,
   runId: string,
 ): PreinjectedLessons | undefined {
-  const key = JSON.stringify([threadId, runId]);
+  const key = pendingPreinjectedLessonSeedKey(threadId, runId);
   const lessons = pendingPreinjectedLessonSeeds.get(key);
   pendingPreinjectedLessonSeeds.delete(key);
   return lessons;
@@ -1237,7 +1240,7 @@ export function peekPendingPreinjectedLessonSeed(
   threadId: string,
   runId: string,
 ): PreinjectedLessons | undefined {
-  return pendingPreinjectedLessonSeeds.get(JSON.stringify([threadId, runId]));
+  return pendingPreinjectedLessonSeeds.get(pendingPreinjectedLessonSeedKey(threadId, runId));
 }
 
 export function consumePendingPreinjectedLessonSeed(
@@ -1245,11 +1248,136 @@ export function consumePendingPreinjectedLessonSeed(
   runId: string,
   expected: PreinjectedLessons,
 ): void {
-  const key = JSON.stringify([threadId, runId]);
+  const key = pendingPreinjectedLessonSeedKey(threadId, runId);
   if (pendingPreinjectedLessonSeeds.get(key) === expected) {
     pendingPreinjectedLessonSeeds.delete(key);
   }
 }
+
+const PendingPreinjectedLessonSeedRecord = Schema.Struct({
+  threadId: Schema.String,
+  runId: Schema.String,
+  canonicalRoot: Schema.String,
+  signature: Schema.String,
+  role: Schema.optionalKey(
+    Schema.Literals(["orchestrator", "planner", "coder", "reviewer", "designer", "inspector"]),
+  ),
+  lessonCount: Schema.Number,
+  truncated: Schema.Boolean,
+  block: Schema.String,
+});
+const pendingPreinjectedLessonSeedJson = Schema.fromJsonString(PendingPreinjectedLessonSeedRecord);
+const decodePendingPreinjectedLessonSeed = Schema.decodeUnknownEffect(
+  pendingPreinjectedLessonSeedJson,
+);
+const encodePendingPreinjectedLessonSeed = Schema.encodeEffect(pendingPreinjectedLessonSeedJson);
+
+const locatePendingPreinjectedLessonSeed = Effect.fn(
+  "DelegatedRootContext.locatePendingPreinjectedLessonSeed",
+)(function* (threadId: string, runId: string) {
+  const config = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
+  const path = yield* Effect.serviceOption(Path.Path);
+  if (
+    Option.isNone(config) ||
+    typeof config.value.stateDir !== "string" ||
+    config.value.stateDir.length === 0 ||
+    Option.isNone(fileSystem) ||
+    Option.isNone(path)
+  ) {
+    return undefined;
+  }
+  const key = pendingPreinjectedLessonSeedKey(threadId, runId);
+  const directory = path.value.join(config.value.stateDir, "preinjected-lesson-seeds");
+  const hash = yield* Digest.Digest.use((digest) =>
+    digest.digestHex(Digest.sha256, textEncoder.encode(key)),
+  ).pipe(Effect.provide(Digest.layerWebCrypto));
+  return {
+    fs: fileSystem.value,
+    path: path.value,
+    directory,
+    file: path.value.join(directory, `${hash}.json`),
+  };
+});
+
+export const persistPendingPreinjectedLessonSeed = Effect.fn(
+  "DelegatedRootContext.persistPendingPreinjectedLessonSeed",
+)(function* (threadId: string, runId: string, lessons: PreinjectedLessons) {
+  rememberPendingPreinjectedLessonSeed(threadId, runId, lessons);
+  yield* Effect.gen(function* () {
+    const location = yield* locatePendingPreinjectedLessonSeed(threadId, runId);
+    if (location === undefined) return;
+    const { fs, directory, file } = location;
+    yield* fs.makeDirectory(directory, { recursive: true, mode: 0o700 });
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        const temporaryDirectory = yield* fs.makeTempDirectoryScoped({
+          directory,
+          prefix: ".lesson-seed-",
+        });
+        const temporary = location.path.join(temporaryDirectory, "seed.json");
+        const encoded = yield* encodePendingPreinjectedLessonSeed({
+          threadId,
+          runId,
+          canonicalRoot: lessons.canonicalRoot,
+          signature: lessons.signature,
+          ...(lessons.role === undefined ? {} : { role: lessons.role }),
+          lessonCount: lessons.lessonCount,
+          truncated: lessons.truncated,
+          block: lessons.block,
+        });
+        yield* fs.writeFileString(temporary, encoded);
+        yield* fs.rename(temporary, file);
+      }),
+    );
+  }).pipe(Effect.ignoreCause);
+});
+
+export const readPendingPreinjectedLessonSeed = Effect.fn(
+  "DelegatedRootContext.readPendingPreinjectedLessonSeed",
+)(
+  function* (threadId: string, runId: string) {
+    const cached = peekPendingPreinjectedLessonSeed(threadId, runId);
+    if (cached !== undefined) return cached;
+    const location = yield* locatePendingPreinjectedLessonSeed(threadId, runId);
+    if (location === undefined) return undefined;
+    const raw = yield* location.fs.readFileString(location.file);
+    const decoded = yield* decodePendingPreinjectedLessonSeed(raw);
+    if (decoded.threadId !== threadId || decoded.runId !== runId) return undefined;
+    const restored: PreinjectedLessons = {
+      canonicalRoot: decoded.canonicalRoot,
+      signature: decoded.signature,
+      role: decoded.role,
+      lessonCount: decoded.lessonCount,
+      truncated: decoded.truncated,
+      block: decoded.block,
+    };
+    return restored;
+  },
+  Effect.catchCause(() => Effect.undefined),
+);
+
+export const removePendingPreinjectedLessonSeed = Effect.fn(
+  "DelegatedRootContext.removePendingPreinjectedLessonSeed",
+)(function* (threadId: string, runId: string) {
+  takePendingPreinjectedLessonSeed(threadId, runId);
+  yield* Effect.gen(function* () {
+    const location = yield* locatePendingPreinjectedLessonSeed(threadId, runId);
+    if (location === undefined) return;
+    yield* location.fs.remove(location.file, { force: true });
+  }).pipe(Effect.ignoreCause);
+});
+
+export const consumePersistedPendingPreinjectedLessonSeed = Effect.fn(
+  "DelegatedRootContext.consumePersistedPendingPreinjectedLessonSeed",
+)(function* (threadId: string, runId: string, expected: PreinjectedLessons) {
+  consumePendingPreinjectedLessonSeed(threadId, runId, expected);
+  yield* Effect.gen(function* () {
+    const location = yield* locatePendingPreinjectedLessonSeed(threadId, runId);
+    if (location === undefined) return;
+    yield* location.fs.remove(location.file, { force: true });
+  }).pipe(Effect.ignoreCause);
+});
 
 export interface PreinjectedRootContextSelection {
   readonly preinjectedLessons?: PreinjectedLessons;
@@ -1373,18 +1501,23 @@ export function selectSimMemoryContext(
   return { text, selected };
 }
 
+function isEligibleLessonForRole(
+  lesson: Pick<ParsedRootLesson, "extraMetadata" | "roles">,
+  role: LessonRole | undefined,
+): boolean {
+  const meta = lesson.extraMetadata;
+  if (meta?.suppressed === true) return false;
+  const status = metadataString(meta?.status);
+  if (status === "superseded" || status === "retired") return false;
+  if (status !== undefined && status !== "active" && status !== "revised") return false;
+  return lessonMatchesRole(lesson, role);
+}
+
 function selectSimMemoryContextWithSpans(
   input: SimMemoryContextSelectionInput,
 ): LessonSectionSelection {
   const maxEntries = Math.max(1, input.maxEntries ?? DELEGATED_ROOT_LESSONS_MAX_ENTRIES);
-  const eligible = input.lessons.filter((lesson) => {
-    const meta = lesson.extraMetadata;
-    if (meta?.suppressed === true) return false;
-    const status = metadataString(meta?.status);
-    if (status === "superseded" || status === "retired") return false;
-    if (status !== undefined && status !== "active" && status !== "revised") return false;
-    return lessonMatchesRole(lesson, input.role);
-  });
+  const eligible = input.lessons.filter((lesson) => isEligibleLessonForRole(lesson, input.role));
   if (eligible.length === 0 || input.maxBytes <= 0) return { text: "", selected: [], spans: [] };
 
   const scored = eligible.map((lesson) => {
@@ -1543,6 +1676,175 @@ function escapeXmlAttribute(value: string): string {
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;");
 }
+
+function unescapeXmlAttribute(value: string): string {
+  return value
+    .replaceAll("&quot;", '"')
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&amp;", "&");
+}
+
+const loadProjectLessonSnapshot = Effect.fn("DelegatedRootContext.loadProjectLessonSnapshot")(
+  function* (
+    root: string,
+    projectId: NonNullable<OrchestrationV2Run["lessonRootBinding"]>["projectId"],
+  ) {
+    const config = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+    const store = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
+    if (Option.isNone(config) || Option.isNone(store)) return undefined;
+    const canonicalRoot = yield* (yield* FileSystem.FileSystem).realPath(root);
+    const overlayPath = yield* resolveRegisteredProjectLessonPath(
+      root,
+      config.value.stateDir,
+      projectId,
+    ).pipe(Effect.provideService(ProjectStore.ProjectStoreV2, store.value));
+    const lessons = yield* readProjectLessonsSnapshot({
+      workspaceRoot: canonicalRoot,
+      overlayPath,
+      stateDir: config.value.stateDir,
+      authorizedProjectId: projectId,
+    });
+    return {
+      ...lessons,
+      lessonCanonicalRoot: canonicalRoot,
+      lessonSignature: `${lessons.seed.contentHash}:${lessons.overlay.contentHash}`,
+      isRegisteredProjectRoot: overlayPath !== undefined,
+    };
+  },
+  Effect.catchCause(() => Effect.undefined),
+);
+
+function snapshotMatchesLiveSimEntries(
+  before: Effect.Success<ReturnType<typeof loadProjectLessonSnapshot>>,
+  after: Effect.Success<ReturnType<typeof loadProjectLessonSnapshot>>,
+  entries: ReadonlyArray<LessonEntry>,
+): before is NonNullable<Effect.Success<ReturnType<typeof loadProjectLessonSnapshot>>> {
+  if (before === undefined || !before.isRegisteredProjectRoot || entries.length === 0) {
+    return false;
+  }
+  const renderedById = new Map<string, Set<string>>();
+  for (const entry of entries) {
+    if (isInactiveLesson(entry)) continue;
+    const text = normalizeLessonText(entry.text);
+    const texts = renderedById.get(entry.id);
+    if (texts === undefined) renderedById.set(entry.id, new Set([text]));
+    else texts.add(text);
+  }
+  const coversSnapshot = before.lessons.every(
+    (lesson) =>
+      isInactiveLesson(lesson) ||
+      renderedById.get(lesson.id)?.has(normalizeLessonText(lesson.text)) === true,
+  );
+  return before.lessonSignature === after?.lessonSignature && coversSnapshot;
+}
+
+function sameRenderedBulletMultiset(
+  deliveredBullets: ReadonlyArray<string>,
+  expectedBullets: ReadonlyArray<string>,
+): boolean {
+  if (deliveredBullets.length !== expectedBullets.length) return false;
+  const remaining = new Map<string, number>();
+  for (const bullet of expectedBullets) {
+    remaining.set(bullet, (remaining.get(bullet) ?? 0) + 1);
+  }
+  for (const bullet of deliveredBullets) {
+    const count = remaining.get(bullet);
+    if (count === undefined || count <= 0) return false;
+    remaining.set(bullet, count - 1);
+  }
+  return true;
+}
+
+const PREINJECTED_WORKSPACE_CONTEXT_RE =
+  /<preinjected_workspace_context root="([^"]+)">\r?\n([\s\S]*?)\r?\n<\/preinjected_workspace_context>/g;
+const PREINJECTED_LESSONS_SECTION_RE =
+  /^### Lessons \(\.agents\/lessons\.md, showing (\d+) top-ranked of (\d+) total\)\n([\s\S]*?)(?=\n\n### |$)/m;
+
+export const reconstructPreinjectedLessonsFromPrompt = Effect.fn(
+  "DelegatedRootContext.reconstructPreinjectedLessonsFromPrompt",
+)(
+  function* (input: {
+    readonly deliveredPrompt: string;
+    readonly lessonRootBinding: NonNullable<OrchestrationV2Run["lessonRootBinding"]> | undefined;
+    readonly role: LessonRole | undefined;
+  }): Effect.fn.Return<
+    PreinjectedLessons | undefined,
+    never,
+    FileSystem.FileSystem | Path.Path
+  > {
+    if (input.lessonRootBinding === undefined) return undefined;
+    const path = yield* Path.Path;
+    const binding = input.lessonRootBinding;
+    const expectedRoot = exactLessonRootPath(binding.root, path.sep);
+
+    for (const match of input.deliveredPrompt.matchAll(PREINJECTED_WORKSPACE_CONTEXT_RE)) {
+      const extractedRoot = unescapeXmlAttribute(match[1]!);
+      if (exactLessonRootPath(extractedRoot, path.sep) !== expectedRoot) continue;
+      const inner = match[2]!.replace(/\r\n/g, "\n");
+      const sectionMatch = PREINJECTED_LESSONS_SECTION_RE.exec(inner);
+      if (sectionMatch === null) continue;
+      const shownCount = Number(sectionMatch[1]);
+      const totalCount = Number(sectionMatch[2]);
+      const body = sectionMatch[3]!.trimEnd();
+      const block = sectionMatch[0]!.trimEnd();
+      if (
+        !Number.isSafeInteger(shownCount) ||
+        shownCount <= 0 ||
+        !Number.isSafeInteger(totalCount) ||
+        shownCount > totalCount ||
+        body.includes(DELEGATED_ROOT_TRUNCATION_MARKER)
+      ) {
+        continue;
+      }
+      const deliveredBullets = body.split(/\n(?=- )/).map((line) => line.trimEnd());
+      if (
+        deliveredBullets.length !== shownCount ||
+        deliveredBullets.some((bullet) => !bullet.startsWith("- "))
+      ) {
+        continue;
+      }
+
+      const before = yield* loadProjectLessonSnapshot(extractedRoot, binding.projectId);
+      if (before === undefined) continue;
+      const simMemoryOption = yield* Effect.serviceOption(SimMemoryService.SimMemoryService);
+      let entries: ReadonlyArray<LessonEntry>;
+      if (Option.isSome(simMemoryOption)) {
+        const projectIds = [binding.projectId];
+        const caller = { canRead: true, canOperate: false, canManageGlobal: false, projectIds };
+        const result = yield* simMemoryOption.value
+          .list(caller, { projectIds })
+          .pipe(Effect.option);
+        if (Option.isNone(result)) continue;
+        entries = result.value.records.map(simRecordToLesson);
+        const after = yield* loadProjectLessonSnapshot(extractedRoot, binding.projectId);
+        if (!snapshotMatchesLiveSimEntries(before, after, entries)) continue;
+      } else {
+        entries = before.lessons;
+      }
+
+      if (totalCount !== entries.length) continue;
+      const eligible = entries.filter((entry) => isEligibleLessonForRole(entry, input.role));
+      if (shownCount !== eligible.length) continue;
+      const expectedBullets = eligible.map((entry) =>
+        escapeXmlText(formatLessonBullet(entry)).replace(/\r\n/g, "\n").trimEnd(),
+      );
+      if (!sameRenderedBulletMultiset(deliveredBullets, expectedBullets)) continue;
+
+      return {
+        canonicalRoot: before.lessonCanonicalRoot,
+        signature: before.lessonSignature,
+        role: input.role,
+        lessonCount: shownCount,
+        truncated: shownCount < totalCount,
+        block,
+      };
+    }
+
+    return undefined;
+  },
+  Effect.catchCause(() => Effect.undefined),
+);
 
 export const ORCHESTRATOR_PREINJECTED_TOOL_NAMES = [
   "delegate_task",
@@ -2451,36 +2753,6 @@ export function createDelegatedRootContextLoader(options?: {
     return snapshot;
   });
 
-  const loadProjectLessonSnapshot = Effect.fn("DelegatedRootContext.loadProjectLessonSnapshot")(
-    function* (
-      root: string,
-      projectId: NonNullable<OrchestrationV2Run["lessonRootBinding"]>["projectId"],
-    ) {
-      const config = yield* Effect.serviceOption(ServerConfig.ServerConfig);
-      const store = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
-      if (Option.isNone(config) || Option.isNone(store)) return undefined;
-      const canonicalRoot = yield* (yield* FileSystem.FileSystem).realPath(root);
-      const overlayPath = yield* resolveRegisteredProjectLessonPath(
-        root,
-        config.value.stateDir,
-        projectId,
-      ).pipe(Effect.provideService(ProjectStore.ProjectStoreV2, store.value));
-      const lessons = yield* readProjectLessonsSnapshot({
-        workspaceRoot: canonicalRoot,
-        overlayPath,
-        stateDir: config.value.stateDir,
-        authorizedProjectId: projectId,
-      });
-      return {
-        ...lessons,
-        lessonCanonicalRoot: canonicalRoot,
-        lessonSignature: `${lessons.seed.contentHash}:${lessons.overlay.contentHash}`,
-        isRegisteredProjectRoot: overlayPath !== undefined,
-      };
-    },
-    Effect.catchCause(() => Effect.undefined),
-  );
-
   const loadWithSelection = Effect.fn("DelegatedRootContext.loadWithSelection")(function* (
     input: DelegatedRootContextLoadInput,
   ) {
@@ -2530,20 +2802,7 @@ export function createDelegatedRootContextLoader(options?: {
             ];
         if (before !== undefined && before.isRegisteredProjectRoot && entries.length > 0) {
           const after = yield* readProjectSnapshot;
-          const renderedById = new Map<string, Set<string>>();
-          for (const entry of entries) {
-            if (isInactiveLesson(entry)) continue;
-            const text = normalizeLessonText(entry.text);
-            const texts = renderedById.get(entry.id);
-            if (texts === undefined) renderedById.set(entry.id, new Set([text]));
-            else texts.add(text);
-          }
-          const coversSnapshot = before.lessons.every(
-            (lesson) =>
-              isInactiveLesson(lesson) ||
-              renderedById.get(lesson.id)?.has(normalizeLessonText(lesson.text)) === true,
-          );
-          if (before.lessonSignature === after?.lessonSignature && coversSnapshot) {
+          if (snapshotMatchesLiveSimEntries(before, after, entries)) {
             lessonSnapshot = before;
           }
         }

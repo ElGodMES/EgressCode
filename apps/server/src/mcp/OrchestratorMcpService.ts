@@ -205,10 +205,10 @@ import {
   filterSelectedSimMemoryForBoundedContext,
   inferSimMemoryDomain,
   loadPreinjectedRootContextWithSelection,
+  persistPendingPreinjectedLessonSeed,
   type PreinjectedRootContextSelection,
-  rememberPendingPreinjectedLessonSeed,
+  removePendingPreinjectedLessonSeed,
   selectWorkspaceRoot,
-  takePendingPreinjectedLessonSeed,
 } from "./delegatedRootContext.ts";
 import type { SimMemoryDomain } from "@egresscode/contracts";
 import type { SimMemoryInjectedRef } from "../persistence/SimMemoryRepository.ts";
@@ -12339,10 +12339,12 @@ const make = Effect.gen(function* () {
                   preinjectedLessons !== undefined &&
                   localLaunch.childMessage.includes(preinjectedLessons.block)
                 ) {
-                  rememberPendingPreinjectedLessonSeed(
-                    plannedChildThreadId,
-                    initialChildRunId,
-                    preinjectedLessons,
+                  yield* provideSimSelectionStorage(
+                    persistPendingPreinjectedLessonSeed(
+                      plannedChildThreadId,
+                      initialChildRunId,
+                      preinjectedLessons,
+                    ),
                   );
                 }
                 // ThreadManagementService.dispatch is the chokepoint for this command
@@ -12387,7 +12389,12 @@ const make = Effect.gen(function* () {
                       Effect.gen(function* () {
                         if (accepted) return;
                         if ((yield* isCommittedCommand(commandId, plannedTaskId)) === false) {
-                          takePendingPreinjectedLessonSeed(plannedChildThreadId, initialChildRunId);
+                          yield* provideSimSelectionStorage(
+                            removePendingPreinjectedLessonSeed(
+                              plannedChildThreadId,
+                              initialChildRunId,
+                            ),
+                          );
                           clearThreadMarketplaceScope(plannedChildThreadId);
                           yield* removeDelegatedTaskBrief(plannedTaskId).pipe(Effect.ignore);
                           yield* provideSimSelectionStorage(
@@ -12494,19 +12501,30 @@ const make = Effect.gen(function* () {
                   const childRunEvent = dispatched.storedEvents.find(
                     ({ event }) => event.type === "run.created" && event.threadId === childThreadId,
                   )?.event;
-                  if (
-                    childThreadId !== null &&
-                    childRunEvent?.type === "run.created" &&
-                    childRunEvent.payload.id !== initialChildRunId &&
-                    lessons !== undefined &&
-                    boundedPreinjectedRootContext?.includes(lessons.block)
-                  ) {
-                    takePendingPreinjectedLessonSeed(plannedChildThreadId, initialChildRunId);
-                    rememberPendingPreinjectedLessonSeed(
-                      childThreadId,
-                      childRunEvent.payload.id,
-                      lessons,
+                  if (childThreadId === null) {
+                    yield* provideSimSelectionStorage(
+                      removePendingPreinjectedLessonSeed(plannedChildThreadId, initialChildRunId),
                     );
+                  } else if (
+                    childRunEvent?.type === "run.created" &&
+                    (childThreadId !== plannedChildThreadId ||
+                      childRunEvent.payload.id !== initialChildRunId)
+                  ) {
+                    yield* provideSimSelectionStorage(
+                      removePendingPreinjectedLessonSeed(plannedChildThreadId, initialChildRunId),
+                    );
+                    if (
+                      lessons !== undefined &&
+                      localLaunch.childMessage.includes(lessons.block)
+                    ) {
+                      yield* provideSimSelectionStorage(
+                        persistPendingPreinjectedLessonSeed(
+                          childThreadId,
+                          childRunEvent.payload.id,
+                          lessons,
+                        ),
+                      );
+                    }
                   }
                   const agentId = childThreadId ?? undefined;
                   yield* recordMcpToolTelemetry(scope.thread.threadId, "delegate_task", agentId);

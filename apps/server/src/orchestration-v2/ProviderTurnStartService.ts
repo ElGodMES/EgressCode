@@ -45,7 +45,7 @@ import {
   sanitizeRationaleSummary,
 } from "@egresscode/provider-core/adaptiveRouter";
 import type { AdaptiveInstructionOptions } from "@egresscode/provider-core/server/orchestrationInstructions";
-import { initialAgentTeamRequest } from "@egresscode/shared/agentTeamSend";
+import { hasAgentTeamLeadPreamble, initialAgentTeamRequest } from "@egresscode/shared/agentTeamSend";
 import {
   delegatedRoleFromPrompt,
   normalizeDelegatedRole,
@@ -74,13 +74,14 @@ import * as SimMemoryService from "../simMemory/SimMemoryService.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import {
   boundRunWorkspaceRoot,
-  consumePendingPreinjectedLessonSeed,
+  consumePersistedPendingPreinjectedLessonSeed,
   createDelegatedRootContextLoader,
   earliestWorkspacePreparedRun,
   inferSimMemoryDomain,
   loadPreinjectedRootContextWithSelection,
   type PreinjectedLessons,
-  peekPendingPreinjectedLessonSeed,
+  readPendingPreinjectedLessonSeed,
+  reconstructPreinjectedLessonsFromPrompt,
   resolveWorkspaceTargetRoot,
 } from "../mcp/delegatedRootContext.ts";
 import {
@@ -672,6 +673,12 @@ export const layer: Layer.Layer<
         ? binding
         : undefined;
     };
+    const provideLessonSeedStorage = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      effect.pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+        Effect.provideService(ServerConfig.ServerConfig, serverConfig),
+      );
     const loadSimContext = (input: Parameters<typeof loadPreinjectedRootContextWithSelection>[1]) =>
       provideSimContextEnv(loadPreinjectedRootContextWithSelection(rootContextLoader, input));
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
@@ -2600,7 +2607,10 @@ export const layer: Layer.Layer<
                 return Effect.undefined;
               }),
             );
-          if (parentRecord === undefined) break;
+          if (parentRecord === undefined || parentRecord.thread.id !== parentId) {
+            lineageLookupFailed = true;
+            break;
+          }
           const matchedTask =
             parentRecord.subagents.find(
               (task) => task.origin === "app_owned" && task.childThreadId === currentId,
@@ -2610,33 +2620,34 @@ export const layer: Layer.Layer<
                   (task) => task.origin === "app_owned" && task.id === delegatedTaskId,
                 )
               : undefined);
-          if (matchedTask !== undefined) {
-            if (
-              isIndependentReviewerTask(
-                matchedTask,
-                matchedTask.title ?? currentLineageThread.title,
-              )
-            ) {
-              lineageIndependentReviewer = true;
-              if (depth === 0 && matchedTask.assignedRole !== undefined) {
-                const normalizedAssigned = matchedTask.assignedRole.trim().toLowerCase();
-                if (normalizedAssigned.length > 0) lineageRoleFromParent = normalizedAssigned;
-              }
-              break;
-            }
-            if (depth === 0) {
-              const evidence = delegatedRoleEvidence(matchedTask, currentLineageThread.title);
-              const normalizedAssigned = matchedTask.assignedRole?.trim().toLowerCase();
-              lineageRoleFromParent =
-                normalizeDelegatedRole(
-                  evidence.role ?? delegatedRoleFromPrompt(evidence.prompt),
-                )?.toLowerCase() ??
-                (normalizedAssigned !== undefined && normalizedAssigned.length > 0
-                  ? normalizedAssigned
-                  : undefined);
-            }
+          if (matchedTask === undefined) {
+            lineageLookupFailed = true;
+            break;
           }
-          if (parentRecord.thread.id === currentId) break;
+          if (
+            isIndependentReviewerTask(
+              matchedTask,
+              matchedTask.title ?? currentLineageThread.title,
+            )
+          ) {
+            lineageIndependentReviewer = true;
+            if (depth === 0 && matchedTask.assignedRole !== undefined) {
+              const normalizedAssigned = matchedTask.assignedRole.trim().toLowerCase();
+              if (normalizedAssigned.length > 0) lineageRoleFromParent = normalizedAssigned;
+            }
+            break;
+          }
+          if (depth === 0) {
+            const evidence = delegatedRoleEvidence(matchedTask, currentLineageThread.title);
+            const normalizedAssigned = matchedTask.assignedRole?.trim().toLowerCase();
+            lineageRoleFromParent =
+              normalizeDelegatedRole(
+                evidence.role ?? delegatedRoleFromPrompt(evidence.prompt),
+              )?.toLowerCase() ??
+              (normalizedAssigned !== undefined && normalizedAssigned.length > 0
+                ? normalizedAssigned
+                : undefined);
+          }
           currentLineageThread = parentRecord.thread;
         }
         const resolvedDelegatedRole = lineageIndependentReviewer
@@ -3838,10 +3849,12 @@ export const layer: Layer.Layer<
             persist: persistHandoff,
           });
           if (!(yield* isCurrentAttemptInStatus("running"))) return;
-          const pendingPreinjectedLessons = peekPendingPreinjectedLessonSeed(
-            projection.thread.id,
-            run.id,
-          );
+          const pendingPreinjectedLessons =
+            preinjectedLessons === undefined
+              ? yield* provideLessonSeedStorage(
+                  readPendingPreinjectedLessonSeed(projection.thread.id, run.id),
+                )
+              : undefined;
           const effectivePreinjectedLessons = preinjectedLessons ?? pendingPreinjectedLessons;
           const start = compact ? session.compactThread! : session.startTurn;
           // Like history, the side chat context waits for a turn that sends a prompt.
@@ -3941,24 +3954,55 @@ export const layer: Layer.Layer<
               }),
             ),
           );
-          if (
-            !compact &&
-            !goalCommand &&
-            resumeTurn === undefined &&
-            effectivePreinjectedLessons !== undefined &&
-            text.includes(effectivePreinjectedLessons.block)
-          ) {
-            workspaceRunState.seedPreinjectedLessonRead({
-              ...effectivePreinjectedLessons,
-              threadId: projection.thread.id,
-              sessionKey: `provider-thread:${providerThread.id}`,
-            });
-            if (pendingPreinjectedLessons === effectivePreinjectedLessons) {
-              consumePendingPreinjectedLessonSeed(
-                projection.thread.id,
-                run.id,
-                pendingPreinjectedLessons,
+          if (!compact && !goalCommand && resumeTurn === undefined) {
+            let deliveredPreinjectedLessons =
+              effectivePreinjectedLessons !== undefined &&
+              text.includes(effectivePreinjectedLessons.block)
+                ? effectivePreinjectedLessons
+                : undefined;
+            if (
+              deliveredPreinjectedLessons === undefined &&
+              hasPreinjectedWorkspaceContextTag(text)
+            ) {
+              const promptTask = firstUserMessage?.text ?? providerMessage.text;
+              const inferredPromptRole = normalizeDelegatedRole(
+                delegatedRoleFromPrompt(promptTask),
+              )?.toLowerCase();
+              const reconstructedRole = isLessonRole(inferredPromptRole)
+                ? inferredPromptRole
+                : hasAgentTeamLeadPreamble(promptTask)
+                  ? "orchestrator"
+                  : undefined;
+              const binding =
+                earliestWorkspacePreparedRun(projection.runs)?.lessonRootBinding ??
+                run.lessonRootBinding;
+              const authorizedBinding =
+                binding?.projectId === projection.thread.projectId ? binding : undefined;
+              deliveredPreinjectedLessons = yield* provideSimContextEnv(
+                provideLessonSeedStorage(
+                  reconstructPreinjectedLessonsFromPrompt({
+                    deliveredPrompt: text,
+                    lessonRootBinding: authorizedBinding,
+                    role: reconstructedRole,
+                  }),
+                ),
               );
+            }
+            if (deliveredPreinjectedLessons !== undefined) {
+              workspaceRunState.seedPreinjectedLessonRead({
+                ...deliveredPreinjectedLessons,
+                threadId: projection.thread.id,
+                sessionKey: `provider-thread:${providerThread.id}`,
+              });
+              if (pendingPreinjectedLessons === deliveredPreinjectedLessons) {
+                yield* provideLessonSeedStorage(
+                  consumePersistedPendingPreinjectedLessonSeed(
+                    projection.thread.id,
+                    run.id,
+                    pendingPreinjectedLessons,
+                  ),
+                );
+              }
             }
           }
           const acceptedSimMemoryRefs =
@@ -4063,8 +4107,11 @@ export const layer: Layer.Layer<
         !noteContinuation &&
         !hasPendingSimMemorySelection &&
         preinjectedLessons === undefined &&
-        peekPendingPreinjectedLessonSeed(projection.thread.id, run.id) === undefined &&
-        !needsDelegatedPreambleReconcile
+        !hasPreinjectedInDirectPrompt &&
+        !needsDelegatedPreambleReconcile &&
+        (yield* provideLessonSeedStorage(
+          readPendingPreinjectedLessonSeed(projection.thread.id, run.id),
+        )) === undefined
           ? session
           : makeDeliverySession(session, startWithHandoffs);
       const providerTurn = runExecution
