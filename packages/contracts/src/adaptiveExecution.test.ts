@@ -503,14 +503,7 @@ describe("SPECIALIST_AGENT_ROLES, ServerSettings, and UsageProviderKind", () => 
 
   it("exports specialist role presets alongside DEFAULT_AGENT_ROLES without duplicate IDs", () => {
     const defaultIds = DEFAULT_AGENT_ROLES.map((role) => role.id);
-    expect(defaultIds).toEqual([
-      "orchestrator",
-      "planner",
-      "coder",
-      "designer",
-      "reviewer",
-      "inspector",
-    ]);
+    expect(defaultIds).toEqual(["orchestrator", "planner", "coder", "reviewer"]);
 
     const specialistIds = SPECIALIST_AGENT_ROLES.map((role) => role.id);
     expect(specialistIds).toEqual([
@@ -526,6 +519,7 @@ describe("SPECIALIST_AGENT_ROLES, ServerSettings, and UsageProviderKind", () => 
 
     const allIds = ALL_BUILT_IN_AGENT_ROLES.map((role) => role.id);
     expect(new Set(allIds).size).toBe(allIds.length);
+    expect(allIds).toEqual(expect.arrayContaining(["designer", "inspector"]));
     for (const requiredSpecialistId of SPECIALIST_AGENT_ROLE_IDS) {
       expect(allIds).toContain(requiredSpecialistId);
     }

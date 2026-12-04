@@ -9558,10 +9558,20 @@ const make = Effect.gen(function* () {
           : undefined;
       const preloadedResumeBrief =
         resumeTask === undefined ? undefined : yield* readDelegatedTaskBrief(resumeTask.id);
-      let selectedTeammate =
-        acceptedRequest || req.teammateId === undefined
-          ? undefined
-          : (yield* ensureEffectiveRoles()).roles.find((role) => role.id === req.teammateId);
+      let selectedTeammate: AgentRole | undefined;
+      if (!acceptedRequest && slot === undefined && req.teammateId !== undefined) {
+        const { settings, roles } = yield* ensureEffectiveRoles();
+        const teammateId = req.teammateId;
+        selectedTeammate = roles.find((role) => role.id === teammateId);
+        if (selectedTeammate === undefined) {
+          const assignments =
+            parent.thread.agentRoleAssignments ??
+            resolveProjectSettings(settings, parent.thread.projectId).settings.agentRoleAssignments;
+          if (ownRoleAssignment(assignments, teammateId) !== undefined) {
+            selectedTeammate = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === teammateId);
+          }
+        }
+      }
       let pinned: ModelSelection | undefined;
       if (slot !== undefined) {
         const { settings } = yield* ensureEffectiveRoles();

@@ -3,7 +3,9 @@ import {
   DEFAULT_AGENT_ROLES,
   type ModelSelection,
   ProviderInstanceId,
+  ServerSettings,
 } from "@egresscode/contracts";
+import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -21,6 +23,8 @@ import {
   resolveTeamSelectionsFromRoleAssignments,
   sanitizeModelSelectionOptions,
 } from "./agentTeamSend.ts";
+
+const decodeServerSettings = Schema.decodeUnknownSync(ServerSettings);
 
 it("uses exact configured role IDs rather than legacy request aliases to choose a lane", () => {
   expect(agentTeamTeammateLane("performance-specialist")).toBe("inspector");
@@ -298,7 +302,8 @@ describe("buildAgentTeamLeadPrompt", () => {
       instanceId: codexId,
       model: "gpt-5.4-mini",
     };
-    const roleAssignments = { orchestrator, planner, coder, designer, reviewer: coder };
+    const reviewer = { ...coder, options: [{ id: "reasoningEffort", value: "low" }] };
+    const roleAssignments = { orchestrator, planner, coder, designer, reviewer };
 
     const result = buildAgentTeamLeadPrompt({
       selections: resolveTeamSelectionsFromRoleAssignments(roleAssignments),
@@ -332,22 +337,23 @@ describe("buildAgentTeamLeadPrompt", () => {
     expect(leadPrompt).not.toContain("Rules:\n1.");
     for (const paragraph of [
       "Own delivery through integrated verification. Delegate product and test edits, including small review fixes. Answer direct questions yourself. Use delegate_task for team work. Copy the roster's role, target.providerInstanceId, target.model, target.options and teammateId when supplied. Pass title and checklistItemId as fields. Give each child the goal, root, scope, constraints, acceptance criteria and required evidence.",
-      'Use Inspector for missing facts, Designer for interaction decisions and Planner for multi-slice work. For a known small change, use one checklist item, Coder, then Reviewer. Track ownership, files, dependencies, base SHA, verify command and acceptance criteria in ec_checklist. Append shared interfaces and decisions with ec_scratchpad(action:"append"). Assign disjoint files before parallel edits.',
+      'Use the assigned Planner for missing facts, interaction design, performance investigation and multi-slice plans. Use additional roles only when listed in the roster. For a known small change, use one checklist item, Coder, then Reviewer. Track ownership, files, dependencies, base SHA, verify command and acceptance criteria in ec_checklist. Append shared interfaces and decisions with ec_scratchpad(action:"append"). Assign disjoint files before parallel edits.',
       "Use shared isolation and wait for sequential work. Use worktree isolation and async for independent edits. Follow the delegate's returned next action. Use handoffTaskIds for prior evidence and recordToScratchpad for non-review handoffs. Land verified changes before dependent work. Call ec_build_hint before builds.",
       'Start each independent review with a fresh delegate_task, role "review", the original checklistItemId and coder handoffTaskIds. Omit recordToScratchpad for reviewers. Route FAIL findings to implementation in the owning checkout using isolation "shared" and reuseWorktreeFromTaskId. Re-review the resulting diff.',
       'At a progress-backed cap, use ec_checklist(action:"extend_cap") once with the original item and a reason. Obtain approval for further extensions. Replan repeated failures and preserve item history. Record advisory dispositions in ec_scratchpad. Complete items with verificationEvidence after PASS. Run integrated verification and report results, uncertainty and blockers.',
     ]) {
       expect(leadPrompt).toContain(paragraph);
     }
-    expect(leadPrompt).toContain("Reuse Inspector `handoffTaskIds` for planning.");
+    expect(leadPrompt).toContain(
+      'Delegate read-only surveys to the assigned Planner with role "planner".',
+    );
     const roster = leadPrompt.split("\n\nTeammates:\n")[1]?.split("\n\n")[0]?.split("\n");
     expect(roster).toEqual([
-      '- Planner (Claude): providerInstanceId "claude", model "claude-opus-4-6", options [{"id":"effort","value":"medium"}]. role "planner". Use for: read-only planning. teammateId "planner".',
-      '- Coder (Codex): providerInstanceId "codex", model "gpt-5.4", options [{"id":"reasoningEffort","value":"high"}]. role "implementation". Use for: scoped edits and targeted tests.',
+      '- Planner (Claude): providerInstanceId "claude", model "claude-opus-4-6", options [{"id":"effort","value":"medium"}]. role "planner". Use for: read-only inspection, interaction design, performance and planning. teammateId "planner".',
+      '- Coder (Codex): providerInstanceId "codex", model "gpt-5.4", options [{"id":"reasoningEffort","value":"high"}]. role "implementation". Use for: scoped edits, debugging, integration and targeted tests.',
+      '- Reviewer (Codex): providerInstanceId "codex", model "gpt-5.4", options [{"id":"reasoningEffort","value":"low"}]. role "review". Use for: independent read-only verification and security review.',
       '- Designer (Antigravity): providerInstanceId "antigravity", model "gemini-3.1-pro". role "design". Use for: UI/UX specs, visual checks.',
       "  (provider unavailable, report it instead of delegating to it)",
-      '- Reviewer (Codex): providerInstanceId "codex", model "gpt-5.4", options [{"id":"reasoningEffort","value":"high"}]. role "review". Use for: independent read-only verification.',
-      '- Inspector (Codex): providerInstanceId "codex", model "gpt-5.4-mini". role "inspector". Use for: bounded read-only probes. teammateId "inspector".',
     ]);
     expect(leadPrompt).toContain("User request:");
   });
@@ -411,6 +417,23 @@ describe("buildAgentTeamLeadPrompt", () => {
     expect(stripped).not.toContain('"mode"');
   });
 
+  it("keeps a near-match saved stock prompt on send", () => {
+    const previousPrompt =
+      "Orchestrator leading an agent team across workspace roots. Give each delegate a self-contained brief with target root and verification criteria, have Reviewer verify changes, and drive every `ec_checklist` item to completion before declaring the task done.";
+    const settings = decodeServerSettings({
+      agentRoles: [{ id: "orchestrator", label: "Orchestrator", prompt: previousPrompt + " " }],
+    });
+    const orchestrator = { instanceId: claudeId, model: "claude-opus-4-6" };
+    const result = buildAgentTeamLeadPrompt({
+      selections: [orchestrator],
+      roles: settings.agentRoles,
+      roleAssignments: { orchestrator },
+      isFollowUp: false,
+      providerFor: (instanceId) => providers.get(instanceId),
+    });
+    expect(result?.leadPrompt.startsWith(previousPrompt + "\n\n")).toBe(true);
+  });
+
   it("preserves the custom lead prompt without exposing teammate briefs in the roster", () => {
     const orchestrator = { instanceId: claudeId, model: "claude-opus-4-6" };
     const coder = { instanceId: codexId, model: "gpt-5.4" };
@@ -424,7 +447,11 @@ describe("buildAgentTeamLeadPrompt", () => {
       roles: [
         { id: "orchestrator", label: "Orchestrator", prompt: "Custom lead brief" },
         { id: "coder", label: "Coder", prompt: customPrompt },
-        { id: "general", label: "General", prompt: `${generalOpening}.\nUse local evidence.` },
+        {
+          id: "general",
+          label: "Release Planner",
+          prompt: `${generalOpening}.\nUse local evidence.`,
+        },
         { id: "auditor", label: "Auditor", prompt: `${auditorOpening}.\nUse local evidence.` },
         { id: "constructor", label: "Custom", prompt: "Private glossary instructions." },
       ],
@@ -439,10 +466,11 @@ describe("buildAgentTeamLeadPrompt", () => {
     expect(leadPrompt).not.toContain(generalOpening);
     expect(leadPrompt).not.toContain(auditorOpening);
     expect(coderRow).toBe(
-      '- Coder (Codex): providerInstanceId "codex", model "gpt-5.4". role "implementation". Use for: scoped edits and targeted tests.',
+      '- Coder (Codex): providerInstanceId "codex", model "gpt-5.4". role "implementation". Use for: scoped edits, debugging, integration and targeted tests.',
     );
+    expect(leadPrompt).not.toContain("Delegate read-only surveys to the assigned Planner");
     expect(generalRow).toBe(
-      '- General (Codex): providerInstanceId "codex", model "gpt-5.4". role "general". Use for: general support. teammateId "general".',
+      '- Release Planner (Codex): providerInstanceId "codex", model "gpt-5.4". role "general". Use for: general support. teammateId "general".',
     );
     expect(auditorRow).toBe(
       '- Auditor (Codex): providerInstanceId "codex", model "gpt-5.4". role "general". Use for: general support. teammateId "auditor".',
@@ -567,7 +595,9 @@ describe("buildAgentTeamLeadPrompt", () => {
       isFollowUp: false,
       providerFor,
     })!.leadPrompt;
-    expect(distinctPlannerOnly).toContain('Use for: read-only planning. teammateId "planner".');
+    expect(distinctPlannerOnly).toContain(
+      'Use for: read-only inspection, interaction design, performance and planning. teammateId "planner".',
+    );
   });
 
   it("names every assigned teammate in a lane even when selections differ", () => {
@@ -764,7 +794,7 @@ ${capRule}
     - Zero-chat/zero-scratchpad Reviewer (\`role: "review"\`): omit recordToScratchpad, pass checklistItemId + \`handoffTaskIds: [coderTaskId]\`; verify via ec_diff + ec_verify. Lead completes items with verificationEvidence only on Reviewer PASS. All items must pass.`;
       const planner = `Reuse Inspector \`handoffTaskIds\` for planning.`;
       const roster =
-        'Teammates:\n- Coder (Codex): providerInstanceId "codex", model "gpt-5.4". role "implementation". Use for: scoped edits and targeted tests.';
+        'Teammates:\n- Coder (Codex): providerInstanceId "codex", model "gpt-5.4". role "implementation". Use for: scoped edits, debugging, integration and targeted tests.';
       const request = "Fix the parser.\n\nExample:\nUser follow-up request:\nKeep me intact";
 
       expect(

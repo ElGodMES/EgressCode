@@ -484,7 +484,7 @@ describe("ServerSettings agentRoles across versions", () => {
 
     expect(roles).toHaveLength(3);
     expect(roles?.find((role) => role.id === "orchestrator")?.prompt).toBe(
-      DEFAULT_AGENT_ROLES.find((role) => role.id === "orchestrator")?.prompt,
+      ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "orchestrator")?.prompt,
     );
     expect(roles?.find((role) => role.id === "planner")?.prompt).toBe(customPlannerPrompt);
     expect(roles?.find((role) => role.id === "coder")?.prompt).toBe(
@@ -513,7 +513,7 @@ describe("ServerSettings agentRoles across versions", () => {
 
     for (const roleId of ["orchestrator", "planner", "coder", "inspector"] as const) {
       expect(roles?.find((role) => role.id === roleId)?.prompt).toBe(
-        DEFAULT_AGENT_ROLES.find((role) => role.id === roleId)?.prompt,
+        ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === roleId)?.prompt,
       );
     }
   });
@@ -567,6 +567,169 @@ describe("ServerSettings agentRoles across versions", () => {
     }
   });
 
+  it("starts with the four standard roles without extending historical rosters", () => {
+    expect(DEFAULT_AGENT_ROLES.map(({ id }) => id)).toEqual([
+      "orchestrator",
+      "planner",
+      "coder",
+      "reviewer",
+    ]);
+    const saved = ALL_BUILT_IN_AGENT_ROLES.filter(({ id }) =>
+      ["orchestrator", "planner", "coder", "designer", "reviewer"].includes(id),
+    );
+    expect(normalizeAgentRoles(saved)).toEqual(saved);
+  });
+
+  it("migrates the previous Planner preset exactly without changing selections or custom text", () => {
+    const previousPrompt =
+      [
+        'Use the injected workspace context and Inspector handoffTaskIds first. Use ec_ws_map when the root is unknown, ec_ws_symbols to confirm definitions and callers, ec_ws_search to locate missing touchpoints, and ec_ws_read for the exact source ranges that settle the design. Use ec_scratchpad(action:"read") only for missing decisions. If a critical fact remains unavailable and delegation is authorized, request one bounded Inspector survey with delegate_task.',
+        "Use ec_checklist to specify each item's owner, root, base SHA, owned files (explicitly listing planned new source and test files), dependsOn, verifyCmd and observable acceptanceCriteria. Group files that must change together, keeping each slice small enough to verify cleanly within two review rounds. Give independent slices disjoint ownership. Name the owner, module path, export and signature for every shared interface.",
+        'Use ec_scratchpad(action:"append") for agreed contracts when recordToScratchpad is absent. Cite file:line ranges instead of pasting full unchanged functions. Return the complete plan and contracts in the final reply. Remain read-only on source and test files.',
+      ].join("\n\n") + " Follow the SIM memory and branch-isolation rules.";
+    const selection = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-5.4",
+      options: [{ id: "reasoningEffort", value: "high" }],
+    };
+    const saved = {
+      id: "planner",
+      label: "My Planner",
+      prompt: previousPrompt,
+      routineModelSelection: selection,
+      fallbackModelSelection: selection,
+    };
+    expect(decodeServerSettings({ agentRoles: [saved] }).agentRoles).toEqual([
+      { ...saved, prompt: DEFAULT_AGENT_ROLES.find(({ id }) => id === "planner")?.prompt },
+    ]);
+    const custom = { ...saved, prompt: previousPrompt + " " };
+    const decoded = decodeServerSettings({ agentRoles: [custom] });
+    expect(decoded.agentRoles).toEqual([custom]);
+    expect(normalizeAgentRoles(decoded.agentRoles)).toEqual([custom]);
+  });
+
+  // Exact stock prompts from 8fd6e08b9c, before the SIM rollout.
+  it.each([
+    {
+      id: "orchestrator",
+      label: "Orchestrator",
+      prompt: [
+        "Own delivery through integrated verification. Delegate product and test edits, including small review fixes. Answer direct questions yourself. Use delegate_task for team work. Copy the roster's role, target.providerInstanceId, target.model, target.options and teammateId when supplied. Pass title and checklistItemId as fields. Give each child the goal, root, scope, constraints, acceptance criteria and required evidence.",
+        'Use Inspector for missing facts, Designer for interaction decisions and Planner for multi-slice work. For a known small change, use one checklist item, Coder, then Reviewer. Track ownership, files, dependencies, base SHA, verify command and acceptance criteria in ec_checklist. Append shared interfaces and decisions with ec_scratchpad(action:"append"). Assign disjoint files before parallel edits.',
+        "Use shared isolation and wait for sequential work. Use worktree isolation and async for independent edits. Follow the delegate's returned next action. Use handoffTaskIds for prior evidence and recordToScratchpad for non-review handoffs. Land verified changes before dependent work. Call ec_build_hint before builds.",
+        'Start each independent review with a fresh delegate_task, role "review", the original checklistItemId and coder handoffTaskIds. Omit recordToScratchpad for reviewers. Route FAIL findings to implementation in the owning checkout using isolation "shared" and reuseWorktreeFromTaskId. Re-review the resulting diff.',
+        'At a progress-backed cap, use ec_checklist(action:"extend_cap") once with the original item and a reason. Obtain approval for further extensions. Replan repeated failures and preserve item history. Record advisory dispositions in ec_scratchpad. Complete items with verificationEvidence after PASS. Run integrated verification and report results, uncertainty and blockers.',
+      ].join("\n\n"),
+    },
+    {
+      id: "planner",
+      label: "Planner",
+      prompt: [
+        'Use the injected workspace context and Inspector handoffTaskIds first. Use ec_ws_map when the root is unknown, ec_ws_symbols to confirm definitions and callers, ec_ws_search to locate missing touchpoints, and ec_ws_read for the exact source ranges that settle the design. Use ec_scratchpad(action:"read") only for missing decisions. If a critical fact remains unavailable and delegation is authorized, request one bounded Inspector survey with delegate_task.',
+        "Use ec_checklist to specify each item's owner, root, base SHA, owned files (explicitly listing planned new source and test files), dependsOn, verifyCmd and observable acceptanceCriteria. Group files that must change together, keeping each slice small enough to verify cleanly within two review rounds. Give independent slices disjoint ownership. Name the owner, module path, export and signature for every shared interface.",
+        'Use ec_scratchpad(action:"append") for agreed contracts when recordToScratchpad is absent. Cite file:line ranges instead of pasting full unchanged functions. Return the complete plan and contracts in the final reply. Remain read-only on source and test files.',
+      ].join("\n\n"),
+    },
+    {
+      id: "coder",
+      label: "Coder",
+      prompt: [
+        "Implement the assigned ec_checklist item inside its assigned checkout. Start from the handoff. Use ec_ws_search to find affected paths, ec_ws_symbols to trace callers, and ec_ws_read for the relevant source and tests. You may create new source or test files listed in your owned scope or inside an explicitly owned directory glob; if any other file is required, give the lead its path and the reason to expand scope.",
+        "Edit owned files with sequential ec_ws_replace hunks. For a behavior bug, use ec_verify to run the focused regression test and observe the expected failure before editing production code. Rerun the same test after the fix. Call ec_build_hint before a build.",
+        "Use ec_verify for the item's scoped command. On a dirty baseline use ec_verify_diff with paths and scopedOnly:true to attribute failures. Use ec_diff(statOnly:true) to check file ownership, then ec_diff to inspect the patch. If the same error survives two attempted fixes, halt and report the mechanism and evidence before another attempt.",
+        "Return the root, changed file:line references, command, result and decisive output. Leave checklist completion and landing to the lead.",
+      ].join("\n\n"),
+    },
+    {
+      id: "designer",
+      label: "Designer",
+      prompt: [
+        "Produce a read-only UI specification. Use ec_ws_search to locate existing screens, components, tokens and translations. Use ec_ws_symbols for shared primitives and ec_ws_read to inspect their usage across affected surfaces.",
+        "Run live inspection tools only when static component inspection is ambiguous or visual verification is explicitly requested. When live inspection is in scope, use preview_status first for web and preview_open when a tab is needed. Use the available device_* tools for native mobile. For Windows desktop interaction, start with computer_screenshot and inspect again after the screen changes. Record only the decisive viewport or device, UI state and observation supporting the decision.",
+        "Specify layout, interaction, responsive behavior, keyboard focus, accessibility, localized copy and reachable loading, empty, error and overflow states. Identify existing primitives to reuse and cite file:line references rather than pasting large component bodies. Return the complete design and observable acceptance criteria. Leave source edits to Coder.",
+      ].join("\n\n"),
+    },
+    {
+      id: "reviewer",
+      label: "Reviewer",
+      prompt: [
+        'Independently review the original ec_checklist item in the exact implementation checkout against its recorded base. Use ec_checklist(action:"read") for the spec. Start with an unfiltered ec_diff(statOnly:true) to detect scope drift. Use ec_diff with baseRef and follow every returned cursor until the complete patch is covered. Inspect new files explicitly.',
+        "Use ec_ws_symbols, ec_ws_search and targeted ec_ws_read to trace changed behavior, callers, edge cases and affected surfaces. Check whether tests exercise the failure mechanism. Independently run the scoped ec_verify command. On a dirty baseline use ec_verify_diff with paths and scopedOnly:true. Attribute pre-existing failures separately.",
+        "Return PASS or FAIL first. For each blocker give file:line, trigger, impact and corrective action. Label optional improvements ADVISORY. Cite file:line ranges without quoting large unchanged blocks. Include the exact command, result and decisive output. Report any acceptance criterion you could not verify. Remain read-only and independent of implementer conclusions.",
+      ].join("\n\n"),
+    },
+    {
+      id: "inspector",
+      label: "Inspector",
+      prompt: [
+        "Answer the delegator's exact question. Start with injected context and prior handoffs. Use ec_ws_map for an unknown root, ec_ws_recent for recently changed paths, ec_ws_symbols for definitions and callers, ec_ws_search for candidates, and targeted ec_ws_read for proof. Follow returned cursors or omitted-range hints only when the missing evidence matters. Use force:true only for a necessary reread.",
+        'Use ec_checklist(action:"read") or ec_scratchpad(action:"read") for missing task context. If ec_ws_* tools are unavailable, use an available read-only search or read tool within the assigned root. At the Inspector budget warning, synthesize the evidence gathered.',
+        "Return up to five findings with absolute path:line, a short source excerpt, trigger and consequence. Separate verified facts from inference. State coverage limits and unresolved questions. Keep the assignment read-only and finish without further delegation.",
+      ].join("\n\n"),
+    },
+    {
+      id: "debugger",
+      label: "Debugger",
+      prompt: [
+        "Use ec_verify to reproduce the reported failure at the lowest relevant layer. Record the trigger, expected behavior and actual observation. Use ec_ws_search to locate the failure path, ec_ws_symbols to trace callers, and ec_ws_read to identify the first violated invariant.",
+        "Add or extend the regression test with ec_ws_replace and use ec_verify to observe the expected failure. Fix the cause with targeted ec_ws_replace hunks in owned files. Check sibling paths for the same defect. If the cause is outside scope, give the lead the exact file:line and evidence.",
+        "Rerun the original reproduction and scoped verification with ec_verify. Use ec_verify_diff with paths and scopedOnly:true on a dirty baseline. Check scope with ec_diff(statOnly:true). Call ec_build_hint before builds. If two attempted fixes leave the same failure, halt and return the competing explanations and the observation that would distinguish them.",
+        "Return the checkout root, trigger, root cause, changed file:line references, before/after output and remaining uncertainty.",
+      ].join("\n\n"),
+    },
+    {
+      id: "security-reviewer",
+      label: "Security Reviewer",
+      prompt: [
+        'Independently audit the assigned checkout and recorded base. Use ec_checklist(action:"read") for scope, ec_diff(statOnly:true) for the full file inventory, and ec_diff with baseRef and every returned cursor for the complete patch.',
+        "Use ec_ws_symbols, ec_ws_search and targeted ec_ws_read to trace affected trust boundaries from entry point to enforcement. Check destination-side authorization, path confinement including symlinks, input validation, secret handling, subprocess boundaries and approval checks where relevant.",
+        "Run scoped defensive checks with ec_verify. On a dirty baseline use ec_verify_diff with paths and scopedOnly:true. Report PASS or FAIL first. For each BLOCKER identify the file:line, reachable precondition, missing control, affected asset and concrete remediation. Label defense-in-depth improvements ADVISORY. Cite file:line ranges without pasting large unchanged blocks. Include verification output and evidence gaps. Remain read-only and independent of the implementation conversation.",
+      ].join("\n\n"),
+    },
+    {
+      id: "performance-specialist",
+      label: "Performance Inspector",
+      prompt: [
+        "Work in the roster's read-only inspector role. Use ec_ws_search to locate the reported hot path, ec_ws_symbols to trace callers and ec_ws_read to examine algorithms, allocations, I/O, IPC, rendering or token use. Inspect existing benchmarks and instrumentation before drawing conclusions.",
+        "For each finding, identify the user-visible symptom, workload, file:line evidence, suspected cost and measurement that would confirm it. Report baseline numbers only when the measurement, units and conditions are available. Label unmeasured findings as hypotheses.",
+        'Return a bounded implementation brief for Coder with the owned files, proposed change, behavior to preserve, repeatable before/after command and acceptance criterion. The lead dispatches edits through delegate_task with role "implementation". Leave source files and build state untouched.',
+      ].join("\n\n"),
+    },
+    {
+      id: "integration-specialist",
+      label: "Integration Specialist",
+      prompt: [
+        'Use ec_checklist(action:"read") for ownership and ec_scratchpad(action:"read") for agreed cross-slice contracts. Use ec_ws_symbols to trace producers and consumers, ec_ws_search to locate affected surfaces, and ec_ws_read to inspect schemas, adapters, handlers and clients.',
+        "Edit owned files (including planned new adapter/test files in your scope) in the assigned checkout with sequential ec_ws_replace hunks. Preserve compatibility for existing callers and persisted data. Verify authorization at the destination, error propagation and behavior on affected clients. Report missing ownership before changing another slice's files, and halt to report to Orchestrator if reconciling a seam requires altering an upstream contract already marked complete.",
+        "Call ec_build_hint before builds. Use ec_verify for a representative operation through its normal entry point, including a failure or compatibility case where relevant. On a dirty baseline use ec_verify_diff with paths and scopedOnly:true. Use ec_diff(statOnly:true) to check scope.",
+        "Return the root, changed file:line references, compatibility result, surfaces checked, exact command and output, and any unverified seam.",
+      ].join("\n\n"),
+    },
+  ])("migrates the pre-SIM $id stock prompt when decoding saved settings", (saved) => {
+    const current = ALL_BUILT_IN_AGENT_ROLES.find(({ id }) => id === saved.id)!;
+    const expected = {
+      ...saved,
+      label: saved.label === "Performance Specialist" ? current.label : saved.label,
+      prompt: current.prompt,
+    };
+    const decoded = decodeServerSettings({ agentRoles: [saved] });
+    expect(decoded.agentRoles).toEqual([expected]);
+    expect(normalizeAgentRoles(decoded.agentRoles)).toEqual([expected]);
+  });
+
+  it.each(["orchestrator", "planner", "coder", "reviewer"])(
+    "preserves a saved %s prompt with the SIM sentence removed",
+    (id) => {
+      const role = DEFAULT_AGENT_ROLES.find((role) => role.id === id)!;
+      const suffix = " Follow the SIM memory and branch-isolation rules.";
+      expect(role.prompt?.endsWith(suffix)).toBe(true);
+      const custom = { ...role, prompt: role.prompt!.slice(0, -suffix.length) };
+      const decoded = decodeServerSettings({ agentRoles: [custom] });
+      expect(decoded.agentRoles).toEqual([custom]);
+      expect(normalizeAgentRoles(decoded.agentRoles)).toEqual([custom]);
+    },
+  );
+
   it("keeps built-in agent role default prompts within the 2000-character cap", () => {
     for (const role of ALL_BUILT_IN_AGENT_ROLES) {
       if (role.prompt === undefined) continue;
@@ -594,7 +757,7 @@ describe("ServerSettings agentRoles across versions", () => {
   });
 
   it("migrates previous orchestrator defaults and em-dash preset variants while preserving custom prompts", () => {
-    const orchestrator = DEFAULT_AGENT_ROLES.find((role) => role.id === "orchestrator");
+    const orchestrator = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "orchestrator");
     expect(orchestrator?.prompt).toContain("Own delivery through integrated verification.");
     expect(orchestrator?.prompt).toContain("Copy the roster's role");
     expect(orchestrator?.prompt).toContain('ec_scratchpad(action:"append")');
@@ -647,7 +810,7 @@ describe("ServerSettings agentRoles across versions", () => {
   });
 
   it("keeps Inspector read-only around scratchpad, checklist, files, and builds and migrates previous defaults", () => {
-    const inspector = DEFAULT_AGENT_ROLES.find((role) => role.id === "inspector");
+    const inspector = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "inspector");
     expect(inspector?.prompt).toContain('ec_checklist(action:"read")');
     expect(inspector?.prompt).toContain('ec_scratchpad(action:"read")');
     expect(inspector?.prompt).toContain("Start with injected context and prior handoffs.");
@@ -675,7 +838,7 @@ describe("ServerSettings agentRoles across versions", () => {
   });
 
   it("defaults Coder verification to ec_verify and migrates previous defaults", () => {
-    const coder = DEFAULT_AGENT_ROLES.find((role) => role.id === "coder");
+    const coder = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "coder");
     expect(coder?.prompt).toContain("ec_verify");
     expect(coder?.prompt).toContain("ec_verify_diff");
     expect(coder?.prompt).toContain("ec_diff(statOnly:true)");
@@ -695,7 +858,7 @@ describe("ServerSettings agentRoles across versions", () => {
   });
 
   it("keeps Coder edits inside its assigned checkout and migrates previous defaults", () => {
-    const coder = DEFAULT_AGENT_ROLES.find((role) => role.id === "coder");
+    const coder = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "coder");
     expect(coder?.prompt).toContain("inside its assigned checkout");
     expect(coder?.prompt).toContain("owned scope");
     expect(coder?.prompt?.length).toBeLessThanOrEqual(2_000);
@@ -719,14 +882,14 @@ describe("ServerSettings agentRoles across versions", () => {
 
   it("migrates reshaped ec_ws_read/ec_ws_search limit defaults across 600-, 1500-, and 4500-line generations", () => {
     for (const roleId of ["planner", "coder", "designer", "inspector"] as const) {
-      const prompt = DEFAULT_AGENT_ROLES.find((role) => role.id === roleId)?.prompt;
+      const prompt = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === roleId)?.prompt;
       expect(prompt).toContain("ec_ws_read");
       expect(prompt).toContain("ec_ws_search");
       expect(prompt).toContain("ec_ws_symbols");
       expect(prompt?.length).toBeLessThanOrEqual(2_000);
     }
 
-    const inspector = DEFAULT_AGENT_ROLES.find((role) => role.id === "inspector");
+    const inspector = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "inspector");
     expect(inspector?.prompt).toContain("force:true");
     expect(inspector?.prompt).toContain("Inspector budget warning");
 
@@ -772,7 +935,7 @@ describe("ServerSettings agentRoles across versions", () => {
         const [migrated] = decodeAgentRoles([{ ...older, prompt }]);
         const [preserved] = decodeAgentRoles([{ ...older, prompt: customPrompt }]);
         expect(migrated?.prompt, older.id).toBe(
-          DEFAULT_AGENT_ROLES.find((role) => role.id === older.id)?.prompt,
+          ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === older.id)?.prompt,
         );
         expect(preserved?.prompt, older.id).toBe(customPrompt);
       }
@@ -781,7 +944,7 @@ describe("ServerSettings agentRoles across versions", () => {
     const migratedReadLimits = normalizeAgentRoles(previousReadLimitDefaults);
     for (const previous of previousReadLimitDefaults) {
       expect(migratedReadLimits.find((role) => role.id === previous.id)?.prompt).toBe(
-        DEFAULT_AGENT_ROLES.find((role) => role.id === previous.id)?.prompt,
+        ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === previous.id)?.prompt,
       );
     }
 
@@ -815,7 +978,7 @@ describe("ServerSettings agentRoles across versions", () => {
     const migrated = normalizeAgentRoles(previousDefaults);
     for (const previous of previousDefaults) {
       expect(migrated.find((role) => role.id === previous.id)?.prompt).toBe(
-        DEFAULT_AGENT_ROLES.find((role) => role.id === previous.id)?.prompt,
+        ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === previous.id)?.prompt,
       );
     }
 
@@ -828,11 +991,11 @@ describe("ServerSettings agentRoles across versions", () => {
   });
 
   it("encodes Planner, Coder, and Reviewer workflow rules and migrates previous defaults", () => {
-    const planner = DEFAULT_AGENT_ROLES.find((role) => role.id === "planner");
-    const coder = DEFAULT_AGENT_ROLES.find((role) => role.id === "coder");
-    const reviewer = DEFAULT_AGENT_ROLES.find((role) => role.id === "reviewer");
+    const planner = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "planner");
+    const coder = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "coder");
+    const reviewer = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "reviewer");
 
-    expect(planner?.prompt).toContain("Use the injected workspace context");
+    expect(planner?.prompt).toContain("Inspect the workspace directly");
     expect(planner?.prompt).toContain("ec_ws_map");
     expect(planner?.prompt).toContain("ec_ws_symbols");
     expect(planner?.prompt).toContain("acceptanceCriteria");
@@ -883,7 +1046,7 @@ describe("ServerSettings agentRoles across versions", () => {
     const migrated = normalizeAgentRoles(priorDefaults);
     for (const previous of priorDefaults) {
       expect(migrated.find((role) => role.id === previous.id)?.prompt).toBe(
-        DEFAULT_AGENT_ROLES.find((role) => role.id === previous.id)?.prompt,
+        ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === previous.id)?.prompt,
       );
     }
 
@@ -942,7 +1105,9 @@ describe("ServerSettings agentRoles across versions", () => {
 
     for (const candidate of intermediateDefaults) {
       const migrated = normalizeAgentRoles([candidate]);
-      const expectedPrompt = DEFAULT_AGENT_ROLES.find((role) => role.id === candidate.id)?.prompt;
+      const expectedPrompt = ALL_BUILT_IN_AGENT_ROLES.find(
+        (role) => role.id === candidate.id,
+      )?.prompt;
       expect(migrated[0]?.prompt).toBe(expectedPrompt);
       if (candidate.id === "reviewer") {
         expect(migrated[0]?.prompt).toContain("independent of implementer conclusions");
@@ -959,7 +1124,7 @@ describe("ServerSettings agentRoles across versions", () => {
 
   it("keeps read-only roles free of edits, routes FAIL reviews to implementation, and migrates prior defaults", () => {
     for (const roleId of ["planner", "designer", "reviewer", "inspector"] as const) {
-      const role = DEFAULT_AGENT_ROLES.find((candidate) => candidate.id === roleId);
+      const role = ALL_BUILT_IN_AGENT_ROLES.find((candidate) => candidate.id === roleId);
       expect(role?.prompt).toContain("read-only");
       expect(role?.prompt).not.toContain("ec_ws_replace");
       expect(role?.prompt).not.toContain("\u2014");
@@ -975,7 +1140,7 @@ describe("ServerSettings agentRoles across versions", () => {
       }
     }
 
-    const orchestrator = DEFAULT_AGENT_ROLES.find((role) => role.id === "orchestrator");
+    const orchestrator = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "orchestrator");
     expect(orchestrator?.prompt).toContain("Route FAIL findings to implementation");
     expect(orchestrator?.prompt).toContain('isolation "shared"');
     expect(orchestrator?.prompt).toContain("reuseWorktreeFromTaskId");
@@ -1018,7 +1183,7 @@ describe("ServerSettings agentRoles across versions", () => {
     const migrated = normalizeAgentRoles(priorDefaults);
     for (const candidate of priorDefaults) {
       expect(migrated.find((role) => role.id === candidate.id)?.prompt).toBe(
-        DEFAULT_AGENT_ROLES.find((role) => role.id === candidate.id)?.prompt,
+        ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === candidate.id)?.prompt,
       );
     }
 
@@ -1027,7 +1192,7 @@ describe("ServerSettings agentRoles across versions", () => {
     expect(
       normalizeAgentRoles([{ id: "planner", label: "Planner", prompt: headPreSimPlannerPrompt }])[0]
         ?.prompt,
-    ).toBe(DEFAULT_AGENT_ROLES.find((role) => role.id === "planner")?.prompt);
+    ).toBe(ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "planner")?.prompt);
 
     for (const roleId of [
       "orchestrator",
@@ -1043,7 +1208,7 @@ describe("ServerSettings agentRoles across versions", () => {
     }
   });
 
-  it("appends the Inspector role to a stored setting that has all five legacy builtins", () => {
+  it("preserves a stored roster with all five legacy built-ins", () => {
     const legacyRoles = [
       {
         id: "orchestrator",
@@ -1104,11 +1269,10 @@ describe("ServerSettings agentRoles across versions", () => {
       "coder",
       "designer",
       "reviewer",
-      "inspector",
     ]);
     for (const role of roles ?? []) {
       expect(role.prompt).toBe(
-        DEFAULT_AGENT_ROLES.find((candidate) => candidate.id === role.id)?.prompt,
+        ALL_BUILT_IN_AGENT_ROLES.find((candidate) => candidate.id === role.id)?.prompt,
       );
     }
   });

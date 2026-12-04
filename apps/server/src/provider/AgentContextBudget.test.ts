@@ -94,10 +94,10 @@ const leadPromptMeasurement = (mixed: boolean) => {
     planner,
     coder,
     reviewer,
-    designer,
-    inspector,
     ...(mixed
       ? {
+          designer,
+          inspector,
           researcher: {
             instanceId: claudeId,
             model: "claude-sonnet-4-6",
@@ -134,7 +134,7 @@ const leadPromptMeasurement = (mixed: boolean) => {
 };
 
 it.each([
-  { count: 5, mixed: false, budgetKey: "defaultTeamLeadPromptBytes" },
+  { count: 3, mixed: false, budgetKey: "defaultTeamLeadPromptBytes" },
   { count: 8, mixed: true, budgetKey: "mixedTeamLeadPromptBytes" },
 ] as const)(
   "keeps the $count-teammate first-turn lead prompt within 4,200 UTF-8 bytes",

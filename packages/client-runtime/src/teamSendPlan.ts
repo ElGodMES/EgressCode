@@ -405,19 +405,18 @@ export function resolveAvailableAgentRoles(
   },
 ): ReadonlyArray<AgentRole> {
   const includeSpecialists = options?.includeSpecialists ?? true;
-  if (!configuredRoles) {
-    return includeSpecialists ? ALL_BUILT_IN_AGENT_ROLES : DEFAULT_AGENT_ROLES;
-  }
-  const normalized = normalizeAgentRoles(configuredRoles);
-  if (!includeSpecialists) {
-    return normalized;
-  }
-  const seen = new Set(normalized.map((role) => role.id));
   const assignedIds = options?.assignedRoleIds ? new Set(options.assignedRoleIds) : null;
-  const extraSpecialists = SPECIALIST_AGENT_ROLES.filter(
-    (role) => !seen.has(role.id) && (assignedIds === null || assignedIds.has(role.id)),
+  if (!configuredRoles && assignedIds === null && includeSpecialists) {
+    return ALL_BUILT_IN_AGENT_ROLES;
+  }
+  const normalized = configuredRoles ? normalizeAgentRoles(configuredRoles) : DEFAULT_AGENT_ROLES;
+  if (!includeSpecialists) return normalized;
+  const seen = new Set(normalized.map((role) => role.id));
+  const catalog = assignedIds === null ? SPECIALIST_AGENT_ROLES : ALL_BUILT_IN_AGENT_ROLES;
+  const extraRoles = catalog.filter(
+    ({ id }) => !seen.has(id) && (assignedIds === null || assignedIds.has(id)),
   );
-  return extraSpecialists.length > 0 ? [...normalized, ...extraSpecialists] : normalized;
+  return extraRoles.length > 0 ? [...normalized, ...extraRoles] : normalized;
 }
 
 export function resolveRouteTeamPendingHandoffSelection(input: {

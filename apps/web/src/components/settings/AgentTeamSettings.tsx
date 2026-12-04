@@ -26,7 +26,6 @@ import {
   DEFAULT_AGENT_TEAMS,
   EXECUTION_MODES,
   MAX_ADAPTIVE_REVIEW_ROUNDS,
-  SPECIALIST_AGENT_ROLES,
   type AdaptiveExecutionSettings,
   type AgentRole,
   type AgentRoleAssignments,
@@ -84,10 +83,6 @@ const CAPABILITY_POLICY_OPTIONS: ReadonlyArray<CapabilityTogglePolicy> = [
   "disabled",
 ];
 const RESERVATION_CONFLICT_MODES: ReadonlyArray<ReservationConflictMode> = ["warn", "enforce"];
-const DEFAULT_ROLE_IDS = new Set(DEFAULT_AGENT_ROLES.map((role) => role.id));
-const ADDITIONAL_SPECIALIST_PRESETS = SPECIALIST_AGENT_ROLES.filter(
-  (role) => !DEFAULT_ROLE_IDS.has(role.id),
-);
 
 interface AgentTeamSettingsProps {
   readonly entries: ReadonlyArray<ProviderInstanceEntry>;
@@ -126,11 +121,11 @@ function copyAssignments(assignments: AgentRoleAssignments): Record<string, Mode
 
 function prunedAssignments(
   assignments: AgentRoleAssignments,
-  roleIds: ReadonlySet<string>,
+  removedIds: ReadonlySet<string>,
 ): AgentRoleAssignments {
   const next: Record<string, ModelSelection> = Object.create(null);
   for (const [roleId, selection] of Object.entries(assignments)) {
-    if (roleIds.has(roleId)) next[roleId] = selection;
+    if (!removedIds.has(roleId)) next[roleId] = selection;
   }
   return next;
 }
@@ -193,6 +188,10 @@ export function AgentTeamEditor({
     ? teams.findIndex((team) => team.id === selectedTeam.id)
     : -1;
 
+  const assignmentOnlyRoles: ReadonlyArray<AgentRole> = Object.keys(selectedTeam?.assignments ?? {})
+    .filter((id) => roles.every((role) => role.id !== id))
+    .map((id) => ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === id) ?? { id, label: id });
+
   const updateTeams = (nextTeams: ReadonlyArray<AgentTeam>, nextRoles = roles) => {
     update({
       agentTeams: nextTeams,
@@ -202,10 +201,14 @@ export function AgentTeamEditor({
 
   const setRoles = (next: ReadonlyArray<AgentRole>) => {
     const nextIds = new Set(next.map((role) => role.id));
-    const nextTeams = teams.map((team) => ({
-      ...team,
-      assignments: prunedAssignments(team.assignments, nextIds),
-    }));
+    const removedIds = new Set(roles.filter(({ id }) => !nextIds.has(id)).map(({ id }) => id));
+    const nextTeams =
+      removedIds.size === 0
+        ? teams
+        : teams.map((team) => ({
+            ...team,
+            assignments: prunedAssignments(team.assignments, removedIds),
+          }));
     update({
       agentTeams: nextTeams,
       ...mirrorLegacyTeamFields(nextTeams, next),
@@ -451,27 +454,32 @@ export function AgentTeamEditor({
           ) : null}
         </div>
       ) : null}
-      {(mixed ? [] : roles).map((role, index) => {
+      {(mixed ? [] : [...roles, ...assignmentOnlyRoles]).map((role, index) => {
+        const hasRoleDefinition = index < roles.length;
         const assigned = selectedTeam?.assignments[role.id] ?? null;
         return (
           <div key={role.id} className="space-y-1.5 rounded-md border border-border/60 px-3 py-2.5">
             <div className="flex flex-wrap items-center gap-1.5">
               <div className="w-36 shrink-0">
-                <Input
-                  aria-label={gt("{role} role name", { role: role.label })}
-                  size="compact"
-                  disabled={readOnly}
-                  key={role.label}
-                  defaultValue={role.label}
-                  onBlur={(event) => {
-                    const label = event.target.value.trim();
-                    if (label.length > 0 && label !== role.label) {
-                      const next = roles.slice();
-                      next[index] = { ...role, label };
-                      setRoles(next);
-                    }
-                  }}
-                />
+                {hasRoleDefinition ? (
+                  <Input
+                    aria-label={gt("{role} role name", { role: role.label })}
+                    size="compact"
+                    disabled={readOnly}
+                    key={role.label}
+                    defaultValue={role.label}
+                    onBlur={(event) => {
+                      const label = event.target.value.trim();
+                      if (label.length > 0 && label !== role.label) {
+                        const next = roles.slice();
+                        next[index] = { ...role, label };
+                        setRoles(next);
+                      }
+                    }}
+                  />
+                ) : (
+                  <span className="text-sm">{role.label}</span>
+                )}
               </div>
               {selectedTeam ? (
                 <>
@@ -504,35 +512,39 @@ export function AgentTeamEditor({
                     <T>Clear</T>
                   </Button>
                 ) : null}
-                <Button
-                  variant="ghost"
-                  size="icon-xs"
-                  disabled={readOnly}
-                  aria-label={gt("Remove {role}", { role: role.label })}
-                  onClick={() => setRoles(roles.filter((r) => r.id !== role.id))}
-                >
-                  <XIcon className="size-3.5" />
-                </Button>
+                {hasRoleDefinition ? (
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    disabled={readOnly}
+                    aria-label={gt("Remove {role}", { role: role.label })}
+                    onClick={() => setRoles(roles.filter((r) => r.id !== role.id))}
+                  >
+                    <XIcon className="size-3.5" />
+                  </Button>
+                ) : null}
               </div>
             </div>
-            <Textarea
-              aria-label={gt("{role} instructions", { role: role.label })}
-              disabled={readOnly}
-              key={role.prompt ?? ""}
-              rows={1}
-              spellCheck={false}
-              placeholder={gt("Instructions prepended to this role's prompt")}
-              defaultValue={role.prompt ?? ""}
-              onBlur={(event) => {
-                const prompt = event.target.value.trim();
-                if (prompt !== (role.prompt ?? "")) {
-                  const next = roles.slice();
-                  const { prompt: _previousPrompt, ...roleWithoutPrompt } = role;
-                  next[index] = prompt ? { ...role, prompt } : roleWithoutPrompt;
-                  setRoles(next);
-                }
-              }}
-            />
+            {hasRoleDefinition ? (
+              <Textarea
+                aria-label={gt("{role} instructions", { role: role.label })}
+                disabled={readOnly}
+                key={role.prompt ?? ""}
+                rows={1}
+                spellCheck={false}
+                placeholder={gt("Instructions prepended to this role's prompt")}
+                defaultValue={role.prompt ?? ""}
+                onBlur={(event) => {
+                  const prompt = event.target.value;
+                  if (prompt !== (role.prompt ?? "").replace(/\r\n?/gu, "\n")) {
+                    const next = roles.slice();
+                    const { prompt: _previousPrompt, ...roleWithoutPrompt } = role;
+                    next[index] = prompt.trim() ? { ...role, prompt } : roleWithoutPrompt;
+                    setRoles(next);
+                  }
+                }}
+              />
+            ) : null}
           </div>
         );
       })}
@@ -600,29 +612,6 @@ export function AgentTeamEditor({
               </Button>
             ) : null}
           </div>
-          {ADDITIONAL_SPECIALIST_PRESETS.some((preset) =>
-            roles.every((role) => role.id !== preset.id),
-          ) ? (
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-xs text-muted-foreground">
-                <T>Specialist presets:</T>
-              </span>
-              {ADDITIONAL_SPECIALIST_PRESETS.filter((preset) =>
-                roles.every((role) => role.id !== preset.id),
-              ).map((preset) => (
-                <Button
-                  key={preset.id}
-                  variant="outline"
-                  size="xs"
-                  disabled={readOnly}
-                  onClick={() => setRoles([...roles, { ...preset }])}
-                >
-                  <PlusIcon className="size-3.5" />
-                  {preset.label}
-                </Button>
-              ))}
-            </div>
-          ) : null}
         </div>
       ) : null}
     </div>

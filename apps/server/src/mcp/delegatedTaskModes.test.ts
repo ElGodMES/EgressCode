@@ -1,10 +1,10 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  ALL_BUILT_IN_AGENT_ROLES,
   DEFAULT_AGENT_ROLES,
   NodeId,
   ProviderInstanceId,
   SPECIALIST_AGENT_ROLE_IDS,
-  SPECIALIST_AGENT_ROLES,
   ThreadId,
 } from "@egresscode/contracts";
 import * as Effect from "effect/Effect";
@@ -563,7 +563,8 @@ it("marks Planner prompts and anchors both restricted role markers to the first 
   const planner = taskPrompt({ task: "Plan the work", role: "planner" });
   expect(isPlannerPrompt(planner)).toBe(true);
   expect(delegatedRoleFromPrompt(`Ultrathink:\r\n${planner}`)).toBe("planner");
-  expect(planner).toContain('role: "inspector"');
+  expect(planner).toContain("Inspect directly with ec_ws_search");
+  expect(planner).not.toContain('role: "inspector"');
   expect(planner).toContain(
     "PR, issue, CI, preview, theme, and workbench tools are omitted up front",
   );
@@ -613,16 +614,18 @@ it("injects configured or default operational briefs for implementation, review,
     ["design", "designer"],
     ["planner", "planner"],
   ] as const) {
-    const expectedBrief = DEFAULT_AGENT_ROLES.find((candidate) => candidate.id === roleId)!.prompt!;
+    const expectedBrief = ALL_BUILT_IN_AGENT_ROLES.find(
+      (candidate) => candidate.id === roleId,
+    )!.prompt!;
     const prompt = taskPrompt(
       { role, task: "Verify target module." },
-      { roles: DEFAULT_AGENT_ROLES },
+      { roles: ALL_BUILT_IN_AGENT_ROLES },
     );
     expect(prompt).toContain(expectedBrief);
     expect(delegatedRoleFromPrompt(prompt)).toBe(role);
   }
 
-  const customRoles = DEFAULT_AGENT_ROLES.map((role) =>
+  const customRoles = ALL_BUILT_IN_AGENT_ROLES.map((role) =>
     role.id === "reviewer"
       ? { ...role, prompt: "Custom Reviewer Brief: audit SQL queries and migrations." }
       : role.id === "inspector"
@@ -695,8 +698,7 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
   expect(planner.startsWith(PLANNER_PROMPT_MARKER)).toBe(true);
   expect(countOccurrences(planner, "Native -> eccode tools")).toBe(1);
   for (const snippet of [
-    '`delegate_task` (`role: "inspector"`, `title`, `mode: "wait"`)',
-    "`task_status`",
+    "Inspect directly with ec_ws_search",
     "`ec_checklist`",
     '`ec_scratchpad` (`action: "append"`)',
     "`ec_build_hint`",
@@ -715,7 +717,7 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
   expect(planner).not.toContain("Initial MCP tools: ec_ws_*");
   expect(planner).not.toContain("ec_ws_replace");
   expect(planner).not.toContain("ec_ws_recent");
-  expect(planner).toContain("exploratory dead-ends");
+  expect(planner).toContain("Stay read-only.");
 
   for (const role of ["implementation", "coder"] as const) {
     const prompt = taskPrompt(
@@ -781,7 +783,7 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
   }
 });
 
-it("aligns DEFAULT_AGENT_ROLES workspace read limits across all roles and preserves custom briefs verbatim", () => {
+it("aligns built-in workspace read limits across all roles and preserves custom briefs verbatim", () => {
   const sampleContext =
     '<preinjected_workspace_context root="/repo">\n### AGENTS.md\n# Rules\n</preinjected_workspace_context>';
   const staleWorkspaceReadLimits = [
@@ -806,14 +808,14 @@ it("aligns DEFAULT_AGENT_ROLES workspace read limits across all roles and preser
 
   for (const preinjectedRootContext of [undefined, sampleContext]) {
     for (const { role, roleId, hasToolMap } of roleCases) {
-      const expectedBrief = DEFAULT_AGENT_ROLES.find((entry) => entry.id === roleId)!.prompt!;
+      const expectedBrief = ALL_BUILT_IN_AGENT_ROLES.find((entry) => entry.id === roleId)!.prompt!;
       const prompt = taskPrompt(
         {
           role: role as NonNullable<Parameters<typeof taskPrompt>[0]["role"]>,
           task: `Execute ${role} check.`,
         },
         {
-          roles: DEFAULT_AGENT_ROLES,
+          roles: ALL_BUILT_IN_AGENT_ROLES,
           ...(preinjectedRootContext === undefined ? {} : { preinjectedRootContext }),
         },
       );
@@ -834,7 +836,7 @@ it("aligns DEFAULT_AGENT_ROLES workspace read limits across all roles and preser
 
   const customRolesBrief =
     "Custom user brief: keep <=6 slices/call, max_lines <= 200 / default 120, 600-line batch cap unchanged.";
-  const customRoles = DEFAULT_AGENT_ROLES.map((entry) =>
+  const customRoles = ALL_BUILT_IN_AGENT_ROLES.map((entry) =>
     entry.id === "designer" || entry.id === "coder"
       ? { ...entry, prompt: `${entry.label}: ${customRolesBrief}` }
       : entry,
@@ -866,9 +868,9 @@ it("aligns DEFAULT_AGENT_ROLES workspace read limits across all roles and preser
 });
 
 it("preserves leading role-header inference safety across updated Planner, Coder, and Reviewer default briefs", () => {
-  const plannerBrief = DEFAULT_AGENT_ROLES.find((role) => role.id === "planner")!.prompt!;
-  const coderBrief = DEFAULT_AGENT_ROLES.find((role) => role.id === "coder")!.prompt!;
-  const reviewerBrief = DEFAULT_AGENT_ROLES.find((role) => role.id === "reviewer")!.prompt!;
+  const plannerBrief = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "planner")!.prompt!;
+  const coderBrief = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "coder")!.prompt!;
+  const reviewerBrief = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "reviewer")!.prompt!;
 
   expect(resolveSpecialistRoleId(undefined, plannerBrief)).toBeUndefined();
   expect(isIndependentReviewerRole(undefined, plannerBrief)).toBe(false);
@@ -942,7 +944,7 @@ it("preserves leading role-header inference safety across updated Planner, Coder
 });
 
 it("infers built-in headerless specialist briefs and legacy headered briefs without false positives", () => {
-  const builtInRoles = [...DEFAULT_AGENT_ROLES, ...SPECIALIST_AGENT_ROLES];
+  const builtInRoles = ALL_BUILT_IN_AGENT_ROLES;
   const briefFor = (id: string) => builtInRoles.find((role) => role.id === id)!.prompt!;
 
   const specialistExpectations = [
@@ -1403,7 +1405,9 @@ describe("specialist agent roles and read-only guardrails", () => {
     }
 
     // Configured coder role takes priority over specialist fallback for implementer.
-    const configuredRoles = DEFAULT_AGENT_ROLES.map((role) =>
+    const configuredRoles = ALL_BUILT_IN_AGENT_ROLES.filter(
+      (role) => role.id !== "implementer",
+    ).map((role) =>
       role.id === "coder"
         ? {
             ...role,
@@ -1592,7 +1596,7 @@ describe("specialist agent roles and read-only guardrails", () => {
 
   it("explicit teammateId suppresses task-header role inference while keeping specialist guardrails", () => {
     const generalBrief = "General private instructions.\nKeep terminology aligned.";
-    const reviewerDefaultBrief = DEFAULT_AGENT_ROLES.find(
+    const reviewerDefaultBrief = ALL_BUILT_IN_AGENT_ROLES.find(
       (role) => role.id === "reviewer",
     )!.prompt!;
     const generalPrompt = taskPrompt(
@@ -1729,7 +1733,7 @@ describe("specialist agent roles and read-only guardrails", () => {
     ]) {
       const prompt = taskPrompt(request, {
         roles: [
-          ...DEFAULT_AGENT_ROLES.map((role) =>
+          ...ALL_BUILT_IN_AGENT_ROLES.map((role) =>
             role.id === "planner" ? { ...role, prompt: plannerBrief } : role,
           ),
           {

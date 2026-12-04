@@ -5,6 +5,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { vi } from "vite-plus/test";
 import {
   AgentRole,
+  ALL_BUILT_IN_AGENT_ROLES,
   CommandId,
   ContextTransferId,
   DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
@@ -116,6 +117,7 @@ import {
   resolveDelegatedTaskGitWorktree,
 } from "./delegatedTaskReceiptGitState.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { listEffectiveBotTeams, resolveBotTeamDispatchPlan } from "../auth/botTeamSend.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { buildUnavailableProviderSnapshot } from "../provider/unavailableProviderSnapshot.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -15286,7 +15288,11 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             "release-auditor": `Audit release notes.\n\n${"Compare the published notes to the release scope. ".repeat(18)}Check the private tail.`,
           };
           const customRoles = [
-            ...DEFAULT_AGENT_ROLES.map((role) =>
+            ...[
+              ...DEFAULT_AGENT_ROLES,
+              ALL_BUILT_IN_AGENT_ROLES.find(({ id }) => id === "designer")!,
+              ALL_BUILT_IN_AGENT_ROLES.find(({ id }) => id === "inspector")!,
+            ].map((role) =>
               role.id in customBriefs
                 ? { ...role, prompt: customBriefs[role.id as keyof typeof customBriefs] }
                 : role,
@@ -15557,7 +15563,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             );
             assert.include(
               prompts[2]!,
-              DEFAULT_AGENT_ROLES.find((role) => role.id === "designer")!.prompt!,
+              ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "designer")!.prompt!,
             );
             for (const [index, role] of (
               ["planner", "inspector", "general", "release-auditor", "general"] as const
@@ -22197,6 +22203,58 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
       ).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("dispatches the Inspector advertised by a slotless legacy bot send", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makePlanDelegationFixture(undefined, {
+        agentRoleAssignments: { orchestrator: briefSelection },
+      });
+      yield* Ref.set(fixture.rolesRef, [...DEFAULT_AGENT_ROLES]);
+      yield* Effect.gen(function* () {
+        const teams = yield* listEffectiveBotTeams();
+        assert.equal(
+          teams.teams[0]?.roles.find(({ roleId }) => roleId === "inspector")?.roleLabel,
+          "Inspector",
+        );
+        const plan = yield* resolveBotTeamDispatchPlan({
+          botName: "Release bot",
+          callerText: "Check the callers.",
+          isNewThread: true,
+        });
+        assert.isUndefined(plan.teamSlot);
+        const row = plan.dispatchText.split("\n").find((line) => line.startsWith("- Inspector ("));
+        assert.isDefined(row);
+        const selector =
+          /providerInstanceId "([^"]+)", model "([^"]+)". role "inspector".*teammateId "([^"]+)"/u.exec(
+            row!,
+          );
+        assert.isNotNull(selector);
+        const request = {
+          task: "Check the callers.",
+          role: "inspector" as const,
+          teammateId: selector![3]!,
+          target: {
+            providerInstanceId: ProviderInstanceId.make(selector![1]!),
+            model: selector![2]!,
+          },
+        };
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const wrongLane = yield* service
+          .delegateTask(fixture.planScope, { ...request, role: "review" })
+          .pipe(Effect.flip);
+        assert.equal(wrongLane.message, "role must match the selected teammate's lane.");
+        const unassigned = yield* service
+          .delegateTask(fixture.planScope, { ...request, teammateId: "designer", role: "design" })
+          .pipe(Effect.flip);
+        assert.equal(unassigned.message, "teammateId must name a configured teammate.");
+        yield* service.delegateTask(fixture.planScope, request);
+        const dispatched = (yield* Ref.get(fixture.dispatchedRef))[0]!;
+        assert.include(dispatched.childMessage, LEAF_INSPECTOR_PROMPT_MARKER);
+      }).pipe(
+        Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(fixture.dependencies))),
+      );
+    }),
+  );
+
   it.effect(
     "uses emitted leaf Inspector roster selectors to bypass Performance Inspector inference for Lead and Planner",
     () =>
@@ -22208,11 +22266,12 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           model: "claude-opus-4-6",
         };
         const sharedRoles = [
-          ...DEFAULT_AGENT_ROLES.map((role) =>
-            role.id === "inspector"
-              ? { ...role, prompt: inspectorBrief, routineModelSelection: briefSelection }
-              : role,
-          ),
+          ...DEFAULT_AGENT_ROLES,
+          {
+            ...ALL_BUILT_IN_AGENT_ROLES.find(({ id }) => id === "inspector")!,
+            prompt: inspectorBrief,
+            routineModelSelection: briefSelection,
+          },
           {
             id: "performance-specialist",
             label: "Performance Inspector",
@@ -22794,11 +22853,14 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           instanceId: ProviderInstanceId.make("claudeAgent"),
           model: "claude-opus-4-6",
         };
-        const uniqueRoles = DEFAULT_AGENT_ROLES.map((role) =>
-          role.id === "inspector"
-            ? { ...role, prompt: inspectorBrief, routineModelSelection: briefSelection }
-            : role,
-        );
+        const uniqueRoles = [
+          ...DEFAULT_AGENT_ROLES,
+          {
+            ...ALL_BUILT_IN_AGENT_ROLES.find(({ id }) => id === "inspector")!,
+            prompt: inspectorBrief,
+            routineModelSelection: briefSelection,
+          },
+        ];
         const leadPrompt = buildAgentTeamLeadPrompt({
           selections: [leadSelection, briefSelection],
           roleAssignments: {
@@ -23192,7 +23254,10 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
         };
         const sharedSelection = { instanceId: codexInstanceId, model: "gpt-5.4" };
         const configuredRoles = [
-          ...DEFAULT_AGENT_ROLES.map((role) =>
+          ...[
+            ...DEFAULT_AGENT_ROLES,
+            ALL_BUILT_IN_AGENT_ROLES.find(({ id }) => id === "designer")!,
+          ].map((role) =>
             role.id === "coder"
               ? { ...role, prompt: coderBrief, routineModelSelection: sharedSelection }
               : role.id === "designer"
@@ -23245,7 +23310,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
         assert.isDefined(coderLine);
         assert.equal(
           coderLine,
-          '- Coder (Codex): providerInstanceId "codex", model "gpt-5.4". role "implementation". Use for: scoped edits and targeted tests.',
+          '- Coder (Codex): providerInstanceId "codex", model "gpt-5.4". role "implementation". Use for: scoped edits, debugging, integration and targeted tests.',
         );
         const providerIdMatch = /providerInstanceId "([^"]+)"/.exec(coderLine!);
         const modelMatch = /model "([^"]+)"/.exec(coderLine!);

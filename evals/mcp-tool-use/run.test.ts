@@ -422,7 +422,7 @@ it("requires an absent model for the unknown Memory source eval", () => {
   )
     .trim()
     .split("\n")
-    .map(decodeDeviceCase)
+    .map((line) => decodeDeviceCase(line))
     .find((candidate) => candidate.id === "SIM-SOURCE-UNKNOWN")!;
   const grade = (input: Record<string, unknown>) =>
     failed(testCase.expect, {
@@ -1128,13 +1128,15 @@ it.each([
   expect(advisoryPasses([scratchpadCall("append", waiverNote), ...calls])).toBe(pass);
 });
 
-it.live("stock dry-run replays the shipped team lead prompt and tools for each cap case", () =>
+it.live("stock dry-run uses the shipped cap and Planner survey instructions", () =>
   Effect.sync(() => {
     const capCaseIds = orchestrationCases()
       .map((testCase) => testCase.id)
       .filter((id) => id.startsWith("cap-"));
     expect(capCaseIds).toContain("cap-first-progressive");
     expect(capCaseIds).toContain("cap-full-access");
+    expect(capCaseIds).toContain("cap-ordinary");
+    const caseIds = [...capCaseIds, "team-survey-uses-planner"];
 
     const stdout = NodeChildProcess.execFileSync(
       process.execPath,
@@ -1143,13 +1145,13 @@ it.live("stock dry-run replays the shipped team lead prompt and tools for each c
         "--cases",
         orchestrationCasesPath,
         "--case",
-        capCaseIds.join(","),
+        caseIds.join(","),
         "--dry-run",
       ],
       { encoding: "utf8" },
     );
     const requests = stdout.trim().split("\n");
-    expect(requests).toHaveLength(capCaseIds.length);
+    expect(requests).toHaveLength(caseIds.length);
     expect(
       requests.filter(
         (request) =>
@@ -1158,7 +1160,8 @@ it.live("stock dry-run replays the shipped team lead prompt and tools for each c
           request.includes("reserve scratchpad notes for disposition records"),
       ),
     ).toHaveLength(1);
-    for (const request of requests) {
+    for (const [index, request] of requests.entries()) {
+      const isSurvey = caseIds[index] === "team-survey-uses-planner";
       const body = JSON.parse(request) as {
         readonly messages: ReadonlyArray<{
           readonly content: ReadonlyArray<{ readonly text?: string }>;
@@ -1168,15 +1171,27 @@ it.live("stock dry-run replays the shipped team lead prompt and tools for each c
       const lead = body.messages
         .flatMap((m) => m.content)
         .find((block) => block.text?.includes("You are leading an agent team."))?.text;
-      expect(lead).toContain("known 1 root/surface");
-      expect(lead).toContain("8. Retry Coder verify");
-      expect(lead).toContain("never relabel/repurpose/add items to bypass");
-      expect(lead).toContain('action: "extend_cap"');
-      expect(lead).toContain("On `granted`, retry via `delegate_task`");
-      expect(lead).toContain("On `awaiting_user`, pause dependents");
+      expect(lead).toContain(
+        "For a known small change, use one checklist item, Coder, then Reviewer.",
+      );
+      expect(lead).toContain("Route FAIL findings to implementation in the owning checkout");
+      expect(lead).toContain(
+        'At a progress-backed cap, use ec_checklist(action:"extend_cap") once with the original item and a reason.',
+      );
+      expect(lead).toContain("Obtain approval for further extensions.");
+      if (isSurvey) {
+        expect(lead).toContain(
+          'Delegate read-only surveys to the assigned Planner with role "planner".',
+        );
+      }
       expect(lead?.split("\n").filter((line) => line.startsWith("- "))).toEqual([
-        '- Coder (Codex): providerInstanceId "codex", model "gpt-6.1-sol", options [{"id":"reasoningEffort","value":"high"}]. role "implementation". Use for: scoped edits and targeted tests.',
-        '- Reviewer (Claude): providerInstanceId "claudeAgent", model "claude-sonnet-5-5". role "review". Use for: independent read-only verification.',
+        ...(isSurvey
+          ? [
+              '- Planner (Codex): providerInstanceId "codex", model "gpt-6.1-sol", options [{"id":"reasoningEffort","value":"medium"}]. role "planner". Use for: read-only inspection, interaction design, performance and planning. teammateId "planner".',
+            ]
+          : []),
+        '- Coder (Codex): providerInstanceId "codex", model "gpt-6.1-sol", options [{"id":"reasoningEffort","value":"high"}]. role "implementation". Use for: scoped edits, debugging, integration and targeted tests.',
+        '- Reviewer (Claude): providerInstanceId "claudeAgent", model "claude-sonnet-5-5". role "review". Use for: independent read-only verification and security review.',
       ]);
       expect(request.includes("[team-lead]")).toBe(false);
       const systemLines = body.system.flatMap((block) => block.text.split("\n"));

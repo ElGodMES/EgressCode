@@ -1,4 +1,5 @@
 import {
+  ALL_BUILT_IN_AGENT_ROLES,
   DEFAULT_AGENT_ROLES,
   DEFAULT_AGENT_TEAMS,
   DEFAULT_UNIFIED_SETTINGS,
@@ -193,9 +194,15 @@ it("edits named teams independently at 300px and resets team defaults", async ()
     { id: "team2", label: "Team 2", assignments: { coder: coderSelection } },
   ];
 
-  await using _screen = await render(<ControlledAgentTeamSettings initialTeams={initialTeams} />, {
-    container: mount.container,
-  });
+  const legacyInspector = ALL_BUILT_IN_AGENT_ROLES.find(({ id }) => id === "inspector")!;
+  await using _screen = await render(
+    <ControlledAgentTeamSettings
+      initialTeams={initialTeams}
+      initialRoles={[...DEFAULT_AGENT_ROLES, legacyInspector]}
+    />,
+    { container: mount.container },
+  );
+  await expect.element(page.getByRole("textbox", { name: "Inspector role name" })).toBeVisible();
 
   // Verify 300px panel layout wraps without horizontal overflow on the priority list and role header row.
   const priorityList = page.getByRole("list", { name: "Agent teams, preferred first" }).element();
@@ -272,6 +279,12 @@ it("edits named teams independently at 300px and resets team defaults", async ()
   await expect.element(resetBtn).toBeVisible();
   await resetBtn.click();
   const resetPatch = state.onPatch.mock.calls.at(-1)?.[0] as Partial<UnifiedSettings> | undefined;
+  expect(resetPatch?.agentRoles?.map(({ id }) => id)).toEqual([
+    "orchestrator",
+    "planner",
+    "coder",
+    "reviewer",
+  ]);
   expect(resetPatch?.agentRoleAssignments).toEqual({});
   expect(resetPatch?.agentTeams).toEqual([
     { id: "team1", label: "Team 1", assignments: {} },
@@ -315,9 +328,29 @@ it("commits role renames on blur and preserves usageSaver when resetting adaptiv
   state.onPatch.mockReset();
   using mount = narrowContainer();
 
+  const inspectorSelection = createModelSelection(claudeInstanceId, "claude-sonnet-4-6", [
+    { id: "effort", value: "high" },
+  ]);
+
   function ControlledMixedSettings() {
     const [settings, setSettings] = useState<UnifiedSettings>(() => ({
       ...DEFAULT_UNIFIED_SETTINGS,
+      agentTeams: [
+        {
+          id: "release",
+          label: "Release",
+          assignments: {
+            coder: inspectorSelection,
+            inspector: inspectorSelection,
+            reviewer: inspectorSelection,
+          },
+        },
+        {
+          id: "fallback",
+          label: "Fallback",
+          assignments: { inspector: inspectorSelection },
+        },
+      ],
       adaptiveExecution: {
         ...DEFAULT_UNIFIED_SETTINGS.adaptiveExecution,
         executionMode: "hybrid",
@@ -360,6 +393,40 @@ it("commits role renames on blur and preserves usageSaver when resetting adaptiv
       ),
     )
     .toBe(true);
+
+  const renamePatch = state.onPatch.mock.calls.at(-1)?.[0] as Partial<UnifiedSettings>;
+  expect(renamePatch.agentTeams?.[0]?.assignments.inspector).toEqual(inspectorSelection);
+  expect(renamePatch.agentRoleAssignments?.inspector).toEqual(inspectorSelection);
+
+  await page.getByRole("textbox", { name: "Implementer instructions" }).fill("Check callers.");
+  await page.getByRole("textbox", { name: "Orchestrator role name" }).click();
+  const promptPatch = state.onPatch.mock.calls.at(-1)?.[0] as Partial<UnifiedSettings>;
+  expect(promptPatch.agentRoles?.find((role) => role.id === "coder")?.prompt).toBe(
+    "Check callers.",
+  );
+  expect(promptPatch.agentTeams?.[0]?.assignments.inspector).toEqual(inspectorSelection);
+
+  await page.getByRole("button", { name: "Remove Implementer", exact: true }).click();
+  const removalPatch = state.onPatch.mock.calls.at(-1)?.[0] as Partial<UnifiedSettings>;
+  expect(removalPatch.agentTeams?.[0]?.assignments).toEqual({
+    inspector: inspectorSelection,
+    reviewer: inspectorSelection,
+  });
+
+  await expect
+    .element(page.getByRole("button", { name: /^Release Inspector model\b/ }))
+    .toHaveTextContent("Sonnet 4.6High");
+  await page.getByRole("button", { name: "Clear Release Inspector model" }).click();
+  const clearPatch = state.onPatch.mock.calls.at(-1)?.[0] as Partial<UnifiedSettings>;
+  expect(clearPatch.agentTeams?.[0]?.assignments).toEqual({ reviewer: inspectorSelection });
+  expect(clearPatch.agentTeams?.[1]?.assignments.inspector).toEqual(inspectorSelection);
+  await expect
+    .element(page.getByRole("button", { name: /^Release Inspector model\b/ }))
+    .not.toBeInTheDocument();
+  await page.getByRole("button", { name: /^Fallback\b/ }).click();
+  await expect
+    .element(page.getByRole("button", { name: "Clear Fallback Inspector model" }))
+    .toBeVisible();
 
   const strategyReset = page.getByRole("button", { name: "execution strategy" });
   await expect.element(strategyReset).toBeVisible();

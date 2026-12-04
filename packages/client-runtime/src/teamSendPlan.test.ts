@@ -225,7 +225,7 @@ describe("explicit composer team slot", () => {
 });
 
 describe("teamSendPlan core team planning", () => {
-  it("builds initial and follow-up team plans with Flash inspector fallback and specialist roles", () => {
+  it("builds initial and follow-up team plans with assigned specialist roles and no implicit Inspector", () => {
     const specialistAssignments = new Map([
       ["orchestrator", orchestratorSel],
       ["coder", coderSel],
@@ -244,7 +244,7 @@ describe("teamSendPlan core team planning", () => {
     expect(initial?.promptEffort).toBe("high");
     expect(isAgentTeamThread([{ text: initial!.leadPrompt }])).toBe(true);
     expect(initial?.leadPrompt).toContain("Security Reviewer (Gemini)");
-    expect(initial?.leadPrompt).toContain("Inspector (Gemini)");
+    expect(initial?.leadPrompt).not.toContain("Inspector (Gemini)");
     expect(initial?.leadPrompt).toContain("User request:");
 
     const followUp = buildAgentTeamSendPlan({

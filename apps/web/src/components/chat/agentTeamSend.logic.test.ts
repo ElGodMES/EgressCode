@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 import { createModelSelection } from "@egresscode/shared/model";
 import { ProviderDriverKind, ProviderInstanceId } from "@egresscode/contracts";
-import { DEFAULT_AGENT_ROLES, normalizeAgentRoles } from "@egresscode/contracts/settings";
+import {
+  ALL_BUILT_IN_AGENT_ROLES,
+  DEFAULT_AGENT_ROLES,
+  normalizeAgentRoles,
+} from "@egresscode/contracts/settings";
 import {
   agentTeamSendBlockReason,
   buildAgentTeamSendPlan,
@@ -122,10 +126,10 @@ describe("Agent Team Send Plan", () => {
     expect(plan?.leadPrompt).toContain("Own delivery through integrated verification.");
     expect(isAgentTeamThread([{ text: plan!.leadPrompt }])).toBe(true);
     expect(plan?.leadPrompt).toContain(
-      '- Coder (Codex): providerInstanceId "codex-inst", model "gpt-4o". role "implementation". Use for: scoped edits and targeted tests.',
+      '- Coder (Codex): providerInstanceId "codex-inst", model "gpt-4o". role "implementation". Use for: scoped edits, debugging, integration and targeted tests.',
     );
     expect(plan?.leadPrompt).toContain(
-      '- Reviewer (Reviewer Prov): providerInstanceId "reviewer-inst", model "o3-mini". role "review". Use for: independent read-only verification.',
+      '- Reviewer (Reviewer Prov): providerInstanceId "reviewer-inst", model "o3-mini". role "review". Use for: independent read-only verification and security review.',
     );
     expect(plan?.leadPrompt).not.toContain("Brief:");
     expect(plan?.leadPrompt).not.toContain("Coder brief");
@@ -163,7 +167,7 @@ describe("Agent Team Send Plan", () => {
   });
 
   it("verifies Coder and Inspector default roles and resolves Flash-tier Inspector with low effort", () => {
-    const coder = DEFAULT_AGENT_ROLES.find((role) => role.id === "coder");
+    const coder = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "coder");
     expect(coder).toBeDefined();
     expect(coder?.label).toBe("Coder");
     expect(coder?.prompt).toContain(
@@ -185,7 +189,7 @@ describe("Agent Team Send Plan", () => {
     ] as const) {
       expect(coder?.prompt).toContain(tool);
     }
-    const inspector = DEFAULT_AGENT_ROLES.find((role) => role.id === "inspector");
+    const inspector = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "inspector");
     expect(inspector).toBeDefined();
     expect(inspector?.label).toBe("Inspector");
     expect(inspector?.prompt).toContain("read-only");
@@ -208,13 +212,16 @@ describe("Agent Team Send Plan", () => {
   });
 
   it("lists Inspector in the roster with an explicit providerInstanceId, model, and effort options", () => {
-    // No inspector assignment: the Flash-tier default fills it and lands in the roster.
+    const legacyRoles = [
+      ...DEFAULT_AGENT_ROLES,
+      ALL_BUILT_IN_AGENT_ROLES.find(({ id }) => id === "inspector")!,
+    ];
     const plan = buildAgentTeamSendPlan({
       selections: mockSelections,
       providerInstanceEntries: mockEntries,
       messageText: "Survey the codebase",
       roleAssignments: mockAssignments,
-      roles: DEFAULT_AGENT_ROLES,
+      roles: legacyRoles,
     });
     expect(plan?.leadPrompt).toContain(
       '- Inspector (Reviewer Prov): providerInstanceId "reviewer-inst", model "o3-mini", options [{"id":"reasoningEffort","value":"low"}]',
@@ -482,7 +489,7 @@ describe("Agent Team Send Plan", () => {
     expect(plan?.leadPrompt).not.toContain("drop-me");
   });
 
-  it("routes read-only probes to Inspector in the lead prompt", () => {
+  it("routes read-only probes to the assigned Planner", () => {
     const plan = buildAgentTeamSendPlan({
       selections: [mockSelections[0]!, mockSelections[1]!],
       providerInstanceEntries: mockEntries,
@@ -494,13 +501,15 @@ describe("Agent Team Send Plan", () => {
       roles: DEFAULT_AGENT_ROLES,
     });
     expect(plan?.leadPrompt).toContain(
-      "Use Inspector for missing facts, Designer for interaction decisions and Planner for multi-slice work.",
+      "Use the assigned Planner for missing facts, interaction design, performance investigation and multi-slice plans.",
     );
-    expect(plan?.leadPrompt).toContain('role "inspector". Use for: bounded read-only probes.');
-    expect(plan?.leadPrompt).toContain("Reuse Inspector `handoffTaskIds` for planning.");
+    expect(plan?.leadPrompt).not.toContain('role "inspector".');
+    expect(plan?.leadPrompt).toContain(
+      'Delegate read-only surveys to the assigned Planner with role "planner".',
+    );
   });
 
-  it("syncs stale legacy agentRoles prompts to compressed defaults and appends Inspector", () => {
+  it("syncs known legacy prompts without appending Inspector", () => {
     const legacyRoles = [
       {
         id: "orchestrator",
@@ -534,17 +543,16 @@ describe("Agent Team Send Plan", () => {
       },
     ];
     const normalized = normalizeAgentRoles(legacyRoles);
-    expect(normalized).toHaveLength(6);
+    expect(normalized).toHaveLength(5);
     expect(normalized.map((r) => r.id)).toEqual([
       "orchestrator",
       "planner",
       "coder",
       "designer",
       "reviewer",
-      "inspector",
     ]);
     for (const role of normalized) {
-      const expected = DEFAULT_AGENT_ROLES.find((d) => d.id === role.id);
+      const expected = ALL_BUILT_IN_AGENT_ROLES.find((d) => d.id === role.id);
       expect(role.prompt).toBe(expected?.prompt);
     }
     const plan = buildAgentTeamSendPlan({
@@ -593,10 +601,10 @@ describe("Agent Team Send Plan", () => {
     expect(plan?.leadPrompt.split("Own delivery through integrated verification.")).toHaveLength(2);
     expect(isAgentTeamThread([{ text: plan!.leadPrompt }])).toBe(true);
     expect(plan?.leadPrompt).toContain(
-      'role "implementation". Use for: scoped edits and targeted tests.',
+      'role "implementation". Use for: scoped edits, debugging, integration and targeted tests.',
     );
     expect(plan?.leadPrompt).toContain(
-      'role "review". Use for: independent read-only verification.',
+      'role "review". Use for: independent read-only verification and security review.',
     );
     expect(plan?.leadPrompt).not.toContain("Brief:");
     expect(plan?.leadPrompt).toContain(
@@ -674,7 +682,7 @@ describe("Agent Team Send Plan", () => {
     );
     expect(next.plan.leadPrompt).toContain("User follow-up request:");
     expect(next.plan.leadPrompt).toContain(
-      '- Implementer (Reviewer Prov): providerInstanceId "reviewer-inst", model "o3-mini". role "implementation". Use for: scoped edits and targeted tests.',
+      '- Implementer (Reviewer Prov): providerInstanceId "reviewer-inst", model "o3-mini". role "implementation". Use for: scoped edits, debugging, integration and targeted tests.',
     );
     expect(next.plan.leadPrompt).not.toContain("Updated brief");
     expect(next.plan.leadPrompt).not.toContain("Brief:");

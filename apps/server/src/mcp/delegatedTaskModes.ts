@@ -451,7 +451,6 @@ const INSPECTOR_TOOL_MAP = [
 
 const PLANNER_TOOL_MAP = [
   "Native -> eccode tools (`eccode.*`):",
-  '- Survey -> `delegate_task` (`role: "inspector"`, `title`, `mode: "wait"`), `task_status`.',
   '- Plan -> `ec_checklist`, `ec_scratchpad` (`action: "append"`), `ec_build_hint`.',
   "- Ground -> `ec_ws_map`, `ec_ws_symbols` (defs/refs).",
   "- Search -> `ec_ws_search` (limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend]).",
@@ -955,7 +954,7 @@ ${task}`;
 function plannerTaskPrompt(task: string, options?: DelegatedTaskPromptOptions): string {
   const brief =
     resolveDelegatedRoleBrief("planner", task, options) ??
-    'Plan read-only: ground in AGENTS.md, ec_ws_map, and ec_ws_symbols (or delegate_task with role: "inspector") to verify signatures/callers, then record scoped atomic ec_checklist specs (files, acceptanceCriteria, verifyCmd) without exploratory dead-ends.';
+    "Inspect directly with ec_ws_search, ec_ws_symbols and targeted ec_ws_read. Ground in AGENTS.md, resolve design or performance questions with evidence, and record scoped ec_checklist specs. Stay read-only.";
   const preinjected = hasActualPreinjectedWorkspaceContext(task, options);
   const configuredBrief = formatConfiguredRoleBrief(task, options);
   const body = preinjected

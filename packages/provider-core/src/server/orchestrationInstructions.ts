@@ -32,8 +32,14 @@ const EC_CODE_ORCHESTRATOR_TEAM_LEAD_BULLET =
 const EC_CODE_ORCHESTRATOR_RESOLVED_TEAM_LEAD_BULLET =
   '- Orchestrator leading an agent team: drive all checklist items; use `mode:"wait"` (`timeoutMs <= 150000` on ACP callers, up to `300000` otherwise) for one sequential blocker and `mode:"async"` for parallel work. On wake, call `task_status` only if `recordToScratchpad` was omitted or full details are needed; land verified parallel `isolation:"worktree"` diffs cleanly into the parent checkout before dependent waves and final verification. Never stop after planning or one task; finish only when all items pass review.';
 
-const workspaceExplorationBullet = (resolvedTeamLead: boolean): string =>
-  `- Workspace exploration: route read-only codebase surveys to a leaf Inspector via \`delegate_task\` with \`role:"inspector"\` (${resolvedTeamLead ? 'up to 3 active per thread; `mode:"wait"` for 1 or `mode:"async"` for disjoint scopes' : 'one active per thread; `mode:"wait"` when you need the brief'}). Workers and the orchestrator may delegate; the Inspector child is read-only and cannot delegate further. For a quick slice yourself, use \`ec_ws_map\`/\`ec_ws_search\`/\`ec_ws_symbols\`/\`ec_ws_read\`/\`ec_ws_recent\`. Do not pull whole files into context, open an LSP, or write through those tools. One \`ec_ws_map\` discovers \`roots\`; pass \`root\` for another folder; \`ec_lesson_read\` once per root; call \`ec_build_hint\` with the files the build reads or writes, and wait only when a hint reports a live thread on one of them.`;
+const workspaceExplorationBullet = (resolvedTeamLead: boolean, delegatedRole?: string): string => {
+  if (delegatedRole === "planner") {
+    return "- Workspace exploration: Perform read-only codebase surveys yourself using bounded `ec_ws_map`/`ec_ws_search`/`ec_ws_symbols`/`ec_ws_read`/`ec_ws_recent` calls. Do not pull whole files into context, open an LSP, or write through those tools. One `ec_ws_map` discovers `roots`; pass `root` for another folder and call `ec_lesson_read` once per root.";
+  }
+  return resolvedTeamLead
+    ? '- Workspace exploration: send read-only surveys to the assigned Planner via `delegate_task` with `role:"planner"`. Use another survey teammate only when listed in the supplied roster. If none is assigned, use bounded `ec_ws_*` reads yourself.'
+    : `- Workspace exploration: route read-only codebase surveys to a leaf Inspector via \`delegate_task\` with \`role:"inspector"\` (one active per thread; \`mode:"wait"\` when you need the brief). Workers and the orchestrator may delegate; the Inspector child is read-only and cannot delegate further. For a quick slice yourself, use \`ec_ws_map\`/\`ec_ws_search\`/\`ec_ws_symbols\`/\`ec_ws_read\`/\`ec_ws_recent\`. Do not pull whole files into context, open an LSP, or write through those tools. One \`ec_ws_map\` discovers \`roots\`; pass \`root\` for another folder; \`ec_lesson_read\` once per root; call \`ec_build_hint\` with the files the build reads or writes, and wait only when a hint reports a live thread on one of them.`;
+};
 
 /** Delegated roles whose trimmed MCP surface drops top-level-only tools. */
 const EC_CODE_ACP_SUBAGENT_ROLES: ReadonlySet<string> = new Set([
@@ -233,7 +239,7 @@ const adaptiveOrchestrationSections = (
             ? EC_CODE_ORCHESTRATOR_RESOLVED_TEAM_LEAD_BULLET
             : EC_CODE_ORCHESTRATOR_TEAM_LEAD_BULLET,
         ]),
-    workspaceExplorationBullet(resolvedTeamLead),
+    workspaceExplorationBullet(resolvedTeamLead, delegatedRole),
   ];
 
   return [
@@ -283,7 +289,7 @@ ${rosterResolved ? EC_CODE_ORCHESTRATION_RESOLVED_ROSTER_BULLET : EC_CODE_ORCHES
         : `
 ${resolvedTeamLead ? EC_CODE_ORCHESTRATOR_RESOLVED_TEAM_LEAD_BULLET : EC_CODE_ORCHESTRATOR_TEAM_LEAD_BULLET}`
     }
-${workspaceExplorationBullet(resolvedTeamLead)}`,
+${workspaceExplorationBullet(resolvedTeamLead, delegatedRole)}`,
     simMemoryIsolationSection(),
     [
       ...(subagent

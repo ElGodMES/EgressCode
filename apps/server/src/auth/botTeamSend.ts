@@ -1,4 +1,5 @@
 import {
+  ALL_BUILT_IN_AGENT_ROLES,
   DEFAULT_AGENT_ROLES,
   DEFAULT_AGENT_TEAMS,
   isProviderAvailable,
@@ -169,7 +170,7 @@ const buildResolvedBotTeams = (input: {
       );
       const roleLabel =
         rolesCatalog.find((candidate) => candidate.id === roleId)?.label ??
-        DEFAULT_AGENT_ROLES.find((candidate) => candidate.id === roleId)?.label ??
+        ALL_BUILT_IN_AGENT_ROLES.find((candidate) => candidate.id === roleId)?.label ??
         roleId;
       roleEntries.push({
         roleId,

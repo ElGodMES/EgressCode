@@ -1,4 +1,5 @@
 import {
+  ALL_BUILT_IN_AGENT_ROLES,
   DEFAULT_AGENT_ROLES,
   legacyTeam2Assignments,
   normalizeAgentRoles,
@@ -23,9 +24,8 @@ const PREVIOUS_PROSE_TEAM_LEAD_INSTRUCTIONS = [
   'At a progress-backed cap, use ec_checklist(action:"extend_cap") once with the original item and a reason. Obtain approval for further extensions. Replan repeated failures and preserve item history. Record advisory dispositions in ec_scratchpad. Complete items with verificationEvidence after PASS. Run integrated verification and report results, uncertainty and blockers.',
 ].join("\n\n");
 
-const TEAM_LEAD_INSTRUCTIONS = `${PREVIOUS_PROSE_TEAM_LEAD_INSTRUCTIONS}
-
-SIM memory: reuse evidence lessons; log cause/rationale/prediction/observation/model/domain on recurring fixes. Manual global promotion; reviewers/read-only never write memory. Branch isolation: never edit master/main in shared checkouts; use ec/<task> branch + worktree, verify, merge after review.`;
+const TEAM_LEAD_SIM_INSTRUCTIONS = `SIM memory: reuse evidence lessons; log cause/rationale/prediction/observation/model/domain on recurring fixes. Manual global promotion; reviewers/read-only never write memory. Branch isolation: never edit master/main in shared checkouts; use ec/<task> branch + worktree, verify, merge after review.`;
+const PREVIOUS_SIM_PROSE_TEAM_LEAD_INSTRUCTIONS = `${PREVIOUS_PROSE_TEAM_LEAD_INSTRUCTIONS}\n\n${TEAM_LEAD_SIM_INSTRUCTIONS}`;
 
 // Keep recognizing queued wrappers from prior numbered rule generations.
 const TEAM_LEAD_CAP_RULE = `   Use \`ec_checklist\` (\`action: "extend_cap"\`, original \`checklistItemId\`, \`reason\`) for the exact \`additionalReviewRounds\` and \`additionalFixRounds\` (0 if excluded). At the extension ceiling request +1 fix/+0 reviews.
@@ -102,8 +102,18 @@ const LEGACY_TEAM_LEAD_INSTRUCTIONS = `${LEGACY_TEAM_LEAD_HEADER}
     - Use the returned \`summary\` after \`mode: "wait"\`. For \`mode: "async"\` wakeups, call \`task_status\` only if no recordToScratchpad or details needed.
     - Dispatch zero-chat/zero-scratchpad Reviewer (role: "review", omit recordToScratchpad; pass checklistItemId + \`handoffTaskIds: [coderTaskId]\`; ec_diff+ec_verify). Orchestrator marks ec_checklist completed with verificationEvidence only after Reviewer PASS. Finish when ALL checklist items are completed and verified by Reviewer.`;
 
+const TEAM_LEAD_PROSE_INSTRUCTIONS = `${TEAM_LEAD_HEADER}\n\n${
+  DEFAULT_AGENT_ROLES.find(({ id }) => id === "orchestrator")?.prompt?.replace(
+    / Follow the SIM memory and branch-isolation rules\.$/u,
+    "",
+  ) ?? ""
+}`;
+const TEAM_LEAD_INSTRUCTIONS = `${TEAM_LEAD_PROSE_INSTRUCTIONS}\n\n${TEAM_LEAD_SIM_INSTRUCTIONS}`;
+
 const RECOGNIZED_TEAM_LEAD_INSTRUCTIONS = [
   TEAM_LEAD_INSTRUCTIONS,
+  TEAM_LEAD_PROSE_INSTRUCTIONS,
+  PREVIOUS_SIM_PROSE_TEAM_LEAD_INSTRUCTIONS,
   PREVIOUS_PROSE_TEAM_LEAD_INSTRUCTIONS,
   SIM_NUMBERED_TEAM_LEAD_INSTRUCTIONS,
   PREVIOUS_SIM_NUMBERED_TEAM_LEAD_INSTRUCTIONS,
@@ -116,16 +126,18 @@ const RECOGNIZED_TEAM_LEAD_INSTRUCTIONS = [
   LEGACY_TEAM_LEAD_INSTRUCTIONS.replace(LEGACY_TEAM_LEAD_HEADER, TEAM_LEAD_HEADER),
 ] as const;
 
-const TEAM_PLANNER_INSTRUCTIONS = `Reuse Inspector \`handoffTaskIds\` for planning.`;
+const TEAM_PLANNER_INSTRUCTIONS =
+  'Delegate read-only surveys to the assigned Planner with role "planner".';
+const PREVIOUS_TEAM_PLANNER_INSTRUCTIONS = `Reuse Inspector \`handoffTaskIds\` for planning.`;
 const LEGACY_TEAM_PLANNER_INSTRUCTIONS = `Multi-step: Planner first (role: "planner"); reuse Inspector \`handoffTaskIds\`.`;
 
 const TEAM_LEAD_FOLLOWUP_INSTRUCTIONS = `You are leading this agent team. Read \`ec_checklist\` and \`ec_scratchpad\` if current state is missing. Turn 1 team instructions and teammate roster still apply.`;
 
 const BUILTIN_TEAMMATE_CAPABILITIES = new Map<string, readonly [OrchestratorMcpTaskRole, string]>([
-  ["planner", ["planner", "read-only planning"]],
-  ["coder", ["implementation", "scoped edits and targeted tests"]],
+  ["planner", ["planner", "read-only inspection, interaction design, performance and planning"]],
+  ["coder", ["implementation", "scoped edits, debugging, integration and targeted tests"]],
   ["designer", ["design", "UI/UX specs, visual checks"]],
-  ["reviewer", ["review", "independent read-only verification"]],
+  ["reviewer", ["review", "independent read-only verification and security review"]],
   ["inspector", ["inspector", "bounded read-only probes"]],
   ["architect", ["planner", "read-only system boundaries, contracts, and workstream splits"]],
   ["researcher", ["research", "read-only research"]],
@@ -336,7 +348,11 @@ function requestAfterTeamLeadRules(prompt: string, offset: number): string | und
   const start = prompt.indexOf(marker, rulesEnd);
   if (start === -1) return undefined;
   let middle = prompt.slice(rulesEnd, start);
-  for (const instructions of [TEAM_PLANNER_INSTRUCTIONS, LEGACY_TEAM_PLANNER_INSTRUCTIONS]) {
+  for (const instructions of [
+    TEAM_PLANNER_INSTRUCTIONS,
+    PREVIOUS_TEAM_PLANNER_INSTRUCTIONS,
+    LEGACY_TEAM_PLANNER_INSTRUCTIONS,
+  ]) {
     if (middle.startsWith(`\n\n${instructions}`)) {
       middle = middle.slice(2 + instructions.length);
       break;
@@ -387,12 +403,7 @@ export function buildAgentTeamLeadPrompt(input: {
   ) {
     effectiveRoleAssignments.set("inspector", input.defaultInspectorSelection);
   }
-  const leadBase =
-    input.selections.find(
-      (selection) =>
-        selection.instanceId === orchestratorAssignment.instanceId &&
-        selection.model === orchestratorAssignment.model,
-    ) ?? orchestratorAssignment;
+  const leadBase = orchestratorAssignment;
   const leadProvider = input.providerFor(leadBase.instanceId);
   if (!leadProvider?.enabled || !leadProvider.isAvailable || leadProvider.status !== "ready") {
     return null;
@@ -456,7 +467,12 @@ export function formatAgentTeamLeadPrompt(input: {
   };
   const coveredModels = new Set<string>();
   const rosterLines: string[] = [];
-  for (const role of input.roles) {
+  const configuredIds = new Set(input.roles.map(({ id }) => id));
+  const missingAssignedRoles = ALL_BUILT_IN_AGENT_ROLES.filter(
+    ({ id }) => !configuredIds.has(id) && input.roleAssignments.has(id),
+  );
+  const roster = [...input.roles, ...missingAssignedRoles];
+  for (const role of roster) {
     if (role.id === "orchestrator") continue;
     const assigned = input.roleAssignments.get(role.id);
     if (!assigned) continue;
@@ -475,11 +491,8 @@ export function formatAgentTeamLeadPrompt(input: {
   }
   const orchestratorPrompt = input.roles.find((role) => role.id === "orchestrator")?.prompt;
   const defaultPrompt = DEFAULT_AGENT_ROLES.find((role) => role.id === "orchestrator")?.prompt;
-  const hasPlannerTeammate = input.roles.some(
-    (role) =>
-      role.id !== "orchestrator" &&
-      (role.id === "planner" || role.label.toLowerCase().includes("planner")) &&
-      input.roleAssignments.has(role.id),
+  const hasPlannerTeammate = roster.some(
+    ({ id }) => id === "planner" && input.roleAssignments.has(id),
   );
   return [
     orchestratorPrompt !== defaultPrompt ? orchestratorPrompt?.trim() : null,

@@ -277,7 +277,11 @@ describe("EC orchestration instructions", () => {
       assert.include(text, "Teammates are pre-resolved");
       assert.include(text, "at most one `in_progress` item per assignee");
       assert.include(text, "timeoutMs <= 150000");
-      assert.include(text, "up to 3 active per thread");
+      assert.include(
+        text,
+        'send read-only surveys to the assigned Planner via `delegate_task` with `role:"planner"`',
+      );
+      assert.notInclude(text, "route read-only codebase surveys to a leaf Inspector");
       assert.include(
         text,
         'land verified parallel `isolation:"worktree"` diffs cleanly into the parent checkout before dependent waves and final verification',
@@ -293,11 +297,46 @@ describe("EC orchestration instructions", () => {
     }
   });
 
-  it("keeps subagent surfaces untouched when rosterResolved is true", () => {
+  it.each([
+    { mode: "ordinary", adaptive: {} },
+    {
+      mode: "adaptive team",
+      adaptive: {
+        resolvedExecutionMode: "team",
+        activatedCapabilities: ["team", "checklist", "scratchpad"],
+      } as const,
+    },
+  ])("gives the delegated ACP Planner direct survey guidance in $mode", ({ adaptive }) => {
+    const state = {
+      interactionMode: "plan",
+      hasEcMcp: true,
+      hasDeviceTools: false,
+      ...adaptive,
+    } as const;
+    const prompt = "Survey the repository and report your findings.";
+
+    for (const rosterResolved of [true, false]) {
+      const planner = ecAcpPromptWithInstructions({
+        prompt,
+        state: { ...state, rosterResolved, delegatedRole: "planner" },
+      });
+      assert.notInclude(planner, "route read-only codebase surveys to a leaf Inspector");
+      assert.include(planner, "Perform read-only codebase surveys yourself");
+      assert.include(planner, "`ec_ws_read`");
+      assert.include(planner, prompt);
+    }
+
+    const legacyInspector = ecAcpPromptWithInstructions({
+      prompt,
+      state: { ...state, rosterResolved: true, delegatedRole: "inspector" },
+    });
+    assert.include(legacyInspector, "the Inspector child is read-only and cannot delegate further");
+  });
+
+  it("keeps non-Planner subagent surfaces untouched when rosterResolved is true", () => {
     for (const delegatedRole of [
       "coder",
       "implementation",
-      "planner",
       "inspector",
       "reviewer",
       "review",
@@ -346,8 +385,9 @@ describe("EC orchestration instructions", () => {
       resolvedExecutionMode: "team",
       activatedCapabilities: ["team", "checklist", "scratchpad"],
     }).join("\n\n");
-    assert.include(designAcp, "## Egress Code browser");
-    assert.include(designAcp, "## Egress Code devices");
+    assert.notInclude(designAcp, "## Egress Code browser");
+    assert.notInclude(designAcp, "## Egress Code devices");
+    assert.include(designAcp, "### Visuals");
     for (const text of [designAcp, designAdaptive]) {
       assert.notInclude(text, "Orchestrator leading an agent team");
       assert.notInclude(text, "Team delegation:");

@@ -70,7 +70,7 @@ describe("SIM memory instruction propagation", () => {
     expect(Buffer.byteLength(BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS, "utf8")).toBeLessThan(335);
     expect(Buffer.byteLength(STANDING_CHILD_PREAMBLE, "utf8")).toBeLessThanOrEqual(1300);
     for (const readOnlyId of ["planner", "designer", "reviewer", "inspector"] as const) {
-      const prompt = DEFAULT_AGENT_ROLES.find((role) => role.id === readOnlyId)?.prompt ?? "";
+      const prompt = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === readOnlyId)?.prompt ?? "";
       expect(prompt).not.toContain("ec_lesson_add");
     }
   });
@@ -165,19 +165,40 @@ describe("SIM memory instruction propagation", () => {
     }
   });
 
-  it("migrates all 14 immediate pre-SIM built-in defaults and the pre-SIM em-dash orchestrator while preserving custom prompts", () => {
-    const simSuffix = " Follow the SIM memory and branch-isolation rules.";
-    const immediatePreSimRoles = ALL_BUILT_IN_AGENT_ROLES.map((role) => {
-      const prompt = role.prompt;
-      expect(prompt?.endsWith(simSuffix)).toBe(true);
-      if (prompt === undefined) {
-        throw new Error(`Expected built-in role ${role.id} to define prompt`);
-      }
-      return {
-        ...role,
-        prompt: prompt.slice(0, -simSuffix.length),
-      };
-    });
+  it("migrates frozen stock prompts from before and after the SIM rollout while preserving custom prompts", () => {
+    const historicalRoles = [
+      {
+        id: "architect",
+        label: "Architect",
+        prompt:
+          "Team Architect (read-only). Evaluate system boundaries, data flow, wire contracts, and cross-surface invariants using bounded ec_ws_read and ec_ws_search slices. Return concise architectural decisions, interface contracts, failure modes, and file-disjoint workstream splits. Never edit source files.",
+      },
+      {
+        id: "researcher",
+        label: "Researcher",
+        prompt:
+          "Team Researcher (read-only). Investigate codebase symbols, runtime paths, and documentation using bounded ec_ws_read and ec_ws_search calls. Return verified facts with exact path:line citations, explicit coverage limits, and open questions without duplicating completed surveys. Never edit source files.",
+      },
+      {
+        id: "implementer",
+        label: "Implementer",
+        prompt:
+          "Team Implementer. Execute scoped implementation slices strictly inside your assigned files and worktree root using batched ec_ws_read and ec_ws_replace. Follow existing repo conventions, verify with scoped eccode.ec_verify, and return changed file:line locations plus verbatim verification output.",
+      },
+      {
+        id: "test-engineer",
+        label: "Test Engineer",
+        prompt:
+          "Team Test Engineer. Design and run deterministic, behavior-focused tests covering edge cases, replay compatibility, and regressions without wall-clock sleeps or flaky mocks. Verify with scoped eccode.ec_verify and report coverage gaps and verbatim test results.",
+      },
+      {
+        id: "debugger",
+        label: "Debugger",
+        prompt:
+          "Team Debugger. Reproduce failures deterministically, isolate root cause before changing code, and prove a failing regression test before applying the minimal fix. Verify with scoped eccode.ec_verify and report the trigger, root cause, fix, and verification output." +
+          " Follow the SIM memory and branch-isolation rules.",
+      },
+    ];
     const customRole = {
       id: "custom-specialist",
       label: "Custom Specialist",
@@ -189,9 +210,10 @@ describe("SIM memory instruction propagation", () => {
       prompt: "User customized coder prompt.",
     };
 
-    const migrated = normalizeAgentRoles([...immediatePreSimRoles, customRole]);
-    for (const expected of ALL_BUILT_IN_AGENT_ROLES) {
-      expect(migrated.find((role) => role.id === expected.id)?.prompt).toBe(expected.prompt);
+    const migrated = normalizeAgentRoles([...historicalRoles, customRole]);
+    for (const historical of historicalRoles) {
+      const expected = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === historical.id);
+      expect(migrated.find((role) => role.id === historical.id)?.prompt).toBe(expected?.prompt);
     }
     expect(migrated.find((role) => role.id === customRole.id)?.prompt).toBe(customRole.prompt);
 
@@ -252,9 +274,23 @@ describe("SIM memory instruction propagation", () => {
     const currentLaunchPrompt = `${lead!.leadPrompt}\nFix the bug.`;
     expect(initialAgentTeamRequest(currentLaunchPrompt)).toBe("Fix the bug.");
 
-    const preSimProseLeadPrompt = lead!.leadPrompt.replace(/\n\nSIM memory:[^\n]*/u, "");
-    expect(preSimProseLeadPrompt).not.toBe(lead!.leadPrompt);
-    expect(initialAgentTeamRequest(`${preSimProseLeadPrompt}\nFix the bug.`)).toBe("Fix the bug.");
+    const previousProseLeadPrompt = lead!.leadPrompt.replace(
+      "Use the assigned Planner for missing facts, interaction design, performance investigation and multi-slice plans. Use additional roles only when listed in the roster.",
+      "Use Inspector for missing facts, Designer for interaction decisions and Planner for multi-slice work.",
+    );
+    expect(previousProseLeadPrompt).not.toBe(lead!.leadPrompt);
+    for (const tail of [
+      "Reuse Inspector `handoffTaskIds` for planning.",
+      'Multi-step: Planner first (role: "planner"); reuse Inspector `handoffTaskIds`.',
+    ]) {
+      const priorPrompt = previousProseLeadPrompt.replace(
+        "User request:",
+        `${tail}\n\nUser request:`,
+      );
+      const preSimPrompt = priorPrompt.replace(/\n\nSIM memory:[^\n]*/u, "");
+      expect(initialAgentTeamRequest(`${priorPrompt}\nFix the bug.`)).toBe("Fix the bug.");
+      expect(initialAgentTeamRequest(`${preSimPrompt}\nFix the bug.`)).toBe("Fix the bug.");
+    }
 
     const legacyRules1To12Prompt = `You are leading an agent team.
 1. Turn 1 gaps only: pass providerInstanceId, model, title, \`target.options\`. Q&A direct. Fast path (<=2 files, known 1 root/surface): skip Planner -> Coder -> Reviewer; else probes/design -> Planner -> Coder -> Reviewer. \`tier: "routine"\` sweeps; \`tier: "complex"\` arch/security/multi-file. Sequential/dirty: \`isolation: "shared"\`+wait (ACP \`timeoutMs <= 150000\`); parallel: \`isolation: "worktree"\`+async; waitTimedOut: end turn. Transient disconnect: retry once with same \`clientRequestId\`; recover: \`resumeFromTaskId\`.

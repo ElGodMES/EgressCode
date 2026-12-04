@@ -753,7 +753,12 @@ const visibleEgressCode = (options: {
  * `browser` say whether the thread holds the `device` and `preview` capabilities, as agent device
  * and browser access decide.
  */
-const claudeQueryOptions = (model: Model, device = true, browser = true) => {
+const claudeQueryOptions = (
+  model: Model,
+  device = true,
+  browser = true,
+  rosterResolved = false,
+) => {
   // Refs whose text follows a capability read its flag; older ones ignore it.
   const input: Parameters<typeof makeClaudeQueryOptions>[0] & {
     readonly deviceToolsAvailable?: boolean;
@@ -766,13 +771,19 @@ const claudeQueryOptions = (model: Model, device = true, browser = true) => {
     mcpServers: { eccode: { type: "http", url: "http://127.0.0.1/mcp" } },
     deviceToolsAvailable: device,
     browserToolsAvailable: browser,
+    rosterResolved,
   };
   return makeClaudeQueryOptions(input);
 };
 
 /** Text EC appends to Claude Code's system prompt. Delegated children get the same text. */
-export const ecSystemAppend = (model: Model, device = true, browser = true) => {
-  const { systemPrompt } = claudeQueryOptions(model, device, browser);
+export const ecSystemAppend = (
+  model: Model,
+  device = true,
+  browser = true,
+  rosterResolved = false,
+) => {
+  const { systemPrompt } = claudeQueryOptions(model, device, browser, rosterResolved);
   if (isRecord(systemPrompt) && systemPrompt.type === "preset" && systemPrompt.append) {
     return systemPrompt.append;
   }
@@ -898,7 +909,7 @@ export const buildBase = (
   const { model } = options;
   const append = options.nativeSubagent
     ? ""
-    : ecSystemAppend(model, options.deviceAccess, options.browserAccess);
+    : ecSystemAppend(model, options.deviceAccess, options.browserAccess, options.teamLead);
   const modelLine = `You are powered by the model named ${MODELS[model]}. The exact model ID is ${model}.`;
   const joined = systemTexts.join("\n");
   // The capture's home directory names its user. Cases use `/home/user` paths instead.
@@ -1007,6 +1018,7 @@ const buildCodexBase = (
   const context = buildCodexAdditionalContext(
     { model: options.model, reasoningEffort: effort },
     { browser: options.browserAccess ?? true, device: options.deviceAccess ?? true },
+    options.teamLead,
   );
   input.push(
     ...Object.entries(context).map(([key, entry]) => message(`<${key}>${entry.value}</${key}>`)),
@@ -1362,7 +1374,7 @@ const loadTools = (tools: Array<ApiTool>, id: string, found: ReadonlyArray<ApiTo
   return { type: "tool_result", tool_use_id: id, content };
 };
 
-const teamLeadPrompt = (base: Base) => {
+const teamLeadPrompt = (base: Base, includePlanner: boolean) => {
   const lead = {
     instanceId: ProviderInstanceId.make(base.codex ? "codex" : CLAUDE_PROVIDER),
     model: base.model,
@@ -1376,11 +1388,17 @@ const teamLeadPrompt = (base: Base) => {
     instanceId: ProviderInstanceId.make(CLAUDE_PROVIDER),
     model: "claude-sonnet-5-5",
   };
+  const planner = {
+    instanceId: ProviderInstanceId.make("codex"),
+    model: "gpt-6.1-sol",
+    options: [{ id: "reasoningEffort", value: "medium" }],
+  };
   return formatAgentTeamLeadPrompt({
-    selections: [lead, coder, reviewer],
+    selections: includePlanner ? [lead, planner, coder, reviewer] : [lead, coder, reviewer],
     roles: DEFAULT_AGENT_ROLES,
     roleAssignments: new Map([
       ["orchestrator", lead],
+      ...(includePlanner ? ([["planner", planner]] as const) : []),
       ["coder", coder],
       ["reviewer", reviewer],
     ]),
@@ -1425,7 +1443,7 @@ export const buildMessages = (sample: Sample) => {
     native
       ? "You are a subagent started by the parent agent's Agent tool. Your final message goes to the parent agent, not to the user."
       : undefined,
-    teamLead ? teamLeadPrompt(base) : undefined,
+    teamLead ? teamLeadPrompt(base, testCase.id === "team-survey-uses-planner") : undefined,
     context,
   ];
   const reminders = base.reminders.toSpliced(base.gitStatusAt, 0, reminder(gitStatus(testCase)));
@@ -4209,14 +4227,14 @@ export const gradeSample = (
     among = calls,
   ) =>
     among.some(
-      (call) =>
-        tool.split("|").includes(call.tool) &&
-        (success === undefined || call.failed === false) &&
-        matches(args, call.input) &&
-        (argsAnyOf === undefined || argsAnyOf.some((alt) => matches(alt, call.input))) &&
+      ({ tool: toolName, failed, input }) =>
+        tool.split("|").includes(toolName) &&
+        (success === undefined || failed === false) &&
+        matches(args, input) &&
+        (argsAnyOf === undefined || argsAnyOf.some((alt) => matches(alt, input))) &&
         (argsAbsent === undefined ||
-          (isRecord(call.input) && argsAbsent.every((key) => !Object.hasOwn(call.input, key)))) &&
-        (argsRegex === undefined || matchesArgsRegex(argsRegex, call.input)),
+          (isRecord(input) && argsAbsent.every((key) => !Object.hasOwn(input, key)))) &&
+        (argsRegex === undefined || matchesArgsRegex(argsRegex, input)),
     );
   const label = ({ tool, args, argsAnyOf, argsAbsent, argsRegex }: McpToolUseCall) =>
     [

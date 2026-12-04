@@ -30,21 +30,16 @@ Under **Capability policies**, you can tune each coordination layer independentl
 
 Setting a capability to `Auto` lets the active execution mode turn it on only when the task warrants it. Setting it to `Off` disables that layer even during complex runs.
 
-## Specialist agent roles
+## Standard agent team
 
-Egress Code includes built-in team roles plus specialist presets you can assign to specific providers and models in **Settings -> Threads -> Agent team** on Web and Desktop:
+Fresh settings and **Reset agent team** use four roles in **Settings → Threads → Agent team** on Web and Desktop. Assign each role the provider, model, and options you want.
 
-- **Read-only investigation and review roles:**
-  - **Architect:** Evaluates system boundaries, wire contracts, and file-disjoint workstream splits without editing files.
-  - **Researcher:** Investigates codebase symbols, runtime paths, and documentation with exact `path:line` citations.
-  - **Reviewer:** Reviews diffs independently against verified facts and completion receipts rather than implementer speculation.
-  - **Security Reviewer:** Audits path confinement, injection risks, secret sanitization, auth scopes, and approval boundaries.
-- **Implementation and verification roles:**
-  - **Implementer:** Executes scoped file edits inside an assigned slice or isolated worktree and runs targeted verification.
-  - **Debugger:** Reproduces failures deterministically, proves a failing regression test first, and applies the minimal fix.
-  - **Test Engineer:** Builds targeted unit, integration, or browser tests covering edge cases and regressions.
-  - **Performance Specialist:** Profiles hotspots, reduces allocations or query overhead, and verifies measurable improvements.
-  - **Integration Specialist:** Coordinates cross-package contracts, client/server parity, and end-to-end verification.
+- **Orchestrator** leads the work and coordinates the assigned teammates.
+- **Planner** inspects the codebase, works out interaction design, and investigates performance before planning changes.
+- **Coder** implements changes, reproduces and fixes bugs, and verifies that affected parts work together.
+- **Reviewer** independently verifies the change and reviews security boundaries.
+
+Saved teams and custom roles still work. Reset the team to restore the standard roles and clear assignments. **Use default role prompts** resets preset instructions without clearing assignments.
 
 ## Orchestration limits and reservation conflict mode
 
