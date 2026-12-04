@@ -7272,6 +7272,46 @@ const make = Effect.gen(function* () {
               dispatchBase,
             };
         }
+        const previewComplete =
+          rawDiff !== undefined &&
+          Buffer.byteLength(rawDiff, "utf8") <= diffBudget &&
+          !rawDiff.endsWith("[... delegated receipt patch truncated ...]");
+        const inventoryLimit = Math.min(2_048, Math.floor(diffBudget / 2));
+        let inventoryBytes = 0;
+        let listedFileCount = 0;
+        for (const file of changedFiles) {
+          const bytes = Buffer.byteLength(file, "utf8") + 2;
+          if (inventoryBytes + bytes > inventoryLimit) break;
+          inventoryBytes += bytes;
+          listedFileCount += 1;
+        }
+        const inventoryLines = [
+          "#### Review Coverage",
+          ...(changedFiles.length > 0
+            ? [
+                `- files: ${changedFiles.slice(0, listedFileCount).join(", ")} (+${filteredReceipt.additions}/-${filteredReceipt.deletions})`,
+                ...(listedFileCount < changedFiles.length
+                  ? [
+                      `- Only ${listedFileCount} of ${changedFiles.length} known paths are listed inline.`,
+                    ]
+                  : []),
+              ]
+            : []),
+          ...(ecDiffCall
+            ? [
+                ...(listedFileCount < changedFiles.length
+                  ? [`- List omitted paths via ${ecDiffCall} with statOnly: true.`]
+                  : []),
+                previewComplete
+                  ? "- The saved patch fits this preview. Assess interactions across files before giving a verdict."
+                  : `- This preview is partial. Use ${ecDiffCall} to inspect the saved patch and assess interactions across files before giving a verdict.`,
+                "- Follow next_cursor with the same arguments until no cursor is returned. If the saved patch itself is incomplete, disclose that gap.",
+                "- Passing checks are not review coverage. Report any unread paths or hunks as partial review and do not give a whole-change PASS.",
+              ]
+            : [
+                "- No saved diff is available. The file inventory and check results alone do not establish review coverage.",
+              ]),
+        ];
         const diffSectionLines =
           rawDiff && ecDiffCall
             ? [
@@ -7315,11 +7355,6 @@ const make = Effect.gen(function* () {
           ...(fullBaseSha !== null || receipt?.headSha
             ? [`- commits: ${fullBaseSha ?? "unknown"}..${receipt?.headSha ?? "unknown"}`]
             : []),
-          ...(changedFiles.length > 0
-            ? [
-                `- files: ${changedFiles.slice(0, 16).join(", ")} (+${filteredReceipt.additions}/-${filteredReceipt.deletions})`,
-              ]
-            : []),
           ...(outOfScopeFiles.length > 0
             ? [
                 `- outOfScopeFiles: [${outOfScopeFiles.join(", ")}] (modified outside Planner Spec files scope)`,
@@ -7333,6 +7368,7 @@ const make = Effect.gen(function* () {
         const reviewerSections = [
           `Task ${id} (${task?.status ?? "completed"}): strict zero-chat-context review packet (Coder prose and scratchpad omitted).`,
           plannerSpecLines.join("\n"),
+          inventoryLines.join("\n"),
           diffSectionLines.join("\n"),
           verificationLines.join("\n"),
         ];

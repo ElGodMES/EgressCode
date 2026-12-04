@@ -57,6 +57,8 @@ Guardrails under **Orchestration limits** and **Reservation conflict mode** prev
   - **Advisory (`warn`, default):** Surfaces overlapping file reservations held by other active threads in Mission Control without blocking writes.
   - **Enforce (`enforce`):** Blocks overlapping write leases on files already reserved by another active thread until the owner releases or transfers the reservation. Recommended when running multiple parallel implementers in the same repository.
 
+Review rounds limit delegations, not the size of a patch one reviewer can inspect. A saved-patch review starts with a changed-file inventory and a bounded preview. The reviewer can use the same receipt to list omitted paths and page through the remaining changes. Passing checks do not substitute for reviewing those changes.
+
 ## Usage Saver and execution budgets
 
 Configure Usage Saver presets and custom budgets in:

@@ -28559,6 +28559,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           const dispatchedPromptsRef = yield* Ref.make<Array<string>>([]);
           const dispatchedSubagentsRef = yield* Ref.make<Array<unknown>>([]);
 
+          const lateFile = "zz-dependent.ts";
           const largeDiffA = [
             "diff --git a/other.txt b/other.txt",
             "--- a/other.txt",
@@ -28573,6 +28574,11 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               { length: 240 },
               (_, i) => `+const fillerLine${i} = "${"z".repeat(60)}";`,
             ),
+            `diff --git a/${lateFile} b/${lateFile}`,
+            `--- a/${lateFile}`,
+            `+++ b/${lateFile}`,
+            "@@ -0,0 +1 @@",
+            "+export const dependent = inScopeFix;",
           ].join("\n");
           const gitRoots: string[] = [];
 
@@ -28646,8 +28652,8 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                 baseSha: baseShaA,
                 headSha: headShaA,
                 root: workspaceRoot,
-                files: ["other.txt", "other.txt "],
-                additions: 241,
+                files: ["other.txt", "other.txt ", lateFile],
+                additions: 242,
                 deletions: 0,
                 status: "passed",
                 checks: [
@@ -28881,8 +28887,15 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             );
             assert.include(prompt, "vp test run apps/server/src/in-scope.test.ts");
             assert.include(prompt, "vp run typecheck");
-            assert.include(prompt, "outOfScopeFiles: [other.txt ]");
-            assert.include(prompt, "files: other.txt, other.txt  (+241/-0)");
+            assert.include(prompt, `outOfScopeFiles: [other.txt , ${lateFile}]`);
+            assert.include(prompt, `files: other.txt, other.txt , ${lateFile} (+242/-0)`);
+            assert.notInclude(prompt, "+export const dependent = inScopeFix;");
+            assert.include(prompt, "Follow next_cursor with the same arguments");
+            assert.include(prompt, "do not give a whole-change PASS");
+            assert.isBelow(
+              prompt.indexOf("#### Review Coverage"),
+              prompt.indexOf("#### Raw git diff"),
+            );
             assert.notInclude(prompt, "outOfScopeFiles: [apps/server/src/plain.ts]");
           }).pipe(
             Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
