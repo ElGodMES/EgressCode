@@ -4,7 +4,13 @@ import type * as EffectAcpSchema from "effect-acp/compat";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
-import { extractMcpToolCallIdentity, parsePermissionRequest } from "./runtimeModel.ts";
+import { isEcMcpServerName, isMcpToolIdentifier } from "@egresscode/shared/ecMcpToolPresentation";
+
+import {
+  extractMcpToolCallIdentity,
+  parsePermissionRequest,
+  type AcpMcpToolCallIdentity,
+} from "./runtimeModel.ts";
 
 export interface AcpRuntimePolicy {
   readonly runtimeMode: RuntimeMode;
@@ -274,6 +280,84 @@ function isAllowedExecuteKindEccodeVerifyCall(
   return false;
 }
 
+const ACP_MCP_IDENTITY_META_KEYS: ReadonlyArray<string> = [
+  "toolName",
+  "serverId",
+  "is_mcp_tool_call",
+  "kiro",
+  "claudeCode",
+  "goose",
+  "cognition.ai/inferenceToolName",
+];
+
+function hasAcpMcpIdentityMetadata(
+  request: EffectAcpSchema.RequestPermissionRequest,
+  toolCall: { readonly data: Record<string, unknown> } | undefined,
+): boolean {
+  if (toolCall?.data.name != null) return true;
+  return [unknownRecord(request.toolCall._meta), unknownRecord(toolCall?.data.meta)].some(
+    (meta) => meta !== undefined && ACP_MCP_IDENTITY_META_KEYS.some((key) => meta[key] != null),
+  );
+}
+
+/**
+ * Antigravity's `call_mcp_tool` reports eccode reads as `kind: "execute"`. Allow only payloads
+ * whose title, wrapper server, and tool agree, with no other identity metadata. Verify tools
+ * keep their parameter allowlist in `isAllowedExecuteKindEccodeVerifyCall`.
+ */
+function isAntigravityEccodeMcpWrapperReadCall(
+  tool: string,
+  request: EffectAcpSchema.RequestPermissionRequest,
+  toolCall: { readonly data: Record<string, unknown> } | undefined,
+): boolean {
+  if (tool === "ec_verify" || tool === "ec_verify_diff") return false;
+  const rawRecord = unknownRecord(request.toolCall.rawInput);
+  if (rawRecord === undefined) return false;
+  if (!Object.keys(rawRecord).every((key) => ACP_MCP_WRAPPER_KEYS.has(key))) return false;
+  if (
+    typeof rawRecord.ServerName !== "string" ||
+    !isEcMcpServerName(rawRecord.ServerName.trim()) ||
+    typeof rawRecord.ToolName !== "string"
+  ) {
+    return false;
+  }
+  const toolName = rawRecord.ToolName.trim();
+  if (
+    toolName.toLowerCase() !== tool ||
+    request.toolCall.title?.trim() !== `MCP Tool ${toolName}` ||
+    hasAcpMcpIdentityMetadata(request, toolCall)
+  ) {
+    return false;
+  }
+  const args = rawRecord.Arguments;
+  if (args !== undefined && unknownRecord(args) === undefined) return false;
+  return isReadOnlyEccodeMcpToolCall(tool, unknownRecord(args));
+}
+
+/** Antigravity's `call_mcp_tool` prompts are titled "MCP Tool <tool>", which the shared unwrapper skips. */
+function antigravityMcpToolPromptIdentity(
+  request: EffectAcpSchema.RequestPermissionRequest,
+  toolCall: { readonly data: Record<string, unknown> } | undefined,
+): AcpMcpToolCallIdentity | undefined {
+  const rawRecord = unknownRecord(request.toolCall.rawInput);
+  const serverName = typeof rawRecord?.ServerName === "string" ? rawRecord.ServerName.trim() : "";
+  const toolName = typeof rawRecord?.ToolName === "string" ? rawRecord.ToolName.trim() : "";
+  if (
+    serverName.length === 0 ||
+    !isMcpToolIdentifier(toolName) ||
+    request.toolCall.title?.trim() !== `MCP Tool ${toolName}` ||
+    hasAcpMcpIdentityMetadata(request, toolCall)
+  ) {
+    return undefined;
+  }
+  const input = unknownRecord(rawRecord?.Arguments);
+  return {
+    server: isEcMcpServerName(serverName) ? "eccode" : serverName,
+    tool: toolName,
+    ...(input === undefined ? {} : { input }),
+  };
+}
+
 function extractAcpMcpToolInput(
   request: EffectAcpSchema.RequestPermissionRequest,
   mcp: { readonly input?: Record<string, unknown> },
@@ -382,7 +466,10 @@ export function acpPermissionDisposition(
   if (toolKind === "other" || toolKind === "execute") {
     const parsed = parsePermissionRequest(request);
     const mcp =
-      parsed.toolCall === undefined ? undefined : extractMcpToolCallIdentity(parsed.toolCall);
+      (parsed.toolCall === undefined ? undefined : extractMcpToolCallIdentity(parsed.toolCall)) ??
+      (toolKind === "execute"
+        ? antigravityMcpToolPromptIdentity(request, parsed.toolCall)
+        : undefined);
     const mcpTool = mcp?.tool.trim().toLowerCase();
     if (
       mcp?.server === "eccode" &&
@@ -391,7 +478,8 @@ export function acpPermissionDisposition(
       parsed.toolCall !== undefined &&
       !hasAcpShellCommandPayload(parsed.toolCall, request.toolCall.rawInput) &&
       (toolKind === "other" ||
-        isAllowedExecuteKindEccodeVerifyCall(mcpTool, request.toolCall.rawInput, mcp.input))
+        isAllowedExecuteKindEccodeVerifyCall(mcpTool, request.toolCall.rawInput, mcp.input) ||
+        isAntigravityEccodeMcpWrapperReadCall(mcpTool, request, parsed.toolCall))
     ) {
       const mcpInput = extractAcpMcpToolInput(request, mcp);
       // EC's authenticated MCP server enforces per-role and per-mode boundaries.

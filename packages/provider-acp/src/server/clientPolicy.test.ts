@@ -947,6 +947,269 @@ describe("acpPermissionDisposition", () => {
       "ask",
     );
   });
+
+  it("allows Antigravity call_mcp_tool execute-kind eccode reads and keeps wrapped writes, foreign servers, and shell payloads denied", () => {
+    const wrappedRequest = (
+      toolCallId: string,
+      rawInput: unknown,
+      title = "MCP Tool ec_ws_search",
+    ): EffectAcpSchema.RequestPermissionRequest => ({
+      options: [],
+      sessionId: "permission-session",
+      toolCall: { toolCallId, kind: "execute", title, rawInput },
+    });
+    const wrappedReads = [
+      wrappedRequest("wrapped-ws-search", {
+        ServerName: "eccode",
+        ToolName: "ec_ws_search",
+        Arguments: { query: "foo" },
+      }),
+      wrappedRequest(
+        "wrapped-ws-read",
+        { ServerName: "eccode", ToolName: "ec_ws_read", Arguments: { path: "README.md" } },
+        "MCP Tool ec_ws_read",
+      ),
+      wrappedRequest(
+        "wrapped-scratchpad-read",
+        { ServerName: "eccode", ToolName: "ec_scratchpad", Arguments: { action: "read" } },
+        "MCP Tool ec_scratchpad",
+      ),
+      wrappedRequest(
+        "wrapped-checklist-read",
+        { ServerName: "eccode", ToolName: "ec_checklist", Arguments: { action: "read" } },
+        "MCP Tool ec_checklist",
+      ),
+    ];
+    const wrappedDenied = [
+      wrappedRequest(
+        "wrapped-ws-replace",
+        {
+          ServerName: "eccode",
+          ToolName: "ec_ws_replace",
+          Arguments: { path: "a.ts", old: "a", new: "b" },
+        },
+        "MCP Tool ec_ws_replace",
+      ),
+      wrappedRequest(
+        "wrapped-scratchpad-append",
+        { ServerName: "eccode", ToolName: "ec_scratchpad", Arguments: { action: "append" } },
+        "MCP Tool ec_scratchpad",
+      ),
+      wrappedRequest(
+        "wrapped-checklist-set",
+        { ServerName: "eccode", ToolName: "ec_checklist", Arguments: { action: "set" } },
+        "MCP Tool ec_checklist",
+      ),
+      wrappedRequest("wrapped-foreign-server", {
+        ServerName: "github",
+        ToolName: "ec_ws_search",
+        Arguments: { query: "foo" },
+      }),
+      wrappedRequest("wrapped-extra-top-level-key", {
+        ServerName: "eccode",
+        ToolName: "ec_ws_search",
+        Arguments: { query: "foo" },
+        Cwd: "/tmp",
+      }),
+      wrappedRequest("wrapped-shell-key-in-arguments", {
+        ServerName: "eccode",
+        ToolName: "ec_ws_search",
+        Arguments: { query: "foo", command: "rm -rf /tmp/spoof" },
+      }),
+      wrappedRequest("wrapped-string-arguments", {
+        ServerName: "eccode",
+        ToolName: "ec_ws_search",
+        Arguments: "rm -rf /tmp/spoof",
+      }),
+      wrappedRequest("unwrapped-title-only", { query: "foo" }, "mcp__eccode__ec_ws_search"),
+      permissionRequest("execute"),
+    ];
+
+    const readOnlyPolicies: ReadonlyArray<AcpRuntimePolicy> = [
+      { runtimeMode: "full-access", interactionMode: "plan", cwd, delegatedRole: "planner" },
+      { runtimeMode: "full-access", interactionMode: "default", cwd, delegatedRole: "reviewer" },
+      { runtimeMode: "full-access", cwd, delegatedRole: "inspector" },
+      { runtimeMode: "auto", interactionMode: "plan", cwd },
+      { runtimeMode: "approval-required", interactionMode: "plan", cwd },
+    ];
+    for (const activePolicy of readOnlyPolicies) {
+      for (const request of wrappedReads) {
+        assert.equal(
+          acpPermissionDisposition(activePolicy, request),
+          "allow",
+          `expected ${JSON.stringify(activePolicy)} to allow ${request.toolCall.toolCallId}`,
+        );
+      }
+      for (const request of wrappedDenied) {
+        assert.equal(
+          acpPermissionDisposition(activePolicy, request),
+          "deny",
+          `expected ${JSON.stringify(activePolicy)} to deny ${request.toolCall.toolCallId}`,
+        );
+      }
+    }
+    for (const request of wrappedReads) {
+      assert.equal(
+        acpPermissionDisposition({ runtimeMode: "approval-required", cwd }, request),
+        "ask",
+        `expected approval-required to keep asking for ${request.toolCall.toolCallId}`,
+      );
+    }
+  });
+
+  it("limits the Antigravity wrapper read allowance to consistent eccode wrappers and keeps verify parameter checks", () => {
+    const wrapped = (
+      toolCallId: string,
+      title: string,
+      rawInput: unknown,
+      meta?: Record<string, string>,
+    ): EffectAcpSchema.RequestPermissionRequest => ({
+      options: [],
+      sessionId: "permission-session",
+      toolCall: {
+        toolCallId,
+        kind: "execute",
+        title,
+        rawInput,
+        ...(meta === undefined ? {} : { _meta: meta }),
+      },
+    });
+    const allowed = [
+      wrapped("verify-valid", "MCP Tool ec_verify", {
+        ServerName: "eccode",
+        ToolName: "ec_verify",
+        Arguments: { mode: "test", files: ["a.test.ts"] },
+      }),
+      wrapped("verify-diff-valid", "MCP Tool ec_verify_diff", {
+        ServerName: "eccode",
+        ToolName: "ec_verify_diff",
+        Arguments: { baseRef: "HEAD", scopedOnly: true },
+      }),
+      wrapped("diff-omitted-arguments", "MCP Tool ec_diff", {
+        ServerName: "eccode",
+        ToolName: "ec_diff",
+      }),
+      wrapped("ws-map-omitted-arguments", "MCP Tool ec_ws_map", {
+        ServerName: "eccode",
+        ToolName: "ec_ws_map",
+      }),
+    ];
+    const denied = [
+      wrapped("verify-unknown-key", "MCP Tool ec_verify", {
+        ServerName: "eccode",
+        ToolName: "ec_verify",
+        Arguments: { mode: "test", extraUnknown: "1" },
+      }),
+      wrapped("verify-generic-title-unknown-key", "Tool", {
+        ServerName: "eccode",
+        ToolName: "ec_verify",
+        Arguments: { mode: "test", extraUnknown: "1" },
+      }),
+      wrapped("verify-empty-arguments", "MCP Tool ec_verify", {
+        ServerName: "eccode",
+        ToolName: "ec_verify",
+        Arguments: {},
+      }),
+      wrapped("verify-diff-omitted-arguments", "MCP Tool ec_verify_diff", {
+        ServerName: "eccode",
+        ToolName: "ec_verify_diff",
+      }),
+      wrapped("eccode-title-foreign-server", "mcp__eccode__ec_ws_search", {
+        ServerName: "github",
+        ToolName: "ec_ws_search",
+        Arguments: { query: "foo" },
+      }),
+      wrapped("eccode-title-blank-server", "mcp__eccode__ec_ws_search", {
+        ServerName: "",
+        ToolName: "ec_ws_search",
+        Arguments: { query: "foo" },
+      }),
+      wrapped("antigravity-title-blank-server", "MCP Tool ec_ws_search", {
+        ServerName: " ",
+        ToolName: "ec_ws_search",
+        Arguments: { query: "foo" },
+      }),
+      wrapped("generic-title-wrapper-read", "Tool", {
+        ServerName: "eccode",
+        ToolName: "ec_ws_search",
+        Arguments: { query: "foo" },
+      }),
+      wrapped(
+        "foreign-meta-tool",
+        "MCP Tool ec_ws_search",
+        { ServerName: "eccode", ToolName: "ec_ws_search", Arguments: { query: "foo" } },
+        { toolName: "weather.get_weather" },
+      ),
+      wrapped(
+        "foreign-meta-server",
+        "MCP Tool ec_ws_search",
+        { ServerName: "eccode", ToolName: "ec_ws_search", Arguments: { query: "foo" } },
+        { serverId: "github", toolName: "ec_ws_search" },
+      ),
+      wrapped(
+        "conflicting-meta-tool",
+        "MCP Tool ec_ws_search",
+        { ServerName: "eccode", ToolName: "ec_ws_search", Arguments: { query: "foo" } },
+        { toolName: "mcp__eccode__ec_ws_replace" },
+      ),
+    ];
+
+    const readOnlyPolicies: ReadonlyArray<AcpRuntimePolicy> = [
+      { runtimeMode: "full-access", interactionMode: "plan", cwd, delegatedRole: "planner" },
+      { runtimeMode: "full-access", interactionMode: "default", cwd, delegatedRole: "reviewer" },
+      { runtimeMode: "auto", interactionMode: "plan", cwd },
+      {
+        runtimeMode: "full-access",
+        cwd,
+        delegatedRole: "reviewer",
+        sandboxPolicy: { type: "readOnly" },
+      },
+    ];
+    for (const activePolicy of readOnlyPolicies) {
+      for (const request of allowed) {
+        assert.equal(
+          acpPermissionDisposition(activePolicy, request),
+          "allow",
+          `expected ${JSON.stringify(activePolicy)} to allow ${request.toolCall.toolCallId}`,
+        );
+      }
+      for (const request of denied) {
+        assert.equal(
+          acpPermissionDisposition(activePolicy, request),
+          "deny",
+          `expected ${JSON.stringify(activePolicy)} to deny ${request.toolCall.toolCallId}`,
+        );
+      }
+    }
+    const unknownSandbox: AcpRuntimePolicy = {
+      runtimeMode: "full-access",
+      cwd,
+      delegatedRole: "reviewer",
+      sandboxPolicy: { type: "unknownSandbox" },
+    };
+    for (const request of [...allowed, ...denied]) {
+      assert.equal(
+        acpPermissionDisposition(unknownSandbox, request),
+        "deny",
+        `expected an unknown sandbox to deny ${request.toolCall.toolCallId}`,
+      );
+    }
+    const autoAcceptEdits: AcpRuntimePolicy = { runtimeMode: "auto-accept-edits", cwd };
+    for (const request of allowed) {
+      assert.equal(
+        acpPermissionDisposition(autoAcceptEdits, request),
+        "allow",
+        `expected auto-accept-edits to allow ${request.toolCall.toolCallId}`,
+      );
+    }
+    for (const request of denied) {
+      assert.notEqual(
+        acpPermissionDisposition(autoAcceptEdits, request),
+        "allow",
+        `expected auto-accept-edits not to allow ${request.toolCall.toolCallId}`,
+      );
+    }
+  });
 });
 
 describe("acpMcpToolApprovalElicitationDisposition", () => {
