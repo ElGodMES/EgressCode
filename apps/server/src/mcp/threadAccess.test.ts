@@ -154,10 +154,12 @@ const verificationAccess = (
   {
     records = "available",
     title = "",
+    taskTitle = null,
     limits = { runtimeMode: "full-access", interactionMode: "default" },
   }: {
     readonly records?: "available" | "unavailable";
     readonly title?: string;
+    readonly taskTitle?: string | null;
     readonly limits?: {
       readonly runtimeMode: RuntimeMode;
       readonly interactionMode: ProviderInteractionMode;
@@ -180,7 +182,7 @@ const verificationAccess = (
     childThreadId: verifyChild,
     origin: "app_owned",
     prompt,
-    title: null,
+    title: taskTitle,
   } as OrchestrationV2Subagent;
   return Effect.gen(function* () {
     const threads = yield* ThreadManagement.ThreadManagementService;
@@ -282,5 +284,44 @@ it.effect("lets a restricted reviewer verify under a conflicting thread title", 
       { title: "Implementer: Fix the queue", limits: approvalRequired },
     );
     expect(access).toEqual({ isIndependentReviewer: true, hasFullAccess: false });
+  }),
+);
+
+const legacyPrompt = (role: string) =>
+  `Act as the ${role} sub-agent for this task.\n\nLook around.`;
+
+it.effect.each([
+  ["task", { taskTitle: "Reviewer: Check the queue" }],
+  ["task", { taskTitle: "Security Reviewer: Audit the queue" }],
+  ["child thread", { title: "Reviewer: Check the queue" }],
+] as const)(
+  "keeps a restricted legacy research delegate with a reviewer %s title out of verification",
+  ([_source, titles]) =>
+    Effect.gen(function* () {
+      const error = yield* verificationAccess(legacyPrompt("research"), {
+        ...titles,
+        limits: approvalRequired,
+      }).pipe(Effect.flip);
+      expect(error.code).toBe("capability_denied");
+    }),
+);
+
+it.effect("lets a restricted legacy reviewer verify under a mutable Architect child title", () =>
+  Effect.gen(function* () {
+    const access = yield* verificationAccess(legacyPrompt("review"), {
+      title: "Architect: Inspect the queue",
+      limits: approvalRequired,
+    });
+    expect(access).toEqual({ isIndependentReviewer: true, hasFullAccess: false });
+  }),
+);
+
+it.effect("keeps a legacy review task narrowed to Performance Inspector out of verification", () =>
+  Effect.gen(function* () {
+    const error = yield* verificationAccess(legacyPrompt("review"), {
+      taskTitle: "Performance Inspector: Inspect the queue",
+      limits: approvalRequired,
+    }).pipe(Effect.flip);
+    expect(error.code).toBe("capability_denied");
   }),
 );

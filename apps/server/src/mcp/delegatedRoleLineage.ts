@@ -37,21 +37,24 @@ interface RoleEvidence {
 const isExplicitRole = (role: string | undefined) => role !== undefined && role !== "general";
 
 /**
- * A title only names the role when no stored or prompt role exists. A legacy local task's own
- * title may still narrow an explicit read-only role to another read-only specialist, but a
- * linked title can be inherited from the parent thread and never overrides the prompt.
+ * A title only names the role when no stored or prompt role exists. A legacy task's own title may
+ * narrow an explicit read-only role to another read-only specialist without gaining reviewer
+ * status. A thread title is mutable or inherited from the parent and never overrides the prompt.
  */
 function titleEvidence(
   role: string | undefined,
   prompt: string,
   title: string | null | undefined,
-  surface: "local" | "linked",
+  owner: "task" | "thread",
 ): string | undefined {
   if (title === undefined || title === null) return undefined;
   if (!isExplicitRole(role)) return title;
-  if (surface === "linked" || role === "inspector" || role === "planner") return undefined;
-  return isReadOnlySpecialistRole(resolveSpecialistRoleId(role, prompt)) &&
-    isReadOnlySpecialistRole(resolveSpecialistRoleId(role, prompt, title))
+  if (owner === "thread" || role === "inspector" || role === "planner") return undefined;
+  const base = resolveSpecialistRoleId(role, prompt);
+  const narrowed = resolveSpecialistRoleId(role, prompt, title);
+  return isReadOnlySpecialistRole(base) &&
+    isReadOnlySpecialistRole(narrowed) &&
+    (isIndependentReviewerRole(base) || !isIndependentReviewerRole(narrowed))
     ? title
     : undefined;
 }
@@ -64,10 +67,14 @@ function authoritativeRoleEvidence(evidence: LineageEvidence): RoleEvidence {
       return { role: task.assignedRole, prompt: undefined, title: undefined, stored: true };
     }
     const role = delegatedRoleFromPrompt(task.prompt);
+    const taskTitle = task.title ?? undefined;
     return {
       role,
       prompt: task.prompt,
-      title: titleEvidence(role, task.prompt, task.title ?? evidence.title, "local"),
+      title:
+        taskTitle === undefined
+          ? titleEvidence(role, task.prompt, evidence.title, "thread")
+          : titleEvidence(role, task.prompt, taskTitle, "task"),
       stored: false,
     };
   }
@@ -75,12 +82,16 @@ function authoritativeRoleEvidence(evidence: LineageEvidence): RoleEvidence {
   return {
     role,
     prompt: evidence.prompt,
-    title: titleEvidence(role, evidence.prompt, evidence.title, "linked"),
+    title: titleEvidence(role, evidence.prompt, evidence.title, "thread"),
     stored: false,
   };
 }
 
-function activeRole({
+/**
+ * The one role a hop runs as. A read-only specialist named by the evidence wins; otherwise the
+ * explicit mode decides. Tool access and independent-reviewer status both derive from this value.
+ */
+function canonicalRole({
   role,
   prompt,
   title,
@@ -98,6 +109,8 @@ function activeRole({
   switch (role) {
     case "review":
       return "reviewer";
+    case "test":
+      return "test-engineer";
     case "coder":
     case "implementation":
       return "coder";
@@ -105,9 +118,19 @@ function activeRole({
     case "design":
       return "designer";
     default:
-      return undefined;
+      return specialist;
   }
 }
+
+const TOOL_ACCESS_LANES = new Set<string>(["inspector", "planner", "coder", "designer"]);
+
+const toolAccessRole = (role: DelegatedToolAccessRole | undefined) =>
+  role !== undefined && (TOOL_ACCESS_LANES.has(role) || isReadOnlySpecialistRole(role))
+    ? role
+    : undefined;
+
+const isIndependentReviewerLane = (role: DelegatedToolAccessRole | undefined) =>
+  role !== undefined && !TOOL_ACCESS_LANES.has(role) && isIndependentReviewerRole(role);
 
 const lineageDenied = () =>
   new OrchestratorMcpFailure({
@@ -151,14 +174,9 @@ const someDelegatedLineageEvidence = Effect.fn("DelegatedRoleLineage.someEvidenc
   return yield* lineageDenied();
 });
 
-function isIndependentReviewerEvidence({ role, prompt, title }: RoleEvidence) {
-  if (role === "inspector" || role === "planner") return false;
-  return isIndependentReviewerRole(role, prompt, title);
-}
-
 export const isIndependentReviewerInLineage = (threads: LineageThreads, caller: LineageThread) =>
   someDelegatedLineageEvidence(threads, caller, (evidence) =>
-    isIndependentReviewerEvidence(authoritativeRoleEvidence(evidence)),
+    isIndependentReviewerLane(canonicalRole(authoritativeRoleEvidence(evidence))),
   );
 
 interface DelegatedLineageAccess {
@@ -186,10 +204,10 @@ export const resolveDelegatedLineageAccess = Effect.fn("DelegatedRoleLineage.res
     const roles: DelegatedToolAccessRole[] = [];
     let isIndependentReviewer = false;
     yield* someDelegatedLineageEvidence(threads, child, (evidence) => {
-      const roleEvidence = authoritativeRoleEvidence(evidence);
-      const assigned = activeRole(roleEvidence);
+      const role = canonicalRole(authoritativeRoleEvidence(evidence));
+      const assigned = toolAccessRole(role);
       if (assigned !== undefined) roles.push(assigned);
-      if (isIndependentReviewerEvidence(roleEvidence)) isIndependentReviewer = true;
+      if (isIndependentReviewerLane(role)) isIndependentReviewer = true;
       return false;
     });
     return { roles, isIndependentReviewer };

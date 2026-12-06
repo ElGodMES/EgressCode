@@ -202,7 +202,8 @@ it.effect("fails closed when a subagent parent lacks the child task record", () 
 const actAs = (role: string) => `Act as the ${role} sub-agent for this task.\n\nLook around.`;
 
 // Stored assignment, then the explicit prompt role, decide both tool access and reviewer status.
-// A title names the role only without either; a legacy local title may only narrow read-only roles.
+// A title names the role only without either; a legacy task title may narrow a read-only role
+// but never grants reviewer status, and a mutable child thread title never overrides a role.
 const roleEvidenceCases: ReadonlyArray<{
   readonly label: string;
   readonly surface: "linked" | "local";
@@ -291,7 +292,55 @@ const roleEvidenceCases: ReadonlyArray<{
     prompt: actAs("review"),
     taskTitle: "Performance Inspector: Inspect the queue",
     roles: ["performance-specialist"],
+    reviewer: false,
+  },
+  {
+    label: "legacy local review narrowed by a Security Reviewer task title",
+    surface: "local",
+    prompt: actAs("review"),
+    taskTitle: "Security Reviewer: Audit the queue",
+    roles: ["security-reviewer"],
     reviewer: true,
+  },
+  {
+    label: "legacy local review with a mutable Architect child thread title",
+    surface: "local",
+    prompt: actAs("review"),
+    threadTitle: "Architect: Inspect the queue",
+    roles: ["reviewer"],
+    reviewer: true,
+  },
+  {
+    label: "legacy local research narrowed by an Architect task title",
+    surface: "local",
+    prompt: actAs("research"),
+    taskTitle: "Architect: Inspect the queue",
+    roles: ["architect"],
+    reviewer: false,
+  },
+  {
+    label: "legacy local research task titled Reviewer",
+    surface: "local",
+    prompt: actAs("research"),
+    taskTitle: "Reviewer: Check the queue",
+    roles: ["researcher"],
+    reviewer: false,
+  },
+  {
+    label: "legacy local research task titled Security Reviewer",
+    surface: "local",
+    prompt: actAs("research"),
+    taskTitle: "Security Reviewer: Audit the queue",
+    roles: ["researcher"],
+    reviewer: false,
+  },
+  {
+    label: "legacy local research with a mutable Reviewer child thread title",
+    surface: "local",
+    prompt: actAs("research"),
+    threadTitle: "Reviewer: Check the queue",
+    roles: ["researcher"],
+    reviewer: false,
   },
   {
     label: "legacy local research task titled Implementer",
