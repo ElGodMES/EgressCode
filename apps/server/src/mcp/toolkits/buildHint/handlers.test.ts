@@ -1151,7 +1151,7 @@ it.effect(
 );
 
 it.effect(
-  "ec_build_hint supports opt-in reserve/check/release, keeps Tool.Readonly true, and denies reserve/release to planner and inspector",
+  "ec_build_hint supports opt-in reserve/check/release, keeps Tool.Readonly true, rejects overlapping block reservations, and denies reserve/release to planner, inspector, and reviewer",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -1170,8 +1170,20 @@ it.effect(
         const coderBId = ThreadId.make("thread:build-hint-coder-b");
         const plannerId = ThreadId.make("thread:build-hint-planner");
         const inspectorId = ThreadId.make("thread:build-hint-inspector");
+        const reviewerId = ThreadId.make("thread:build-hint-reviewer");
+        const testEngineerId = ThreadId.make("thread:build-hint-test-engineer");
 
         const shells: Record<string, OrchestrationV2ThreadShell> = {
+          [reviewerId]: makeShell(reviewerId, {
+            title: "Reviewer",
+            parentThreadId: teamId,
+            relationshipToParent: "subagent",
+          }),
+          [testEngineerId]: makeShell(testEngineerId, {
+            title: "Test Engineer",
+            parentThreadId: teamId,
+            relationshipToParent: "subagent",
+          }),
           [teamId]: makeShell(teamId, { title: "Orchestrator" }),
           [coderAId]: makeShell(coderAId, {
             title: "Coder A",
@@ -1216,6 +1228,16 @@ it.effect(
               origin: "app_owned",
               childThreadId: inspectorId,
               prompt: taskPrompt({ task: "Inspect tree", role: "inspector" }),
+            },
+            {
+              origin: "app_owned",
+              childThreadId: reviewerId,
+              prompt: taskPrompt({ task: "Review the diff", role: "review" }),
+            },
+            {
+              origin: "app_owned",
+              childThreadId: testEngineerId,
+              prompt: taskPrompt({ task: "Write the tests", role: "test" }),
             },
           ],
         };
@@ -1272,6 +1294,29 @@ it.effect(
           (siblingCheckB?.reservations as ReadonlyArray<Record<string, unknown>>)?.[0]?.id,
         ).toBe(reservationA?.id);
 
+        // Under the default warn policy a second block reservation would lock both owners out.
+        const siblingBlock = yield* expectCallFailure("ec_build_hint", {
+          action: "reserve",
+          path: root,
+          files: ["src/auth/login.ts"],
+          mode: "block",
+        }).pipe(Effect.provide(forCaller(coderBId)));
+        expect(siblingBlock.code).toBe("invalid_request");
+        expect(siblingBlock.message).toContain("reservation_conflict");
+        expect(siblingBlock.message).toContain(String(reservationA?.id));
+
+        const siblingWarn = yield* call("ec_build_hint", {
+          action: "reserve",
+          path: root,
+          files: ["src/auth/login.ts"],
+        }).pipe(Effect.provide(forCaller(coderBId)));
+        expect((siblingWarn?.reservation as Record<string, unknown>)?.mode).toBe("warn");
+        expect(
+          (siblingWarn?.reservations as ReadonlyArray<Record<string, unknown>>)?.map(
+            (reservation) => reservation.id,
+          ),
+        ).toEqual([reservationA?.id]);
+
         const plannerCheck = yield* call("ec_build_hint", {
           action: "check",
           path: root,
@@ -1282,8 +1327,22 @@ it.effect(
           (plannerCheck?.reservations as ReadonlyArray<Record<string, unknown>>)?.[0]?.id,
         ).toBe(reservationA?.id);
 
-        // Planner and Inspector are denied reserve and release with capability_denied.
-        for (const restrictedId of [plannerId, inspectorId] as const) {
+        // A test engineer writes tests, so it may reserve and release its own files.
+        const testEngineerReserve = yield* call("ec_build_hint", {
+          action: "reserve",
+          path: root,
+          files: ["src/auth.test.ts"],
+        }).pipe(Effect.provide(forCaller(testEngineerId)));
+        const testEngineerReservation = testEngineerReserve?.reservation as Record<string, unknown>;
+        expect(testEngineerReservation?.ownerThreadId).toBe(testEngineerId);
+        const testEngineerRelease = yield* call("ec_build_hint", {
+          action: "release",
+          reservationId: testEngineerReservation?.id,
+        }).pipe(Effect.provide(forCaller(testEngineerId)));
+        expect(testEngineerRelease?.released).toBe(true);
+
+        // Planner, Inspector, and Reviewer are denied reserve and release with capability_denied.
+        for (const restrictedId of [plannerId, inspectorId, reviewerId] as const) {
           const reserveDenied = yield* expectCallFailure("ec_build_hint", {
             action: "reserve",
             path: root,

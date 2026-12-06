@@ -140,6 +140,7 @@ const makeLayer = (input: {
   readonly fileSystem?: FileSystem.FileSystem;
   readonly nativePathIdentity?: (candidatePath: string) => string | undefined;
   readonly subagentAssignedRole?: "reviewer";
+  readonly subagentPrompt?: string;
   readonly workspaceFileSystem?: Partial<WorkspaceFileSystem.WorkspaceFileSystem["Service"]>;
 }) => {
   const baseParentShell = { ...liveThreadShell(parentThreadId), projectId };
@@ -181,7 +182,8 @@ const makeLayer = (input: {
           .map((shell) => ({
             origin: "app_owned" as const,
             childThreadId: shell.id,
-            prompt: taskPrompt({ task: "Edit workspace", role: "implementation" }),
+            prompt:
+              input.subagentPrompt ?? taskPrompt({ task: "Edit workspace", role: "implementation" }),
             ...(input.subagentAssignedRole === undefined
               ? {}
               : { assignedRole: input.subagentAssignedRole }),
@@ -1941,10 +1943,11 @@ it.effect("ec_ws_symbols diagnostics use the read-only path below full-access/de
           stderrTruncated: false,
         }),
       );
-      const childShell = (modes: Parameters<typeof liveThreadShell>[1]) => ({
+      const childShell = (modes: Parameters<typeof liveThreadShell>[1], title?: string) => ({
         [parentThreadId]: { ...liveThreadShell(parentThreadId), projectId },
         [childThreadId]: {
           ...liveThreadShell(childThreadId, modes),
+          ...(title === undefined ? {} : { title }),
           projectId,
           lineage: {
             rootThreadId: parentThreadId,
@@ -1983,6 +1986,13 @@ it.effect("ec_ws_symbols diagnostics use the read-only path below full-access/de
           callerId: childThreadId,
           shells: childShell({ runtimeMode: "approval-required", activeRunId: null }),
           subagentAssignedRole: "reviewer" as const,
+        },
+        // A display title imposes reviewer isolation but never grants reviewer authority.
+        {
+          readOnly: true,
+          callerId: childThreadId,
+          shells: childShell({ runtimeMode: "approval-required" }, "Reviewer"),
+          subagentPrompt: "Look over the workspace.",
         },
         { readOnly: true, callerId: parentThreadId, modes: { activeRunId: null } },
         {

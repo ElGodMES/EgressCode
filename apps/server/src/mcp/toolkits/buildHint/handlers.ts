@@ -868,7 +868,7 @@ const buildHint = Effect.fn("BuildHintHandlers.ec_build_hint")(function* (
 
   if (action !== "check") {
     const role = yield* resolveCallerDelegatedRole(scope, threads, callerShell ?? undefined);
-    if (role === "inspector" || role === "planner") {
+    if (role === "inspector" || role === "planner" || role === "reviewer") {
       return yield* new OrchestratorMcpFailure({
         code: "capability_denied",
         message: `The delegated ${role} role cannot ${action} file reservations via ec_build_hint.`,

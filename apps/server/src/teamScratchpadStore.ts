@@ -7194,6 +7194,7 @@ interface ReserveTeamFilesInput {
 
 function formatReservationConflictMessage(
   blockingConflicts: ReadonlyArray<TeamReservationOverlap>,
+  mode: "enforce" | "block",
 ): string {
   const conflictSummary = blockingConflicts
     .map(
@@ -7203,7 +7204,7 @@ function formatReservationConflictMessage(
     .join("; ");
   const payload = JSON.stringify({
     error: "reservation_conflict",
-    mode: "enforce",
+    mode,
     conflicts: blockingConflicts.map((conflict) => ({
       reservationId: conflict.reservation.id,
       ownerThreadId: conflict.reservation.ownerThreadId,
@@ -7218,7 +7219,7 @@ function formatReservationConflictMessage(
       mode: conflict.reservation.mode,
     })),
   });
-  return `File reservation conflict (mode='enforce'): overlapping active reservation held by ${conflictSummary}. Release or narrow the conflicting reservation before reserving these files. ${payload}`;
+  return `File reservation conflict (mode='${mode}'): overlapping active reservation held by ${conflictSummary}. Release or narrow the conflicting reservation before reserving these files. ${payload}`;
 }
 
 export const reserveTeamFiles = Effect.fn("TeamScratchpadStore.reserveTeamFiles")(function* (
@@ -7309,16 +7310,22 @@ export const reserveTeamFiles = Effect.fn("TeamScratchpadStore.reserveTeamFiles"
           : allOverlaps.filter(
               (overlap) => !input.ignoreOwnerThreadIds!.has(overlap.reservation.ownerThreadId),
             );
+      // Two overlapping block reservations would each deny the other owner's writes.
       const blockingConflicts = requestedEnforce
         ? candidateOverlaps
-        : candidateOverlaps.filter((overlap) =>
-            decodedFile.enforcedIds.has(overlap.reservation.id),
+        : candidateOverlaps.filter(
+            (overlap) =>
+              decodedFile.enforcedIds.has(overlap.reservation.id) ||
+              (wireMode === "block" && overlap.reservation.mode === "block"),
           );
 
       if (blockingConflicts.length > 0) {
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",
-          message: formatReservationConflictMessage(blockingConflicts),
+          message: formatReservationConflictMessage(
+            blockingConflicts,
+            requestedEnforce || wireMode !== "block" ? "enforce" : "block",
+          ),
         });
       }
 

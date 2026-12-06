@@ -2876,6 +2876,112 @@ it.effect(
 );
 
 it.effect(
+  "rejects a second overlapping block reservation in warn mode while keeping warn overlaps, renewals, and release",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "team-store-block-block-" });
+        const configLayer = ServerConfig.ServerConfig.layerTest(tempDir, tempDir);
+        const scope = yield* teamScratchpadScope(teamThreadId).pipe(Effect.provide(configLayer));
+        const reserve = (input: Parameters<typeof reserveTeamFiles>[1]) =>
+          reserveTeamFiles(scope, { conflictMode: "warn", ...input }).pipe(
+            Effect.provide(configLayer),
+          );
+
+        const resA = yield* reserve({
+          ownerThreadId: ownerA,
+          ownerLabel: "Coder A",
+          root: "/workspace/repo",
+          files: ["src/auth.ts"],
+          mode: "block",
+        });
+        expect(resA.reservation.mode).toBe("block");
+
+        const renewedA = yield* reserve({
+          ownerThreadId: ownerA,
+          root: "/workspace/repo",
+          files: ["src/auth.ts"],
+          mode: "block",
+          ttlMinutes: 30,
+        });
+        expect(renewedA.reservation.id).toBe(resA.reservation.id);
+
+        // A warn reservation over A's block cannot lock A out, so it succeeds with an overlap warning.
+        const warnB = yield* reserve({
+          ownerThreadId: ownerB,
+          ownerLabel: "Coder B",
+          root: "/workspace/repo",
+          files: ["src"],
+          mode: "warn",
+        });
+        expect(warnB.reservation.mode).toBe("warn");
+        expect(warnB.overlaps.map((overlap) => overlap.reservation.id)).toEqual([
+          resA.reservation.id,
+        ]);
+
+        // Two block reservations on one file would make each owner's writes fail, so B is rejected.
+        const blockedB = yield* Effect.exit(
+          reserve({
+            ownerThreadId: ownerB,
+            ownerLabel: "Coder B",
+            root: "/workspace/repo",
+            files: ["src/auth.ts"],
+            mode: "block",
+          }),
+        );
+        expect(Exit.isFailure(blockedB)).toBe(true);
+        if (Exit.isFailure(blockedB)) {
+          const rendered = String(Cause.squash(blockedB.cause));
+          expect(rendered).toContain("reservation_conflict");
+          expect(rendered).toContain(resA.reservation.id);
+        }
+        const upgradedB = yield* Effect.exit(
+          reserve({
+            ownerThreadId: ownerB,
+            reservationId: warnB.reservation.id,
+            root: "/workspace/repo",
+            files: ["src"],
+            mode: "block",
+          }),
+        );
+        expect(Exit.isFailure(upgradedB)).toBe(true);
+
+        const afterReject = yield* listTeamReservations(scope).pipe(Effect.provide(configLayer));
+        expect(
+          afterReject.map((reservation) => [reservation.ownerThreadId, reservation.mode]),
+        ).toEqual([
+          [ownerA, "block"],
+          [ownerB, "warn"],
+        ]);
+
+        // A disjoint block reservation is unaffected.
+        const disjointB = yield* reserve({
+          ownerThreadId: ownerB,
+          root: "/workspace/repo",
+          files: ["src/other.ts"],
+          mode: "block",
+        });
+        expect(disjointB.reservation.mode).toBe("block");
+
+        // Once A releases, B may hold the block reservation.
+        const releasedA = yield* releaseTeamReservation(scope, {
+          callerThreadId: ownerA,
+          reservationId: resA.reservation.id,
+        }).pipe(Effect.provide(configLayer));
+        expect(releasedA.released).toBe(true);
+        const blockB = yield* reserve({
+          ownerThreadId: ownerB,
+          root: "/workspace/repo",
+          files: ["src/auth.ts"],
+          mode: "block",
+        });
+        expect(blockB.reservation.mode).toBe("block");
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
   "truncates fenced and raw terminal/stack-trace scratchpad log blocks exceeding 49 lines while preserving concise markdown notes",
   () =>
     Effect.scoped(

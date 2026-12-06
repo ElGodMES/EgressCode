@@ -8243,3 +8243,82 @@ it.effect(
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.effect(
+  "isCallerIndependentReviewer uses canonical lineage isolation and fails closed on unreadable lineage",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const configLayer = Layer.succeedContext(
+          yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-scratchpad-reviewer-isolation-" }),
+          ),
+        );
+        const leadId = ThreadId.make("thread-isolation-lead");
+        const child = (id: ThreadId, title: string, parentThreadId: ThreadId = leadId) => ({
+          ...liveThreadShell(id),
+          title,
+          lineage: {
+            rootThreadId: leadId,
+            parentThreadId,
+            relationshipToParent: "subagent" as const,
+          },
+        });
+        const coderId = ThreadId.make("thread-isolation-coder");
+        const plannerId = ThreadId.make("thread-isolation-planner");
+        const reviewerId = ThreadId.make("thread-isolation-reviewer");
+        const testEngineerId = ThreadId.make("thread-isolation-test-engineer");
+        const titledReviewerId = ThreadId.make("thread-isolation-titled-reviewer");
+        const orphanId = ThreadId.make("thread-isolation-orphan");
+        const shells = {
+          [leadId]: liveThreadShell(leadId),
+          [coderId]: child(coderId, "Coder"),
+          [plannerId]: child(plannerId, "Planner"),
+          [reviewerId]: child(reviewerId, "Audit"),
+          [testEngineerId]: child(testEngineerId, "Tests"),
+          [titledReviewerId]: child(titledReviewerId, "Reviewer"),
+          // The parent record is unreadable, so the caller's role cannot be verified.
+          [orphanId]: child(orphanId, "Coder", ThreadId.make("thread-isolation-missing")),
+        };
+        const makeLayer = makeCallerLayer(shells, configLayer, {
+          [leadId]: [
+            {
+              origin: "app_owned",
+              childThreadId: coderId,
+              prompt: taskPrompt({ task: "Implement", role: "implementation" }),
+            },
+            {
+              origin: "app_owned",
+              childThreadId: plannerId,
+              prompt: taskPrompt({ task: "Plan", role: "planner" }),
+            },
+            {
+              origin: "app_owned",
+              childThreadId: reviewerId,
+              prompt: taskPrompt({ task: "Audit the diff", role: "review" }),
+            },
+            {
+              origin: "app_owned",
+              childThreadId: testEngineerId,
+              prompt: taskPrompt({ task: "Write tests", role: "test" }),
+            },
+            { origin: "app_owned", childThreadId: titledReviewerId, prompt: "Look around." },
+          ],
+        });
+        const scope = yield* teamScratchpadScope(leadId).pipe(Effect.provide(configLayer));
+        const isReviewer = (callerId: ThreadId) =>
+          ScratchpadHandlers.isCallerIndependentReviewer(scope).pipe(
+            Effect.provide(makeLayer(callerId, callerId !== leadId)),
+          );
+
+        expect(yield* isReviewer(leadId)).toBe(false);
+        expect(yield* isReviewer(coderId)).toBe(false);
+        expect(yield* isReviewer(plannerId)).toBe(false);
+        expect(yield* isReviewer(reviewerId)).toBe(true);
+        expect(yield* isReviewer(testEngineerId)).toBe(true);
+        expect(yield* isReviewer(titledReviewerId)).toBe(true);
+        const orphan = yield* expectMcpFailure(isReviewer(orphanId));
+        expect(orphan.code).toBe("capability_denied");
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);

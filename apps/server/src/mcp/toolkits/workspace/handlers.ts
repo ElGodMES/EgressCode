@@ -47,8 +47,8 @@ import {
 import { exactLessonRootPath } from "../../projectLessonStorage.ts";
 import { isLiveCallerShell, unavailable } from "../../threadAccess.ts";
 import {
-  isIndependentReviewerInLineage,
   resolveCallerDelegatedRole,
+  resolveDelegatedLineageAccess,
 } from "../../delegatedRoleLineage.ts";
 import { isAntigravitySpillOutputRelativePath } from "../../LeafInspectorGuardrails.ts";
 import {
@@ -173,10 +173,11 @@ const isModeRestrictedCaller = Effect.fn("WorkspaceHandlers.isModeRestrictedCall
   if (caller === null || caller.deletedAt !== null) return true;
   if (!isLiveCallerShell(caller, invocation.thread.providerInstanceId)) return true;
   if (isFullAccessDefault(caller)) return false;
-  const reviewer = yield* isIndependentReviewerInLineage(threads, caller).pipe(
-    Effect.orElseSucceed(() => false),
+  // A display title imposes reviewer isolation; only persisted launch facts grant authority.
+  const access = yield* resolveDelegatedLineageAccess(invocation, threads, caller).pipe(
+    Effect.orElseSucceed(() => undefined),
   );
-  return !reviewer;
+  return access?.canVerifyAsReviewer !== true;
 });
 
 const resolveCreateTarget = Effect.fn("WorkspaceHandlers.resolveCreateTarget")(function* (

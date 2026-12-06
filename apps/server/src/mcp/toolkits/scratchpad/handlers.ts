@@ -1,7 +1,5 @@
 import {
   isDelegatedAppThread,
-  type OrchestrationV2Subagent,
-  type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadScratchpadItem,
   OrchestratorMcpFailure,
   type ThreadId,
@@ -42,12 +40,8 @@ import {
   resolveWorkspaceCallerIdentity,
   resolveWorkspaceRunState,
 } from "../../WorkspaceRunState.ts";
-import {
-  delegatedRoleFromPrompt,
-  isIndependentReviewerTask,
-  isIndependentReviewerRole,
-  isLeafInspectorTask,
-} from "../../delegatedTaskModes.ts";
+import { isIndependentReviewerInLineage } from "../../delegatedRoleLineage.ts";
+import { isIndependentReviewerRole, isLeafInspectorTask } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { assertLiveCaller, type Caller, loadCaller, readCaller } from "../../threadAccess.ts";
@@ -78,64 +72,18 @@ export const isCallerIndependentReviewer = Effect.fn(
     return true;
   }
 
+  // An unreadable caller or lineage fails closed with capability_denied.
   const threads = yield* ThreadManagementService.ThreadManagementService;
-  const shell = yield* threads
-    .getThreadShell(callerThreadId)
-    .pipe(Effect.orElseSucceed(() => null));
-  if (shell === null) return false;
-
-  let current:
-    | Pick<OrchestrationV2ThreadShell, "id" | "title" | "lineage" | "delegatedFrom">
-    | undefined = shell;
-  const visited = new Set<ThreadId>();
-  for (let depth = 0; depth <= MAX_LINEAGE_DEPTH && current !== undefined; depth += 1) {
-    if (visited.has(current.id)) return false;
-    visited.add(current.id);
-    if (current.delegatedFrom != null) {
-      const { messages } = yield* threads
-        .getThreadRecords(current.id, ["messages"], { messageRoles: ["user"] })
-        .pipe(
-          Effect.orElseSucceed(() => ({
-            messages: [] as ReadonlyArray<{ readonly text: string }>,
-          })),
-        );
-      const openingPrompt = messages[0]?.text;
-      return isIndependentReviewerRole(
-        delegatedRoleFromPrompt(openingPrompt),
-        openingPrompt,
-        current.title,
-      );
-    }
-    const currentId: ThreadId = current.id;
-    const parentId: ThreadId | null =
-      current.lineage.relationshipToParent === "subagent" ? current.lineage.parentThreadId : null;
-    if (parentId === null || depth === MAX_LINEAGE_DEPTH) return false;
-    const parentRecord:
-      | {
-          readonly thread: Pick<
-            OrchestrationV2ThreadShell,
-            "id" | "title" | "lineage" | "delegatedFrom"
-          >;
-          readonly subagents: ReadonlyArray<{
-            readonly origin: string;
-            readonly childThreadId: ThreadId | null;
-            readonly assignedRole?: OrchestrationV2Subagent["assignedRole"];
-            readonly prompt: string;
-          }>;
-        }
-      | undefined = yield* threads
-      .getThreadRecords(parentId, ["subagents"], { subagentChildThreadIds: [currentId] })
-      .pipe(Effect.orElseSucceed(() => undefined));
-    if (parentRecord === undefined) return false;
-    const matchedTask = parentRecord.subagents.find(
-      (task) => task.origin === "app_owned" && task.childThreadId === currentId,
-    );
-    if (matchedTask !== undefined && isIndependentReviewerTask(matchedTask, current.title)) {
-      return true;
-    }
-    current = parentRecord.thread;
-  }
-  return false;
+  const { thread: caller } = yield* threads.getThreadRecords(callerThreadId, []).pipe(
+    Effect.mapError(
+      () =>
+        new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: "Unable to verify the caller's delegated role.",
+        }),
+    ),
+  );
+  return yield* isIndependentReviewerInLineage(threads, caller);
 });
 
 /**
