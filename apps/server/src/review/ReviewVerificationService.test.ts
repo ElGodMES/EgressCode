@@ -15,6 +15,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import {
   NodeId,
   ProjectId,
+  type ReviewVerificationError,
   ScopedVerifyMode,
   ThreadId,
   TrimmedNonEmptyString,
@@ -36,6 +37,7 @@ import {
   readTeamChecklist,
   recordTeamDelegatedTaskContext,
   teamScratchpadScope,
+  type TeamScratchpadScope,
 } from "../teamScratchpadStore.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as KnownWorkspaces from "../workspace/KnownWorkspaces.ts";
@@ -933,7 +935,8 @@ describe("ReviewVerificationService", () => {
 
   const zeroCounts = { total: 0, passed: 0, failed: 0, skipped: 0, errors: 1, warnings: 0 };
   const inconclusiveCounts = { ...zeroCounts, errors: 0, warnings: 1 };
-  const passingFooter = " Test Files  1 passed (1)\n      Tests  3 passed (3)\n   Duration  1.20s\n";
+  const passingFooter =
+    " Test Files  1 passed (1)\n      Tests  3 passed (3)\n   Duration  1.20s\n";
   const passingCounts = { total: 3, passed: 3, failed: 0, skipped: 0, errors: 0, warnings: 0 };
   it.effect.each<{
     readonly name: string;
@@ -999,7 +1002,8 @@ describe("ReviewVerificationService", () => {
     },
     {
       name: "passWithNoTests when no test file matches",
-      stdout: "No test files found, exiting with code 0\n\nfilter: apps/server/src/target.test.ts\n",
+      stdout:
+        "No test files found, exiting with code 0\n\nfilter: apps/server/src/target.test.ts\n",
       outcome: "zero",
       counts: zeroCounts,
       messageIncludes: "Vitest collected 0 tests",
@@ -1035,8 +1039,9 @@ describe("ReviewVerificationService", () => {
     {
       name: "truncated output whose captured head only holds a misleading summary",
       stdout:
-        ` Test Files  1 skipped (1)\n      Tests  3 skipped (3)\n${"x".repeat(1023)}\n`.repeat(4200) +
-        passingFooter,
+        ` Test Files  1 skipped (1)\n      Tests  3 skipped (3)\n${"x".repeat(1023)}\n`.repeat(
+          4200,
+        ) + passingFooter,
       outcome: "inconclusive",
       counts: inconclusiveCounts,
       messageIncludes: "capture limit",
@@ -1913,7 +1918,7 @@ describe("ReviewVerificationService", () => {
       const item = (yield* readTeamChecklist(scope).pipe(Effect.provide(configLayer))).items.find(
         (entry) => entry.id === "item-tc-trunc",
       );
-      assert.strictEqual(item?.verificationRetryCount, 1);
+      assert.strictEqual(item?.verificationRetryCount ?? 0, 0);
       assert.isFalse((item?.verificationEvidence ?? []).some((evidence) => evidence.passed));
     }).pipe(Effect.provide(NodeServices.layer)),
   );
@@ -3210,7 +3215,8 @@ describe("ReviewVerificationService", () => {
                 if (scenario === "removed by the command") yield* removeUnrelated;
                 if (scenario === "created by the command") yield* addUnrelated;
               }
-              if (args[0] === "test") stdout = " Test Files  1 passed (1)\n      Tests  1 passed (1)\n";
+              if (args[0] === "test")
+                stdout = " Test Files  1 passed (1)\n      Tests  1 passed (1)\n";
             }
             return makeStaticHandle({ exitCode: 0, stdout });
           }),
@@ -6045,5 +6051,383 @@ describe("ReviewVerificationService candidate dispatch", () => {
         assert.deepStrictEqual(injectedCalls, ["verify", "readReceipt", "readArtifactPage"]);
         assert.deepStrictEqual(spawns, []);
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("ReviewVerificationService checklist strike attribution", () => {
+  // One chunk past the 4 MiB per-stream capture limit.
+  const TRUNCATING_STDERR = `${".".repeat(1023)}\n`.repeat(4097);
+  const tsError = (file: string, code: string, message: string) =>
+    `apps/app/src/${file}(1,14): error ${code}: ${message}\n`;
+  const UNRELATED = tsError("unrelated.ts", "TS2322", "Pre-existing unrelated error.");
+  const IN_SCOPE = tsError("target.ts", "TS2322", "Type 'string' is not assignable to 'number'.");
+  // Diagnostics sort by file, so this baseline error leads an unattributed signature.
+  const SORTS_FIRST = tsError("aaaUnrelated.ts", "TS2322", "Constant baseline error.");
+
+  interface TypecheckOutput {
+    readonly exitCode: number;
+    readonly stdout: string;
+    readonly stderr?: string;
+  }
+  const repeat3 = (output: TypecheckOutput) => [output, output, output];
+
+  type Service = ReviewVerificationService.ReviewVerificationService["Service"];
+  interface AttributionOptions {
+    readonly teamScope: TeamScratchpadScope;
+    readonly checklistItemId: string;
+    readonly callerThreadId: ThreadId;
+    readonly isolation: "worktree";
+  }
+  type AttributionRun = (
+    service: Service,
+    options: AttributionOptions,
+    dirs: { readonly root: string; readonly app: string },
+    attempt: number,
+  ) => Effect.Effect<
+    { readonly passed: boolean; readonly truncated: boolean },
+    ReviewVerificationError
+  >;
+
+  const verifyTypecheck =
+    (cwd: "root" | "app", files?: ReadonlyArray<string>): AttributionRun =>
+    (service, options, dirs) =>
+      service
+        .verify(
+          {
+            mode: ScopedVerifyMode.make("typecheck"),
+            cwd: TrimmedNonEmptyString.make(dirs[cwd]),
+            ...(files !== undefined
+              ? { files: files.map((file) => TrimmedNonEmptyString.make(file)) }
+              : {}),
+          },
+          options,
+        )
+        .pipe(Effect.map((result) => ({ passed: result.passed, truncated: result.truncated })));
+  const verifyDiffRun =
+    (scopedOnly?: boolean): AttributionRun =>
+    (service, options, dirs, attempt) =>
+      service
+        .verifyDiff(
+          {
+            runId: TrimmedNonEmptyString.make(`run-attr-${attempt}`),
+            cwd: TrimmedNonEmptyString.make(dirs.root),
+            ...(scopedOnly !== undefined ? { scopedOnly } : {}),
+          },
+          options,
+        )
+        .pipe(
+          Effect.map((result) => ({
+            passed: result.status === "passed",
+            truncated: result.truncated,
+          })),
+        );
+
+  interface AttributionScenario {
+    readonly name: string;
+    readonly run: AttributionRun;
+    readonly outputs: ReadonlyArray<TypecheckOutput>;
+    readonly checklistFiles?: ReadonlyArray<string>;
+    readonly rootTypecheck?: boolean;
+    readonly outsideEdit?: boolean;
+  }
+
+  const runAttributionScenario = (scenario: AttributionScenario) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-attr-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-attr-base-" });
+      const appDir = path.join(workspaceRoot, "apps", "app");
+      yield* fs.makeDirectory(path.join(appDir, "src"), { recursive: true });
+      yield* fs.writeFileString(
+        path.join(workspaceRoot, "pnpm-workspace.yaml"),
+        "packages:\n  - apps/*\n",
+      );
+      const typecheckManifest = (name: string) =>
+        encodeJson({ name, scripts: { typecheck: "tsc --noEmit" } });
+      if (scenario.rootTypecheck === true) {
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "package.json"),
+          typecheckManifest("root"),
+        );
+      }
+      yield* fs.writeFileString(path.join(appDir, "package.json"), typecheckManifest("@acme/app"));
+      yield* fs.writeFileString(path.join(appDir, "src", "target.ts"), "export const x = 1;\n");
+      yield* fs.writeFileString(path.join(appDir, "src", "unrelated.ts"), "export const u = 1;\n");
+      // A linked-worktree marker sends the breaker down its reset/clean branch; Git is a fake.
+      yield* fs.writeFileString(
+        path.join(workspaceRoot, ".git"),
+        "gitdir: /synthetic/main/.git/worktrees/ec-attr\n",
+      );
+
+      const baseSha = "e1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+      const coderThreadId = ThreadId.make("thread:coder-attr");
+      const configLayer = ServerConfig.layerTest(workspaceRoot, baseDir).pipe(
+        Layer.provideMerge(NodeServices.layer),
+      );
+      const teamScope = yield* Effect.gen(function* () {
+        const created = yield* teamScratchpadScope(ThreadId.make("thread:team-attr"));
+        yield* mutateTeamChecklist(created, {
+          action: "set",
+          items: [
+            {
+              id: "item-attr",
+              text: "Edit target.ts",
+              status: "in_progress",
+              owner: "Coder",
+              files: [...(scenario.checklistFiles ?? ["apps/app/src/target.ts"])],
+              baseSha,
+            },
+          ],
+        });
+        yield* recordTeamDelegatedTaskContext(created, {
+          taskId: NodeId.make("task-attr"),
+          childThreadId: coderThreadId,
+          checklistItemId: "item-attr",
+          ownerRole: "implementation",
+          baseSha,
+        });
+        return created;
+      }).pipe(Effect.provide(configLayer));
+
+      let attempt = 0;
+      const spawner = ChildProcessSpawner.make((command) => {
+        if (!ChildProcess.isStandardCommand(command)) {
+          return Effect.succeed(makeStaticHandle({ exitCode: 0 }));
+        }
+        const inspected = inspectChildCommand(command);
+        const joined = [inspected.command, ...inspected.args].join(" ");
+        if (joined.includes("lint")) {
+          return Effect.succeed(
+            makeStaticHandle({ exitCode: 0, stdout: encodeJson({ diagnostics: [] }) }),
+          );
+        }
+        if (joined.includes("typecheck") || joined.includes("tsc")) {
+          const output = scenario.outputs[Math.min(attempt, scenario.outputs.length - 1)]!;
+          // Package runs print package-relative paths, like the real TypeScript compiler.
+          const inApp = (inspected.cwd ?? "").replaceAll("\\", "/").endsWith("/apps/app");
+          return Effect.succeed(
+            makeStaticHandle({
+              exitCode: output.exitCode,
+              stdout: inApp ? output.stdout.replaceAll("apps/app/", "") : output.stdout,
+              ...(output.stderr !== undefined ? { stderr: output.stderr } : {}),
+            }),
+          );
+        }
+        return Effect.succeed(
+          makeStaticHandle({
+            exitCode: 0,
+            stdout: " Test Files  1 passed (1)\n      Tests  1 passed (1)\n",
+          }),
+        );
+      });
+
+      const changed =
+        scenario.outsideEdit === true
+          ? ["apps/app/src/target.ts", "apps/app/src/outside.ts"]
+          : ["apps/app/src/target.ts"];
+      const patch = [
+        "diff --git a/apps/app/src/outside.ts b/apps/app/src/outside.ts",
+        "--- a/apps/app/src/outside.ts",
+        "+++ b/apps/app/src/outside.ts",
+        "@@ -1,1 +1,2 @@",
+        " export const y = 1;",
+        "+export const z = 2;",
+      ].join("\n");
+      const gitCalls: Array<ReadonlyArray<string>> = [];
+      const layer = makeTestLayer({
+        workspaceRoot,
+        baseDir,
+        spawner,
+        changedFiles: changed,
+        gitExecute: (gitInput) =>
+          Effect.sync(() => {
+            gitCalls.push(gitInput.args);
+            return {
+              exitCode: ChildProcessSpawner.ExitCode(0),
+              stdout:
+                scenario.outsideEdit === true ? mockRawGitDiff(gitInput.args, changed, patch) : "",
+              stderr: "",
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            };
+          }),
+      });
+
+      const options: AttributionOptions = {
+        teamScope,
+        checklistItemId: "item-attr",
+        callerThreadId: coderThreadId,
+        isolation: "worktree",
+      };
+      const results: Array<{ readonly passed: boolean; readonly truncated: boolean }> = [];
+      for (const index of scenario.outputs.keys()) {
+        attempt = index;
+        results.push(
+          yield* Effect.gen(function* () {
+            const service = yield* ReviewVerificationService.ReviewVerificationService;
+            return yield* scenario.run(
+              service,
+              options,
+              { root: workspaceRoot, app: appDir },
+              index,
+            );
+          }).pipe(Effect.provide(layer), Effect.provideService(HostProcess.Platform, "linux")),
+        );
+      }
+
+      const item = (yield* readTeamChecklist(teamScope).pipe(
+        Effect.provide(configLayer),
+      )).items.find((entry) => entry.id === "item-attr");
+      const destructiveGitCalls = gitCalls.filter(
+        (args) => args[0] === "reset" || args[0] === "clean" || args[0] === "checkout",
+      );
+      return { results, item, destructiveGitCalls, baseSha };
+    });
+
+  it.effect.each<AttributionScenario>([
+    {
+      name: "verify typecheck with omitted files from the package cwd",
+      run: verifyTypecheck("app"),
+      outputs: repeat3({ exitCode: 2, stdout: UNRELATED }),
+    },
+    {
+      name: "verify typecheck with omitted files from the repository root",
+      run: verifyTypecheck("root"),
+      outputs: repeat3({ exitCode: 2, stdout: UNRELATED }),
+      rootTypecheck: true,
+    },
+    {
+      name: "verify typecheck with omitted files and a glob checklist scope",
+      run: verifyTypecheck("app"),
+      outputs: repeat3({ exitCode: 2, stdout: UNRELATED }),
+      checklistFiles: ["apps/app/src/target*.ts"],
+    },
+    {
+      name: "verify typecheck with explicit files and truncated unrelated output",
+      run: verifyTypecheck("root", ["apps/app/src/target.ts"]),
+      outputs: repeat3({ exitCode: 2, stdout: UNRELATED, stderr: TRUNCATING_STDERR }),
+    },
+    {
+      name: "verify typecheck with explicit files and truncated unparsed output",
+      run: verifyTypecheck("root", ["apps/app/src/target.ts"]),
+      outputs: repeat3({ exitCode: 2, stdout: "", stderr: TRUNCATING_STDERR }),
+    },
+    {
+      name: "verify typecheck with omitted files and truncated unparsed output",
+      run: verifyTypecheck("app"),
+      outputs: repeat3({ exitCode: 2, stdout: "", stderr: TRUNCATING_STDERR }),
+    },
+    {
+      name: "full verify_diff with unrelated package errors",
+      run: verifyDiffRun(),
+      outputs: repeat3({ exitCode: 2, stdout: UNRELATED }),
+    },
+    {
+      name: "full verify_diff with truncated unparsed typecheck output",
+      run: verifyDiffRun(),
+      outputs: repeat3({ exitCode: 2, stdout: "", stderr: TRUNCATING_STDERR }),
+    },
+  ])("$name records neither a strike nor a pass receipt", (scenario) =>
+    Effect.gen(function* () {
+      const outcome = yield* runAttributionScenario(scenario);
+      assert.isTrue(outcome.results.every((result) => !result.passed));
+      assert.strictEqual(outcome.item?.verificationRetryCount ?? 0, 0);
+      assert.strictEqual(outcome.item?.consecutiveSameRootErrorCount ?? 0, 0);
+      assert.strictEqual(outcome.item?.circuitBreakerTripped ?? false, false);
+      assert.isFalse((outcome.item?.verificationEvidence ?? []).some((entry) => entry.passed));
+      assert.deepStrictEqual(outcome.destructiveGitCalls, []);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each<AttributionScenario>([
+    {
+      name: "verify typecheck with omitted files and an in-scope error",
+      run: verifyTypecheck("app"),
+      outputs: repeat3({ exitCode: 2, stdout: `${UNRELATED}${IN_SCOPE}` }),
+    },
+    {
+      name: "verify typecheck with explicit files and a parsed in-scope error before truncation",
+      run: verifyTypecheck("root", ["apps/app/src/target.ts"]),
+      outputs: repeat3({ exitCode: 2, stdout: IN_SCOPE, stderr: TRUNCATING_STDERR }),
+    },
+    {
+      name: "verify typecheck aimed at an unrelated file while a checklist file fails",
+      run: verifyTypecheck("root", ["apps/app/src/unrelated.ts"]),
+      outputs: repeat3({ exitCode: 2, stdout: IN_SCOPE }),
+    },
+    {
+      name: "verify typecheck with a glob checklist scope and a matching error",
+      run: verifyTypecheck("app"),
+      outputs: repeat3({
+        exitCode: 2,
+        stdout: tsError("targetOne.ts", "TS2322", "Glob-scoped error."),
+      }),
+      checklistFiles: ["apps/app/src/target*.ts"],
+    },
+    {
+      name: "verify typecheck with unrelated errors and an out-of-scope edit",
+      run: verifyTypecheck("root", ["apps/app/src/target.ts"]),
+      outputs: repeat3({ exitCode: 2, stdout: UNRELATED }),
+      outsideEdit: true,
+    },
+    {
+      name: "full verify_diff with an in-scope typecheck error",
+      run: verifyDiffRun(),
+      outputs: repeat3({ exitCode: 2, stdout: `${UNRELATED}${IN_SCOPE}` }),
+    },
+  ])("$name trips the breaker and resets the worktree", (scenario) =>
+    Effect.gen(function* () {
+      const outcome = yield* runAttributionScenario(scenario);
+      assert.isTrue(outcome.results.every((result) => !result.passed));
+      assert.strictEqual(outcome.item?.verificationRetryCount, 3);
+      assert.strictEqual(outcome.item?.circuitBreakerTripped, true);
+      assert.deepStrictEqual(outcome.destructiveGitCalls, [
+        ["reset", "--hard", outcome.baseSha],
+        ["clean", "-fd"],
+      ]);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each<AttributionScenario>([
+    {
+      name: "verify typecheck",
+      run: verifyTypecheck("app"),
+      outputs: [
+        { exitCode: 2, stdout: `${SORTS_FIRST}${tsError("target.ts", "TS2322", "First.")}` },
+        { exitCode: 2, stdout: `${SORTS_FIRST}${tsError("target.ts", "TS2304", "Second.")}` },
+        { exitCode: 2, stdout: `${SORTS_FIRST}${tsError("target.ts", "TS2345", "Third.")}` },
+      ],
+    },
+    {
+      name: "full verify_diff",
+      run: verifyDiffRun(),
+      outputs: [
+        { exitCode: 2, stdout: `${SORTS_FIRST}${tsError("target.ts", "TS2322", "First.")}` },
+        { exitCode: 2, stdout: `${SORTS_FIRST}${tsError("target.ts", "TS2304", "Second.")}` },
+        { exitCode: 2, stdout: `${SORTS_FIRST}${tsError("target.ts", "TS2345", "Third.")}` },
+      ],
+    },
+  ])("$name keys strikes on in-scope errors, not a constant unrelated one", (scenario) =>
+    Effect.gen(function* () {
+      const outcome = yield* runAttributionScenario(scenario);
+      assert.strictEqual(outcome.item?.verificationRetryCount, 3);
+      assert.strictEqual(outcome.item?.consecutiveSameRootErrorCount, 1);
+      assert.strictEqual(outcome.item?.circuitBreakerTripped ?? false, false);
+      assert.deepStrictEqual(outcome.destructiveGitCalls, []);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("scoped verify_diff does not pass on truncated unrelated typecheck output", () =>
+    Effect.gen(function* () {
+      const outcome = yield* runAttributionScenario({
+        name: "scopedOnly",
+        run: verifyDiffRun(true),
+        outputs: [{ exitCode: 2, stdout: UNRELATED, stderr: TRUNCATING_STDERR }],
+      });
+      assert.deepStrictEqual(outcome.results, [{ passed: false, truncated: true }]);
+      assert.strictEqual(outcome.item?.verificationRetryCount ?? 0, 0);
+      assert.deepStrictEqual(outcome.destructiveGitCalls, []);
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

@@ -91,7 +91,10 @@ import {
   type SealedSnapshot,
   type SnapshotSelectionBinding,
 } from "./candidateSnapshot.ts";
-import { scanForbiddenDiffPatterns } from "./forbiddenDiffPatterns.ts";
+import {
+  isChangedFileInChecklistScope,
+  scanForbiddenDiffPatterns,
+} from "./forbiddenDiffPatterns.ts";
 import {
   DEFAULT_SCOPED_VERIFY_MAX_BYTES,
   formatScopedVerifyCommand,
@@ -708,6 +711,16 @@ function deriveDiffRootErrorSignature(
     );
   }
   return "";
+}
+
+// Only a parsed diagnostic names the file that failed. A captured output tail is pinned to a
+// fallback file, so it cannot attribute a failure to a checklist item.
+function hasDiagnosticLocation(entry: {
+  readonly file: string;
+  readonly code?: string | undefined;
+  readonly line?: number | undefined;
+}): boolean {
+  return entry.file.length > 0 && (entry.code !== undefined || entry.line !== undefined);
 }
 
 function deriveScopedRootErrorSignature(
@@ -3276,20 +3289,23 @@ export const make = Effect.gen(function* () {
       readonly useScopedDiagnostics: boolean;
       readonly logTail: string | undefined;
       readonly fallbackFile: string;
+      readonly outputTruncated?: boolean | undefined;
     }): ReviewVerifyCheckResult => {
       const items = params.parsed.diagnostics.map(toReviewDiagnosticItem);
       let errorCount = params.parsed.errorCount;
       const warningCount = params.parsed.warningCount;
       const outOfScopeErrorCount = params.parsed.outOfScopeErrorCount;
 
+      // Output cut at the capture limit may have hidden an in-scope error.
       const failedSolelyOutOfScope =
         params.exitCode !== 0 &&
+        params.outputTruncated !== true &&
         params.useScopedDiagnostics &&
         errorCount === 0 &&
         outOfScopeErrorCount > 0;
       const unparsedCrash = params.exitCode !== 0 && errorCount === 0 && !failedSolelyOutOfScope;
 
-      appendDiagnostics(items, params.parsed.truncated);
+      appendDiagnostics(items, params.parsed.truncated || params.outputTruncated === true);
       if (unparsedCrash) {
         errorCount = 1;
         appendDiagnostics(
@@ -3355,6 +3371,8 @@ export const make = Effect.gen(function* () {
 
       currentSource = "typecheck";
       currentStepStartMs = yield* Clock.currentTimeMillis;
+      let typecheckOutputTruncated = false;
+      let typecheckErrorDiagnostics: ReadonlyArray<VerifyDiagnostic> = [];
       const typecheckCommands =
         targetFiles.length === 0
           ? []
@@ -3399,6 +3417,7 @@ export const make = Effect.gen(function* () {
           if (stepResult.exitCode !== 0 && worstExitCode === 0) {
             worstExitCode = stepResult.exitCode;
           }
+          if (stepResult.outputTruncated) typecheckOutputTruncated = true;
           stdoutLogs.push(stepResult.stdoutText);
           stderrLogs.push(stepResult.stderrText);
           const combinedStepText = [stepResult.stdoutText, stepResult.stderrText]
@@ -3419,11 +3438,18 @@ export const make = Effect.gen(function* () {
             warningCount: 0,
           });
         } else {
+          const typecheckOutput = rewrittenChunks.join("\n");
           const parsed = parseTypeScriptVerifyDiagnostics({
-            output: rewrittenChunks.join("\n"),
+            output: typecheckOutput,
             workspaceRoot: effectiveRoot,
             ...(scopedFiles !== undefined ? { scopedFiles } : {}),
           });
+          // Uncapped and unscoped, so an in-scope error past the display cap still counts.
+          typecheckErrorDiagnostics = parseTypeScriptVerifyDiagnostics({
+            output: typecheckOutput,
+            workspaceRoot: effectiveRoot,
+            maxDiagnostics: Number.POSITIVE_INFINITY,
+          }).diagnostics.filter((diag) => diag.severity === "error");
           completedChecks.push(
             finalizeParsedGate({
               source: "typecheck",
@@ -3433,6 +3459,7 @@ export const make = Effect.gen(function* () {
               useScopedDiagnostics,
               logTail: extractLogTail(stdoutLogs.join("\n"), stderrLogs.join("\n")),
               fallbackFile,
+              outputTruncated: typecheckOutputTruncated,
             }),
           );
         }
@@ -3769,10 +3796,52 @@ export const make = Effect.gen(function* () {
       }
 
       const anyFailed = completedChecks.some((check) => check.status === "failed");
+      // Typecheck errors outside the item's files are baseline noise: they never key the strike
+      // signature, and a run whose only failure is such noise or unparsed output is no strike.
+      const checklistScope =
+        linkedItem?.files !== undefined && linkedItem.files.length > 0
+          ? linkedItem.files
+          : undefined;
+      const platform = yield* HostProcess.Platform;
+      const attributableTypecheck = typecheckErrorDiagnostics.filter(
+        (diag) =>
+          hasDiagnosticLocation(diag) &&
+          (checklistScope === undefined ||
+            isChangedFileInChecklistScope(diag.file, checklistScope, effectiveRoot, platform)),
+      );
+      const typecheckFailed = completedChecks.some(
+        (check) => check.source === "typecheck" && check.status === "failed",
+      );
+      const unattributedTypecheckFailure =
+        typecheckFailed &&
+        attributableTypecheck.length === 0 &&
+        completedChecks.every((check) => check.status !== "failed" || check.source === "typecheck");
+      const recordsOutcome = !isPartialRun && !unattributedTypecheckFailure;
+      if (!isPartialRun && unattributedTypecheckFailure) {
+        const typecheckIndex = completedChecks.findIndex((check) => check.source === "typecheck");
+        const typecheckCheck = completedChecks[typecheckIndex]!;
+        completedChecks[typecheckIndex] = {
+          ...typecheckCheck,
+          logTail: appendLogTail(
+            typecheckCheck.logTail,
+            typecheckOutputTruncated
+              ? "Typecheck output exceeded the capture limit before any error in the checklist item's files was parsed, so this run is not a checklist strike or passing evidence."
+              : "No parsed typecheck error is in the checklist item's files, so this run is not a checklist strike or passing evidence.",
+          ),
+        };
+      }
       const rootErrorSignature = anyFailed
-        ? deriveDiffRootErrorSignature(collectedDiagnostics, completedChecks)
+        ? deriveDiffRootErrorSignature(
+            typecheckFailed
+              ? [
+                  ...attributableTypecheck.map(toReviewDiagnosticItem),
+                  ...collectedDiagnostics.filter((diag) => diag.source !== "typecheck"),
+                ]
+              : collectedDiagnostics,
+            completedChecks,
+          )
         : "";
-      const breakerOutcome = isPartialRun
+      const breakerOutcome = !recordsOutcome
         ? undefined
         : yield* recordVerificationProtocolOutcome({
             protocolContext,
@@ -3820,7 +3889,7 @@ export const make = Effect.gen(function* () {
 
       const completedAt = DateTime.formatIso(yield* DateTime.now);
       if (
-        !isPartialRun &&
+        recordsOutcome &&
         options?.isIndependentReviewer !== true &&
         options?.verifiedRun !== undefined &&
         (anyFailed || completedChecks.length > 0)
@@ -4113,6 +4182,8 @@ export const make = Effect.gen(function* () {
         readonly rawOutputTruncated?: boolean;
         readonly vpUnavailable?: boolean;
         readonly skipProtocolOutcome?: boolean;
+        // When set, only these failures (plus forbidden findings) key the strike signature.
+        readonly attributableFailures?: ReadonlyArray<ScopedVerifyFailure>;
       }) {
         let passed = params.passed;
         let exitCode = params.exitCode;
@@ -4149,7 +4220,11 @@ export const make = Effect.gen(function* () {
         ) {
           const rootErrorSignature = !protocolPassed
             ? deriveScopedRootErrorSignature(
-                nonEvidenceRun ? forbiddenFailures : allFailures,
+                nonEvidenceRun
+                  ? forbiddenFailures
+                  : params.attributableFailures !== undefined
+                    ? [...params.attributableFailures, ...forbiddenFailures]
+                    : allFailures,
                 params.command,
                 exitCode,
               )
@@ -4258,8 +4333,7 @@ export const make = Effect.gen(function* () {
       },
     );
 
-    const hasTestTarget =
-      input.testName !== undefined || (files !== undefined && files.length > 0);
+    const hasTestTarget = input.testName !== undefined || (files !== undefined && files.length > 0);
     const describeTestTarget = () => {
       const target = [
         ...(input.testName !== undefined ? [`-t ${JSON.stringify(input.testName)}`] : []),
@@ -4473,22 +4547,70 @@ export const make = Effect.gen(function* () {
       });
       const passed =
         worstExitCode === 0 && parsed.counts.errors === 0 && parsed.counts.failed === 0;
+      // A strike needs a parsed error in the checklist item's files. Without an item scope the
+      // explicit target files, or else every parsed error, stand in for it.
+      const checklistScope =
+        linkedItem?.files !== undefined && linkedItem.files.length > 0
+          ? linkedItem.files
+          : undefined;
+      const scopeRoot =
+        diffWorkspace?.worktreeState === "available"
+          ? diffWorkspace.effectiveRoot
+          : ((yield* resolveEnclosingWorkspaceRoot(candidateCwd)) ?? candidateCwd);
+      const platform = yield* HostProcess.Platform;
+      const targetFailureCount = parsed.counts.targetFileErrors;
+      const attributableFailures = passed
+        ? []
+        : parsed.failures.filter((failure, index) =>
+            !hasDiagnosticLocation(failure)
+              ? false
+              : checklistScope !== undefined
+                ? isChangedFileInChecklistScope(
+                    path.resolve(candidateCwd, failure.file),
+                    checklistScope,
+                    scopeRoot,
+                    platform,
+                  )
+                : targetFailureCount === undefined || index < targetFailureCount,
+          );
+      const unattributed = !passed && attributableFailures.length === 0;
       const failedSolelyOutOfScope =
-        !passed &&
+        unattributed &&
         !rawOutputTruncated &&
         files !== undefined &&
         files.length > 0 &&
         (parsed.counts.targetFileErrors ?? 0) === 0 &&
         (parsed.counts.unrelatedErrors ?? 0) > 0;
+      // Unrelated or cut-off output is neither a strike nor a pass receipt.
+      const inconclusive = unattributed && !failedSolelyOutOfScope;
+      const unattributedNote: ReadonlyArray<ScopedVerifyFailure> =
+        inconclusive && linkedItem !== undefined
+          ? [
+              {
+                file: fallbackFile || (checklistScope?.[0] ?? ""),
+                code: "typecheck_unattributed",
+                message: `${
+                  rawOutputTruncated
+                    ? "Typecheck output exceeded the capture limit before any error in the checklist item's files was parsed"
+                    : "No parsed typecheck error is in the checklist item's files"
+                }, so this run is neither a checklist strike nor passing verification evidence.`,
+              },
+            ]
+          : [];
       return yield* finalizeScopedVerify({
         passed,
         failedSolelyOutOfScope,
         exitCode: worstExitCode,
         durationMs,
         command: formatScopedVerifyCommand(commands, candidateCwd),
-        counts: parsed.counts,
-        allFailures: parsed.failures,
+        counts: {
+          ...parsed.counts,
+          warnings: parsed.counts.warnings + unattributedNote.length,
+        },
+        allFailures: [...parsed.failures, ...unattributedNote],
         rawOutputTruncated,
+        skipProtocolOutcome: inconclusive,
+        attributableFailures,
       });
     }
 
