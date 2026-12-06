@@ -249,17 +249,18 @@ export const assertVerificationAccess = Effect.fn("mcp.assertVerificationAccess"
   const denied = new OrchestratorMcpFailure({ code: "capability_denied", message });
   const hasFullAccess =
     context.limits.runtimeMode === "full-access" && context.limits.interactionMode === "default";
-  const { roles, isIndependentReviewer } =
+  const { roles, canVerifyAsReviewer } =
     context.caller === undefined
-      ? { roles: [], isIndependentReviewer: false }
+      ? { roles: [], canVerifyAsReviewer: false }
       : yield* resolveDelegatedLineageAccess(context.scope, context.threads, context.caller).pipe(
           Effect.mapError(() => denied),
         );
 
-  if (roles.some(deniesVerification) || (!hasFullAccess && !isIndependentReviewer)) {
+  if (roles.some(deniesVerification) || (!hasFullAccess && !canVerifyAsReviewer)) {
     return yield* denied;
   }
-  return { isIndependentReviewer, hasFullAccess };
+  // Only persisted launch facts grant reviewer verification; a display title never does.
+  return { isIndependentReviewer: canVerifyAsReviewer, hasFullAccess };
 });
 
 export const resolveProjectId = (context: Caller, projectId: ProjectId | undefined) =>

@@ -325,3 +325,51 @@ it.effect("keeps a legacy review task narrowed to Performance Inspector out of v
     expect(error.code).toBe("capability_denied");
   }),
 );
+
+it.effect.each([
+  { kind: "plain prompt", prompt: "Look around.", title: "Reviewer: Check the queue" },
+  { kind: "plain prompt", prompt: "Look around.", title: "Test Engineer: Check the queue" },
+  {
+    kind: "general prompt",
+    prompt: taskPrompt({ role: "general", task: "Look around." }),
+    title: "Reviewer",
+  },
+] as const)(
+  "keeps a restricted $kind with display-only title $title out of verification",
+  ({ prompt, title }) =>
+    Effect.gen(function* () {
+      const error = yield* verificationAccess(prompt, { title, limits: approvalRequired }).pipe(
+        Effect.flip,
+      );
+      expect(error.code).toBe("capability_denied");
+    }),
+);
+
+it.effect("grants no reviewer verifyCmd authority from a display-only Reviewer title", () =>
+  Effect.gen(function* () {
+    const access = yield* verificationAccess("Look around.", { title: "Reviewer" });
+    expect(access).toEqual({ isIndependentReviewer: false, hasFullAccess: true });
+  }),
+);
+
+it.effect("lets a restricted legacy plain task with an immutable Reviewer task title verify", () =>
+  Effect.gen(function* () {
+    const access = yield* verificationAccess("Look around.", {
+      taskTitle: "Reviewer: Check the queue",
+      limits: approvalRequired,
+    });
+    expect(access).toEqual({ isIndependentReviewer: true, hasFullAccess: false });
+  }),
+);
+
+it.effect.each([
+  ["Researcher header", "Researcher: Look at the queue.", "Reviewer: Check the queue"],
+  ["Architect header", "Team Architect (read-only). Look around.", "Test Engineer"],
+] as const)(
+  "keeps a %s delegate out of verification under a reviewer thread title",
+  ([_kind, prompt, title]) =>
+    Effect.gen(function* () {
+      const error = yield* verificationAccess(prompt, { title }).pipe(Effect.flip);
+      expect(error.code).toBe("capability_denied");
+    }),
+);

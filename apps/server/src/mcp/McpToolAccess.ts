@@ -44,8 +44,8 @@ import {
 } from "./McpToolExposure.ts";
 import {
   type DelegatedToolAccessRole,
-  isIndependentReviewerInLineage,
-  resolveDelegatedToolAccessRoles,
+  type DelegatedLineageAccess,
+  resolveDelegatedLineageAccess,
 } from "./delegatedRoleLineage.ts";
 import {
   isLeafInspectorTask,
@@ -672,10 +672,7 @@ function delegatedToolDenial(
 type RoleThreads = ThreadManagementService.ThreadManagementService["Service"];
 
 const MAX_CACHED_ACCESS_LINEAGES = 256;
-const accessLineageCaches = new WeakMap<
-  RoleThreads,
-  Map<string, readonly DelegatedToolAccessRole[]>
->();
+const accessLineageCaches = new WeakMap<RoleThreads, Map<string, DelegatedLineageAccess>>();
 
 function currentLineageReads(threads: RoleThreads): Pick<RoleThreads, "getThreadRecords"> {
   type Read = RoleThreads["getThreadRecords"];
@@ -720,7 +717,7 @@ const checkDelegatedToolAccess = Effect.fn("McpToolAccess.checkDelegatedToolAcce
       message: "Unable to verify the caller's delegated role.",
     });
   if (Option.isNone(threads)) return yield* unverifiedRole();
-  let roles: readonly DelegatedToolAccessRole[];
+  let access: DelegatedLineageAccess;
   if (linkedThreadContent) {
     // The peer authenticates the link, not the origin thread. Both policies use the
     // same lineage records read for this call, without using the session cache.
@@ -728,13 +725,13 @@ const checkDelegatedToolAccess = Effect.fn("McpToolAccess.checkDelegatedToolAcce
     const { thread: caller } = yield* current
       .getThreadRecords(threadId, [])
       .pipe(Effect.mapError(unverifiedRole));
-    if (yield* isIndependentReviewerInLineage(current, caller)) {
+    access = yield* resolveDelegatedLineageAccess(scope, current, caller);
+    if (access.isIndependentReviewer) {
       return yield* new OrchestratorMcpFailure({
         code: "capability_denied",
         message: `Independent Reviewer threads cannot use ${name} in a linked environment.`,
       });
     }
-    roles = yield* resolveDelegatedToolAccessRoles(scope, current, caller);
   } else {
     let cache = accessLineageCaches.get(threads.value);
     if (cache === undefined) {
@@ -744,19 +741,32 @@ const checkDelegatedToolAccess = Effect.fn("McpToolAccess.checkDelegatedToolAcce
     const cacheKey = `${threadId}\0${thread.providerSessionId ?? ""}`;
     const cached = cache.get(cacheKey);
     if (cached === undefined) {
-      roles = yield* resolveDelegatedToolAccessRoles(scope, threads.value);
+      access = yield* resolveDelegatedLineageAccess(scope, threads.value);
       if (cache.size >= MAX_CACHED_ACCESS_LINEAGES) {
         const oldest = cache.keys().next();
         if (!oldest.done) cache.delete(oldest.value);
       }
-      cache.set(cacheKey, roles);
+      cache.set(cacheKey, access);
     } else {
-      roles = cached;
+      access = cached;
     }
   }
+  const { roles } = access;
   for (const role of roles) {
     const denial = delegatedToolDenial(role, name, params, threadId);
     if (denial !== undefined) return yield* denial;
+  }
+  if (
+    name === "ec_pending_request" &&
+    access.isIndependentReviewer &&
+    params.threadId !== undefined &&
+    params.threadId !== threadId
+  ) {
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message:
+        "Independent Reviewer threads can only use pending requests in their own thread (zero-chat-context isolation policy).",
+    });
   }
   if (!roles.includes("planner") || !taskControlTools.has(name)) return;
 

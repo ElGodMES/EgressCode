@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
+  ALL_BUILT_IN_AGENT_ROLES,
   EnvironmentId,
   MessageId,
   NodeId,
@@ -201,9 +202,13 @@ it.effect("fails closed when a subagent parent lacks the child task record", () 
 
 const actAs = (role: string) => `Act as the ${role} sub-agent for this task.\n\nLook around.`;
 
-// Stored assignment, then the explicit prompt role, decide both tool access and reviewer status.
-// A title names the role only without either; a legacy task title may narrow a read-only role
-// but never grants reviewer status, and a mutable child thread title never overrides a role.
+const builtInBrief = (id: string) =>
+  `${ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === id)?.prompt}\n\nLook around.`;
+
+// Stored assignment, then the launch prompt (prefix, header, or brief), then the immutable task
+// title decide tool access and reviewer status. A legacy task title may narrow a read-only role
+// without gaining reviewer status. A mutable child thread title is a last resort that only
+// restricts: it may isolate a reviewer but never grants verification authority.
 const roleEvidenceCases: ReadonlyArray<{
   readonly label: string;
   readonly surface: "linked" | "local";
@@ -213,6 +218,8 @@ const roleEvidenceCases: ReadonlyArray<{
   readonly threadTitle?: string;
   readonly roles: ReadonlyArray<string>;
   readonly reviewer: boolean;
+  /** Verification authority; defaults to `reviewer`. */
+  readonly canVerify?: boolean;
 }> = [
   {
     label: "linked research titled Implementer",
@@ -277,6 +284,70 @@ const roleEvidenceCases: ReadonlyArray<{
     threadTitle: "Security Reviewer",
     roles: ["security-reviewer"],
     reviewer: true,
+    canVerify: false,
+  },
+  {
+    label: "linked plain prompt titled Test Engineer",
+    surface: "linked",
+    prompt: "Look around.",
+    threadTitle: "Test Engineer: Check the queue",
+    roles: [],
+    reviewer: true,
+    canVerify: false,
+  },
+  {
+    label: "linked plain prompt titled Implementer",
+    surface: "linked",
+    prompt: "Look around.",
+    threadTitle: "Implementer: Fix the queue",
+    roles: [],
+    reviewer: false,
+  },
+  {
+    label: "linked Security Reviewer header titled Implementer",
+    surface: "linked",
+    prompt: "Security Reviewer: Audit the queue.",
+    threadTitle: "Implementer: Fix the queue",
+    roles: ["security-reviewer"],
+    reviewer: true,
+  },
+  {
+    label: "linked Researcher header titled Reviewer",
+    surface: "linked",
+    prompt: "Researcher: Look at the queue.",
+    threadTitle: "Reviewer: Check the queue",
+    roles: ["researcher"],
+    reviewer: false,
+  },
+  {
+    label: "linked Performance Specialist header titled Security Reviewer",
+    surface: "linked",
+    prompt: "[Performance Specialist] Profile the queue.",
+    threadTitle: "Security Reviewer",
+    roles: ["performance-specialist"],
+    reviewer: false,
+  },
+  {
+    label: "linked implementer prefix",
+    surface: "linked",
+    prompt: actAs("implementer"),
+    roles: ["coder"],
+    reviewer: false,
+  },
+  {
+    label: "linked debugger prefix titled Reviewer",
+    surface: "linked",
+    prompt: actAs("debugger"),
+    threadTitle: "Reviewer: Check the queue",
+    roles: ["coder"],
+    reviewer: false,
+  },
+  {
+    label: "linked integration-specialist prefix",
+    surface: "linked",
+    prompt: actAs("integration-specialist"),
+    roles: ["coder"],
+    reviewer: false,
   },
   {
     label: "linked plain prompt titled Architect",
@@ -365,6 +436,73 @@ const roleEvidenceCases: ReadonlyArray<{
     threadTitle: "Reviewer",
     roles: ["reviewer"],
     reviewer: true,
+    canVerify: false,
+  },
+  {
+    label: "legacy local plain task titled Reviewer",
+    surface: "local",
+    prompt: "Look around.",
+    taskTitle: "Reviewer: Check the queue",
+    roles: ["reviewer"],
+    reviewer: true,
+  },
+  {
+    label: "legacy local plain task titled Debugger",
+    surface: "local",
+    prompt: "Look around.",
+    taskTitle: "Debugger: Trace the queue",
+    threadTitle: "Reviewer",
+    roles: ["coder"],
+    reviewer: false,
+  },
+  {
+    label: "legacy local non-specialist task title with child thread title Reviewer",
+    surface: "local",
+    prompt: "Look around.",
+    taskTitle: "Fix the queue",
+    threadTitle: "Reviewer",
+    roles: [],
+    reviewer: false,
+  },
+  {
+    label: "legacy local Architect brief with a Reviewer task title",
+    surface: "local",
+    prompt: builtInBrief("architect"),
+    taskTitle: "Reviewer: Check the queue",
+    roles: ["architect"],
+    reviewer: false,
+  },
+  {
+    label: "legacy local Implementer brief with child thread title Reviewer",
+    surface: "local",
+    prompt: builtInBrief("implementer"),
+    threadTitle: "Reviewer",
+    roles: ["coder"],
+    reviewer: false,
+  },
+  {
+    label: "legacy local Test Engineer brief with child thread title Architect",
+    surface: "local",
+    prompt: builtInBrief("test-engineer"),
+    threadTitle: "Architect",
+    roles: [],
+    reviewer: true,
+  },
+  {
+    label: "legacy local debugger prefix",
+    surface: "local",
+    prompt: actAs("debugger"),
+    roles: ["coder"],
+    reviewer: false,
+  },
+  {
+    label: "stored general with child thread title Reviewer",
+    surface: "local",
+    assignedRole: "general",
+    prompt: "Reviewer: Check the queue.",
+    threadTitle: "Reviewer",
+    roles: [],
+    reviewer: false,
   },
   {
     label: "legacy local plain task with child thread title Architect",
@@ -396,7 +534,7 @@ const roleEvidenceCases: ReadonlyArray<{
 
 it.effect.each(roleEvidenceCases)(
   "derives tool roles and reviewer status from one role for $label",
-  ({ surface, prompt, assignedRole, taskTitle, threadTitle, roles, reviewer }) =>
+  ({ surface, prompt, assignedRole, taskTitle, threadTitle, roles, reviewer, canVerify }) =>
     Effect.gen(function* () {
       const parentShell = shell(lead, null);
       const caller: OrchestrationV2ThreadShell =
@@ -430,7 +568,11 @@ it.effect.each(roleEvidenceCases)(
         threads,
         caller,
       );
-      expect(access).toEqual({ roles, isIndependentReviewer: reviewer });
+      expect({ roles: access.roles, reviewer: access.isIndependentReviewer }).toEqual({
+        roles,
+        reviewer,
+      });
+      expect(access.canVerifyAsReviewer).toBe(canVerify ?? reviewer);
       expect(yield* isIndependentReviewerInLineage(threads, caller)).toBe(reviewer);
     }),
 );

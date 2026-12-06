@@ -414,6 +414,7 @@ const inspectorThreadId = ThreadId.make("thread:delegated-inspector");
 const coderThreadId = ThreadId.make("thread:delegated-coder");
 const designerThreadId = ThreadId.make("thread:delegated-designer");
 const reviewerThreadId = ThreadId.make("thread:delegated-reviewer");
+const testEngineerThreadId = ThreadId.make("thread:delegated-test-engineer");
 
 it.each([
   ["inspector", "ec_scratchpad", true],
@@ -483,6 +484,7 @@ const delegatedChildIds = new Set<ThreadId>([
   coderThreadId,
   designerThreadId,
   reviewerThreadId,
+  testEngineerThreadId,
 ]);
 const probeTasks: ReadonlyArray<{
   readonly threadId: ThreadId;
@@ -495,6 +497,7 @@ const probeTasks: ReadonlyArray<{
   { threadId: fullAccessThreadId, childThreadId: coderThreadId, role: "implementation" },
   { threadId: fullAccessThreadId, childThreadId: designerThreadId, role: "design" },
   { threadId: fullAccessThreadId, childThreadId: reviewerThreadId, role: "review" },
+  { threadId: fullAccessThreadId, childThreadId: testEngineerThreadId, role: "test" },
   { threadId: plannerThreadId, id: inspectorTaskId, role: "inspector" },
   { threadId: plannerThreadId, id: coderTaskId, role: "implementation" },
 ];
@@ -946,6 +949,38 @@ it.effect.each([
     "capability_denied",
   ],
   ["ec_pending_request", inspectorThreadId, { action: "list" }, "capability_denied"],
+  ["ec_pending_request", testEngineerThreadId, { action: "respond" }, "here"],
+  [
+    "ec_pending_request",
+    testEngineerThreadId,
+    { action: "list", threadId: testEngineerThreadId },
+    "here",
+  ],
+  [
+    "ec_pending_request",
+    testEngineerThreadId,
+    { action: "list", threadId: coderThreadId },
+    "capability_denied",
+  ],
+  [
+    "ec_pending_request",
+    testEngineerThreadId,
+    { action: "read", threadId: coderThreadId },
+    "capability_denied",
+  ],
+  [
+    "ec_pending_request",
+    testEngineerThreadId,
+    { action: "respond", threadId: fullAccessThreadId },
+    "capability_denied",
+  ],
+  [
+    "ec_pending_request",
+    testEngineerThreadId,
+    { action: "list", environmentId: box },
+    "capability_denied",
+  ],
+  ["ec_ws_replace", testEngineerThreadId, {}, "here"],
   ["ec_pending_request", coderThreadId, { action: "respond" }, "here"],
   [
     "ec_pending_request",
