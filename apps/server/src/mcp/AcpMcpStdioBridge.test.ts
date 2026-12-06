@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off
+import * as NodeHttp from "node:http";
 import * as NodeModule from "node:module";
 import * as NodeStream from "node:stream";
 
@@ -6,6 +7,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
 import {
@@ -309,6 +311,157 @@ describe("AcpMcpStdioBridge", () => {
 
       expect(requests.map((request) => request.method)).toEqual(["POST", "POST", "DELETE"]);
       expect(requests[2]!.headers.get("mcp-session-id")).toBe("session-42");
+    }),
+  );
+
+  it.effect("bounds a stalled session DELETE and aborts it when the timeout elapses", () =>
+    Effect.gen(function* () {
+      const deleteStarted = yield* Deferred.make<AbortSignal | undefined>();
+      const { input, requests, bridge } = makeHarness((request) => {
+        if (request.method === "DELETE") {
+          Deferred.doneUnsafe(deleteStarted, Effect.succeed(request.signal));
+          return new Promise<Response>(() => {});
+        }
+        return Response.json(
+          { jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-06-18" } },
+          { headers: { "mcp-session-id": "session-42" } },
+        );
+      });
+      const fiber = yield* Effect.forkChild(bridge);
+
+      input.end(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" })}\n`);
+      const signal = yield* Deferred.await(deleteStarted);
+      yield* TestClock.adjust("4999 millis");
+      expect(signal?.aborted).toBe(false);
+      expect(fiber.pollUnsafe()).toBeUndefined();
+      yield* TestClock.adjust("1 millis");
+      yield* Fiber.join(fiber);
+
+      expect(signal?.aborted).toBe(true);
+      expect(requests.map((request) => request.method)).toEqual(["POST", "DELETE"]);
+    }),
+  );
+
+  it.live(
+    "cancels in-flight requests before ending the session over the managed dispatcher",
+    () =>
+      Effect.gen(function* () {
+        const callStarted = yield* Deferred.make<void>();
+        const serverEvents: Array<string> = [];
+        const pendingCalls = new Set<NodeHttp.ServerResponse>();
+        const server = yield* Effect.acquireRelease(
+          Effect.callback<NodeHttp.Server>((resume) => {
+            const created = NodeHttp.createServer((request, response) => {
+              const chunks: Array<Buffer> = [];
+              request.on("data", (chunk: Buffer) => chunks.push(chunk));
+              request.on("end", () => {
+                if (request.method === "DELETE") {
+                  serverEvents.push(`DELETE ${request.headers["mcp-session-id"]}`);
+                  // A server ending the session cancels the session's open requests.
+                  for (const pending of pendingCalls) pending.destroy();
+                  response.writeHead(204).end();
+                  return;
+                }
+                const message = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+                  readonly id?: unknown;
+                  readonly method?: string;
+                };
+                serverEvents.push(`POST ${message.method}`);
+                if (message.method === "initialize") {
+                  response
+                    .writeHead(200, {
+                      "content-type": "application/json",
+                      "mcp-session-id": "session-loopback",
+                    })
+                    .end(
+                      JSON.stringify({
+                        jsonrpc: "2.0",
+                        id: message.id,
+                        result: { protocolVersion: "2025-06-18" },
+                      }),
+                    );
+                  return;
+                }
+                pendingCalls.add(response);
+                response.on("close", () => {
+                  pendingCalls.delete(response);
+                  serverEvents.push(`closed ${message.method}`);
+                });
+                Deferred.doneUnsafe(callStarted, Effect.void);
+              });
+            });
+            created.listen(0, "127.0.0.1", () => resume(Effect.succeed(created)));
+          }),
+          (created) =>
+            Effect.callback<void>((resume) => {
+              created.closeAllConnections();
+              created.close(() => resume(Effect.void));
+            }),
+        );
+        const { port } = server.address() as { readonly port: number };
+        const undici = NodeModule.createRequire(import.meta.url)("undici") as {
+          fetch: (url: string, init?: RequestInit) => Promise<Response>;
+        };
+        const realFetch = undici.fetch;
+        const clientEvents: Array<string> = [];
+        using _fetchSpy = vi.spyOn(undici, "fetch").mockImplementation((url, init) => {
+          const label =
+            init?.method === "DELETE"
+              ? "DELETE"
+              : (JSON.parse(String(init?.body)) as { readonly method: string }).method;
+          clientEvents.push(`start ${label}`);
+          init?.signal?.addEventListener("abort", () => clientEvents.push(`abort ${label}`));
+          return realFetch(url, init);
+        });
+        const input = new NodeStream.PassThrough();
+        const written: Array<string> = [];
+        const fiber = yield* runAcpMcpStdioBridge({
+          endpoint: `http://127.0.0.1:${port}/mcp`,
+          authorization: "Bearer bridge-test",
+          input,
+          output: { write: (chunk) => written.push(chunk) },
+        }).pipe(Effect.forkChild);
+
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" })}\n`);
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call" })}\n`);
+        yield* Deferred.await(callStarted);
+        yield* Fiber.interrupt(fiber);
+
+        expect(clientEvents).toEqual([
+          "start initialize",
+          "start tools/call",
+          "abort tools/call",
+          "start DELETE",
+        ]);
+        expect(serverEvents).toContain("DELETE session-loopback");
+        expect(written.map((chunk) => JSON.parse(chunk))).toEqual([
+          { jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-06-18" } },
+        ]);
+      }),
+  );
+
+  it.effect("forwards a non-empty batch verbatim and unpacks the batched reply", () =>
+    Effect.gen(function* () {
+      const batch = [
+        { jsonrpc: "2.0", id: 5, method: "tools/list" },
+        { jsonrpc: "2.0", id: 6, method: "ping" },
+      ];
+      const { input, written, requests, bridge } = makeHarness(() =>
+        Response.json([
+          { jsonrpc: "2.0", id: 5, result: { tools: [] } },
+          { jsonrpc: "2.0", id: 6, result: {} },
+        ]),
+      );
+      const fiber = yield* Effect.forkChild(bridge);
+
+      input.end(`${JSON.stringify(batch)}\n`);
+      yield* Fiber.join(fiber);
+
+      expect(requests.map((request) => request.body)).toEqual([JSON.stringify(batch)]);
+      expect(written.map((chunk) => JSON.parse(chunk))).toEqual([
+        { jsonrpc: "2.0", id: 5, result: { tools: [] } },
+        { jsonrpc: "2.0", id: 6, result: {} },
+      ]);
     }),
   );
 

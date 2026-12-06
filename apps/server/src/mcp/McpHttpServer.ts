@@ -2522,7 +2522,10 @@ const layerToolExposure = Layer.effect(
         const allows = Context.getOrUndefined(fiber.context, ToolSearchCatalogFilter);
         if (allows === undefined) return [];
         // Apply the EnabledWhen gate tools/list applies, so search never loads a hidden tool.
-        const client = Context.getOrUndefined(fiber.context, McpSchema.McpServerClient);
+        // Stateless 2026-07-28 requests carry McpRequestContext without McpServerClient.
+        const client =
+          Context.getOrUndefined(fiber.context, McpSchema.McpRequestContext) ??
+          Context.getOrUndefined(fiber.context, McpSchema.McpServerClient);
         const profile = {
           protocolVersion: client?.protocolVersion ?? "",
           capabilities: client?.clientCapabilities ?? {},

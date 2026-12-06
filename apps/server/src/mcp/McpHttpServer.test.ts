@@ -128,6 +128,7 @@ const expectCappedReadPage = (
   ).exec(header);
   expect(match, header).not.toBeNull();
   const endLine = Number(match![1]);
+  expect(endLine).toBeGreaterThanOrEqual(startLine);
   expect(endLine).toBeLessThan(requestedEndLine);
   expect(Number(match![2])).toBe(endLine + 1);
   const rows = text.split("\n").filter((line) => /^\d+\| /.test(line));
@@ -2035,6 +2036,218 @@ it.effect(
         ).toEqual([]);
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("tool_search applies every EnabledWhen gate that tools/list applies", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const scopeFor = (
+        token: string,
+        subagent: boolean,
+      ): McpInvocationContext.McpThreadInvocationScope => ({
+        environmentId,
+        requestNamespace: token,
+        thread: {
+          threadId: ThreadId.make(`thread-${token}`),
+          providerSessionId: token,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          subagent,
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      });
+      const scopes = new Map([
+        ["leadToken", scopeFor("leadToken", false)],
+        ["noForgeToken", scopeFor("noForgeToken", false)],
+        ["childToken", scopeFor("childToken", true)],
+        ["statelessToken", scopeFor("statelessToken", false)],
+      ]);
+      const probe = (name: string, description: string) =>
+        Tool.make(name, {
+          description,
+          success: Schema.Struct({}),
+          failure: OrchestratorMcpFailure,
+          failureMode: "return",
+        });
+      const GatedToolkit = Toolkit.make(
+        probe("links_probe", "Quokka links probe.").annotate(
+          McpSchema.EnabledWhen,
+          McpInvocationContext.hiddenWhileLinksOff,
+        ),
+        probe("forge_probe", "Wombat forge probe.").annotate(
+          McpSchema.EnabledWhen,
+          McpInvocationContext.hiddenWithoutForge,
+        ),
+        probe("child_probe", "Numbat child probe.").annotate(
+          McpSchema.EnabledWhen,
+          McpInvocationContext.hiddenFromSubagents,
+        ),
+        probe("outside_probe", "Zebracorn outside probe.").annotate(
+          McpSchema.EnabledWhen,
+          McpInvocationContext.hiddenFromThreads,
+        ),
+        probe("profile_probe", "Dingo profile probe.").annotate(
+          McpSchema.EnabledWhen,
+          (profile) => profile.protocolVersion === "2026-07-28",
+        ),
+        probe("plain_probe", "Bilby plain probe."),
+      );
+      const reads = McpToolAccess.reads(() => Effect.succeed({}));
+      const settingsContext = yield* Layer.build(ServerSettings.layerTest());
+      const settings = Context.get(settingsContext, ServerSettings.ServerSettingsService);
+      const serverLayer = McpHttpServer.layerMcpTransport(
+        Layer.mergeAll(
+          McpHttpServer.toolkitRegistration(
+            GatedToolkit,
+            McpToolAccess.toLayer(GatedToolkit, {
+              links_probe: reads,
+              forge_probe: reads,
+              child_probe: reads,
+              outside_probe: reads,
+              profile_probe: reads,
+              plain_probe: reads,
+            }),
+          ),
+          McpHttpServer.layerToolSearch,
+        ),
+      ).pipe(
+        Layer.provide(Layer.succeedContext(settingsContext)),
+        Layer.provide(
+          Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+            resolve: (token) => Effect.succeed(scopes.get(token)),
+          }),
+        ),
+        Layer.provide(
+          Layer.mergeAll(
+            McpToolAccessTestkit.liveThreadsLayer,
+            Layer.mock(PullRequestService.PullRequestService)({
+              servesProject: (projectId) => Effect.succeed(projectId !== "project-noForgeToken"),
+            }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getThreadShell: (threadId) =>
+                Effect.succeed({
+                  projectId: ProjectId.make(threadId.replace("thread-", "project-")),
+                } as never),
+            }),
+          ),
+        ),
+      );
+      yield* HttpRouter.serve(serverLayer, { disableListenLog: true, disableLogger: true }).pipe(
+        Layer.build,
+      );
+      const httpClient = yield* HttpClient.HttpClient;
+      const replyOf = (text: string) =>
+        text
+          .split("\n")
+          .filter((line) => line.startsWith("data: ") || line.startsWith("{"))
+          .map(
+            (line) =>
+              JSON.parse(line.replace(/^data: /u, "")) as {
+                readonly id?: number;
+                readonly result: {
+                  readonly structuredContent: { readonly tools: ReadonlyArray<{ name: string }> };
+                };
+              },
+          )
+          .find((message) => message.id === 2)!.result;
+      const found = (text: string) =>
+        replyOf(text).structuredContent.tools.map((listed) => listed.name);
+      const session = (token: string) =>
+        Effect.gen(function* () {
+          const headers = {
+            accept: "application/json, text/event-stream",
+            authorization: `Bearer ${token}`,
+            [MCP_TOOL_EXPOSURE_HEADER]: "deferred",
+          };
+          const initialize = yield* httpClient.post("/mcp", {
+            headers,
+            body: HttpBody.text(
+              `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1.0.0"}}}`,
+              "application/json",
+            ),
+          });
+          const rpcText = (method: string, params: object) =>
+            httpClient
+              .post("/mcp", {
+                headers: {
+                  ...headers,
+                  "mcp-session-id": initialize.headers["mcp-session-id"]!,
+                  "mcp-protocol-version": "2025-06-18",
+                },
+                body: HttpBody.text(
+                  JSON.stringify({ jsonrpc: "2.0", id: 2, method, params }),
+                  "application/json",
+                ),
+              })
+              .pipe(Effect.flatMap((response) => response.text));
+          return {
+            search: (query: string) =>
+              rpcText("tools/call", { name: "tool_search", arguments: { query } }),
+          };
+        });
+      // A gate keeps a tool out of search, so nothing loads and no list_changed goes out.
+      const expectHidden = (text: string) => {
+        expect(found(text)).toEqual([]);
+        expect(text).not.toContain("notifications/tools/list_changed");
+      };
+      const expectFound = (text: string, name: string) => {
+        expect(found(text)).toEqual([name]);
+        expect(text).toContain("notifications/tools/list_changed");
+      };
+
+      const lead = yield* session("leadToken");
+      expectHidden(yield* lead.search("quokka"));
+      expectHidden(yield* lead.search("zebracorn"));
+      expectHidden(yield* lead.search("dingo"));
+      yield* settings.updateSettings({ linkedEnvironmentsEnabled: true });
+      expectFound(yield* lead.search("quokka"), "links_probe");
+      expectFound(yield* lead.search("wombat"), "forge_probe");
+      expectFound(yield* lead.search("numbat"), "child_probe");
+
+      const noForge = yield* session("noForgeToken");
+      expectHidden(yield* noForge.search("wombat"));
+      expectFound(yield* noForge.search("bilby"), "plain_probe");
+
+      const child = yield* session("childToken");
+      expectHidden(yield* child.search("numbat"));
+      // The child's lineage does admit an ungated tool, so only the gate hid the probe.
+      expectFound(yield* child.search("bilby"), "plain_probe");
+
+      // 2026-07-28 requests carry McpRequestContext without McpServerClient.
+      const meta = {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": { name: "mcp-test", version: "1.0.0" },
+      };
+      const stateless = (method: string, params: object, name: string) =>
+        httpClient
+          .post("/mcp", {
+            headers: {
+              accept: "application/json, text/event-stream",
+              authorization: "Bearer statelessToken",
+              [MCP_TOOL_EXPOSURE_HEADER]: "deferred",
+              "mcp-protocol-version": "2026-07-28",
+              "mcp-method": method,
+              "mcp-name": name,
+            },
+            body: HttpBody.text(
+              JSON.stringify({ jsonrpc: "2.0", id: 2, method, params: { ...params, _meta: meta } }),
+              "application/json",
+            ),
+          })
+          .pipe(Effect.flatMap((response) => response.text));
+      expect(
+        found(
+          yield* stateless(
+            "tools/call",
+            { name: "tool_search", arguments: { query: "dingo" } },
+            "tool_search",
+          ),
+        ),
+      ).toEqual(["profile_probe"]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect(

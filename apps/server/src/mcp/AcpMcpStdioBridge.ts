@@ -282,6 +282,10 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
           );
         }),
       );
+      // Runs first on close: child fibers are only interrupted after scope finalizers, so an
+      // open request would otherwise race the DELETE and hold the agent's close() open.
+      // After a normal EOF the set has already drained.
+      yield* Effect.addFinalizer(() => Effect.suspend(() => Fiber.interruptAll(running)));
 
       const writeMessage = (message: unknown): Effect.Effect<void> =>
         Effect.sync(() => {
@@ -348,7 +352,8 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
         (effect, _line, envelope) =>
           effect.pipe(
             Effect.catchCause((cause) => {
-              if (envelope.id === undefined) return Effect.void;
+              // Shutdown interrupts requests; the client is gone, so no error reply is owed.
+              if (envelope.id === undefined || Cause.hasInterruptsOnly(cause)) return Effect.void;
               const error = Cause.squash(cause);
               return respondWithError(
                 envelope.id,
