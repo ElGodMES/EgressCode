@@ -20,7 +20,11 @@ import * as Path from "effect/Path";
 import { OrchestratorProjectionError } from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import type { TeamScratchpadScope } from "../teamScratchpadStore.ts";
-import { resolveCallerDelegatedRole } from "./delegatedRoleLineage.ts";
+import {
+  isIndependentReviewerInLineage,
+  resolveCallerDelegatedRole,
+  resolveDelegatedLineageAccess,
+} from "./delegatedRoleLineage.ts";
 import { taskPrompt } from "./delegatedTaskModes.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
@@ -193,6 +197,193 @@ it.effect("fails closed when a subagent parent lacks the child task record", () 
     ).pipe(Effect.flip);
     expect(rejected.code).toBe("capability_denied");
   }),
+);
+
+const actAs = (role: string) => `Act as the ${role} sub-agent for this task.\n\nLook around.`;
+
+// Stored assignment, then the explicit prompt role, decide both tool access and reviewer status.
+// A title names the role only without either; a legacy local title may only narrow read-only roles.
+const roleEvidenceCases: ReadonlyArray<{
+  readonly label: string;
+  readonly surface: "linked" | "local";
+  readonly prompt: string;
+  readonly assignedRole?: OrchestrationV2Subagent["assignedRole"];
+  readonly taskTitle?: string;
+  readonly threadTitle?: string;
+  readonly roles: ReadonlyArray<string>;
+  readonly reviewer: boolean;
+}> = [
+  {
+    label: "linked research titled Implementer",
+    surface: "linked",
+    prompt: actAs("research"),
+    threadTitle: "Implementer: Fix the queue",
+    roles: ["researcher"],
+    reviewer: false,
+  },
+  {
+    label: "linked coder titled Architect",
+    surface: "linked",
+    prompt: actAs("implementation"),
+    threadTitle: "Architect: Inspect the queue",
+    roles: ["coder"],
+    reviewer: false,
+  },
+  {
+    label: "linked coder titled Test Engineer",
+    surface: "linked",
+    prompt: actAs("implementation"),
+    threadTitle: "Test Engineer: Check the queue",
+    roles: ["coder"],
+    reviewer: false,
+  },
+  {
+    label: "linked designer titled Researcher",
+    surface: "linked",
+    prompt: actAs("design"),
+    threadTitle: "Researcher: Look at the queue",
+    roles: ["designer"],
+    reviewer: false,
+  },
+  {
+    label: "linked test engineer titled Reviewer",
+    surface: "linked",
+    prompt: actAs("test"),
+    threadTitle: "Reviewer: Check the queue",
+    roles: [],
+    reviewer: true,
+  },
+  {
+    label: "linked reviewer under an Architect parent title",
+    surface: "linked",
+    prompt: actAs("review"),
+    threadTitle: "Architect: Inspect the queue",
+    roles: ["reviewer"],
+    reviewer: true,
+  },
+  {
+    label: "linked planner titled Reviewer",
+    surface: "linked",
+    prompt: taskPrompt({ role: "planner", task: "Plan" }),
+    threadTitle: "Reviewer: Check the queue",
+    roles: ["planner"],
+    reviewer: false,
+  },
+  {
+    label: "linked plain prompt titled Security Reviewer",
+    surface: "linked",
+    prompt: "Look around.",
+    threadTitle: "Security Reviewer",
+    roles: ["security-reviewer"],
+    reviewer: true,
+  },
+  {
+    label: "linked plain prompt titled Architect",
+    surface: "linked",
+    prompt: "Look around.",
+    threadTitle: "Architect",
+    roles: ["architect"],
+    reviewer: false,
+  },
+  {
+    label: "legacy local review narrowed by a Performance Inspector task title",
+    surface: "local",
+    prompt: actAs("review"),
+    taskTitle: "Performance Inspector: Inspect the queue",
+    roles: ["performance-specialist"],
+    reviewer: true,
+  },
+  {
+    label: "legacy local research task titled Implementer",
+    surface: "local",
+    prompt: actAs("research"),
+    taskTitle: "Implementer: Fix the queue",
+    roles: ["researcher"],
+    reviewer: false,
+  },
+  {
+    label: "legacy local coder task titled Reviewer",
+    surface: "local",
+    prompt: actAs("implementation"),
+    taskTitle: "Reviewer: Check the queue",
+    roles: ["coder"],
+    reviewer: false,
+  },
+  {
+    label: "legacy local plain task with child thread title Reviewer",
+    surface: "local",
+    prompt: "Look around.",
+    threadTitle: "Reviewer",
+    roles: ["reviewer"],
+    reviewer: true,
+  },
+  {
+    label: "legacy local plain task with child thread title Architect",
+    surface: "local",
+    prompt: "Look around.",
+    threadTitle: "Architect",
+    roles: ["architect"],
+    reviewer: false,
+  },
+  {
+    label: "stored implementer with a research prompt and Reviewer title",
+    surface: "local",
+    assignedRole: "implementer",
+    prompt: actAs("research"),
+    taskTitle: "Reviewer: Check the queue",
+    roles: ["coder"],
+    reviewer: false,
+  },
+  {
+    label: "stored reviewer with an Implementer thread title",
+    surface: "local",
+    assignedRole: "reviewer",
+    prompt: "Look around.",
+    threadTitle: "Implementer: Fix the queue",
+    roles: ["reviewer"],
+    reviewer: true,
+  },
+];
+
+it.effect.each(roleEvidenceCases)(
+  "derives tool roles and reviewer status from one role for $label",
+  ({ surface, prompt, assignedRole, taskTitle, threadTitle, roles, reviewer }) =>
+    Effect.gen(function* () {
+      const parentShell = shell(lead, null);
+      const caller: OrchestrationV2ThreadShell =
+        surface === "linked"
+          ? {
+              ...shell(nested, null),
+              title: threadTitle ?? "",
+              delegatedFrom: {
+                threadId: lead,
+                environmentId: EnvironmentId.make("linked"),
+                title: "Lead",
+              },
+            }
+          : { ...shell(nested, lead), title: threadTitle ?? "" };
+      const childTask: OrchestrationV2Subagent = {
+        ...task(lead, nested, "app_owned", prompt),
+        title: taskTitle ?? null,
+        ...(assignedRole === undefined ? {} : { assignedRole }),
+      };
+      const threads = makeThreadServiceMock({
+        shells: new Map([
+          [lead, parentShell],
+          [nested, caller],
+        ]),
+        tasks: surface === "local" ? [childTask] : [],
+        messagesByThread:
+          surface === "linked" ? new Map([[nested, [userMessage(caller, prompt)]]]) : new Map(),
+      });
+      const access = yield* resolveDelegatedLineageAccess(
+        invocationScopeFor(caller),
+        threads,
+        caller,
+      );
+      expect(access).toEqual({ roles, isIndependentReviewer: reviewer });
+      expect(yield* isIndependentReviewerInLineage(threads, caller)).toBe(reviewer);
+    }),
 );
 
 function invocationScopeFor(

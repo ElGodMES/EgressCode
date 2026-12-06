@@ -50,7 +50,10 @@ import * as McpToolExposure from "./McpToolExposure.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 import * as ThreadMetadataMcpService from "./ThreadMetadataMcpService.ts";
-import { resolveCallerDelegatedRole } from "./delegatedRoleLineage.ts";
+import {
+  resolveCallerDelegatedRole,
+  resolveDelegatedToolAccessRoles,
+} from "./delegatedRoleLineage.ts";
 import { taskPrompt } from "./delegatedTaskModes.ts";
 import * as OrchestratorHandlers from "./toolkits/orchestrator/handlers.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
@@ -424,6 +427,7 @@ it.each([
   ["planner", "tool_search", true],
   ["planner", "delegate_task", true],
   ["planner", "ec_thread_read", true],
+  ["planner", "ec_pending_request", true],
   ["planner", "ec_build_hint", true],
   ["planner", "ec_checklist", true],
   ["planner", "ec_scratchpad", true],
@@ -452,6 +456,7 @@ it.each([
   ["researcher", "ec_lesson_add", false],
   ["performance-specialist", "ec_lesson_add", false],
   ["reviewer", "ec_thread_read", true],
+  ["reviewer", "ec_pending_request", true],
   ["reviewer", "ec_thread_search", false],
   ["reviewer", "pull_request_read", true],
   ["reviewer", "ci_logs", true],
@@ -518,6 +523,22 @@ const specialistProbeTasks = specialistDelegates.map(([role, title, requestedRol
   }),
 }));
 
+// Linked delegates whose role is only in the thread title the parent launched them with.
+const titledLinkedDelegates = (
+  [
+    ["security-reviewer", "Security Reviewer"],
+    ["reviewer", "Reviewer"],
+    ["architect", "Architect"],
+    ["researcher", "Researcher"],
+    ["performance-specialist", "Performance Specialist"],
+  ] as const
+).map(([role, title]) => ({
+  role,
+  title,
+  threadId: ThreadId.make(`thread:titled-linked-${role}`),
+  prompt: "Look around the queue and report what you find.",
+}));
+
 const nestedRoleProbes = specialistProbeTasks.flatMap(({ role, requestedRole, local, linked }) => {
   if (
     linked === undefined ||
@@ -539,6 +560,14 @@ const nestedRoleProbes = specialistProbeTasks.flatMap(({ role, requestedRole, lo
 const probeShell = (threadId: ThreadId) => {
   const shell = liveThreadShell(threadId);
   const nested = nestedRoleProbes.find(({ childThreadId }) => childThreadId === threadId);
+  const titled = titledLinkedDelegates.find((delegate) => delegate.threadId === threadId);
+  if (titled !== undefined) {
+    return {
+      ...shell,
+      title: titled.title,
+      delegatedFrom: { threadId: fullAccessThreadId, environmentId: box, title: "Lead" },
+    };
+  }
   if (nested !== undefined) {
     return {
       ...shell,
@@ -638,6 +667,14 @@ const LinkedProbeToolkit = Toolkit.make(
   Tool.make("ec_lesson_add", probe),
   Tool.make("ec_thread_read", linkedProbe),
   Tool.make("ec_thread_search", linkedProbe),
+  Tool.make("ec_pending_request", {
+    ...probe,
+    parameters: Schema.Struct({
+      action: Schema.Literals(["list", "read", "respond"]),
+      environmentId: OrchestratorMcpEnvironmentTarget,
+      threadId: Schema.optional(ThreadId),
+    }),
+  }),
   Tool.make("pull_request_read", probe),
   Tool.make("ci_logs", probe),
   Tool.make("ec_preview_list", probe),
@@ -677,8 +714,13 @@ const delegatedProbeThreads = Layer.mock(ThreadManagement.ThreadManagementServic
   getThreadRecords: (threadId, _fields, filter) =>
     Effect.succeed({
       ...idleThreadProjection(probeShell(threadId)),
-      messages: specialistProbeTasks
-        .filter(({ linked }) => filter?.messageRoles?.includes("user") && linked === threadId)
+      messages: [
+        ...specialistProbeTasks.map(({ linked, prompt }) => ({ threadId: linked, prompt })),
+        ...titledLinkedDelegates,
+      ]
+        .filter(
+          (delegate) => filter?.messageRoles?.includes("user") && delegate.threadId === threadId,
+        )
         .map(({ prompt }): OrchestrationV2ConversationMessage => ({
           id: MessageId.make("launch"),
           threadId,
@@ -747,6 +789,7 @@ const linkedProbeServer = McpHttpServer.toolkitRegistration(
     ec_lesson_add: McpToolAccess.reads(ranHere),
     ec_thread_read: McpToolAccess.reads(ranHere),
     ec_thread_search: McpToolAccess.reads(ranHere),
+    ec_pending_request: McpToolAccess.reads(ranHere),
     pull_request_read: McpToolAccess.reads(ranHere),
     ci_logs: McpToolAccess.reads(ranHere),
     ec_preview_list: McpToolAccess.reads(ranHere),
@@ -872,6 +915,44 @@ it.effect.each([
     { environmentId: box },
     "ec_thread_search in environment-box",
   ],
+  ["ec_pending_request", plannerThreadId, { action: "list" }, "here"],
+  ["ec_pending_request", plannerThreadId, { action: "read" }, "here"],
+  ["ec_pending_request", plannerThreadId, { action: "respond" }, "capability_denied"],
+  [
+    "ec_pending_request",
+    plannerThreadId,
+    { action: "respond", threadId: plannerThreadId },
+    "capability_denied",
+  ],
+  ["ec_pending_request", reviewerThreadId, { action: "list" }, "here"],
+  ["ec_pending_request", reviewerThreadId, { action: "read", threadId: reviewerThreadId }, "here"],
+  ["ec_pending_request", reviewerThreadId, { action: "respond" }, "capability_denied"],
+  [
+    "ec_pending_request",
+    reviewerThreadId,
+    { action: "list", threadId: coderThreadId },
+    "capability_denied",
+  ],
+  [
+    "ec_pending_request",
+    reviewerThreadId,
+    { action: "read", threadId: coderThreadId },
+    "capability_denied",
+  ],
+  [
+    "ec_pending_request",
+    reviewerThreadId,
+    { action: "list", environmentId: box },
+    "capability_denied",
+  ],
+  ["ec_pending_request", inspectorThreadId, { action: "list" }, "capability_denied"],
+  ["ec_pending_request", coderThreadId, { action: "respond" }, "here"],
+  [
+    "ec_pending_request",
+    coderThreadId,
+    { action: "list", environmentId: box },
+    "ec_pending_request in environment-box",
+  ],
   ["pull_request_read", reviewerThreadId, {}, "here"],
   ["ci_logs", reviewerThreadId, {}, "here"],
   ["ec_preview_list", reviewerThreadId, {}, "here"],
@@ -956,6 +1037,120 @@ it.effect.each(
       expect(yield* call("ec_ws_read", scope, {})).toBe("here");
       expect(yield* call("ec_checklist", scope, { action: "read" })).toBe("here");
     }).pipe(Effect.provide(linkedProbeServer)),
+);
+
+it.effect.each(titledLinkedDelegates)(
+  "keeps a linked $role delegate named only by its title read-only",
+  ({ role, threadId }) =>
+    Effect.gen(function* () {
+      const scope = threadCaller(threadId);
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      expect(yield* resolveDelegatedToolAccessRoles(scope, threads)).toEqual([role]);
+      const isReviewer = role === "reviewer" || role === "security-reviewer";
+      expect(yield* resolveCallerDelegatedRole(scope, threads)).toBe(
+        isReviewer ? "reviewer" : "inspector",
+      );
+      expect({
+        replace: yield* call("ec_ws_replace", scope, {}),
+        lesson: yield* call("ec_lesson_add", scope, {}),
+        checklist: yield* call("ec_checklist", scope, { action: "update_item" }),
+        respond: yield* call("ec_pending_request", scope, { action: "respond" }),
+        read: yield* call("ec_ws_read", scope, {}),
+      }).toEqual({
+        replace: "capability_denied",
+        lesson: "capability_denied",
+        checklist: "capability_denied",
+        respond: "capability_denied",
+        read: "here",
+      });
+    }).pipe(Effect.provide(linkedProbeServer)),
+);
+
+it.effect("fails ec_thread_read closed when a reviewer's lineage becomes unreadable", () =>
+  Effect.gen(function* () {
+    const leadThreadId = ThreadId.make("thread:read-lead");
+    const reviewerChildId = ThreadId.make("thread:read-reviewer");
+    const shellOf = (threadId: ThreadId) =>
+      threadId === reviewerChildId
+        ? {
+            ...liveThreadShell(threadId),
+            lineage: {
+              rootThreadId: leadThreadId,
+              parentThreadId: leadThreadId,
+              relationshipToParent: "subagent" as const,
+            },
+          }
+        : liveThreadShell(threadId);
+    let lineageReadable = true;
+    const reachedService = new OrchestratorMcpFailure({
+      code: "orchestration_error",
+      message: "reached the service",
+    });
+    const server = McpHttpServer.toolkitRegistration(
+      OrchestratorToolkit,
+      OrchestratorHandlers.layer,
+    ).pipe(
+      Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: (threadId) => Effect.succeed(shellOf(threadId)),
+            getThreadRecords: (threadId, _fields, filter) =>
+              lineageReadable
+                ? Effect.succeed({
+                    ...idleThreadProjection(shellOf(threadId)),
+                    subagents:
+                      threadId === leadThreadId &&
+                      filter?.subagentChildThreadIds?.includes(reviewerChildId) === true
+                        ? [
+                            {
+                              id: NodeId.make("task:read-reviewer"),
+                              threadId: leadThreadId,
+                              childThreadId: reviewerChildId,
+                              origin: "app_owned",
+                              prompt: taskPrompt({ role: "review", task: "Review the diff." }),
+                              title: null,
+                            } as OrchestrationV2Subagent,
+                          ]
+                        : [],
+                  })
+                : Effect.fail(
+                    new OrchestratorProjectionError({ threadId, cause: "transient read failure" }),
+                  ),
+          }),
+          Layer.mock(OrchestratorMcpService.OrchestratorMcpService)({
+            readThread: () => Effect.fail(reachedService),
+          }),
+          Layer.mock(ThreadMetadataMcpService.ThreadMetadataMcpService)({}),
+          Layer.mock(PeerForwarding.PeerForwarding)({}),
+          Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+          Layer.mock(PeerLinks.PeerLinks)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+        ),
+      ),
+    );
+    const scope = threadCaller(reviewerChildId);
+    const outcome = (threadId: ThreadId) =>
+      McpServer.McpServer.pipe(
+        Effect.flatMap((mcp) => mcp.callTool({ name: "ec_thread_read", arguments: { threadId } })),
+        Effect.map(
+          ({ content }) =>
+            (
+              JSON.parse(
+                content.map((part) => (part.type === "text" ? part.text : "")).join(""),
+              ) as { readonly code?: string }
+            ).code,
+        ),
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+        Effect.provideService(McpSchema.McpServerClient, mcpClient),
+      );
+    yield* Effect.gen(function* () {
+      // The first call caches the reviewer's tool access for this session.
+      expect(yield* outcome(reviewerChildId)).toBe("orchestration_error");
+      lineageReadable = false;
+      expect(yield* outcome(fullAccessThreadId)).toBe("capability_denied");
+    }).pipe(Effect.provide(server));
+  }),
 );
 
 it.effect.each(nestedRoleProbes)(
@@ -1185,6 +1380,7 @@ it.effect("maintains list/call parity for delegated reviewer tools", () =>
       ec_build_hint: { action: "check" },
       ec_checklist: { action: "read" },
       ec_scratchpad: { action: "read" },
+      ec_pending_request: { action: "list" },
       task_status: { taskId: inspectorTaskId },
       task_cancel: { taskId: inspectorTaskId },
       ec_background_wait: { taskIds: [inspectorTaskId] },

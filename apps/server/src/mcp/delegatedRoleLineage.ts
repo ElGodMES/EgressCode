@@ -11,9 +11,7 @@ import * as Effect from "effect/Effect";
 import type { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import {
   delegatedRoleFromPrompt,
-  delegatedRoleEvidence,
   isIndependentReviewerRole,
-  isIndependentReviewerTask,
   isReadOnlySpecialistRole,
   resolveSpecialistRoleId,
 } from "./delegatedTaskModes.ts";
@@ -29,12 +27,72 @@ type LineageEvidence =
   | { readonly task: OrchestrationV2Subagent; readonly title: string | null }
   | { readonly prompt: string; readonly title: string | null };
 
-function activeRole(
-  prompt: string | undefined,
-  title?: string | null,
-  role = delegatedRoleFromPrompt(prompt),
-): DelegatedToolAccessRole | undefined {
+interface RoleEvidence {
+  readonly role: string | undefined;
+  readonly prompt: string | undefined;
+  readonly title: string | undefined;
+  readonly stored: boolean;
+}
+
+const isExplicitRole = (role: string | undefined) => role !== undefined && role !== "general";
+
+/**
+ * A title only names the role when no stored or prompt role exists. A legacy local task's own
+ * title may still narrow an explicit read-only role to another read-only specialist, but a
+ * linked title can be inherited from the parent thread and never overrides the prompt.
+ */
+function titleEvidence(
+  role: string | undefined,
+  prompt: string,
+  title: string | null | undefined,
+  surface: "local" | "linked",
+): string | undefined {
+  if (title === undefined || title === null) return undefined;
+  if (!isExplicitRole(role)) return title;
+  if (surface === "linked" || role === "inspector" || role === "planner") return undefined;
+  return isReadOnlySpecialistRole(resolveSpecialistRoleId(role, prompt)) &&
+    isReadOnlySpecialistRole(resolveSpecialistRoleId(role, prompt, title))
+    ? title
+    : undefined;
+}
+
+/** Stored assignment first, then the explicit prompt role, then title evidence. */
+function authoritativeRoleEvidence(evidence: LineageEvidence): RoleEvidence {
+  if ("task" in evidence) {
+    const { task } = evidence;
+    if (task.assignedRole !== undefined) {
+      return { role: task.assignedRole, prompt: undefined, title: undefined, stored: true };
+    }
+    const role = delegatedRoleFromPrompt(task.prompt);
+    return {
+      role,
+      prompt: task.prompt,
+      title: titleEvidence(role, task.prompt, task.title ?? evidence.title, "local"),
+      stored: false,
+    };
+  }
+  const role = delegatedRoleFromPrompt(evidence.prompt);
+  return {
+    role,
+    prompt: evidence.prompt,
+    title: titleEvidence(role, evidence.prompt, evidence.title, "linked"),
+    stored: false,
+  };
+}
+
+function activeRole({
+  role,
+  prompt,
+  title,
+  stored,
+}: RoleEvidence): DelegatedToolAccessRole | undefined {
   if (role === "inspector" || role === "planner") return role;
+  if (
+    stored &&
+    (role === "implementer" || role === "integration-specialist" || role === "debugger")
+  ) {
+    return "coder";
+  }
   const specialist = resolveSpecialistRoleId(role, prompt, title);
   if (isReadOnlySpecialistRole(specialist)) return specialist;
   switch (role) {
@@ -93,37 +151,32 @@ const someDelegatedLineageEvidence = Effect.fn("DelegatedRoleLineage.someEvidenc
   return yield* lineageDenied();
 });
 
-export const isIndependentReviewerInLineage = (threads: LineageThreads, caller: LineageThread) =>
-  someDelegatedLineageEvidence(threads, caller, (evidence) =>
-    "task" in evidence
-      ? isIndependentReviewerTask(evidence.task, evidence.task.title ?? evidence.title)
-      : isIndependentReviewerRole(
-          delegatedRoleFromPrompt(evidence.prompt),
-          evidence.prompt,
-          evidence.title,
-        ),
-  );
-
-function activeTaskRole(task: OrchestrationV2Subagent): DelegatedToolAccessRole | undefined {
-  const { assignedRole } = task;
-  if (
-    assignedRole === "implementer" ||
-    assignedRole === "integration-specialist" ||
-    assignedRole === "debugger"
-  ) {
-    return "coder";
-  }
-  const { prompt, title, role } = delegatedRoleEvidence(task);
-  return activeRole(prompt, title, role);
+function isIndependentReviewerEvidence({ role, prompt, title }: RoleEvidence) {
+  if (role === "inspector" || role === "planner") return false;
+  return isIndependentReviewerRole(role, prompt, title);
 }
 
-export const resolveDelegatedToolAccessRoles = Effect.fn("DelegatedRoleLineage.resolveAccessRoles")(
+export const isIndependentReviewerInLineage = (threads: LineageThreads, caller: LineageThread) =>
+  someDelegatedLineageEvidence(threads, caller, (evidence) =>
+    isIndependentReviewerEvidence(authoritativeRoleEvidence(evidence)),
+  );
+
+interface DelegatedLineageAccess {
+  readonly roles: readonly DelegatedToolAccessRole[];
+  readonly isIndependentReviewer: boolean;
+}
+
+/**
+ * Reads the caller's lineage once and derives its tool-access roles and reviewer status from
+ * the same authoritative role evidence at every hop.
+ */
+export const resolveDelegatedLineageAccess = Effect.fn("DelegatedRoleLineage.resolveAccess")(
   function* (
     scope: Pick<McpInvocationScope, "thread">,
     threads: LineageThreads,
     caller?: LineageThread,
-  ): Effect.fn.Return<readonly DelegatedToolAccessRole[], OrchestratorMcpFailure> {
-    if (scope.thread === undefined) return [];
+  ): Effect.fn.Return<DelegatedLineageAccess, OrchestratorMcpFailure> {
+    if (scope.thread === undefined) return { roles: [], isIndependentReviewer: false };
     const child =
       caller ??
       (yield* threads
@@ -131,13 +184,25 @@ export const resolveDelegatedToolAccessRoles = Effect.fn("DelegatedRoleLineage.r
         .pipe(Effect.mapError(lineageDenied))).thread;
 
     const roles: DelegatedToolAccessRole[] = [];
+    let isIndependentReviewer = false;
     yield* someDelegatedLineageEvidence(threads, child, (evidence) => {
-      const assigned =
-        "task" in evidence ? activeTaskRole(evidence.task) : activeRole(evidence.prompt);
+      const roleEvidence = authoritativeRoleEvidence(evidence);
+      const assigned = activeRole(roleEvidence);
       if (assigned !== undefined) roles.push(assigned);
+      if (isIndependentReviewerEvidence(roleEvidence)) isIndependentReviewer = true;
       return false;
     });
-    return roles;
+    return { roles, isIndependentReviewer };
+  },
+);
+
+export const resolveDelegatedToolAccessRoles = Effect.fn("DelegatedRoleLineage.resolveAccessRoles")(
+  function* (
+    scope: Pick<McpInvocationScope, "thread">,
+    threads: LineageThreads,
+    caller?: LineageThread,
+  ): Effect.fn.Return<readonly DelegatedToolAccessRole[], OrchestratorMcpFailure> {
+    return (yield* resolveDelegatedLineageAccess(scope, threads, caller)).roles;
   },
 );
 

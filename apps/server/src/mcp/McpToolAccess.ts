@@ -577,6 +577,7 @@ type DelegatedToolParams = Parameters<typeof restrictedDelegateTaskDenial>[1] & 
   readonly kind?: unknown;
   readonly path?: unknown;
   readonly checkParityPaths?: unknown;
+  readonly threadId?: unknown;
 };
 
 const isAllowedBuildHintCheck = (params: DelegatedToolParams) =>
@@ -585,13 +586,40 @@ const isAllowedBuildHintCheck = (params: DelegatedToolParams) =>
 const isAllowedInlineHtmlWorkbench = (params: DelegatedToolParams) =>
   params.kind === "html" && params.path === undefined && params.checkParityPaths === undefined;
 
+/** Read-only lanes may list and read pending questions; answering one acts for the user. */
+function pendingRequestDenial(
+  role: DelegatedToolAccessRole,
+  params: DelegatedToolParams,
+  callerThreadId: ThreadId,
+): OrchestratorMcpFailure | undefined {
+  if (params.action !== "list" && params.action !== "read") {
+    return new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: `The delegated ${role} role cannot answer pending requests.`,
+    });
+  }
+  if (isReviewerLane(role) && params.threadId !== undefined && params.threadId !== callerThreadId) {
+    return new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message:
+        "The delegated reviewer role can only read pending requests in its own thread (zero-chat-context isolation policy).",
+    });
+  }
+  return undefined;
+}
+
 function delegatedToolDenial(
   role: DelegatedToolAccessRole,
   tool: string,
   params: DelegatedToolParams,
+  callerThreadId: ThreadId,
 ): OrchestratorMcpFailure | undefined {
   if (role !== "inspector" && role !== "planner" && !isReadOnlySpecialistRole(role)) {
     return undefined;
+  }
+  if (tool === "ec_pending_request" && (role === "planner" || isReviewerLane(role))) {
+    const denial = pendingRequestDenial(role, params, callerThreadId);
+    if (denial !== undefined) return denial;
   }
   if (tool === "delegate_task" && (role === "inspector" || role === "planner")) {
     return restrictedDelegateTaskDenial(role, params);
@@ -727,7 +755,7 @@ const checkDelegatedToolAccess = Effect.fn("McpToolAccess.checkDelegatedToolAcce
     }
   }
   for (const role of roles) {
-    const denial = delegatedToolDenial(role, name, params);
+    const denial = delegatedToolDenial(role, name, params, threadId);
     if (denial !== undefined) return yield* denial;
   }
   if (!roles.includes("planner") || !taskControlTools.has(name)) return;
@@ -804,7 +832,10 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const target = PeerForwarding.remoteTarget(scope, environmentId);
         const linkedThreadContent =
-          target !== undefined && (name === "ec_thread_read" || name === "ec_thread_search");
+          target !== undefined &&
+          (name === "ec_thread_read" ||
+            name === "ec_thread_search" ||
+            name === "ec_pending_request");
         yield* checkDelegatedToolAccess(threads, name, params, linkedThreadContent);
         if (target === undefined) return yield* here(params);
         if (scope.linkedEnvironments === false) return yield* PeerForwarding.linkedEnvironmentsOff;

@@ -1,17 +1,23 @@
 import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
+  NodeId,
+  type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
   ProviderInstanceId,
+  type ProviderInteractionMode,
+  type RuntimeMode,
   ThreadId,
 } from "@egresscode/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
+import { OrchestratorProjectionError } from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { taskPrompt } from "./delegatedTaskModes.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
-import { liveThreadShell } from "./McpToolAccess.testkit.ts";
-import { assertTargetWithinLimits, readThread } from "./threadAccess.ts";
+import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
+import { assertTargetWithinLimits, assertVerificationAccess, readThread } from "./threadAccess.ts";
 
 const bareId = ThreadId.make("5d0b4a3e-8c1f-4a52-9d37-2f6c7e1b9a04");
 const claudeCode: McpInvocationContext.McpClientCaller = {
@@ -136,5 +142,145 @@ it.effect("identifies the target and effective caller ceiling when a thread writ
       expect(error.message).toContain(`${runtimeMode}/${interactionMode}`);
       expect(error.message).not.toMatch(/child|parent mode/i);
     }
+  }),
+);
+
+const verifyLead = ThreadId.make("thread:verify-lead");
+const verifyChild = ThreadId.make("thread:verify-child");
+
+/** A live subagent of `verifyLead` launched with `prompt`, full-access/default by default. */
+const verificationAccess = (
+  prompt: string,
+  {
+    records = "available",
+    title = "",
+    limits = { runtimeMode: "full-access", interactionMode: "default" },
+  }: {
+    readonly records?: "available" | "unavailable";
+    readonly title?: string;
+    readonly limits?: {
+      readonly runtimeMode: RuntimeMode;
+      readonly interactionMode: ProviderInteractionMode;
+    };
+  } = {},
+) => {
+  const lead = liveThreadShell(verifyLead);
+  const child: OrchestrationV2ThreadShell = {
+    ...liveThreadShell(verifyChild),
+    title,
+    lineage: {
+      rootThreadId: verifyLead,
+      parentThreadId: verifyLead,
+      relationshipToParent: "subagent",
+    },
+  };
+  const task = {
+    id: NodeId.make("task:verify-child"),
+    threadId: verifyLead,
+    childThreadId: verifyChild,
+    origin: "app_owned",
+    prompt,
+    title: null,
+  } as OrchestrationV2Subagent;
+  return Effect.gen(function* () {
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    return yield* assertVerificationAccess(
+      {
+        scope: {
+          ...client,
+          client: undefined,
+          thread: {
+            threadId: verifyChild,
+            providerSessionId: "provider-session",
+            providerInstanceId: child.providerInstanceId,
+          },
+        },
+        threads,
+        caller: child,
+        limits,
+      },
+      "Verification denied.",
+    );
+  }).pipe(
+    Effect.provide(
+      Layer.mock(ThreadManagement.ThreadManagementService)({
+        getThreadRecords: (threadId, _fields, filter) =>
+          records === "unavailable"
+            ? Effect.fail(new OrchestratorProjectionError({ threadId, cause: "transient" }))
+            : Effect.succeed({
+                ...idleThreadProjection(threadId === verifyLead ? lead : child),
+                subagents:
+                  threadId === verifyLead &&
+                  filter?.subagentChildThreadIds?.includes(verifyChild) === true
+                    ? [task]
+                    : [],
+              }),
+      }),
+    ),
+  );
+};
+
+it.effect.each([
+  ["planner", taskPrompt({ role: "planner", task: "Plan the change." })],
+  ["inspector", taskPrompt({ role: "inspector", task: "Inspect the queue." })],
+  ["researcher", taskPrompt({ role: "research", task: "Research the queue." })],
+  [
+    "architect",
+    taskPrompt({ role: "general", title: "Architect: Inspect the queue", task: "Look around." }),
+  ],
+  [
+    "performance-specialist",
+    taskPrompt({
+      role: "general",
+      title: "Performance Inspector: Inspect the queue",
+      task: "Look around.",
+    }),
+  ],
+] as const)("denies verification to a full-access/default %s delegate", ([_role, prompt]) =>
+  Effect.gen(function* () {
+    const error = yield* verificationAccess(prompt).pipe(Effect.flip);
+    expect(error.code).toBe("capability_denied");
+  }),
+);
+
+it.effect.each([
+  ["review", true],
+  ["implementation", false],
+] as const)("allows verification to a full-access/default %s delegate", ([role, reviewer]) =>
+  Effect.gen(function* () {
+    const access = yield* verificationAccess(taskPrompt({ role, task: "Check the change." }));
+    expect(access).toEqual({ isIndependentReviewer: reviewer, hasFullAccess: true });
+  }),
+);
+
+it.effect("fails verification closed when the caller's lineage cannot be read", () =>
+  Effect.gen(function* () {
+    const error = yield* verificationAccess(
+      taskPrompt({ role: "implementation", task: "Check the change." }),
+      { records: "unavailable" },
+    ).pipe(Effect.flip);
+    expect(error.code).toBe("capability_denied");
+  }),
+);
+
+const approvalRequired = { runtimeMode: "approval-required", interactionMode: "default" } as const;
+
+it.effect("keeps a restricted Coder titled Test Engineer out of verification", () =>
+  Effect.gen(function* () {
+    const error = yield* verificationAccess(
+      taskPrompt({ role: "implementation", task: "Fix the queue." }),
+      { title: "Test Engineer: Check the queue", limits: approvalRequired },
+    ).pipe(Effect.flip);
+    expect(error.code).toBe("capability_denied");
+  }),
+);
+
+it.effect("lets a restricted reviewer verify under a conflicting thread title", () =>
+  Effect.gen(function* () {
+    const access = yield* verificationAccess(
+      taskPrompt({ role: "review", task: "Check the change." }),
+      { title: "Implementer: Fix the queue", limits: approvalRequired },
+    );
+    expect(access).toEqual({ isIndependentReviewer: true, hasFullAccess: false });
   }),
 );
