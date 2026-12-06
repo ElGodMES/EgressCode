@@ -17,8 +17,8 @@ import {
 export const MAX_STALLED_REVIEW_ATTEMPTS = 2;
 export const MAX_ITEM_REVIEW_PASSES = 6;
 export const MAX_ITEM_IMPLEMENTATION_FIXES = 4;
-export const MAX_ITEM_TOTAL_REVIEW_PASSES = 12;
-export const MAX_ITEM_TOTAL_IMPLEMENTATION_FIXES = 8;
+const MAX_ITEM_TOTAL_REVIEW_PASSES = 12;
+const MAX_ITEM_TOTAL_IMPLEMENTATION_FIXES = 8;
 
 export function checklistDelegationLimits(item: {
   readonly capExtensions?: ReadonlyArray<{
