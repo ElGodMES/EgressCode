@@ -46,11 +46,23 @@ if (!projectRoot) {
   throw new Error("ECCODE_PROJECT_ROOT is not set. Run this through the ec.json setup action.");
 }
 
+// Without a global vp, fall back to the main checkout's installed shim. Appending keeps
+// a global vp first. Windows names it `Path`, so reuse its existing key.
+const installEnv = { ...process.env };
+const pathKey =
+  "PATH" in installEnv
+    ? "PATH"
+    : (Object.keys(installEnv).find((key) => key.toUpperCase() === "PATH") ?? "PATH");
+installEnv[pathKey] = [installEnv[pathKey], NodePath.join(projectRoot, "node_modules", ".bin")]
+  .filter(Boolean)
+  .join(NodePath.delimiter);
+
 // Use the shell for Windows vp shims. Unattended installs need pnpm's confirmation
 // flag and closed stdin so other prompts fail. A stale lockfile must fail, not be rewritten.
 // Pipe output so the failure marker can keep its tail.
 const install = NodeChildProcess.spawn("vp i --frozen-lockfile -- --yes", {
   cwd: worktree,
+  env: installEnv,
   shell: true,
   stdio: ["ignore", "pipe", "pipe"],
 });
