@@ -932,66 +932,114 @@ describe("ReviewVerificationService", () => {
   );
 
   const zeroCounts = { total: 0, passed: 0, failed: 0, skipped: 0, errors: 1, warnings: 0 };
-  it.effect.each([
+  const inconclusiveCounts = { ...zeroCounts, errors: 0, warnings: 1 };
+  const passingFooter = " Test Files  1 passed (1)\n      Tests  3 passed (3)\n   Duration  1.20s\n";
+  const passingCounts = { total: 3, passed: 3, failed: 0, skipped: 0, errors: 0, warnings: 0 };
+  it.effect.each<{
+    readonly name: string;
+    readonly stdout: string;
+    readonly stderr?: string;
+    readonly outcome: "pass" | "zero" | "inconclusive";
+    readonly counts: typeof zeroCounts;
+    readonly messageIncludes?: string;
+  }>([
     {
       name: "a nonmatching -t filter that skips every collected test",
       stdout: " Test Files  1 skipped (1)\n      Tests  96 skipped (96)\n",
-      passed: false,
+      outcome: "zero",
       counts: { total: 96, passed: 0, failed: 0, skipped: 96, errors: 1, warnings: 0 },
       messageIncludes: "all 96 collected tests were skipped",
     },
     {
       name: "a matching -t filter that runs one test and skips the rest",
       stdout: " Test Files  1 passed (1)\n      Tests  1 passed | 95 skipped (96)\n",
-      passed: true,
+      outcome: "pass",
       counts: { total: 96, passed: 1, failed: 0, skipped: 95, errors: 0, warnings: 0 },
     },
     {
       name: "mixed passed and todo tests",
       stdout: " Test Files  1 passed (1)\n      Tests  2 passed | 3 todo (5)\n",
-      passed: true,
+      outcome: "pass",
       counts: { total: 5, passed: 2, failed: 0, skipped: 3, errors: 0, warnings: 0 },
     },
     {
-      name: "a non-default reporter with non-empty passing output",
+      name: "a passing default footer with misleading stderr log lines",
+      stdout: passingFooter,
+      stderr: "Tests completed (3)\n      Tests  1 skipped (1)\n",
+      outcome: "pass",
+      counts: passingCounts,
+    },
+    {
+      name: "the JSON reporter",
       stdout: '{"numTotalTests":3,"numPassedTests":3,"numFailedTests":0,"success":true}\n',
-      passed: true,
-      counts: { ...zeroCounts, errors: 0 },
+      outcome: "pass",
+      counts: passingCounts,
+    },
+    {
+      name: "the JSON reporter after misleading log lines",
+      stdout:
+        'Tests completed (3)\nNo test files found for fixture\nTest Files  1 skipped (1)\n{"numTotalTests":3,"numPassedTests":3,"numFailedTests":0,"success":true}\n',
+      outcome: "pass",
+      counts: passingCounts,
+    },
+    {
+      name: "the JSON reporter with every test pending",
+      stdout:
+        '{"numTotalTests":3,"numPassedTests":0,"numFailedTests":0,"numPendingTests":3,"success":true}\n',
+      outcome: "zero",
+      counts: { total: 3, passed: 0, failed: 0, skipped: 3, errors: 1, warnings: 0 },
+      messageIncludes: "all 3 collected tests were skipped",
     },
     {
       name: "a file that registers no tests",
       stdout: " Test Files  1 skipped (1)\n      Tests  no tests\n",
-      passed: false,
+      outcome: "zero",
       counts: zeroCounts,
       messageIncludes: "Vitest collected 0 tests",
     },
     {
       name: "passWithNoTests when no test file matches",
       stdout: "No test files found, exiting with code 0\n\nfilter: apps/server/src/target.test.ts\n",
-      passed: false,
+      outcome: "zero",
       counts: zeroCounts,
       messageIncludes: "Vitest collected 0 tests",
     },
     {
       name: "an empty zero-count Tests summary",
       stdout: " Test Files  1 skipped (1)\n      Tests  0 skipped (0)\n",
-      passed: false,
+      outcome: "zero",
       counts: zeroCounts,
       messageIncludes: "Vitest collected 0 tests",
     },
     {
       name: "a skipped-only Test Files summary without a Tests line",
       stdout: " Test Files  1 skipped (1)\n",
-      passed: false,
-      counts: zeroCounts,
-      messageIncludes: "Vitest collected 0 tests",
+      outcome: "inconclusive",
+      counts: inconclusiveCounts,
+      messageIncludes: "no recognizable Vitest summary",
+    },
+    {
+      name: "an unrecognized reporter",
+      stdout: '<testsuites name="vitest tests" tests="3" failures="0" errors="0"></testsuites>\n',
+      outcome: "inconclusive",
+      counts: inconclusiveCounts,
+      messageIncludes: "no recognizable Vitest summary",
     },
     {
       name: "a silent exit without any output",
       stdout: "",
-      passed: false,
-      counts: zeroCounts,
-      messageIncludes: "without any output",
+      outcome: "inconclusive",
+      counts: inconclusiveCounts,
+      messageIncludes: "no recognizable Vitest summary",
+    },
+    {
+      name: "truncated output whose captured head only holds a misleading summary",
+      stdout:
+        ` Test Files  1 skipped (1)\n      Tests  3 skipped (3)\n${"x".repeat(1023)}\n`.repeat(4200) +
+        passingFooter,
+      outcome: "inconclusive",
+      counts: inconclusiveCounts,
+      messageIncludes: "capture limit",
     },
   ])("verify test gates passing evidence on executed tests for $name", (scenario) =>
     Effect.gen(function* () {
@@ -1049,7 +1097,13 @@ describe("ReviewVerificationService", () => {
             workspaceRoot,
             baseDir,
             spawner: ChildProcessSpawner.make(() =>
-              Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: scenario.stdout })),
+              Effect.succeed(
+                makeStaticHandle({
+                  exitCode: 0,
+                  stdout: scenario.stdout,
+                  ...(scenario.stderr !== undefined ? { stderr: scenario.stderr } : {}),
+                }),
+              ),
             ),
             changedFiles: ["apps/server/src/target.test.ts"],
           }),
@@ -1057,13 +1111,17 @@ describe("ReviewVerificationService", () => {
         Effect.provideService(HostProcess.Platform, "linux"),
       );
 
-      assert.strictEqual(result.passed, scenario.passed);
+      assert.strictEqual(result.passed, scenario.outcome !== "zero");
+      assert.strictEqual(result.exitCode, 0);
       assert.deepStrictEqual(result.counts, scenario.counts);
-      if (scenario.passed) {
+      if (scenario.outcome === "pass") {
         assert.deepStrictEqual(result.failures, []);
       } else {
         assert.strictEqual(result.failures.length, 1);
-        assert.strictEqual(result.failures[0]?.code, "no_tests_executed");
+        assert.strictEqual(
+          result.failures[0]?.code,
+          scenario.outcome === "zero" ? "no_tests_executed" : "test_evidence_inconclusive",
+        );
         assert.strictEqual(result.failures[0]?.file, "apps/server/src/target.test.ts");
         assert.include(result.failures[0]?.message, '-t "target name"');
         assert.include(result.failures[0]?.message, scenario.messageIncludes ?? "");
@@ -1074,7 +1132,7 @@ describe("ReviewVerificationService", () => {
       assert.strictEqual(item?.verificationRetryCount ?? 0, 0);
       assert.deepStrictEqual(
         (item?.verificationEvidence ?? []).map((evidence) => evidence.passed),
-        scenario.passed ? [true] : [],
+        scenario.outcome === "pass" ? [true] : [],
       );
     }).pipe(Effect.provide(NodeServices.layer)),
   );
@@ -3145,14 +3203,16 @@ describe("ReviewVerificationService", () => {
         baseDir,
         spawner: ChildProcessSpawner.make((command) =>
           Effect.gen(function* () {
+            let stdout = "[]";
             if (ChildProcess.isStandardCommand(command)) {
               const { args } = inspectChildCommand(command);
               if (args[0] === "test" || args.some((arg) => arg.includes(verifyCmd))) {
                 if (scenario === "removed by the command") yield* removeUnrelated;
                 if (scenario === "created by the command") yield* addUnrelated;
               }
+              if (args[0] === "test") stdout = " Test Files  1 passed (1)\n      Tests  1 passed (1)\n";
             }
-            return makeStaticHandle({ exitCode: 0, stdout: "[]" });
+            return makeStaticHandle({ exitCode: 0, stdout });
           }),
         ),
         reviewGit: {

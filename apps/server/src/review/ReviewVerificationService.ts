@@ -2093,57 +2093,6 @@ export class ReviewVerificationService extends Context.Service<
 const VERIFY_PAGE_SNAPSHOT_TTL_MS = 15 * 60_000;
 const VERIFY_PAGE_SNAPSHOT_LIMIT = 32;
 
-type VitestZeroExecution =
-  | { readonly kind: "none_collected" }
-  | { readonly kind: "all_skipped"; readonly total: number }
-  | { readonly kind: "silent" };
-
-const countVitestSegments = (segments: string, label: RegExp): number =>
-  segments
-    .split("|")
-    .map((segment) => label.exec(segment.trim()))
-    .reduce((sum, match) => sum + (match === null ? 0 : Number(match[1])), 0);
-
-// Recognizes only known default-reporter zero-execution shapes; unrecognized non-empty
-// output (other reporters, truncated tails) is left to the exit code.
-const detectVitestZeroExecution = (input: {
-  readonly stdout: string;
-  readonly stderr: string;
-  readonly outputTruncated: boolean;
-}): VitestZeroExecution | undefined => {
-  const text = stripAnsi(`${input.stdout}\n${input.stderr}`);
-  if (text.trim() === "") return input.outputTruncated ? undefined : { kind: "silent" };
-  let testsSummary: { readonly total: number; readonly executed: number } | undefined;
-  let noneCollected = false;
-  let fileSummaryExecuted: number | undefined;
-  for (const line of text.split(/\r?\n/)) {
-    const tests = /^\s*Tests\s+(.+?)\s+\((\d+)\)\s*$/.exec(line);
-    if (tests !== null) {
-      testsSummary = {
-        total: Number(tests[2]),
-        executed: countVitestSegments(tests[1]!, /^(\d+)\s+(?:passed|failed)\b/),
-      };
-      continue;
-    }
-    if (/^\s*Tests\s+no tests\s*$/i.test(line) || /^\s*No test files found\b/i.test(line)) {
-      noneCollected = true;
-      continue;
-    }
-    const testFiles = /^\s*Test Files\s+(.+?)\s+\((\d+)\)\s*$/.exec(line);
-    if (testFiles !== null) {
-      fileSummaryExecuted = countVitestSegments(testFiles[1]!, /^(\d+)\s+(?:passed|failed)\b/);
-    }
-  }
-  if (testsSummary !== undefined) {
-    if (testsSummary.executed > 0) return undefined;
-    return testsSummary.total === 0
-      ? { kind: "none_collected" }
-      : { kind: "all_skipped", total: testsSummary.total };
-  }
-  if (noneCollected || fileSummaryExecuted === 0) return { kind: "none_collected" };
-  return undefined;
-};
-
 interface VerifyPageSnapshot {
   readonly expiresAtMs: number;
   readonly issuedOffsets: Set<number>;
@@ -4364,25 +4313,50 @@ export const make = Effect.gen(function* () {
         exitCode: step.exitCode,
         workspaceRoot: candidateCwd,
         fallbackFile,
+        outputTruncated: step.outputTruncated,
       });
       const command = formatScopedVerifyCommand([spec], candidateCwd);
       const passed =
         step.exitCode === 0 && parsed.counts.errors === 0 && parsed.counts.failed === 0;
+      const evidence = parsed.evidence;
+      if (passed && evidence.kind === "inconclusive") {
+        const reason =
+          evidence.reason === "truncated"
+            ? "its output exceeded the capture limit, so the trailing Vitest summary was not captured"
+            : "its output had no recognizable Vitest summary (default, verbose, or dot reporter footer, or JSON reporter)";
+        const advice =
+          evidence.reason === "truncated"
+            ? "Narrow the run with fewer files or a -t filter"
+            : "Rerun with a reporter that prints the Vitest summary";
+        return yield* finalizeScopedVerify({
+          passed: true,
+          exitCode: step.exitCode,
+          durationMs,
+          command,
+          counts: { ...parsed.counts, warnings: parsed.counts.warnings + 1 },
+          allFailures: [
+            {
+              file: fallbackFile,
+              code: "test_evidence_inconclusive",
+              message: `Test execution is unconfirmed${describeTestTarget()}: the runner exited 0, but ${reason}. ${advice}. This run is neither a failure nor passing verification evidence.`,
+            },
+          ],
+          rawOutputTruncated: step.outputTruncated,
+          skipProtocolOutcome: true,
+        });
+      }
       // Vitest exits 0 when filters skip or match no tests; that run proves nothing.
-      const zeroExecution = passed
-        ? detectVitestZeroExecution({
-            stdout: step.stdoutText,
-            stderr: step.stderrText,
-            outputTruncated: step.outputTruncated,
-          })
-        : undefined;
+      const zeroExecution =
+        passed &&
+        (evidence.kind === "no_test_files" ||
+          (evidence.kind === "summary" && evidence.executed === 0))
+          ? evidence
+          : undefined;
       if (zeroExecution !== undefined) {
         const reason =
-          zeroExecution.kind === "all_skipped"
+          zeroExecution.kind === "summary" && zeroExecution.total > 0
             ? `all ${zeroExecution.total} collected tests were skipped`
-            : zeroExecution.kind === "none_collected"
-              ? "Vitest collected 0 tests"
-              : "the test runner exited 0 without any output";
+            : "Vitest collected 0 tests";
         return yield* finalizeScopedVerify({
           passed: false,
           exitCode: step.exitCode,

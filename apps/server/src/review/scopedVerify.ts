@@ -390,49 +390,166 @@ const applyVitestBodyLine = (
   }
 };
 
-const parseVitestSummaryCounts = (
-  lines: ReadonlyArray<string>,
-): {
-  readonly foundTestsSummary: boolean;
+/**
+ * What a Vitest run's output proves about test execution. `inconclusive` means the output
+ * cannot show whether tests ran, which is neither a zero-test result nor a pass.
+ */
+export type VitestRunEvidence =
+  | {
+      readonly kind: "summary";
+      readonly total: number;
+      readonly passed: number;
+      readonly failed: number;
+      readonly skipped: number;
+      readonly executed: number;
+      readonly unhandledErrors: number;
+    }
+  | { readonly kind: "no_test_files" }
+  | { readonly kind: "inconclusive"; readonly reason: "truncated" | "unrecognized" };
+
+type VitestSummaryEvidence = Extract<VitestRunEvidence, { readonly kind: "summary" }>;
+
+const VITEST_SUMMARY_COUNTER = /^(\d+) (failed|passed|expected fail|skipped|todo)$/;
+const VITEST_FOOTER_ROW = /^ *(Test Files|Tests) {2}(\S.*?)\s*$/;
+const VITEST_SUMMARY_ERRORS_ROW = /^ *Errors {2}(\d+) errors?\s*$/;
+// Vitest prints these only as standalone banners when no test file is selected.
+const VITEST_NO_FILES_BANNER =
+  /^(?:No test files found|No failed tests found|No affected test files found|No changed files found), exiting with code \d+$/;
+// Rows Vitest may print between its `Test Files` and `Tests` summary rows.
+const VITEST_SUMMARY_PAIR_GAP = 2;
+const VITEST_SUMMARY_TRAILER_ROWS = 3;
+
+type VitestSummaryCounters = {
   readonly total: number;
-  readonly passed: number;
-  readonly failed: number;
-  readonly skipped: number;
-  readonly unhandledErrors: number;
-} => {
-  let foundTestsSummary = false;
-  let total = 0;
-  let passed = 0;
-  let failed = 0;
-  let skipped = 0;
-  let unhandledErrors = 0;
+  readonly counters: ReadonlyMap<string, number>;
+};
 
-  for (const line of lines) {
-    const testsMatch = /^\s*Tests\s+(.+?)\s+\((\d+)\)\s*$/.exec(line);
-    if (testsMatch !== null) {
-      foundTestsSummary = true;
-      total = Number(testsMatch[2]);
-      passed = 0;
-      failed = 0;
-      skipped = 0;
-      for (const segment of testsMatch[1]!.split("|")) {
-        const part = segment.trim();
-        const failedMatch = /^(\d+)\s+failed\b/.exec(part);
-        if (failedMatch !== null) failed += Number(failedMatch[1]);
-        const passedMatch = /^(\d+)\s+passed\b/.exec(part);
-        if (passedMatch !== null) passed += Number(passedMatch[1]);
-        const skippedMatch = /^(\d+)\s+(?:skipped|todo)\b/.exec(part);
-        if (skippedMatch !== null) skipped += Number(skippedMatch[1]);
-      }
-      continue;
-    }
-    const errorsMatch = /^\s*Errors\s+(\d+)\s+error/.exec(line);
-    if (errorsMatch !== null) {
-      unhandledErrors = Math.max(unhandledErrors, Number(errorsMatch[1]));
-    }
+// Matches the exact `getStateString` grammar: `no tests`, or counters joined by ` | ` plus `(N)`.
+const parseVitestSummaryCounters = (body: string): VitestSummaryCounters | undefined => {
+  if (body === "no tests") return { total: 0, counters: new Map() };
+  const totalMatch = /^(.+?) \((\d+)\)$/.exec(body);
+  if (totalMatch === null) return undefined;
+  const counters = new Map<string, number>();
+  let sum = 0;
+  for (const segment of totalMatch[1]!.split(" | ")) {
+    const counter = VITEST_SUMMARY_COUNTER.exec(segment);
+    if (counter === null || counters.has(counter[2]!)) return undefined;
+    counters.set(counter[2]!, Number(counter[1]));
+    sum += Number(counter[1]);
   }
+  const total = Number(totalMatch[2]);
+  return sum <= total ? { total, counters } : undefined;
+};
 
-  return { foundTestsSummary, total, passed, failed, skipped, unhandledErrors };
+const parseVitestSummaryRow = (
+  line: string,
+  label: "Test Files" | "Tests",
+): VitestSummaryCounters | undefined => {
+  const row = VITEST_FOOTER_ROW.exec(line);
+  return row !== null && row[1] === label ? parseVitestSummaryCounters(row[2]!) : undefined;
+};
+
+const vitestFooterEvidence = (
+  lines: ReadonlyArray<string>,
+  testsIndex: number,
+): VitestSummaryEvidence | undefined => {
+  const tests = parseVitestSummaryRow(lines[testsIndex]!, "Tests");
+  if (tests === undefined) return undefined;
+  const pairStart = Math.max(0, testsIndex - 1 - VITEST_SUMMARY_PAIR_GAP);
+  const paired = lines
+    .slice(pairStart, testsIndex)
+    .some((line) => parseVitestSummaryRow(line, "Test Files") !== undefined);
+  if (!paired) return undefined;
+  let unhandledErrors = 0;
+  for (const line of lines.slice(testsIndex + 1, testsIndex + 1 + VITEST_SUMMARY_TRAILER_ROWS)) {
+    const errors = VITEST_SUMMARY_ERRORS_ROW.exec(line);
+    if (errors !== null) unhandledErrors = Number(errors[1]);
+  }
+  const count = (name: string) => tests.counters.get(name) ?? 0;
+  const passed = count("passed") + count("expected fail");
+  const failed = count("failed");
+  return {
+    kind: "summary",
+    total: tests.total,
+    passed,
+    failed,
+    skipped: count("skipped") + count("todo"),
+    executed: passed + failed,
+    unhandledErrors,
+  };
+};
+
+const isCount = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+const vitestJsonReportEvidence = (line: string): VitestSummaryEvidence | undefined => {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("{") || !trimmed.includes('"numTotalTests"')) return undefined;
+  let report: unknown;
+  try {
+    report = JSON.parse(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (typeof report !== "object" || report === null) return undefined;
+  const fields = report as Record<string, unknown>;
+  const { numTotalTests, numPassedTests, numFailedTests } = fields;
+  const numPendingTests = fields.numPendingTests ?? 0;
+  const numTodoTests = fields.numTodoTests ?? 0;
+  if (
+    !isCount(numTotalTests) ||
+    !isCount(numPassedTests) ||
+    !isCount(numFailedTests) ||
+    !isCount(numPendingTests) ||
+    !isCount(numTodoTests)
+  ) {
+    return undefined;
+  }
+  return {
+    kind: "summary",
+    total: numTotalTests,
+    passed: numPassedTests,
+    failed: numFailedTests,
+    skipped: numPendingTests + numTodoTests,
+    executed: numPassedTests + numFailedTests,
+    unhandledErrors: 0,
+  };
+};
+
+// The runner's own summary is the last one it writes, so later rows win over earlier log lines.
+const lastVitestEvidenceInStream = (
+  lines: ReadonlyArray<string>,
+): Exclude<VitestRunEvidence, { readonly kind: "inconclusive" }> | undefined => {
+  let last: Exclude<VitestRunEvidence, { readonly kind: "inconclusive" }> | undefined;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!;
+    const evidence =
+      vitestFooterEvidence(lines, index) ??
+      vitestJsonReportEvidence(line) ??
+      (VITEST_NO_FILES_BANNER.test(line.trim()) ? { kind: "no_test_files" as const } : undefined);
+    if (evidence !== undefined) last = evidence;
+  }
+  return last;
+};
+
+/**
+ * Reads execution evidence from the default, verbose, and dot reporter footer, the JSON
+ * reporter, or the no-test-files banner. Stdout, where Vitest writes its summary, wins over
+ * stderr. A truncated capture keeps only the head, so any summary in it may be a log line.
+ */
+export const parseVitestRunEvidence = (input: {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly outputTruncated: boolean;
+}): VitestRunEvidence => {
+  if (input.outputTruncated) return { kind: "inconclusive", reason: "truncated" };
+  return (
+    lastVitestEvidenceInStream(splitCleanLines(input.stdout)) ??
+    lastVitestEvidenceInStream(splitCleanLines(input.stderr)) ?? {
+      kind: "inconclusive",
+      reason: "unrecognized",
+    }
+  );
 };
 
 const trimBlankEdges = (lines: ReadonlyArray<string>): ReadonlyArray<string> => {
@@ -449,10 +566,16 @@ export function parseScopedVitestOutput(input: {
   readonly exitCode: number;
   readonly workspaceRoot: string;
   readonly fallbackFile: string;
-}): ParsedScopedVerifyOutput {
+  readonly outputTruncated?: boolean;
+}): ParsedScopedVerifyOutput & { readonly evidence: VitestRunEvidence } {
   const combined = [input.stdout, input.stderr].filter((part) => part.length > 0).join("\n");
   const lines = splitCleanLines(combined);
-  const summary = parseVitestSummaryCounts(lines);
+  const evidence = parseVitestRunEvidence({
+    stdout: input.stdout,
+    stderr: input.stderr,
+    outputTruncated: input.outputTruncated ?? false,
+  });
+  const summary = evidence.kind === "summary" ? evidence : undefined;
 
   const blocks: Array<MutableVitestFailure> = [];
   let activeGroup: Array<MutableVitestFailure> = [];
@@ -585,25 +708,27 @@ export function parseScopedVitestOutput(input: {
     });
   }
 
-  const failedCount = summary.foundTestsSummary ? summary.failed : failures.length;
-  const errorCount = summary.foundTestsSummary
-    ? Math.max(summary.failed, failures.length) + summary.unhandledErrors
-    : failures.length > 0
-      ? failures.length
-      : input.exitCode !== 0
-        ? 1
-        : 0;
+  const failedCount = summary !== undefined ? summary.failed : failures.length;
+  const errorCount =
+    summary !== undefined
+      ? Math.max(summary.failed, failures.length) + summary.unhandledErrors
+      : failures.length > 0
+        ? failures.length
+        : input.exitCode !== 0
+          ? 1
+          : 0;
 
   return {
     counts: {
-      total: summary.foundTestsSummary ? summary.total : failedCount,
-      passed: summary.foundTestsSummary ? summary.passed : 0,
+      total: summary !== undefined ? summary.total : failedCount,
+      passed: summary !== undefined ? summary.passed : 0,
       failed: failedCount,
-      skipped: summary.foundTestsSummary ? summary.skipped : 0,
+      skipped: summary !== undefined ? summary.skipped : 0,
       errors: errorCount,
       warnings: 0,
     },
     failures,
+    evidence,
   };
 }
 
