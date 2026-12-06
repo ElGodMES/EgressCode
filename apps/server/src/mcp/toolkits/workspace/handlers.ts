@@ -34,7 +34,10 @@ import {
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
 import * as WorkspaceEntries from "../../../workspace/WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "../../../workspace/WorkspaceFileSystem.ts";
-import { openWorkspaceAuthority } from "../../../workspace/WorkspacePublisher.ts";
+import {
+  openWorkspaceAuthority,
+  type WorkspacePublisherError,
+} from "../../../workspace/WorkspacePublisher.ts";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import { acpCallerInlineCapBytes, callerInlineCapBytes } from "../../acpCallers.ts";
 import {
@@ -42,8 +45,11 @@ import {
   includeDelegatedReceiptPatchFiles,
 } from "../../delegatedTaskReceiptGitState.ts";
 import { exactLessonRootPath } from "../../projectLessonStorage.ts";
-import { unavailable } from "../../threadAccess.ts";
-import { resolveCallerDelegatedRole } from "../../delegatedRoleLineage.ts";
+import { isLiveCallerShell, unavailable } from "../../threadAccess.ts";
+import {
+  isIndependentReviewerInLineage,
+  resolveCallerDelegatedRole,
+} from "../../delegatedRoleLineage.ts";
 import { isAntigravitySpillOutputRelativePath } from "../../LeafInspectorGuardrails.ts";
 import {
   type McpSanitizerRootContext,
@@ -137,6 +143,64 @@ const invalidRequest = (message: string) =>
 
 const ioFailure = (message: string) =>
   new OrchestratorMcpFailure({ code: "orchestration_error", message });
+
+const PUBLISH_DENIED_PREFIX = "Publication denied";
+const PUBLISH_IO_PREFIXES = [
+  "Workspace publisher reported an I/O failure",
+  "Publication outcome is unknown",
+  "Workspace publisher unavailable",
+  "Workspace publisher lease",
+];
+
+const publishFailure = (error: WorkspacePublisherError) =>
+  error.authorizationDenied === true || error.detail.startsWith(PUBLISH_DENIED_PREFIX)
+    ? new OrchestratorMcpFailure({ code: "capability_denied", message: error.message })
+    : PUBLISH_IO_PREFIXES.some((prefix) => error.detail.startsWith(prefix))
+      ? ioFailure(error.message)
+      : invalidRequest(error.message);
+
+// Diagnostics can run Cargo build scripts and workspace binaries. Like ec_verify, only
+// full-access/default threads and live Independent Reviewers take the workspace-local path.
+const isModeRestrictedThreadCaller = Effect.fn("WorkspaceHandlers.isModeRestrictedThreadCaller")(
+  function* (
+    invocation: McpInvocationContext.McpInvocationScope,
+    threads: ThreadManagementService.ThreadManagementService["Service"],
+  ) {
+    if (invocation.thread === undefined) return false;
+    const caller = yield* threads
+      .getThreadShell(invocation.thread.threadId)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (caller === null || caller.deletedAt !== null) return true;
+    if (caller.runtimeMode === "full-access" && caller.interactionMode === "default") return false;
+    if (!isLiveCallerShell(caller, invocation.thread.providerInstanceId)) return true;
+    const reviewer = yield* isIndependentReviewerInLineage(threads, caller).pipe(
+      Effect.orElseSucceed(() => false),
+    );
+    return !reviewer;
+  },
+);
+
+const resolveCreateTarget = Effect.fn("WorkspaceHandlers.resolveCreateTarget")(function* (
+  root: string,
+  requestedPath: string,
+) {
+  const path = yield* Path.Path;
+  const platform = yield* HostProcess.Platform;
+  const fold = (value: string) => (platform === "win32" ? value.toLowerCase() : value);
+  const spelled = requestedPath.replaceAll("\\", "/");
+  let relative = spelled.replace(/^(?:\.\/)+/, "");
+  if (path.isAbsolute(requestedPath)) {
+    const rootPrefix = root.replaceAll("\\", "/").replace(/\/$/, "") + "/";
+    if (!fold(spelled).startsWith(fold(rootPrefix))) {
+      return yield* invalidRequest(`Path '${requestedPath}' is outside the workspace root.`);
+    }
+    relative = spelled.slice(rootPrefix.length);
+  }
+  if (relative.split("/").some((part) => part === "." || part === ".." || part.includes("\0"))) {
+    return yield* invalidRequest(`Path '${requestedPath}' is not a plain workspace-relative path.`);
+  }
+  return { root, relative };
+});
 
 const resolveCallerInlineCapBytes = Effect.fn("WorkspaceHandlers.resolveCallerInlineCapBytes")(
   function* () {
@@ -3193,23 +3257,24 @@ const gitLogRecent = Effect.fn("WorkspaceHandlers.gitLogRecent")(function* (
       timeoutMs: GIT_TIMEOUT_MS,
       maxOutputBytes: 8 * 1024 * 1024,
     })
-    .pipe(Effect.orElseSucceed(() => undefined));
-  if (result === undefined) {
-    return formatRecentResult({
-      entries: [],
-      observedTotal: 0,
-      truncated: false,
-      exactTotal: true,
-    });
-  }
+    .pipe(Effect.mapError((error) => ioFailure(`Failed to run git log: ${error.message}`)));
   if (result.exitCode !== 0) {
-    return formatRecentResult({
-      entries: [],
-      observedTotal: 0,
-      truncated: false,
-      exactTotal: true,
-      notGitRepository: /not a git repository/i.test(result.stderr),
-    });
+    const stderr = result.stderr.trim();
+    const notGitRepository = /not a git repository/i.test(stderr);
+    if (notGitRepository || /does not have any commits yet/i.test(stderr)) {
+      return formatRecentResult({
+        entries: [],
+        observedTotal: 0,
+        truncated: false,
+        exactTotal: true,
+        notGitRepository,
+      });
+    }
+    return yield* ioFailure(
+      stderr.length > 0
+        ? `git log failed (exit ${result.exitCode}): ${stderr}`
+        : `git log failed with exit code ${result.exitCode}.`,
+    );
   }
   const files = parseGitRecentOutput(result.stdout, result.stdoutTruncated);
   const observedTotal = files.length;
@@ -3683,7 +3748,8 @@ const handlers = {
                 readOnlyCaller:
                   invocation.client?.access === "read-only" ||
                   role === "inspector" ||
-                  role === "planner",
+                  role === "planner" ||
+                  (yield* isModeRestrictedThreadCaller(invocation, threads)),
                 matchedFiles:
                   input.name === undefined
                     ? undefined
@@ -4277,17 +4343,8 @@ const handlers = {
         const authority = creating
           ? yield* acquireSelectedWorkspaceAuthority(input.root, root)
           : undefined;
-        const path = yield* Path.Path;
-        const relative = input.path.replaceAll("\\", "/");
-        const rootPrefix = root.replaceAll("\\", "/").replace(/\/$/, "") + "/";
         const targetScope = creating
-          ? {
-              root,
-              relative:
-                path.isAbsolute(input.path) && relative.startsWith(rootPrefix)
-                  ? relative.slice(rootPrefix.length)
-                  : relative,
-            }
+          ? yield* resolveCreateTarget(root, input.path)
           : yield* resolveInsideWorkspace(root, input.path);
         if (targetScope.relative.length === 0) {
           return yield* invalidRequest(`Path '${input.path}' is not a file in the workspace.`);
@@ -4345,7 +4402,7 @@ const handlers = {
         }
         const result =
           pending !== undefined
-            ? yield* pending.publish.pipe(Effect.mapError((error) => invalidRequest(error.message)))
+            ? yield* pending.publish.pipe(Effect.mapError(publishFailure))
             : yield* files
                 .replaceText({
                   cwd: targetScope.root,

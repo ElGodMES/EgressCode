@@ -61,7 +61,10 @@ import * as KnownWorkspaces from "../../../workspace/KnownWorkspaces.ts";
 import * as WorkspaceEntries from "../../../workspace/WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "../../../workspace/WorkspaceFileSystem.ts";
 import * as WorkspacePaths from "../../../workspace/WorkspacePaths.ts";
-import { WorkspacePublisherBinary } from "../../../workspace/WorkspacePublisher.ts";
+import {
+  WorkspacePublisherBinary,
+  WorkspacePublisherError,
+} from "../../../workspace/WorkspacePublisher.ts";
 import { ACP_INLINE_CAP_BYTES, ACP_REGISTRY_INLINE_CAP_BYTES } from "../../acpCallers.ts";
 import { advertisedJsonSchema } from "../../advertisedJsonSchema.ts";
 import {
@@ -135,6 +138,8 @@ const makeLayer = (input: {
     | Layer.Layer<ServerConfig.ServerConfig>;
   readonly fileSystem?: FileSystem.FileSystem;
   readonly nativePathIdentity?: (candidatePath: string) => string | undefined;
+  readonly subagentAssignedRole?: "reviewer";
+  readonly workspaceFileSystem?: Partial<WorkspaceFileSystem.WorkspaceFileSystem["Service"]>;
 }) => {
   const baseParentShell = { ...liveThreadShell(parentThreadId), projectId };
   const shells =
@@ -176,6 +181,9 @@ const makeLayer = (input: {
             origin: "app_owned" as const,
             childThreadId: shell.id,
             prompt: taskPrompt({ task: "Edit workspace", role: "implementation" }),
+            ...(input.subagentAssignedRole === undefined
+              ? {}
+              : { assignedRole: input.subagentAssignedRole }),
           }));
   const layerServerConfig =
     input.configLayer ??
@@ -243,7 +251,9 @@ const makeLayer = (input: {
     Layer.provideMerge(
       Layer.mergeAll(
         layerServerConfig,
-        layerWorkspaceFileSystem,
+        input.workspaceFileSystem === undefined
+          ? layerWorkspaceFileSystem
+          : Layer.mock(WorkspaceFileSystem.WorkspaceFileSystem)(input.workspaceFileSystem),
         input.providers === undefined
           ? Layer.empty
           : Layer.mock(ProviderRegistry.ProviderRegistry)({
@@ -1889,6 +1899,117 @@ it.effect("ec_ws_symbols scopes opt-in compiler diagnostics to matching files", 
   ).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect("ec_ws_symbols diagnostics use the read-only path below full-access/default", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-diag-modes-" });
+      const packageDir = path.join(workspaceRoot, "packages", "demo");
+      yield* fs.makeDirectory(path.join(packageDir, "src"), { recursive: true });
+      yield* fs.writeFileString(path.join(packageDir, "tsconfig.json"), "{}");
+      yield* fs.writeFileString(
+        path.join(packageDir, "src", "foo.ts"),
+        "export const Widget = 1;\n",
+      );
+      const crateDir = path.join(workspaceRoot, "crates", "demo");
+      yield* fs.makeDirectory(path.join(crateDir, "src"), { recursive: true });
+      yield* fs.writeFileString(
+        path.join(crateDir, "Cargo.toml"),
+        '[package]\nname = "demo"\nversion = "0.1.0"\n',
+      );
+      yield* fs.writeFileString(path.join(crateDir, "src", "lib.rs"), "pub struct Widget;\n");
+      const run = vi.fn((_input: VcsProcess.VcsProcessInput) =>
+        Effect.succeed({
+          exitCode: ChildProcessSpawner.ExitCode(0),
+          stdout: "",
+          stderr: "",
+          stdoutTruncated: false,
+          stderrTruncated: false,
+        }),
+      );
+      const childShell = (modes: Parameters<typeof liveThreadShell>[1]) => ({
+        [parentThreadId]: { ...liveThreadShell(parentThreadId), projectId },
+        [childThreadId]: {
+          ...liveThreadShell(childThreadId, modes),
+          projectId,
+          lineage: {
+            rootThreadId: parentThreadId,
+            parentThreadId,
+            relationshipToParent: "subagent" as const,
+            depth: 1,
+          },
+        },
+      });
+      const cases = [
+        { readOnly: true, callerId: parentThreadId, modes: { interactionMode: "plan" as const } },
+        {
+          readOnly: true,
+          callerId: parentThreadId,
+          modes: { runtimeMode: "approval-required" as const },
+        },
+        {
+          readOnly: true,
+          callerId: parentThreadId,
+          modes: { runtimeMode: "auto-accept-edits" as const },
+        },
+        { readOnly: false, callerId: parentThreadId, modes: {} },
+        {
+          readOnly: true,
+          callerId: childThreadId,
+          shells: childShell({ runtimeMode: "approval-required" }),
+        },
+        {
+          readOnly: false,
+          callerId: childThreadId,
+          shells: childShell({ runtimeMode: "approval-required" }),
+          subagentAssignedRole: "reviewer" as const,
+        },
+      ];
+      for (const { readOnly, modes, ...layerInput } of cases) {
+        run.mockClear();
+        const output = expectText(
+          yield* call("ec_ws_symbols", { name: "Widget", diagnostics: true }).pipe(
+            Effect.provide(
+              makeLayer({
+                ...layerInput,
+                shells: layerInput.shells ?? {
+                  [parentThreadId]: { ...liveThreadShell(parentThreadId, modes), projectId },
+                },
+                workspaceRoot,
+                vcsRun: run,
+              }),
+            ),
+          ),
+        );
+        const label = JSON.stringify({ readOnly, modes, callerId: layerInput.callerId });
+        const commands = run.mock.calls.map(([input]) => input);
+        const tsgo = commands.find((input) => input.command.includes("effect-tsgo"));
+        expect(tsgo, label).toBeDefined();
+        if (readOnly) {
+          expect(output, label).toContain(
+            "crates/demo: Cargo diagnostics are unavailable for read-only callers.",
+          );
+          expect(
+            commands.some((input) => input.command === "cargo"),
+            label,
+          ).toBe(false);
+          expect(tsgo!.command, label).not.toContain(workspaceRoot);
+          expect(tsgo!.spawnCwd, label).toBeDefined();
+          expect(tsgo!.args.slice(0, 2), label).toEqual(["tsrs", "-p"]);
+        } else {
+          expect(output, label).not.toContain("unavailable for read-only callers");
+          expect(
+            commands.some((input) => input.command === "cargo"),
+            label,
+          ).toBe(true);
+          expect(tsgo!.spawnCwd, label).toBeUndefined();
+        }
+      }
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("ec_ws_symbols formatter appends from <sourceModule> when absent from signature", () =>
   Effect.sync(() => {
     const rendered = formatSymbolsResult({
@@ -2357,25 +2478,54 @@ it.effect(
           expect(outside).toBe("0 recent files (not a git repository)");
         }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
 
-        yield* Effect.gen(function* () {
-          const otherError = expectText(yield* call("ec_ws_recent", {}));
-          expect(otherError).toBe("0 recent files");
-        }).pipe(
+        const failingGit = (stderr: string) => () =>
+          Effect.succeed({
+            exitCode: ChildProcessSpawner.ExitCode(128),
+            stdout: "",
+            stderr,
+            stdoutTruncated: false,
+            stderrTruncated: false,
+          });
+        const unborn = expectText(
+          yield* call("ec_ws_recent", {}).pipe(
+            Effect.provide(
+              makeLayer({
+                callerId: parentThreadId,
+                workspaceRoot,
+                vcsRun: failingGit(
+                  "fatal: your current branch 'main' does not have any commits yet\n",
+                ),
+              }),
+            ),
+          ),
+        );
+        expect(unborn).toBe("0 recent files");
+
+        const otherError = yield* call("ec_ws_recent", {}).pipe(
           Effect.provide(
             makeLayer({
               callerId: parentThreadId,
               workspaceRoot,
-              vcsRun: () =>
-                Effect.succeed({
-                  exitCode: ChildProcessSpawner.ExitCode(128),
-                  stdout: "",
-                  stderr: "fatal: dubious ownership in repository",
-                  stdoutTruncated: false,
-                  stderrTruncated: false,
-                }),
+              vcsRun: failingGit("fatal: dubious ownership in repository"),
             }),
           ),
         );
+        expect(otherError).toMatchObject({
+          code: "orchestration_error",
+          message: expect.stringContaining("dubious ownership"),
+        });
+
+        const spawnError = yield* call("ec_ws_recent", {}).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              workspaceRoot,
+              vcsRun: ({ cwd, command, operation }) =>
+                Effect.fail(new VcsProcessSpawnError({ cwd, command, operation, cause: "ENOENT" })),
+            }),
+          ),
+        );
+        expect(spawnError).toMatchObject({ code: "orchestration_error" });
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
@@ -4196,6 +4346,100 @@ windowsIntegration(
           message: expect.stringContaining("exact configured workspace root"),
         });
         expect(yield* fs.readDirectory(additional)).toEqual([]);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.runIf(HostProcess.Platform.defaultValue() === "win32")(
+  "empty old normalizes safe path spellings and classifies publish failures",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-create-" });
+        const prepared: string[] = [];
+        let publishError: WorkspacePublisherError | undefined;
+        const layer = makeLayer({
+          callerId: parentThreadId,
+          workspaceRoot: root,
+          workspaceFileSystem: {
+            prepareMissing: (input) =>
+              Effect.sync(() => {
+                prepared.push(input.relativePath);
+                return {
+                  publish:
+                    publishError === undefined
+                      ? Effect.succeed({
+                          relativePath: input.relativePath,
+                          line: 1,
+                          endLine: 1,
+                          removedLines: 0,
+                          addedLines: 1,
+                          before: "",
+                          after: input.newText,
+                          changed: true,
+                        })
+                      : Effect.fail(publishError),
+                };
+              }),
+          },
+        });
+        const create = (path: string) =>
+          call("ec_ws_replace", { path, old: "", new: "x" }).pipe(Effect.provide(layer));
+        const swapCase = (value: string) =>
+          Array.from(value, (char) =>
+            char === char.toLowerCase() ? char.toUpperCase() : char.toLowerCase(),
+          ).join("");
+
+        expect(yield* create("./src/new.ts")).toEqual(expect.stringContaining("OK src/new.ts"));
+        expect(yield* create(`${swapCase(root)}\\src\\abs.ts`)).toEqual(
+          expect.stringContaining("OK src/abs.ts"),
+        );
+        expect(prepared).toEqual(["src/new.ts", "src/abs.ts"]);
+
+        for (const rejected of [
+          "../escape.ts",
+          "./../escape.ts",
+          "src/\0nul.ts",
+          NodePath.join(NodePath.dirname(root), "elsewhere.ts"),
+        ]) {
+          expect(yield* create(rejected), rejected).toMatchObject({ code: "invalid_request" });
+        }
+        expect(prepared).toHaveLength(2);
+
+        for (const [error, code] of [
+          [
+            new WorkspacePublisherError({ detail: "Denied.", authorizationDenied: true }),
+            "capability_denied",
+          ],
+          [
+            new WorkspacePublisherError({
+              detail:
+                "Publication denied by workspace directory protections or filesystem permissions.",
+            }),
+            "capability_denied",
+          ],
+          [
+            new WorkspacePublisherError({ detail: "Workspace publisher reported an I/O failure." }),
+            "orchestration_error",
+          ],
+          [
+            new WorkspacePublisherError({
+              detail: "Publication outcome is unknown. Inspect the target before any further edit.",
+            }),
+            "orchestration_error",
+          ],
+          [
+            new WorkspacePublisherError({ detail: "Parent directory must already exist." }),
+            "invalid_request",
+          ],
+        ] as const) {
+          publishError = error;
+          expect(yield* create("src/failed.ts"), error.detail).toMatchObject({
+            code,
+            message: error.detail,
+          });
+        }
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
