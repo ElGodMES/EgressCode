@@ -6070,6 +6070,13 @@ describe("ReviewVerificationService checklist strike attribution", () => {
     `apps/app/src/${file}(1,14): warning TS377035: Effect diagnostic warning.\n`;
   const OTHER_PACKAGE_ERROR =
     "apps/other/src/broken.ts(1,14): error TS2322: Other package error.\n";
+  const BOTH_PACKAGES = ["apps/app/src/target.ts", "apps/other/src/clean.ts"];
+  const CLEAN = { exitCode: 0, stdout: "" };
+  const OTHER_CRASH = { exitCode: 134, stdout: "", stderr: "FATAL ERROR: Reached heap limit\n" };
+  const OTHER_WARNING_ONLY = {
+    exitCode: 2,
+    stdout: "apps/other/src/clean.ts(1,14): warning TS377035: Effect diagnostic warning.\n",
+  };
   // More baseline errors than the 50-item diagnostic display cap.
   const MANY_UNRELATED = Array.from({ length: 55 }, (_, index) =>
     tsError(`baseline${String(index).padStart(2, "0")}.ts`, "TS2322", "Baseline error."),
@@ -6080,8 +6087,18 @@ describe("ReviewVerificationService checklist strike attribution", () => {
     readonly exitCode: number;
     readonly stdout: string;
     readonly stderr?: string;
+    // Overrides the output of the typecheck run in one package directory.
+    readonly packages?: Readonly<Record<string, Omit<TypecheckOutput, "packages">>>;
   }
   const repeat3 = (output: TypecheckOutput) => [output, output, output];
+  const perPackage = (
+    app: Omit<TypecheckOutput, "packages">,
+    other: Omit<TypecheckOutput, "packages">,
+  ): TypecheckOutput => ({
+    exitCode: 0,
+    stdout: "",
+    packages: { "apps/app": app, "apps/other": other },
+  });
 
   type Service = ReviewVerificationService.ReviewVerificationService["Service"];
   interface AttributionOptions {
@@ -6094,7 +6111,7 @@ describe("ReviewVerificationService checklist strike attribution", () => {
   type AttributionRun = (
     service: Service,
     options: AttributionOptions,
-    dirs: { readonly root: string; readonly app: string },
+    dirs: { readonly root: string; readonly app: string; readonly other: string },
     attempt: number,
   ) => Effect.Effect<
     { readonly passed: boolean; readonly truncated: boolean },
@@ -6102,7 +6119,7 @@ describe("ReviewVerificationService checklist strike attribution", () => {
   >;
 
   const verifyTypecheck =
-    (cwd: "root" | "app", files?: ReadonlyArray<string>): AttributionRun =>
+    (cwd: "root" | "app" | "other", files?: ReadonlyArray<string>): AttributionRun =>
     (service, options, dirs) =>
       service
         .verify(
@@ -6183,8 +6200,10 @@ describe("ReviewVerificationService checklist strike attribution", () => {
       yield* fs.writeFileString(path.join(appDir, "package.json"), typecheckManifest("@acme/app"));
       yield* fs.writeFileString(path.join(appDir, "src", "target.ts"), "export const x = 1;\n");
       yield* fs.writeFileString(path.join(appDir, "src", "unrelated.ts"), "export const u = 1;\n");
+      yield* fs.writeFileString(path.join(appDir, "README.md"), "# App\n");
+      yield* fs.writeFileString(path.join(workspaceRoot, "README.md"), "# Root\n");
+      const otherDir = path.join(workspaceRoot, "apps", "other");
       if (scenario.otherPackage === true) {
-        const otherDir = path.join(workspaceRoot, "apps", "other");
         yield* fs.makeDirectory(path.join(otherDir, "src"), { recursive: true });
         yield* fs.writeFileString(
           path.join(otherDir, "package.json"),
@@ -6241,10 +6260,12 @@ describe("ReviewVerificationService checklist strike attribution", () => {
           );
         }
         if (joined.includes("typecheck") || joined.includes("tsc")) {
-          const output = scenario.outputs[Math.min(attempt, scenario.outputs.length - 1)]!;
+          const attemptOutput = scenario.outputs[Math.min(attempt, scenario.outputs.length - 1)]!;
           // Package runs print package-relative paths, like the real TypeScript compiler.
           const cwd = (inspected.cwd ?? "").replaceAll("\\", "/");
           const pkg = ["apps/app", "apps/other"].find((dir) => cwd.endsWith(`/${dir}`));
+          const output =
+            (pkg !== undefined ? attemptOutput.packages?.[pkg] : undefined) ?? attemptOutput;
           return Effect.succeed(
             makeStaticHandle({
               exitCode: output.exitCode,
@@ -6328,7 +6349,7 @@ describe("ReviewVerificationService checklist strike attribution", () => {
             return yield* scenario.run(
               service,
               options,
-              { root: workspaceRoot, app: appDir },
+              { root: workspaceRoot, app: appDir, other: otherDir },
               index,
             );
           }).pipe(
@@ -6430,6 +6451,47 @@ describe("ReviewVerificationService checklist strike attribution", () => {
       run: verifyDiffRun({ paths: ["apps/app/src/target.ts"] }),
       outputs: repeat3({ exitCode: 2, stdout: "" }),
     },
+    {
+      name: "verify typecheck with omitted files from a failing disjoint package cwd",
+      run: verifyTypecheck("other"),
+      outputs: repeat3({ exitCode: 2, stdout: OTHER_PACKAGE_ERROR }),
+      otherPackage: true,
+    },
+    {
+      name: "verify typecheck with unrelated errors in one package of a two-package item",
+      run: verifyTypecheck("root", ["apps/app/src/target.ts"]),
+      outputs: repeat3({ exitCode: 2, stdout: UNRELATED }),
+      checklistFiles: BOTH_PACKAGES,
+      otherPackage: true,
+    },
+    {
+      name: "verify typecheck where an unrelated error in one package hides a crash in another",
+      run: verifyTypecheck("root", BOTH_PACKAGES),
+      outputs: repeat3(perPackage({ exitCode: 2, stdout: UNRELATED }, OTHER_CRASH)),
+      checklistFiles: BOTH_PACKAGES,
+      otherPackage: true,
+    },
+    {
+      name: "verify typecheck where an unrelated error in one package hides a warning-only failure",
+      run: verifyTypecheck("root", BOTH_PACKAGES),
+      outputs: repeat3(perPackage({ exitCode: 2, stdout: UNRELATED }, OTHER_WARNING_ONLY)),
+      checklistFiles: BOTH_PACKAGES,
+      otherPackage: true,
+    },
+    {
+      name: "verify_diff with explicit paths where an unrelated error hides a crash in another package",
+      run: verifyDiffRun({ paths: BOTH_PACKAGES }),
+      outputs: repeat3(perPackage({ exitCode: 2, stdout: UNRELATED }, OTHER_CRASH)),
+      checklistFiles: BOTH_PACKAGES,
+      otherPackage: true,
+    },
+    {
+      name: "verify_diff with explicit paths where an unrelated error hides a warning-only failure",
+      run: verifyDiffRun({ paths: BOTH_PACKAGES }),
+      outputs: repeat3(perPackage({ exitCode: 2, stdout: UNRELATED }, OTHER_WARNING_ONLY)),
+      checklistFiles: BOTH_PACKAGES,
+      otherPackage: true,
+    },
   ])("$name records neither a strike nor a pass receipt", (scenario) =>
     Effect.gen(function* () {
       const outcome = yield* runAttributionScenario(scenario);
@@ -6478,6 +6540,13 @@ describe("ReviewVerificationService checklist strike attribution", () => {
       name: "full verify_diff with an in-scope typecheck error",
       run: verifyDiffRun(),
       outputs: repeat3({ exitCode: 2, stdout: `${UNRELATED}${IN_SCOPE}` }),
+    },
+    {
+      name: "verify typecheck with an in-scope error in one package and a crash in another",
+      run: verifyTypecheck("root", BOTH_PACKAGES),
+      outputs: repeat3(perPackage({ exitCode: 2, stdout: IN_SCOPE }, OTHER_CRASH)),
+      checklistFiles: BOTH_PACKAGES,
+      otherPackage: true,
     },
     {
       name: "verify typecheck with only unrelated errors and an out-of-scope edit",
@@ -6553,6 +6622,49 @@ describe("ReviewVerificationService checklist strike attribution", () => {
       outputs: [{ exitCode: 0, stdout: "" }],
       passed: true,
     },
+    {
+      name: "omitted files from the checklist package cwd that pass",
+      run: verifyTypecheck("app"),
+      outputs: [CLEAN],
+      passed: true,
+    },
+    {
+      name: "explicit files in both packages of a two-package item that pass",
+      run: verifyTypecheck("root", BOTH_PACKAGES),
+      outputs: [CLEAN],
+      checklistFiles: BOTH_PACKAGES,
+      otherPackage: true,
+      passed: true,
+    },
+    {
+      name: "both packages of a two-package item and only unrelated errors in one",
+      run: verifyTypecheck("root", BOTH_PACKAGES),
+      outputs: [perPackage({ exitCode: 2, stdout: UNRELATED }, CLEAN)],
+      checklistFiles: BOTH_PACKAGES,
+      otherPackage: true,
+      passed: false,
+    },
+    {
+      name: "a glob checklist scope inside the checked package",
+      run: verifyTypecheck("app"),
+      outputs: [CLEAN],
+      checklistFiles: ["apps/app/src/target*.ts"],
+      passed: true,
+    },
+    {
+      name: "a directory checklist scope inside the checked package",
+      run: verifyTypecheck("app"),
+      outputs: [CLEAN],
+      checklistFiles: ["apps/app/src"],
+      passed: true,
+    },
+    {
+      name: "a subtree checklist scope of the checked package",
+      run: verifyTypecheck("root", ["apps/app/src/target.ts"]),
+      outputs: [CLEAN],
+      checklistFiles: ["apps/app/**"],
+      passed: true,
+    },
   ])("verify typecheck with $name records a passing receipt", (scenario) =>
     Effect.gen(function* () {
       const outcome = yield* runAttributionScenario(scenario);
@@ -6566,14 +6678,65 @@ describe("ReviewVerificationService checklist strike attribution", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("verify typecheck aimed at a clean unrelated package records no receipt", () =>
+  it.effect.each<AttributionScenario>([
+    {
+      name: "aimed at a clean unrelated package",
+      run: verifyTypecheck("root", ["apps/other/src/clean.ts"]),
+      outputs: [CLEAN],
+      otherPackage: true,
+    },
+    {
+      name: "with omitted files from a clean disjoint package cwd",
+      run: verifyTypecheck("other"),
+      outputs: [CLEAN],
+      otherPackage: true,
+    },
+    {
+      name: "with explicit files in one package of a two-package item",
+      run: verifyTypecheck("root", ["apps/app/src/target.ts"]),
+      outputs: [CLEAN],
+      checklistFiles: BOTH_PACKAGES,
+      otherPackage: true,
+    },
+    {
+      name: "with omitted files from one package cwd of a two-package item",
+      run: verifyTypecheck("app"),
+      outputs: [CLEAN],
+      checklistFiles: BOTH_PACKAGES,
+      otherPackage: true,
+    },
+    {
+      name: "with only an inert explicit file",
+      run: verifyTypecheck("root", ["README.md"]),
+      outputs: [CLEAN],
+    },
+    {
+      name: "with an inert explicit file of a mixed checklist item",
+      run: verifyTypecheck("root", ["apps/app/README.md"]),
+      outputs: [CLEAN],
+      checklistFiles: ["apps/app/src/target.ts", "apps/app/README.md"],
+    },
+    {
+      name: "aimed at a parent directory that runs only the root command",
+      run: verifyTypecheck("root", ["apps"]),
+      outputs: [CLEAN],
+      rootTypecheck: true,
+    },
+    {
+      name: "with omitted files from the repository root",
+      run: verifyTypecheck("root"),
+      outputs: [CLEAN],
+      rootTypecheck: true,
+    },
+    {
+      name: "with a glob checklist scope that spans packages",
+      run: verifyTypecheck("app"),
+      outputs: [CLEAN],
+      checklistFiles: ["apps/**/*.ts"],
+    },
+  ])("verify typecheck $name records no receipt", (scenario) =>
     Effect.gen(function* () {
-      const outcome = yield* runAttributionScenario({
-        name: "disjoint clean",
-        run: verifyTypecheck("root", ["apps/other/src/clean.ts"]),
-        outputs: [{ exitCode: 0, stdout: "" }],
-        otherPackage: true,
-      });
+      const outcome = yield* runAttributionScenario(scenario);
       assert.deepStrictEqual(
         outcome.results.map((result) => result.passed),
         [true],
@@ -6581,6 +6744,21 @@ describe("ReviewVerificationService checklist strike attribution", () => {
       assert.strictEqual(outcome.item?.verificationRetryCount ?? 0, 0);
       assert.isFalse((outcome.item?.verificationEvidence ?? []).some((entry) => entry.passed));
       assert.deepStrictEqual(outcome.simResults, []);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("verify_diff with explicit paths passes on another package's unrelated errors", () =>
+    Effect.gen(function* () {
+      const outcome = yield* runAttributionScenario({
+        name: "explicit paths mixed clean",
+        run: verifyDiffRun({ paths: BOTH_PACKAGES }),
+        outputs: [perPackage({ exitCode: 2, stdout: UNRELATED }, CLEAN)],
+        checklistFiles: BOTH_PACKAGES,
+        otherPackage: true,
+      });
+      assert.deepStrictEqual(outcome.results, [{ passed: true, truncated: false }]);
+      assert.strictEqual(outcome.item?.verificationRetryCount ?? 0, 0);
+      assert.deepStrictEqual(outcome.destructiveGitCalls, []);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 

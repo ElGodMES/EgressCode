@@ -723,6 +723,23 @@ function hasDiagnosticLocation(entry: {
   return entry.file.length > 0 && (entry.code !== undefined || entry.line !== undefined);
 }
 
+// A nonzero typecheck step must explain itself with a parsed error in its own output, so another
+// package's error cannot stand in for its crash or warning-only failure.
+function isUnexplainedTypecheckStep(exitCode: number, output: string, workspaceRoot: string) {
+  return (
+    exitCode !== 0 &&
+    parseTypeScriptVerifyDiagnostics({
+      output,
+      workspaceRoot,
+      maxDiagnostics: Number.POSITIVE_INFINITY,
+    }).errorCount === 0
+  );
+}
+
+// Stands for any file under a checklist directory or glob, whether or not it exists yet.
+const CHECKLIST_TREE_PROBE_FILE = "__ec_checklist_scope__.ts";
+const CHECKLIST_GLOB_SEGMENT = /[*?]/;
+
 function deriveScopedRootErrorSignature(
   failures: ReadonlyArray<ScopedVerifyFailure>,
   command: string,
@@ -2413,6 +2430,65 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  // The package directories whose typecheck compiles the checklist item's TypeScript ([] when it
+  // has none). `undefined` when an entry cannot be pinned to packages: the whole workspace, or a
+  // root-owned directory or glob holding packages that a root command need not compile.
+  const resolveChecklistTypecheckDirs = Effect.fn(
+    "ReviewVerificationService.resolveChecklistTypecheckDirs",
+  )(function* (scopeRoot: string, checklistScope: ReadonlyArray<string>) {
+    const required = new Set<string>();
+    let workspacePackageDirs: ReadonlyArray<string> | undefined;
+    for (const entry of checklistScope) {
+      const relative = toWorkspaceRelativePosixPath(scopeRoot, entry.replace(/[\\/]+$/, ""));
+      if (relative === undefined) return undefined;
+      const segments = relative.split("/");
+      const globAt = segments.findIndex((segment) => CHECKLIST_GLOB_SEGMENT.test(segment));
+      const literal = (globAt === -1 ? segments : segments.slice(0, globAt)).join("/");
+      if (literal === "") return undefined;
+      const isTree =
+        globAt !== -1 ||
+        (yield* fileSystem.stat(path.join(scopeRoot, ...segments)).pipe(
+          Effect.map((info) => info.type === "Directory"),
+          Effect.orElseSucceed(() => false),
+        ));
+      const dirs = resolveDirectTypecheckDirs(scopeRoot, [
+        isTree ? `${literal}/${CHECKLIST_TREE_PROBE_FILE}` : literal,
+      ]);
+      if (isTree && dirs.includes(".")) {
+        // A root manifest change affects every package, so this lists them all.
+        workspacePackageDirs ??= resolveAffectedVerificationPlan(scopeRoot, [
+          "package.json",
+        ]).typecheckDirs;
+        if (workspacePackageDirs.some((dir) => dir.startsWith(`${literal}/`))) return undefined;
+      }
+      for (const dir of dirs) required.add(dir);
+    }
+    return [...required];
+  });
+
+  // A typecheck covers the item only when it ran in each package that owns the item's TypeScript.
+  // A root command does not stand in for a package beneath it.
+  const typecheckCoversChecklist = Effect.fn("ReviewVerificationService.typecheckCoversChecklist")(
+    function* (
+      scopeRoot: string,
+      checklistScope: ReadonlyArray<string>,
+      executedStepCwds: ReadonlyArray<string>,
+      platform: NodeJS.Platform,
+    ) {
+      const required = yield* resolveChecklistTypecheckDirs(scopeRoot, checklistScope);
+      if (required === undefined) return false;
+      const fold = (dir: string) =>
+        platform === "win32" || platform === "darwin" ? dir.toLowerCase() : dir;
+      const executed = new Set(
+        executedStepCwds.flatMap((stepCwd) => {
+          const relative = toWorkspaceRelativePosixPath(scopeRoot, stepCwd);
+          return relative === undefined ? [] : [fold(relative === "" ? "." : relative)];
+        }),
+      );
+      return required.every((dir) => executed.has(fold(dir)));
+    },
+  );
+
   const resolveCargoDirectories = Effect.fn("ReviewVerificationService.resolveCargoDirectories")(
     function* (workspaceRoot: string, targetFiles: ReadonlyArray<string>) {
       const rustFiles = targetFiles.filter((file) => CARGO_RELEVANT_FILE.test(file));
@@ -3299,6 +3375,8 @@ export const make = Effect.gen(function* () {
       readonly logTail: string | undefined;
       readonly fallbackFile: string;
       readonly outputTruncated?: boolean | undefined;
+      // A nonzero step printed no parsed error of its own, so other output cannot explain it.
+      readonly unexplainedStepFailure?: boolean | undefined;
     }): ReviewVerifyCheckResult => {
       const items = params.parsed.diagnostics.map(toReviewDiagnosticItem);
       let errorCount = params.parsed.errorCount;
@@ -3309,6 +3387,7 @@ export const make = Effect.gen(function* () {
       const failedSolelyOutOfScope =
         params.exitCode !== 0 &&
         params.outputTruncated !== true &&
+        params.unexplainedStepFailure !== true &&
         params.useScopedDiagnostics &&
         errorCount === 0 &&
         outOfScopeErrorCount > 0;
@@ -3388,6 +3467,7 @@ export const make = Effect.gen(function* () {
       currentSource = "typecheck";
       currentStepStartMs = yield* Clock.currentTimeMillis;
       let typecheckOutputTruncated = false;
+      let typecheckUnexplainedStep = false;
       let firstAttributableTypecheck: ReviewDiagnosticItem | undefined;
       const typecheckCommands =
         targetFiles.length === 0
@@ -3439,9 +3519,16 @@ export const make = Effect.gen(function* () {
           const combinedStepText = [stepResult.stdoutText, stepResult.stderrText]
             .filter((part) => part.length > 0)
             .join("\n");
-          rewrittenChunks.push(
-            rewriteTypeScriptSubdirPaths(path, effectiveRoot, cmd.stepCwd, combinedStepText),
+          const rewrittenStepText = rewriteTypeScriptSubdirPaths(
+            path,
+            effectiveRoot,
+            cmd.stepCwd,
+            combinedStepText,
           );
+          if (isUnexplainedTypecheckStep(stepResult.exitCode, rewrittenStepText, effectiveRoot)) {
+            typecheckUnexplainedStep = true;
+          }
+          rewrittenChunks.push(rewrittenStepText);
         }
         const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - currentStepStartMs);
         if (executedCount === 0) {
@@ -3496,6 +3583,7 @@ export const make = Effect.gen(function* () {
               logTail: extractLogTail(stdoutLogs.join("\n"), stderrLogs.join("\n")),
               fallbackFile,
               outputTruncated: typecheckOutputTruncated,
+              unexplainedStepFailure: typecheckUnexplainedStep,
             }),
           );
         }
@@ -4487,35 +4575,18 @@ export const make = Effect.gen(function* () {
 
     if (input.mode === "typecheck") {
       const resolved = yield* resolveScopedTypecheckCommands(candidateCwd, files);
-      if (resolved.commands.length === 0) {
-        if (resolved.manifestAbsent) {
-          return yield* finishSkippedVpVerify("", true);
-        }
-        const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - startMs);
-        return yield* finalizeScopedVerify({
-          passed: true,
-          exitCode: 0,
-          durationMs,
-          command: "",
-          counts: {
-            total: 0,
-            passed: 0,
-            failed: 0,
-            skipped: 0,
-            errors: 0,
-            warnings: 0,
-            ...(files !== undefined ? { targetFileErrors: 0, unrelatedErrors: 0 } : {}),
-          },
-          allFailures: [],
-        });
+      if (resolved.manifestAbsent) {
+        return yield* finishSkippedVpVerify("", true);
       }
+      // Inert explicit files select no command; that run still has to cover the checklist item.
       const commands = resolved.commands;
       const rewrittenChunks: Array<string> = [];
       const stdoutLogs: Array<string> = [];
       const stderrLogs: Array<string> = [];
+      const executedStepCwds: Array<string> = [];
       let worstExitCode = 0;
       let rawOutputTruncated = false;
-      let executedCount = 0;
+      let unexplainedStepFailure = false;
 
       for (const spec of commands) {
         const outcome =
@@ -4536,7 +4607,7 @@ export const make = Effect.gen(function* () {
                 env: sanitizedEnv,
               }).pipe(Effect.map((step) => ({ kind: "executed" as const, step })));
         if (outcome.kind === "skipped") continue;
-        executedCount += 1;
+        executedStepCwds.push(spec.stepCwd);
         const step = outcome.step;
         if (step.exitCode !== 0 && worstExitCode === 0) {
           worstExitCode = step.exitCode;
@@ -4549,12 +4620,14 @@ export const make = Effect.gen(function* () {
         const combined = [step.stdoutText, step.stderrText]
           .filter((part) => part.length > 0)
           .join("\n");
-        rewrittenChunks.push(
-          rewriteTypeScriptSubdirPaths(path, candidateCwd, spec.stepCwd, combined),
-        );
+        const rewritten = rewriteTypeScriptSubdirPaths(path, candidateCwd, spec.stepCwd, combined);
+        if (isUnexplainedTypecheckStep(step.exitCode, rewritten, candidateCwd)) {
+          unexplainedStepFailure = true;
+        }
+        rewrittenChunks.push(rewritten);
       }
 
-      if (executedCount === 0) {
+      if (commands.length > 0 && executedStepCwds.length === 0) {
         return yield* finishSkippedVpVerify(
           formatScopedVerifyCommand(commands, candidateCwd),
           true,
@@ -4592,22 +4665,24 @@ export const make = Effect.gen(function* () {
           scopeRoot,
           platform,
         );
-      // Explicit files elsewhere compile some other package, which proves nothing about the item.
+      // Explicit files elsewhere compile some other package, which proves nothing about the item,
+      // and every package owning the item's TypeScript must have been checked.
       const coversChecklist =
         checklistScope === undefined ||
-        files === undefined ||
-        files.some(
-          (file) =>
-            inChecklistScope(file) ||
-            checklistScope.some((entry) =>
-              isChangedFileInChecklistScope(
-                path.resolve(scopeRoot, entry),
-                [path.resolve(candidateCwd, file)],
-                scopeRoot,
-                platform,
-              ),
-            ),
-        );
+        ((yield* typecheckCoversChecklist(scopeRoot, checklistScope, executedStepCwds, platform)) &&
+          (files === undefined ||
+            files.some(
+              (file) =>
+                inChecklistScope(file) ||
+                checklistScope.some((entry) =>
+                  isChangedFileInChecklistScope(
+                    path.resolve(scopeRoot, entry),
+                    [path.resolve(candidateCwd, file)],
+                    scopeRoot,
+                    platform,
+                  ),
+                ),
+            )));
       // Only `error` diagnostics attribute a failure; a warning on a crashed run does not.
       const { target: targetErrors, unrelated: unrelatedErrors } = parsed.errorFailures;
       const attributableFailures = passed
@@ -4625,6 +4700,7 @@ export const make = Effect.gen(function* () {
         unattributed &&
         coversChecklist &&
         !rawOutputTruncated &&
+        !unexplainedStepFailure &&
         files !== undefined &&
         files.length > 0 &&
         targetErrors.length === 0 &&
@@ -4640,10 +4716,12 @@ export const make = Effect.gen(function* () {
                 code: "typecheck_unattributed",
                 message: `${
                   !coversChecklist
-                    ? "The requested files are outside the checklist item's files and no parsed typecheck error is in them"
+                    ? "The typecheck commands that ran do not cover every package that owns the checklist item's files, or the requested files are outside them"
                     : rawOutputTruncated
                       ? "Typecheck output exceeded the capture limit before any error in the checklist item's files was parsed"
-                      : "No parsed typecheck error is in the checklist item's files"
+                      : unexplainedStepFailure
+                        ? "A typecheck command exited nonzero without a parsed error in its own output"
+                        : "No parsed typecheck error is in the checklist item's files"
                 }, so this run is neither a checklist strike nor passing verification evidence.`,
               },
             ]
