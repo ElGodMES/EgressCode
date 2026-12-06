@@ -236,6 +236,7 @@ const notGit = (
 const makeInvocationScope = (
   callerId: ThreadId | undefined,
   subagent = false,
+  providerInstanceId = ProviderInstanceId.make("codex"),
 ): McpInvocationContext.McpInvocationScope => ({
   environmentId,
   requestNamespace: callerId ? `provider:${callerId}` : "anonymous",
@@ -245,7 +246,7 @@ const makeInvocationScope = (
       : {
           threadId: callerId,
           providerSessionId: `provider:${callerId}`,
-          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerInstanceId,
           subagent,
         },
   client: undefined,
@@ -256,6 +257,7 @@ const makeInvocationScope = (
 const makeLayer = (input: {
   readonly callerId?: ThreadId;
   readonly subagent?: boolean;
+  readonly providerInstanceId?: ProviderInstanceId;
   readonly workspaceRoot: string;
   readonly shells?: Readonly<Record<string, OrchestrationV2ThreadShell>>;
   readonly serverSettings?: ServerSettingsModel;
@@ -336,7 +338,7 @@ const makeLayer = (input: {
     Layer.succeed(VcsProcess.VcsProcess, VcsProcess.VcsProcess.of({ run: notGit })),
     Layer.succeed(
       McpInvocationContext.McpInvocationContext,
-      makeInvocationScope(input.callerId, input.subagent ?? false),
+      makeInvocationScope(input.callerId, input.subagent ?? false, input.providerInstanceId),
     ),
     Layer.mock(ThreadManagement.ThreadManagementService)({
       getThreadShell: ((id: ThreadId) => {
@@ -610,7 +612,8 @@ it.live(
             ),
           ),
         );
-        const listRegistrations = () => Effect.succeed([makeRegistration(projectId, registeredRoot)]);
+        const listRegistrations = () =>
+          Effect.succeed([makeRegistration(projectId, registeredRoot)]);
         const projectStoreLayer = Layer.mock(ProjectStore.ProjectStoreV2)({
           list: listRegistrations,
           get: (id) =>
@@ -1912,6 +1915,98 @@ it.effect("ec_lesson_search matches case-insensitively and caps at 40 hits", () 
       }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: realRoot })));
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_lesson_read and ec_lesson_search fit Unicode SIM lessons inside each caller's inline cap",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-caps-" });
+        const realRoot = yield* fs.realPath(workspaceRoot);
+        const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-caps-state-" });
+        const configLayer = ServerConfig.layerTest(realRoot, stateDir).pipe(
+          Layer.provide(NodeServices.layer),
+        );
+        const layerFor = (providerInstanceId: string) =>
+          makeLayer({
+            configLayer,
+            callerId: parentThreadId,
+            providerInstanceId: ProviderInstanceId.make(providerInstanceId),
+            workspaceRoot: realRoot,
+          });
+        const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value), "utf8");
+        const rootCauseFor = (i: number) => `Root cause ${i} ${"原因の説明".repeat(30)}`;
+
+        yield* pinClock;
+        yield* Effect.gen(function* () {
+          for (let i = 0; i < 45; i += 1) {
+            yield* call("ec_lesson_add", {
+              text: `InlineCap lesson ${i} keeps 日本語テキスト🚀 with "quotes" and \\backslash\\ ${"ü".repeat(40)}`,
+              rootCause: rootCauseFor(i),
+              rationale: `Rationale ${i} ${"理由🧪".repeat(30)}`,
+              predicted: `Predicted ${i} ${"予測".repeat(40)}`,
+              observed: `Observed ${i} ${"観察".repeat(40)}`,
+              model: "claude-sonnet-4-5",
+              domain: "mcp-inline-caps",
+              problemGroup: "lesson-response-budget",
+              paths: [`apps/server/src/mcp/toolkits/lesson/inline${i}.ts`],
+            });
+            yield* TestClock.adjust(Duration.seconds(1));
+          }
+        }).pipe(Effect.provide(layerFor("codex")));
+
+        for (const [providerInstanceId, capBytes] of [
+          ["codex", 16_384],
+          ["antigravity", 10_240],
+          ["acpRegistry", 7_680],
+        ] as const) {
+          yield* Effect.gen(function* () {
+            const search = yield* call("ec_lesson_search", { query: "inlinecap" });
+            const hits = search!.lessons as Array<LessonEntry & { rootCause?: string }>;
+            expect(jsonBytes(search)).toBeLessThanOrEqual(capBytes);
+            expect(search!.root).toBe(realRoot);
+            expect(hits.length).toBeGreaterThan(0);
+            expect(hits.length).toBeLessThan(40);
+            for (const hit of hits) {
+              const index = Number(/InlineCap lesson (\d+)/.exec(hit.text)?.[1]);
+              expect(hit.rootCause).toBe(rootCauseFor(index));
+              expect(typeof hit.updatedAt).toBe("string");
+              expect(hit.occurrences).toBe(1);
+            }
+
+            const defaulted = yield* call("ec_lesson_read", { force: true });
+            const defaultedLessons = defaulted!.lessons as Array<LessonEntry>;
+            expect(defaulted!.truncated).toBe(true);
+            expect(defaultedLessons.length).toBeGreaterThan(0);
+            if (providerInstanceId === "codex") {
+              expect(jsonBytes(defaultedLessons)).toBeGreaterThan(16_384);
+              expect(jsonBytes(defaultedLessons)).toBeLessThanOrEqual(32_768);
+            } else {
+              expect(jsonBytes(defaulted)).toBeLessThanOrEqual(capBytes);
+              const oversized = yield* call("ec_lesson_read", { force: true, maxBytes: 65_536 });
+              expect(jsonBytes(oversized)).toBeLessThanOrEqual(capBytes);
+              expect(oversized).toEqual(defaulted);
+            }
+
+            const tighter = yield* call("ec_lesson_read", { force: true, maxBytes: 4_096 });
+            expect(tighter!.truncated).toBe(true);
+            expect(jsonBytes(tighter!.lessons)).toBeLessThanOrEqual(4_096);
+            expect((tighter!.lessons as Array<LessonEntry>).length).toBeGreaterThan(0);
+            expect((tighter!.lessons as Array<LessonEntry>).length).toBeLessThan(
+              defaultedLessons.length,
+            );
+          }).pipe(Effect.provide(layerFor(providerInstanceId)));
+        }
+
+        yield* Effect.gen(function* () {
+          const explicit = yield* call("ec_lesson_read", { force: true, maxBytes: 20_000 });
+          expect(jsonBytes(explicit!.lessons)).toBeGreaterThan(16_384);
+          expect(jsonBytes(explicit!.lessons)).toBeLessThanOrEqual(20_000);
+        }).pipe(Effect.provide(layerFor("codex")));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("ec_lesson tools reject unknown roots and list allowed paths", () =>

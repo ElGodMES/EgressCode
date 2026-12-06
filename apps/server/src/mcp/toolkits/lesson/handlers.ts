@@ -27,6 +27,8 @@ import * as Schema from "effect/Schema";
 import type { Tool } from "effect/ai";
 
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
 import * as SimMemoryService from "../../../simMemory/SimMemoryService.ts";
 import {
   findTeamDelegatedTaskContextByChildThread,
@@ -36,6 +38,7 @@ import {
   teamScratchpadScope,
   type TeamScratchpadScope,
 } from "../../../teamScratchpadStore.ts";
+import { acpCallerInlineCapBytes, callerInlineCapBytes } from "../../acpCallers.ts";
 import { resolveCallerDelegatedRole } from "../../delegatedRoleLineage.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -826,6 +829,26 @@ const linkLessonToChecklistItem = Effect.fn("LessonHandlers.linkLessonToChecklis
 
 const requireActiveCaller = loadCaller().pipe(Effect.tap(assertLiveCaller), Effect.asVoid);
 
+const resolveCallerCapLookup = Effect.fn("LessonHandlers.resolveCallerCapLookup")(function* () {
+  const invocation = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+  const providerInstanceId = Option.isSome(invocation)
+    ? invocation.value.thread?.providerInstanceId
+    : undefined;
+  if (providerInstanceId === undefined) return { providerInstanceId };
+  const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+  const providers = Option.isSome(registry) ? yield* registry.value.getProviders : undefined;
+  const settingsService = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  const settings = Option.isSome(settingsService)
+    ? yield* settingsService.value.getSettings.pipe(Effect.orElseSucceed(() => undefined))
+    : undefined;
+  return { providerInstanceId, providers, providerInstances: settings?.providerInstances };
+});
+
+const jsonByteLength = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), "utf8");
+
+// selectLessonsPage budgets only the lessons array, so ACP caps reserve the envelope bytes.
+const READ_ENVELOPE_BYTES = jsonByteLength({ lessons: [], truncated: false }) - 2;
+
 const handlers = {
   ec_lesson_read: McpToolAccess.readsAsCaller(
     (input: Tool.Parameters<typeof LessonToolkit.tools.ec_lesson_read>) =>
@@ -845,6 +868,11 @@ const handlers = {
             message: `Lesson read maxBytes must be between ${MIN_READ_MAX_BYTES} and ${MAX_READ_MAX_BYTES}.`,
           });
         }
+        const acpCapBytes = acpCallerInlineCapBytes(yield* resolveCallerCapLookup());
+        const pageMaxBytes =
+          acpCapBytes === undefined
+            ? maxBytes
+            : Math.max(MIN_READ_MAX_BYTES, Math.min(maxBytes, acpCapBytes - READ_ENVELOPE_BYTES));
         const paths = yield* normalizeInputPaths(input.paths);
         const role: LessonRole | undefined =
           input.includeAll || input.all ? undefined : (input.role ?? (yield* callerLessonRole()));
@@ -865,7 +893,7 @@ const handlers = {
           problemGroup: input.problemGroup,
           model: input.model,
           limit,
-          maxBytes,
+          maxBytes: pageMaxBytes,
         };
         // Check and record without yielding so concurrent calls cannot both miss.
         const dedup = runState.checkLessonRead({
@@ -882,7 +910,7 @@ const handlers = {
               lessonMatchesRole(lesson, role) && matchesSimMemoryReadFilters(lesson, input),
           ),
           limit,
-          maxBytes,
+          pageMaxBytes,
           paths,
         );
         runState.recordLessonRead({
@@ -906,8 +934,10 @@ const handlers = {
         }
         const paths = yield* normalizeInputPaths(input.paths);
         const { lessons } = yield* readLessonsAtRoot(location);
+        const capBytes = callerInlineCapBytes(yield* resolveCallerCapLookup());
         const needle = query.toLowerCase();
-        const hits: Array<LessonEntry> = [];
+        const hits: Array<ReturnType<typeof lessonSchemaEntry>> = [];
+        let usedBytes = jsonByteLength({ root: location.root, lessons: [] });
         for (const lesson of lessons) {
           if (!lessonMatchesRole(lesson, input.role)) continue;
           if (paths.length > 0 && !lessonMatchesPaths(lesson, paths)) continue;
@@ -921,13 +951,14 @@ const handlers = {
             )
           )
             continue;
-          hits.push(lesson);
+          const entry = lessonSchemaEntry(lesson);
+          const nextBytes = usedBytes + (hits.length > 0 ? 1 : 0) + jsonByteLength(entry);
+          if (nextBytes > capBytes) continue;
+          hits.push(entry);
+          usedBytes = nextBytes;
           if (hits.length >= MAX_SEARCH_HITS) break;
         }
-        return {
-          root: location.root,
-          lessons: hits.map(lessonSchemaEntry),
-        };
+        return { root: location.root, lessons: hits };
       }),
   ),
   ec_lesson_add: McpToolAccess.actsAsCaller(
