@@ -1149,6 +1149,417 @@ describe("ReviewVerificationService", () => {
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("paginating one checklist-linked verify run records a single attempt", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-page-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-page-base-" });
+      const teamThreadId = ThreadId.make("thread:team-page");
+      const coderThreadId = ThreadId.make("thread:coder-page");
+      const baseSha = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+      const scope = yield* Effect.gen(function* () {
+        const teamScope = yield* teamScratchpadScope(teamThreadId);
+        yield* mutateTeamChecklist(teamScope, {
+          action: "set",
+          items: [
+            {
+              id: "item-page",
+              text: "Fix failing tests",
+              status: "in_progress",
+              owner: "Coder",
+              files: ["apps/server/src"],
+              baseSha,
+            },
+          ],
+        });
+        yield* recordTeamDelegatedTaskContext(teamScope, {
+          taskId: NodeId.make("task-page"),
+          childThreadId: coderThreadId,
+          checklistItemId: "item-page",
+          ownerRole: "implementation",
+          baseSha,
+        });
+        return teamScope;
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(ServerConfig.layerTest(workspaceRoot, baseDir), NodeServices.layer),
+        ),
+      );
+
+      const failuresOutput = [
+        "⎯⎯⎯⎯⎯⎯ Failed Tests 12 ⎯⎯⎯⎯⎯⎯",
+        ...Array.from({ length: 12 }, (_, index) =>
+          [
+            ` FAIL  apps/server/src/big.test.ts > suite > failing test ${index + 1}`,
+            `AssertionError: expected payload ${index + 1} to match`,
+            "- Expected",
+            "+ Received",
+            `- ${"E".repeat(1_200)}`,
+            `+ ${"R".repeat(1_200)}`,
+            ` ❯ apps/server/src/big.test.ts:${index + 10}:5`,
+            `⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[${index + 1}/12]⎯`,
+          ].join("\n"),
+        ),
+        "      Tests  12 failed (12)",
+      ].join("\n");
+      const gitCalls: Array<ReadonlyArray<string>> = [];
+      let spawnCount = 0;
+      const layer = makeTestLayer({
+        workspaceRoot,
+        baseDir,
+        spawner: ChildProcessSpawner.make(() =>
+          Effect.sync(() => {
+            spawnCount += 1;
+            return makeStaticHandle({ exitCode: 1, stdout: failuresOutput });
+          }),
+        ),
+        changedFiles: ["apps/server/src/big.test.ts"],
+        gitExecute: (gitInput) =>
+          Effect.sync(() => {
+            gitCalls.push(gitInput.args);
+            return {
+              exitCode: ChildProcessSpawner.ExitCode(0),
+              stdout: "",
+              stderr: "",
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            };
+          }),
+      });
+      const configLayer = Layer.mergeAll(
+        ServerConfig.layerTest(workspaceRoot, baseDir),
+        NodeServices.layer,
+      );
+      const verifyInput = (cursor: string | undefined) => ({
+        mode: ScopedVerifyMode.make("test"),
+        cwd: TrimmedNonEmptyString.make(workspaceRoot),
+        files: [TrimmedNonEmptyString.make("apps/server/src/big.test.ts")],
+        ...(cursor !== undefined ? { cursor: TrimmedNonEmptyString.make(cursor) } : {}),
+        maxBytes: ACP_INLINE_CAP_BYTES,
+      });
+      const verifyOptions = {
+        teamScope: scope,
+        checklistItemId: "item-page",
+        callerThreadId: coderThreadId,
+        isolation: "shared" as const,
+      };
+      const paginateRun = Effect.gen(function* () {
+        const service = yield* ReviewVerificationService.ReviewVerificationService;
+        const seen: Array<Effect.Success<ReturnType<typeof service.verify>>> = [];
+        let cursor: string | undefined;
+        while (seen.length < 10) {
+          const page = yield* service.verify(verifyInput(cursor), verifyOptions);
+          seen.push(page);
+          cursor = /cursor="(\d+)"/.exec(page.continuationHint ?? "")?.[1];
+          if (cursor === undefined) break;
+        }
+        return seen;
+      });
+      const readItem = readTeamChecklist(scope).pipe(
+        Effect.map((checklist) => checklist.items.find((entry) => entry.id === "item-page")),
+        Effect.provide(configLayer),
+      );
+
+      const pages = yield* paginateRun.pipe(Effect.provide(layer));
+
+      assert.isAtLeast(pages.length, 3);
+      assert.strictEqual(spawnCount, 1);
+      assert.isTrue(pages.every((page) => !page.passed));
+      assert.strictEqual(pages.flatMap((page) => page.failures).length, 12);
+      assert.isFalse(
+        pages.some((page) => page.failures.some((f) => f.code === "circuit_breaker_tripped")),
+      );
+      const item = yield* readItem;
+      assert.strictEqual(item?.verificationRetryCount, 1);
+      assert.strictEqual(item?.consecutiveSameRootErrorCount, 1);
+      assert.strictEqual(item?.circuitBreakerTripped ?? false, false);
+      assert.isFalse(
+        gitCalls.some(
+          (args) => args[0] === "reset" || args[0] === "clean" || args[0] === "checkout",
+        ),
+      );
+
+      // A cursor that no recorded run issued is rejected without running or counting anything.
+      const unissued = yield* Effect.gen(function* () {
+        const service = yield* ReviewVerificationService.ReviewVerificationService;
+        return yield* service.verify(verifyInput("4"), verifyOptions).pipe(Effect.flip);
+      }).pipe(Effect.provide(layer));
+      assert.include(unissued.detail, "without cursor");
+      assert.strictEqual(spawnCount, 1);
+      assert.strictEqual((yield* readItem)?.verificationRetryCount, 1);
+
+      // The breaker entry prepended on the tripping run pages through without dropping failures.
+      const tripPages = yield* Effect.gen(function* () {
+        yield* paginateRun;
+        return yield* paginateRun;
+      }).pipe(Effect.provide(layer));
+      assert.strictEqual(spawnCount, 3);
+      const tripFailures = tripPages.flatMap((page) => page.failures);
+      assert.strictEqual(tripFailures[0]?.code, "circuit_breaker_tripped");
+      assert.strictEqual(
+        tripFailures.filter((f) => f.code === "circuit_breaker_tripped").length,
+        1,
+      );
+      const testFailures = tripFailures.filter((f) => f.code !== "circuit_breaker_tripped");
+      assert.strictEqual(testFailures.length, 12);
+      assert.strictEqual(new Set(testFailures.map((f) => f.testName)).size, 12);
+      const tripped = yield* readItem;
+      assert.strictEqual(tripped?.verificationRetryCount, 3);
+      assert.strictEqual(tripped?.circuitBreakerTripped, true);
+      assert.deepStrictEqual(
+        gitCalls.filter((args) => args[0] === "checkout"),
+        [["checkout", baseSha, "--", ":(literal)apps/server/src"]],
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("shared-checkout breaker rollback restores literal scope entries and skips globs", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-glob-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-glob-base-" });
+      const teamThreadId = ThreadId.make("thread:team-glob");
+      const coderThreadId = ThreadId.make("thread:coder-glob");
+      const baseSha = "c1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+      const configLayer = Layer.mergeAll(
+        ServerConfig.layerTest(workspaceRoot, baseDir),
+        NodeServices.layer,
+      );
+      const scope = yield* Effect.gen(function* () {
+        const teamScope = yield* teamScratchpadScope(teamThreadId);
+        yield* mutateTeamChecklist(teamScope, {
+          action: "set",
+          items: [
+            {
+              id: "item-glob",
+              text: "Fix keep.ts",
+              status: "in_progress",
+              owner: "Coder",
+              files: ["src/*.ts", "src/keep.ts"],
+              baseSha,
+            },
+          ],
+        });
+        yield* recordTeamDelegatedTaskContext(teamScope, {
+          taskId: NodeId.make("task-glob"),
+          childThreadId: coderThreadId,
+          checklistItemId: "item-glob",
+          ownerRole: "implementation",
+          baseSha,
+        });
+        return teamScope;
+      }).pipe(Effect.provide(configLayer));
+      const output = [
+        " FAIL  src/keep.test.ts > suite > keeps",
+        "AssertionError: expected 1 to be 2",
+        " ❯ src/keep.test.ts:3:5",
+        "      Tests  1 failed (1)",
+      ].join("\n");
+      const gitCalls: Array<ReadonlyArray<string>> = [];
+      const layer = makeTestLayer({
+        workspaceRoot,
+        baseDir,
+        spawner: ChildProcessSpawner.make(() =>
+          Effect.succeed(makeStaticHandle({ exitCode: 1, stdout: output })),
+        ),
+        changedFiles: ["src/keep.ts"],
+        gitExecute: (gitInput) =>
+          Effect.sync(() => {
+            gitCalls.push(gitInput.args);
+            return {
+              exitCode: ChildProcessSpawner.ExitCode(0),
+              stdout: "",
+              stderr: "",
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            };
+          }),
+      });
+
+      const results = yield* Effect.gen(function* () {
+        const service = yield* ReviewVerificationService.ReviewVerificationService;
+        const runs = [];
+        for (const _attempt of [1, 2, 3]) {
+          runs.push(
+            yield* service.verify(
+              {
+                mode: ScopedVerifyMode.make("test"),
+                cwd: TrimmedNonEmptyString.make(workspaceRoot),
+                files: [TrimmedNonEmptyString.make("src/keep.test.ts")],
+              },
+              {
+                teamScope: scope,
+                checklistItemId: "item-glob",
+                callerThreadId: coderThreadId,
+                isolation: "shared",
+              },
+            ),
+          );
+        }
+        return runs;
+      }).pipe(Effect.provide(layer));
+
+      const breaker = results[2]?.failures.find((f) => f.code === "circuit_breaker_tripped");
+      assert.isDefined(breaker);
+      assert.include(breaker!.message, "src/*.ts");
+      assert.deepStrictEqual(
+        gitCalls.filter((args) => args[0] === "checkout" || args[0] === "reset"),
+        [["checkout", baseSha, "--", ":(literal)src/keep.ts"]],
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("truncated typecheck output with only unrelated errors does not record a pass", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-tc-trunc-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-tc-trunc-base-" });
+      yield* fs.makeDirectory(path.join(workspaceRoot, "apps", "app", "src"), {
+        recursive: true,
+      });
+      yield* fs.writeFileString(
+        path.join(workspaceRoot, "pnpm-workspace.yaml"),
+        "packages:\n  - apps/*\n",
+      );
+      yield* fs.writeFileString(
+        path.join(workspaceRoot, "apps", "app", "package.json"),
+        encodeJson({ name: "@acme/app", scripts: { typecheck: "tsc --noEmit" } }),
+      );
+      yield* fs.writeFileString(
+        path.join(workspaceRoot, "apps", "app", "src", "target.ts"),
+        "export const x = 1;\n",
+      );
+      const teamThreadId = ThreadId.make("thread:team-tc-trunc");
+      const coderThreadId = ThreadId.make("thread:coder-tc-trunc");
+      const baseSha = "d1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+      const configLayer = Layer.mergeAll(
+        ServerConfig.layerTest(workspaceRoot, baseDir),
+        NodeServices.layer,
+      );
+      const scope = yield* Effect.gen(function* () {
+        const teamScope = yield* teamScratchpadScope(teamThreadId);
+        yield* mutateTeamChecklist(teamScope, {
+          action: "set",
+          items: [
+            {
+              id: "item-tc-trunc",
+              text: "Edit target.ts",
+              status: "in_progress",
+              owner: "Coder",
+              files: ["apps/app/src/target.ts"],
+              baseSha,
+            },
+          ],
+        });
+        yield* recordTeamDelegatedTaskContext(teamScope, {
+          taskId: NodeId.make("task-tc-trunc"),
+          childThreadId: coderThreadId,
+          checklistItemId: "item-tc-trunc",
+          ownerRole: "implementation",
+          baseSha,
+        });
+        return teamScope;
+      }).pipe(Effect.provide(configLayer));
+      const layer = makeTestLayer({
+        workspaceRoot,
+        baseDir,
+        spawner: ChildProcessSpawner.make(() =>
+          Effect.succeed(
+            makeStaticHandle({
+              exitCode: 2,
+              stdout: "src/unrelated.ts(1,14): error TS2322: Pre-existing error.\n",
+              stderr: `${".".repeat(1023)}\n`.repeat(4097),
+            }),
+          ),
+        ),
+        changedFiles: ["apps/app/src/target.ts"],
+      });
+
+      const result = yield* Effect.gen(function* () {
+        const service = yield* ReviewVerificationService.ReviewVerificationService;
+        return yield* service.verify(
+          {
+            mode: ScopedVerifyMode.make("typecheck"),
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            files: [TrimmedNonEmptyString.make("apps/app/src/target.ts")],
+            maxBytes: ACP_INLINE_CAP_BYTES,
+          },
+          {
+            teamScope: scope,
+            checklistItemId: "item-tc-trunc",
+            callerThreadId: coderThreadId,
+            isolation: "shared",
+          },
+        );
+      }).pipe(Effect.provide(layer), Effect.provideService(HostProcess.Platform, "linux"));
+
+      assert.strictEqual(result.passed, false);
+      assert.strictEqual(result.truncated, true);
+      assert.strictEqual(result.counts.targetFileErrors, 0);
+      const item = (yield* readTeamChecklist(scope).pipe(Effect.provide(configLayer))).items.find(
+        (entry) => entry.id === "item-tc-trunc",
+      );
+      assert.strictEqual(item?.verificationRetryCount, 1);
+      assert.isFalse((item?.verificationEvidence ?? []).some((evidence) => evidence.passed));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each(["test", "typecheck", "lint", "check_changed"] as const)(
+    "verify %s reports raw output capture truncation",
+    (mode) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-trunc-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-trunc-base-" });
+        yield* fs.makeDirectory(path.join(workspaceRoot, "apps", "app", "src"), {
+          recursive: true,
+        });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "pnpm-workspace.yaml"),
+          "packages:\n  - apps/*\n",
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "apps", "app", "package.json"),
+          encodeJson({ name: "@acme/app", scripts: { typecheck: "tsc --noEmit" } }),
+        );
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "apps", "app", "src", "target.ts"),
+          "export const x = 1;\n",
+        );
+        // One chunk past the 4 MiB per-stream capture limit.
+        const oversizedStderr = `${".".repeat(1023)}\n`.repeat(4097);
+        const layer = makeTestLayer({
+          workspaceRoot,
+          baseDir,
+          spawner: ChildProcessSpawner.make(() =>
+            Effect.succeed(makeStaticHandle({ exitCode: 1, stderr: oversizedStderr })),
+          ),
+        });
+
+        const result = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          return yield* service.verify({
+            mode: ScopedVerifyMode.make(mode),
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            ...(mode === "check_changed"
+              ? {}
+              : { files: [TrimmedNonEmptyString.make("apps/app/src/target.ts")] }),
+            maxBytes: ACP_INLINE_CAP_BYTES,
+          });
+        }).pipe(Effect.provide(layer), Effect.provideService(HostProcess.Platform, "linux"));
+
+        assert.strictEqual(result.passed, false);
+        assert.strictEqual(result.truncated, true);
+        assert.include(
+          result.continuationHint ?? "",
+          "Raw command output exceeded capture limit; counts may be incomplete.",
+        );
+        assert.isAtMost(Buffer.byteLength(JSON.stringify(result), "utf8"), ACP_INLINE_CAP_BYTES);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it("fits escaped commands and oversized failure identities inside the serialized page budget", () => {
     const escaped = '🚀漢"\\\n\t\u0000'.repeat(500);
     const failure = { testName: escaped, file: "src/check.test.ts", message: "Check failed" };
@@ -1984,6 +2395,73 @@ describe("ReviewVerificationService", () => {
         );
       }),
   );
+
+  it("checklist scope globs match workspace-relative paths and reject escapes", () => {
+    const allowed = ["**/*cratchpad*", "apps/server/src/**/*.test.ts", "src/*.ts", "lib/?.ts"];
+    const inScope = [
+      "apps/server/src/teamScratchpadStore.test.ts",
+      "apps/server/src/review/deep/nested.test.ts",
+      "apps/server/src/top.test.ts",
+      "src/index.ts",
+      "lib/a.ts",
+      "/repo/src/index.ts",
+    ];
+    const outOfScope = [
+      "apps/server/src/mcp/toolkits/scratchpad/handlers.ts",
+      "src/nested/index.ts",
+      "apps/server/src/review/ReviewVerificationService.ts",
+      "apps/web/src/a.test.ts",
+      "lib/ab.ts",
+      "../src/index.ts",
+      "/etc/scratchpad",
+      "/other/src/index.ts",
+    ];
+    for (const file of inScope) {
+      assert.isTrue(isChangedFileInChecklistScope(file, allowed, "/repo", "linux"), file);
+    }
+    for (const file of outOfScope) {
+      assert.isFalse(isChangedFileInChecklistScope(file, allowed, "/repo", "linux"), file);
+    }
+    assert.deepStrictEqual(
+      findOutOfScopeChangedFiles([...inScope, ...outOfScope], allowed, "/repo", "linux"),
+      [
+        "../src/index.ts",
+        "/etc/scratchpad",
+        "/other/src/index.ts",
+        "apps/server/src/mcp/toolkits/scratchpad/handlers.ts",
+        "apps/server/src/review/ReviewVerificationService.ts",
+        "apps/web/src/a.test.ts",
+        "lib/ab.ts",
+        "src/nested/index.ts",
+      ],
+    );
+    assert.isFalse(isChangedFileInChecklistScope("../x.ts", ["../*.ts"], "/repo", "linux"));
+    assert.isFalse(isChangedFileInChecklistScope("x.ts", ["/elsewhere/*.ts"], "/repo", "linux"));
+    assert.isTrue(isChangedFileInChecklistScope("SRC/Index.ts", ["src/*.ts"], "C:/repo", "win32"));
+    assert.isTrue(
+      isChangedFileInChecklistScope(
+        "apps/server/src/mcp/toolkits/scratchpad/handlers.ts",
+        ["**/*cratchpad*/**"],
+        "/repo",
+        "linux",
+      ),
+    );
+    for (const [file, pattern] of [
+      ["src/nested/index.ts", "src/*"],
+      ["apps/a.ts", "*"],
+      ["a/b/c/secret.ts", "?"],
+      ["src/foo.ts/evil.js", "src/*.ts"],
+      ["lib/a.ts/evil.js", "lib/?.ts"],
+      ["apps/server/src/foo.test.ts/evil.js", "apps/server/src/**/*.test.ts"],
+      ["apps/server/src/review-extra/unrelated.ts", "apps/server/src/review*"],
+      ["C:secret.ts", "*.ts"],
+      ["C:secret.ts", "**"],
+      ["a".repeat(40), `${"*".repeat(30)}b`],
+      ["a".repeat(40), `${"*a".repeat(30)}b`],
+    ] as const) {
+      assert.isFalse(isChangedFileInChecklistScope(file, [pattern], "/repo", "linux"), pattern);
+    }
+  });
 
   it.effect(
     "verifyDiff and checklist-linked verify fail on forbidden diff markers and out-of-scope edits",
@@ -3219,7 +3697,7 @@ describe("ReviewVerificationService", () => {
               args[0] === "checkout" &&
               args[1] === baseSha &&
               args[2] === "--" &&
-              args[3] === "apps/app/src/target.ts",
+              args[3] === ":(literal)apps/app/src/target.ts",
           ),
         );
       }).pipe(Effect.provide(NodeServices.layer)),

@@ -748,6 +748,68 @@ it.effect("ec_verify applies ACP_INLINE_CAP_BYTES for ACP callers and maps error
   }),
 );
 
+it.effect.each(
+  verifyDiffCallerLimits.flatMap(([instance, capBytes]) => [
+    [instance, capBytes, Math.floor(ACP_REGISTRY_INLINE_CAP_BYTES * 1.2)] as const,
+    [instance, capBytes, 20_000] as const,
+  ]),
+)(
+  "ec_verify bounds a %s typed failure to %d bytes (detail %d bytes)",
+  ([instance, capBytes, size]) =>
+    Effect.gen(function* () {
+      const providerInstanceId = ProviderInstanceId.make(instance);
+      const detail = "Rejected path: " + "x".repeat(size);
+      const outcome = yield* Effect.gen(function* () {
+        const built = yield* ReviewToolkit;
+        return yield* built
+          .handle("ec_verify", { mode: "lint" })
+          .pipe(
+            Stream.unwrap,
+            Stream.run(Sink.last()),
+            Effect.flatMap(Effect.fromOption),
+            Effect.result,
+          );
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            McpToolAccess.HandlersLayer.layer(ReviewHandlers.layer),
+            threadManagementFor(providerInstanceId),
+            mockProject,
+            mockSettings,
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.mock(ReviewVerificationService.ReviewVerificationService)({
+              verify: () =>
+                Effect.fail(
+                  new ReviewVerificationError({
+                    operation: "ReviewVerificationService.verify.invalidInput",
+                    detail,
+                  }),
+                ),
+            }),
+          ),
+        ),
+        Effect.provideService(
+          McpInvocationContext.McpInvocationContext,
+          scopeFor(coderThreadId, providerInstanceId),
+        ),
+      );
+
+      expect(Result.isFailure(outcome)).toBe(true);
+      if (Result.isFailure(outcome)) {
+        const bytes = Buffer.byteLength(JSON.stringify(outcome.failure), "utf8");
+        expect(bytes).toBeLessThanOrEqual(capBytes);
+        const fits = size + 200 < capBytes;
+        expect(outcome.failure).toMatchObject({
+          code: "invalid_request",
+          message: fits
+            ? detail
+            : "Verification failed. Error details exceed the inline response limit.",
+        });
+      }
+    }),
+);
+
 it.effect("ec_verify enforces full-access mode and workspace cwd containment", () =>
   Effect.gen(function* () {
     const seen: Array<ScopedVerifyInput> = [];

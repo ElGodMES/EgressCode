@@ -12,6 +12,11 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { parse as parseYaml } from "yaml";
 
+import {
+  isChecklistScopeGlob,
+  isSafeWorkspaceRelativePath,
+  matchesChecklistScopeGlob,
+} from "../review/forbiddenDiffPatterns.ts";
 import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 
 export class GitReceiptError extends Schema.TaggedError<
@@ -2656,6 +2661,7 @@ export function findOutOfScopeReceiptFiles(
         : `${normalizedRoot}/`;
   let hasScope = false;
   const allowed: string[] = [];
+  const globs: string[] = [];
   for (const entry of allowedFiles) {
     if (entry.length === 0) continue;
     hasScope = true;
@@ -2678,13 +2684,22 @@ export function findOutOfScopeReceiptFiles(
     } else {
       relative = path.normalize(entry).split(path.sep).join("/");
     }
+    if (isChecklistScopeGlob(relative)) {
+      globs.push(relative);
+      continue;
+    }
     const prefix = relative.replace(/\/+$/, "").replace(/\/\*\*$/, "");
     allowed.push(prefix === "**" ? "." : prefix);
   }
   if (!hasScope) return [];
   return changedFiles.filter(
     (file) =>
-      !allowed.some((prefix) => prefix === "." || file === prefix || file.startsWith(`${prefix}/`)),
+      !isSafeWorkspaceRelativePath(file) ||
+      !(
+        allowed.some(
+          (prefix) => prefix === "." || file === prefix || file.startsWith(`${prefix}/`),
+        ) || globs.some((glob) => matchesChecklistScopeGlob(file, glob))
+      ),
   );
 }
 

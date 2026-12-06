@@ -571,6 +571,117 @@ function splitLineCodeAndComments(
   };
 }
 
+const CHECKLIST_GLOB_CHAR_RE = /[*?]/;
+const DRIVE_PREFIX_RE = /^[A-Za-z]:/;
+
+function workspaceRelativeSegments(relativePath: string): ReadonlyArray<string> | undefined {
+  if (
+    relativePath.length === 0 ||
+    relativePath.includes("\\") ||
+    relativePath.startsWith("/") ||
+    DRIVE_PREFIX_RE.test(relativePath)
+  ) {
+    return undefined;
+  }
+  const segments = relativePath.split("/");
+  return segments.some((segment) => segment === "" || segment === "." || segment === "..")
+    ? undefined
+    : segments;
+}
+
+/**
+ * True for a clean `/`-separated workspace-relative path: no backslash, drive prefix (with or
+ * without a slash), leading `/`, or empty, `.`, or `..` segment.
+ */
+export function isSafeWorkspaceRelativePath(relativePath: string): boolean {
+  return workspaceRelativeSegments(relativePath) !== undefined;
+}
+
+/** True when a checklist `files` entry needs glob matching rather than literal path or subtree matching. */
+export function isChecklistScopeGlob(entry: string): boolean {
+  const trimmed = entry.replace(/\/+$/, "");
+  if (trimmed === "**" || trimmed === "/**") return false;
+  const literalPrefix = trimmed.endsWith("/**") ? trimmed.slice(0, -3) : trimmed;
+  return CHECKLIST_GLOB_CHAR_RE.test(literalPrefix);
+}
+
+function checklistGlobPatternSegments(pattern: string): ReadonlyArray<string> | undefined {
+  if (
+    pattern.length === 0 ||
+    pattern.includes("\\") ||
+    pattern.startsWith("/") ||
+    DRIVE_PREFIX_RE.test(pattern)
+  ) {
+    return undefined;
+  }
+  const segments: Array<string> = [];
+  for (const segment of pattern.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") return undefined;
+    if (segment === "**" && segments.at(-1) === "**") continue;
+    segments.push(segment);
+  }
+  return segments.length === 0 ? undefined : segments;
+}
+
+// Greedy wildcard match with one backtrack point: O(name * segment) with no dynamic RegExp.
+function matchesChecklistGlobSegment(name: ReadonlyArray<string>, segment: ReadonlyArray<string>) {
+  let nameIndex = 0;
+  let segmentIndex = 0;
+  let starIndex = -1;
+  let starNameIndex = 0;
+  while (nameIndex < name.length) {
+    const token = segment[segmentIndex];
+    if (token === "*") {
+      starIndex = segmentIndex;
+      segmentIndex += 1;
+      starNameIndex = nameIndex;
+    } else if (token !== undefined && (token === "?" || token === name[nameIndex])) {
+      segmentIndex += 1;
+      nameIndex += 1;
+    } else if (starIndex === -1) {
+      return false;
+    } else {
+      segmentIndex = starIndex + 1;
+      starNameIndex += 1;
+      nameIndex = starNameIndex;
+    }
+  }
+  while (segment[segmentIndex] === "*") segmentIndex += 1;
+  return segmentIndex === segment.length;
+}
+
+/**
+ * Matches a workspace-relative path against a checklist `files` glob anchored at both ends. `*`
+ * and `?` stay inside one segment and a whole `**` segment spans zero or more segments, so a
+ * subtree under a wildcard needs a trailing `/**`. Unsafe paths and patterns never match.
+ */
+export function matchesChecklistScopeGlob(relativePath: string, pattern: string): boolean {
+  const pathSegments = workspaceRelativeSegments(relativePath);
+  const patternSegments = checklistGlobPatternSegments(pattern);
+  if (pathSegments === undefined || patternSegments === undefined) return false;
+  const pathChars = pathSegments.map((segment) => Array.from(segment));
+  const patternChars = patternSegments.map((segment) =>
+    segment === "**" ? undefined : Array.from(segment),
+  );
+  // next[j] holds whether patternSegments[i + 1..] matches pathSegments[j..].
+  let next = pathChars.map(() => false).concat(true);
+  for (let i = patternChars.length - 1; i >= 0; i -= 1) {
+    const segment = patternChars[i];
+    const current = Array.from({ length: pathChars.length + 1 }, () => false);
+    for (let j = pathChars.length; j >= 0; j -= 1) {
+      current[j] =
+        segment === undefined
+          ? next[j]! || (j < pathChars.length && current[j + 1]!)
+          : j < pathChars.length &&
+            next[j + 1]! &&
+            matchesChecklistGlobSegment(pathChars[j]!, segment);
+    }
+    next = current;
+  }
+  return next[0]!;
+}
+
 function isNormalizedFileInChecklistScope(
   filePath: string,
   allowedNormalized: ReadonlyArray<string>,
@@ -579,13 +690,17 @@ function isNormalizedFileInChecklistScope(
   if (filePath.length === 0) return false;
   const isOutsideAbsolute =
     filePath.startsWith("/") ||
-    WINDOWS_DRIVE_PREFIX_RE.test(filePath) ||
+    DRIVE_PREFIX_RE.test(filePath) ||
     filePath === ".." ||
     filePath.startsWith("../");
   const cmpFile = caseInsensitive ? filePath.toLowerCase() : filePath;
   for (const allowed of allowedNormalized) {
     const cmpAllowed = caseInsensitive ? allowed.toLowerCase() : allowed;
     if (cmpFile === cmpAllowed) return true;
+    if (isChecklistScopeGlob(cmpAllowed)) {
+      if (matchesChecklistScopeGlob(cmpFile, cmpAllowed)) return true;
+      continue;
+    }
     if (cmpAllowed === "." || cmpAllowed === "**" || cmpAllowed === "/**") {
       if (!isOutsideAbsolute) return true;
       continue;

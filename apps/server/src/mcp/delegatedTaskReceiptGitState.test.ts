@@ -103,6 +103,56 @@ it("compares receipt paths with exact spelling in Windows worktrees", () => {
   ]);
 });
 
+it("matches receipt files against checklist globs without admitting escapes", () => {
+  const allowed = ["**/*cratchpad*", "apps/server/src/**/*.test.ts", "src/*.ts", "lib/?.ts"];
+  const inScope = [
+    "apps/server/src/teamScratchpadStore.test.ts",
+    "apps/server/src/review/deep/nested.test.ts",
+    "apps/server/src/top.test.ts",
+    "src/index.ts",
+    "lib/a.ts",
+  ];
+  const outOfScope = [
+    "apps/server/src/mcp/toolkits/scratchpad/handlers.ts",
+    "src/nested/index.ts",
+    "src/foo.ts/evil.js",
+    "apps/server/src/foo.test.ts/evil.js",
+    "apps/server/src/review/ReviewVerificationService.ts",
+    "apps/web/src/a.test.ts",
+    "lib/ab.ts",
+    "Src/index.ts",
+    "../src/index.ts",
+    "/etc/scratchpad",
+  ];
+  assert.deepEqual(
+    findOutOfScopeReceiptFiles([...inScope, ...outOfScope], allowed, "/repo"),
+    outOfScope,
+  );
+  assert.deepEqual(findOutOfScopeReceiptFiles(["src/app.ts"], ["/repo/src/*.ts"], "/repo"), []);
+  assert.deepEqual(findOutOfScopeReceiptFiles(["x.ts"], ["/elsewhere/*.ts"], "/repo"), ["x.ts"]);
+  assert.deepEqual(findOutOfScopeReceiptFiles(["../x.ts"], ["../*.ts"], "/repo"), ["../x.ts"]);
+  assert.deepEqual(findOutOfScopeReceiptFiles(["../x.ts"], ["**"], "/repo"), ["../x.ts"]);
+  assert.deepEqual(
+    findOutOfScopeReceiptFiles(
+      ["apps/server/src/mcp/toolkits/scratchpad/handlers.ts"],
+      ["**/*cratchpad*/**"],
+      "/repo",
+    ),
+    [],
+  );
+  const escapes = ["..\\secret.ts", "C:secret.ts", "C:\\etc\\scratchpad", "a/../../secret.ts"];
+  assert.deepEqual(findOutOfScopeReceiptFiles(escapes, ["**/*"], "C:/repo"), escapes);
+  assert.deepEqual(findOutOfScopeReceiptFiles(escapes, ["**"], "/repo"), escapes);
+  assert.deepEqual(
+    findOutOfScopeReceiptFiles(["C:\\etc\\scratchpad"], ["**/*cratchpad*"], "/repo"),
+    ["C:\\etc\\scratchpad"],
+  );
+  assert.deepEqual(
+    findOutOfScopeReceiptFiles(["src/nested/index.ts", "apps/a.ts"], ["src/*", "*"], "/repo"),
+    ["src/nested/index.ts", "apps/a.ts"],
+  );
+});
+
 it.each(["head", "fingerprint", "contentDigest"] as const)(
   "rejects a malformed %s in captured baselines",
   (field) => {

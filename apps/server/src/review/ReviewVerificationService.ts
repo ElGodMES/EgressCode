@@ -2090,6 +2090,18 @@ export class ReviewVerificationService extends Context.Service<
   }
 >()("ec/review/ReviewVerificationService") {}
 
+const VERIFY_PAGE_SNAPSHOT_TTL_MS = 15 * 60_000;
+const VERIFY_PAGE_SNAPSHOT_LIMIT = 32;
+
+interface VerifyPageSnapshot {
+  readonly expiresAtMs: number;
+  readonly issuedOffsets: Set<number>;
+  readonly result: Omit<
+    Parameters<typeof paginateAndCapScopedVerifyResult>[0],
+    "offset" | "maxBytes"
+  >;
+}
+
 /** @public */
 export const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
@@ -2102,6 +2114,8 @@ export const make = Effect.gen(function* () {
   const simMemoryOption = yield* Effect.serviceOption(SimMemoryService.SimMemoryService);
 
   const activeRuns = new Map<string, ActiveVerificationRun>();
+  // Bounded page-0 results that continuation cursors read without re-running or re-counting.
+  const verifyPageSnapshots = new Map<string, VerifyPageSnapshot>();
 
   yield* Effect.addFinalizer(() =>
     Effect.gen(function* () {
@@ -3055,9 +3069,10 @@ export const make = Effect.gen(function* () {
     readonly files: ReadonlyArray<string> | undefined;
     readonly isolation: "worktree" | "shared" | undefined;
   }) {
+    const skippedEntries: Array<string> = [];
     const trimmedSha = params.baseSha.trim();
-    if (!FULL_HEX_SHA_RE.test(trimmedSha)) return;
-    if (!(yield* isAllowedWorkspacePath(params.effectiveRoot))) return;
+    if (!FULL_HEX_SHA_RE.test(trimmedSha)) return skippedEntries;
+    if (!(yield* isAllowedWorkspacePath(params.effectiveRoot))) return skippedEntries;
 
     const isIsolatedWorktree =
       params.isolation !== "shared" && (yield* isGitWorktreeCheckout(params.effectiveRoot));
@@ -3075,20 +3090,39 @@ export const make = Effect.gen(function* () {
         args: ["clean", "-fd"],
         allowNonZeroExit: true,
       });
-      return;
+      return skippedEntries;
     }
 
-    if (params.files === undefined || params.files.length === 0) return;
-    const normalized = GitVcsDriver.normalizeScopedReviewPaths(params.files);
-    if (!normalized.ok) return;
-    const confinedFiles = normalized.paths.filter((relPath) =>
-      KnownWorkspaces.isWithinRoot(
-        path,
-        path.resolve(params.effectiveRoot, ...relPath.split("/")),
-        params.effectiveRoot,
-      ),
-    );
-    if (confinedFiles.length === 0) return;
+    // Shared checkouts restore only literal files and directory subtrees. Git pathspec globs differ
+    // from checklist globs, so glob and whole-workspace entries are reported instead of restored.
+    const confinedFiles: Array<string> = [];
+    for (const entry of params.files ?? []) {
+      const trimmed = entry.trim();
+      const relative = path.isAbsolute(trimmed)
+        ? path.relative(params.effectiveRoot, trimmed)
+        : trimmed;
+      const literal = relative
+        .replaceAll("\\", "/")
+        .replace(/\/+$/, "")
+        .replace(/\/\*\*$/, "");
+      const normalized = GitVcsDriver.normalizeScopedReviewPaths([literal]);
+      const relPath = normalized.ok ? normalized.paths[0] : undefined;
+      if (
+        /[*?]/.test(literal) ||
+        relPath === undefined ||
+        !KnownWorkspaces.isWithinRoot(
+          path,
+          path.resolve(params.effectiveRoot, ...relPath.split("/")),
+          params.effectiveRoot,
+        )
+      ) {
+        if (trimmed.length > 0) skippedEntries.push(trimmed);
+        continue;
+      }
+      const pathspec = `:(literal)${relPath}`;
+      if (!confinedFiles.includes(pathspec)) confinedFiles.push(pathspec);
+    }
+    if (confinedFiles.length === 0) return skippedEntries;
 
     const batch = yield* runOptionalGit({
       operation: "ReviewVerificationService.circuitBreakerScopedRestore",
@@ -3106,6 +3140,7 @@ export const make = Effect.gen(function* () {
         });
       }
     }
+    return skippedEntries;
   });
 
   const recordVerificationProtocolOutcome = Effect.fn(
@@ -3160,20 +3195,20 @@ export const make = Effect.gen(function* () {
     if (attempt === undefined) return undefined;
 
     const baseSha = attempt.item.baseSha ?? linkedItem?.baseSha;
-    if (
+    const rollbackSkippedEntries =
       attempt.circuitBreakerJustTripped &&
       baseSha !== undefined &&
       FULL_HEX_SHA_RE.test(baseSha.trim())
-    ) {
-      yield* executeCircuitBreakerRollback({
-        effectiveRoot: params.effectiveRoot,
-        baseSha,
-        files: attempt.item.files ?? linkedItem?.files,
-        isolation,
-      });
-    }
+        ? yield* executeCircuitBreakerRollback({
+            effectiveRoot: params.effectiveRoot,
+            baseSha,
+            files: attempt.item.files ?? linkedItem?.files,
+            isolation,
+          })
+        : [];
 
     return {
+      rollbackSkippedEntries,
       circuitBreakerTripped: attempt.circuitBreakerTripped,
       circuitBreakerJustTripped: attempt.circuitBreakerJustTripped,
       circuitBreakerSummary: attempt.item.circuitBreakerSummary,
@@ -4013,9 +4048,43 @@ export const make = Effect.gen(function* () {
     const files = yield* normalizeScopedFilesForCwd(candidateCwd, validatedFiles.files);
     const fallbackFile = files?.[0] ?? "";
     const maxBytes = input.maxBytes ?? DEFAULT_SCOPED_VERIFY_MAX_BYTES;
+    const startMs = yield* Clock.currentTimeMillis;
+
+    for (const [key, snapshot] of verifyPageSnapshots) {
+      if (snapshot.expiresAtMs <= startMs) verifyPageSnapshots.delete(key);
+    }
+    const snapshotKey = sha256Hex(
+      encodeVerifyEvidenceKey({
+        callerThreadId: options?.callerThreadId ?? null,
+        teamThreadId: options?.teamScope?.teamThreadId ?? options?.teamThreadId ?? null,
+        checklistItemId: options?.checklistItemId ?? null,
+        isIndependentReviewer: options?.isIndependentReviewer === true,
+        mode: input.mode,
+        cwd: candidateCwd,
+        files: files ?? null,
+        testName: input.testName ?? null,
+        maxBytes,
+      }),
+    );
+    const servePage = (snapshot: VerifyPageSnapshot, offset: number): ScopedVerifyResult => {
+      const page = paginateAndCapScopedVerifyResult({ ...snapshot.result, offset, maxBytes });
+      const nextOffset = offset + page.failures.length;
+      if (nextOffset < snapshot.result.allFailures.length) snapshot.issuedOffsets.add(nextOffset);
+      return page;
+    };
+    if (parsedCursor.offset > 0) {
+      const snapshot = verifyPageSnapshots.get(snapshotKey);
+      if (snapshot === undefined || !snapshot.issuedOffsets.has(parsedCursor.offset)) {
+        return yield* new ReviewVerificationError({
+          operation: "ReviewVerificationService.verify.invalidInput",
+          detail: `Cursor "${input.cursor}" was not issued by a recent ec_verify run with the same caller and arguments, or it expired. Rerun ec_verify without cursor to start a new counted verification run.`,
+        });
+      }
+      return servePage(snapshot, parsedCursor.offset);
+    }
+
     const hostEnv = yield* HostProcess.Environment;
     const sanitizedEnv = buildSanitizedVerificationEnv(hostEnv);
-    const startMs = yield* Clock.currentTimeMillis;
 
     const protocolContext = yield* resolveChecklistProtocolContext(options, undefined, undefined);
     const linkedItem = protocolContext.linkedItem;
@@ -4089,11 +4158,7 @@ export const make = Effect.gen(function* () {
             summary,
             command: params.command || `ec_verify:${input.mode}`,
           });
-          if (
-            options?.isIndependentReviewer !== true &&
-            options?.verifiedRun !== undefined &&
-            input.cursor === undefined
-          ) {
+          if (options?.isIndependentReviewer !== true && options?.verifiedRun !== undefined) {
             const result = protocolPassed ? "pass" : "fail";
             const digest = sha256Hex(
               encodeVerifyEvidenceKey({
@@ -4117,27 +4182,43 @@ export const make = Effect.gen(function* () {
             breakerOutcome.circuitBreakerTripped &&
             breakerOutcome.circuitBreakerSummary !== undefined
           ) {
+            const skipped = breakerOutcome.rollbackSkippedEntries;
             allFailures.unshift({
               file: breakerOutcome.fallbackFile || fallbackFile,
               code: "circuit_breaker_tripped",
-              message: breakerOutcome.circuitBreakerSummary,
+              message:
+                skipped.length > 0
+                  ? `${breakerOutcome.circuitBreakerSummary}\nRollback skipped glob or whole-workspace checklist entries; restore their files manually with git checkout: ${skipped.join(", ").slice(0, 500)}`
+                  : breakerOutcome.circuitBreakerSummary,
             });
           }
         }
 
-        return paginateAndCapScopedVerifyResult({
-          passed,
-          exitCode,
-          durationMs: params.durationMs,
-          command: params.command,
-          counts,
-          allFailures,
-          offset: parsedCursor.offset,
-          maxBytes,
-          ...(params.rawOutputTruncated !== undefined
-            ? { rawOutputTruncated: params.rawOutputTruncated }
-            : {}),
-        });
+        const snapshot: VerifyPageSnapshot = {
+          expiresAtMs: startMs + VERIFY_PAGE_SNAPSHOT_TTL_MS,
+          issuedOffsets: new Set(),
+          result: {
+            passed,
+            exitCode,
+            durationMs: params.durationMs,
+            command: params.command,
+            counts,
+            allFailures,
+            ...(params.rawOutputTruncated !== undefined
+              ? { rawOutputTruncated: params.rawOutputTruncated }
+              : {}),
+          },
+        };
+        const page = servePage(snapshot, 0);
+        verifyPageSnapshots.delete(snapshotKey);
+        if (snapshot.issuedOffsets.size > 0) {
+          if (verifyPageSnapshots.size >= VERIFY_PAGE_SNAPSHOT_LIMIT) {
+            const oldest = verifyPageSnapshots.keys().next();
+            if (oldest.done !== true) verifyPageSnapshots.delete(oldest.value);
+          }
+          verifyPageSnapshots.set(snapshotKey, snapshot);
+        }
+        return page;
       },
     );
 
@@ -4204,6 +4285,7 @@ export const make = Effect.gen(function* () {
         command: formatScopedVerifyCommand([spec], candidateCwd),
         counts: parsed.counts,
         allFailures: parsed.failures,
+        rawOutputTruncated: step.outputTruncated,
       });
     }
 
@@ -4297,6 +4379,7 @@ export const make = Effect.gen(function* () {
         worstExitCode === 0 && parsed.counts.errors === 0 && parsed.counts.failed === 0;
       const failedSolelyOutOfScope =
         !passed &&
+        !rawOutputTruncated &&
         files !== undefined &&
         files.length > 0 &&
         (parsed.counts.targetFileErrors ?? 0) === 0 &&
@@ -4349,6 +4432,7 @@ export const make = Effect.gen(function* () {
         command: formatScopedVerifyCommand([spec], candidateCwd),
         counts: parsed.counts,
         allFailures: parsed.failures,
+        rawOutputTruncated: step.outputTruncated,
       });
     }
 
@@ -4385,6 +4469,7 @@ export const make = Effect.gen(function* () {
       command: formatScopedVerifyCommand([spec], candidateCwd),
       counts: parsed.counts,
       allFailures: parsed.failures,
+      rawOutputTruncated: step.outputTruncated,
     });
   });
 

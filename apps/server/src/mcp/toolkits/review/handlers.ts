@@ -255,6 +255,18 @@ const resolveCallerInlineCapBytes = Effect.fn("ReviewHandlers.resolveCallerInlin
   },
 );
 
+const boundVerificationFailure = (failure: OrchestratorMcpFailure) => {
+  const bytes = jsonUtf8Bytes(failure);
+  if (bytes <= ACP_REGISTRY_INLINE_CAP_BYTES) return Effect.fail(failure);
+  return Effect.gen(function* () {
+    if (bytes <= (yield* resolveCallerInlineCapBytes())) return yield* failure;
+    return yield* new OrchestratorMcpFailure({
+      code: failure.code,
+      message: "Verification failed. Error details exceed the inline response limit.",
+    });
+  });
+};
+
 const handlers = {
   ec_verify_diff: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
@@ -361,17 +373,7 @@ const handlers = {
           });
         }),
       ),
-      Effect.catch((failure) => {
-        const bytes = jsonUtf8Bytes(failure);
-        if (bytes <= ACP_REGISTRY_INLINE_CAP_BYTES) return Effect.fail(failure);
-        return Effect.gen(function* () {
-          if (bytes <= (yield* resolveCallerInlineCapBytes())) return yield* failure;
-          return yield* new OrchestratorMcpFailure({
-            code: failure.code,
-            message: "Verification failed. Error details exceed the inline response limit.",
-          });
-        });
-      }),
+      Effect.catch(boundVerificationFailure),
     ),
   ),
   ec_candidate_evidence: McpToolAccess.actsAsCaller((input) =>
@@ -432,7 +434,7 @@ const handlers = {
               }),
           ),
         );
-    }),
+    }).pipe(Effect.catch(boundVerificationFailure)),
   ),
 } satisfies McpToolAccess.Handlers<typeof ReviewToolkit.tools>;
 
