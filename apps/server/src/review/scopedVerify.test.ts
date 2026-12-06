@@ -1,8 +1,9 @@
 import { describe, expect, it } from "@effect/vitest";
 
-import { parseScopedVitestOutput } from "./scopedVerify.ts";
+import { parseScopedTypecheckOutput, parseScopedVitestOutput } from "./scopedVerify.ts";
 
-const FOOTER_PASS_3 = " Test Files  1 passed (1)\n      Tests  3 passed (3)\n   Start at  10:00:00\n   Duration  1.20s\n";
+const FOOTER_PASS_3 =
+  " Test Files  1 passed (1)\n      Tests  3 passed (3)\n   Start at  10:00:00\n   Duration  1.20s\n";
 const JSON_PASS_3 =
   '{"numTotalTests":3,"numPassedTests":3,"numFailedTests":0,"numPendingTests":0,"numTodoTests":0,"success":true}';
 
@@ -92,7 +93,8 @@ describe("parseScopedVitestOutput run evidence", () => {
     },
     {
       name: "standalone passWithNoTests banner",
-      stdout: "No test files found, exiting with code 0\n\nfilter: apps/server/src/target.test.ts\n",
+      stdout:
+        "No test files found, exiting with code 0\n\nfilter: apps/server/src/target.test.ts\n",
       evidence: { kind: "no_test_files" as const },
     },
     {
@@ -151,5 +153,39 @@ describe("parseScopedVitestOutput run evidence", () => {
     expect(parsed.counts.total).toBe(1);
     expect(parsed.counts.passed).toBe(0);
     expect(parsed.counts.errors).toBe(1);
+  });
+});
+
+describe("parseScopedTypecheckOutput error attribution", () => {
+  const parseTypecheck = (output: string) =>
+    parseScopedTypecheckOutput({
+      output,
+      stdout: output,
+      stderr: "",
+      exitCode: 2,
+      workspaceRoot: "/repo",
+      fallbackFile: "apps/app/src/target.ts",
+      scopedFiles: ["apps/app/src/target.ts"],
+    });
+
+  it("reports a warning on a failed run without treating it as an error", () => {
+    const parsed = parseTypecheck("apps/app/src/target.ts(1,14): warning TS377035: Warn.\n");
+    expect(parsed.counts.errors).toBe(1);
+    expect(parsed.failures.map((failure) => failure.code)).toEqual(["TS377035"]);
+    expect(parsed.errorFailures).toEqual({ target: [], unrelated: [] });
+  });
+
+  it("splits error diagnostics by the target files", () => {
+    const parsed = parseTypecheck(
+      [
+        "apps/app/src/target.ts(1,14): error TS2322: In scope.",
+        "apps/app/src/target.ts(2,1): warning TS377035: Warn.",
+        "apps/app/src/other.ts(1,1): error TS2304: Unrelated.",
+      ].join("\n"),
+    );
+    expect(parsed.errorFailures.target.map((failure) => failure.code)).toEqual(["TS2322"]);
+    expect(parsed.errorFailures.unrelated.map((failure) => failure.code)).toEqual(["TS2304"]);
+    expect(parsed.counts.targetFileErrors).toBe(1);
+    expect(parsed.counts.unrelatedErrors).toBe(1);
   });
 });

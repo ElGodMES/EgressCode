@@ -39,6 +39,15 @@ export interface ParsedScopedVerifyOutput {
   readonly failures: ReadonlyArray<ScopedVerifyFailure>;
 }
 
+export interface ParsedScopedTypecheckOutput extends ParsedScopedVerifyOutput {
+  // Only failures backed by an `error` diagnostic, split by the target files. Warnings promoted
+  // for a failed exit and captured output tails never attribute a failure to a file.
+  readonly errorFailures: {
+    readonly target: ReadonlyArray<ScopedVerifyFailure>;
+    readonly unrelated: ReadonlyArray<ScopedVerifyFailure>;
+  };
+}
+
 const stripAnsi = (value: string): string => value.replace(ANSI_ESCAPE, "");
 
 const splitCleanLines = (output: Uint8Array | string): ReadonlyArray<string> =>
@@ -219,7 +228,7 @@ export function parseScopedTypecheckOutput(input: {
   readonly workspaceRoot: string;
   readonly fallbackFile: string;
   readonly scopedFiles?: ReadonlyArray<string> | undefined;
-}): ParsedScopedVerifyOutput {
+}): ParsedScopedTypecheckOutput {
   const parsed = parseTypeScriptVerifyDiagnostics({
     output: input.output,
     workspaceRoot: input.workspaceRoot,
@@ -235,20 +244,25 @@ export function parseScopedTypecheckOutput(input: {
     fallbackFile: input.fallbackFile,
     modeLabel: "typecheck",
   });
+  // Error diagnostics lead base.failures; promoted warnings or an output tail follow them.
+  const errorBackedCount = parsed.errorCount;
 
   if (input.scopedFiles === undefined || input.scopedFiles.length === 0) {
-    return base;
+    return {
+      ...base,
+      errorFailures: { target: base.failures.slice(0, errorBackedCount), unrelated: [] },
+    };
   }
 
   const targetSet = buildNormalizedTargetSet(input.workspaceRoot, input.scopedFiles);
   const targetFailures: Array<ScopedVerifyFailure> = [];
   const unrelatedFailures: Array<ScopedVerifyFailure> = [];
-  for (const failure of base.failures) {
-    if (matchesNormalizedTargets(failure.file, targetSet)) {
-      targetFailures.push(failure);
-    } else {
-      unrelatedFailures.push(failure);
-    }
+  const targetErrors: Array<ScopedVerifyFailure> = [];
+  const unrelatedErrors: Array<ScopedVerifyFailure> = [];
+  for (const [index, failure] of base.failures.entries()) {
+    const inTarget = matchesNormalizedTargets(failure.file, targetSet);
+    (inTarget ? targetFailures : unrelatedFailures).push(failure);
+    if (index < errorBackedCount) (inTarget ? targetErrors : unrelatedErrors).push(failure);
   }
 
   return {
@@ -258,6 +272,7 @@ export function parseScopedTypecheckOutput(input: {
       unrelatedErrors: unrelatedFailures.length,
     },
     failures: [...targetFailures, ...unrelatedFailures],
+    errorFailures: { target: targetErrors, unrelated: unrelatedErrors },
   };
 }
 

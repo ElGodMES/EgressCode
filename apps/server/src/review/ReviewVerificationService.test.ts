@@ -16,6 +16,8 @@ import {
   NodeId,
   ProjectId,
   type ReviewVerificationError,
+  type ReviewVerifyDiffResult,
+  RunId,
   ScopedVerifyMode,
   ThreadId,
   TrimmedNonEmptyString,
@@ -32,6 +34,7 @@ import * as ServerConfig from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as SimMemoryService from "../simMemory/SimMemoryService.ts";
 import {
   mutateTeamChecklist,
   readTeamChecklist,
@@ -6063,6 +6066,15 @@ describe("ReviewVerificationService checklist strike attribution", () => {
   const IN_SCOPE = tsError("target.ts", "TS2322", "Type 'string' is not assignable to 'number'.");
   // Diagnostics sort by file, so this baseline error leads an unattributed signature.
   const SORTS_FIRST = tsError("aaaUnrelated.ts", "TS2322", "Constant baseline error.");
+  const tsWarning = (file: string) =>
+    `apps/app/src/${file}(1,14): warning TS377035: Effect diagnostic warning.\n`;
+  const OTHER_PACKAGE_ERROR =
+    "apps/other/src/broken.ts(1,14): error TS2322: Other package error.\n";
+  // More baseline errors than the 50-item diagnostic display cap.
+  const MANY_UNRELATED = Array.from({ length: 55 }, (_, index) =>
+    tsError(`baseline${String(index).padStart(2, "0")}.ts`, "TS2322", "Baseline error."),
+  ).join("");
+  const DISTINCT_WORDS = ["alpha", "bravo", "charlie"];
 
   interface TypecheckOutput {
     readonly exitCode: number;
@@ -6077,6 +6089,7 @@ describe("ReviewVerificationService checklist strike attribution", () => {
     readonly checklistItemId: string;
     readonly callerThreadId: ThreadId;
     readonly isolation: "worktree";
+    readonly verifiedRun: SimMemoryService.SimRunRef;
   }
   type AttributionRun = (
     service: Service,
@@ -6104,18 +6117,33 @@ describe("ReviewVerificationService checklist strike attribution", () => {
         )
         .pipe(Effect.map((result) => ({ passed: result.passed, truncated: result.truncated })));
   const verifyDiffRun =
-    (scopedOnly?: boolean): AttributionRun =>
+    (
+      input: {
+        readonly scopedOnly?: boolean;
+        readonly paths?: ReadonlyArray<string>;
+        // Each attempt's verify command fails with a different message.
+        readonly distinctVerifyCmd?: boolean;
+        readonly onResult?: (result: ReviewVerifyDiffResult) => void;
+      } = {},
+    ): AttributionRun =>
     (service, options, dirs, attempt) =>
       service
         .verifyDiff(
           {
             runId: TrimmedNonEmptyString.make(`run-attr-${attempt}`),
             cwd: TrimmedNonEmptyString.make(dirs.root),
-            ...(scopedOnly !== undefined ? { scopedOnly } : {}),
+            ...(input.scopedOnly !== undefined ? { scopedOnly: input.scopedOnly } : {}),
+            ...(input.paths !== undefined
+              ? { paths: input.paths.map((file) => TrimmedNonEmptyString.make(file)) }
+              : {}),
+            ...(input.distinctVerifyCmd === true
+              ? { verifyCmd: TrimmedNonEmptyString.make(`run-check-${DISTINCT_WORDS[attempt]}`) }
+              : {}),
           },
           options,
         )
         .pipe(
+          Effect.tap((result) => Effect.sync(() => input.onResult?.(result))),
           Effect.map((result) => ({
             passed: result.status === "passed",
             truncated: result.truncated,
@@ -6129,6 +6157,7 @@ describe("ReviewVerificationService checklist strike attribution", () => {
     readonly checklistFiles?: ReadonlyArray<string>;
     readonly rootTypecheck?: boolean;
     readonly outsideEdit?: boolean;
+    readonly otherPackage?: boolean;
   }
 
   const runAttributionScenario = (scenario: AttributionScenario) =>
@@ -6154,6 +6183,15 @@ describe("ReviewVerificationService checklist strike attribution", () => {
       yield* fs.writeFileString(path.join(appDir, "package.json"), typecheckManifest("@acme/app"));
       yield* fs.writeFileString(path.join(appDir, "src", "target.ts"), "export const x = 1;\n");
       yield* fs.writeFileString(path.join(appDir, "src", "unrelated.ts"), "export const u = 1;\n");
+      if (scenario.otherPackage === true) {
+        const otherDir = path.join(workspaceRoot, "apps", "other");
+        yield* fs.makeDirectory(path.join(otherDir, "src"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(otherDir, "package.json"),
+          typecheckManifest("@acme/other"),
+        );
+        yield* fs.writeFileString(path.join(otherDir, "src", "clean.ts"), "export const c = 1;\n");
+      }
       // A linked-worktree marker sends the breaker down its reset/clean branch; Git is a fake.
       yield* fs.writeFileString(
         path.join(workspaceRoot, ".git"),
@@ -6205,12 +6243,21 @@ describe("ReviewVerificationService checklist strike attribution", () => {
         if (joined.includes("typecheck") || joined.includes("tsc")) {
           const output = scenario.outputs[Math.min(attempt, scenario.outputs.length - 1)]!;
           // Package runs print package-relative paths, like the real TypeScript compiler.
-          const inApp = (inspected.cwd ?? "").replaceAll("\\", "/").endsWith("/apps/app");
+          const cwd = (inspected.cwd ?? "").replaceAll("\\", "/");
+          const pkg = ["apps/app", "apps/other"].find((dir) => cwd.endsWith(`/${dir}`));
           return Effect.succeed(
             makeStaticHandle({
               exitCode: output.exitCode,
-              stdout: inApp ? output.stdout.replaceAll("apps/app/", "") : output.stdout,
+              stdout: pkg !== undefined ? output.stdout.replaceAll(`${pkg}/`, "") : output.stdout,
               ...(output.stderr !== undefined ? { stderr: output.stderr } : {}),
+            }),
+          );
+        }
+        if (inspected.command === "/bin/sh") {
+          return Effect.succeed(
+            makeStaticHandle({
+              exitCode: 1,
+              stderr: `Verify command failed in ${inspected.args.at(-1)}\n`,
             }),
           );
         }
@@ -6259,7 +6306,19 @@ describe("ReviewVerificationService checklist strike attribution", () => {
         checklistItemId: "item-attr",
         callerThreadId: coderThreadId,
         isolation: "worktree",
+        verifiedRun: {
+          threadId: coderThreadId,
+          runId: RunId.make("run-sim-attr"),
+          model: "test-model",
+        },
       };
+      const simResults: Array<SimMemoryService.SimRunEvidence["result"]> = [];
+      const simLayer = Layer.mock(SimMemoryService.SimMemoryService)({
+        recordRunOutcome: (_run, evidence) =>
+          Effect.sync(() => {
+            simResults.push(evidence.result);
+          }),
+      });
       const results: Array<{ readonly passed: boolean; readonly truncated: boolean }> = [];
       for (const index of scenario.outputs.keys()) {
         attempt = index;
@@ -6272,7 +6331,10 @@ describe("ReviewVerificationService checklist strike attribution", () => {
               { root: workspaceRoot, app: appDir },
               index,
             );
-          }).pipe(Effect.provide(layer), Effect.provideService(HostProcess.Platform, "linux")),
+          }).pipe(
+            Effect.provide(layer.pipe(Layer.provide(simLayer))),
+            Effect.provideService(HostProcess.Platform, "linux"),
+          ),
         );
       }
 
@@ -6282,7 +6344,7 @@ describe("ReviewVerificationService checklist strike attribution", () => {
       const destructiveGitCalls = gitCalls.filter(
         (args) => args[0] === "reset" || args[0] === "clean" || args[0] === "checkout",
       );
-      return { results, item, destructiveGitCalls, baseSha };
+      return { results, item, destructiveGitCalls, baseSha, simResults };
     });
 
   it.effect.each<AttributionScenario>([
@@ -6328,6 +6390,46 @@ describe("ReviewVerificationService checklist strike attribution", () => {
       run: verifyDiffRun(),
       outputs: repeat3({ exitCode: 2, stdout: "", stderr: TRUNCATING_STDERR }),
     },
+    {
+      name: "verify typecheck that crashes after only a checklist-file warning",
+      run: verifyTypecheck("app"),
+      outputs: repeat3({ exitCode: 2, stdout: tsWarning("target.ts") }),
+    },
+    {
+      name: "verify typecheck with truncated output and only a checklist-file warning",
+      run: verifyTypecheck("root", ["apps/app/src/target.ts"]),
+      outputs: repeat3({
+        exitCode: 2,
+        stdout: tsWarning("target.ts"),
+        stderr: TRUNCATING_STDERR,
+      }),
+    },
+    {
+      name: "verify typecheck with explicit files that crashes after only an unrelated warning",
+      run: verifyTypecheck("root", ["apps/app/src/target.ts"]),
+      outputs: repeat3({ exitCode: 2, stdout: tsWarning("unrelated.ts") }),
+    },
+    {
+      name: "verify typecheck aimed at a failing unrelated package",
+      run: verifyTypecheck("root", ["apps/other/src/clean.ts"]),
+      outputs: repeat3({ exitCode: 2, stdout: OTHER_PACKAGE_ERROR }),
+      otherPackage: true,
+    },
+    {
+      name: "full verify_diff that crashes after only a checklist-file warning",
+      run: verifyDiffRun(),
+      outputs: repeat3({ exitCode: 2, stdout: tsWarning("target.ts") }),
+    },
+    {
+      name: "verify_diff with explicit paths and truncated unrelated output",
+      run: verifyDiffRun({ paths: ["apps/app/src/target.ts"] }),
+      outputs: repeat3({ exitCode: 2, stdout: UNRELATED, stderr: TRUNCATING_STDERR }),
+    },
+    {
+      name: "verify_diff with explicit paths and unparsed output",
+      run: verifyDiffRun({ paths: ["apps/app/src/target.ts"] }),
+      outputs: repeat3({ exitCode: 2, stdout: "" }),
+    },
   ])("$name records neither a strike nor a pass receipt", (scenario) =>
     Effect.gen(function* () {
       const outcome = yield* runAttributionScenario(scenario);
@@ -6337,6 +6439,7 @@ describe("ReviewVerificationService checklist strike attribution", () => {
       assert.strictEqual(outcome.item?.circuitBreakerTripped ?? false, false);
       assert.isFalse((outcome.item?.verificationEvidence ?? []).some((entry) => entry.passed));
       assert.deepStrictEqual(outcome.destructiveGitCalls, []);
+      assert.deepStrictEqual(outcome.simResults, []);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
@@ -6376,6 +6479,18 @@ describe("ReviewVerificationService checklist strike attribution", () => {
       run: verifyDiffRun(),
       outputs: repeat3({ exitCode: 2, stdout: `${UNRELATED}${IN_SCOPE}` }),
     },
+    {
+      name: "verify typecheck with only unrelated errors and an out-of-scope edit",
+      run: verifyTypecheck("app"),
+      outputs: repeat3({ exitCode: 2, stdout: UNRELATED }),
+      outsideEdit: true,
+    },
+    {
+      name: "full verify_diff with only unrelated errors and an out-of-scope edit",
+      run: verifyDiffRun(),
+      outputs: repeat3({ exitCode: 2, stdout: UNRELATED }),
+      outsideEdit: true,
+    },
   ])("$name trips the breaker and resets the worktree", (scenario) =>
     Effect.gen(function* () {
       const outcome = yield* runAttributionScenario(scenario);
@@ -6386,6 +6501,7 @@ describe("ReviewVerificationService checklist strike attribution", () => {
         ["reset", "--hard", outcome.baseSha],
         ["clean", "-fd"],
       ]);
+      assert.deepStrictEqual(outcome.simResults, ["fail", "fail", "fail"]);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
@@ -6408,6 +6524,11 @@ describe("ReviewVerificationService checklist strike attribution", () => {
         { exitCode: 2, stdout: `${SORTS_FIRST}${tsError("target.ts", "TS2345", "Third.")}` },
       ],
     },
+    {
+      name: "full verify_diff with capped unrelated errors and a different command failure",
+      run: verifyDiffRun({ distinctVerifyCmd: true }),
+      outputs: repeat3({ exitCode: 2, stdout: MANY_UNRELATED }),
+    },
   ])("$name keys strikes on in-scope errors, not a constant unrelated one", (scenario) =>
     Effect.gen(function* () {
       const outcome = yield* runAttributionScenario(scenario);
@@ -6415,6 +6536,77 @@ describe("ReviewVerificationService checklist strike attribution", () => {
       assert.strictEqual(outcome.item?.consecutiveSameRootErrorCount, 1);
       assert.strictEqual(outcome.item?.circuitBreakerTripped ?? false, false);
       assert.deepStrictEqual(outcome.destructiveGitCalls, []);
+      assert.deepStrictEqual(outcome.simResults, ["fail", "fail", "fail"]);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each<AttributionScenario & { readonly passed: boolean }>([
+    {
+      name: "covered explicit files with only unrelated errors",
+      run: verifyTypecheck("root", ["apps/app/src/target.ts"]),
+      outputs: [{ exitCode: 2, stdout: UNRELATED }],
+      passed: false,
+    },
+    {
+      name: "covered explicit files that pass",
+      run: verifyTypecheck("root", ["apps/app/src/target.ts"]),
+      outputs: [{ exitCode: 0, stdout: "" }],
+      passed: true,
+    },
+  ])("verify typecheck with $name records a passing receipt", (scenario) =>
+    Effect.gen(function* () {
+      const outcome = yield* runAttributionScenario(scenario);
+      assert.deepStrictEqual(
+        outcome.results.map((result) => result.passed),
+        [scenario.passed],
+      );
+      assert.strictEqual(outcome.item?.verificationRetryCount ?? 0, 0);
+      assert.isTrue((outcome.item?.verificationEvidence ?? []).some((entry) => entry.passed));
+      assert.deepStrictEqual(outcome.simResults, ["pass"]);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("verify typecheck aimed at a clean unrelated package records no receipt", () =>
+    Effect.gen(function* () {
+      const outcome = yield* runAttributionScenario({
+        name: "disjoint clean",
+        run: verifyTypecheck("root", ["apps/other/src/clean.ts"]),
+        outputs: [{ exitCode: 0, stdout: "" }],
+        otherPackage: true,
+      });
+      assert.deepStrictEqual(
+        outcome.results.map((result) => result.passed),
+        [true],
+      );
+      assert.strictEqual(outcome.item?.verificationRetryCount ?? 0, 0);
+      assert.isFalse((outcome.item?.verificationEvidence ?? []).some((entry) => entry.passed));
+      assert.deepStrictEqual(outcome.simResults, []);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("verify_diff with explicit paths reports an in-scope failure without a strike", () =>
+    Effect.gen(function* () {
+      const diffResults: Array<ReviewVerifyDiffResult> = [];
+      const outcome = yield* runAttributionScenario({
+        name: "explicit paths in-scope",
+        run: verifyDiffRun({
+          paths: ["apps/app/src/target.ts"],
+          onResult: (result) => diffResults.push(result),
+        }),
+        outputs: [{ exitCode: 2, stdout: `${UNRELATED}${IN_SCOPE}` }],
+      });
+      const typecheck = diffResults[0]?.checks.find((check) => check.source === "typecheck");
+      assert.strictEqual(diffResults[0]?.status, "failed");
+      assert.strictEqual(typecheck?.status, "failed");
+      assert.strictEqual(typecheck?.errorCount, 1);
+      assert.strictEqual(typecheck?.outOfScopeErrorCount, 1);
+      assert.deepStrictEqual(
+        diffResults[0]?.diagnostics.map((diag) => [diag.file, diag.code]),
+        [["apps/app/src/target.ts", "TS2322"]],
+      );
+      // Path-scoped runs never record checklist attempts or SIM outcomes.
+      assert.strictEqual(outcome.item?.verificationRetryCount ?? 0, 0);
+      assert.deepStrictEqual(outcome.simResults, []);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
@@ -6422,7 +6614,7 @@ describe("ReviewVerificationService checklist strike attribution", () => {
     Effect.gen(function* () {
       const outcome = yield* runAttributionScenario({
         name: "scopedOnly",
-        run: verifyDiffRun(true),
+        run: verifyDiffRun({ scopedOnly: true }),
         outputs: [{ exitCode: 2, stdout: UNRELATED, stderr: TRUNCATING_STDERR }],
       });
       assert.deepStrictEqual(outcome.results, [{ passed: false, truncated: true }]);
