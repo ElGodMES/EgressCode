@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
 
 import type {
   FilesystemEntryMetadata,
@@ -49,6 +50,47 @@ const REPLACE_ERROR_LINE_MAX_CHARS = 200;
 
 const normalizeLineEndings = (text: string): string =>
   text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+
+const isPlainPathComponent = (part: string) =>
+  part.length > 0 && part !== "." && part !== ".." && !/[\\:\0]/.test(part);
+
+// NTFS compares names with a simple per-code-point upcase table, so keep each code point's width.
+const upcaseNtfsName = (name: string) =>
+  Array.from(name, (char) => {
+    const upper = char.toUpperCase();
+    return Array.from(upper).length === 1 ? upper : char;
+  }).join("");
+
+/**
+ * Maps an `old: ""` creation path to the plain `/`-separated path `prepareMissing` accepts, using
+ * the server platform's separators and absolute-path rules. Absolute spellings must name `root`
+ * component by component; leading `.` components are dropped in both forms.
+ */
+export const resolveMissingFileRelativePath = (
+  platform: NodeJS.Platform,
+  root: string,
+  requestedPath: string,
+): { readonly relativePath: string } | { readonly rejected: "outside" | "invalid" } => {
+  if (requestedPath.includes("\0")) return { rejected: "invalid" };
+  const windows = platform === "win32";
+  const spell = (value: string) => (windows ? value.replaceAll("\\", "/") : value);
+  const fold = windows ? upcaseNtfsName : (name: string) => name;
+  const requested = spell(requestedPath).split("/");
+  let parts = requested;
+  if ((windows ? NodePath.win32 : NodePath.posix).isAbsolute(requestedPath)) {
+    const rootParts = spell(root).replace(/\/+$/, "").split("/");
+    const underRoot =
+      requested.length >= rootParts.length &&
+      rootParts.every((part, index) => fold(part) === fold(requested[index]!));
+    if (!underRoot) return { rejected: "outside" };
+    parts = requested.slice(rootParts.length);
+  }
+  const named = parts.findIndex((part) => part !== ".");
+  parts = named === -1 ? [] : parts.slice(named);
+  return parts.every(isPlainPathComponent)
+    ? { relativePath: parts.join("/") }
+    : { rejected: "invalid" };
+};
 
 // NTFS reaches .git through trailing dots/spaces, stream suffixes and GIT~1; compare uppercased names.
 const isGitMetadataName = (segment: string) => {
@@ -895,25 +937,29 @@ export const make = Effect.gen(function* () {
   )(function* (input) {
     yield* knownWorkspaces.assertContains(input.cwd);
     const components = input.relativePath.split("/");
-    if (components.some((part) => !part || part === "." || part === ".." || /[\\:\0]/.test(part))) {
+    if (!components.every(isPlainPathComponent)) {
       return yield* new WorkspacePublisherError({
         detail: "Expected a plain workspace-relative file path.",
+        reason: "invalid",
       });
     }
     if (input.line !== undefined && input.line !== 1) {
       return yield* new WorkspacePublisherError({
         detail: "A missing file can only start at line 1.",
+        reason: "invalid",
       });
     }
     if (input.newText.length > WORKSPACE_REPLACE_MAX_NEW_CHARS) {
       return yield* new WorkspacePublisherError({
         detail: WORKSPACE_REPLACE_NEW_MAX_LENGTH_MESSAGE,
+        reason: "invalid",
       });
     }
     const contents = Buffer.from(input.newText);
     if (contents.includes(0) || contents.toString("utf8") !== input.newText) {
       return yield* new WorkspacePublisherError({
         detail: "Missing-file contents must be valid Unicode text without NUL bytes.",
+        reason: "invalid",
       });
     }
     const publisher = yield* openWorkspacePublisher(

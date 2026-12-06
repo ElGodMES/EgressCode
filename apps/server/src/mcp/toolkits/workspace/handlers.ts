@@ -144,62 +144,56 @@ const invalidRequest = (message: string) =>
 const ioFailure = (message: string) =>
   new OrchestratorMcpFailure({ code: "orchestration_error", message });
 
-const PUBLISH_DENIED_PREFIX = "Publication denied";
-const PUBLISH_IO_PREFIXES = [
-  "Workspace publisher reported an I/O failure",
-  "Publication outcome is unknown",
-  "Workspace publisher unavailable",
-  "Workspace publisher lease",
-];
-
 const publishFailure = (error: WorkspacePublisherError) =>
-  error.authorizationDenied === true || error.detail.startsWith(PUBLISH_DENIED_PREFIX)
+  error.reason === "denied"
     ? new OrchestratorMcpFailure({ code: "capability_denied", message: error.message })
-    : PUBLISH_IO_PREFIXES.some((prefix) => error.detail.startsWith(prefix))
+    : error.reason === "io"
       ? ioFailure(error.message)
       : invalidRequest(error.message);
 
-// Diagnostics can run Cargo build scripts and workspace binaries. Like ec_verify, only
-// full-access/default threads and live Independent Reviewers take the workspace-local path.
-const isModeRestrictedThreadCaller = Effect.fn("WorkspaceHandlers.isModeRestrictedThreadCaller")(
-  function* (
-    invocation: McpInvocationContext.McpInvocationScope,
-    threads: ThreadManagementService.ThreadManagementService["Service"],
+const isFullAccessDefault = (modes: McpInvocationContext.ClientModes) =>
+  modes.runtimeMode === "full-access" && modes.interactionMode === "default";
+
+// Diagnostics can run Cargo build scripts and workspace binaries. Like ec_verify, only live
+// full-access/default threads and live Independent Reviewers qualify, under any client ceiling.
+const isModeRestrictedCaller = Effect.fn("WorkspaceHandlers.isModeRestrictedCaller")(function* (
+  invocation: McpInvocationContext.McpInvocationScope,
+  threads: ThreadManagementService.ThreadManagementService["Service"],
+) {
+  if (
+    invocation.client !== undefined &&
+    !isFullAccessDefault(McpInvocationContext.clientModeCeiling(invocation.client))
   ) {
-    if (invocation.thread === undefined) return false;
-    const caller = yield* threads
-      .getThreadShell(invocation.thread.threadId)
-      .pipe(Effect.orElseSucceed(() => null));
-    if (caller === null || caller.deletedAt !== null) return true;
-    if (caller.runtimeMode === "full-access" && caller.interactionMode === "default") return false;
-    if (!isLiveCallerShell(caller, invocation.thread.providerInstanceId)) return true;
-    const reviewer = yield* isIndependentReviewerInLineage(threads, caller).pipe(
-      Effect.orElseSucceed(() => false),
-    );
-    return !reviewer;
-  },
-);
+    return true;
+  }
+  if (invocation.thread === undefined) return true;
+  const caller = yield* threads
+    .getThreadShell(invocation.thread.threadId)
+    .pipe(Effect.orElseSucceed(() => null));
+  if (caller === null || caller.deletedAt !== null) return true;
+  if (!isLiveCallerShell(caller, invocation.thread.providerInstanceId)) return true;
+  if (isFullAccessDefault(caller)) return false;
+  const reviewer = yield* isIndependentReviewerInLineage(threads, caller).pipe(
+    Effect.orElseSucceed(() => false),
+  );
+  return !reviewer;
+});
 
 const resolveCreateTarget = Effect.fn("WorkspaceHandlers.resolveCreateTarget")(function* (
   root: string,
   requestedPath: string,
 ) {
-  const path = yield* Path.Path;
-  const platform = yield* HostProcess.Platform;
-  const fold = (value: string) => (platform === "win32" ? value.toLowerCase() : value);
-  const spelled = requestedPath.replaceAll("\\", "/");
-  let relative = spelled.replace(/^(?:\.\/)+/, "");
-  if (path.isAbsolute(requestedPath)) {
-    const rootPrefix = root.replaceAll("\\", "/").replace(/\/$/, "") + "/";
-    if (!fold(spelled).startsWith(fold(rootPrefix))) {
-      return yield* invalidRequest(`Path '${requestedPath}' is outside the workspace root.`);
-    }
-    relative = spelled.slice(rootPrefix.length);
-  }
-  if (relative.split("/").some((part) => part === "." || part === ".." || part.includes("\0"))) {
-    return yield* invalidRequest(`Path '${requestedPath}' is not a plain workspace-relative path.`);
-  }
-  return { root, relative };
+  const resolved = WorkspaceFileSystem.resolveMissingFileRelativePath(
+    yield* HostProcess.Platform,
+    root,
+    requestedPath,
+  );
+  if ("relativePath" in resolved) return { root, relative: resolved.relativePath };
+  return yield* invalidRequest(
+    resolved.rejected === "outside"
+      ? `Path '${requestedPath}' is outside the workspace root.`
+      : `Path '${requestedPath}' is not a plain workspace-relative path.`,
+  );
 });
 
 const resolveCallerInlineCapBytes = Effect.fn("WorkspaceHandlers.resolveCallerInlineCapBytes")(
@@ -1249,9 +1243,7 @@ const acquireSelectedWorkspaceAuthority = Effect.fn(
       "Missing-file creation requires a Windows server on fixed local NTFS.",
     );
   }
-  const authority = yield* openWorkspaceAuthority(selected).pipe(
-    Effect.mapError((error) => invalidRequest(error.message)),
-  );
+  const authority = yield* openWorkspaceAuthority(selected).pipe(Effect.mapError(publishFailure));
   // The first selection limits what we can open. Authorize again while holding that object,
   // including the owning Git registry for a linked worktree, before the helper verifies its ID.
   const verified = yield* resolveSelectedWritableWorkspaceRoot(requestedRoot, true);
@@ -3746,10 +3738,9 @@ const handlers = {
                 relative: scope.relative,
                 targetIsFile: scopeInfo.type === "File",
                 readOnlyCaller:
-                  invocation.client?.access === "read-only" ||
                   role === "inspector" ||
                   role === "planner" ||
-                  (yield* isModeRestrictedThreadCaller(invocation, threads)),
+                  (yield* isModeRestrictedCaller(invocation, threads)),
                 matchedFiles:
                   input.name === undefined
                     ? undefined
@@ -4362,12 +4353,12 @@ const handlers = {
                 })
                 .pipe(
                   Effect.mapError((error) =>
-                    error._tag === "UnknownWorkspaceError" || error.authorizationDenied
+                    error._tag === "UnknownWorkspaceError"
                       ? new OrchestratorMcpFailure({
                           code: "capability_denied",
                           message: error.message,
                         })
-                      : invalidRequest(error.message),
+                      : publishFailure(error),
                   ),
                 )
             : undefined;

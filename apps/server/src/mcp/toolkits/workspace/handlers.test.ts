@@ -122,6 +122,7 @@ const makeLayer = (input: {
   readonly subagent?: boolean;
   readonly delegatedRole?: "inspector" | "planner";
   readonly clientAccess?: McpInvocationContext.McpClientCaller["access"];
+  readonly clientNarrowedTo?: McpInvocationContext.ClientModes;
   readonly workspaceRoot: string;
   readonly publisherIntegration?: boolean;
   readonly publisherBinary?: string;
@@ -278,7 +279,14 @@ const makeLayer = (input: {
           client:
             input.clientAccess === undefined
               ? undefined
-              : { sessionId: "session", label: "Test Client", access: input.clientAccess },
+              : {
+                  sessionId: "session",
+                  label: "Test Client",
+                  access: input.clientAccess,
+                  ...(input.clientNarrowedTo === undefined
+                    ? {}
+                    : { narrowedTo: input.clientNarrowedTo }),
+                },
           capabilities: new Set(["orchestration" as const]),
           issuedAt: 0,
         }),
@@ -1905,6 +1913,11 @@ it.effect("ec_ws_symbols diagnostics use the read-only path below full-access/de
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-diag-modes-" });
+      // Inert workspace shims make the trusted-binary assertions observable; vcsRun is mocked.
+      const workspaceBinDir = path.join(workspaceRoot, "packages", "demo", "node_modules", ".bin");
+      yield* fs.makeDirectory(workspaceBinDir, { recursive: true });
+      yield* fs.writeFileString(path.join(workspaceBinDir, "effect-tsgo"), "");
+      yield* fs.writeFileString(path.join(workspaceBinDir, "effect-tsgo.cmd"), "");
       const packageDir = path.join(workspaceRoot, "packages", "demo");
       yield* fs.makeDirectory(path.join(packageDir, "src"), { recursive: true });
       yield* fs.writeFileString(path.join(packageDir, "tsconfig.json"), "{}");
@@ -1965,6 +1978,49 @@ it.effect("ec_ws_symbols diagnostics use the read-only path below full-access/de
           shells: childShell({ runtimeMode: "approval-required" }),
           subagentAssignedRole: "reviewer" as const,
         },
+        {
+          readOnly: true,
+          callerId: childThreadId,
+          shells: childShell({ runtimeMode: "approval-required", activeRunId: null }),
+          subagentAssignedRole: "reviewer" as const,
+        },
+        { readOnly: true, callerId: parentThreadId, modes: { activeRunId: null } },
+        {
+          readOnly: true,
+          callerId: parentThreadId,
+          shells: {
+            [parentThreadId]: {
+              ...liveThreadShell(parentThreadId),
+              projectId,
+              archivedAt: DateTime.makeUnsafe("2026-01-02T00:00:00.000Z"),
+            },
+          } satisfies Readonly<Record<string, OrchestrationV2ThreadShell>>,
+        },
+        {
+          readOnly: true,
+          callerId: parentThreadId,
+          providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+        },
+        {
+          readOnly: true,
+          callerId: parentThreadId,
+          clientAccess: "full-access" as const,
+          clientNarrowedTo: {
+            runtimeMode: "full-access" as const,
+            interactionMode: "plan" as const,
+          },
+        },
+        { readOnly: false, callerId: parentThreadId, clientAccess: "full-access" as const },
+        {
+          readOnly: true,
+          callerId: parentThreadId,
+          clientAccess: "full-access" as const,
+          clientNarrowedTo: {
+            runtimeMode: "auto-accept-edits" as const,
+            interactionMode: "default" as const,
+          },
+        },
+        { readOnly: true, callerId: parentThreadId, clientAccess: "auto-accept-edits" as const },
       ];
       for (const { readOnly, modes, ...layerInput } of cases) {
         run.mockClear();
@@ -1982,7 +2038,7 @@ it.effect("ec_ws_symbols diagnostics use the read-only path below full-access/de
             ),
           ),
         );
-        const label = JSON.stringify({ readOnly, modes, callerId: layerInput.callerId });
+        const label = JSON.stringify({ readOnly, modes, ...layerInput, shells: undefined });
         const commands = run.mock.calls.map(([input]) => input);
         const tsgo = commands.find((input) => input.command.includes("effect-tsgo"));
         expect(tsgo, label).toBeDefined();
@@ -1994,7 +2050,7 @@ it.effect("ec_ws_symbols diagnostics use the read-only path below full-access/de
             commands.some((input) => input.command === "cargo"),
             label,
           ).toBe(false);
-          expect(tsgo!.command, label).not.toContain(workspaceRoot);
+          expect(tsgo!.command, label).not.toContain(workspaceBinDir);
           expect(tsgo!.spawnCwd, label).toBeDefined();
           expect(tsgo!.args.slice(0, 2), label).toEqual(["tsrs", "-p"]);
         } else {
@@ -2003,6 +2059,7 @@ it.effect("ec_ws_symbols diagnostics use the read-only path below full-access/de
             commands.some((input) => input.command === "cargo"),
             label,
           ).toBe(true);
+          expect(tsgo!.command, label).toContain(workspaceBinDir);
           expect(tsgo!.spawnCwd, label).toBeUndefined();
         }
       }
@@ -4350,98 +4407,119 @@ windowsIntegration(
     ).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect.runIf(HostProcess.Platform.defaultValue() === "win32")(
-  "empty old normalizes safe path spellings and classifies publish failures",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-create-" });
-        const prepared: string[] = [];
-        let publishError: WorkspacePublisherError | undefined;
-        const layer = makeLayer({
-          callerId: parentThreadId,
-          workspaceRoot: root,
-          workspaceFileSystem: {
-            prepareMissing: (input) =>
-              Effect.sync(() => {
-                prepared.push(input.relativePath);
-                return {
-                  publish:
-                    publishError === undefined
-                      ? Effect.succeed({
-                          relativePath: input.relativePath,
-                          line: 1,
-                          endLine: 1,
-                          removedLines: 0,
-                          addedLines: 1,
-                          before: "",
-                          after: input.newText,
-                          changed: true,
-                        })
-                      : Effect.fail(publishError),
-                };
-              }),
-          },
-        });
-        const create = (path: string) =>
-          call("ec_ws_replace", { path, old: "", new: "x" }).pipe(Effect.provide(layer));
-        const swapCase = (value: string) =>
-          Array.from(value, (char) =>
-            char === char.toLowerCase() ? char.toUpperCase() : char.toLowerCase(),
-          ).join("");
-
-        expect(yield* create("./src/new.ts")).toEqual(expect.stringContaining("OK src/new.ts"));
-        expect(yield* create(`${swapCase(root)}\\src\\abs.ts`)).toEqual(
-          expect.stringContaining("OK src/abs.ts"),
+// Missing-file creation only exists on Windows servers, so every host runs it with win32 semantics.
+it.effect("empty old normalizes safe path spellings and classifies publisher failures", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-create-" });
+      const prepared: string[] = [];
+      let prepareError: WorkspacePublisherError | undefined;
+      let publishError: WorkspacePublisherError | undefined;
+      const layer = makeLayer({
+        callerId: parentThreadId,
+        workspaceRoot: root,
+        workspaceFileSystem: {
+          prepareMissing: (input) =>
+            prepareError !== undefined
+              ? Effect.fail(prepareError)
+              : Effect.sync(() => {
+                  prepared.push(input.relativePath);
+                  return {
+                    publish:
+                      publishError === undefined
+                        ? Effect.succeed({
+                            relativePath: input.relativePath,
+                            line: 1,
+                            endLine: 1,
+                            removedLines: 0,
+                            addedLines: 1,
+                            before: "",
+                            after: input.newText,
+                            changed: true,
+                          })
+                        : Effect.fail(publishError),
+                  };
+                }),
+        },
+      });
+      const create = (path: string) =>
+        call("ec_ws_replace", { path, old: "", new: "x" }).pipe(
+          Effect.provide(layer),
+          Effect.provideService(HostProcess.Platform, "win32"),
         );
-        expect(prepared).toEqual(["src/new.ts", "src/abs.ts"]);
+      const swapCase = (value: string) =>
+        Array.from(value, (char) =>
+          char === char.toLowerCase() ? char.toUpperCase() : char.toLowerCase(),
+        ).join("");
+      const winRoot = root.replaceAll("/", "\\");
 
-        for (const rejected of [
-          "../escape.ts",
-          "./../escape.ts",
-          "src/\0nul.ts",
-          NodePath.join(NodePath.dirname(root), "elsewhere.ts"),
-        ]) {
-          expect(yield* create(rejected), rejected).toMatchObject({ code: "invalid_request" });
-        }
-        expect(prepared).toHaveLength(2);
+      for (const [requested, relative] of [
+        ["./src/new.ts", "src/new.ts"],
+        [".\\src\\back.ts", "src/back.ts"],
+        [`${swapCase(winRoot)}\\src\\abs.ts`, "src/abs.ts"],
+        [`${winRoot}\\.\\src\\dot.ts`, "src/dot.ts"],
+        [`${root.replaceAll("\\", "/")}/src/slash.ts`, "src/slash.ts"],
+      ] as const) {
+        expect(yield* create(requested), requested).toEqual(
+          expect.stringContaining(`OK ${relative}`),
+        );
+      }
+      expect(prepared).toEqual([
+        "src/new.ts",
+        "src/back.ts",
+        "src/abs.ts",
+        "src/dot.ts",
+        "src/slash.ts",
+      ]);
 
-        for (const [error, code] of [
-          [
-            new WorkspacePublisherError({ detail: "Denied.", authorizationDenied: true }),
-            "capability_denied",
-          ],
-          [
-            new WorkspacePublisherError({
-              detail:
-                "Publication denied by workspace directory protections or filesystem permissions.",
-            }),
-            "capability_denied",
-          ],
-          [
-            new WorkspacePublisherError({ detail: "Workspace publisher reported an I/O failure." }),
-            "orchestration_error",
-          ],
-          [
-            new WorkspacePublisherError({
-              detail: "Publication outcome is unknown. Inspect the target before any further edit.",
-            }),
-            "orchestration_error",
-          ],
-          [
-            new WorkspacePublisherError({ detail: "Parent directory must already exist." }),
-            "invalid_request",
-          ],
-        ] as const) {
-          publishError = error;
-          expect(yield* create("src/failed.ts"), error.detail).toMatchObject({
-            code,
-            message: error.detail,
-          });
-        }
-      }),
-    ).pipe(Effect.provide(NodeServices.layer)),
+      for (const rejected of [
+        "../escape.ts",
+        "./../escape.ts",
+        "src/\0nul.ts",
+        "src/./new.ts",
+        "src//new.ts",
+        "src/new.ts/",
+        "D:outside.ts",
+        "src/stream.ts:alt",
+        "\\outside\\file.ts",
+        "\\\\server\\share\\file.ts",
+        `${winRoot}\\\\src\\new.ts`,
+        `${winRoot}-sibling\\new.ts`,
+        NodePath.join(NodePath.dirname(root), "elsewhere.ts"),
+      ]) {
+        expect(yield* create(rejected), rejected).toMatchObject({ code: "invalid_request" });
+      }
+      expect(prepared).toHaveLength(5);
+
+      const failures = [
+        [new WorkspacePublisherError({ detail: "Denied.", reason: "denied" }), "capability_denied"],
+        [
+          new WorkspacePublisherError({ detail: "Helper lost.", reason: "io" }),
+          "orchestration_error",
+        ],
+        [
+          new WorkspacePublisherError({ detail: "Bad spelling.", reason: "invalid" }),
+          "invalid_request",
+        ],
+      ] as const;
+      for (const [error, code] of failures) {
+        prepareError = error;
+        expect(yield* create("src/prepare.ts"), `prepare ${error.detail}`).toMatchObject({
+          code,
+          message: error.detail,
+        });
+      }
+      prepareError = undefined;
+      for (const [error, code] of failures) {
+        publishError = error;
+        expect(yield* create("src/publish.ts"), `publish ${error.detail}`).toMatchObject({
+          code,
+          message: error.detail,
+        });
+      }
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.live("reports an unsupported installation separately from required helper cases", () =>

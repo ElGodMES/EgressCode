@@ -106,6 +106,52 @@ const makeWslHost = Effect.gen(function* () {
   return { mountRoot, service, underWsl };
 });
 
+describe("resolveMissingFileRelativePath", () => {
+  const ok = (relativePath: string) => ({ relativePath });
+  const outside = { rejected: "outside" } as const;
+  const invalid = { rejected: "invalid" } as const;
+  it.each([
+    ["win32", "C:\\Repo", "./src/new.ts", ok("src/new.ts")],
+    ["win32", "C:\\Repo", ".\\.\\src\\new.ts", ok("src/new.ts")],
+    ["win32", "C:\\Repo", "c:\\rEPO\\src\\new.ts", ok("src/new.ts")],
+    ["win32", "C:\\Repo\\", "C:/Repo/src/new.ts", ok("src/new.ts")],
+    ["win32", "C:/Repo//", "C:\\Repo\\.\\src\\new.ts", ok("src/new.ts")],
+    ["win32", "C:\\", "C:\\src\\new.ts", ok("src/new.ts")],
+    ["win32", "\\\\Server\\Share\\Repo", "\\\\server\\share\\repo\\new.ts", ok("new.ts")],
+    ["win32", "C:\\\u00c9t\u00e9", "c:\\\u00e9T\u00c9\\new.ts", ok("new.ts")],
+    ["win32", "C:\\Repo", "C:\\Repo", ok("")],
+    ["win32", "C:\\\u0130x", "C:\\i\u0307x\\new.ts", outside],
+    ["win32", "C:\\Stra\u00dfe", "C:\\STRASSE\\new.ts", outside],
+    ["win32", "C:\\Repo", "C:\\Repo-sibling\\new.ts", outside],
+    ["win32", "C:\\Repo", "D:\\Repo\\new.ts", outside],
+    ["win32", "C:\\Repo", "\\Repo\\new.ts", outside],
+    ["win32", "C:\\Repo", "/Repo/new.ts", outside],
+    ["win32", "C:\\Repo", "\\\\server\\share\\new.ts", outside],
+    ["win32", "C:\\Repo", "D:outside.ts", invalid],
+    ["win32", "C:\\Repo", "C:\\Repo\\\\src\\new.ts", invalid],
+    ["win32", "C:\\Repo", "C:\\Repo\\src\\..\\..\\new.ts", invalid],
+    ["win32", "C:\\Repo", "src//new.ts", invalid],
+    ["win32", "C:\\Repo", "src/new.ts/", invalid],
+    ["win32", "C:\\Repo", "src/./new.ts", invalid],
+    ["win32", "C:\\Repo", "./../escape.ts", invalid],
+    ["win32", "C:\\Repo", "src/file.ts:stream", invalid],
+    ["win32", "C:\\Repo", "src/\0.ts", invalid],
+    ["linux", "/repo", "./src/new.ts", ok("src/new.ts")],
+    ["linux", "/repo/", "/repo/src/new.ts", ok("src/new.ts")],
+    ["linux", "/", "/src/new.ts", ok("src/new.ts")],
+    ["linux", "/repo", "/REPO/src/new.ts", outside],
+    ["linux", "/repo", "/repo-sibling/new.ts", outside],
+    ["linux", "/repo", "C:\\repo\\new.ts", invalid],
+    ["linux", "/repo", "src\\new.ts", invalid],
+    ["darwin", "/repo", "../escape.ts", invalid],
+    ["darwin", "/repo", "/repo/src/\0.ts", invalid],
+  ] as const)("%s root %j resolves %j", (platform, root, requested, expected) => {
+    expect(WorkspaceFileSystem.resolveMissingFileRelativePath(platform, root, requested)).toEqual(
+      expected,
+    );
+  });
+});
+
 it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (it) => {
   it.effect("refuses invalid missing-file requests before opening a publisher", () =>
     Effect.scoped(
@@ -116,13 +162,15 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
         const valid = { cwd, authority, relativePath: "target", newText: "" };
         for (const change of [
           { relativePath: "../target" },
+          { relativePath: "dir//target" },
+          { relativePath: "target:stream" },
           { line: 2 },
           { newText: "\0" },
           { newText: "\ud800" },
-          { newText: "z".repeat(16_001) },
+          { newText: "z".repeat(WorkspaceFileSystem.WORKSPACE_REPLACE_MAX_NEW_CHARS + 1) },
         ]) {
           const error = yield* Effect.flip(files.prepareMissing({ ...valid, ...change }));
-          expect(error._tag).toBe("WorkspacePublisherError");
+          expect(error).toMatchObject({ _tag: "WorkspacePublisherError", reason: "invalid" });
           expect(error.message).not.toContain("publisher unavailable");
         }
         expect(

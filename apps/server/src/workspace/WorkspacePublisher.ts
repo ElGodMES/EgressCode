@@ -41,9 +41,13 @@ export const WorkspacePublisherBinary = Context.Reference<string | undefined>(
   },
 );
 
+/** `denied` is an authorization refusal, `io` a server or helper fault, `invalid` a request it cannot serve. */
+const WorkspacePublisherFailureReason = Schema.Literals(["denied", "io", "invalid"]);
+type WorkspacePublisherFailureReason = typeof WorkspacePublisherFailureReason.Type;
+
 export class WorkspacePublisherError extends Schema.TaggedError<WorkspacePublisherError>()(
   "WorkspacePublisherError",
-  { detail: Schema.String, authorizationDenied: Schema.optional(Schema.Boolean) },
+  { detail: Schema.String, reason: WorkspacePublisherFailureReason },
 ) {
   override get message() {
     return this.detail;
@@ -51,23 +55,48 @@ export class WorkspacePublisherError extends Schema.TaggedError<WorkspacePublish
 }
 
 const unknown = "Publication outcome is unknown. Inspect the target before any further edit.";
-const statusMessages: Readonly<Record<number, string>> = {
-  3: "Unsupported path or text for missing-file creation.",
-  4: "Missing-file creation requires canonical plain directories on fixed local NTFS and supported path components.",
-  5: "Publication denied by workspace directory protections or filesystem permissions.",
-  7: "Workspace publisher reported an I/O failure.",
-  8: "Target file already exists and is empty; empty 'old' creates missing files only.",
-  9: "Target file already exists and is non-empty; provide a non-empty 'old' block to edit existing content.",
-  10: "Target already exists or another writer won publication. Inspect the target before editing.",
+const statusFailures: Readonly<
+  Record<number, { detail: string; reason: WorkspacePublisherFailureReason }>
+> = {
+  3: { detail: "Unsupported path or text for missing-file creation.", reason: "invalid" },
+  4: {
+    detail:
+      "Missing-file creation requires canonical plain directories on fixed local NTFS and supported path components.",
+    reason: "invalid",
+  },
+  5: {
+    detail: "Publication denied by workspace directory protections or filesystem permissions.",
+    reason: "denied",
+  },
+  7: { detail: "Workspace publisher reported an I/O failure.", reason: "io" },
+  8: {
+    detail: "Target file already exists and is empty; empty 'old' creates missing files only.",
+    reason: "invalid",
+  },
+  9: {
+    detail:
+      "Target file already exists and is non-empty; provide a non-empty 'old' block to edit existing content.",
+    reason: "invalid",
+  },
+  10: {
+    detail:
+      "Target already exists or another writer won publication. Inspect the target before editing.",
+    reason: "invalid",
+  },
 };
 
-const failure = (detail: string) => new WorkspacePublisherError({ detail });
+const failure = (detail: string, reason: WorkspacePublisherFailureReason) =>
+  new WorkspacePublisherError({ detail, reason });
+
+/** An unlisted status is a helper fault: the request may or may not have taken effect. */
+const workspacePublisherStatusFailure = (status: number, fallback: string) =>
+  new WorkspacePublisherError(statusFailures[status] ?? { detail: fallback, reason: "io" });
 
 export const openWorkspaceAuthority = (root: string) =>
   Effect.acquireRelease(
     Effect.tryPromise({
       try: () => NodeFS.promises.open(root, "r"),
-      catch: () => failure("Cannot open the selected workspace directory."),
+      catch: () => failure("Cannot open the selected workspace directory.", "io"),
     }),
     (handle) => Effect.promise(() => handle.close()),
   );
@@ -83,7 +112,10 @@ export const openWorkspacePublisher = Effect.fn("WorkspacePublisher.open")(funct
   launch: typeof spawnPublisher = spawnPublisher,
 ) {
   if ((yield* HostProcess.Platform) !== "win32") {
-    return yield* failure("Missing-file creation requires a Windows server on fixed local NTFS.");
+    return yield* failure(
+      "Missing-file creation requires a Windows server on fixed local NTFS.",
+      "invalid",
+    );
   }
   const binary =
     binaryOverride ??
@@ -92,11 +124,13 @@ export const openWorkspacePublisher = Effect.fn("WorkspacePublisher.open")(funct
       NodeSea.isSea() ? process.execPath : undefined,
       (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath,
     );
-  if (!binary) return yield* failure("Workspace publisher unavailable in this installation.");
+  if (!binary) {
+    return yield* failure("Workspace publisher unavailable in this installation.", "io");
+  }
   const spelling = configuredRoot.replaceAll("/", "\\");
   const root = Buffer.from(spelling);
   if (root.toString("utf8") !== spelling || spelling.length > 32_767) {
-    return yield* failure("Unsupported configured workspace root spelling.");
+    return yield* failure("Unsupported configured workspace root spelling.", "invalid");
   }
   const connection = yield* Effect.acquireRelease(
     Effect.try({
@@ -111,7 +145,7 @@ export const openWorkspacePublisher = Effect.fn("WorkspacePublisher.open")(funct
         const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
         return { child, stdin, stdout, closed };
       },
-      catch: () => failure("Workspace publisher unavailable at " + binary),
+      catch: () => failure("Workspace publisher unavailable at " + binary, "io"),
     }),
     ({ child, stdin, closed }) =>
       Effect.gen(function* () {
@@ -137,7 +171,8 @@ export const openWorkspacePublisher = Effect.fn("WorkspacePublisher.open")(funct
         if (result.done || result.value.length !== 1) throw new Error("Invalid ECP3 response");
         return (result.value as Buffer).readUInt8();
       },
-      catch: () => failure(publishing ? unknown : "Workspace publisher unavailable at " + binary),
+      catch: () =>
+        failure(publishing ? unknown : "Workspace publisher unavailable at " + binary, "io"),
     }).pipe(
       Effect.timeoutOrElse({
         duration: "30 seconds",
@@ -145,6 +180,7 @@ export const openWorkspacePublisher = Effect.fn("WorkspacePublisher.open")(funct
           Effect.fail(
             failure(
               publishing ? unknown : "Workspace publisher did not acknowledge the configured root.",
+              "io",
             ),
           ),
       }),
@@ -158,19 +194,21 @@ export const openWorkspacePublisher = Effect.fn("WorkspacePublisher.open")(funct
   if (ready === 5) {
     return yield* new WorkspacePublisherError({
       detail: "Selected workspace directory identity or access changed.",
-      authorizationDenied: true,
+      reason: "denied",
     });
   }
-  if (ready !== 0)
-    return yield* failure(
-      statusMessages[ready] ?? "Configured workspace root could not be opened.",
+  if (ready !== 0) {
+    return yield* workspacePublisherStatusFailure(
+      ready,
+      "Configured workspace root could not be opened.",
     );
+  }
   let used = false;
   const publishMissing = Effect.fn("WorkspacePublisher.publishMissing")(function* (
     components: readonly string[],
     contents: Uint8Array,
   ) {
-    if (used) return yield* failure("Workspace publisher lease has already been used.");
+    if (used) return yield* failure("Workspace publisher lease has already been used.", "io");
     used = true;
     const path = Buffer.from(components.join("\\"));
     const header = Buffer.alloc(9);
@@ -179,9 +217,9 @@ export const openWorkspacePublisher = Effect.fn("WorkspacePublisher.open")(funct
     header.writeUInt32LE(contents.length, 5);
     const status = yield* exchange(Buffer.concat([header, path, contents]), true);
     if (status === 1) return;
-    return yield* failure(
-      status === 6 ? "Parent directory must already exist." : (statusMessages[status] ?? unknown),
-    );
+    return yield* status === 6
+      ? failure("Parent directory must already exist.", "invalid")
+      : workspacePublisherStatusFailure(status, unknown);
   }, Effect.uninterruptible);
   return { publishMissing };
 });

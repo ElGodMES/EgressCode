@@ -57,6 +57,60 @@ it.live("reports a lost acknowledgement after publication and consumes the lease
   ).pipe(Effect.provideService(HostProcess.Platform, "win32"), Effect.provide(NodeServices.layer)),
 );
 
+it.live("classifies handshake and publication statuses for callers", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped();
+    const helper =
+      "const [ready, status] = process.argv.slice(1).map(Number);" +
+      "process.stdin.once('data', () => { process.stdout.write(Buffer.from([ready]));" +
+      "if (ready === 0) process.stdin.once('data', () => process.stdout.write(Buffer.from([status])));" +
+      "});";
+    const outcome = (ready: number, status: number) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const authority = yield* openWorkspaceAuthority(root);
+          const lease = yield* openWorkspacePublisher(
+            root,
+            authority,
+            false,
+            process.execPath,
+            (binary) =>
+              NodeChildProcess.spawn(binary, ["-e", helper, String(ready), String(status)], {
+                windowsHide: true,
+                stdio: ["pipe", "pipe", "ignore"],
+              }),
+          );
+          return yield* lease.publishMissing(["target"], Buffer.from("x"));
+        }),
+      ).pipe(
+        Effect.flip,
+        Effect.map(({ reason, detail }) => ({ reason, detail })),
+      );
+    const cases = [
+      [5, 0, "denied", "identity or access changed"],
+      [3, 0, "invalid", "Unsupported path"],
+      [7, 0, "io", "I/O failure"],
+      [42, 0, "io", "could not be opened"],
+      [0, 5, "denied", "Publication denied"],
+      [0, 6, "invalid", "Parent directory"],
+      [0, 7, "io", "I/O failure"],
+      [0, 9, "invalid", "already exists and is non-empty"],
+      [0, 42, "io", "outcome is unknown"],
+    ] as const;
+    for (const [ready, status, reason, detail] of cases) {
+      expect(yield* outcome(ready, status), `${ready}/${status}`).toEqual({
+        reason,
+        detail: expect.stringContaining(detail),
+      });
+    }
+  }).pipe(
+    Effect.scoped,
+    Effect.provideService(HostProcess.Platform, "win32"),
+    Effect.provide(NodeServices.layer),
+  ),
+);
+
 it.live("closes a ready helper without a publish frame when its scope is interrupted", () =>
   Effect.scoped(
     Effect.gen(function* () {
