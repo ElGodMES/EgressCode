@@ -6711,6 +6711,25 @@ describe("ReviewVerificationService checklist strike attribution", () => {
       outputs: [CLEAN],
     },
     {
+      name: "with an inert file matching a docs-only item",
+      run: verifyTypecheck("root", ["README.md"]),
+      outputs: [CLEAN],
+      checklistFiles: ["README.md"],
+    },
+    {
+      name: "with an inert file on an unscoped item",
+      run: verifyTypecheck("root", ["README.md"]),
+      outputs: [CLEAN],
+      checklistFiles: [],
+    },
+    {
+      name: "from a disjoint package for a docs-only item",
+      run: verifyTypecheck("other"),
+      outputs: [CLEAN],
+      checklistFiles: ["README.md"],
+      otherPackage: true,
+    },
+    {
       name: "with an inert explicit file of a mixed checklist item",
       run: verifyTypecheck("root", ["apps/app/README.md"]),
       outputs: [CLEAN],

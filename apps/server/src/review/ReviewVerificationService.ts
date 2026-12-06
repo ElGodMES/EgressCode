@@ -2476,7 +2476,7 @@ export const make = Effect.gen(function* () {
       platform: NodeJS.Platform,
     ) {
       const required = yield* resolveChecklistTypecheckDirs(scopeRoot, checklistScope);
-      if (required === undefined) return false;
+      if (required === undefined || required.length === 0) return false;
       const fold = (dir: string) =>
         platform === "win32" || platform === "darwin" ? dir.toLowerCase() : dir;
       const executed = new Set(
@@ -4668,21 +4668,27 @@ export const make = Effect.gen(function* () {
       // Explicit files elsewhere compile some other package, which proves nothing about the item,
       // and every package owning the item's TypeScript must have been checked.
       const coversChecklist =
-        checklistScope === undefined ||
-        ((yield* typecheckCoversChecklist(scopeRoot, checklistScope, executedStepCwds, platform)) &&
-          (files === undefined ||
-            files.some(
-              (file) =>
-                inChecklistScope(file) ||
-                checklistScope.some((entry) =>
-                  isChangedFileInChecklistScope(
-                    path.resolve(scopeRoot, entry),
-                    [path.resolve(candidateCwd, file)],
-                    scopeRoot,
-                    platform,
+        checklistScope === undefined
+          ? executedStepCwds.length > 0
+          : (yield* typecheckCoversChecklist(
+              scopeRoot,
+              checklistScope,
+              executedStepCwds,
+              platform,
+            )) &&
+            (files === undefined ||
+              files.some(
+                (file) =>
+                  inChecklistScope(file) ||
+                  checklistScope.some((entry) =>
+                    isChangedFileInChecklistScope(
+                      path.resolve(scopeRoot, entry),
+                      [path.resolve(candidateCwd, file)],
+                      scopeRoot,
+                      platform,
+                    ),
                   ),
-                ),
-            )));
+              ));
       // Only `error` diagnostics attribute a failure; a warning on a crashed run does not.
       const { target: targetErrors, unrelated: unrelatedErrors } = parsed.errorFailures;
       const attributableFailures = passed
