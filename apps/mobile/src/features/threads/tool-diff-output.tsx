@@ -3,6 +3,7 @@ import {
   tokenizeDiffCodeLine,
   type ParsedToolDiff,
   type ToolDiffHeader,
+  type ToolDiffHeaderFlag,
   type ToolDiffLine,
 } from "@egresscode/client-runtime/work-log/tool-diff";
 import { isJavaScriptReplTool } from "@egresscode/shared/toolActivity";
@@ -81,6 +82,44 @@ export function ToolCallArgsView(props: {
   );
 }
 
+export function ToolHeaderFlagsView(props: { readonly flags: ReadonlyArray<ToolDiffHeaderFlag> }) {
+  return Array.from(
+    new Map(props.flags.map((flag) => [JSON.stringify([flag.key, flag.value]), flag])),
+    ([key, flag]) => (
+      <Text
+        key={key}
+        selectable
+        className={
+          mono +
+          " max-w-full " +
+          muted +
+          (flag.key === null
+            ? flag.kind === "warning"
+              ? " rounded bg-adaptive-amber-500-a10-400-a10 px-1.5 py-px text-warning-foreground"
+              : " " + pill
+            : "")
+        }
+      >
+        {flag.key === null ? (
+          flag.value
+        ) : (
+          <>
+            {flag.key}=
+            <RNText
+              className={
+                flag.kind === "number" ? numeric : flag.kind === "ref" ? "text-foreground" : muted
+              }
+              style={flag.kind === "number" ? tabular : undefined}
+            >
+              {flag.value}
+            </RNText>
+          </>
+        )}
+      </Text>
+    ),
+  );
+}
+
 function DiffHeader({ header }: { readonly header: ToolDiffHeader }) {
   return (
     <View className="flex-row flex-wrap items-baseline gap-x-2 gap-y-1 border-b border-border-subtle px-2 py-1.5">
@@ -92,45 +131,7 @@ function DiffHeader({ header }: { readonly header: ToolDiffHeader }) {
           >
             {header.rangeLabel ?? header.emptyLabel}
           </Text>
-          {Array.from(
-            new Map(header.flags.map((flag) => [JSON.stringify([flag.key, flag.value]), flag])),
-            ([key, flag]) => (
-              <Text
-                key={key}
-                selectable
-                className={
-                  mono +
-                  " max-w-full " +
-                  muted +
-                  (flag.key === null
-                    ? flag.kind === "warning"
-                      ? " rounded bg-adaptive-amber-500-a10-400-a10 px-1.5 py-px text-warning-foreground"
-                      : " " + pill
-                    : "")
-                }
-              >
-                {flag.key === null ? (
-                  flag.value
-                ) : (
-                  <>
-                    {flag.key}=
-                    <RNText
-                      className={
-                        flag.kind === "number"
-                          ? numeric
-                          : flag.kind === "ref"
-                            ? "text-foreground"
-                            : muted
-                      }
-                      style={flag.kind === "number" ? tabular : undefined}
-                    >
-                      {flag.value}
-                    </RNText>
-                  </>
-                )}
-              </Text>
-            ),
-          )}
+          <ToolHeaderFlagsView flags={header.flags} />
         </>
       ) : (
         <>

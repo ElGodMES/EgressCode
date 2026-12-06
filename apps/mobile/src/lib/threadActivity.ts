@@ -47,6 +47,7 @@ import {
   isEcWsReplaceWorkEntry,
   isEcLessonReadWorkEntry,
 } from "@egresscode/client-runtime/work-log/tool-diff";
+import { isToolWorkspaceCardWorkEntry } from "@egresscode/client-runtime/work-log/tool-workspace";
 import type { ToolCallVisibility } from "@egresscode/contracts/settings";
 import {
   isEcMcpServerName,
@@ -928,7 +929,8 @@ function toFeedActivity(
     item.type === "dynamic_tool" &&
     toolGroupAction(workEntry) === "read" &&
     !isEcDiffWorkEntry(workEntry) &&
-    !isEcLessonReadWorkEntry(workEntry)
+    !isEcLessonReadWorkEntry(workEntry) &&
+    !isToolWorkspaceCardWorkEntry(workEntry)
       ? collectToolFilePaths(item).map((path) => formatInternalSpillOutputLabel(path) ?? path)
       : null;
   const getFullDetail = memoizeValue(() =>

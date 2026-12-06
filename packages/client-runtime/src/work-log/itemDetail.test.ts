@@ -339,3 +339,138 @@ describe("MCP app tool output", () => {
     expect(turnItemOutputText(bounded)).toBe("chart\n[image]");
   });
 });
+
+describe("workspace card toolCallLines deduplication", () => {
+  const search = {
+    toolName: "mcp__eccode__ec_ws_search",
+    status: "completed",
+    output: "1/4 hits, offset=20, next_cursor=21\nsrc/a.ts\n  3:5| const a = 1;",
+  } as const;
+
+  it("drops arguments the search card shows and keeps the query", () => {
+    expect(
+      toolCallLines({
+        ...search,
+        args: { query: "const a", path: "./src/a.ts", cursor: "20", glob: "*.ts" },
+      }).args,
+    ).toEqual([
+      ["query", "const a"],
+      ["glob", "*.ts"],
+    ]);
+  });
+
+  it("keeps a directory scope that differs from the single matched file", () => {
+    expect(toolCallLines({ ...search, args: { query: "a", path: "src" } }).args).toEqual([
+      ["query", "a"],
+      ["path", "src"],
+    ]);
+  });
+
+  it("drops map path and depth that repeat the header but keeps other options", () => {
+    expect(
+      toolCallLines({
+        toolName: "ec_ws_map",
+        status: "completed",
+        output: "apps/web (2 files, 1 dirs, depth 2)\nsrc/\n  a.ts (10B)\nb.ts",
+        args: { root: "C:\\Repo", path: "apps\\web\\", depth: 2, refresh: true },
+      }).args,
+    ).toEqual([
+      ["root", "C:\\Repo"],
+      ["refresh", "true"],
+    ]);
+  });
+
+  it("drops a map root that the header repeats when no path was given", () => {
+    expect(
+      toolCallLines({
+        toolName: "ec_ws_map",
+        status: "completed",
+        output: "C:/Repo (0 files, 0 dirs, depth 3)",
+        args: { root: "c:\\repo\\", depth: 1 },
+      }).args,
+    ).toEqual([["depth", "1"]]);
+  });
+
+  it("drops a single symbols file and the diagnostics switch", () => {
+    expect(
+      toolCallLines({
+        toolName: "ec_ws_symbols",
+        status: "completed",
+        output:
+          "src/a.ts (1 symbols)\n3 def a: const a = 1\ndiagnostics (0/0)\nNo owning tsconfig.json or Cargo package found in scope.",
+        args: { name: "a", path: "src/a.ts", diagnostics: true },
+      }).args,
+    ).toEqual([["name", "a"]]);
+  });
+
+  it.each([
+    { status: "running" },
+    { status: "failed" },
+    { failed: true },
+    { output: '{"error":"bad"}' },
+    { parsedWorkspace: null },
+  ] as const)("retains every argument when no card is shown: %j", (state) => {
+    const args = { query: "a", path: "src/a.ts", cursor: "20" };
+    expect(toolCallLines({ ...search, args, ...state }).args).toEqual(Object.entries(args));
+  });
+
+  it("does not treat a foreign server's search as a workspace card", () => {
+    const args = { query: "a", path: "src/a.ts", cursor: "20" };
+    expect(toolCallLines({ ...search, toolName: "mcp__github__ec_ws_search", args }).args).toEqual(
+      Object.entries(args),
+    );
+  });
+});
+
+describe("web search output text", () => {
+  it("shows a URL once when the title repeats it", () => {
+    expect(
+      turnItemOutputText({
+        ...toolItem(null),
+        type: "web_search",
+        patterns: ["https://example.com"],
+        results: [
+          { title: "https://example.com", url: "https://example.com", snippet: "Example" },
+          { title: "Docs", url: "https://example.com/docs" },
+        ],
+      }),
+    ).toBe("https://example.com\nExample\n\nDocs\nhttps://example.com/docs");
+  });
+
+  it("compares a padded URL to its title and has no detail without visible content", () => {
+    const item = {
+      ...toolItem(null),
+      type: "web_search",
+      patterns: [" "],
+      results: [{ title: "https://example.com", url: " https://example.com " }],
+    } as const;
+    expect(turnItemOutputText(item)).toBe("https://example.com");
+    expect(turnItemHasDetail(item)).toBe(true);
+    expect(turnItemHasDetail({ ...item, results: [{}] })).toBe(false);
+  });
+});
+
+describe("native search arguments", () => {
+  const grep = { toolName: "Grep", output: "Found 1 file\nsrc/a.ts" } as const;
+
+  it("drops the pattern a completed Grep card shows and keeps the rest", () => {
+    expect(
+      toolCallLines({
+        ...grep,
+        args: { pattern: "a", path: "src", glob: "*.ts" },
+        status: "completed",
+      }).args,
+    ).toEqual([
+      ["path", "src"],
+      ["glob", "*.ts"],
+    ]);
+  });
+
+  it.each([{ status: "failed" }, { status: "running" }, { failed: true }] as const)(
+    "keeps every Grep argument when %j",
+    (state) => {
+      const args = { pattern: "a", path: "src" };
+      expect(toolCallLines({ ...grep, args, ...state }).args).toEqual(Object.entries(args));
+    },
+  );
+});

@@ -3,6 +3,7 @@ import {
   tokenizeDiffCodeLine,
   type ParsedToolDiff,
   type ToolDiffHeader,
+  type ToolDiffHeaderFlag,
   type ToolDiffLine,
 } from "@egresscode/client-runtime/work-log/tool-diff";
 import { isJavaScriptReplTool } from "@egresscode/shared/toolActivity";
@@ -77,6 +78,37 @@ export function ToolCallArgs(props: {
   );
 }
 
+export function ToolHeaderFlags(props: { readonly flags: ReadonlyArray<ToolDiffHeaderFlag> }) {
+  return Array.from(
+    new Map(props.flags.map((flag) => [JSON.stringify([flag.key, flag.value]), flag])),
+    ([key, flag]) => (
+      <span
+        key={key}
+        className={cn(
+          "min-w-0 text-muted-foreground",
+          flag.key === null &&
+            (flag.kind === "warning"
+              ? "rounded bg-warning/15 px-1.5 py-px text-warning-foreground"
+              : "rounded bg-muted/70 px-1.5 py-px"),
+        )}
+      >
+        {flag.key === null ? (
+          flag.value
+        ) : (
+          <>
+            {flag.key}=
+            <span
+              className={flag.kind === "number" ? number : flag.kind === "ref" ? ref : undefined}
+            >
+              {flag.value}
+            </span>
+          </>
+        )}
+      </span>
+    ),
+  );
+}
+
 function DiffHeader({ header }: { readonly header: ToolDiffHeader }) {
   return (
     <div
@@ -93,36 +125,7 @@ function DiffHeader({ header }: { readonly header: ToolDiffHeader }) {
           ) : (
             <span className="text-muted-foreground">{header.emptyLabel}</span>
           )}
-          {Array.from(
-            new Map(header.flags.map((flag) => [JSON.stringify([flag.key, flag.value]), flag])),
-            ([key, flag]) => (
-              <span
-                key={key}
-                className={cn(
-                  "min-w-0 text-muted-foreground",
-                  flag.key === null &&
-                    (flag.kind === "warning"
-                      ? "rounded bg-warning/15 px-1.5 py-px text-warning-foreground"
-                      : "rounded bg-muted/70 px-1.5 py-px"),
-                )}
-              >
-                {flag.key === null ? (
-                  flag.value
-                ) : (
-                  <>
-                    {flag.key}=
-                    <span
-                      className={
-                        flag.kind === "number" ? number : flag.kind === "ref" ? ref : undefined
-                      }
-                    >
-                      {flag.value}
-                    </span>
-                  </>
-                )}
-              </span>
-            ),
-          )}
+          <ToolHeaderFlags flags={header.flags} />
         </>
       ) : (
         <>

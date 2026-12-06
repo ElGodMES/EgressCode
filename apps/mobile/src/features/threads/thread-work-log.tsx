@@ -72,7 +72,14 @@ import {
   isEcLessonReadWorkEntry,
   parseToolDiffOutput,
 } from "@egresscode/client-runtime/work-log/tool-diff";
+import {
+  fileSearchWorkspaceCard,
+  isToolWorkspaceCardWorkEntry,
+  parseToolWorkspaceResult,
+  webSearchWorkspaceCard,
+} from "@egresscode/client-runtime/work-log/tool-workspace";
 import { ToolCallArgsView, ToolDiffOutputView } from "./tool-diff-output";
+import { ToolWorkspaceOutputView } from "./tool-workspace-output";
 import { useMarkdownCodeHighlight } from "./markdownCodeHighlightState";
 import { highlightCommand, type HighlightedLines } from "../../lib/highlights";
 import {
@@ -1033,15 +1040,9 @@ function CommandCodeText({
   return <HighlightedCodeText code={code} lines={lines} />;
 }
 
-function HighlightedCodeText({
-  code,
-  lines,
-}: {
-  readonly code: string;
-  readonly lines: HighlightedLines | null;
-}) {
+function highlightedTokenNodes(lines: HighlightedLines) {
   let offset = 0;
-  const highlighted = lines?.flatMap((line, lineIndex) => {
+  return lines.flatMap((line, lineIndex) => {
     const separator = lineIndex > 0 ? "\n" : "";
     offset += separator.length;
     return [
@@ -1058,6 +1059,16 @@ function HighlightedCodeText({
       }),
     ];
   });
+}
+
+function HighlightedCodeText({
+  code,
+  lines,
+}: {
+  readonly code: string;
+  readonly lines: HighlightedLines | null;
+}) {
+  const highlighted = lines ? highlightedTokenNodes(lines) : undefined;
   return (
     <Text selectable className="font-mono text-2xs leading-normal text-foreground">
       {highlighted ?? code}
@@ -1189,7 +1200,8 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
   const isRead =
     toolGroupAction(row.workEntry) === "read" &&
     !isEcDiffWorkEntry(row.workEntry) &&
-    !isEcLessonReadWorkEntry(row.workEntry);
+    !isEcLessonReadWorkEntry(row.workEntry) &&
+    !isToolWorkspaceCardWorkEntry(row.workEntry);
   const shownItem = fetchedItem ?? row.projectedItem.item;
   const outputImages = expanded && fetchedItem ? turnItemOutputImages(fetchedItem) : [];
   const viewedImagePath = workEntryViewedImagePath(row.workEntry);
@@ -1220,6 +1232,25 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
           : undefined,
       )
     : null;
+  const toolFailed =
+    shownItem.type === "dynamic_tool" &&
+    (row.status === "failure" || ecToolResultIndicatesFailure(shownItem.output));
+  const parsedWorkspace = !expanded
+    ? null
+    : shownItem.type === "file_search"
+      ? fileSearchWorkspaceCard(shownItem)
+      : shownItem.type === "web_search"
+        ? webSearchWorkspaceCard(shownItem)
+        : shownItem.type === "dynamic_tool" && !parsedDiff
+          ? parseToolWorkspaceResult({
+              toolName: shownItem.toolName,
+              title: shownItem.title,
+              args: shownItem.input,
+              output: diffOutput,
+              status: shownItem.status,
+              failed: toolFailed,
+            })
+          : null;
   const call =
     expanded && !isRead && shownItem.type === "command_execution"
       ? toolCallLines({ command: shownItem.input })
@@ -1230,12 +1261,13 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
             title: shownItem.title,
             output: diffOutput,
             parsedDiff,
+            parsedWorkspace,
             status: shownItem.status,
-            failed: row.status === "failure" || ecToolResultIndicatesFailure(shownItem.output),
+            failed: toolFailed,
           })
-        : expanded && shownItem.type === "file_search"
+        : expanded && shownItem.type === "file_search" && !parsedWorkspace
           ? toolCallLines({ args: { pattern: shownItem.pattern } })
-          : expanded && shownItem.type === "web_search"
+          : expanded && shownItem.type === "web_search" && !parsedWorkspace
             ? toolCallLines({ args: { query: shownItem.patterns?.join(", ") } })
             : null;
   const callHasLines = Boolean(call && (call.command || call.args || call.argsText));
@@ -1243,8 +1275,11 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
     call && shownItem.type === "command_execution" && shownItem.exitCode
       ? shownItem.exitCode
       : null;
+  const searchCardShown =
+    parsedWorkspace !== null &&
+    (shownItem.type === "file_search" || shownItem.type === "web_search");
   const fullDetail =
-    expanded && !reasoning && !call && !row.workEntry.questionAnswer
+    expanded && !reasoning && !call && !searchCardShown && !row.workEntry.questionAnswer
       ? fetchedItem && !isRead
         ? formatItemFullDetail(row.projectedItem, fetchedItem)
         : row.getFullDetail()
@@ -1444,6 +1479,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
         fullDetail ||
         callHasLines ||
         parsedDiff ||
+        parsedWorkspace ||
         fetchedOutput ||
         (!streamsOutput && failedExitCode) ||
         viewedImagePath ||
@@ -1537,6 +1573,13 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
             {parsedDiff ? (
               <View className={cn((callHasLines || fullDetail) && "mt-1.5")}>
                 <ToolDiffOutputView diff={parsedDiff} />
+              </View>
+            ) : parsedWorkspace ? (
+              <View className={cn((callHasLines || fullDetail) && "mt-1.5")}>
+                <ToolWorkspaceOutputView
+                  card={parsedWorkspace}
+                  workspaceRoot={props.workspaceRoot}
+                />
               </View>
             ) : fetchedOutput ? (
               <Text
