@@ -22,7 +22,11 @@ function makeHarness(
   input = new NodeStream.PassThrough(),
 ) {
   const written: Array<string> = [];
-  const requests: Array<{ readonly headers: Headers; readonly body: string }> = [];
+  const requests: Array<{
+    readonly method: string;
+    readonly headers: Headers;
+    readonly body: string;
+  }> = [];
   const bridge = runAcpMcpStdioBridge({
     endpoint: "http://127.0.0.1:1/mcp",
     authorization: "Bearer bridge-test",
@@ -34,7 +38,11 @@ function makeHarness(
     },
     fetchImplementation: async (_url, init) => {
       const request = new Request("http://127.0.0.1:1/mcp", init);
-      requests.push({ headers: request.headers, body: String(init?.body ?? "") });
+      requests.push({
+        method: request.method,
+        headers: request.headers,
+        body: String(init?.body ?? ""),
+      });
       return responder(request);
     },
   });
@@ -231,6 +239,76 @@ describe("AcpMcpStdioBridge", () => {
         id: null,
         error: { code: -32700, message: "Parse error" },
       });
+    }),
+  );
+
+  it.effect("answers valid non-object JSON lines with Invalid Request without forwarding", () =>
+    Effect.gen(function* () {
+      const { input, written, requests, bridge } = makeHarness(
+        () => new Response(null, { status: 202 }),
+      );
+      const fiber = yield* Effect.forkChild(bridge);
+
+      input.end(`null\n123\n[]\n"text"\n`);
+      yield* Fiber.join(fiber);
+
+      expect(requests).toHaveLength(0);
+      expect(written.map((chunk) => JSON.parse(chunk))).toEqual(
+        Array.from({ length: 4 }, () => ({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32600, message: "Invalid Request" },
+        })),
+      );
+    }),
+  );
+
+  it.effect("terminates an established session with DELETE when stdin closes", () =>
+    Effect.gen(function* () {
+      const { input, requests, bridge } = makeHarness((request) =>
+        request.method === "DELETE"
+          ? new Response(null, { status: 204 })
+          : Response.json(
+              { jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-06-18" } },
+              { headers: { "mcp-session-id": "session-42" } },
+            ),
+      );
+      const fiber = yield* Effect.forkChild(bridge);
+
+      input.end(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" })}\n`);
+      yield* Fiber.join(fiber);
+
+      expect(requests.map((request) => request.method)).toEqual(["POST", "DELETE"]);
+      const terminate = requests[1]!;
+      expect(terminate.headers.get("mcp-session-id")).toBe("session-42");
+      expect(terminate.headers.get("mcp-protocol-version")).toBe("2025-06-18");
+      expect(terminate.headers.get("authorization")).toBe("Bearer bridge-test");
+    }),
+  );
+
+  it.effect("terminates an established session with DELETE when the bridge is interrupted", () =>
+    Effect.gen(function* () {
+      const callStarted = yield* Deferred.make<void>();
+      const { input, requests, bridge } = makeHarness((request) => {
+        if (request.method === "DELETE") return new Response(null, { status: 204 });
+        if (requests.length === 1) {
+          return Response.json(
+            { jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-06-18" } },
+            { headers: { "mcp-session-id": "session-42" } },
+          );
+        }
+        Deferred.doneUnsafe(callStarted, Effect.void);
+        return new Promise<Response>(() => {});
+      });
+      const fiber = yield* Effect.forkChild(bridge);
+
+      input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" })}\n`);
+      input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call" })}\n`);
+      yield* Deferred.await(callStarted);
+      yield* Fiber.interrupt(fiber);
+
+      expect(requests.map((request) => request.method)).toEqual(["POST", "POST", "DELETE"]);
+      expect(requests[2]!.headers.get("mcp-session-id")).toBe("session-42");
     }),
   );
 

@@ -2518,10 +2518,22 @@ const layerToolExposure = Layer.effect(
       () => {
         // The synchronous catalog callback runs in the search fiber before ranking or loading.
         const fiber = Fiber.getCurrent();
-        const allows = fiber && Context.getOrUndefined(fiber.context, ToolSearchCatalogFilter);
+        if (fiber === undefined) return [];
+        const allows = Context.getOrUndefined(fiber.context, ToolSearchCatalogFilter);
         if (allows === undefined) return [];
+        // Apply the EnabledWhen gate tools/list applies, so search never loads a hidden tool.
+        const client = Context.getOrUndefined(fiber.context, McpSchema.McpServerClient);
+        const profile = {
+          protocolVersion: client?.protocolVersion ?? "",
+          capabilities: client?.clientCapabilities ?? {},
+          clientInfo: client?.clientInfo,
+        };
         return server.tools
-          .filter(({ tool }) => allows(tool.name))
+          .filter(({ tool, annotations }) => {
+            if (!allows(tool.name)) return false;
+            const enabledWhen = Context.getOrUndefined(annotations, McpSchema.EnabledWhen);
+            return enabledWhen === undefined || enabledWhen(profile);
+          })
           .map(({ tool }) => ({ name: tool.name, description: tool.description ?? "" }));
       },
       () => server.notifications["notifications/tools/list_changed"]({}),

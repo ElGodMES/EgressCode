@@ -78,6 +78,7 @@ import * as ServerHttp from "../http.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { MCP_TOOL_EXPOSURE_HEADER } from "@egresscode/provider-core/server/mcpSession";
 import { runAcpMcpStdioBridge } from "./AcpMcpStdioBridge.ts";
+import { callerInlineCapBytes } from "./acpCallers.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import { CodexLessonTurn, LESSON_CREATION_RECEIPT } from "./lessonCreationReceipt.ts";
@@ -109,6 +110,35 @@ import { ScratchpadToolkit } from "./toolkits/scratchpad/tools.ts";
 import { teamScratchpadScope } from "../teamScratchpadStore.ts";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
 import { WorkspaceToolkit } from "./toolkits/workspace/tools.ts";
+
+const UNIVERSAL_READ_CAP_BYTES = callerInlineCapBytes({ providerInstanceId: undefined });
+
+/** Asserts a byte-capped `rN` fixture page and returns its last delivered line. */
+const expectCappedReadPage = (
+  text: string,
+  file: string,
+  startLine: number,
+  requestedEndLine: number,
+  totalLines: number,
+): number => {
+  expect(Buffer.byteLength(JSON.stringify(text))).toBeLessThanOrEqual(UNIVERSAL_READ_CAP_BYTES);
+  const header = text.split("\n", 1)[0] ?? "";
+  const match = new RegExp(
+    `^${file.replaceAll(".", "\\.")} L${startLine}-(\\d+)/${totalLines} \\(text, \\d+B, truncated, next_start_line=(\\d+)\\)$`,
+  ).exec(header);
+  expect(match, header).not.toBeNull();
+  const endLine = Number(match![1]);
+  expect(endLine).toBeLessThan(requestedEndLine);
+  expect(Number(match![2])).toBe(endLine + 1);
+  const rows = text.split("\n").filter((line) => /^\d+\| /.test(line));
+  expect(rows).toEqual(
+    Array.from(
+      { length: endLine - startLine + 1 },
+      (_, i) => `${startLine + i}| r${startLine + i}`,
+    ),
+  );
+  return endLine;
+};
 
 const environmentId = EnvironmentId.make("environment-mcp-test");
 const threadId = ThreadId.make("thread-mcp-test");
@@ -2294,6 +2324,10 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         tool("delegate_task", "Delegates a task."),
         tool("preview_open", "Opens a browser preview."),
         tool("schedule_task", "Schedules a task."),
+        tool("outside_probe", "Zebracorn outside client probe.").annotate(
+          McpSchema.EnabledWhen,
+          McpInvocationContext.hiddenFromThreads,
+        ),
       );
       const reads = McpToolAccess.reads(() => Effect.succeed({}));
       const serverLayer = McpHttpServer.layerMcpTransport(
@@ -2320,6 +2354,7 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
               delegate_task: reads,
               preview_open: reads,
               schedule_task: reads,
+              outside_probe: reads,
             }),
           ),
           McpHttpServer.layerToolSearch,
@@ -2365,7 +2400,7 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
               "application/json",
             ),
           });
-          const rpc = (method: string, params: object) =>
+          const rpcText = (method: string, params: object) =>
             httpClient
               .post("/mcp", {
                 headers: {
@@ -2378,18 +2413,21 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
                   "application/json",
                 ),
               })
-              .pipe(
-                Effect.flatMap((response) => response.text),
-                // tool_search answers over SSE, after its list_changed notification.
-                Effect.map((text): unknown =>
-                  text
-                    .split("\n")
-                    .filter((line) => line.startsWith("data: ") || line.startsWith("{"))
-                    .map((line) => JSON.parse(line.replace(/^data: /u, "")) as { id?: number })
-                    .find((message) => message.id === 2),
-                ),
-              );
+              .pipe(Effect.flatMap((response) => response.text));
+          const rpc = (method: string, params: object) =>
+            rpcText(method, params).pipe(
+              // tool_search answers over SSE, after its list_changed notification.
+              Effect.map((text): unknown =>
+                text
+                  .split("\n")
+                  .filter((line) => line.startsWith("data: ") || line.startsWith("{"))
+                  .map((line) => JSON.parse(line.replace(/^data: /u, "")) as { id?: number })
+                  .find((message) => message.id === 2),
+              ),
+            );
           return {
+            searchText: (query: string) =>
+              rpcText("tools/call", { name: "tool_search", arguments: { query } }),
             listed: rpc("tools/list", {}).pipe(
               Effect.map((body) =>
                 (body as { result: { tools: ReadonlyArray<{ name: string }> } }).result.tools
@@ -2462,6 +2500,7 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         "ec_thread_search",
         "ec_verify",
         "ec_verify_diff",
+        "outside_probe",
         "preview_open",
         "schedule_task",
       ].sort();
@@ -2475,6 +2514,21 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
       ).toEqual({ tools: [{ name: "preview_open", description: "Opens a browser preview." }] });
       expect(yield* deferring.listed).toEqual([...directDeferred, "preview_open"].sort());
       expect(yield* other.listed).toEqual(orchestratorCore);
+
+      // An EnabledWhen-hidden tool is neither found nor loaded, so no list_changed goes out.
+      const hiddenSearch = yield* deferring.searchText("zebracorn outside_probe");
+      expect(hiddenSearch).not.toContain("notifications/tools/list_changed");
+      expect(hiddenSearch).not.toContain("outside_probe");
+      expect(
+        (yield* deferring.call("tool_search", { query: "zebracorn" })).structuredContent,
+      ).toEqual({ tools: [] });
+      expect(yield* deferring.listed).toEqual([...directDeferred, "preview_open"].sort());
+      expect(yield* deferring.searchText("workbench")).toContain(
+        "notifications/tools/list_changed",
+      );
+      expect(yield* deferring.listed).toEqual(
+        [...directDeferred, "component_workbench", "preview_open"].sort(),
+      );
 
       for (const deferred of [false, true]) {
         const inspector = yield* session("inspectorToken", deferred);
@@ -4552,8 +4606,13 @@ it.effect(
         });
         expect(atMaxRes.error).toBeUndefined();
         expect(atMaxRes.result?.isError).toBe(false);
-        expect(atMaxRes.result?.content?.[0]?.text).toContain(
-          `huge.txt L10-${10 + MAX_READ_LINES - 1}/4500`,
+        // The universal inline byte cap pages the window before the 1500-line limit.
+        const atMaxEnd = expectCappedReadPage(
+          atMaxRes.result?.content?.[0]?.text ?? "",
+          "huge.txt",
+          10,
+          10 + MAX_READ_LINES - 1,
+          4500,
         );
         const atMaxAttrs = Object.fromEntries(
           traced.spans.slice(spansBeforeAtMax).find((span) => span.name === "mcp.tool.ec_ws_read")
@@ -4561,6 +4620,19 @@ it.effect(
         );
         expect(atMaxAttrs["mcp.sanitizer.coercions_count"]).toBe(1);
         expect(atMaxAttrs["mcp.sanitizer.coercion_kinds"]).toBe("read_end_line_normalized");
+
+        // next_start_line resumes contiguously with no gap or repeated line.
+        const atMaxNext = yield* callMain("ec_ws_read", {
+          path: "huge.txt",
+          start_line: atMaxEnd + 1,
+          end_line: 10 + MAX_READ_LINES - 1,
+        });
+        expect(atMaxNext.result?.isError).toBe(false);
+        const atMaxNextText = atMaxNext.result?.content?.[0]?.text ?? "";
+        expect(atMaxNextText.split("\n", 1)[0]).toMatch(
+          new RegExp(`^huge\\.txt L${atMaxEnd + 1}-${10 + MAX_READ_LINES - 1}/4500 `),
+        );
+        expect(atMaxNextText.split("\n")[1]).toBe(`${atMaxEnd + 1}| r${atMaxEnd + 1}`);
 
         // Synthesized end_line beyond MAX_READ_LINES with non-one start_line clamps cleanly.
         const spansBeforeClamped = traced.spans.length;
@@ -4571,8 +4643,12 @@ it.effect(
         });
         expect(clampedRes.error).toBeUndefined();
         expect(clampedRes.result?.isError).toBe(false);
-        expect(clampedRes.result?.content?.[0]?.text).toContain(
-          `huge.txt L100-${100 + MAX_READ_LINES - 1}/4500`,
+        expectCappedReadPage(
+          clampedRes.result?.content?.[0]?.text ?? "",
+          "huge.txt",
+          100,
+          100 + MAX_READ_LINES - 1,
+          4500,
         );
         const clampedAttrs = Object.fromEntries(
           traced.spans.slice(spansBeforeClamped).find((span) => span.name === "mcp.tool.ec_ws_read")
@@ -4590,7 +4666,13 @@ it.effect(
           const ok1500 = yield* callMain("ec_ws_read", args);
           expect(ok1500.error).toBeUndefined();
           expect(ok1500.result?.isError).toBe(false);
-          expect(ok1500.result?.content?.[0]?.text).toContain(`huge.txt L1-${MAX_READ_LINES}/4500`);
+          expectCappedReadPage(
+            ok1500.result?.content?.[0]?.text ?? "",
+            "huge.txt",
+            1,
+            MAX_READ_LINES,
+            4500,
+          );
         }
 
         for (const invalidArgs of [
@@ -4614,7 +4696,8 @@ it.effect(
           expect(rejectedText).toContain(`<= ${MAX_READ_LINES}`);
         }
 
-        // Twelve short slices fit the combined line budget.
+        // Twelve short slices fit the combined line budget; the inline byte cap then pages
+        // every slice with its own contiguous continuation.
         const sliceLen = Math.floor(MAX_BATCH_READ_LINES / MAX_BATCH_READ_SLICES);
         const batchOk = yield* callMain("ec_ws_read", {
           reads: Array.from({ length: MAX_BATCH_READ_SLICES }, (_, index) => {
@@ -4630,10 +4713,15 @@ it.effect(
         expect(batchOk.error).toBeUndefined();
         expect(batchOk.result?.isError).toBe(false);
         const batchText = batchOk.result?.content?.[0]?.text ?? "";
-        expect(batchText).toContain(`huge.txt L1-${sliceLen}/4500`);
-        expect(batchText).toContain(`huge.txt L${4500 - sliceLen + 1}-4500/4500`);
-        const rows = batchText.split("\n").filter((line) => /^\d+\| /.test(line));
-        expect(rows).toEqual(Array.from({ length: 4500 }, (_, i) => `${i + 1}| r${i + 1}`));
+        expect(Buffer.byteLength(JSON.stringify(batchText))).toBeLessThanOrEqual(
+          UNIVERSAL_READ_CAP_BYTES,
+        );
+        const batchBlocks = batchText.split("\n\n");
+        expect(batchBlocks).toHaveLength(MAX_BATCH_READ_SLICES);
+        batchBlocks.forEach((block, index) => {
+          const start = index * sliceLen + 1;
+          expectCappedReadPage(block, "huge.txt", start, start + sliceLen - 1, 4500);
+        });
 
         const decodeScratchpadRead = Schema.decodeUnknownEffect(
           Schema.Struct({ notes: Schema.String, truncated: Schema.Boolean }),
@@ -4643,9 +4731,16 @@ it.effect(
           expect(read.error).toBeUndefined();
           expect(read.result?.isError).toBe(false);
           const page = yield* decodeScratchpadRead(read.result?.structuredContent);
+          // The schema accepts 983,040 bytes; the universal inline cap keeps the newest tail.
           expect(page.truncated).toBe(true);
-          expect(Buffer.byteLength(page.notes, "utf8")).toBe(983_040);
-          expect(page.notes).toBe(scratchpadTail);
+          expect(
+            Buffer.byteLength(JSON.stringify(read.result?.structuredContent), "utf8"),
+          ).toBeLessThanOrEqual(UNIVERSAL_READ_CAP_BYTES);
+          const hint = `[Older scratchpad text omitted to fit the ${UNIVERSAL_READ_CAP_BYTES}-byte ACP inline budget.`;
+          expect(page.notes.startsWith(hint)).toBe(true);
+          const body = page.notes.slice(page.notes.indexOf("\n\n") + 2);
+          expect(body.length).toBeGreaterThan(UNIVERSAL_READ_CAP_BYTES / 2);
+          expect(scratchpadTail.endsWith(body)).toBe(true);
         }
         const oversizedRead = yield* callMain("ec_scratchpad", {
           action: "read",
@@ -5018,7 +5113,8 @@ it.effect(
           notes: "notes",
         });
 
-        // Advancing activeRunId resets both call budget and ec_ws_read deduplication.
+        // Advancing activeRunId resets the per-run call budget and inspector short-circuit.
+        // Session-partitioned read dedup survives, after one read to verify the file signature.
         activeRunId = RunId.make("run-insp-2");
         const resetRead = yield* callInspector("ec_ws_read", {
           path: "notes.txt",
@@ -5026,10 +5122,23 @@ it.effect(
           end_line: 40,
         });
         expect(resetRead.isError).toBe(false);
-        expect(textOf(resetRead)).toContain("1| line 1");
-        expect(textOf(resetRead)).not.toContain("already read earlier in this run");
+        expect(textOf(resetRead)).toContain(
+          "notes.txt: already read earlier in this conversation at L1-L60",
+        );
+        expect(textOf(resetRead)).not.toContain("Inspector budget exceeded");
         expect(textOf(resetRead)).not.toContain("[Inspector budget warning:");
         expect(notesDiskReads).toBe(readsBeforeBlockedRead + 1);
+
+        const forcedRead = yield* callInspector("ec_ws_read", {
+          path: "notes.txt",
+          start_line: 1,
+          end_line: 40,
+          force: true,
+        });
+        expect(forcedRead.isError).toBe(false);
+        expect(textOf(forcedRead)).toContain("1| line 1");
+        expect(textOf(forcedRead)).not.toContain("[Inspector budget warning:");
+        expect(notesDiskReads).toBe(readsBeforeBlockedRead + 2);
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
@@ -5178,27 +5287,28 @@ it.effect(
             .map((block) => block.text)
             .join("\n");
 
-        // Read 1: 1,500 lines (< 2,000 warning threshold).
+        // Read 1: a 1,500-line request (< 2,000 warning threshold) that the inline byte cap
+        // pages early; only delivered lines count as read.
         const r1 = yield* callInspector("ec_ws_read", {
           path: "huge.txt",
           start_line: 1,
           max_lines: MAX_READ_LINES,
         });
         expect(r1.isError).toBe(false);
-        expect(textOf(r1)).toContain(`huge.txt L1-${MAX_READ_LINES}/3500`);
+        const r1End = expectCappedReadPage(textOf(r1), "huge.txt", 1, MAX_READ_LINES, 3500);
         expect(textOf(r1)).not.toContain("[inspector_budget:");
         expect(hugeDiskReads).toBe(1);
 
-        // Read 2: overlaps [1400..1500] and trims to [1501..2200] (700 lines > old 200 cap).
-        // Cumulative 2,200 lines triggers the 2,000-line soft wrap-up warning.
+        // Read 2: overlaps the delivered [1400..r1End] and trims to the contiguous remainder
+        // [r1End+1..2200]. Cumulative 2,200 lines triggers the 2,000-line soft wrap-up warning.
         const r2 = yield* callInspector("ec_ws_read", {
           path: "huge.txt",
           start_line: 1_400,
           end_line: 2_200,
         });
         expect(r2.isError).toBe(false);
-        expect(textOf(r2)).toContain("[huge.txt L1400-1500 already read earlier in this run]");
-        expect(textOf(r2)).toContain("huge.txt L1501-2200/3500");
+        expect(textOf(r2)).toContain(`[huge.txt L1400-${r1End} already read earlier in this run]`);
+        expect(textOf(r2)).toContain(`huge.txt L${r1End + 1}-2200/3500`);
         expect(textOf(r2)).toContain("[inspector_budget: 2/25 calls, 2200/3000 lines");
         expect(hugeDiskReads).toBe(2);
 

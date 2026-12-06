@@ -42,6 +42,7 @@ interface JsonRpcEnvelope {
 
 const MCP_PROTOCOL_VERSION = "2025-06-18";
 export const MCP_BRIDGE_HEADERS_TIMEOUT_MS = 15 * 60 * 1_000;
+const SESSION_TERMINATE_TIMEOUT_MS = 5_000;
 
 interface UndiciAgent {
   close(): Promise<void>;
@@ -259,6 +260,29 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
       let protocolVersion: string | null = null;
       const running = new Set<Fiber.Fiber<void>>();
 
+      // Added after the fetch resource so the DELETE runs before its agent closes, on EOF or
+      // interruption alike. Bounded so a stalled server cannot hold the process open.
+      yield* Effect.addFinalizer(() =>
+        Effect.suspend(() => {
+          if (sessionId === null) return Effect.void;
+          const headers = {
+            accept: "application/json, text/event-stream",
+            authorization: options.authorization,
+            "mcp-session-id": sessionId,
+            ...(protocolVersion === null ? {} : { "mcp-protocol-version": protocolVersion }),
+          };
+          return Effect.tryPromise({
+            try: (signal) =>
+              fetchImplementation(options.endpoint, { method: "DELETE", headers, signal }),
+            catch: bridgeError,
+          }).pipe(
+            Effect.flatMap(discardResponseBody),
+            Effect.timeout(SESSION_TERMINATE_TIMEOUT_MS),
+            Effect.ignore,
+          );
+        }),
+      );
+
       const writeMessage = (message: unknown): Effect.Effect<void> =>
         Effect.sync(() => {
           options.output.write(`${JSON.stringify(message)}\n`);
@@ -363,7 +387,10 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
           return yield* respondWithError(null, "Parse error", -32700);
         }
         const envelope = asEnvelope(parsed.value);
-        if (envelope === null) return;
+        // A non-object message, including an empty batch, is a JSON-RPC Invalid Request.
+        if (envelope === null || (Array.isArray(envelope) && envelope.length === 0)) {
+          return yield* respondWithError(null, "Invalid Request", -32600);
+        }
         const isResponse =
           envelope.id !== undefined && ("result" in envelope || "error" in envelope);
         const isSessionHandshake =
