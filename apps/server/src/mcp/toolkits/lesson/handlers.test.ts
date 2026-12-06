@@ -561,6 +561,18 @@ it.effect("reuses startup and cross-run lessons only in the same provider conver
       const parent = makeLayer({ callerId: parentThreadId, workspaceRoot: root, runs });
       const other = makeLayer({ callerId: childThreadId, workspaceRoot: root, runs });
       const read = (params: Record<string, unknown> = {}) => call("ec_lesson_read", params);
+      for (const provider of ["antigravity", "acpRegistry"]) {
+        const acpCaller = makeLayer({
+          callerId: parentThreadId,
+          providerInstanceId: ProviderInstanceId.make(provider),
+          workspaceRoot: root,
+          runs,
+        });
+        expect(yield* read().pipe(Effect.provide(acpCaller))).toMatchObject({
+          deduplicated: true,
+          note: expect.stringContaining("startup context"),
+        });
+      }
       expect(yield* read().pipe(Effect.provide(parent))).toMatchObject({
         deduplicated: true,
         note: expect.stringContaining("startup context"),

@@ -893,7 +893,7 @@ const handlers = {
           problemGroup: input.problemGroup,
           model: input.model,
           limit,
-          maxBytes: pageMaxBytes,
+          maxBytes,
         };
         // Check and record without yielding so concurrent calls cannot both miss.
         const dedup = runState.checkLessonRead({
