@@ -4340,3 +4340,44 @@ it.effect(
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.effect.each([
+  ["a plain read", {}],
+  ["a ranked query", { query: "boundary" }],
+  ["a kind filter", { kind: "note" }],
+] as const)("excludes the entry stamped exactly at 'since' on %s of indexed notes", ([, filter]) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "team-store-since-" });
+      const configLayer = ServerConfig.ServerConfig.layerTest(tempDir, tempDir);
+      yield* Effect.gen(function* () {
+        const scope = yield* teamScratchpadScope(teamThreadId);
+        const first = yield* mutateTeamScratchpad(scope, {
+          action: "append",
+          author: "Coder",
+          note: "boundary note one",
+          kind: "note",
+        });
+        yield* TestClock.adjust(Duration.minutes(1));
+        const second = yield* mutateTeamScratchpad(scope, {
+          action: "append",
+          author: "Coder",
+          note: "boundary note two",
+          kind: "note",
+        });
+        const all = yield* readTeamScratchpadNotes(scope, { kind: "note" });
+        const firstTs = all.entries?.find((entry) => entry.metadata?.id === first.entryId);
+        expect(firstTs?.timestampMs).toBeDefined();
+
+        const since = DateTime.formatIso(DateTime.makeUnsafe(firstTs!.timestampMs!));
+        const page = yield* readTeamScratchpadNotes(scope, { ...filter, since });
+        expect(page.notes).not.toContain("boundary note one");
+        expect(page.notes).toContain("boundary note two");
+        if (page.entries !== undefined) {
+          expect(page.entries.map((entry) => entry.metadata?.id)).toEqual([second.entryId]);
+        }
+      }).pipe(Effect.provide(configLayer));
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);

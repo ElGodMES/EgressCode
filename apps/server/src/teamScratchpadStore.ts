@@ -5703,7 +5703,7 @@ const loadEvaluatedScratchpadCandidates = Effect.fn(
     }
     if (filters.sinceMs !== undefined && filters.sinceMs !== null) {
       const ts = source.timestampMs ?? indexed?.timestampMs;
-      if (ts === undefined || ts < filters.sinceMs) continue;
+      if (ts === undefined || ts <= filters.sinceMs) continue;
     }
     const staleness = yield* evaluateMetadataStaleness(
       baseMetadata,
