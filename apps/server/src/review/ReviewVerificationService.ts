@@ -2093,6 +2093,57 @@ export class ReviewVerificationService extends Context.Service<
 const VERIFY_PAGE_SNAPSHOT_TTL_MS = 15 * 60_000;
 const VERIFY_PAGE_SNAPSHOT_LIMIT = 32;
 
+type VitestZeroExecution =
+  | { readonly kind: "none_collected" }
+  | { readonly kind: "all_skipped"; readonly total: number }
+  | { readonly kind: "silent" };
+
+const countVitestSegments = (segments: string, label: RegExp): number =>
+  segments
+    .split("|")
+    .map((segment) => label.exec(segment.trim()))
+    .reduce((sum, match) => sum + (match === null ? 0 : Number(match[1])), 0);
+
+// Recognizes only known default-reporter zero-execution shapes; unrecognized non-empty
+// output (other reporters, truncated tails) is left to the exit code.
+const detectVitestZeroExecution = (input: {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly outputTruncated: boolean;
+}): VitestZeroExecution | undefined => {
+  const text = stripAnsi(`${input.stdout}\n${input.stderr}`);
+  if (text.trim() === "") return input.outputTruncated ? undefined : { kind: "silent" };
+  let testsSummary: { readonly total: number; readonly executed: number } | undefined;
+  let noneCollected = false;
+  let fileSummaryExecuted: number | undefined;
+  for (const line of text.split(/\r?\n/)) {
+    const tests = /^\s*Tests\s+(.+?)\s+\((\d+)\)\s*$/.exec(line);
+    if (tests !== null) {
+      testsSummary = {
+        total: Number(tests[2]),
+        executed: countVitestSegments(tests[1]!, /^(\d+)\s+(?:passed|failed)\b/),
+      };
+      continue;
+    }
+    if (/^\s*Tests\s+no tests\s*$/i.test(line) || /^\s*No test files found\b/i.test(line)) {
+      noneCollected = true;
+      continue;
+    }
+    const testFiles = /^\s*Test Files\s+(.+?)\s+\((\d+)\)\s*$/.exec(line);
+    if (testFiles !== null) {
+      fileSummaryExecuted = countVitestSegments(testFiles[1]!, /^(\d+)\s+(?:passed|failed)\b/);
+    }
+  }
+  if (testsSummary !== undefined) {
+    if (testsSummary.executed > 0) return undefined;
+    return testsSummary.total === 0
+      ? { kind: "none_collected" }
+      : { kind: "all_skipped", total: testsSummary.total };
+  }
+  if (noneCollected || fileSummaryExecuted === 0) return { kind: "none_collected" };
+  return undefined;
+};
+
 interface VerifyPageSnapshot {
   readonly expiresAtMs: number;
   readonly issuedOffsets: Set<number>;
@@ -4119,15 +4170,15 @@ export const make = Effect.gen(function* () {
         let counts = params.counts;
         const allFailures: Array<ScopedVerifyFailure> = [...params.allFailures];
         const effectiveRoot = diffWorkspace?.effectiveRoot ?? candidateCwd;
-        let forbiddenViolationsCount = 0;
+        const forbiddenFailures: Array<ScopedVerifyFailure> = [];
 
         if (diffWorkspace !== undefined) {
           const forbiddenViolations = yield* scanDiffEvidence({ ...diffWorkspace, linkedItem });
-          forbiddenViolationsCount = forbiddenViolations.length;
           if (forbiddenViolations.length > 0) {
             for (const violation of forbiddenViolations) {
-              allFailures.push(toForbiddenDiffScopedFailure(violation));
+              forbiddenFailures.push(toForbiddenDiffScopedFailure(violation));
             }
+            allFailures.push(...forbiddenFailures);
             counts = {
               ...counts,
               errors: counts.errors + forbiddenViolations.length,
@@ -4139,14 +4190,20 @@ export const make = Effect.gen(function* () {
 
         // Preserve overall exit failure on unrelated package errors without tripping item rollback.
         const protocolPassed =
-          passed || (params.failedSolelyOutOfScope === true && forbiddenViolationsCount === 0);
-        // A run that executed no tests is neither a pass receipt nor a circuit-breaker strike.
+          passed || (params.failedSolelyOutOfScope === true && forbiddenFailures.length === 0);
+        // A run that executed no tests is neither a pass receipt nor a strike by itself,
+        // but forbidden diff violations found alongside it are still recorded on their own.
+        const nonEvidenceRun = params.skipProtocolOutcome === true;
         if (
           !(params.vpUnavailable === true && protocolPassed) &&
-          params.skipProtocolOutcome !== true
+          (!nonEvidenceRun || forbiddenFailures.length > 0)
         ) {
           const rootErrorSignature = !protocolPassed
-            ? deriveScopedRootErrorSignature(allFailures, params.command, exitCode)
+            ? deriveScopedRootErrorSignature(
+                nonEvidenceRun ? forbiddenFailures : allFailures,
+                params.command,
+                exitCode,
+              )
             : "";
           const summary =
             protocolPassed && !passed
@@ -4252,6 +4309,16 @@ export const make = Effect.gen(function* () {
       },
     );
 
+    const hasTestTarget =
+      input.testName !== undefined || (files !== undefined && files.length > 0);
+    const describeTestTarget = () => {
+      const target = [
+        ...(input.testName !== undefined ? [`-t ${JSON.stringify(input.testName)}`] : []),
+        ...(files !== undefined && files.length > 0 ? [`files ${files.join(", ")}`] : []),
+      ];
+      return target.length > 0 ? ` for ${target.join(" and ")}` : "";
+    };
+
     if (input.mode === "test") {
       const args: Array<string> = ["test", "run"];
       if (input.testName !== undefined) {
@@ -4270,7 +4337,24 @@ export const make = Effect.gen(function* () {
         requirePackageManifest: false,
       });
       if (outcome.kind === "skipped") {
-        return yield* finishSkippedVpVerify(formatScopedVerifyCommand([spec], candidateCwd));
+        const skippedCommand = formatScopedVerifyCommand([spec], candidateCwd);
+        if (!hasTestTarget) return yield* finishSkippedVpVerify(skippedCommand);
+        // An explicit target asked for specific tests; a missing runner must not read as a pass.
+        return yield* finalizeScopedVerify({
+          passed: false,
+          exitCode: 127,
+          durationMs: Math.max(0, (yield* Clock.currentTimeMillis) - startMs),
+          command: skippedCommand,
+          counts: { total: 0, passed: 0, failed: 0, skipped: 0, errors: 1, warnings: 0 },
+          allFailures: [
+            {
+              file: fallbackFile,
+              code: "vp_unavailable",
+              message: `The vp test runner is unavailable in this checkout, so no targeted tests ran${describeTestTarget()}. Install dependencies (vp i, or node_modules/.bin/vp.cmd on Windows) and rerun. This run is not passing verification evidence.`,
+            },
+          ],
+          skipProtocolOutcome: true,
+        });
       }
       const step = outcome.step;
       const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - startMs);
@@ -4284,14 +4368,21 @@ export const make = Effect.gen(function* () {
       const command = formatScopedVerifyCommand([spec], candidateCwd);
       const passed =
         step.exitCode === 0 && parsed.counts.errors === 0 && parsed.counts.failed === 0;
-      // Vitest exits 0 when -t or file filters skip every collected test; that run proves nothing.
-      const noTestsExecuted =
-        passed && parsed.counts.total > 0 && parsed.counts.passed + parsed.counts.failed === 0;
-      if (noTestsExecuted) {
-        const target = [
-          ...(input.testName !== undefined ? [`-t "${input.testName}"`] : []),
-          ...(files !== undefined && files.length > 0 ? [`files ${files.join(", ")}`] : []),
-        ];
+      // Vitest exits 0 when filters skip or match no tests; that run proves nothing.
+      const zeroExecution = passed
+        ? detectVitestZeroExecution({
+            stdout: step.stdoutText,
+            stderr: step.stderrText,
+            outputTruncated: step.outputTruncated,
+          })
+        : undefined;
+      if (zeroExecution !== undefined) {
+        const reason =
+          zeroExecution.kind === "all_skipped"
+            ? `all ${zeroExecution.total} collected tests were skipped`
+            : zeroExecution.kind === "none_collected"
+              ? "Vitest collected 0 tests"
+              : "the test runner exited 0 without any output";
         return yield* finalizeScopedVerify({
           passed: false,
           exitCode: step.exitCode,
@@ -4302,7 +4393,7 @@ export const make = Effect.gen(function* () {
             {
               file: fallbackFile,
               code: "no_tests_executed",
-              message: `No tests executed: all ${parsed.counts.total} collected tests were skipped${target.length > 0 ? ` for ${target.join(" and ")}` : ""}. Check the test name (Vitest matches -t as a regex against the full "describe > test" name) or the file paths, then rerun. No verification evidence was recorded.`,
+              message: `No tests executed: ${reason}${describeTestTarget()}. Check the test name (Vitest matches -t as a regex against the full "describe > test" name) or the file paths, then rerun. This run is not passing verification evidence.`,
             },
           ],
           rawOutputTruncated: step.outputTruncated,

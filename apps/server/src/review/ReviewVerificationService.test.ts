@@ -931,20 +931,67 @@ describe("ReviewVerificationService", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  const zeroCounts = { total: 0, passed: 0, failed: 0, skipped: 0, errors: 1, warnings: 0 };
   it.effect.each([
     {
       name: "a nonmatching -t filter that skips every collected test",
       stdout: " Test Files  1 skipped (1)\n      Tests  96 skipped (96)\n",
       passed: false,
       counts: { total: 96, passed: 0, failed: 0, skipped: 96, errors: 1, warnings: 0 },
-      retryCount: 0,
+      messageIncludes: "all 96 collected tests were skipped",
     },
     {
       name: "a matching -t filter that runs one test and skips the rest",
       stdout: " Test Files  1 passed (1)\n      Tests  1 passed | 95 skipped (96)\n",
       passed: true,
       counts: { total: 96, passed: 1, failed: 0, skipped: 95, errors: 0, warnings: 0 },
-      retryCount: 0,
+    },
+    {
+      name: "mixed passed and todo tests",
+      stdout: " Test Files  1 passed (1)\n      Tests  2 passed | 3 todo (5)\n",
+      passed: true,
+      counts: { total: 5, passed: 2, failed: 0, skipped: 3, errors: 0, warnings: 0 },
+    },
+    {
+      name: "a non-default reporter with non-empty passing output",
+      stdout: '{"numTotalTests":3,"numPassedTests":3,"numFailedTests":0,"success":true}\n',
+      passed: true,
+      counts: { ...zeroCounts, errors: 0 },
+    },
+    {
+      name: "a file that registers no tests",
+      stdout: " Test Files  1 skipped (1)\n      Tests  no tests\n",
+      passed: false,
+      counts: zeroCounts,
+      messageIncludes: "Vitest collected 0 tests",
+    },
+    {
+      name: "passWithNoTests when no test file matches",
+      stdout: "No test files found, exiting with code 0\n\nfilter: apps/server/src/target.test.ts\n",
+      passed: false,
+      counts: zeroCounts,
+      messageIncludes: "Vitest collected 0 tests",
+    },
+    {
+      name: "an empty zero-count Tests summary",
+      stdout: " Test Files  1 skipped (1)\n      Tests  0 skipped (0)\n",
+      passed: false,
+      counts: zeroCounts,
+      messageIncludes: "Vitest collected 0 tests",
+    },
+    {
+      name: "a skipped-only Test Files summary without a Tests line",
+      stdout: " Test Files  1 skipped (1)\n",
+      passed: false,
+      counts: zeroCounts,
+      messageIncludes: "Vitest collected 0 tests",
+    },
+    {
+      name: "a silent exit without any output",
+      stdout: "",
+      passed: false,
+      counts: zeroCounts,
+      messageIncludes: "without any output",
     },
   ])("verify test gates passing evidence on executed tests for $name", (scenario) =>
     Effect.gen(function* () {
@@ -1019,15 +1066,223 @@ describe("ReviewVerificationService", () => {
         assert.strictEqual(result.failures[0]?.code, "no_tests_executed");
         assert.strictEqual(result.failures[0]?.file, "apps/server/src/target.test.ts");
         assert.include(result.failures[0]?.message, '-t "target name"');
+        assert.include(result.failures[0]?.message, scenario.messageIncludes ?? "");
       }
       const item = (yield* readTeamChecklist(scope).pipe(Effect.provide(configLayer))).items.find(
         (entry) => entry.id === "item-no-tests",
       );
-      assert.strictEqual(item?.verificationRetryCount ?? 0, scenario.retryCount);
+      assert.strictEqual(item?.verificationRetryCount ?? 0, 0);
       assert.deepStrictEqual(
         (item?.verificationEvidence ?? []).map((evidence) => evidence.passed),
         scenario.passed ? [true] : [],
       );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  const setupTargetTestChecklist = (workspaceRoot: string, baseDir: string, suffix: string) => {
+    const coderThreadId = ThreadId.make(`thread:coder-${suffix}`);
+    const configLayer = Layer.mergeAll(
+      ServerConfig.layerTest(workspaceRoot, baseDir),
+      NodeServices.layer,
+    );
+    return Effect.gen(function* () {
+      const teamScope = yield* teamScratchpadScope(ThreadId.make(`thread:team-${suffix}`));
+      yield* mutateTeamChecklist(teamScope, {
+        action: "set",
+        items: [
+          {
+            id: `item-${suffix}`,
+            text: "Verify targeted tests",
+            status: "in_progress",
+            owner: "Coder",
+            files: ["apps/server/src/target.test.ts"],
+          },
+        ],
+      });
+      yield* recordTeamDelegatedTaskContext(teamScope, {
+        taskId: NodeId.make(`task-${suffix}`),
+        childThreadId: coderThreadId,
+        checklistItemId: `item-${suffix}`,
+        ownerRole: "implementation",
+        baseSha: null,
+      });
+      const readItem = readTeamChecklist(teamScope).pipe(
+        Effect.map((checklist) => checklist.items.find((entry) => entry.id === `item-${suffix}`)),
+        Effect.provide(configLayer),
+      );
+      return {
+        readItem,
+        options: {
+          teamScope,
+          checklistItemId: `item-${suffix}`,
+          callerThreadId: coderThreadId,
+          isolation: "shared" as const,
+        },
+      };
+    }).pipe(Effect.provide(configLayer));
+  };
+
+  it.effect.each([
+    {
+      name: "ENOENT",
+      respond: () =>
+        Effect.fail(
+          PlatformError.systemError({
+            _tag: "NotFound",
+            module: "ChildProcess",
+            method: "spawn",
+            cause: Object.assign(new Error("spawn vp ENOENT"), { code: "ENOENT" }),
+          }),
+        ),
+    },
+    {
+      name: "exit 9009",
+      respond: () =>
+        Effect.succeed(
+          makeStaticHandle({
+            exitCode: 9009,
+            stderr: "'vp' is not recognized as an internal or external command.\n",
+          }),
+        ),
+    },
+    {
+      name: "exit 127",
+      respond: () =>
+        Effect.succeed(makeStaticHandle({ exitCode: 127, stderr: "vp: command not found\n" })),
+    },
+  ])("verify test fails explicitly targeted runs when vp is unavailable ($name)", (scenario) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-target-vp-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-target-vp-base-" });
+      const { readItem, options } = yield* setupTargetTestChecklist(
+        workspaceRoot,
+        baseDir,
+        "target-vp",
+      );
+      const layer = makeTestLayer({
+        workspaceRoot,
+        baseDir,
+        spawner: ChildProcessSpawner.make(() => scenario.respond()),
+        changedFiles: ["apps/server/src/target.test.ts"],
+      });
+
+      const [byFile, byName] = yield* Effect.gen(function* () {
+        const service = yield* ReviewVerificationService.ReviewVerificationService;
+        const byFile = yield* service.verify(
+          {
+            mode: "test",
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            files: [TrimmedNonEmptyString.make("apps/server/src/target.test.ts")],
+          },
+          options,
+        );
+        const byName = yield* service.verify(
+          {
+            mode: "test",
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            testName: TrimmedNonEmptyString.make("target name"),
+          },
+          options,
+        );
+        return [byFile, byName] as const;
+      }).pipe(Effect.provide(layer), Effect.provideService(HostProcess.Platform, "linux"));
+
+      for (const result of [byFile, byName]) {
+        assert.strictEqual(result.passed, false);
+        assert.notStrictEqual(result.exitCode, 0);
+        assert.deepStrictEqual(result.counts, {
+          total: 0,
+          passed: 0,
+          failed: 0,
+          skipped: 0,
+          errors: 1,
+          warnings: 0,
+        });
+        assert.strictEqual(result.failures.length, 1);
+        assert.strictEqual(result.failures[0]?.code, "vp_unavailable");
+        assert.include(result.failures[0]?.message, "no targeted tests ran");
+      }
+      assert.include(byFile.failures[0]?.message, "apps/server/src/target.test.ts");
+      assert.include(byName.failures[0]?.message, '-t "target name"');
+      const item = yield* readItem;
+      assert.strictEqual(item?.verificationRetryCount ?? 0, 0);
+      assert.deepStrictEqual(item?.verificationEvidence ?? [], []);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("verify test still records forbidden diff violations when no tests executed", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-skip-diff-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-skip-diff-base-" });
+      const { readItem, options } = yield* setupTargetTestChecklist(
+        workspaceRoot,
+        baseDir,
+        "skip-diff",
+      );
+      const changed = ["apps/server/src/target.test.ts", "apps/server/src/outside.ts"];
+      const diffText = [
+        "diff --git a/apps/server/src/target.test.ts b/apps/server/src/target.test.ts",
+        "--- a/apps/server/src/target.test.ts",
+        "+++ b/apps/server/src/target.test.ts",
+        "@@ -1,1 +1,2 @@",
+        ' import { it } from "vitest";',
+        '+it.skip("target name", () => {});',
+        "diff --git a/apps/server/src/outside.ts b/apps/server/src/outside.ts",
+        "--- a/apps/server/src/outside.ts",
+        "+++ b/apps/server/src/outside.ts",
+        "@@ -1,1 +1,2 @@",
+        " export const y = 1;",
+        "+export const z = 2;",
+      ].join("\n");
+      const layer = makeTestLayer({
+        workspaceRoot,
+        baseDir,
+        spawner: ChildProcessSpawner.make(() =>
+          Effect.succeed(
+            makeStaticHandle({
+              exitCode: 0,
+              stdout: " Test Files  1 skipped (1)\n      Tests  1 skipped (1)\n",
+            }),
+          ),
+        ),
+        changedFiles: changed,
+        gitExecute: (gitInput) =>
+          Effect.succeed({
+            exitCode: ChildProcessSpawner.ExitCode(0),
+            stdout: mockRawGitDiff(gitInput.args, changed, diffText),
+            stderr: "",
+            stdoutTruncated: false,
+            stderrTruncated: false,
+          }),
+      });
+
+      const result = yield* Effect.gen(function* () {
+        const service = yield* ReviewVerificationService.ReviewVerificationService;
+        return yield* service.verify(
+          {
+            mode: "test",
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            files: [TrimmedNonEmptyString.make("apps/server/src/target.test.ts")],
+          },
+          options,
+        );
+      }).pipe(Effect.provide(layer), Effect.provideService(HostProcess.Platform, "linux"));
+
+      assert.strictEqual(result.passed, false);
+      const codes = result.failures.map((failure) => failure.code);
+      assert.include(codes, "no_tests_executed");
+      assert.include(codes, ".skip(");
+      assert.include(codes, "out_of_scope_file");
+      const item = yield* readItem;
+      assert.strictEqual(item?.verificationRetryCount, 1);
+      const evidence = item?.verificationEvidence ?? [];
+      assert.deepStrictEqual(
+        evidence.map((entry) => entry.passed),
+        [false],
+      );
+      assert.notInclude(evidence[0]?.summary ?? "", "No tests executed");
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
