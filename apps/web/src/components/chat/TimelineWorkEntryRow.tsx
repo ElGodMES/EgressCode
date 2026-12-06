@@ -29,6 +29,7 @@ import {
   isEcDiffWorkEntry,
   isEcLessonReadWorkEntry,
 } from "@egresscode/client-runtime/work-log/tool-diff";
+import { isToolWorkspaceCardWorkEntry } from "@egresscode/client-runtime/work-log/tool-workspace";
 import {
   isEcWsReadWorkEntry,
   parseEcWsReadSlicesFromWorkEntry,
@@ -473,7 +474,8 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
     toolGroupAction(workEntry) === "read" &&
     !isEcDiffWorkEntry(workEntry) &&
     !usesRecordedReadInspector &&
-    !isEcLessonReadWorkEntry(workEntry)
+    !isEcLessonReadWorkEntry(workEntry) &&
+    !isToolWorkspaceCardWorkEntry(workEntry)
       ? workEntryReadOutput(workEntry, workspaceRoot)
       : skill
         ? (skill.args ?? null)
@@ -784,6 +786,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
                   onInitialOutputReady={onInitialOutputReady}
                   projectedItem={workEntry.projectedItem}
                   environmentId={ctx.activeThreadEnvironmentId}
+                  workspaceRoot={effectiveWorkspaceRoot}
                   onImageExpand={expandImage}
                   source={ctx.turnItemSource}
                 />

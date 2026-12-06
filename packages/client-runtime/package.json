@@ -499,6 +499,10 @@
       "types": "./src/work-log/toolDiff.ts",
       "default": "./src/work-log/toolDiff.ts"
     },
+    "./work-log/tool-workspace": {
+      "types": "./src/work-log/toolWorkspace.ts",
+      "default": "./src/work-log/toolWorkspace.ts"
+    },
     "./pull-request-link-input": {
       "types": "./src/pullRequestLinkInput.ts",
       "default": "./src/pullRequestLinkInput.ts"

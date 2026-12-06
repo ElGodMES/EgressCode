@@ -62,7 +62,6 @@ import {
 import { AsyncResult, Atom } from "effect/reactivity";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useAtomValue } from "@effect/atom-react";
-import { ecToolResultIndicatesFailure } from "@egresscode/client-runtime/ecToolSummary";
 import { scopeThreadRef } from "@egresscode/client-runtime/environment";
 import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -70,9 +69,11 @@ import { toolActivityFaviconUrl } from "@egresscode/shared/favicon";
 import {
   isEcDiffWorkEntry,
   isEcLessonReadWorkEntry,
-  parseToolDiffOutput,
 } from "@egresscode/client-runtime/work-log/tool-diff";
+import { isToolWorkspaceCardWorkEntry } from "@egresscode/client-runtime/work-log/tool-workspace";
+import { selectWorkLogRowOutput } from "./work-log-row-output";
 import { ToolCallArgsView, ToolDiffOutputView } from "./tool-diff-output";
+import { ToolWorkspaceOutputView } from "./tool-workspace-output";
 import { useMarkdownCodeHighlight } from "./markdownCodeHighlightState";
 import { highlightCommand, type HighlightedLines } from "../../lib/highlights";
 import {
@@ -93,11 +94,9 @@ import {
 } from "../../lib/threadActivity";
 import {
   isJsonToolText,
-  toolCallLines,
   turnItemDetailRevision,
   turnItemNeedsDetailFetch,
   turnItemOutputImages,
-  turnItemOutputText,
 } from "@egresscode/client-runtime/work-log/item-detail";
 import { useTurnItemDetail } from "../../state/queries";
 import {
@@ -1033,15 +1032,9 @@ function CommandCodeText({
   return <HighlightedCodeText code={code} lines={lines} />;
 }
 
-function HighlightedCodeText({
-  code,
-  lines,
-}: {
-  readonly code: string;
-  readonly lines: HighlightedLines | null;
-}) {
+function highlightedTokenNodes(lines: HighlightedLines) {
   let offset = 0;
-  const highlighted = lines?.flatMap((line, lineIndex) => {
+  return lines.flatMap((line, lineIndex) => {
     const separator = lineIndex > 0 ? "\n" : "";
     offset += separator.length;
     return [
@@ -1058,6 +1051,16 @@ function HighlightedCodeText({
       }),
     ];
   });
+}
+
+function HighlightedCodeText({
+  code,
+  lines,
+}: {
+  readonly code: string;
+  readonly lines: HighlightedLines | null;
+}) {
+  const highlighted = lines ? highlightedTokenNodes(lines) : undefined;
   return (
     <Text selectable className="font-mono text-2xs leading-normal text-foreground">
       {highlighted ?? code}
@@ -1189,62 +1192,50 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
   const isRead =
     toolGroupAction(row.workEntry) === "read" &&
     !isEcDiffWorkEntry(row.workEntry) &&
-    !isEcLessonReadWorkEntry(row.workEntry);
-  const shownItem = fetchedItem ?? row.projectedItem.item;
+    !isEcLessonReadWorkEntry(row.workEntry) &&
+    !isToolWorkspaceCardWorkEntry(row.workEntry);
   const outputImages = expanded && fetchedItem ? turnItemOutputImages(fetchedItem) : [];
   const viewedImagePath = workEntryViewedImagePath(row.workEntry);
+  const {
+    shownItem,
+    fetchedOutput: outputState,
+    parsedDiff,
+    parsedWorkspace,
+    call,
+  } = selectWorkLogRowOutput({
+    expanded,
+    streamsOutput,
+    isRead,
+    rowFailed: row.status === "failure",
+    fetchesDetail: row.fetchesDetail,
+    projectedItem: row.projectedItem.item,
+    fetchedItem,
+    fetchSettled: Boolean(fetchedDetail.data),
+    fetchError: fetchedDetail.error,
+    hasImageOutput: outputImages.length > 0 || Boolean(viewedImagePath),
+  });
   const fetchedOutput =
-    !expanded || streamsOutput
+    outputState === null
       ? null
-      : shownItem.type === "file_search" || shownItem.type === "web_search"
-        ? turnItemOutputText(shownItem)
-        : fetchedItem
-          ? (turnItemOutputText(fetchedItem) ??
-            (outputImages.length > 0 || viewedImagePath ? null : gt("No output.")))
-          : fetchedDetail.error
-            ? gt("Couldn't load output: {error}", { error: fetchedDetail.error })
-            : row.fetchesDetail
-              ? fetchedDetail.data
-                ? gt("Output is no longer available.")
-                : gt("Loading output…")
-              : null;
-  const diffOutput =
-    shownItem.type === "dynamic_tool" && !fetchedItem && expanded
-      ? (turnItemOutputText(shownItem) ?? fetchedOutput)
-      : fetchedOutput;
-  const parsedDiff = diffOutput
-    ? parseToolDiffOutput(
-        diffOutput,
-        shownItem.type === "dynamic_tool"
-          ? { toolName: shownItem.toolName, title: shownItem.title, args: shownItem.input }
-          : undefined,
-      )
-    : null;
-  const call =
-    expanded && !isRead && shownItem.type === "command_execution"
-      ? toolCallLines({ command: shownItem.input })
-      : expanded && !isRead && shownItem.type === "dynamic_tool"
-        ? toolCallLines({
-            args: shownItem.input,
-            toolName: shownItem.toolName,
-            title: shownItem.title,
-            output: diffOutput,
-            parsedDiff,
-            status: shownItem.status,
-            failed: row.status === "failure" || ecToolResultIndicatesFailure(shownItem.output),
-          })
-        : expanded && shownItem.type === "file_search"
-          ? toolCallLines({ args: { pattern: shownItem.pattern } })
-          : expanded && shownItem.type === "web_search"
-            ? toolCallLines({ args: { query: shownItem.patterns?.join(", ") } })
-            : null;
+      : outputState.kind === "output"
+        ? outputState.text
+        : outputState.kind === "empty"
+          ? gt("No output.")
+          : outputState.kind === "error"
+            ? gt("Couldn't load output: {error}", { error: outputState.error })
+            : outputState.kind === "unavailable"
+              ? gt("Output is no longer available.")
+              : gt("Loading output…");
   const callHasLines = Boolean(call && (call.command || call.args || call.argsText));
   const failedExitCode =
     call && shownItem.type === "command_execution" && shownItem.exitCode
       ? shownItem.exitCode
       : null;
+  const searchCardShown =
+    parsedWorkspace !== null &&
+    (shownItem.type === "file_search" || shownItem.type === "web_search");
   const fullDetail =
-    expanded && !reasoning && !call && !row.workEntry.questionAnswer
+    expanded && !reasoning && !call && !searchCardShown && !row.workEntry.questionAnswer
       ? fetchedItem && !isRead
         ? formatItemFullDetail(row.projectedItem, fetchedItem)
         : row.getFullDetail()
@@ -1444,6 +1435,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
         fullDetail ||
         callHasLines ||
         parsedDiff ||
+        parsedWorkspace ||
         fetchedOutput ||
         (!streamsOutput && failedExitCode) ||
         viewedImagePath ||
@@ -1537,6 +1529,13 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
             {parsedDiff ? (
               <View className={cn((callHasLines || fullDetail) && "mt-1.5")}>
                 <ToolDiffOutputView diff={parsedDiff} />
+              </View>
+            ) : parsedWorkspace ? (
+              <View className={cn((callHasLines || fullDetail) && "mt-1.5")}>
+                <ToolWorkspaceOutputView
+                  card={parsedWorkspace}
+                  workspaceRoot={props.workspaceRoot}
+                />
               </View>
             ) : fetchedOutput ? (
               <Text

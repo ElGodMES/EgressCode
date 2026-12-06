@@ -1,0 +1,94 @@
+import { ThreadId, TurnItemId, type OrchestrationV2TurnItem } from "@egresscode/contracts";
+import * as DateTime from "effect/DateTime";
+import { describe, expect, it } from "vite-plus/test";
+
+import { selectWorkLogRowOutput, type WorkLogRowOutputInput } from "./work-log-row-output";
+
+type DynamicTool = Extract<OrchestrationV2TurnItem, { readonly type: "dynamic_tool" }>;
+
+function tool(toolName: string, input: unknown, output: unknown): DynamicTool {
+  return {
+    id: TurnItemId.make("tool"),
+    threadId: ThreadId.make("thread"),
+    runId: null,
+    nodeId: null,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal: 0,
+    status: "completed",
+    title: null,
+    startedAt: null,
+    completedAt: null,
+    updatedAt: DateTime.makeUnsafe("2026-12-06T00:00:00Z"),
+    type: "dynamic_tool",
+    toolName,
+    input,
+    output,
+  };
+}
+
+const NATIVE_TOOLS = [
+  ["Glob", { pattern: "**/*.ts" }, "pattern"],
+  ["find", { pattern: "*.ts" }, "pattern"],
+  ["ls", { path: "src" }, "path"],
+] as const;
+
+function select(overrides: Partial<WorkLogRowOutputInput> & { projectedItem: DynamicTool }) {
+  return selectWorkLogRowOutput({
+    expanded: true,
+    streamsOutput: false,
+    isRead: false,
+    rowFailed: false,
+    fetchesDetail: true,
+    fetchedItem: null,
+    fetchSettled: false,
+    fetchError: null,
+    hasImageOutput: false,
+    ...overrides,
+  });
+}
+
+describe("selectWorkLogRowOutput", () => {
+  describe.each(NATIVE_TOOLS)("%s with omitted output", (toolName, args, argKey) => {
+    const projectedItem = { ...tool(toolName, args, undefined), outputOmitted: true };
+
+    it.each([
+      ["loading", {}],
+      ["unavailable", { fetchSettled: true }],
+      ["error", { fetchError: "読み込みに失敗しました：timeout" }],
+      ["empty", { fetchedItem: tool(toolName, args, "") }],
+    ] as const)("keeps the %s status out of the card and arguments", (kind, overrides) => {
+      const selected = select({ projectedItem, ...overrides });
+      expect(selected.fetchedOutput?.kind).toBe(kind);
+      expect(selected.toolOutput).toBeNull();
+      expect(selected.parsedWorkspace).toBeNull();
+      expect(selected.call?.args?.map(([key]) => key)).toContain(argKey);
+    });
+
+    it("cards fetched output and hides the argument it shows", () => {
+      const selected = select({
+        projectedItem,
+        fetchSettled: true,
+        fetchedItem: tool(toolName, args, "a.ts\nb.ts"),
+      });
+      expect(selected.fetchedOutput).toEqual({ kind: "output", text: "a.ts\nb.ts" });
+      expect(selected.parsedWorkspace?.rows).toHaveLength(2);
+      expect(selected.call?.args ?? []).not.toContainEqual([argKey, expect.any(String)]);
+    });
+  });
+
+  it("cards inline output without a fetch and leaves collapsed rows empty", () => {
+    const projectedItem = tool("Glob", { pattern: "*.ts" }, "a.ts");
+    expect(select({ projectedItem, fetchesDetail: false }).parsedWorkspace?.kind).toBe(
+      "native-files",
+    );
+    expect(select({ projectedItem, expanded: false })).toMatchObject({
+      fetchedOutput: null,
+      toolOutput: null,
+      parsedWorkspace: null,
+      call: null,
+    });
+  });
+});

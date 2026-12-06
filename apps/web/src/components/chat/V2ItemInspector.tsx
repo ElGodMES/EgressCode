@@ -24,7 +24,12 @@ import {
   parseToolDiffOutput,
   type ParsedToolDiff,
 } from "@egresscode/client-runtime/work-log/tool-diff";
-import { ExternalLinkIcon } from "lucide-react";
+import {
+  fileSearchWorkspaceCard,
+  parseToolWorkspaceResult,
+  webSearchWorkspaceCard,
+  type ParsedToolWorkspace,
+} from "@egresscode/client-runtime/work-log/tool-workspace";
 import { memo, type ReactNode, Suspense, use } from "react";
 
 import { useRenderedAppearance } from "../../hooks/useTheme";
@@ -39,10 +44,10 @@ import { ChatMarkdownAssetImage } from "./ChatMarkdownMedia";
 import { RenderErrorBoundary } from "../RenderErrorBoundary";
 import { CommandOutputPanel, useCommandOutputStreaming } from "./CommandOutputPanel";
 import { EcWsReadOutput } from "./EcWsReadOutput";
-import { resolveExternalWebLinkHref } from "./externalLinkContextMenu";
 import type { ExpandedImagePreview } from "./ExpandedImagePreview";
 import { ShellCommandBlock } from "./ShellCommandBlock";
 import { ToolCallArgs, ToolDiffOutput } from "./ToolDiffOutput";
+import { ToolWorkspaceOutput } from "./ToolWorkspaceOutput";
 import { useInitialOutputReady, type TurnItemSource } from "./timelineRowContext";
 
 interface V2ItemInspectorProps {
@@ -160,12 +165,14 @@ interface ToolOutputState {
   readonly status?: OrchestrationV2TurnItem["status"] | undefined;
   readonly failed?: boolean | undefined;
   readonly parsedDiff?: ParsedToolDiff | null | undefined;
+  readonly parsedWorkspace?: ParsedToolWorkspace | null | undefined;
   readonly images: ReturnType<typeof turnItemOutputImages>;
   readonly environmentId: EnvironmentId;
   readonly pending: boolean;
   readonly error: string | null;
   readonly empty: boolean;
   readonly onImageExpand?: ((preview: ExpandedImagePreview) => void) | undefined;
+  readonly workspaceRoot?: string | undefined;
 }
 
 function ToolOutputImages(props: ToolOutputState) {
@@ -186,8 +193,11 @@ function ToolOutput(props: ToolOutputState) {
   if (props.output) {
     const diff =
       props.parsedDiff !== undefined ? props.parsedDiff : parseToolDiffOutput(props.output, props);
-    return diff ? (
-      <ToolDiffOutput diff={diff} />
+    if (diff) return <ToolDiffOutput diff={diff} />;
+    const workspace =
+      props.parsedWorkspace !== undefined ? props.parsedWorkspace : parseToolWorkspaceResult(props);
+    return workspace ? (
+      <ToolWorkspaceOutput card={workspace} workspaceRoot={props.workspaceRoot} />
     ) : (
       <StructuredValue value={props.output} highlightJson />
     );
@@ -213,6 +223,7 @@ export function FetchedToolOutput(props: {
   readonly onInitialOutputReady?: (() => void) | undefined;
   readonly projectedItem: OrchestrationV2ProjectedTurnItem;
   readonly environmentId: EnvironmentId;
+  readonly workspaceRoot?: string | undefined;
   readonly onImageExpand?: ((preview: ExpandedImagePreview) => void) | undefined;
   readonly source?: TurnItemSource | undefined;
 }) {
@@ -230,6 +241,9 @@ export function FetchedToolOutput(props: {
         toolName={item.type === "dynamic_tool" ? item.toolName : undefined}
         title={item.type === "dynamic_tool" ? item.title : undefined}
         args={item.type === "dynamic_tool" ? item.input : undefined}
+        status={item.status}
+        failed={item.type === "dynamic_tool" && ecToolResultIndicatesFailure(item.output)}
+        workspaceRoot={props.workspaceRoot}
         onImageExpand={props.onImageExpand}
       />
     </div>
@@ -251,7 +265,11 @@ function ToolCallBody(
     props.outputSlot === undefined && props.output
       ? parseToolDiffOutput(props.output, props)
       : null;
-  const call = toolCallLines({ ...props, parsedDiff });
+  const parsedWorkspace =
+    props.outputSlot === undefined && props.output && parsedDiff === null
+      ? parseToolWorkspaceResult(props)
+      : null;
+  const call = toolCallLines({ ...props, parsedDiff, parsedWorkspace });
   const args = call.args?.filter(([key, value]) => {
     if (key === "root" && props.hideReadRoot) return false;
     return key !== "path" || value !== props.representedReadPath;
@@ -270,7 +288,9 @@ function ToolCallBody(
         />
       ) : null}
       {call.argsText ? <StructuredValue value={call.argsText} highlightJson /> : null}
-      {props.outputSlot ?? <ToolOutput {...props} parsedDiff={parsedDiff} />}
+      {props.outputSlot ?? (
+        <ToolOutput {...props} parsedDiff={parsedDiff} parsedWorkspace={parsedWorkspace} />
+      )}
       {props.exitCode !== undefined && props.exitCode !== 0 ? (
         <div className="text-destructive">
           <T>
@@ -283,7 +303,6 @@ function ToolCallBody(
 }
 
 export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspectorProps) {
-  const gt = useGT();
   // Command rows stream their output, including the final output, from the server.
   const environmentStreamsOutput = useCommandOutputStreaming(props.environmentId);
   const streamsOutput =
@@ -313,6 +332,12 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
   const onlySlice = showRead && readBlocks?.length === 1 ? readBlocks[0]?.slice : undefined;
   const representedReadPath =
     onlySlice && onlySlice.rawPath === onlySlice.displayPath ? onlySlice.displayPath : undefined;
+  const searchCard =
+    item.type === "file_search"
+      ? fileSearchWorkspaceCard(item)
+      : item.type === "web_search"
+        ? webSearchWorkspaceCard(item)
+        : null;
   useInitialOutputReady(streamsOutput || outputState.pending, props.onInitialOutputReady);
   return (
     <div className="space-y-2 text-xs" data-v2-item-inspector={item.type}>
@@ -397,57 +422,8 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
         </div>
       ) : null}
 
-      {item.type === "file_search" && item.pattern?.trim() ? (
-        <div className={cn("text-foreground/85", monoClassName)}>{item.pattern}</div>
-      ) : null}
-
-      {item.type === "web_search" && item.patterns?.length ? (
-        <div className={cn("text-foreground/85", monoClassName)}>{item.patterns.join("\n")}</div>
-      ) : null}
-
-      {item.type === "file_search" && item.results?.length ? (
-        <ul className="space-y-1">
-          {item.results.map((result) => (
-            <li key={JSON.stringify(result)}>
-              <span className="font-mono text-foreground/80">
-                {formatWorkspaceRelativePath(result.fileName, props.workspaceRoot)}
-                {result.line === undefined ? "" : `:${result.line}`}
-                {result.column === undefined ? "" : `:${result.column}`}
-              </span>
-              {result.preview ? (
-                <p className="mt-0.5 whitespace-pre-wrap text-muted-foreground">{result.preview}</p>
-              ) : null}
-            </li>
-          ))}
-        </ul>
-      ) : null}
-
-      {item.type === "web_search" && item.results?.length ? (
-        <ul className="space-y-1.5">
-          {item.results.map((result) => {
-            const safeHref = resolveExternalWebLinkHref(result.url);
-            return (
-              <li key={JSON.stringify(result)}>
-                {safeHref ? (
-                  <a
-                    href={safeHref}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 font-medium text-foreground hover:underline"
-                  >
-                    {result.title ?? result.url}
-                    <ExternalLinkIcon className="size-3" />
-                  </a>
-                ) : (
-                  <p className="font-medium text-foreground">
-                    {result.title ?? result.url ?? gt("Search result")}
-                  </p>
-                )}
-                {result.snippet ? <p className="text-muted-foreground">{result.snippet}</p> : null}
-              </li>
-            );
-          })}
-        </ul>
+      {searchCard ? (
+        <ToolWorkspaceOutput card={searchCard} workspaceRoot={props.workspaceRoot} />
       ) : null}
 
       {item.type === "dynamic_tool" ? (
@@ -465,6 +441,7 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
           }
           status={item.status}
           failed={ecToolResultIndicatesFailure(item.output)}
+          workspaceRoot={props.workspaceRoot}
           {...outputState}
           onImageExpand={props.onImageExpand}
         />

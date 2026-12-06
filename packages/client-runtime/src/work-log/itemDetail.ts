@@ -17,6 +17,14 @@ import * as DateTime from "effect/DateTime";
 import { matchesEcWsReplaceRoot } from "./ecWsReplacePath.ts";
 import { isJsonToolText, parseJson } from "./jsonText.ts";
 import { isEcWsReplaceToolCall, parseToolDiffOutput, type ParsedToolDiff } from "./toolDiff.ts";
+import {
+  fileSearchWorkspaceCard,
+  parseToolWorkspaceOutput,
+  toolWorkspaceResultSettled,
+  webSearchWorkspaceCard,
+  workspaceCardArgKeys,
+  type ParsedToolWorkspace,
+} from "./toolWorkspace.ts";
 
 export { isJsonToolText };
 
@@ -146,6 +154,7 @@ interface ToolCallLinesInput {
   readonly title?: string | null | undefined;
   readonly output?: string | null | undefined;
   readonly parsedDiff?: ParsedToolDiff | null | undefined;
+  readonly parsedWorkspace?: ParsedToolWorkspace | null | undefined;
   readonly sharedEditRoot?: string | null | undefined;
   readonly status?: OrchestrationV2TurnItem["status"] | undefined;
   readonly failed?: boolean | undefined;
@@ -182,14 +191,20 @@ function pathMatchesReplaceHeader(
     : argPath === joined;
 }
 
-function suppressedReplaceArgKeys(
+function suppressedToolArgKeys(
   input: ToolCallLinesInput,
   args: Record<string, unknown>,
 ): ReadonlySet<string> | null {
-  if (input.failed === true || (input.status !== undefined && input.status !== "completed")) {
-    return null;
+  if (!toolWorkspaceResultSettled(input)) return null;
+  if (!isEcWsReplaceToolCall(input)) {
+    const workspace =
+      input.parsedWorkspace !== undefined
+        ? input.parsedWorkspace
+        : typeof input.output === "string"
+          ? parseToolWorkspaceOutput(input.output, input)
+          : null;
+    return workspace === null ? null : workspaceCardArgKeys(workspace, args);
   }
-  if (!isEcWsReplaceToolCall(input)) return null;
   const diff =
     input.parsedDiff !== undefined
       ? input.parsedDiff
@@ -218,7 +233,7 @@ export function toolCallLines(input: ToolCallLinesInput): {
   }
   const args = unwrapMcpWrapperToolCall(input)?.argumentsRecord ?? input.args;
   if (isRecord(args) && !isSummarizedValue(args)) {
-    const suppressed = suppressedReplaceArgKeys(input, args);
+    const suppressed = suppressedToolArgKeys(input, args);
     const omitRoot =
       input.sharedEditRoot &&
       isEcWsReplaceToolCall(input) &&
@@ -310,14 +325,17 @@ export function turnItemOutputText(item: OrchestrationV2TurnItem): string | null
         ? item.results
             .map((result) =>
               [
-                result.title?.trim() || result.url,
-                result.title ? result.url : undefined,
+                result.title?.trim() || result.url?.trim(),
+                result.title?.trim() && result.title.trim() !== result.url?.trim()
+                  ? result.url?.trim()
+                  : undefined,
                 result.snippet?.trim(),
               ]
                 .filter(Boolean)
                 .join("\n"),
             )
-            .join("\n\n")
+            .filter(Boolean)
+            .join("\n\n") || null
         : null;
     default:
       return null;
@@ -353,9 +371,9 @@ export function turnItemHasDetail(item: OrchestrationV2TurnItem): boolean {
     case "handoff":
       return true;
     case "file_search":
-      return (item.results?.length ?? 0) > 0 || Boolean(item.pattern?.trim());
+      return fileSearchWorkspaceCard(item) !== null;
     case "web_search":
-      return (item.results?.length ?? 0) > 0 || (item.patterns?.length ?? 0) > 0;
+      return webSearchWorkspaceCard(item) !== null;
     case "dynamic_tool":
       return (
         item.outputOmitted === true ||

@@ -7,7 +7,7 @@ import {
 import { isJsonToolText } from "./jsonText.ts";
 import { workEntryMcpWrapper, type WorkLogPresentationEntry } from "./presentation.ts";
 
-interface ToolIdentity {
+export interface ToolIdentity {
   readonly toolName?: string | null | undefined;
   readonly title?: string | null | undefined;
   readonly args?: unknown;
@@ -22,7 +22,7 @@ function isNamedTool(name: string | null | undefined): name is string {
   return !!name?.trim() && !GENERIC_NAME.test(name.trim());
 }
 
-function isEcToolCall(input: ToolIdentity, toolId: string, label: RegExp): boolean {
+export function isEcToolCall(input: ToolIdentity, toolId: string, label: RegExp): boolean {
   const wrapper = unwrapMcpWrapperToolCall(input);
   if (wrapper) {
     return isEcMcpServerName(wrapper.serverName) && resolveEcMcpToolId(wrapper.toolName) === toolId;
@@ -39,7 +39,7 @@ export function isEcWsReplaceToolCall(input: ToolIdentity): boolean {
   return isEcToolCall(input, "ec_ws_replace", REPLACE_LABEL);
 }
 
-type ToolWorkEntry = Pick<
+export type ToolWorkEntry = Pick<
   WorkLogPresentationEntry,
   "label" | "toolTitle" | "toolData" | "structuredPayload" | "detail"
 > & { readonly itemType?: WorkLogPresentationEntry["itemType"] };
@@ -57,7 +57,7 @@ export function isEcLessonReadWorkEntry(entry: ToolWorkEntry): boolean {
   return matchesEcWorkEntry(entry, "ec_lesson_read", /^(?:read|reading) workspace lessons$/i);
 }
 
-function matchesEcWorkEntry(entry: ToolWorkEntry, toolId: string, label: RegExp): boolean {
+export function matchesEcWorkEntry(entry: ToolWorkEntry, toolId: string, label: RegExp): boolean {
   const wrapper = workEntryMcpWrapper(entry);
   if (wrapper) {
     return isEcMcpServerName(wrapper.serverName) && resolveEcMcpToolId(wrapper.toolName) === toolId;
@@ -211,7 +211,7 @@ const EC_REPLACE_HEADER =
   /^OK (.+) \((\d+ replacements?), (L\d+-\d+), \+(\d+) -(\d+)(, unchanged)?\)$/;
 const WARNING_FLAGS = new Set(["truncated", "output_truncated", "line_truncated", "invalid_utf8"]);
 
-function parseHeaderFlag(flag: string): ToolDiffHeaderFlag {
+export function parseHeaderFlag(flag: string): ToolDiffHeaderFlag {
   const equals = flag.indexOf("=");
   const key = equals === -1 ? null : flag.slice(0, equals).trim();
   const value = equals === -1 ? flag : flag.slice(equals + 1).trim();
