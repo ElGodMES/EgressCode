@@ -537,7 +537,7 @@ const lastVitestEvidenceInStream = (
  * reporter, or the no-test-files banner. Stdout, where Vitest writes its summary, wins over
  * stderr. A truncated capture keeps only the head, so any summary in it may be a log line.
  */
-export const parseVitestRunEvidence = (input: {
+const parseVitestRunEvidence = (input: {
   readonly stdout: string;
   readonly stderr: string;
   readonly outputTruncated: boolean;
