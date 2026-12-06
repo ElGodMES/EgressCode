@@ -868,7 +868,7 @@ it.effect.each([
   { depth: 8, expected: true },
   { depth: 9, expected: true },
   { depth: MAX_LINEAGE_DEPTH, expected: true },
-  { depth: MAX_LINEAGE_DEPTH + 1, expected: false },
+  { depth: MAX_LINEAGE_DEPTH + 1, expected: "capability_denied" },
 ])(
   "scratchpad isCallerIndependentReviewer returns $expected at depth $depth",
   ({ depth, expected }) =>
@@ -880,6 +880,7 @@ it.effect.each([
         const scope = yield* makeTempScratchpadScope(chain.rootId);
         const threads = makeThreadServiceMock(chain);
         const result = yield* isCallerIndependentReviewer(scope).pipe(
+          Effect.catch((error) => Effect.succeed(error.code)),
           Effect.provide(
             Layer.mergeAll(
               Layer.mock(ThreadManagement.ThreadManagementService)(threads),
@@ -922,7 +923,7 @@ it.effect(
 );
 
 it.effect(
-  "scratchpad isCallerIndependentReviewer handles cycles and missing ancestors without throwing",
+  "scratchpad isCallerIndependentReviewer denies access on cycles and missing ancestors",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -939,6 +940,7 @@ it.effect(
         let cycleLookups = 0;
         const cycleScope = yield* makeTempScratchpadScope(a);
         const cycleResult = yield* isCallerIndependentReviewer(cycleScope).pipe(
+          Effect.flip,
           Effect.provide(
             Layer.mergeAll(
               Layer.mock(ThreadManagement.ThreadManagementService)(
@@ -957,7 +959,7 @@ it.effect(
             ),
           ),
         );
-        expect(cycleResult).toBe(false);
+        expect(cycleResult.code).toBe("capability_denied");
         expect(cycleLookups).toBeLessThan(MAX_LINEAGE_DEPTH);
 
         const missingChain = buildLineageChain(4, {
@@ -965,6 +967,7 @@ it.effect(
         });
         const missingScope = yield* makeTempScratchpadScope(missingChain.rootId);
         const missingResult = yield* isCallerIndependentReviewer(missingScope).pipe(
+          Effect.flip,
           Effect.provide(
             Layer.mergeAll(
               Layer.mock(ThreadManagement.ThreadManagementService)(
@@ -980,7 +983,7 @@ it.effect(
             ),
           ),
         );
-        expect(missingResult).toBe(false);
+        expect(missingResult.code).toBe("capability_denied");
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
