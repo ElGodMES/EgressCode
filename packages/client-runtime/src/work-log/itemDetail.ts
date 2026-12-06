@@ -334,7 +334,8 @@ export function turnItemOutputText(item: OrchestrationV2TurnItem): string | null
                 .filter(Boolean)
                 .join("\n"),
             )
-            .join("\n\n")
+            .filter(Boolean)
+            .join("\n\n") || null
         : null;
     default:
       return null;

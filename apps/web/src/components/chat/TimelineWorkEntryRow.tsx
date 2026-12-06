@@ -786,6 +786,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
                   onInitialOutputReady={onInitialOutputReady}
                   projectedItem={workEntry.projectedItem}
                   environmentId={ctx.activeThreadEnvironmentId}
+                  workspaceRoot={effectiveWorkspaceRoot}
                   onImageExpand={expandImage}
                   source={ctx.turnItemSource}
                 />

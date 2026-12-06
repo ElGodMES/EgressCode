@@ -223,6 +223,7 @@ export function FetchedToolOutput(props: {
   readonly onInitialOutputReady?: (() => void) | undefined;
   readonly projectedItem: OrchestrationV2ProjectedTurnItem;
   readonly environmentId: EnvironmentId;
+  readonly workspaceRoot?: string | undefined;
   readonly onImageExpand?: ((preview: ExpandedImagePreview) => void) | undefined;
   readonly source?: TurnItemSource | undefined;
 }) {
@@ -242,6 +243,7 @@ export function FetchedToolOutput(props: {
         args={item.type === "dynamic_tool" ? item.input : undefined}
         status={item.status}
         failed={item.type === "dynamic_tool" && ecToolResultIndicatesFailure(item.output)}
+        workspaceRoot={props.workspaceRoot}
         onImageExpand={props.onImageExpand}
       />
     </div>

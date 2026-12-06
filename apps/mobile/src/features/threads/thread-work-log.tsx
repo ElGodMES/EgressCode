@@ -62,7 +62,6 @@ import {
 import { AsyncResult, Atom } from "effect/reactivity";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useAtomValue } from "@effect/atom-react";
-import { ecToolResultIndicatesFailure } from "@egresscode/client-runtime/ecToolSummary";
 import { scopeThreadRef } from "@egresscode/client-runtime/environment";
 import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -70,14 +69,9 @@ import { toolActivityFaviconUrl } from "@egresscode/shared/favicon";
 import {
   isEcDiffWorkEntry,
   isEcLessonReadWorkEntry,
-  parseToolDiffOutput,
 } from "@egresscode/client-runtime/work-log/tool-diff";
-import {
-  fileSearchWorkspaceCard,
-  isToolWorkspaceCardWorkEntry,
-  parseToolWorkspaceResult,
-  webSearchWorkspaceCard,
-} from "@egresscode/client-runtime/work-log/tool-workspace";
+import { isToolWorkspaceCardWorkEntry } from "@egresscode/client-runtime/work-log/tool-workspace";
+import { selectWorkLogRowOutput } from "./work-log-row-output";
 import { ToolCallArgsView, ToolDiffOutputView } from "./tool-diff-output";
 import { ToolWorkspaceOutputView } from "./tool-workspace-output";
 import { useMarkdownCodeHighlight } from "./markdownCodeHighlightState";
@@ -100,11 +94,9 @@ import {
 } from "../../lib/threadActivity";
 import {
   isJsonToolText,
-  toolCallLines,
   turnItemDetailRevision,
   turnItemNeedsDetailFetch,
   turnItemOutputImages,
-  turnItemOutputText,
 } from "@egresscode/client-runtime/work-log/item-detail";
 import { useTurnItemDetail } from "../../state/queries";
 import {
@@ -1202,74 +1194,38 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
     !isEcDiffWorkEntry(row.workEntry) &&
     !isEcLessonReadWorkEntry(row.workEntry) &&
     !isToolWorkspaceCardWorkEntry(row.workEntry);
-  const shownItem = fetchedItem ?? row.projectedItem.item;
   const outputImages = expanded && fetchedItem ? turnItemOutputImages(fetchedItem) : [];
   const viewedImagePath = workEntryViewedImagePath(row.workEntry);
+  const {
+    shownItem,
+    fetchedOutput: outputState,
+    parsedDiff,
+    parsedWorkspace,
+    call,
+  } = selectWorkLogRowOutput({
+    expanded,
+    streamsOutput,
+    isRead,
+    rowFailed: row.status === "failure",
+    fetchesDetail: row.fetchesDetail,
+    projectedItem: row.projectedItem.item,
+    fetchedItem,
+    fetchSettled: Boolean(fetchedDetail.data),
+    fetchError: fetchedDetail.error,
+    hasImageOutput: outputImages.length > 0 || Boolean(viewedImagePath),
+  });
   const fetchedOutput =
-    !expanded || streamsOutput
+    outputState === null
       ? null
-      : shownItem.type === "file_search" || shownItem.type === "web_search"
-        ? turnItemOutputText(shownItem)
-        : fetchedItem
-          ? (turnItemOutputText(fetchedItem) ??
-            (outputImages.length > 0 || viewedImagePath ? null : gt("No output.")))
-          : fetchedDetail.error
-            ? gt("Couldn't load output: {error}", { error: fetchedDetail.error })
-            : row.fetchesDetail
-              ? fetchedDetail.data
-                ? gt("Output is no longer available.")
-                : gt("Loading output…")
-              : null;
-  const diffOutput =
-    shownItem.type === "dynamic_tool" && !fetchedItem && expanded
-      ? (turnItemOutputText(shownItem) ?? fetchedOutput)
-      : fetchedOutput;
-  const parsedDiff = diffOutput
-    ? parseToolDiffOutput(
-        diffOutput,
-        shownItem.type === "dynamic_tool"
-          ? { toolName: shownItem.toolName, title: shownItem.title, args: shownItem.input }
-          : undefined,
-      )
-    : null;
-  const toolFailed =
-    shownItem.type === "dynamic_tool" &&
-    (row.status === "failure" || ecToolResultIndicatesFailure(shownItem.output));
-  const parsedWorkspace = !expanded
-    ? null
-    : shownItem.type === "file_search"
-      ? fileSearchWorkspaceCard(shownItem)
-      : shownItem.type === "web_search"
-        ? webSearchWorkspaceCard(shownItem)
-        : shownItem.type === "dynamic_tool" && !parsedDiff
-          ? parseToolWorkspaceResult({
-              toolName: shownItem.toolName,
-              title: shownItem.title,
-              args: shownItem.input,
-              output: diffOutput,
-              status: shownItem.status,
-              failed: toolFailed,
-            })
-          : null;
-  const call =
-    expanded && !isRead && shownItem.type === "command_execution"
-      ? toolCallLines({ command: shownItem.input })
-      : expanded && !isRead && shownItem.type === "dynamic_tool"
-        ? toolCallLines({
-            args: shownItem.input,
-            toolName: shownItem.toolName,
-            title: shownItem.title,
-            output: diffOutput,
-            parsedDiff,
-            parsedWorkspace,
-            status: shownItem.status,
-            failed: toolFailed,
-          })
-        : expanded && shownItem.type === "file_search" && !parsedWorkspace
-          ? toolCallLines({ args: { pattern: shownItem.pattern } })
-          : expanded && shownItem.type === "web_search" && !parsedWorkspace
-            ? toolCallLines({ args: { query: shownItem.patterns?.join(", ") } })
-            : null;
+      : outputState.kind === "output"
+        ? outputState.text
+        : outputState.kind === "empty"
+          ? gt("No output.")
+          : outputState.kind === "error"
+            ? gt("Couldn't load output: {error}", { error: outputState.error })
+            : outputState.kind === "unavailable"
+              ? gt("Output is no longer available.")
+              : gt("Loading output…");
   const callHasLines = Boolean(call && (call.command || call.args || call.argsText));
   const failedExitCode =
     call && shownItem.type === "command_execution" && shownItem.exitCode

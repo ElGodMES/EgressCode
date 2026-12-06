@@ -447,6 +447,7 @@ describe("web search output text", () => {
     expect(turnItemOutputText(item)).toBe("https://example.com");
     expect(turnItemHasDetail(item)).toBe(true);
     expect(turnItemHasDetail({ ...item, results: [{}] })).toBe(false);
+    expect(turnItemOutputText({ ...item, results: [{}, { title: " " }] })).toBeNull();
   });
 });
 

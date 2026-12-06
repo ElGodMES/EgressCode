@@ -9,6 +9,7 @@ import {
   type ToolIdentity,
   type ToolWorkEntry,
 } from "./toolDiff.ts";
+import { isJsonToolText } from "./jsonText.ts";
 
 export type EcWorkspaceToolId = "ec_ws_search" | "ec_ws_map" | "ec_ws_symbols" | "ec_ws_recent";
 
@@ -414,9 +415,11 @@ function isListedPath(line: string): boolean {
   return (
     line !== "" &&
     line.trim() === line &&
+    line !== TRANSPORT_TRUNCATION &&
     !line.includes("\t") &&
     !line.includes(": ") &&
-    !line.startsWith("<")
+    !line.startsWith("<") &&
+    !/^[[{]"/.test(line)
   );
 }
 
@@ -438,7 +441,12 @@ function parseGrepLines(
     separator === ":"
       ? { kind: "hit", line, text: textOf(text) }
       : { kind: "context", line, text: textOf(text) };
-  if (options.singlePath && content.every((line) => GREP_NUMBERED.test(line))) {
+  // Without a `N:` hit line, `001-init.sql:5:...` is a multi-file hit, not context.
+  if (
+    options.singlePath &&
+    content.some((line) => /^\d+:/.test(line)) &&
+    content.every((line) => GREP_NUMBERED.test(line))
+  ) {
     return [
       { kind: "file", path: options.singlePath },
       ...content.map((line) => {
@@ -629,9 +637,14 @@ export function parseToolWorkspaceOutput(
   if (toolId === null) {
     const nativeId = nativeSearchToolId(identity);
     if (nativeId === null) return null;
+    const trimmed = text.trim();
+    if (/^[[{]/.test(trimmed) && isJsonToolText(trimmed)) return null;
     const [kind, parse] = NATIVE_PARSERS[nativeId];
-    const parsed = parse(textLines(text), identity.args);
-    return parsed === null ? null : { kind, header: parsed.header, rows: withIds(parsed.rows) };
+    const { lines, notes } = splitTrailingNotes(text);
+    const parsed = parse(lines, identity.args);
+    return parsed === null
+      ? null
+      : { kind, header: parsed.header, rows: withIds([...parsed.rows, ...notes]) };
   }
   const [kind, parse] = PARSERS[toolId];
   const { lines, notes } = splitTrailingNotes(text);
@@ -680,7 +693,8 @@ function previewRows(preview: string): Row[] | null {
   const { body } = takeTrailingNotes(textLines(preview), () => null);
   const grep = parseGrepLines(body, { spaced: false });
   if (grep !== null) return grep;
-  return body.every((line) => BARE_PATH.test(line) && /[\\/.]/.test(line))
+  // A separator or an extension marks a path; "Done." is prose.
+  return body.every((line) => BARE_PATH.test(line) && /[\\/]|\.[^.]+$/.test(line))
     ? body.map((path): Row => ({ kind: "result", path }))
     : null;
 }
@@ -691,14 +705,15 @@ function previewRows(preview: string): Row[] | null {
  */
 export function fileSearchWorkspaceCard(item: FileSearchItem): ParsedToolWorkspace | null {
   const pattern = item.pattern?.trim() ?? "";
-  const results = uniqueBy(item.results ?? [], (result) =>
-    JSON.stringify([result.fileName, result.line, result.column, result.preview]),
-  ).filter(
-    (result) =>
-      result.fileName.trim() !== pattern ||
-      result.line !== undefined ||
-      Boolean(result.preview?.trim()),
-  );
+  const results = uniqueBy(
+    (item.results ?? []).flatMap((result) => {
+      const fileName = result.fileName.trim();
+      if (!fileName) return [];
+      const preview = result.preview?.trim() ? result.preview : undefined;
+      return [{ fileName, line: result.line, column: result.column, preview }];
+    }),
+    (result) => JSON.stringify([result.fileName, result.line, result.column, result.preview]),
+  ).filter((result) => result.fileName !== pattern || result.line !== undefined || result.preview);
   if (!pattern && results.length === 0) return null;
   const only = results.length === 1 ? results[0] : undefined;
   if (

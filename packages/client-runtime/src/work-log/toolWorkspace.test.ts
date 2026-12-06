@@ -379,6 +379,41 @@ describe("provider search cards", () => {
     expect(webSearchWorkspaceCard({ ...fetched, patterns: [], results: [] })).toBeNull();
   });
 
+  it("normalizes file results before deduplicating and drops blank names", () => {
+    const card = fileSearchWorkspaceCard({
+      ...base,
+      type: "file_search",
+      pattern: "a",
+      results: [
+        { fileName: "src/a.ts", preview: "  " },
+        { fileName: " src/a.ts" },
+        { fileName: "   " },
+      ],
+    });
+    expect(rowsOf(card?.rows ?? [])).toEqual([{ kind: "result", path: "src/a.ts" }]);
+  });
+
+  it("keeps a one-word preview ending in a period as text, not a path row", () => {
+    const card = fileSearchWorkspaceCard({
+      ...base,
+      type: "file_search",
+      pattern: "src",
+      results: [{ fileName: "src", preview: "Done." }],
+    });
+    expect(card?.header).toBeNull();
+    expect(rowsOf(card?.rows ?? [])).toEqual([{ kind: "result", path: "src", preview: "Done." }]);
+    const paths = fileSearchWorkspaceCard({
+      ...base,
+      type: "file_search",
+      pattern: "src",
+      results: [{ fileName: "src", preview: "README.md\nsrc/a.ts" }],
+    });
+    expect(rowsOf(paths?.rows ?? [])).toEqual([
+      { kind: "result", path: "README.md" },
+      { kind: "result", path: "src/a.ts" },
+    ]);
+  });
+
   it("deduplicates web results after normalizing titles, URLs, and snippets", () => {
     const card = webSearchWorkspaceCard({
       ...base,
@@ -567,6 +602,57 @@ describe("native search tools", () => {
     ["Search", { pattern: "a" }, "Found 1 file\nsrc/a.ts"],
   ] as const)("keeps unknown %s output raw: %j %j", (toolName, args, text) => {
     expect(parseToolWorkspaceOutput(text, { toolName, args })).toBeNull();
+  });
+
+  it.each([
+    ["Glob", { pattern: "*.ts" }],
+    ["find", { pattern: "*.ts" }],
+    ["ls", { path: "src" }],
+  ] as const)("keeps single-line JSON from %s raw", (toolName, args) => {
+    for (const text of ['{"error":"bad"}', '["a.ts"]', "{}", "[]", '{"files":["a.ts"'])
+      expect(parseToolWorkspaceOutput(text, { toolName, args })).toBeNull();
+  });
+
+  it.each([
+    ["Glob", { pattern: "*.ts" }, "result"],
+    ["find", { pattern: "*.ts" }, "result"],
+    ["ls", { path: "src" }, "tree"],
+  ] as const)("turns transport truncation from %s into a warning", (toolName, args, kind) => {
+    const card = parseToolWorkspaceOutput("a.ts\nb.ts\n… output truncated for transport", {
+      toolName,
+      args,
+    });
+    expect(card?.rows.map((row) => row.kind)).toEqual([kind, kind, "note"]);
+    expect(rowsOf(card?.rows ?? []).at(-1)).toEqual({
+      kind: "note",
+      text: "… output truncated for transport",
+      tone: "warning",
+    });
+    const grep = parseToolWorkspaceOutput(
+      "Found 2 files\nsrc/a.ts\nsrc/b.ts\n… output truncated for transport",
+      { toolName: "Grep", args: { pattern: "a" } },
+    );
+    expect(grep?.rows.map((row) => row.kind)).toEqual(["result", "result", "note"]);
+  });
+
+  it("parses numbered file names as multi-file hits when a search path is set", () => {
+    const card = parseToolWorkspaceOutput("001-init.sql:5:SELECT 1;\n2026-12-06.md:1:foo", {
+      toolName: "Grep",
+      args: { pattern: "1", path: ".", output_mode: "content" },
+    });
+    expect(rowsOf(card?.rows ?? [])).toEqual([
+      { kind: "file", path: "001-init.sql" },
+      { kind: "hit", line: 5, text: "SELECT 1;" },
+      { kind: "file", path: "2026-12-06.md" },
+      { kind: "hit", line: 1, text: "foo" },
+    ]);
+    for (const text of ["2026-12-06 error", "12-context only"])
+      expect(
+        parseToolWorkspaceOutput(text, {
+          toolName: "Grep",
+          args: { pattern: "1", path: "a.ts", output_mode: "content" },
+        }),
+      ).toBeNull();
   });
 
   it("rejects native names reached through a foreign MCP wrapper", () => {
