@@ -931,6 +931,106 @@ describe("ReviewVerificationService", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect.each([
+    {
+      name: "a nonmatching -t filter that skips every collected test",
+      stdout: " Test Files  1 skipped (1)\n      Tests  96 skipped (96)\n",
+      passed: false,
+      counts: { total: 96, passed: 0, failed: 0, skipped: 96, errors: 1, warnings: 0 },
+      retryCount: 0,
+    },
+    {
+      name: "a matching -t filter that runs one test and skips the rest",
+      stdout: " Test Files  1 passed (1)\n      Tests  1 passed | 95 skipped (96)\n",
+      passed: true,
+      counts: { total: 96, passed: 1, failed: 0, skipped: 95, errors: 0, warnings: 0 },
+      retryCount: 0,
+    },
+  ])("verify test gates passing evidence on executed tests for $name", (scenario) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-no-tests-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-no-tests-base-" });
+      const coderThreadId = ThreadId.make("thread:coder-no-tests");
+      const configLayer = Layer.mergeAll(
+        ServerConfig.layerTest(workspaceRoot, baseDir),
+        NodeServices.layer,
+      );
+      const scope = yield* Effect.gen(function* () {
+        const teamScope = yield* teamScratchpadScope(ThreadId.make("thread:team-no-tests"));
+        yield* mutateTeamChecklist(teamScope, {
+          action: "set",
+          items: [
+            {
+              id: "item-no-tests",
+              text: "Verify targeted tests",
+              status: "in_progress",
+              owner: "Coder",
+              files: ["apps/server/src/target.test.ts"],
+            },
+          ],
+        });
+        yield* recordTeamDelegatedTaskContext(teamScope, {
+          taskId: NodeId.make("task-no-tests"),
+          childThreadId: coderThreadId,
+          checklistItemId: "item-no-tests",
+          ownerRole: "implementation",
+          baseSha: null,
+        });
+        return teamScope;
+      }).pipe(Effect.provide(configLayer));
+
+      const result = yield* Effect.gen(function* () {
+        const service = yield* ReviewVerificationService.ReviewVerificationService;
+        return yield* service.verify(
+          {
+            mode: "test",
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            files: [TrimmedNonEmptyString.make("apps/server/src/target.test.ts")],
+            testName: TrimmedNonEmptyString.make("target name"),
+          },
+          {
+            teamScope: scope,
+            checklistItemId: "item-no-tests",
+            callerThreadId: coderThreadId,
+            isolation: "shared",
+          },
+        );
+      }).pipe(
+        Effect.provide(
+          makeTestLayer({
+            workspaceRoot,
+            baseDir,
+            spawner: ChildProcessSpawner.make(() =>
+              Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: scenario.stdout })),
+            ),
+            changedFiles: ["apps/server/src/target.test.ts"],
+          }),
+        ),
+        Effect.provideService(HostProcess.Platform, "linux"),
+      );
+
+      assert.strictEqual(result.passed, scenario.passed);
+      assert.deepStrictEqual(result.counts, scenario.counts);
+      if (scenario.passed) {
+        assert.deepStrictEqual(result.failures, []);
+      } else {
+        assert.strictEqual(result.failures.length, 1);
+        assert.strictEqual(result.failures[0]?.code, "no_tests_executed");
+        assert.strictEqual(result.failures[0]?.file, "apps/server/src/target.test.ts");
+        assert.include(result.failures[0]?.message, '-t "target name"');
+      }
+      const item = (yield* readTeamChecklist(scope).pipe(Effect.provide(configLayer))).items.find(
+        (entry) => entry.id === "item-no-tests",
+      );
+      assert.strictEqual(item?.verificationRetryCount ?? 0, scenario.retryCount);
+      assert.deepStrictEqual(
+        (item?.verificationEvidence ?? []).map((evidence) => evidence.passed),
+        scenario.passed ? [true] : [],
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect(
     "verify supports typecheck, lint, and check_changed modes with verbatim diagnostics",
     () =>
