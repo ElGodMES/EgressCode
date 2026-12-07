@@ -157,7 +157,8 @@ const adaptiveOrchestrationSections = (
       "- Workspace reads: prefer bounded `ec_ws_search`/`ec_ws_read` slices over dumping whole files, and call `ec_build_hint` before builds.",
       "- Task tracking: for multi-step tasks, use `ec_checklist` to track ordered milestones and record verification evidence before completing.",
       '- Cross-turn notes: use `ec_scratchpad` (`action:"append"`) to record verified facts, decisions, and handoff notes across turns.',
-      "- SIM memory & Branch & Worktree Isolation: reuse verified lessons via `ec_lesson_*`, never edit master/main in a shared checkout, and use an `ec/<slug>` worktree for code edits.",
+      "- SIM memory: reuse verified lessons via `ec_lesson_*`.",
+      `- ${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS}`,
       ...(independentReviewer ? [EC_CODE_INDEPENDENT_REVIEWER_BULLET] : []),
       ...commonUtilityBullets(subagent, delegatedRole),
     ];

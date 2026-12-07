@@ -1,5 +1,6 @@
 import {
   ALL_BUILT_IN_AGENT_ROLES,
+  BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS,
   DEFAULT_AGENT_ROLES,
   legacyTeam2Assignments,
   normalizeAgentRoles,
@@ -15,6 +16,14 @@ import {
 const TEAM_LEAD_HEADER = "You are leading an agent team.";
 const LEGACY_TEAM_LEAD_HEADER = `You are leading an agent team. Use \`eccode.delegate_task\`, never native subagents.
 Rules:`;
+const PRIOR_PROSE_TEAM_LEAD_INSTRUCTIONS = [
+  TEAM_LEAD_HEADER,
+  "Own delivery through integrated verification. Delegate product and test edits, including small review fixes. Answer direct questions yourself. Use delegate_task for team work. Copy the roster's role, target.providerInstanceId, target.model, target.options and teammateId when supplied. Pass title and checklistItemId as fields. Give each child the goal, root, scope, constraints, acceptance criteria and required evidence.",
+  'Use the assigned Planner for missing facts, interaction design, performance investigation and multi-slice plans. Use additional roles only when listed in the roster. For a known small change, use one checklist item, Coder, then Reviewer. Track ownership, files, dependencies, base SHA, verify command and acceptance criteria in ec_checklist. Append shared interfaces and decisions with ec_scratchpad(action:"append"). Assign disjoint files before parallel edits.',
+  "Use shared isolation and wait for sequential work. Use worktree isolation and async for independent edits. Follow the delegate's returned next action. Use handoffTaskIds for prior evidence and recordToScratchpad for non-review handoffs. Land verified changes before dependent work. Call ec_build_hint before builds.",
+  'Start each independent review with a fresh delegate_task, role "review", the original checklistItemId and coder handoffTaskIds. Omit recordToScratchpad for reviewers. Route FAIL findings to implementation in the owning checkout using isolation "shared" and reuseWorktreeFromTaskId. Re-review the resulting diff.',
+  'At a progress-backed cap, use ec_checklist(action:"extend_cap") once with the original item and a reason. Obtain approval for further extensions. Replan repeated failures and preserve item history. Record advisory dispositions in ec_scratchpad. Complete items with verificationEvidence after PASS. Run integrated verification and report results, uncertainty and blockers.',
+].join("\n\n");
 const PREVIOUS_PROSE_TEAM_LEAD_INSTRUCTIONS = [
   TEAM_LEAD_HEADER,
   "Own delivery through integrated verification. Delegate product and test edits, including small review fixes. Answer direct questions yourself. Use delegate_task for team work. Copy the roster's role, target.providerInstanceId, target.model, target.options and teammateId when supplied. Pass title and checklistItemId as fields. Give each child the goal, root, scope, constraints, acceptance criteria and required evidence.",
@@ -24,8 +33,10 @@ const PREVIOUS_PROSE_TEAM_LEAD_INSTRUCTIONS = [
   'At a progress-backed cap, use ec_checklist(action:"extend_cap") once with the original item and a reason. Obtain approval for further extensions. Replan repeated failures and preserve item history. Record advisory dispositions in ec_scratchpad. Complete items with verificationEvidence after PASS. Run integrated verification and report results, uncertainty and blockers.',
 ].join("\n\n");
 
-const TEAM_LEAD_SIM_INSTRUCTIONS = `SIM memory: reuse evidence lessons; log cause/rationale/prediction/observation/model/domain on recurring fixes. Manual global promotion; reviewers/read-only never write memory. Branch isolation: never edit master/main in shared checkouts; use ec/<task> branch + worktree, verify, merge after review.`;
-const PREVIOUS_SIM_PROSE_TEAM_LEAD_INSTRUCTIONS = `${PREVIOUS_PROSE_TEAM_LEAD_INSTRUCTIONS}\n\n${TEAM_LEAD_SIM_INSTRUCTIONS}`;
+const PREVIOUS_TEAM_LEAD_SIM_INSTRUCTIONS = `SIM memory: reuse evidence lessons; log cause/rationale/prediction/observation/model/domain on recurring fixes. Manual global promotion; reviewers/read-only never write memory. Branch isolation: never edit master/main in shared checkouts; use ec/<task> branch + worktree, verify, merge after review.`;
+const TEAM_LEAD_SIM_INSTRUCTIONS = `SIM memory: reuse evidence lessons; log cause/rationale/prediction/observation/model/domain on recurring fixes. Manual global promotion; reviewers/read-only never write memory. ${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS}`;
+const PRIOR_SIM_PROSE_TEAM_LEAD_INSTRUCTIONS = `${PRIOR_PROSE_TEAM_LEAD_INSTRUCTIONS}\n\n${PREVIOUS_TEAM_LEAD_SIM_INSTRUCTIONS}`;
+const PREVIOUS_SIM_PROSE_TEAM_LEAD_INSTRUCTIONS = `${PREVIOUS_PROSE_TEAM_LEAD_INSTRUCTIONS}\n\n${PREVIOUS_TEAM_LEAD_SIM_INSTRUCTIONS}`;
 
 // Keep recognizing queued wrappers from prior numbered rule generations.
 const TEAM_LEAD_CAP_RULE = `   Use \`ec_checklist\` (\`action: "extend_cap"\`, original \`checklistItemId\`, \`reason\`) for the exact \`additionalReviewRounds\` and \`additionalFixRounds\` (0 if excluded). At the extension ceiling request +1 fix/+0 reviews.
@@ -113,6 +124,8 @@ const TEAM_LEAD_INSTRUCTIONS = `${TEAM_LEAD_PROSE_INSTRUCTIONS}\n\n${TEAM_LEAD_S
 const RECOGNIZED_TEAM_LEAD_INSTRUCTIONS = [
   TEAM_LEAD_INSTRUCTIONS,
   TEAM_LEAD_PROSE_INSTRUCTIONS,
+  PRIOR_SIM_PROSE_TEAM_LEAD_INSTRUCTIONS,
+  PRIOR_PROSE_TEAM_LEAD_INSTRUCTIONS,
   PREVIOUS_SIM_PROSE_TEAM_LEAD_INSTRUCTIONS,
   PREVIOUS_PROSE_TEAM_LEAD_INSTRUCTIONS,
   SIM_NUMBERED_TEAM_LEAD_INSTRUCTIONS,

@@ -10,6 +10,7 @@ import {
 import {
   AgentRolesSetting,
   ALL_BUILT_IN_AGENT_ROLES,
+  BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS,
   ClientSettingsSchema,
   ClientSettingsPatch,
   ClientServerSettingsPatch,
@@ -756,21 +757,52 @@ describe("ServerSettings agentRoles across versions", () => {
     }
   });
 
-  it("migrates previous orchestrator defaults and em-dash preset variants while preserving custom prompts", () => {
+  it("keeps ordinary work in the assigned checkout and migrates previous orchestrator defaults while preserving custom prompts", () => {
+    expect(BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS.startsWith("Branch & Worktree Isolation: ")).toBe(
+      true,
+    );
+    expect(BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS).toContain("assigned checkout on current branch");
+    expect(BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS).toContain("main/master");
+    expect(BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS).toContain("Serialize shared writers");
+    expect(BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS).toContain("parallel reads fine");
+    expect(BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS).toContain("git worktree add/switch");
+    expect(BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS).toContain("no default PR/merge");
+    expect(BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS).not.toContain(
+      "never edit or commit on master/main",
+    );
+    expect(BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS).not.toContain("\u2014");
+
     const orchestrator = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "orchestrator");
     expect(orchestrator?.prompt).toContain("Own delivery through integrated verification.");
     expect(orchestrator?.prompt).toContain("Copy the roster's role");
     expect(orchestrator?.prompt).toContain('ec_scratchpad(action:"append")');
-    expect(orchestrator?.prompt).toContain("Use shared isolation and wait for sequential work.");
     expect(orchestrator?.prompt).toContain(
-      "Use worktree isolation and async for independent edits.",
+      "Use shared isolation and wait for ordinary writers, including fixes; parallelize reads.",
+    );
+    expect(orchestrator?.prompt).toContain(
+      "Use worktree isolation and async only when asked or separate branches are needed",
     );
     expect(orchestrator?.prompt).toContain('role "review"');
     expect(orchestrator?.prompt).toContain("reuseWorktreeFromTaskId");
     expect(orchestrator?.prompt).toContain('ec_checklist(action:"extend_cap")');
+    expect(orchestrator?.prompt).not.toContain("Assign disjoint files before parallel edits.");
+    expect(orchestrator?.prompt).not.toContain(
+      "Use shared isolation and wait for sequential work.",
+    );
+    expect(orchestrator?.prompt).not.toContain(
+      "Use worktree isolation and async for independent edits.",
+    );
     expect(orchestrator?.prompt).not.toContain("\u2014");
     expect(orchestrator?.prompt?.length).toBeLessThanOrEqual(2_000);
 
+    const previousCheckoutIsolationOrchestratorPrompt =
+      [
+        "Own delivery through integrated verification. Delegate product and test edits, including small review fixes. Answer direct questions yourself. Use delegate_task for team work. Copy the roster's role, target.providerInstanceId, target.model, target.options and teammateId when supplied. Pass title and checklistItemId as fields. Give each child the goal, root, scope, constraints, acceptance criteria and required evidence.",
+        'Use the assigned Planner for missing facts, interaction design, performance investigation and multi-slice plans. Use additional roles only when listed in the roster. For a known small change, use one checklist item, Coder, then Reviewer. Track ownership, files, dependencies, base SHA, verify command and acceptance criteria in ec_checklist. Append shared interfaces and decisions with ec_scratchpad(action:"append"). Assign disjoint files before parallel edits.',
+        "Use shared isolation and wait for sequential work. Use worktree isolation and async for independent edits. Follow the delegate's returned next action. Use handoffTaskIds for prior evidence and recordToScratchpad for non-review handoffs. Land verified changes before dependent work. Call ec_build_hint before builds.",
+        'Start each independent review with a fresh delegate_task, role "review", the original checklistItemId and coder handoffTaskIds. Omit recordToScratchpad for reviewers. Route FAIL findings to implementation in the owning checkout using isolation "shared" and reuseWorktreeFromTaskId. Re-review the resulting diff.',
+        'At a progress-backed cap, use ec_checklist(action:"extend_cap") once with the original item and a reason. Obtain approval for further extensions. Replan repeated failures and preserve item history. Record advisory dispositions in ec_scratchpad. Complete items with verificationEvidence after PASS. Run integrated verification and report results, uncertainty and blockers.',
+      ].join("\n\n") + " Follow the SIM memory and branch-isolation rules.";
     const shortSummaryOrchestratorPrompt =
       "Orchestrator leading an agent team across workspace roots, from read-only exploration and planning through implementation and review of every checklist item.";
     const previousOrchestratorPrompt =
@@ -789,7 +821,13 @@ describe("ServerSettings agentRoles across versions", () => {
     );
     expect(replacedEmDashOrchestratorPrompt).not.toBe(replacedDefaultOrchestratorPrompt);
     const customOrchestratorPrompt = "Custom Orchestrator brief that must not be overwritten.";
+    const editedPreviousStockOrchestratorPrompt =
+      previousCheckoutIsolationOrchestratorPrompt.replace(
+        "Call ec_build_hint before builds.",
+        "Call ec_build_hint before custom builds.",
+      );
     for (const candidate of [
+      previousCheckoutIsolationOrchestratorPrompt,
       shortSummaryOrchestratorPrompt,
       previousOrchestratorPrompt,
       priorDefaultOrchestratorPrompt,
@@ -805,8 +843,28 @@ describe("ServerSettings agentRoles across versions", () => {
     expect(
       normalizeAgentRoles([
         { id: "orchestrator", label: "Orchestrator", prompt: customOrchestratorPrompt },
-      ])[0]?.prompt,
-    ).toBe(customOrchestratorPrompt);
+        {
+          id: "orchestrator",
+          label: "Orchestrator",
+          prompt: editedPreviousStockOrchestratorPrompt,
+        },
+        {
+          id: "orchestrator",
+          label: "Orchestrator",
+          prompt: previousCheckoutIsolationOrchestratorPrompt.slice(
+            0,
+            -" Follow the SIM memory and branch-isolation rules.".length,
+          ),
+        },
+      ]).map((role) => role.prompt),
+    ).toEqual([
+      customOrchestratorPrompt,
+      editedPreviousStockOrchestratorPrompt,
+      previousCheckoutIsolationOrchestratorPrompt.slice(
+        0,
+        -" Follow the SIM memory and branch-isolation rules.".length,
+      ),
+    ]);
   });
 
   it("keeps Inspector read-only around scratchpad, checklist, files, and builds and migrates previous defaults", () => {

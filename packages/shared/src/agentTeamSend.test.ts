@@ -1,5 +1,6 @@
 import {
   ALL_BUILT_IN_AGENT_ROLES,
+  BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS,
   DEFAULT_AGENT_ROLES,
   type ModelSelection,
   ProviderInstanceId,
@@ -332,14 +333,17 @@ describe("buildAgentTeamLeadPrompt", () => {
       ),
     ).toBe(true);
     expect(hasAgentTeamLeadPreamble(leadPrompt)).toBe(true);
+    expect(leadPrompt).toContain(BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS);
+    expect(leadPrompt).not.toContain("never edit master/main in shared checkouts");
+    expect(leadPrompt).not.toContain("Use worktree isolation and async for independent edits.");
     expect(new TextEncoder().encode(leadPrompt).length).toBeLessThan(4200);
     expect(leadPrompt).not.toContain("\u2014");
     expect(leadPrompt).not.toContain("Rules:\n1.");
     for (const paragraph of [
       "Own delivery through integrated verification. Delegate product and test edits, including small review fixes. Answer direct questions yourself. Use delegate_task for team work. Copy the roster's role, target.providerInstanceId, target.model, target.options and teammateId when supplied. Pass title and checklistItemId as fields. Give each child the goal, root, scope, constraints, acceptance criteria and required evidence.",
-      'Use the assigned Planner for missing facts, interaction design, performance investigation and multi-slice plans. Use additional roles only when listed in the roster. For a known small change, use one checklist item, Coder, then Reviewer. Track ownership, files, dependencies, base SHA, verify command and acceptance criteria in ec_checklist. Append shared interfaces and decisions with ec_scratchpad(action:"append"). Assign disjoint files before parallel edits.',
-      "Use shared isolation and wait for sequential work. Use worktree isolation and async for independent edits. Follow the delegate's returned next action. Use handoffTaskIds for prior evidence and recordToScratchpad for non-review handoffs. Land verified changes before dependent work. Call ec_build_hint before builds.",
-      'Start each independent review with a fresh delegate_task, role "review", the original checklistItemId and coder handoffTaskIds. Omit recordToScratchpad for reviewers. Route FAIL findings to implementation in the owning checkout using isolation "shared" and reuseWorktreeFromTaskId. Re-review the resulting diff.',
+      'Use the assigned Planner for missing facts, interaction design, performance investigation and multi-slice plans. Use additional roles only when listed in the roster. For a known small change, use one checklist item, Coder, then Reviewer. Track ownership, files, dependencies, base SHA, verify command and acceptance criteria in ec_checklist. Append shared interfaces and decisions with ec_scratchpad(action:"append").',
+      "Use shared isolation and wait for ordinary writers, including fixes; parallelize reads. Use worktree isolation and async only when asked or separate branches are needed (disjoint files; land verified diffs first). Follow the delegate's returned next action. Use handoffTaskIds for prior evidence and recordToScratchpad for non-review handoffs. Call ec_build_hint before builds.",
+      'Start each independent review with a fresh delegate_task, role "review", the original checklistItemId and coder handoffTaskIds. Omit recordToScratchpad for reviewers. Route FAIL findings to implementation in the owning checkout via isolation "shared" (with reuseWorktreeFromTaskId if isolated). Re-review the resulting diff.',
       'At a progress-backed cap, use ec_checklist(action:"extend_cap") once with the original item and a reason. Obtain approval for further extensions. Replan repeated failures and preserve item history. Record advisory dispositions in ec_scratchpad. Complete items with verificationEvidence after PASS. Run integrated verification and report results, uncertainty and blockers.',
     ]) {
       expect(leadPrompt).toContain(paragraph);
@@ -969,5 +973,52 @@ User request:`;
         { hasLaunchAssignments: true },
       ),
     ).toBeUndefined();
+  });
+
+  it("extracts the request from current and prior prose team lead wrappers (with and without SIM)", () => {
+    const orchestrator: ModelSelection = { instanceId: claudeId, model: "claude-sonnet-4-6" };
+    const coder: ModelSelection = { instanceId: codexId, model: "gpt-5.4" };
+    const request = "Fix the currency formatter.\n\nExample:\nUser request:\nKeep intact";
+    const plannerLine = 'Delegate read-only surveys to the assigned Planner with role "planner".';
+    const roster =
+      'Teammates:\n- Coder (Codex): providerInstanceId "codex", model "gpt-5.4". role "implementation". Use for: scoped edits, debugging, integration and targeted tests.';
+
+    const currentTurn1 = buildAgentTeamLeadPrompt({
+      selections: [orchestrator, coder],
+      roleAssignments: { orchestrator, coder },
+      isFollowUp: false,
+      providerFor,
+    })!.leadPrompt;
+    const currentWithoutSim = currentTurn1.replace(/\n\nSIM memory:[^\n]*/u, "");
+    expect(currentWithoutSim).not.toBe(currentTurn1);
+    expect(initialAgentTeamRequest(`${currentTurn1}\n\n${request}`)).toBe(request);
+    expect(initialAgentTeamRequest(`${currentWithoutSim}\n\n${request}`)).toBe(request);
+
+    const priorStockProse = [
+      "You are leading an agent team.",
+      "Own delivery through integrated verification. Delegate product and test edits, including small review fixes. Answer direct questions yourself. Use delegate_task for team work. Copy the roster's role, target.providerInstanceId, target.model, target.options and teammateId when supplied. Pass title and checklistItemId as fields. Give each child the goal, root, scope, constraints, acceptance criteria and required evidence.",
+      'Use the assigned Planner for missing facts, interaction design, performance investigation and multi-slice plans. Use additional roles only when listed in the roster. For a known small change, use one checklist item, Coder, then Reviewer. Track ownership, files, dependencies, base SHA, verify command and acceptance criteria in ec_checklist. Append shared interfaces and decisions with ec_scratchpad(action:"append"). Assign disjoint files before parallel edits.',
+      "Use shared isolation and wait for sequential work. Use worktree isolation and async for independent edits. Follow the delegate's returned next action. Use handoffTaskIds for prior evidence and recordToScratchpad for non-review handoffs. Land verified changes before dependent work. Call ec_build_hint before builds.",
+      'Start each independent review with a fresh delegate_task, role "review", the original checklistItemId and coder handoffTaskIds. Omit recordToScratchpad for reviewers. Route FAIL findings to implementation in the owning checkout using isolation "shared" and reuseWorktreeFromTaskId. Re-review the resulting diff.',
+      'At a progress-backed cap, use ec_checklist(action:"extend_cap") once with the original item and a reason. Obtain approval for further extensions. Replan repeated failures and preserve item history. Record advisory dispositions in ec_scratchpad. Complete items with verificationEvidence after PASS. Run integrated verification and report results, uncertainty and blockers.',
+    ].join("\n\n");
+    const olderStockProse = priorStockProse.replace(
+      "Use the assigned Planner for missing facts, interaction design, performance investigation and multi-slice plans. Use additional roles only when listed in the roster.",
+      "Use Inspector for missing facts, Designer for interaction decisions and Planner for multi-slice work.",
+    );
+    const oldSim =
+      "SIM memory: reuse evidence lessons; log cause/rationale/prediction/observation/model/domain on recurring fixes. Manual global promotion; reviewers/read-only never write memory. Branch isolation: never edit master/main in shared checkouts; use ec/<task> branch + worktree, verify, merge after review.";
+
+    for (const prose of [priorStockProse, olderStockProse]) {
+      for (const instructions of [`${prose}\n\n${oldSim}`, prose]) {
+        const queued = [instructions, plannerLine, roster, "User request:", request].join("\n\n");
+        expect(initialAgentTeamRequest(queued)).toBe(request);
+        expect(
+          initialAgentTeamRequest(`Custom Lead Header.\n\n${queued}`, {
+            hasLaunchAssignments: true,
+          }),
+        ).toBe(request);
+      }
+    }
   });
 });

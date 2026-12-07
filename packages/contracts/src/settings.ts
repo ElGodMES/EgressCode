@@ -1185,7 +1185,7 @@ export const SIM_MEMORY_AGENT_INSTRUCTIONS =
   "SIM memory: reuse or adapt lessons only when evidence supports them. For recurring corrections, record cause, rationale, prediction, observation, model and domain through the authorized lesson tools. Promotion to global memory is manual; reviewers and read-only roles must not write, revise, or promote memory.";
 
 export const BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS =
-  "Branch & Worktree Isolation: never edit or commit on master/main in a shared checkout. Before edits or builds, code-changing tasks must use an ec/<task-slug> branch and isolated git worktree off master/main (unless assigned a shared sequential checkout), verify there, and merge after review passes.";
+  "Branch & Worktree Isolation: edit/verify in assigned checkout on current branch (even main/master) unless isolated or asked for separate checkouts/branches/PRs. Serialize shared writers, even fixes; parallel reads fine. Never bypass via git worktree add/switch or new threads; no default PR/merge.";
 
 const SIM_MEMORY_ROLE_REFERENCE = " Follow the SIM memory and branch-isolation rules.";
 
@@ -1211,9 +1211,9 @@ export const DEFAULT_AGENT_ROLES: ReadonlyArray<AgentRole> = [
     prompt:
       [
         "Own delivery through integrated verification. Delegate product and test edits, including small review fixes. Answer direct questions yourself. Use delegate_task for team work. Copy the roster's role, target.providerInstanceId, target.model, target.options and teammateId when supplied. Pass title and checklistItemId as fields. Give each child the goal, root, scope, constraints, acceptance criteria and required evidence.",
-        'Use the assigned Planner for missing facts, interaction design, performance investigation and multi-slice plans. Use additional roles only when listed in the roster. For a known small change, use one checklist item, Coder, then Reviewer. Track ownership, files, dependencies, base SHA, verify command and acceptance criteria in ec_checklist. Append shared interfaces and decisions with ec_scratchpad(action:"append"). Assign disjoint files before parallel edits.',
-        "Use shared isolation and wait for sequential work. Use worktree isolation and async for independent edits. Follow the delegate's returned next action. Use handoffTaskIds for prior evidence and recordToScratchpad for non-review handoffs. Land verified changes before dependent work. Call ec_build_hint before builds.",
-        'Start each independent review with a fresh delegate_task, role "review", the original checklistItemId and coder handoffTaskIds. Omit recordToScratchpad for reviewers. Route FAIL findings to implementation in the owning checkout using isolation "shared" and reuseWorktreeFromTaskId. Re-review the resulting diff.',
+        'Use the assigned Planner for missing facts, interaction design, performance investigation and multi-slice plans. Use additional roles only when listed in the roster. For a known small change, use one checklist item, Coder, then Reviewer. Track ownership, files, dependencies, base SHA, verify command and acceptance criteria in ec_checklist. Append shared interfaces and decisions with ec_scratchpad(action:"append").',
+        "Use shared isolation and wait for ordinary writers, including fixes; parallelize reads. Use worktree isolation and async only when asked or separate branches are needed (disjoint files; land verified diffs first). Follow the delegate's returned next action. Use handoffTaskIds for prior evidence and recordToScratchpad for non-review handoffs. Call ec_build_hint before builds.",
+        'Start each independent review with a fresh delegate_task, role "review", the original checklistItemId and coder handoffTaskIds. Omit recordToScratchpad for reviewers. Route FAIL findings to implementation in the owning checkout via isolation "shared" (with reuseWorktreeFromTaskId if isolated). Re-review the resulting diff.',
         'At a progress-backed cap, use ec_checklist(action:"extend_cap") once with the original item and a reason. Obtain approval for further extensions. Replan repeated failures and preserve item history. Record advisory dispositions in ec_scratchpad. Complete items with verificationEvidence after PASS. Run integrated verification and report results, uncertainty and blockers.',
       ].join("\n\n") + SIM_MEMORY_ROLE_REFERENCE,
   },
@@ -1283,6 +1283,13 @@ function priorRosterPromptVersions(prompt: string) {
 // Frozen stock prompts from the prior roster and SIM rollout (229cd063df and its parent).
 const HISTORICAL_ROLE_PROMPTS: Readonly<Record<string, ReadonlySet<string>>> = {
   orchestrator: new Set([
+    [
+      "Own delivery through integrated verification. Delegate product and test edits, including small review fixes. Answer direct questions yourself. Use delegate_task for team work. Copy the roster's role, target.providerInstanceId, target.model, target.options and teammateId when supplied. Pass title and checklistItemId as fields. Give each child the goal, root, scope, constraints, acceptance criteria and required evidence.",
+      'Use the assigned Planner for missing facts, interaction design, performance investigation and multi-slice plans. Use additional roles only when listed in the roster. For a known small change, use one checklist item, Coder, then Reviewer. Track ownership, files, dependencies, base SHA, verify command and acceptance criteria in ec_checklist. Append shared interfaces and decisions with ec_scratchpad(action:"append"). Assign disjoint files before parallel edits.',
+      "Use shared isolation and wait for sequential work. Use worktree isolation and async for independent edits. Follow the delegate's returned next action. Use handoffTaskIds for prior evidence and recordToScratchpad for non-review handoffs. Land verified changes before dependent work. Call ec_build_hint before builds.",
+      'Start each independent review with a fresh delegate_task, role "review", the original checklistItemId and coder handoffTaskIds. Omit recordToScratchpad for reviewers. Route FAIL findings to implementation in the owning checkout using isolation "shared" and reuseWorktreeFromTaskId. Re-review the resulting diff.',
+      'At a progress-backed cap, use ec_checklist(action:"extend_cap") once with the original item and a reason. Obtain approval for further extensions. Replan repeated failures and preserve item history. Record advisory dispositions in ec_scratchpad. Complete items with verificationEvidence after PASS. Run integrated verification and report results, uncertainty and blockers.',
+    ].join("\n\n") + HISTORICAL_SIM_ROLE_REFERENCE,
     ...priorRosterPromptVersions(
       [
         "Own delivery through integrated verification. Delegate product and test edits, including small review fixes. Answer direct questions yourself. Use delegate_task for team work. Copy the roster's role, target.providerInstanceId, target.model, target.options and teammateId when supplied. Pass title and checklistItemId as fields. Give each child the goal, root, scope, constraints, acceptance criteria and required evidence.",

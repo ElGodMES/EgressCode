@@ -37,8 +37,8 @@ const memoryPhrases = [
   "cause, rationale, prediction, observation",
   "Promotion to global memory is manual",
   "Branch & Worktree Isolation",
-  "master/main",
-  "isolated git worktree",
+  "assigned checkout on current branch",
+  "Serialize shared writers",
 ] as const;
 
 describe("SIM memory instruction propagation", () => {
@@ -54,6 +54,9 @@ describe("SIM memory instruction propagation", () => {
       for (const phrase of ["SIM memory", "Branch & Worktree Isolation"] as const) {
         expect(text).toContain(phrase);
       }
+      expect(text).toContain(BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS);
+      expect(text).not.toContain("never edit or commit on master/main");
+      expect(text).not.toContain("never edit master/main");
     }
     expect(EC_CODE_ORCHESTRATION_INSTRUCTIONS).toContain(SIM_MEMORY_AGENT_INSTRUCTIONS);
     expect(EC_CODE_ORCHESTRATION_INSTRUCTIONS).toContain(BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS);
@@ -119,8 +122,9 @@ describe("SIM memory instruction propagation", () => {
     expect(lead?.leadPrompt).toContain("SIM memory:");
     expect(lead?.leadPrompt).toContain("cause/rationale/prediction/observation/model/domain");
     expect(lead?.leadPrompt).toContain("Manual global promotion");
-    expect(lead?.leadPrompt).toContain("Branch isolation:");
-    expect(lead?.leadPrompt).toContain("never edit master/main in shared checkouts");
+    expect(lead?.leadPrompt).toContain(BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS);
+    expect(lead?.leadPrompt).not.toContain("never edit master/main in shared checkouts");
+    expect(lead?.leadPrompt).not.toContain("use ec/<task> branch + worktree");
   });
 
   it("gives read-only delegated roles read-only SIM memory preambles without ec_lesson_add instructions while keeping writable roles writable", () => {
@@ -273,23 +277,34 @@ describe("SIM memory instruction propagation", () => {
     expect(lead).not.toBeNull();
     const currentLaunchPrompt = `${lead!.leadPrompt}\nFix the bug.`;
     expect(initialAgentTeamRequest(currentLaunchPrompt)).toBe("Fix the bug.");
+    expect(initialAgentTeamRequest(currentLaunchPrompt.replace(/\n\nSIM memory:[^\n]*/u, ""))).toBe(
+      "Fix the bug.",
+    );
 
-    const previousProseLeadPrompt = lead!.leadPrompt.replace(
+    const priorStockProseLeadPrompt = [
+      "You are leading an agent team.",
+      "Own delivery through integrated verification. Delegate product and test edits, including small review fixes. Answer direct questions yourself. Use delegate_task for team work. Copy the roster's role, target.providerInstanceId, target.model, target.options and teammateId when supplied. Pass title and checklistItemId as fields. Give each child the goal, root, scope, constraints, acceptance criteria and required evidence.",
+      'Use the assigned Planner for missing facts, interaction design, performance investigation and multi-slice plans. Use additional roles only when listed in the roster. For a known small change, use one checklist item, Coder, then Reviewer. Track ownership, files, dependencies, base SHA, verify command and acceptance criteria in ec_checklist. Append shared interfaces and decisions with ec_scratchpad(action:"append"). Assign disjoint files before parallel edits.',
+      "Use shared isolation and wait for sequential work. Use worktree isolation and async for independent edits. Follow the delegate's returned next action. Use handoffTaskIds for prior evidence and recordToScratchpad for non-review handoffs. Land verified changes before dependent work. Call ec_build_hint before builds.",
+      'Start each independent review with a fresh delegate_task, role "review", the original checklistItemId and coder handoffTaskIds. Omit recordToScratchpad for reviewers. Route FAIL findings to implementation in the owning checkout using isolation "shared" and reuseWorktreeFromTaskId. Re-review the resulting diff.',
+      'At a progress-backed cap, use ec_checklist(action:"extend_cap") once with the original item and a reason. Obtain approval for further extensions. Replan repeated failures and preserve item history. Record advisory dispositions in ec_scratchpad. Complete items with verificationEvidence after PASS. Run integrated verification and report results, uncertainty and blockers.',
+      "SIM memory: reuse evidence lessons; log cause/rationale/prediction/observation/model/domain on recurring fixes. Manual global promotion; reviewers/read-only never write memory. Branch isolation: never edit master/main in shared checkouts; use ec/<task> branch + worktree, verify, merge after review.",
+      "User request:",
+    ].join("\n\n");
+    const previousProseLeadPrompt = priorStockProseLeadPrompt.replace(
       "Use the assigned Planner for missing facts, interaction design, performance investigation and multi-slice plans. Use additional roles only when listed in the roster.",
       "Use Inspector for missing facts, Designer for interaction decisions and Planner for multi-slice work.",
     );
-    expect(previousProseLeadPrompt).not.toBe(lead!.leadPrompt);
-    for (const tail of [
-      "Reuse Inspector `handoffTaskIds` for planning.",
-      'Multi-step: Planner first (role: "planner"); reuse Inspector `handoffTaskIds`.',
-    ]) {
-      const priorPrompt = previousProseLeadPrompt.replace(
-        "User request:",
-        `${tail}\n\nUser request:`,
-      );
-      const preSimPrompt = priorPrompt.replace(/\n\nSIM memory:[^\n]*/u, "");
-      expect(initialAgentTeamRequest(`${priorPrompt}\nFix the bug.`)).toBe("Fix the bug.");
-      expect(initialAgentTeamRequest(`${preSimPrompt}\nFix the bug.`)).toBe("Fix the bug.");
+    for (const basePrompt of [priorStockProseLeadPrompt, previousProseLeadPrompt]) {
+      for (const tail of [
+        "Reuse Inspector `handoffTaskIds` for planning.",
+        'Multi-step: Planner first (role: "planner"); reuse Inspector `handoffTaskIds`.',
+      ]) {
+        const priorPrompt = basePrompt.replace("User request:", `${tail}\n\nUser request:`);
+        const preSimPrompt = priorPrompt.replace(/\n\nSIM memory:[^\n]*/u, "");
+        expect(initialAgentTeamRequest(`${priorPrompt}\nFix the bug.`)).toBe("Fix the bug.");
+        expect(initialAgentTeamRequest(`${preSimPrompt}\nFix the bug.`)).toBe("Fix the bug.");
+      }
     }
 
     const legacyRules1To12Prompt = `You are leading an agent team.

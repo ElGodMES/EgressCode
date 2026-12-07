@@ -1,4 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
+import { BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS } from "@egresscode/contracts";
 
 import {
   EC_CODE_DEVICE_TOOL_INSTRUCTIONS,
@@ -421,6 +422,9 @@ describe("EC orchestration instructions", () => {
     assert.include(text, "ec_ws_read");
     assert.include(text, "SIM memory");
     assert.include(text, "Branch & Worktree Isolation");
+    assert.include(text, BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS);
+    assert.notInclude(text, "never edit master/main in a shared checkout");
+    assert.notInclude(text, "use an `ec/<slug>` worktree for code edits");
     for (const forbidden of [
       "delegate_task",
       "orchestrator_capabilities",
@@ -459,6 +463,55 @@ describe("EC orchestration instructions", () => {
     });
     assert.isDefined(systemNative);
     assert.include(systemNative!, EC_CODE_DEVICE_TOOL_INSTRUCTIONS);
+    assert.include(systemNative!, BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS);
     assert.notInclude(systemNative!, "delegate_task");
+  });
+
+  it("reuses BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS across standard, adaptive, and ACP surfaces without main/worktree contradictions", () => {
+    const surfaces = [
+      EC_CODE_ORCHESTRATION_INSTRUCTIONS,
+      EC_CODE_ORCHESTRATION_INSTRUCTIONS_RESOLVED_ROSTER,
+      EC_CODE_ORCHESTRATION_SECTIONS.join("\n\n"),
+      EC_CODE_ORCHESTRATION_SECTIONS_RESOLVED_ROSTER.join("\n\n"),
+      ecOrchestrationSystemPrompt(true, false)!,
+      ecOrchestrationSystemPrompt(true, true, true)!,
+      ecOrchestrationPrompt({
+        prompt: "Edit src/format/currency.ts.",
+        hasEcMcp: true,
+        hasDeviceTools: false,
+        orchestrationDelivered: false,
+        deviceInstructionsDelivered: false,
+      }),
+      ...(["native", "augmented", "hybrid", "team"] as const).map((resolvedExecutionMode) =>
+        ecCodeOrchestrationSections(true, undefined, { resolvedExecutionMode }).join("\n\n"),
+      ),
+      ecAcpPromptWithInstructions({
+        prompt: "Edit src/format/currency.ts.",
+        state: {
+          interactionMode: "default",
+          hasEcMcp: true,
+          hasDeviceTools: false,
+          rosterResolved: false,
+        },
+      }),
+      ecAcpPromptWithInstructions({
+        prompt: "Implement fix.",
+        state: {
+          interactionMode: "default",
+          hasEcMcp: true,
+          hasDeviceTools: false,
+          rosterResolved: true,
+          delegatedRole: "coder",
+        },
+      }),
+    ];
+
+    for (const text of surfaces) {
+      assert.include(text, BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS);
+      assert.notInclude(text, "never edit or commit on master/main");
+      assert.notInclude(text, "never edit master/main");
+      assert.notInclude(text, "must use an ec/<task-slug> branch");
+      assert.notInclude(text, "use an `ec/<slug>` worktree for code edits");
+    }
   });
 });
