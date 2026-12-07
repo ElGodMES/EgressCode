@@ -59,6 +59,7 @@ const LessonRoleSchema = Schema.Literals([
 const LessonSeveritySchema = Schema.Literals(["high", "medium", "low"]);
 
 export const MAX_READ_LIMIT = 100;
+export const MAX_SEARCH_HITS = 40;
 export const MIN_READ_MAX_BYTES = 2;
 export const MAX_READ_MAX_BYTES = 65_536;
 
@@ -131,7 +132,7 @@ const LessonSchema = Schema.Struct({
 
 export const LessonToolkit = Toolkit.make(
   Tool.make("ec_lesson_read", {
-    description: "Read workspace lessons.",
+    description: "Read lessons.",
     parameters: Schema.Struct({
       root: WorkspaceRoot,
       role: Schema.optional(LessonRoleSchema),
@@ -177,6 +178,12 @@ export const LessonToolkit = Toolkit.make(
       role: Schema.optional(LessonRoleSchema),
       paths: Schema.optional(LessonPaths),
       severity: Schema.optional(LessonSeveritySchema),
+      limit: Schema.optional(
+        Schema.Int.check(
+          Schema.isGreaterThanOrEqualTo(1),
+          Schema.isLessThanOrEqualTo(MAX_SEARCH_HITS),
+        ),
+      ),
       ...SimMemoryReadFiltersSchema.fields,
     }),
     success: Schema.Struct({
@@ -194,7 +201,7 @@ export const LessonToolkit = Toolkit.make(
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("ec_lesson_add", {
     description:
-      "Record a lesson. Set model only to the exact provider-reported model that executed this turn. Omit it if unknown. Do not guess or use the requested or UI model.",
+      "Record lesson. model: exact provider-reported executed model (omit if unknown; never requested/UI model).",
     parameters: Schema.Struct({
       text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500)),
       root: WorkspaceRoot,

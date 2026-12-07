@@ -71,7 +71,13 @@ import {
   type LessonEntry,
 } from "./handlers.ts";
 import * as LessonHandlers from "./handlers.ts";
-import { LessonToolkit, MAX_READ_LIMIT, MAX_READ_MAX_BYTES, MIN_READ_MAX_BYTES } from "./tools.ts";
+import {
+  LessonToolkit,
+  MAX_READ_LIMIT,
+  MAX_READ_MAX_BYTES,
+  MAX_SEARCH_HITS,
+  MIN_READ_MAX_BYTES,
+} from "./tools.ts";
 
 const environmentId = EnvironmentId.make("environment:lesson");
 const parentThreadId = ThreadId.make("thread:lesson-parent");
@@ -499,6 +505,7 @@ it.effect("parses all migrated workspace lessons with valid metadata", () =>
 
 it("advertises lesson roles and severities as strings and hides all and force", () => {
   expect(MAX_READ_LIMIT).toBe(100);
+  expect(MAX_SEARCH_HITS).toBe(40);
   expect(MIN_READ_MAX_BYTES).toBe(2);
   expect(MAX_READ_MAX_BYTES).toBe(65_536);
   expect(advertisedJsonSchema(LessonToolkit.tools.ec_lesson_read).properties).toMatchObject({
@@ -518,7 +525,16 @@ it("advertises lesson roles and severities as strings and hides all and force", 
   );
   expect(advertisedJsonSchema(LessonToolkit.tools.ec_lesson_search).properties).toMatchObject({
     query: { type: "string", minLength: 1, maxLength: 500 },
+    limit: { type: "integer", minimum: 1, maximum: MAX_SEARCH_HITS },
   });
+  const decodeSearch = Schema.decodeUnknownSync(
+    LessonToolkit.tools.ec_lesson_search.parametersSchema,
+  );
+  expect(decodeSearch({ query: "search", limit: 1 }).limit).toBe(1);
+  expect(decodeSearch({ query: "search", limit: 40 }).limit).toBe(40);
+  for (const invalidLimit of [0, 41, 2.5]) {
+    expect(() => decodeSearch({ query: "search", limit: invalidLimit })).toThrow();
+  }
   expect(advertisedJsonSchema(LessonToolkit.tools.ec_lesson_add).properties).toMatchObject({
     text: { type: "string", minLength: 1, maxLength: 500 },
     severity: { type: "string", enum: ["high", "medium", "low"] },
@@ -1912,19 +1928,89 @@ it.effect("ec_lesson_search matches case-insensitively and caps at 40 hits", () 
 
       yield* pinClock;
       yield* Effect.gen(function* () {
+        yield* call("ec_lesson_add", {
+          text: "SearchCAP wrong role skipped before limit",
+          roles: ["designer"],
+        });
         for (let i = 0; i < 41; i += 1) {
-          yield* call("ec_lesson_add", { text: `SearchCAP token lesson number ${i}` });
+          yield* call("ec_lesson_add", {
+            text: `SearchCAP token lesson number ${i}`,
+            roles: ["coder"],
+          });
         }
-        const hits = yield* call("ec_lesson_search", { query: "searchcap" });
+        const hits = yield* call("ec_lesson_search", { query: "searchcap", role: "coder" });
         expect(hits).not.toBeNull();
         expect(hits!.lessons).toHaveLength(40);
         expect(
           (hits!.lessons as Array<LessonEntry>).every(
             (lesson) =>
-              lesson.text.toLowerCase().includes("searchcap") && !lesson.text.includes("ec_lesson"),
+              lesson.text.toLowerCase().includes("searchcap") &&
+              !lesson.text.includes("wrong role") &&
+              !lesson.text.includes("ec_lesson"),
           ),
         ).toBe(true);
+
+        const limited = yield* call("ec_lesson_search", {
+          query: "searchcap",
+          role: "coder",
+          limit: 4,
+        });
+        expect(limited).not.toBeNull();
+        expect(limited!.lessons).toHaveLength(4);
+        expect(limited!.lessons).toEqual((hits!.lessons as Array<LessonEntry>).slice(0, 4));
+
+        const empty = yield* call("ec_lesson_search", { query: "searchcap-nomatch", limit: 4 });
+        expect(empty).toEqual({ root: realRoot, lessons: [] });
       }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: realRoot })));
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("ec_lesson_search counts only byte-fitting matches toward limit", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-search-cap-" });
+      const realRoot = yield* fs.realPath(workspaceRoot);
+      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-lesson-search-cap-state-" });
+      const configLayer = ServerConfig.layerTest(realRoot, stateDir).pipe(
+        Layer.provide(NodeServices.layer),
+      );
+      const layerFor = (providerInstanceId: string) =>
+        makeLayer({
+          configLayer,
+          callerId: parentThreadId,
+          providerInstanceId: ProviderInstanceId.make(providerInstanceId),
+          workspaceRoot: realRoot,
+        });
+
+      yield* pinClock;
+      yield* Effect.gen(function* () {
+        yield* call("ec_lesson_add", {
+          text: "SmallByteCap oversized entry skipped by inline cap",
+          rootCause: "R".repeat(2_000),
+          rationale: "A".repeat(2_000),
+          predicted: "P".repeat(2_000),
+          observed: "O".repeat(2_000),
+          model: "claude-sonnet-4-5",
+          domain: "mcp-inline-caps",
+          problemGroup: "lesson-search-limit",
+        });
+        for (let i = 0; i < 3; i += 1) {
+          yield* TestClock.adjust(Duration.seconds(1));
+          yield* call("ec_lesson_add", { text: `SmallByteCap fitting entry ${i}` });
+        }
+      }).pipe(Effect.provide(layerFor("codex")));
+
+      yield* Effect.gen(function* () {
+        const limited = yield* call("ec_lesson_search", { query: "smallbytecap", limit: 2 });
+        expect(limited).not.toBeNull();
+        expect(limited!.lessons).toHaveLength(2);
+        expect((limited!.lessons as Array<LessonEntry>).map((lesson) => lesson.text)).toEqual([
+          "SmallByteCap fitting entry 0",
+          "SmallByteCap fitting entry 1",
+        ]);
+      }).pipe(Effect.provide(layerFor("acpRegistry")));
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
 );

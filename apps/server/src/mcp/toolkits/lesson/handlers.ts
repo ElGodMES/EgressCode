@@ -79,13 +79,13 @@ import {
   MAX_LESSON_PATHS,
   MAX_READ_LIMIT,
   MAX_READ_MAX_BYTES,
+  MAX_SEARCH_HITS,
   MIN_READ_MAX_BYTES,
   normalizeLessonPath,
   normalizeLessonRoles,
 } from "./tools.ts";
 
 const LESSONS_RELATIVE = ".agents/lessons.md";
-const MAX_SEARCH_HITS = 40;
 const DEFAULT_READ_LIMIT = 60;
 const DEFAULT_READ_MAX_BYTES = 32_768;
 const AGENTS_FILE = "AGENTS.md";
@@ -933,6 +933,13 @@ const handlers = {
           });
         }
         const paths = yield* normalizeInputPaths(input.paths);
+        const limit = input.limit ?? MAX_SEARCH_HITS;
+        if (!Number.isInteger(limit) || limit < 1 || limit > MAX_SEARCH_HITS) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: `Lesson search limit must be an integer between 1 and ${MAX_SEARCH_HITS}.`,
+          });
+        }
         const { lessons } = yield* readLessonsAtRoot(location);
         const capBytes = callerInlineCapBytes(yield* resolveCallerCapLookup());
         const needle = query.toLowerCase();
@@ -956,7 +963,7 @@ const handlers = {
           if (nextBytes > capBytes) continue;
           hits.push(entry);
           usedBytes = nextBytes;
-          if (hits.length >= MAX_SEARCH_HITS) break;
+          if (hits.length >= limit) break;
         }
         return { root: location.root, lessons: hits };
       }),
