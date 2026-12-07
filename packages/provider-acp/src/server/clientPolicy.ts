@@ -1,5 +1,12 @@
 // @effect-diagnostics nodeBuiltinImport:off
-import type { ProviderInteractionMode, RuntimeMode } from "@egresscode/contracts";
+import {
+  CandidateEvidenceInput,
+  CandidateSelector,
+  type ProviderInteractionMode,
+  type RuntimeMode,
+} from "@egresscode/contracts";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -155,6 +162,17 @@ function normalizeDelegatedRole(role: string | undefined): string | undefined {
   return normalized !== undefined && normalized.length > 0 ? normalized : undefined;
 }
 
+function isReviewerDelegatedRole(role: string | undefined): boolean {
+  switch (normalizeDelegatedRole(role)) {
+    case "reviewer":
+    case "review":
+    case "security-reviewer":
+      return true;
+    default:
+      return false;
+  }
+}
+
 function isReadOnlyDelegatedRole(role: string | undefined): boolean {
   switch (normalizeDelegatedRole(role)) {
     case "planner":
@@ -219,8 +237,34 @@ const EC_VERIFY_DIFF_PARAMETER_KEYS: ReadonlySet<string> = new Set([
   "scopedOnly",
   "verifyCmd",
   "checklistItemId",
+  "candidate",
   "toolSummary",
 ]);
+
+const EC_CANDIDATE_EVIDENCE_PARAMETER_KEYS: ReadonlySet<string> = new Set([
+  "checklistItemId",
+  "receiptId",
+  "artifactDigest",
+  "offset",
+  "toolSummary",
+]);
+
+// Planners coordinate items and append notes; clear, extend_cap, and scratchpad rewrites stay with the lead.
+const PLANNER_CHECKLIST_ACTIONS: ReadonlySet<string> = new Set([
+  "read",
+  "add_item",
+  "update_item",
+  "remove_item",
+  "reassign_item",
+  "set",
+  "add",
+  "update",
+]);
+
+const PLANNER_SCRATCHPAD_ACTIONS: ReadonlySet<string> = new Set(["read", "append"]);
+
+const decodeCandidateSelector = Schema.decodeUnknownOption(CandidateSelector);
+const decodeCandidateEvidenceInput = Schema.decodeUnknownOption(CandidateEvidenceInput);
 
 const ACP_MCP_WRAPPER_KEYS: ReadonlySet<string> = new Set(["ServerName", "ToolName", "Arguments"]);
 
@@ -250,34 +294,73 @@ function hasAcpShellCommandPayload(
   );
 }
 
-function isAllowedExecuteKindEccodeVerifyCall(
+function executeKindEccodeParameterKeys(
   tool: string,
-  rawInput: unknown,
-  mcpInput: Record<string, unknown> | undefined,
-): boolean {
-  const allowedKeys =
-    tool === "ec_verify"
-      ? EC_VERIFY_PARAMETER_KEYS
-      : tool === "ec_verify_diff"
-        ? EC_VERIFY_DIFF_PARAMETER_KEYS
+  delegatedRole: string | undefined,
+): ReadonlySet<string> | undefined {
+  switch (tool) {
+    case "ec_verify":
+      return EC_VERIFY_PARAMETER_KEYS;
+    case "ec_verify_diff":
+      return EC_VERIFY_DIFF_PARAMETER_KEYS;
+    case "ec_candidate_evidence":
+      return isReviewerDelegatedRole(delegatedRole)
+        ? EC_CANDIDATE_EVIDENCE_PARAMETER_KEYS
         : undefined;
-  if (allowedKeys === undefined) return false;
-  const rawRecord = unknownRecord(rawInput);
-  if (rawRecord === undefined) return false;
-  const rawKeys = Object.keys(rawRecord);
-  if (rawKeys.length === 0) return false;
-  if (rawKeys.every((key) => allowedKeys.has(key))) {
-    return true;
+    default:
+      return undefined;
   }
+}
+
+/** Candidate selectors and evidence reads must decode with the MCP server's contract schemas. */
+function hasValidExecuteKindEccodeParameterValues(
+  tool: string,
+  input: Record<string, unknown>,
+): boolean {
+  switch (tool) {
+    case "ec_verify_diff":
+      return (
+        input.candidate === undefined || Option.isSome(decodeCandidateSelector(input.candidate))
+      );
+    case "ec_candidate_evidence":
+      return Option.isSome(decodeCandidateEvidenceInput(input));
+    default:
+      return true;
+  }
+}
+
+function executeKindEccodeParameters(
+  rawRecord: Record<string, unknown>,
+  mcpInput: Record<string, unknown> | undefined,
+  allowedKeys: ReadonlySet<string>,
+): Record<string, unknown> | undefined {
+  const rawKeys = Object.keys(rawRecord);
+  if (rawKeys.length === 0) return undefined;
+  if (rawKeys.every((key) => allowedKeys.has(key))) return rawRecord;
   if (
     mcpInput !== undefined &&
     mcpInput !== rawRecord &&
     rawKeys.every((key) => ACP_MCP_WRAPPER_KEYS.has(key))
   ) {
     const inputKeys = Object.keys(mcpInput);
-    return inputKeys.length > 0 && inputKeys.every((key) => allowedKeys.has(key));
+    return inputKeys.length > 0 && inputKeys.every((key) => allowedKeys.has(key))
+      ? mcpInput
+      : undefined;
   }
-  return false;
+  return undefined;
+}
+
+function isAllowedExecuteKindEccodeParameterCall(
+  tool: string,
+  rawInput: unknown,
+  mcpInput: Record<string, unknown> | undefined,
+  delegatedRole: string | undefined,
+): boolean {
+  const allowedKeys = executeKindEccodeParameterKeys(tool, delegatedRole);
+  const rawRecord = unknownRecord(rawInput);
+  if (allowedKeys === undefined || rawRecord === undefined) return false;
+  const input = executeKindEccodeParameters(rawRecord, mcpInput, allowedKeys);
+  return input !== undefined && hasValidExecuteKindEccodeParameterValues(tool, input);
 }
 
 const ACP_MCP_IDENTITY_META_KEYS: ReadonlyArray<string> = [
@@ -301,25 +384,23 @@ function hasAcpMcpIdentityMetadata(
 }
 
 /**
- * Antigravity's `call_mcp_tool` reports eccode reads as `kind: "execute"`. Allow only payloads
- * whose title, wrapper server, and tool agree, with no other identity metadata. Verify tools
- * keep their parameter allowlist in `isAllowedExecuteKindEccodeVerifyCall`.
+ * Antigravity's `call_mcp_tool` reports eccode calls as `kind: "execute"`. Return the wrapper's
+ * Arguments only when its title, wrapper server, and tool agree, with no other identity metadata.
  */
-function isAntigravityEccodeMcpWrapperReadCall(
+function consistentAntigravityEccodeWrapper(
   tool: string,
   request: EffectAcpSchema.RequestPermissionRequest,
   toolCall: { readonly data: Record<string, unknown> } | undefined,
-): boolean {
-  if (tool === "ec_verify" || tool === "ec_verify_diff") return false;
+): { readonly args: Record<string, unknown> | undefined } | undefined {
   const rawRecord = unknownRecord(request.toolCall.rawInput);
-  if (rawRecord === undefined) return false;
-  if (!Object.keys(rawRecord).every((key) => ACP_MCP_WRAPPER_KEYS.has(key))) return false;
+  if (rawRecord === undefined) return undefined;
+  if (!Object.keys(rawRecord).every((key) => ACP_MCP_WRAPPER_KEYS.has(key))) return undefined;
   if (
     typeof rawRecord.ServerName !== "string" ||
     !isEcMcpServerName(rawRecord.ServerName.trim()) ||
     typeof rawRecord.ToolName !== "string"
   ) {
-    return false;
+    return undefined;
   }
   const toolName = rawRecord.ToolName.trim();
   if (
@@ -327,11 +408,40 @@ function isAntigravityEccodeMcpWrapperReadCall(
     request.toolCall.title?.trim() !== `MCP Tool ${toolName}` ||
     hasAcpMcpIdentityMetadata(request, toolCall)
   ) {
-    return false;
+    return undefined;
   }
   const args = rawRecord.Arguments;
-  if (args !== undefined && unknownRecord(args) === undefined) return false;
-  return isReadOnlyEccodeMcpToolCall(tool, unknownRecord(args));
+  if (args !== undefined && unknownRecord(args) === undefined) return undefined;
+  return { args: unknownRecord(args) };
+}
+
+/** Parameter-checked tools stay in `isAllowedExecuteKindEccodeParameterCall`. */
+function isAntigravityEccodeMcpWrapperReadCall(
+  tool: string,
+  request: EffectAcpSchema.RequestPermissionRequest,
+  toolCall: { readonly data: Record<string, unknown> } | undefined,
+): boolean {
+  if (tool === "ec_verify" || tool === "ec_verify_diff") return false;
+  const wrapper = consistentAntigravityEccodeWrapper(tool, request, toolCall);
+  return wrapper !== undefined && isReadOnlyEccodeMcpToolCall(tool, wrapper.args);
+}
+
+function isAntigravityEccodeMcpWrapperPlannerCoordinationCall(
+  tool: string,
+  request: EffectAcpSchema.RequestPermissionRequest,
+  toolCall: { readonly data: Record<string, unknown> } | undefined,
+  delegatedRole: string | undefined,
+): boolean {
+  if (normalizeDelegatedRole(delegatedRole) !== "planner") return false;
+  const actions =
+    tool === "ec_checklist"
+      ? PLANNER_CHECKLIST_ACTIONS
+      : tool === "ec_scratchpad"
+        ? PLANNER_SCRATCHPAD_ACTIONS
+        : undefined;
+  if (actions === undefined) return false;
+  const action = consistentAntigravityEccodeWrapper(tool, request, toolCall)?.args?.action;
+  return typeof action === "string" && actions.has(action);
 }
 
 /** Antigravity's `call_mcp_tool` prompts are titled "MCP Tool <tool>", which the shared unwrapper skips. */
@@ -478,8 +588,19 @@ export function acpPermissionDisposition(
       parsed.toolCall !== undefined &&
       !hasAcpShellCommandPayload(parsed.toolCall, request.toolCall.rawInput) &&
       (toolKind === "other" ||
-        isAllowedExecuteKindEccodeVerifyCall(mcpTool, request.toolCall.rawInput, mcp.input) ||
-        isAntigravityEccodeMcpWrapperReadCall(mcpTool, request, parsed.toolCall))
+        isAllowedExecuteKindEccodeParameterCall(
+          mcpTool,
+          request.toolCall.rawInput,
+          mcp.input,
+          runtimePolicy.delegatedRole,
+        ) ||
+        isAntigravityEccodeMcpWrapperReadCall(mcpTool, request, parsed.toolCall) ||
+        isAntigravityEccodeMcpWrapperPlannerCoordinationCall(
+          mcpTool,
+          request,
+          parsed.toolCall,
+          runtimePolicy.delegatedRole,
+        ))
     ) {
       const mcpInput = extractAcpMcpToolInput(request, mcp);
       // EC's authenticated MCP server enforces per-role and per-mode boundaries.

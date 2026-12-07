@@ -12,6 +12,7 @@ import {
   acpMcpToolApprovalElicitationDisposition,
   acpPermissionDisposition,
   makeAcpClientPolicyGrants,
+  type AcpPermissionDisposition,
   type AcpRuntimePolicy,
 } from "./clientPolicy.ts";
 
@@ -990,16 +991,6 @@ describe("acpPermissionDisposition", () => {
         },
         "MCP Tool ec_ws_replace",
       ),
-      wrappedRequest(
-        "wrapped-scratchpad-append",
-        { ServerName: "eccode", ToolName: "ec_scratchpad", Arguments: { action: "append" } },
-        "MCP Tool ec_scratchpad",
-      ),
-      wrappedRequest(
-        "wrapped-checklist-set",
-        { ServerName: "eccode", ToolName: "ec_checklist", Arguments: { action: "set" } },
-        "MCP Tool ec_checklist",
-      ),
       wrappedRequest("wrapped-foreign-server", {
         ServerName: "github",
         ToolName: "ec_ws_search",
@@ -1024,9 +1015,27 @@ describe("acpPermissionDisposition", () => {
       wrappedRequest("unwrapped-title-only", { query: "foo" }, "mcp__eccode__ec_ws_search"),
       permissionRequest("execute"),
     ];
+    const wrappedCoordinationWrites = [
+      wrappedRequest(
+        "wrapped-scratchpad-append",
+        { ServerName: "eccode", ToolName: "ec_scratchpad", Arguments: { action: "append" } },
+        "MCP Tool ec_scratchpad",
+      ),
+      wrappedRequest(
+        "wrapped-checklist-set",
+        { ServerName: "eccode", ToolName: "ec_checklist", Arguments: { action: "set" } },
+        "MCP Tool ec_checklist",
+      ),
+    ];
 
+    const plannerPolicy: AcpRuntimePolicy = {
+      runtimeMode: "full-access",
+      interactionMode: "plan",
+      cwd,
+      delegatedRole: "planner",
+    };
     const readOnlyPolicies: ReadonlyArray<AcpRuntimePolicy> = [
-      { runtimeMode: "full-access", interactionMode: "plan", cwd, delegatedRole: "planner" },
+      plannerPolicy,
       { runtimeMode: "full-access", interactionMode: "default", cwd, delegatedRole: "reviewer" },
       { runtimeMode: "full-access", cwd, delegatedRole: "inspector" },
       { runtimeMode: "auto", interactionMode: "plan", cwd },
@@ -1045,6 +1054,13 @@ describe("acpPermissionDisposition", () => {
           acpPermissionDisposition(activePolicy, request),
           "deny",
           `expected ${JSON.stringify(activePolicy)} to deny ${request.toolCall.toolCallId}`,
+        );
+      }
+      for (const request of wrappedCoordinationWrites) {
+        assert.equal(
+          acpPermissionDisposition(activePolicy, request),
+          activePolicy === plannerPolicy ? "allow" : "deny",
+          `expected ${JSON.stringify(activePolicy)} coordination disposition for ${request.toolCall.toolCallId}`,
         );
       }
     }
@@ -1209,6 +1225,291 @@ describe("acpPermissionDisposition", () => {
         `expected auto-accept-edits not to allow ${request.toolCall.toolCallId}`,
       );
     }
+  });
+
+  it("allows Antigravity wrapped Planner coordination writes and Reviewer candidate replay and evidence without widening other roles or payloads", () => {
+    const receiptId = "a".repeat(64);
+    const artifactDigest = "b".repeat(64);
+    const profileDigest = "c".repeat(64);
+    const commit = "d".repeat(40);
+    const checklistItemId = "chk_08d33d015560";
+    // Shape of Antigravity's call_mcp_tool session/request_permission payloads.
+    const wrapped = (
+      toolCallId: string,
+      toolName: string,
+      args: unknown,
+      overrides: {
+        readonly title?: string;
+        readonly serverName?: string;
+        readonly meta?: Record<string, string>;
+      } = {},
+    ): EffectAcpSchema.RequestPermissionRequest => ({
+      options: [
+        { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+        { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+      ],
+      sessionId: "antigravity-session",
+      toolCall: {
+        toolCallId,
+        kind: "execute",
+        status: "pending",
+        title: overrides.title ?? `MCP Tool ${toolName}`,
+        rawInput: {
+          ServerName: overrides.serverName ?? "eccode",
+          ToolName: toolName,
+          ...(args === undefined ? {} : { Arguments: args }),
+        },
+        ...(overrides.meta === undefined ? {} : { _meta: overrides.meta }),
+      },
+    });
+
+    const plannerAllowed = [
+      wrapped("planner-checklist-update-item", "ec_checklist", {
+        action: "update_item",
+        id: checklistItemId,
+        status: "in_progress",
+      }),
+      wrapped("planner-checklist-add-item", "ec_checklist", {
+        action: "add_item",
+        text: "Restore authorized Planner and Reviewer tool calls on Antigravity",
+        owner: "coder",
+        files: ["packages/provider-acp/src/server/clientPolicy.ts"],
+        verifyCmd: "vp test run packages/provider-acp/src/server/clientPolicy.test.ts",
+        acceptanceCriteria: "Verified wrappers succeed with confinement intact.",
+      }),
+      wrapped("planner-checklist-add", "ec_checklist", {
+        action: "add",
+        items: [{ text: "Make Inspector budget accounting consistent", owner: "coder" }],
+      }),
+      wrapped("planner-scratchpad-append", "ec_scratchpad", {
+        action: "append",
+        heading: "Role bottleneck evidence",
+        note: "Planner writes were denied by the ACP client policy.",
+      }),
+    ];
+    const plannerDenied = [
+      wrapped("planner-scratchpad-write", "ec_scratchpad", { action: "write", note: "x" }),
+      wrapped("planner-scratchpad-clear", "ec_scratchpad", { action: "clear" }),
+      wrapped("planner-checklist-clear", "ec_checklist", { action: "clear" }),
+      wrapped("planner-checklist-extend-cap", "ec_checklist", {
+        action: "extend_cap",
+        checklistItemId,
+      }),
+      wrapped("planner-checklist-missing-action", "ec_checklist", { id: checklistItemId }),
+      wrapped("planner-checklist-padded-action", "ec_checklist", { action: " update_item" }),
+      wrapped("planner-checklist-string-arguments", "ec_checklist", "update_item"),
+      wrapped("planner-checklist-omitted-arguments", "ec_checklist", undefined),
+      wrapped("planner-checklist-shell-key", "ec_checklist", {
+        action: "update_item",
+        id: checklistItemId,
+        command: "rm -rf /tmp/spoof",
+      }),
+      wrapped(
+        "planner-checklist-generic-title",
+        "ec_checklist",
+        { action: "update_item", id: checklistItemId },
+        { title: "Tool" },
+      ),
+      wrapped(
+        "planner-checklist-foreign-server",
+        "ec_checklist",
+        { action: "update_item", id: checklistItemId },
+        { serverName: "github" },
+      ),
+      wrapped("planner-ws-replace", "ec_ws_replace", { path: "a.ts", old: "a", new: "b" }),
+      wrapped("planner-candidate-evidence", "ec_candidate_evidence", {
+        checklistItemId,
+        receiptId,
+        artifactDigest,
+      }),
+      wrapped(
+        "planner-checklist-foreign-meta",
+        "ec_checklist",
+        { action: "update_item", id: checklistItemId },
+        { meta: { toolName: "mcp__eccode__ec_ws_replace" } },
+      ),
+    ];
+
+    const reviewerAllowed = [
+      wrapped("reviewer-verify-diff-receipt-replay", "ec_verify_diff", {
+        cwd,
+        checklistItemId,
+        candidate: { receiptId },
+      }),
+      wrapped("reviewer-verify-diff-lead-candidate", "ec_verify_diff", {
+        checklistItemId,
+        candidate: { commit, profileDigest },
+      }),
+      wrapped("reviewer-verify-diff-sha256-commit", "ec_verify_diff", {
+        checklistItemId,
+        candidate: { commit: "e".repeat(64), profileDigest },
+      }),
+      wrapped("reviewer-candidate-evidence", "ec_candidate_evidence", {
+        checklistItemId,
+        receiptId,
+        artifactDigest,
+      }),
+      wrapped("reviewer-candidate-evidence-offset", "ec_candidate_evidence", {
+        checklistItemId,
+        receiptId,
+        artifactDigest,
+        offset: 4096,
+      }),
+    ];
+    const reviewerDenied = [
+      wrapped("reviewer-checklist-update", "ec_checklist", {
+        action: "update_item",
+        id: checklistItemId,
+        status: "completed",
+      }),
+      wrapped("reviewer-scratchpad-append", "ec_scratchpad", { action: "append", note: "x" }),
+      wrapped("reviewer-verify-diff-ref-receipt", "ec_verify_diff", {
+        checklistItemId,
+        candidate: { receiptId: "HEAD" },
+      }),
+      wrapped("reviewer-verify-diff-mixed-candidate", "ec_verify_diff", {
+        checklistItemId,
+        candidate: { receiptId, commit, profileDigest },
+      }),
+      wrapped("reviewer-verify-diff-commit-only", "ec_verify_diff", {
+        checklistItemId,
+        candidate: { commit },
+      }),
+      wrapped("reviewer-verify-diff-short-commit", "ec_verify_diff", {
+        checklistItemId,
+        candidate: { commit: "d".repeat(12), profileDigest },
+      }),
+      wrapped("reviewer-verify-diff-candidate-extra-key", "ec_verify_diff", {
+        checklistItemId,
+        candidate: { receiptId, command: "rm -rf /tmp/spoof" },
+      }),
+      wrapped("reviewer-verify-diff-candidate-string", "ec_verify_diff", {
+        checklistItemId,
+        candidate: receiptId,
+      }),
+      wrapped("reviewer-evidence-ref-receipt", "ec_candidate_evidence", {
+        checklistItemId,
+        receiptId: "HEAD",
+        artifactDigest,
+      }),
+      wrapped("reviewer-evidence-missing-digest", "ec_candidate_evidence", {
+        checklistItemId,
+        receiptId,
+      }),
+      wrapped("reviewer-evidence-blank-item", "ec_candidate_evidence", {
+        checklistItemId: " ",
+        receiptId,
+        artifactDigest,
+      }),
+      wrapped("reviewer-evidence-path-key", "ec_candidate_evidence", {
+        checklistItemId,
+        receiptId,
+        artifactDigest,
+        path: "/etc/passwd",
+      }),
+      wrapped("reviewer-evidence-negative-offset", "ec_candidate_evidence", {
+        checklistItemId,
+        receiptId,
+        artifactDigest,
+        offset: -1,
+      }),
+      wrapped("reviewer-evidence-fractional-offset", "ec_candidate_evidence", {
+        checklistItemId,
+        receiptId,
+        artifactDigest,
+        offset: 1.5,
+      }),
+      wrapped("reviewer-evidence-omitted-arguments", "ec_candidate_evidence", undefined),
+    ];
+
+    const plannerPolicies: ReadonlyArray<AcpRuntimePolicy> = [
+      { runtimeMode: "full-access", cwd, delegatedRole: "planner" },
+      { runtimeMode: "full-access", interactionMode: "plan", cwd, delegatedRole: "planner" },
+      { runtimeMode: "approval-required", cwd, delegatedRole: "planner" },
+      {
+        runtimeMode: "full-access",
+        cwd,
+        delegatedRole: "planner",
+        sandboxPolicy: { type: "readOnly" },
+      },
+    ];
+    const reviewerPolicies: ReadonlyArray<AcpRuntimePolicy> = [
+      { runtimeMode: "full-access", cwd, delegatedRole: "reviewer" },
+      { runtimeMode: "full-access", cwd, delegatedRole: "security-reviewer" },
+      {
+        runtimeMode: "full-access",
+        cwd,
+        delegatedRole: "reviewer",
+        sandboxPolicy: { type: "readOnly" },
+      },
+    ];
+    const expectDisposition = (
+      policies: ReadonlyArray<AcpRuntimePolicy>,
+      requests: ReadonlyArray<EffectAcpSchema.RequestPermissionRequest>,
+      expected: AcpPermissionDisposition,
+    ) => {
+      for (const activePolicy of policies) {
+        for (const request of requests) {
+          assert.equal(
+            acpPermissionDisposition(activePolicy, request),
+            expected,
+            `expected ${JSON.stringify(activePolicy)} to ${expected} ${request.toolCall.toolCallId}`,
+          );
+        }
+      }
+    };
+
+    expectDisposition(plannerPolicies, plannerAllowed, "allow");
+    expectDisposition(plannerPolicies, plannerDenied, "deny");
+    expectDisposition(reviewerPolicies, reviewerAllowed, "allow");
+    expectDisposition(reviewerPolicies, reviewerDenied, "deny");
+    expectDisposition(reviewerPolicies, plannerAllowed, "deny");
+    expectDisposition(
+      [
+        { runtimeMode: "full-access", cwd, delegatedRole: "inspector" },
+        { runtimeMode: "full-access", cwd, delegatedRole: "architect" },
+      ],
+      [...plannerAllowed, ...reviewerAllowed.slice(3)],
+      "deny",
+    );
+    expectDisposition(
+      [
+        {
+          runtimeMode: "full-access",
+          cwd,
+          delegatedRole: "planner",
+          sandboxPolicy: { type: "unknownSandbox" },
+        },
+      ],
+      plannerAllowed,
+      "deny",
+    );
+    expectDisposition(
+      [
+        {
+          runtimeMode: "full-access",
+          cwd,
+          delegatedRole: "reviewer",
+          sandboxPolicy: { type: "unknownSandbox" },
+        },
+      ],
+      reviewerAllowed,
+      "deny",
+    );
+    // Non-delegated sessions keep the generic execute policy for wrapped coordination writes.
+    expectDisposition(
+      [
+        { runtimeMode: "approval-required", cwd },
+        { runtimeMode: "approval-required", interactionMode: "default", cwd },
+      ],
+      [...plannerAllowed.slice(0, 2), ...reviewerAllowed.slice(3)],
+      "ask",
+    );
+    expectDisposition(
+      [{ runtimeMode: "auto", interactionMode: "plan", cwd }],
+      [...plannerAllowed, ...reviewerAllowed.slice(3)],
+      "deny",
+    );
   });
 });
 

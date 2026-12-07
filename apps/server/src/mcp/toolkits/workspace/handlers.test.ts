@@ -1747,6 +1747,9 @@ it.effect("ec_ws_symbols traces multiline workspace imports through barrels and 
         "apps/web/src/view.tsx":
           'import {\n  type Contract,\n} from "@egresscode/contracts/foo";\nlet x: Contract;\n',
         "apps/web/src/unrelated.ts": "interface Contract {}\n",
+        "apps/web/src/local.ts": "export interface ContractDraft {}\n",
+        "apps/web/src/mixed.ts":
+          'import { ContractDraft } from "./local.js";\nimport { Contract as Shared } from "@egresscode/contracts/foo";\nlet a: ContractDraft;\nlet b: Shared;\ninterface Contract {}\n',
         "Cargo.toml": '[workspace]\nmembers = ["native/*"]\n',
         "native/demo/Cargo.toml": '[package]\nname = "demo"\nversion = "0.1.0"\n',
         "native/demo/src/lib.rs":
@@ -1775,6 +1778,11 @@ it.effect("ec_ws_symbols traces multiline workspace imports through barrels and 
         expect(scoped).toContain("packages/contracts/src/foo.ts");
         expect(scoped).toContain("4 ref LocalContract: let x: LocalContract;");
         expect(scoped).not.toContain("apps/web/src/unrelated.ts");
+        expect(scoped).not.toContain("apps/web/src/local.ts");
+        expect(scoped).toContain("apps/web/src/mixed.ts (2 symbols)");
+        expect(scoped).toContain("2 import Shared:");
+        expect(scoped).toContain("4 ref Shared: let b: Shared;");
+        expect(scoped).not.toContain("ref ContractDraft");
         const rust = expectText(
           yield* call("ec_ws_symbols", { name: "Bar", path: "native/demo/src/lib.rs" }),
         );
@@ -1791,6 +1799,189 @@ it.effect("ec_ws_symbols traces multiline workspace imports through barrels and 
       }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_ws_symbols preserves opaque barrel aliases, reexport cycles, and import-export chains",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-symbol-cycles-" });
+        const files = {
+          "packages/contracts/package.json": JSON.stringify({
+            name: "@egresscode/contracts",
+            exports: { ".": "./src/index.ts", "./cycle": "./src/cycle_a.ts" },
+          }),
+          "packages/contracts/src/foo.ts": "export const SecretTarget = 1;\n",
+          "packages/contracts/src/rebound.ts":
+            'import { SecretTarget as Mid } from "./foo.js";\nexport { Mid as OpaqueAlias };\n',
+          "packages/contracts/src/index.ts": 'export * from "./rebound.js";\n',
+          "packages/contracts/src/cycle_a.ts": 'export * from "./cycle_b.js";\n',
+          "packages/contracts/src/cycle_b.ts":
+            'export * from "./cycle_a.js";\nexport { SecretTarget as CycledAlias } from "./foo.js";\n',
+          "apps/server/src/opaque_consumer.ts":
+            'import { OpaqueAlias } from "@egresscode/contracts";\nconst value = OpaqueAlias;\n',
+          "apps/server/src/cycle_consumer.ts":
+            'import { CycledAlias } from "@egresscode/contracts/cycle";\nconst cycled = CycledAlias;\n',
+          "apps/web/src/external_only.ts":
+            'import * as Effect from "effect/Effect";\nconst SecretTarget = Effect;\n',
+        };
+        for (const [file, source] of Object.entries(files)) {
+          yield* fs.makeDirectory(path.dirname(path.join(workspaceRoot, file)), {
+            recursive: true,
+          });
+          yield* fs.writeFileString(path.join(workspaceRoot, file), source);
+        }
+        yield* Effect.gen(function* () {
+          const scoped = expectText(
+            yield* call("ec_ws_symbols", {
+              name: "SecretTarget",
+              path: "packages/contracts/src/foo.ts",
+            }),
+          );
+          expect(scoped).toContain("packages/contracts/src/foo.ts (1 symbols)");
+          expect(scoped).toContain("1 export SecretTarget:");
+          expect(scoped).toContain("apps/server/src/opaque_consumer.ts (2 symbols)");
+          expect(scoped).toContain("1 import OpaqueAlias:");
+          expect(scoped).toContain("2 ref OpaqueAlias: const value = OpaqueAlias;");
+          expect(scoped).toContain("apps/server/src/cycle_consumer.ts (2 symbols)");
+          expect(scoped).toContain("1 import CycledAlias:");
+          expect(scoped).toContain("2 ref CycledAlias: const cycled = CycledAlias;");
+          expect(scoped).not.toContain("apps/web/src/external_only.ts");
+        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_ws_symbols preserves candidate resolution precedence over ignored/symlinked files and blocks symlink escapes",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "ec-ws-symbol-precedence-",
+        });
+        const outsideDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "ec-ws-symbol-outside-",
+        });
+        const files = {
+          "packages/contracts/package.json": JSON.stringify({
+            name: "@egresscode/contracts",
+            exports: { ".": "./src/index.ts" },
+          }),
+          "packages/contracts/.gitignore": "ignored_mod.ts\n",
+          "packages/contracts/src/index.ts": 'export * from "./ignored_mod";\n',
+          "packages/contracts/src/ignored_mod.ts": "export const PrecedenceTarget = 1;\n",
+          "packages/contracts/src/ignored_mod.js": "export const PrecedenceTarget = 2;\n",
+          "packages/contracts/src/linked_real.ts": "export const LinkedTarget = 1;\n",
+          "packages/contracts/src/linked_mod.js": "export const LinkedTarget = 2;\n",
+          "apps/server/src/ignored_consumer.ts":
+            'import { PrecedenceTarget } from "../../../packages/contracts/src/ignored_mod";\nconst p = PrecedenceTarget;\n',
+          "apps/server/src/linked_consumer.ts":
+            'import { LinkedTarget } from "../../../packages/contracts/src/linked_mod";\nconst l = LinkedTarget;\n',
+        };
+        for (const [file, source] of Object.entries(files)) {
+          yield* fs.makeDirectory(path.dirname(path.join(workspaceRoot, file)), {
+            recursive: true,
+          });
+          yield* fs.writeFileString(path.join(workspaceRoot, file), source);
+        }
+        yield* fs.writeFileString(
+          path.join(outsideDir, "secret.ts"),
+          "export const OutsideSecret = 99;\n",
+        );
+        const canFileSymlink = yield* Effect.promise(async () => {
+          try {
+            await NodeFS.promises.symlink(
+              path.join(workspaceRoot, "packages/contracts/src/linked_real.ts"),
+              path.join(workspaceRoot, "packages/contracts/src/linked_mod.ts"),
+              "file",
+            );
+            await NodeFS.promises.symlink(
+              path.join(outsideDir, "secret.ts"),
+              path.join(workspaceRoot, "apps/server/src/escape_secret.ts"),
+              "file",
+            );
+            return true;
+          } catch {
+            return false;
+          }
+        });
+        yield* Effect.gen(function* () {
+          const ignoredScoped = expectText(
+            yield* call("ec_ws_symbols", {
+              name: "PrecedenceTarget",
+              path: "packages/contracts/src/ignored_mod.ts",
+            }),
+          );
+          expect(ignoredScoped).toContain("packages/contracts/src/ignored_mod.ts (1 symbols)");
+          expect(ignoredScoped).toContain("apps/server/src/ignored_consumer.ts (2 symbols)");
+          expect(ignoredScoped).toContain("1 import PrecedenceTarget:");
+          expect(ignoredScoped).toContain("2 ref PrecedenceTarget: const p = PrecedenceTarget;");
+
+          if (canFileSymlink) {
+            const linkedScoped = expectText(
+              yield* call("ec_ws_symbols", {
+                name: "LinkedTarget",
+                path: "packages/contracts/src/linked_real.ts",
+              }),
+            );
+            expect(linkedScoped).toContain("apps/server/src/linked_consumer.ts (2 symbols)");
+            expect(linkedScoped).toContain("1 import LinkedTarget:");
+
+            const escaped = expectText(
+              yield* call("ec_ws_symbols", {
+                name: "OutsideSecret",
+                path: "apps/server/src",
+              }),
+            );
+            expect(escaped).not.toContain("apps/server/src/escape_secret.ts");
+            expect(escaped).not.toContain("OutsideSecret = 99");
+          }
+        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "ec_ws_symbols preserves deterministic order, hit caps, oversized skips, and clean cancellation",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "ec-ws-symbol-cap-",
+        });
+        yield* fs.makeDirectory(path.join(workspaceRoot, "src"), { recursive: true });
+        for (let index = 1; index <= 55; index += 1) {
+          const label = String(index).padStart(2, "0");
+          yield* fs.writeFileString(
+            path.join(workspaceRoot, "src", `m${label}.ts`),
+            `export const Sym${label} = ${index};\n`,
+          );
+        }
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "src", "z_oversized.ts"),
+          `export const OversizedSym = 1;\n// ${"x".repeat(520 * 1024)}\n`,
+        );
+        yield* Effect.gen(function* () {
+          const fiber = yield* call("ec_ws_symbols", { path: "src" }).pipe(Effect.forkChild);
+          yield* Fiber.interrupt(fiber);
+
+          const result = expectText(yield* call("ec_ws_symbols", { path: "src" }));
+          expect(result).toContain("src/m01.ts (1 symbols)");
+          expect(result).toContain("src/m50.ts (1 symbols)");
+          expect(result).not.toContain("src/m51.ts");
+          expect(result).not.toContain("OversizedSym");
+          expect(result).toContain("50/55 symbols, truncated, count incomplete");
+        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("ec_ws_symbols scopes opt-in compiler diagnostics to matching files", () =>
@@ -8173,6 +8364,110 @@ it.effect(
           Effect.provide(
             makeLayer({
               callerId: ThreadId.make("thread-error-probe-inspector"),
+              delegatedRole: "inspector",
+              workspaceRoot,
+            }),
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "leaf-inspector handlers charge failed, mixed zero-line, empty, and zero-hit calls while refunding only bounded wholly duplicate reads",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "ec-ws-inspector-mixed-",
+        });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "small.ts"),
+          "export const alpha = 'budgetNeedle';\n",
+        );
+        yield* fs.writeFileString(path.join(workspaceRoot, "empty.ts"), "");
+        yield* fs.writeFileString(path.join(workspaceRoot, "other.ts"), "export const beta = 2;\n");
+
+        yield* Effect.gen(function* () {
+          // 1. Seed read cache (1/25).
+          const seeded = expectText(yield* call("ec_ws_read", { path: "small.ts" }));
+          expect(seeded).toContain("export const alpha = 'budgetNeedle';");
+
+          // 2. Wholly duplicate single and batch reads refund while within the 6-read allowance (still 1/25).
+          const dupSingle = expectText(yield* call("ec_ws_read", { path: "small.ts" }));
+          expect(dupSingle).toContain("already read earlier in this run");
+          expect(dupSingle).not.toContain("[inspector_budget:");
+
+          const dupBatch = expectText(
+            yield* call("ec_ws_read", {
+              reads: [{ path: "small.ts" }, { path: "small.ts" }],
+            }),
+          );
+          expect(dupBatch).toContain("already read earlier in this run");
+          expect(dupBatch).not.toContain("[inspector_budget:");
+
+          // 3. Mixed batch failing after a cached slice must stay charged (2/25).
+          const failedMixed = yield* call("ec_ws_read", {
+            reads: [{ path: "small.ts" }, { path: "missing-in-batch.ts" }],
+          });
+          expect(failedMixed).toMatchObject({ code: "invalid_request" });
+
+          // 4. Partially-duplicate zero-line batch (cached + empty) stays charged (3/25).
+          const partialZeroLine = expectText(
+            yield* call("ec_ws_read", {
+              reads: [{ path: "small.ts" }, { path: "empty.ts" }],
+            }),
+          );
+          expect(partialZeroLine).toContain("already read earlier in this run");
+          expect(partialZeroLine).toContain("empty.ts");
+
+          // 5. Empty single read stays charged (4/25).
+          const emptyRead = expectText(yield* call("ec_ws_read", { path: "empty.ts" }));
+          expect(emptyRead).toContain("empty.ts");
+
+          // 6. Zero-hit search stays charged (5/25).
+          const zeroSearch = expectText(
+            yield* call("ec_ws_search", {
+              query: "definitely_absent_needle",
+              literal: true,
+            }),
+          );
+          expect(zeroSearch).toContain("0 hits");
+
+          // 7. Exhaust the remaining 4 free duplicates (total 6 free); the 7th duplicate charges (6/25).
+          for (let i = 3; i <= 6; i += 1) {
+            const freeDup = expectText(yield* call("ec_ws_read", { path: "small.ts" }));
+            expect(freeDup).toContain("already read earlier in this run");
+          }
+          const seventhDup = expectText(yield* call("ec_ws_read", { path: "small.ts" }));
+          expect(seventhDup).toContain("already read earlier in this run");
+
+          // 8. Calls 7..25 reach soft warning at 18/25, cap at 25/25, and block call 26.
+          for (let i = 7; i <= 25; i += 1) {
+            const out = expectText(
+              yield* call("ec_ws_search", {
+                query: "definitely_absent_needle",
+                literal: true,
+              }),
+            );
+            if (i < 18) {
+              expect(out).not.toContain("[inspector_budget:");
+            } else {
+              expect(out).toContain(`[inspector_budget: ${i}/25 calls,`);
+            }
+          }
+
+          const blocked = yield* call("ec_ws_read", { path: "other.ts" });
+          expect(blocked).toMatchObject({ code: "capability_denied" });
+          expect(String((blocked as { message: string }).message)).toContain(
+            "Leaf-inspector read budget exhausted (25/25 calls,",
+          );
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: ThreadId.make("thread-inspector-mixed-charging"),
               delegatedRole: "inspector",
               workspaceRoot,
             }),

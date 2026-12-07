@@ -4,8 +4,6 @@ import {
   MAX_READ_LINES,
 } from "./toolkits/workspace/limits.ts";
 
-const DEFAULT_INSPECTOR_WARN_AT_CALL = 18;
-const DEFAULT_INSPECTOR_MAX_CALLS = 25;
 const DEFAULT_INSPECTOR_MAX_RUNS = 256;
 const MAX_READ_CONTEXT_LINES = 20;
 const MAX_READ_PATH_CHARS = 1_000;
@@ -24,7 +22,6 @@ const SINGLE_READ_ONLY_KEYS = [
   "MaxLines",
 ] as const;
 
-const BUDGET_BLOCKED_TOOLS = new Set(["ec_ws_search", "ec_ws_read"]);
 const READ_BLOCK_HEADER_RE = /^(.+) L(\d+)-(\d+)\/(\d+) \(([^)]+)\)$/;
 const OMITTED_READ_BLOCK_RE =
   /^(.+) \[omitted: batch output cap reached; re-read with start_line=(\d+)\]$/;
@@ -32,7 +29,21 @@ const WORKSPACE_DEDUP_STUB_RE =
   /^(.+): already read earlier in this (?:run|conversation) at L(\d+)-L(\d+); pass force: true to re-read(?: \[stall_warning: [^\]]+\])?$/;
 const SYMBOL_HEADER_SUFFIX_RE = /^(.+) \[([^\]]+) L(\d+)-L(\d+)\]$/;
 const READ_LINE_PREFIX_RE = /^\d+\| /;
+const INSPECTOR_BUDGET_SUFFIX_RE = /\n{1,2}(\[inspector_budget: [^\n\]]+\])$/;
 const ANTIGRAVITY_SPILL_RELATIVE_RE = /^[^/\\]+\/\.system_generated\/steps\/[^/\\]+\/output\.txt$/;
+
+const splitInspectorBudgetSuffix = (
+  output: string,
+): { readonly body: string; readonly budgetSuffix: string } => {
+  const match = INSPECTOR_BUDGET_SUFFIX_RE.exec(output);
+  if (match === null) {
+    return { body: output, budgetSuffix: "" };
+  }
+  return {
+    body: output.slice(0, match.index),
+    budgetSuffix: match[0],
+  };
+};
 
 export interface ReadLineInterval {
   readonly start: number;
@@ -40,15 +51,15 @@ export interface ReadLineInterval {
 }
 
 export interface LeafInspectorGuardrailsOptions {
-  readonly warnAtCall?: number | undefined;
-  readonly maxCalls?: number | undefined;
   readonly maxRuns?: number | undefined;
 }
 
+/**
+ * `callCount` counts every Inspector tool call for tracing only. The search/read budget and its
+ * warning live in `WorkspaceRunState` so orientation and duplicate reads are never double-charged.
+ */
 export interface LeafInspectorTelemetry {
   readonly callCount: number;
-  readonly budgetWarningAppended: boolean;
-  readonly budgetBlocked: boolean;
   readonly dedupedSliceCount: number;
 }
 
@@ -90,17 +101,11 @@ export interface LeafInspectorCallPlan {
   readonly effectiveRoot: string;
   readonly callCount: number;
   readonly dedupedSliceCount: number;
-  readonly budgetWarning?: string | undefined;
   readonly readEntries?: ReadonlyArray<ReadSlicePlanEntry> | undefined;
   readonly forwardedCount: number;
 }
 
 export type LeafInspectorBeforeCallDecision =
-  | {
-      readonly action: "block";
-      readonly message: string;
-      readonly telemetry: LeafInspectorTelemetry;
-    }
   | {
       readonly action: "short_circuit";
       readonly output: string;
@@ -410,18 +415,6 @@ const getStringSymbol = (record: Record<string, unknown>): string | undefined =>
   const trimmed = raw.trim();
   return trimmed.length > 0 ? trimmed : undefined;
 };
-
-const formatBudgetWarning = (callCount: number, maxCalls: number): string =>
-  callCount >= maxCalls
-    ? `[Inspector budget warning: call ${callCount}/${maxCalls}. Budget reached; stop exploring and synthesize your findings now.]`
-    : `[Inspector budget warning: call ${callCount}/${maxCalls}. Wrap up exploration and synthesize your findings before call ${maxCalls}.]`;
-
-const formatBudgetBlockedMessage = (
-  toolName: string,
-  callCount: number,
-  maxCalls: number,
-): string =>
-  `[Inspector budget exceeded: call ${callCount}/${maxCalls}. Stop calling ${toolName}, synthesize your findings from evidence already gathered, and finish your turn.]`;
 
 const formatRangeStub = (
   displayPath: string,
@@ -771,14 +764,10 @@ const resolvePlausibleForwardedEntries = (
 };
 
 export class LeafInspectorGuardrails {
-  private readonly warnAtCall: number;
-  private readonly maxCalls: number;
   private readonly maxRuns: number;
   private readonly runs = new Map<string, InspectorRunState>();
 
   constructor(options?: LeafInspectorGuardrailsOptions) {
-    this.warnAtCall = Math.max(1, options?.warnAtCall ?? DEFAULT_INSPECTOR_WARN_AT_CALL);
-    this.maxCalls = Math.max(this.warnAtCall, options?.maxCalls ?? DEFAULT_INSPECTOR_MAX_CALLS);
     this.maxRuns = Math.max(1, options?.maxRuns ?? DEFAULT_INSPECTOR_MAX_RUNS);
   }
 
@@ -1287,21 +1276,6 @@ export class LeafInspectorGuardrails {
     run.callCount += 1;
     const callCount = run.callCount;
 
-    if (callCount > this.maxCalls && BUDGET_BLOCKED_TOOLS.has(input.toolName)) {
-      return {
-        action: "block",
-        message: formatBudgetBlockedMessage(input.toolName, callCount, this.maxCalls),
-        telemetry: {
-          callCount,
-          budgetWarningAppended: false,
-          budgetBlocked: true,
-          dedupedSliceCount: 0,
-        },
-      };
-    }
-
-    const budgetWarning =
-      callCount >= this.warnAtCall ? formatBudgetWarning(callCount, this.maxCalls) : undefined;
     const argsRecord = isPlainRecord(input.args) ? input.args : undefined;
     const explicitRoot =
       argsRecord !== undefined &&
@@ -1321,13 +1295,10 @@ export class LeafInspectorGuardrails {
           effectiveRoot,
           callCount,
           dedupedSliceCount: 0,
-          budgetWarning,
           forwardedCount: 0,
         },
         telemetry: {
           callCount,
-          budgetWarningAppended: budgetWarning !== undefined,
-          budgetBlocked: false,
           dedupedSliceCount: 0,
         },
       };
@@ -1348,13 +1319,10 @@ export class LeafInspectorGuardrails {
           effectiveRoot,
           callCount,
           dedupedSliceCount: 0,
-          budgetWarning,
           forwardedCount: 0,
         },
         telemetry: {
           callCount,
-          budgetWarningAppended: budgetWarning !== undefined,
-          budgetBlocked: false,
           dedupedSliceCount: 0,
         },
       };
@@ -1376,13 +1344,10 @@ export class LeafInspectorGuardrails {
           effectiveRoot,
           callCount,
           dedupedSliceCount: 0,
-          budgetWarning,
           forwardedCount: 0,
         },
         telemetry: {
           callCount,
-          budgetWarningAppended: budgetWarning !== undefined,
-          budgetBlocked: false,
           dedupedSliceCount: 0,
         },
       };
@@ -1400,28 +1365,21 @@ export class LeafInspectorGuardrails {
             effectiveRoot,
             callCount,
             dedupedSliceCount: 0,
-            budgetWarning,
             forwardedCount: 0,
           },
           telemetry: {
             callCount,
-            budgetWarningAppended: budgetWarning !== undefined,
-            budgetBlocked: false,
             dedupedSliceCount: 0,
           },
         };
       }
 
       if (evaluated.kind === "stub") {
-        const output =
-          budgetWarning === undefined ? evaluated.text : `${evaluated.text}\n\n${budgetWarning}`;
         return {
           action: "short_circuit",
-          output,
+          output: evaluated.text,
           telemetry: {
             callCount,
-            budgetWarningAppended: budgetWarning !== undefined,
-            budgetBlocked: false,
             dedupedSliceCount: 1,
           },
         };
@@ -1451,14 +1409,11 @@ export class LeafInspectorGuardrails {
           effectiveRoot,
           callCount,
           dedupedSliceCount,
-          budgetWarning,
           readEntries: [entry],
           forwardedCount: 1,
         },
         telemetry: {
           callCount,
-          budgetWarningAppended: budgetWarning !== undefined,
-          budgetBlocked: false,
           dedupedSliceCount,
         },
       };
@@ -1475,13 +1430,10 @@ export class LeafInspectorGuardrails {
           effectiveRoot,
           callCount,
           dedupedSliceCount: 0,
-          budgetWarning,
           forwardedCount: 0,
         },
         telemetry: {
           callCount,
-          budgetWarningAppended: budgetWarning !== undefined,
-          budgetBlocked: false,
           dedupedSliceCount: 0,
         },
       };
@@ -1498,13 +1450,10 @@ export class LeafInspectorGuardrails {
           effectiveRoot,
           callCount,
           dedupedSliceCount: 0,
-          budgetWarning,
           forwardedCount: 0,
         },
         telemetry: {
           callCount,
-          budgetWarningAppended: budgetWarning !== undefined,
-          budgetBlocked: false,
           dedupedSliceCount: 0,
         },
       };
@@ -1539,13 +1488,10 @@ export class LeafInspectorGuardrails {
             effectiveRoot,
             callCount,
             dedupedSliceCount: 0,
-            budgetWarning,
             forwardedCount: 0,
           },
           telemetry: {
             callCount,
-            budgetWarningAppended: budgetWarning !== undefined,
-            budgetBlocked: false,
             dedupedSliceCount: 0,
           },
         };
@@ -1573,13 +1519,10 @@ export class LeafInspectorGuardrails {
             effectiveRoot,
             callCount,
             dedupedSliceCount: 0,
-            budgetWarning,
             forwardedCount: 0,
           },
           telemetry: {
             callCount,
-            budgetWarningAppended: budgetWarning !== undefined,
-            budgetBlocked: false,
             dedupedSliceCount: 0,
           },
         };
@@ -1615,14 +1558,11 @@ export class LeafInspectorGuardrails {
         .map((entry) => (entry.kind === "stub" ? entry.text : ""))
         .filter((text) => text.length > 0)
         .join("\n\n");
-      const output = budgetWarning === undefined ? joined : `${joined}\n\n${budgetWarning}`;
       return {
         action: "short_circuit",
-        output,
+        output: joined,
         telemetry: {
           callCount,
-          budgetWarningAppended: budgetWarning !== undefined,
-          budgetBlocked: false,
           dedupedSliceCount,
         },
       };
@@ -1639,25 +1579,23 @@ export class LeafInspectorGuardrails {
         effectiveRoot,
         callCount,
         dedupedSliceCount,
-        budgetWarning,
         readEntries: entries,
         forwardedCount: forwardedSlices.length,
       },
       telemetry: {
         callCount,
-        budgetWarningAppended: budgetWarning !== undefined,
-        budgetBlocked: false,
         dedupedSliceCount,
       },
     };
   }
 
   afterCall(plan: LeafInspectorCallPlan, rawOutput: string): LeafInspectorAfterCallResult {
-    let output = rawOutput;
+    const { body, budgetSuffix } = splitInspectorBudgetSuffix(rawOutput);
+    let output = body;
 
     if (plan.toolName === "ec_ws_read") {
       const run = this.getOrCreateRun(plan.runKey);
-      const parsedBlocks = parseReadBlocks(rawOutput);
+      const parsedBlocks = parseReadBlocks(body);
       const forwardedEntries =
         plan.readEntries?.filter(
           (entry): entry is ForwardedReadSliceEntry => entry.kind === "forwarded",
@@ -1965,23 +1903,17 @@ export class LeafInspectorGuardrails {
             }
           }
           if (prefixParts.length > 0) {
-            output = `${prefixParts.join("\n\n")}\n\n${rawOutput}`;
+            output =
+              body.length > 0 ? `${prefixParts.join("\n\n")}\n\n${body}` : prefixParts.join("\n\n");
           }
         }
       }
     }
 
-    const budgetWarningAppended = plan.budgetWarning !== undefined;
-    if (plan.budgetWarning !== undefined) {
-      output = output.length > 0 ? `${output}\n\n${plan.budgetWarning}` : plan.budgetWarning;
-    }
-
     return {
-      output,
+      output: `${output}${budgetSuffix}`,
       telemetry: {
         callCount: plan.callCount,
-        budgetWarningAppended,
-        budgetBlocked: false,
         dedupedSliceCount: plan.dedupedSliceCount,
       },
     };

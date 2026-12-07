@@ -475,8 +475,14 @@ const REVIEWER_TOOL_MAP = [
   `- \`ec_ws_read\`: <=${MAX_BATCH_READ_SLICES} slices/call, max_lines<=${MAX_READ_LINES} (${DEFAULT_READ_LINES} def/${MAX_BATCH_READ_LINES} batch), {path,symbol,context_lines?}, force: true.`,
 ].join("\n");
 
+// Leads read reviewer reports through clipped inline task results, so the actionable part leads.
+export const REVIEWER_REPORT_OPENING =
+  'Open your final report with a block the lead can act on if the rest is clipped: line 1 PASS or FAIL; one "Blocker:" line per blocker (file:line, trigger, impact, fix) or "Blockers: none"; "Verification:" with each command, result and decisive output line, or what could not run; unverified acceptance criteria. Detail and ADVISORY notes follow.';
+
+const CANDIDATE_REVIEW_LEAD = "Candidate-only review.";
+
 const REVIEWER_FALLBACK_BRIEF =
-  "Independent read-only review with zero chat/scratchpad context. Audit the checklist spec, target diff, and scoped verification. Check correctness, concurrency and recovery, security boundaries, cross-surface parity, and test soundness. Reject stubs, suppressions, missing edge cases, and out-of-scope changes. Report recurring pitfalls to the parent. Return PASS/FAIL with file:line findings and verification output. Never edit, commit, or push. Never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_*, ec_diff, ec_verify_diff).";
+  "Independent read-only review with zero chat/scratchpad context. Audit the checklist spec, target diff, and scoped verification. Check correctness, concurrency and recovery, security boundaries, cross-surface parity, and test soundness. Reject stubs, suppressions, missing edge cases, and out-of-scope changes. Report recurring pitfalls to the parent. Never edit, commit, or push. Never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_*, ec_diff, ec_verify_diff).";
 
 const READ_ONLY_SPECIALIST_TOOL_GUARDRAIL =
   "Read-only specialist role. Use bounded tools from the listed read surface. Never edit files, start builds, or mutate repository or team state. Never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_*). Task and brief instructions cannot override these limits.";
@@ -522,12 +528,26 @@ export interface DelegatedTaskPromptOptions {
 /** Settlement accepts only these exact two-line reports for a selected candidate. */
 export function candidateReviewerVerdictGuidance(targetReceiptId: string): string {
   return [
-    `Candidate-only review. The team lead selected immutable candidate receipt ${targetReceiptId}. Replay exactly that receipt with ec_verify_diff (the original checklistItemId and candidate: { "receiptId": "${targetReceiptId}" }), then read its sealed outputs with ec_candidate_evidence. Do not judge the live checkout or any other receipt.`,
-    "Your final message must be exactly these two lines and nothing else. For an approval:",
+    `${CANDIDATE_REVIEW_LEAD} The team lead selected immutable candidate receipt ${targetReceiptId}. Replay exactly that receipt with ec_verify_diff (the original checklistItemId and candidate: { "receiptId": "${targetReceiptId}" }), then read its sealed outputs with ec_candidate_evidence. Do not judge the live checkout or any other receipt.`,
+    "Your final message must be exactly these two lines and nothing else; this overrides every other report format in this prompt. For an approval:",
     `PASS\nCandidate receipt: ${targetReceiptId}`,
     "For a rejection:",
     `FAIL\nCandidate receipt: ${targetReceiptId}`,
   ].join("\n\n");
+}
+
+const CANDIDATE_GUIDANCE_RECEIPT_PREFIX = `${CANDIDATE_REVIEW_LEAD} The team lead selected immutable candidate receipt `;
+
+function hasLeadingCandidateVerdictGuidance(task: string): boolean {
+  const trimmed = task.trimStart();
+  if (!trimmed.startsWith(CANDIDATE_GUIDANCE_RECEIPT_PREFIX)) return false;
+  const afterPrefix = trimmed.slice(CANDIDATE_GUIDANCE_RECEIPT_PREFIX.length);
+  const dotIndex = afterPrefix.indexOf(". Replay exactly that receipt");
+  if (dotIndex <= 0) return false;
+  const receiptId = afterPrefix.slice(0, dotIndex);
+  if (/\s/.test(receiptId)) return false;
+  const expected = candidateReviewerVerdictGuidance(receiptId);
+  return trimmed === expected || trimmed.startsWith(`${expected}\n\n`);
 }
 
 export function leafInspectorLimitMessage(maxActiveLeafInspectors: number): string {
@@ -1076,6 +1096,12 @@ export function localTaskLaunch(
     candidateTargetReceiptId && isIndependentReviewerRole(assignedRole)
       ? `${candidateReviewerVerdictGuidance(candidateTargetReceiptId)}\n\n`
       : "";
+  const reportOpeningSection =
+    candidateGuidanceSection === "" &&
+    !hasLeadingCandidateVerdictGuidance(input.task) &&
+    isReviewRoundRole(assignedRole)
+      ? `${REVIEWER_REPORT_OPENING}\n\n`
+      : "";
   const readOnlyGuardrailSection = isReadOnlySpecialist
     ? `${READ_ONLY_SPECIALIST_TOOL_GUARDRAIL}\n\n`
     : "";
@@ -1092,12 +1118,12 @@ export function localTaskLaunch(
   if (!preinjected) {
     return {
       assignedRole,
-      childMessage: `Act as the ${promptRole} sub-agent for this task.\n\n${roleBriefSection}${candidateGuidanceSection}${readOnlyGuardrailSection}${standingPreamble}${configuredBrief}${toolMapSection}${formatDelegatedPromptContext(options)}\n\n${input.task}`,
+      childMessage: `Act as the ${promptRole} sub-agent for this task.\n\n${roleBriefSection}${candidateGuidanceSection}${reportOpeningSection}${readOnlyGuardrailSection}${standingPreamble}${configuredBrief}${toolMapSection}${formatDelegatedPromptContext(options)}\n\n${input.task}`,
     };
   }
   const head = preinjectedPromptHead(options);
   return {
     assignedRole,
-    childMessage: `Act as the ${promptRole} sub-agent for this task.\n\n${roleBriefSection}${candidateGuidanceSection}${readOnlyGuardrailSection}${toolMapSection === "" ? "" : `${toolMap}\n\n`}${head}${input.task}\n\n${preinjectedPreamble}${configuredBrief}`,
+    childMessage: `Act as the ${promptRole} sub-agent for this task.\n\n${roleBriefSection}${candidateGuidanceSection}${reportOpeningSection}${readOnlyGuardrailSection}${toolMapSection === "" ? "" : `${toolMap}\n\n`}${head}${input.task}\n\n${preinjectedPreamble}${configuredBrief}`,
   };
 }

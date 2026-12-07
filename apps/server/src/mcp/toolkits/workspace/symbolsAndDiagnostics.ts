@@ -157,10 +157,8 @@ const inside = (path: Path.Path, root: string, target: string) => {
   return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 };
 
-const accessiblePath = Effect.fn("WorkspaceSymbols.accessiblePath")(function* (
-  root: string,
-  target: string,
-) {
+// Hot-path filesystem check inside traced symbol graph operations.
+const accessiblePath = Effect.fnUntraced(function* (root: string, target: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   if (!inside(path, root, target)) return undefined;
@@ -168,11 +166,8 @@ const accessiblePath = Effect.fn("WorkspaceSymbols.accessiblePath")(function* (
   return real !== undefined && inside(path, root, real) ? real : undefined;
 });
 
-const readSource = Effect.fn("WorkspaceSymbols.readSource")(function* (
-  root: string,
-  target: string,
-  manifest = false,
-) {
+// Hot-path source loader inside traced symbol graph operations.
+const readSource = Effect.fnUntraced(function* (root: string, target: string, manifest = false) {
   const fs = yield* FileSystem.FileSystem;
   const real = yield* accessiblePath(root, target);
   if (real === undefined) return undefined;
@@ -237,6 +232,49 @@ const targetsForExport = (exports: unknown, subpath: string): ReadonlyArray<stri
 
 const DECLARED_EXPORT =
   /\bexport\s+(?:(?:declare|abstract|async)\s+)*(?:function\s*\*?|class|interface|type|enum|namespace|const|let|var)\s+([A-Za-z_$][\w$]*)/g;
+const isWorkspaceModuleSpecifier = (specifier: string): boolean =>
+  /^(?:\.\.?\/|@egresscode\/)/.test(specifier);
+
+interface ModuleExports {
+  readonly names: Set<string>;
+  readonly bindings: ModuleBinding[];
+  readonly reexportSources: ReadonlyArray<string>;
+}
+
+const buildModuleExports = (code: string, source: string): ModuleExports => {
+  const names = new Set([...code.matchAll(DECLARED_EXPORT)].map((match) => match[1]!));
+  if (/\bexport\s+default\b/.test(code)) names.add("default");
+  const bindings = scanTypeScriptBindings(code, source);
+  const reexportSet = new Set<string>();
+  let localImports: Map<string, string> | undefined;
+  for (const binding of bindings) {
+    if (binding.kind === "reexport") {
+      if (binding.source !== undefined && isWorkspaceModuleSpecifier(binding.source)) {
+        reexportSet.add(binding.source);
+      }
+      continue;
+    }
+    if (binding.kind === "export" && binding.source === undefined) {
+      if (localImports === undefined) {
+        localImports = new Map<string, string>();
+        for (const item of bindings) {
+          if (
+            item.kind === "import" &&
+            item.source !== undefined &&
+            !localImports.has(item.local)
+          ) {
+            localImports.set(item.local, item.source);
+          }
+        }
+      }
+      const importedSource = localImports.get(binding.imported);
+      if (importedSource !== undefined && isWorkspaceModuleSpecifier(importedSource)) {
+        reexportSet.add(importedSource);
+      }
+    }
+  }
+  return { names, bindings, reexportSources: [...reexportSet] };
+};
 const CARGO_PACKAGE = /(?:^|\n)\s*\[package\]\s*\n([^[]*)/;
 const CARGO_WORKSPACE = /(?:^|\n)\s*\[workspace\]\s*\n([\s\S]*?)(?=\n\s*\[|$)/;
 const CARGO_LIBRARY = /(?:^|\n)\s*\[lib\]\s*\n([^[]*)/;
@@ -298,14 +336,28 @@ export const makeWorkspaceSymbolGraph = Effect.fn("WorkspaceSymbols.makeGraph")(
   cargoManifestPaths: Iterable<string>,
   maskNonCode: (language: "rust" | "typescript", source: string) => string,
 ) {
+  const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const packages = new Map<string, { directory: string; manifest: Record<string, unknown> }>();
   const crates = new Map<string, string>();
   const modulePaths = new Map<string, string | undefined>();
-  const moduleExports = new Map<
-    string,
-    { names: Set<string>; bindings: ModuleBinding[] } | undefined
-  >();
+  const moduleExports = new Map<string, ModuleExports | undefined>();
+  const dirEntriesCache = new Map<string, ReadonlySet<string>>();
+
+  const toRelativePosix = (absoluteFile: string): string =>
+    path.relative(root, absoluteFile).split(path.sep).join("/");
+
+  // Hot-path directory entry prefilter avoids failed realPath/stat syscalls across extension probes.
+  const hasDirEntry = Effect.fnUntraced(function* (candidate: string) {
+    const dir = path.dirname(candidate);
+    let cached = dirEntriesCache.get(dir);
+    if (cached === undefined) {
+      const entries = yield* readDirectories(root, dir);
+      cached = new Set(entries.map((entry) => entry.toLowerCase()));
+      dirEntriesCache.set(dir, cached);
+    }
+    return cached.has(path.basename(candidate).toLowerCase());
+  });
 
   const discoverPackages = yield* Effect.cached(
     Effect.gen(function* () {
@@ -353,11 +405,10 @@ export const makeWorkspaceSymbolGraph = Effect.fn("WorkspaceSymbols.makeGraph")(
     }),
   );
 
-  const firstFile = Effect.fn("WorkspaceSymbols.firstFile")(function* (
-    candidates: ReadonlyArray<string>,
-  ) {
-    const fs = yield* FileSystem.FileSystem;
+  // Hot-path candidate probe inside traced makeGraph.
+  const firstFile = Effect.fnUntraced(function* (candidates: ReadonlyArray<string>) {
     for (const candidate of candidates) {
+      if (!(yield* hasDirEntry(candidate))) continue;
       const real = yield* accessiblePath(root, candidate);
       if (real === undefined) continue;
       const info = yield* fs.stat(real).pipe(Effect.orElseSucceed(() => undefined));
@@ -366,10 +417,8 @@ export const makeWorkspaceSymbolGraph = Effect.fn("WorkspaceSymbols.makeGraph")(
     return undefined;
   });
 
-  const resolveTs = Effect.fn("WorkspaceSymbols.resolveTs")(function* (
-    file: string,
-    specifier: string,
-  ) {
+  // Hot-path TS module resolver inside traced makeGraph.
+  const resolveTs = Effect.fnUntraced(function* (file: string, specifier: string) {
     const cacheKey = specifier.startsWith(".") ? `${path.dirname(file)}:${specifier}` : specifier;
     if (modulePaths.has(cacheKey)) return modulePaths.get(cacheKey);
     let targets: ReadonlyArray<string> = [];
@@ -412,7 +461,20 @@ export const makeWorkspaceSymbolGraph = Effect.fn("WorkspaceSymbols.makeGraph")(
     return found;
   });
 
+  // Hot-path export loader inside traced makeGraph.
+  const loadModuleExports = Effect.fnUntraced(function* (file: string) {
+    if (moduleExports.has(file)) return moduleExports.get(file);
+    const source = yield* readSource(root, file);
+    const exports =
+      source === undefined
+        ? undefined
+        : buildModuleExports(maskNonCode("typescript", source), source);
+    moduleExports.set(file, exports);
+    return exports;
+  });
+
   const traceCache = new Map<string, { file: string; name: string } | undefined>();
+  // Hot-path barrel tracer inside traced resolveBinding.
   const trace: (
     file: string,
     name: string,
@@ -422,21 +484,11 @@ export const makeWorkspaceSymbolGraph = Effect.fn("WorkspaceSymbols.makeGraph")(
     { file: string; name: string } | undefined,
     never,
     FileSystem.FileSystem | Path.Path
-  > = Effect.fn("WorkspaceSymbols.trace")(function* (file, name, followOriginal, depth = 0) {
+  > = Effect.fnUntraced(function* (file, name, followOriginal, depth = 0) {
     if (depth > MAX_BARREL_DEPTH) return undefined;
     const key = `${file}\0${name}\0${followOriginal}\0${depth}`;
     if (traceCache.has(key)) return traceCache.get(key);
-    let exports = moduleExports.get(file);
-    if (!moduleExports.has(file)) {
-      const source = yield* readSource(root, file);
-      if (source !== undefined) {
-        const code = maskNonCode("typescript", source);
-        const names = new Set([...code.matchAll(DECLARED_EXPORT)].map((match) => match[1]!));
-        if (/\bexport\s+default\b/.test(code)) names.add("default");
-        exports = { names, bindings: scanTypeScriptBindings(code, source) };
-      }
-      moduleExports.set(file, exports);
-    }
+    const exports = yield* loadModuleExports(file);
     let result: { file: string; name: string } | undefined;
     if (exports?.names.has(name)) result = { file, name };
     for (const binding of exports?.bindings ?? []) {
@@ -467,10 +519,73 @@ export const makeWorkspaceSymbolGraph = Effect.fn("WorkspaceSymbols.makeGraph")(
     return result;
   });
 
-  const resolveRust = Effect.fn("WorkspaceSymbols.resolveRust")(function* (
-    file: string,
-    binding: ModuleBinding,
-  ) {
+  let cachedScopePredicate: ((relative: string) => boolean) | undefined;
+  const reachTrueMinHops = new Map<string, number>();
+  const reachFalseMaxHops = new Map<string, number>();
+
+  type TargetReachResult =
+    | { readonly reachable: true; readonly minHops: number }
+    | { readonly reachable: false; readonly hitCycle: boolean };
+
+  // Hot-path barrel reachability check avoids tracing imports that cannot reach scope.
+  const canTargetReach: (
+    targetReal: string,
+    isInScope: (relative: string) => boolean,
+    remainingHops: number,
+    visiting: Set<string>,
+  ) => Effect.Effect<TargetReachResult, never, FileSystem.FileSystem | Path.Path> =
+    Effect.fnUntraced(function* (targetReal, isInScope, remainingHops, visiting) {
+      if (isInScope(toRelativePosix(targetReal))) {
+        return { reachable: true, minHops: 0 } satisfies TargetReachResult;
+      }
+      if (remainingHops <= 0) {
+        return { reachable: false, hitCycle: false } satisfies TargetReachResult;
+      }
+      if (visiting.has(targetReal)) {
+        return { reachable: false, hitCycle: true } satisfies TargetReachResult;
+      }
+      const cachedMin = reachTrueMinHops.get(targetReal);
+      if (cachedMin !== undefined && cachedMin <= remainingHops) {
+        return { reachable: true, minHops: cachedMin } satisfies TargetReachResult;
+      }
+      const cachedFalse = reachFalseMaxHops.get(targetReal);
+      if (cachedFalse !== undefined && cachedFalse >= remainingHops) {
+        return { reachable: false, hitCycle: false } satisfies TargetReachResult;
+      }
+      const exports = yield* loadModuleExports(targetReal);
+      if (exports === undefined || exports.reexportSources.length === 0) {
+        reachFalseMaxHops.set(targetReal, MAX_BARREL_DEPTH + 1);
+        return { reachable: false, hitCycle: false } satisfies TargetReachResult;
+      }
+      visiting.add(targetReal);
+      let bestHops = Infinity;
+      let hitCycle = false;
+      for (const specifier of exports.reexportSources) {
+        const nextTarget = yield* resolveTs(targetReal, specifier);
+        if (nextTarget === undefined) continue;
+        const child = yield* canTargetReach(nextTarget, isInScope, remainingHops - 1, visiting);
+        if (child.reachable) {
+          bestHops = Math.min(bestHops, 1 + child.minHops);
+          if (bestHops === 1) break;
+        } else if (child.hitCycle) {
+          hitCycle = true;
+        }
+      }
+      visiting.delete(targetReal);
+      if (Number.isFinite(bestHops)) {
+        const prev = reachTrueMinHops.get(targetReal);
+        if (prev === undefined || bestHops < prev) reachTrueMinHops.set(targetReal, bestHops);
+        return { reachable: true, minHops: bestHops } satisfies TargetReachResult;
+      }
+      if (!hitCycle) {
+        const prev = reachFalseMaxHops.get(targetReal) ?? -1;
+        if (remainingHops > prev) reachFalseMaxHops.set(targetReal, remainingHops);
+      }
+      return { reachable: false, hitCycle } satisfies TargetReachResult;
+    });
+
+  // Hot-path Rust module resolver inside traced resolveBinding.
+  const resolveRust = Effect.fnUntraced(function* (file: string, binding: ModuleBinding) {
     const parts = binding.source?.split("::") ?? [];
     if (parts.length < 2) return undefined;
     const first = parts.shift();
@@ -526,6 +641,14 @@ export const makeWorkspaceSymbolGraph = Effect.fn("WorkspaceSymbols.makeGraph")(
     ]);
   });
 
+  const resetScopeCacheIfNeeded = (isInScope: (relative: string) => boolean) => {
+    if (cachedScopePredicate !== isInScope) {
+      reachTrueMinHops.clear();
+      reachFalseMaxHops.clear();
+      cachedScopePredicate = isInScope;
+    }
+  };
+
   return {
     isWorkspacePackagePath: Effect.fn("WorkspaceSymbols.isWorkspacePackagePath")(function* (
       relative: string,
@@ -535,6 +658,19 @@ export const makeWorkspaceSymbolGraph = Effect.fn("WorkspaceSymbols.makeGraph")(
         return false;
       yield* discoverPackages;
       return [...packages.values()].some(({ directory }) => inside(path, directory, absolute));
+    }),
+    // Hot-path reachability check inside traced file scan.
+    canReachScope: Effect.fnUntraced(function* (
+      file: string,
+      specifier: string,
+      isInScope: (relative: string) => boolean,
+    ) {
+      if (!isWorkspaceModuleSpecifier(specifier)) return false;
+      resetScopeCacheIfNeeded(isInScope);
+      const target = yield* resolveTs(path.join(root, file), specifier);
+      if (target === undefined) return false;
+      const reached = yield* canTargetReach(target, isInScope, MAX_BARREL_DEPTH + 1, new Set());
+      return reached.reachable;
     }),
     // This runs once per binding inside the traced file scan.
     resolveBinding: Effect.fnUntraced(function* (
@@ -562,11 +698,11 @@ export const makeWorkspaceSymbolGraph = Effect.fn("WorkspaceSymbols.makeGraph")(
         return resolved === undefined
           ? undefined
           : {
-              file: path.relative(root, resolved).split(path.sep).join("/"),
+              file: toRelativePosix(resolved),
               name: binding.imported,
             };
       }
-      if (!/^(?:\.\.?\/|@egresscode\/)/.test(binding.source)) return undefined;
+      if (!isWorkspaceModuleSpecifier(binding.source)) return undefined;
       const target = yield* resolveTs(absolute, binding.source);
       if (target === undefined) return undefined;
       const wildcard = binding.local === "*" && binding.imported === "*";
@@ -574,10 +710,7 @@ export const makeWorkspaceSymbolGraph = Effect.fn("WorkspaceSymbols.makeGraph")(
       const final = name === undefined ? undefined : yield* trace(target, name, wildcard);
       if (wildcard && query !== undefined && final === undefined) return undefined;
       return {
-        file: path
-          .relative(root, final?.file ?? target)
-          .split(path.sep)
-          .join("/"),
+        file: toRelativePosix(final?.file ?? target),
         name: final?.name ?? binding.imported,
       };
     }),

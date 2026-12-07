@@ -5112,7 +5112,7 @@ it.effect(
 );
 
 it.effect(
-  "enforces leaf-inspector budget, ec_ws_read deduplication without disk re-reads, and activeRunId reset",
+  "charges only genuine leaf-inspector searches and reads, bounds duplicate loops, and resets per activeRunId",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -5279,7 +5279,28 @@ it.effect(
             .map((block) => block.text)
             .join("\n");
 
-        // Call 1: fresh disk read, clean output (no budget warning).
+        const expectSingleBudgetWarning = (text: string, calls: number) => {
+          expect(text).not.toContain("[Inspector budget warning:");
+          expect(text.match(/\[inspector_budget:/g) ?? []).toHaveLength(1);
+          expect(text).toContain(`[inspector_budget: ${calls}/25 calls,`);
+        };
+        const expectNoBudgetWarning = (text: string) => {
+          expect(text).not.toContain("[Inspector budget warning:");
+          expect(text).not.toContain("[inspector_budget:");
+        };
+
+        // Orientation calls never draw on the search/read allowance.
+        for (const [name, args] of [
+          ["ec_ws_map", {}],
+          ["ec_scratchpad", { action: "read" }],
+          ["ec_checklist", { action: "read" }],
+        ] as const) {
+          const res = yield* callInspector(name, args);
+          expect(res.isError).toBe(false);
+          expectNoBudgetWarning(textOf(res));
+        }
+
+        // Genuine read 1: fresh disk read, clean output (no budget warning).
         const r1 = yield* callInspector("ec_ws_read", {
           path: "notes.txt",
           start_line: 1,
@@ -5287,10 +5308,10 @@ it.effect(
         });
         expect(r1.isError).toBe(false);
         expect(textOf(r1)).toContain("1| line 1");
-        expect(textOf(r1)).not.toContain("[Inspector budget warning:");
+        expectNoBudgetWarning(textOf(r1));
         expect(notesDiskReads).toBe(1);
 
-        // Call 2: exact duplicate short-circuits without hitting disk.
+        // Exact duplicate short-circuits without hitting disk or charging the allowance.
         const spansBeforeDedup = traced.spans.length;
         const r2 = yield* callInspector("ec_ws_read", {
           path: "notes.txt",
@@ -5299,16 +5320,17 @@ it.effect(
         });
         expect(r2.isError).toBe(false);
         expect(textOf(r2)).toContain("already read earlier in this run");
+        expectNoBudgetWarning(textOf(r2));
         expect(notesDiskReads).toBe(1);
         const dedupSpan = traced.spans
           .slice(spansBeforeDedup)
           .find((span) => span.name === "mcp.tool.ec_ws_read");
         const dedupAttrs = Object.fromEntries(dedupSpan?.attributes ?? []);
-        expect(dedupAttrs["mcp.inspector.call_count"]).toBe(2);
+        expect(dedupAttrs["mcp.inspector.call_count"]).toBe(5);
         expect(dedupAttrs["mcp.inspector.deduped_slices"]).toBe(1);
         expect(dedupAttrs["mcp.inspector.budget_blocked"]).toBeUndefined();
 
-        // Call 3: partial overlap trims prefix [25..40] and fetches only [41..60].
+        // Genuine read 2: partial overlap trims prefix [25..40] and fetches only [41..60].
         const r3 = yield* callInspector("ec_ws_read", {
           path: "notes.txt",
           start_line: 25,
@@ -5317,47 +5339,96 @@ it.effect(
         expect(r3.isError).toBe(false);
         expect(textOf(r3)).toContain("[notes.txt L25-40 already read earlier in this run]");
         expect(textOf(r3)).toContain("notes.txt L41-60/120");
+        expectNoBudgetWarning(textOf(r3));
         expect(notesDiskReads).toBe(2);
 
-        // Calls 4..17 stay clean without budget warnings.
-        for (let callNum = 4; callNum <= 17; callNum += 1) {
-          const res = yield* callInspector("ec_ws_search", { query: `line ${callNum}` });
+        // Genuine searches 3..17 stay clean.
+        for (let genuine = 3; genuine <= 17; genuine += 1) {
+          const res = yield* callInspector("ec_ws_search", { query: `line ${genuine}` });
           expect(res.isError).toBe(false);
-          expect(textOf(res)).not.toContain("[Inspector budget warning:");
+          expectNoBudgetWarning(textOf(res));
         }
 
-        // Calls 18..25 append the inspector budget wrap-up warning.
-        for (let callNum = 18; callNum <= 25; callNum += 1) {
-          const res = yield* callInspector("ec_ws_search", { query: `line ${callNum}` });
+        // Genuine searches 18..24 carry exactly one wrap-up warning with the shared count.
+        for (let genuine = 18; genuine <= 24; genuine += 1) {
+          const res = yield* callInspector("ec_ws_search", { query: `line ${genuine}` });
           expect(res.isError).toBe(false);
-          expect(textOf(res)).toContain(`[Inspector budget warning: call ${callNum}/25.`);
+          expectSingleBudgetWarning(textOf(res), genuine);
         }
 
-        // Call 26 blocks ec_ws_search with actionable synthesis prompt and span telemetry.
+        // Near the limit, duplicates stay free for the rest of the bounded allowance (5 of 6).
+        const readsBeforeDuplicates = notesDiskReads;
+        for (let duplicate = 2; duplicate <= 6; duplicate += 1) {
+          const res = yield* callInspector("ec_ws_read", {
+            path: "notes.txt",
+            start_line: 1,
+            end_line: 40,
+          });
+          expect(res.isError).toBe(false);
+          expect(textOf(res)).toContain("already read earlier in this run");
+          expectSingleBudgetWarning(textOf(res), 24);
+        }
+        expect(notesDiskReads).toBe(readsBeforeDuplicates);
+
+        // Once the allowance is spent, a looping duplicate is charged and uses the last slot.
+        const chargedDuplicate = yield* callInspector("ec_ws_read", {
+          path: "notes.txt",
+          start_line: 1,
+          end_line: 40,
+        });
+        expect(chargedDuplicate.isError).toBe(false);
+        expectSingleBudgetWarning(textOf(chargedDuplicate), 25);
+
+        // New source reads and searches are now denied by the single budget authority.
         const spansBeforeBlock = traced.spans.length;
-        const r26 = yield* callInspector("ec_ws_search", { query: "line 26" });
-        expect(r26.isError).toBe(true);
-        expect(textOf(r26)).toContain("capability_denied:");
-        expect(textOf(r26)).toContain("Inspector budget exceeded: call 26/25");
-        const blockSpan = traced.spans
+        const deniedSearch = yield* callInspector("ec_ws_search", { query: "line 26" });
+        expect(deniedSearch.isError).toBe(true);
+        expect(textOf(deniedSearch)).toContain("capability_denied");
+        expect(textOf(deniedSearch)).toContain("Leaf-inspector read budget exhausted (25/25 calls");
+        expect(textOf(deniedSearch)).not.toContain("Inspector budget exceeded");
+        const deniedSearchSpan = traced.spans
           .slice(spansBeforeBlock)
           .find((span) => span.name === "mcp.tool.ec_ws_search");
-        const blockAttrs = Object.fromEntries(blockSpan?.attributes ?? []);
-        expect(blockAttrs["mcp.inspector.call_count"]).toBe(26);
-        expect(blockAttrs["mcp.inspector.budget_blocked"]).toBe(true);
+        expect(
+          Object.fromEntries(deniedSearchSpan?.attributes ?? [])["mcp.inspector.budget_blocked"],
+        ).toBe(true);
 
-        // Call 27 blocks ec_ws_read without reading disk.
+        const spansBeforeBlockedRead = traced.spans.length;
         const readsBeforeBlockedRead = notesDiskReads;
-        const r27 = yield* callInspector("ec_ws_read", {
+        const deniedRead = yield* callInspector("ec_ws_read", {
           path: "notes.txt",
           start_line: 80,
           end_line: 100,
         });
-        expect(r27.isError).toBe(true);
-        expect(textOf(r27)).toContain("Inspector budget exceeded: call 27/25");
+        expect(deniedRead.isError).toBe(true);
+        expect(textOf(deniedRead)).toContain("Leaf-inspector read budget exhausted (25/25 calls");
         expect(notesDiskReads).toBe(readsBeforeBlockedRead);
+        const deniedReadSpan = traced.spans
+          .slice(spansBeforeBlockedRead)
+          .find((span) => span.name === "mcp.tool.ec_ws_read");
+        expect(
+          Object.fromEntries(deniedReadSpan?.attributes ?? [])["mcp.inspector.budget_blocked"],
+        ).toBe(true);
 
-        // Call 28: ec_scratchpad(action: "read") remains allowed after budget is exceeded.
+        // Duplicate loops are bounded too: a short-circuit candidate is denied once exhausted.
+        const spansBeforeDeniedDuplicate = traced.spans.length;
+        const deniedDuplicate = yield* callInspector("ec_ws_read", {
+          path: "notes.txt",
+          start_line: 1,
+          end_line: 40,
+        });
+        expect(deniedDuplicate.isError).toBe(true);
+        expect(textOf(deniedDuplicate)).toContain(
+          "Leaf-inspector read budget exhausted (25/25 calls",
+        );
+        const deniedDuplicateSpan = traced.spans
+          .slice(spansBeforeDeniedDuplicate)
+          .find((span) => span.name === "mcp.tool.ec_ws_read");
+        expect(
+          Object.fromEntries(deniedDuplicateSpan?.attributes ?? [])["mcp.inspector.budget_blocked"],
+        ).toBe(true);
+
+        // Orientation remains allowed after the search/read budget is exhausted.
         const r28 = yield* callInspector("ec_scratchpad", { action: "read" });
         expect(r28.isError).toBe(false);
         expect(r28.structuredContent).toEqual({
@@ -5379,8 +5450,8 @@ it.effect(
         expect(textOf(resetRead)).toContain(
           "notes.txt: already read earlier in this conversation at L1-L60",
         );
-        expect(textOf(resetRead)).not.toContain("Inspector budget exceeded");
-        expect(textOf(resetRead)).not.toContain("[Inspector budget warning:");
+        expect(textOf(resetRead)).not.toContain("Leaf-inspector read budget exhausted");
+        expectNoBudgetWarning(textOf(resetRead));
         expect(notesDiskReads).toBe(readsBeforeBlockedRead + 1);
 
         const forcedRead = yield* callInspector("ec_ws_read", {
@@ -5391,7 +5462,7 @@ it.effect(
         });
         expect(forcedRead.isError).toBe(false);
         expect(textOf(forcedRead)).toContain("1| line 1");
-        expect(textOf(forcedRead)).not.toContain("[Inspector budget warning:");
+        expectNoBudgetWarning(textOf(forcedRead));
         expect(notesDiskReads).toBe(readsBeforeBlockedRead + 2);
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -5603,6 +5674,359 @@ it.effect(
         expect(blockedSearch.isError).toBe(true);
         expect(textOf(blockedSearch)).toContain("capability_denied:");
         expect(textOf(blockedSearch)).toContain("Leaf-inspector read budget exhausted");
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "enforces leaf-inspector budget across concurrent calls and keeps error probes charged without poisoning dedup",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "ec-mcp-insp-conc-" });
+        const canonicalWorkspace = yield* fs.realPath(workspace);
+        const srcPath = path.join(canonicalWorkspace, "sample.ts");
+        yield* fs.writeFileString(
+          srcPath,
+          `${Array.from({ length: 60 }, (_, i) => `export const line${i + 1} = ${i + 1};`).join("\n")}\n`,
+        );
+
+        const projectId = ProjectId.make("project-insp-conc");
+        const parentThreadId = ThreadId.make("thread-insp-conc-parent");
+        const inspectorThreadId = ThreadId.make("thread-insp-conc-leaf");
+        const activeRunId = RunId.make("run-insp-conc-1");
+
+        const inspectorScope: McpInvocationContext.McpThreadInvocationScope = {
+          environmentId,
+          requestNamespace: "insp-conc-ns",
+          thread: {
+            threadId: inspectorThreadId,
+            providerSessionId: "insp-conc-sess",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+
+        const shellFor = (id: ThreadId) => {
+          const base = {
+            ...McpToolAccessTestkit.liveThreadShell(id),
+            projectId,
+            activeRunId: id === inspectorThreadId ? activeRunId : null,
+          };
+          return id === inspectorThreadId
+            ? {
+                ...base,
+                lineage: {
+                  rootThreadId: parentThreadId,
+                  parentThreadId,
+                  relationshipToParent: "subagent" as const,
+                },
+              }
+            : base;
+        };
+
+        const threadsLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadShell: (id) => Effect.succeed(shellFor(id)),
+          getThreadRecords: (id, _fields, filter) =>
+            Effect.sync(() => {
+              const projection = McpToolAccessTestkit.idleThreadProjection(shellFor(id));
+              return {
+                ...projection,
+                runs:
+                  id === inspectorThreadId
+                    ? [
+                        {
+                          id: activeRunId,
+                          ordinal: 1,
+                          status: "running",
+                        } as never,
+                      ]
+                    : [],
+                subagents:
+                  id === parentThreadId &&
+                  filter?.subagentChildThreadIds?.includes(inspectorThreadId)
+                    ? [
+                        {
+                          childThreadId: inspectorThreadId,
+                          prompt: taskPrompt({ role: "inspector", task: "Inspect concurrent." }),
+                        } as OrchestrationV2Subagent,
+                      ]
+                    : [],
+              };
+            }),
+          getProjectThreadRecords: () =>
+            Effect.succeed({
+              thread: null,
+              runs: [],
+              messages: [],
+              turnItems: [],
+              providerSessions: [],
+              providerThreads: [],
+              providerTurns: [],
+              checkpoints: [],
+              pendingRequests: [],
+              subagents: [],
+              transfers: [],
+            } as never),
+        });
+
+        const serverConfigLayer = ServerConfig.layerTest(canonicalWorkspace, {
+          prefix: "ec-mcp-insp-conc-cfg-",
+        });
+        const workspaceSupport = makeWorkspaceSupportLayer({
+          projects: { [projectId]: canonicalWorkspace },
+          threadProjects: { [parentThreadId]: projectId, [inspectorThreadId]: projectId },
+        });
+        const serverLayer = McpHttpServer.layerWorkspaceToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(threadsLayer),
+          Layer.provide(workspaceSupport),
+          Layer.provide(serverConfigLayer),
+          Layer.provide(ServerSettings.layerTest()),
+        );
+        const serverContext = yield* Layer.build(serverLayer);
+        const server = Context.get(serverContext, McpServer.McpServer);
+
+        const callInspector = (name: string, args: Record<string, unknown>) =>
+          server
+            .callTool({ name, arguments: args })
+            .pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, inspectorScope),
+              Effect.provideService(McpSchema.McpServerClient, client),
+            );
+
+        const textOf = (result: McpSchema.CallToolResult) =>
+          result.content
+            .filter(
+              (block): block is { readonly type: "text"; readonly text: string } =>
+                block.type === "text",
+            )
+            .map((block) => block.text)
+            .join("\n");
+
+        // Call 1: seed read of sample.ts L1-10.
+        const seed = yield* callInspector("ec_ws_read", {
+          path: "sample.ts",
+          start_line: 1,
+          end_line: 10,
+        });
+        expect(seed.isError).toBe(false);
+
+        // Calls 2..3: error probes (missing file, invalid regex) stay charged against the 25-call cap.
+        const errRead = yield* callInspector("ec_ws_read", { path: "missing.ts" });
+        expect(errRead.isError).toBe(true);
+        const errSearch = yield* callInspector("ec_ws_search", { query: "[unclosed" });
+        expect(errSearch.isError).toBe(true);
+
+        // Calls 4..23: 20 genuine searches bring usage to 23/25.
+        for (let i = 4; i <= 23; i += 1) {
+          const res = yield* callInspector("ec_ws_search", { query: `line${i}` });
+          expect(res.isError).toBe(false);
+        }
+
+        // Concurrent duplicate read + genuine read: duplicate stays free, genuine advances to 24/25.
+        const [dupRes, call24] = yield* Effect.all(
+          [
+            callInspector("ec_ws_read", { path: "sample.ts", start_line: 1, end_line: 10 }),
+            callInspector("ec_ws_search", { query: "line24" }),
+          ],
+          { concurrency: "unbounded" },
+        );
+        expect(dupRes.isError).toBe(false);
+        expect(textOf(dupRes)).toContain("already read earlier in this run");
+        expect(call24.isError).toBe(false);
+        expect(textOf(call24)).toContain("[inspector_budget: 24/25 calls,");
+
+        // Three parallel genuine calls at 24/25: only one succeeds at 25/25, two are denied.
+        const burst = yield* Effect.all(
+          [
+            callInspector("ec_ws_read", { path: "sample.ts", start_line: 11, end_line: 20 }),
+            callInspector("ec_ws_read", { path: "sample.ts", start_line: 21, end_line: 30 }),
+            callInspector("ec_ws_search", { query: "line25" }),
+          ],
+          { concurrency: "unbounded" },
+        );
+        const allowed = burst.filter((r) => r.isError === false);
+        const denied = burst.filter((r) => r.isError === true);
+        expect(allowed).toHaveLength(1);
+        expect(textOf(allowed[0]!)).toContain("[inspector_budget: 25/25 calls,");
+        expect(denied).toHaveLength(2);
+        for (const item of denied) {
+          expect(textOf(item)).toContain("Leaf-inspector read budget exhausted (25/25 calls");
+        }
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "propagates interruption on short-circuited inspector reads and does not tag non-budget errors mentioning the budget message",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "ec-mcp-insp-cancel-" });
+        const canonicalWorkspace = yield* fs.realPath(workspace);
+        yield* fs.writeFileString(
+          path.join(canonicalWorkspace, "sample.ts"),
+          `${Array.from({ length: 20 }, (_, i) => `export const row${i + 1} = ${i + 1};`).join("\n")}\n`,
+        );
+
+        const projectId = ProjectId.make("project-insp-cancel");
+        const parentThreadId = ThreadId.make("thread-insp-cancel-parent");
+        const inspectorThreadId = ThreadId.make("thread-insp-cancel-leaf");
+        const activeRunId = RunId.make("run-insp-cancel-1");
+
+        const inspectorScope: McpInvocationContext.McpThreadInvocationScope = {
+          environmentId,
+          requestNamespace: "insp-cancel-ns",
+          thread: {
+            threadId: inspectorThreadId,
+            providerSessionId: "insp-cancel-sess",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+
+        const shellFor = (id: ThreadId) => {
+          const base = {
+            ...McpToolAccessTestkit.liveThreadShell(id),
+            projectId,
+            activeRunId: id === inspectorThreadId ? activeRunId : null,
+          };
+          return id === inspectorThreadId
+            ? {
+                ...base,
+                lineage: {
+                  rootThreadId: parentThreadId,
+                  parentThreadId,
+                  relationshipToParent: "subagent" as const,
+                },
+              }
+            : base;
+        };
+
+        const shortCircuitBlocked = yield* Deferred.make<void>();
+        const releaseShortCircuit = yield* Deferred.make<void>();
+        let gateNextGetThreadRecords = false;
+
+        const threadsLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadShell: (id) => Effect.succeed(shellFor(id)),
+          getThreadRecords: (id, _fields, filter) =>
+            Effect.gen(function* () {
+              if (gateNextGetThreadRecords && id === inspectorThreadId) {
+                gateNextGetThreadRecords = false;
+                yield* Deferred.succeed(shortCircuitBlocked, undefined).pipe(Effect.ignore);
+                yield* Deferred.await(releaseShortCircuit);
+              }
+              const projection = McpToolAccessTestkit.idleThreadProjection(shellFor(id));
+              return {
+                ...projection,
+                runs:
+                  id === inspectorThreadId
+                    ? [
+                        {
+                          id: activeRunId,
+                          ordinal: 1,
+                          status: "running",
+                        } as never,
+                      ]
+                    : [],
+                subagents:
+                  id === parentThreadId &&
+                  filter?.subagentChildThreadIds?.includes(inspectorThreadId)
+                    ? [
+                        {
+                          childThreadId: inspectorThreadId,
+                          prompt: taskPrompt({ role: "inspector", task: "Inspect cancel." }),
+                        } as OrchestrationV2Subagent,
+                      ]
+                    : [],
+              };
+            }),
+          getProjectThreadRecords: () =>
+            Effect.succeed({
+              thread: null,
+              runs: [],
+              messages: [],
+              turnItems: [],
+              providerSessions: [],
+              providerThreads: [],
+              providerTurns: [],
+              checkpoints: [],
+              pendingRequests: [],
+              subagents: [],
+              transfers: [],
+            } as never),
+        });
+
+        const serverConfigLayer = ServerConfig.layerTest(canonicalWorkspace, {
+          prefix: "ec-mcp-insp-cancel-cfg-",
+        });
+        const workspaceSupport = makeWorkspaceSupportLayer({
+          projects: { [projectId]: canonicalWorkspace },
+          threadProjects: { [parentThreadId]: projectId, [inspectorThreadId]: projectId },
+        });
+        const traced = recordSpans();
+        const serverLayer = McpHttpServer.layerWorkspaceToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(threadsLayer),
+          Layer.provide(workspaceSupport),
+          Layer.provide(serverConfigLayer),
+          Layer.provide(ServerSettings.layerTest()),
+        );
+        const serverContext = yield* Layer.build(serverLayer).pipe(
+          Effect.withTracer(traced.tracer),
+        );
+        const server = Context.get(serverContext, McpServer.McpServer);
+
+        const callInspector = (name: string, args: Record<string, unknown>) =>
+          server
+            .callTool({ name, arguments: args })
+            .pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, inspectorScope),
+              Effect.provideService(McpSchema.McpServerClient, client),
+              Effect.withTracer(traced.tracer),
+            );
+
+        // Non-budget invalid_request mentioning the exhausted text must not tag budget_blocked.
+        const spansBeforeEcho = traced.spans.length;
+        const echoErr = yield* callInspector("ec_ws_read", {
+          path: "Leaf-inspector read budget exhausted",
+        });
+        expect(echoErr.isError).toBe(true);
+        const echoSpan = traced.spans
+          .slice(spansBeforeEcho)
+          .find((span) => span.name === "mcp.tool.ec_ws_read");
+        expect(
+          Object.fromEntries(echoSpan?.attributes ?? [])["mcp.inspector.budget_blocked"],
+        ).toBeUndefined();
+
+        // Seed sample.ts L1-10 so the next identical read short-circuits in LeafInspectorGuardrails.
+        const seed = yield* callInspector("ec_ws_read", {
+          path: "sample.ts",
+          start_line: 1,
+          end_line: 10,
+        });
+        expect(seed.isError).toBe(false);
+
+        // Interrupting during chargeInspectorShortCircuit must propagate Interrupt, not swallow it.
+        gateNextGetThreadRecords = true;
+        const fiber = yield* callInspector("ec_ws_read", {
+          path: "sample.ts",
+          start_line: 1,
+          end_line: 10,
+        }).pipe(Effect.forkChild);
+        yield* Deferred.await(shortCircuitBlocked);
+        yield* Fiber.interrupt(fiber);
+        const exit = yield* Fiber.await(fiber);
+        expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

@@ -32,6 +32,7 @@ import {
   delegatedRoleFromPrompt,
   filterReadOnlyDelegatedReceiptFiles,
   findDelegatedRole,
+  formatHandoffContext,
   HOST_ENVIRONMENT_GUIDANCE,
   isIndependentReviewerRole,
   isLeafInspectorPrompt,
@@ -57,6 +58,7 @@ import {
   resolveRuntimeMode,
   resolveSpecialistRoleId,
   restrictedDelegateTaskDenial,
+  REVIEWER_REPORT_OPENING,
   reviewerDelegationModes,
   STANDING_CHILD_PREAMBLE,
   stripLeadingHostEnvironment,
@@ -169,8 +171,11 @@ describe("candidate-only reviewer verdict guidance", () => {
       expect(guidance).toContain(`candidate: { "receiptId": "${target}" }`);
       expect(prompt).toContain(`${guidance}\n\n`);
       expect(prompt.split(guidance)).toHaveLength(2);
-      expect(prompt.replace(`${guidance}\n\n`, "")).toBe(ordinary);
+      expect(prompt.replace(`${guidance}\n\n`, "")).toBe(
+        ordinary.replace(`${REVIEWER_REPORT_OPENING}\n\n`, ""),
+      );
       expect(ordinary).not.toContain("Candidate receipt:");
+      expect(prompt).not.toContain(REVIEWER_REPORT_OPENING);
     },
   );
 
@@ -187,6 +192,106 @@ describe("candidate-only reviewer verdict guidance", () => {
       expect(
         taskPrompt({ role: "review", task }, { ...options, candidateTargetReceiptId: "  " }),
       ).toBe(taskPrompt({ role: "review", task }, options));
+    }
+  });
+});
+
+describe("reviewer report opening", () => {
+  const workspace =
+    '<preinjected_workspace_context root="/repo">rules</preinjected_workspace_context>';
+  const task = "Review the diff.";
+  const launches = [
+    { label: "fallback review", input: { role: "review" as const, task }, options: {} },
+    {
+      label: "default roster review",
+      input: { role: "review" as const, task },
+      options: { roles: DEFAULT_AGENT_ROLES },
+    },
+    {
+      label: "production default roster teammate review",
+      input: {
+        role: "review" as const,
+        teammateId: "reviewer",
+        configuredRoleBrief: DEFAULT_AGENT_ROLES.find((r) => r.id === "reviewer")?.prompt,
+        task,
+      },
+      options: { roles: DEFAULT_AGENT_ROLES },
+    },
+    {
+      label: "custom brief review",
+      input: { role: "review" as const, task, configuredRoleBrief: "Custom reviewer brief." },
+      options: {},
+    },
+    {
+      label: "security reviewer",
+      input: { task, resolvedSpecialistRole: "security-reviewer" as const },
+      options: {},
+    },
+    { label: "header reviewer", input: { task: `Reviewer: ${task}` }, options: {} },
+  ];
+
+  it.each(
+    launches.flatMap((launch) =>
+      [undefined, workspace].map((preinjectedRootContext) => ({
+        ...launch,
+        preinjectedRootContext,
+        form: preinjectedRootContext === undefined ? "plain" : "preinjected",
+      })),
+    ),
+  )(
+    "front-loads verdict, blockers and verification for $label in the $form form",
+    ({ input, options, preinjectedRootContext }) => {
+      const prompt = taskPrompt(input, { ...options, preinjectedRootContext });
+      expect(prompt.split(REVIEWER_REPORT_OPENING)).toHaveLength(2);
+      expect(prompt.indexOf(REVIEWER_REPORT_OPENING)).toBeLessThan(
+        prompt.indexOf("Native -> eccode tools"),
+      );
+      for (const part of ["PASS or FAIL", "Blocker:", "file:line", "Verification:"]) {
+        expect(REVIEWER_REPORT_OPENING).toContain(part);
+      }
+    },
+  );
+
+  it("is omitted for candidate-only reviews and non-review roles", () => {
+    const receipt = "b".repeat(64);
+    const candidate = candidateReviewerVerdictGuidance(receipt);
+    expect(candidate).toContain("overrides every other report format");
+    expect(
+      taskPrompt({ role: "review", task }, { candidateTargetReceiptId: receipt }),
+    ).not.toContain(REVIEWER_REPORT_OPENING);
+    // Remote delegation prepends the guidance to the task instead of passing the receipt option.
+    expect(taskPrompt({ role: "review", task: `${candidate}\n\n${task}` })).not.toContain(
+      REVIEWER_REPORT_OPENING,
+    );
+    expect(
+      taskPrompt({
+        role: "review",
+        task: `${candidate}\n\n${formatHandoffContext("diff")}\n\n${task}`,
+      }),
+    ).not.toContain(REVIEWER_REPORT_OPENING);
+    expect(taskPrompt({ role: "review", task: candidate })).not.toContain(REVIEWER_REPORT_OPENING);
+    for (const role of ["implementation", "planner", "inspector", "test"] as const) {
+      expect(taskPrompt({ role, task })).not.toContain(REVIEWER_REPORT_OPENING);
+    }
+  });
+
+  it("preserves opening guidance when ordinary local or remote reviews quote candidate guidance", () => {
+    const receipt = "c".repeat(64);
+    const candidate = candidateReviewerVerdictGuidance(receipt);
+    const diffHandoff = formatHandoffContext(
+      `diff --git a/delegatedTaskModes.ts b/delegatedTaskModes.ts\n+const CANDIDATE_REVIEW_LEAD = "Candidate-only review.";\n+${candidate}`,
+    );
+    const falsePositiveTasks = [
+      `${diffHandoff}\n\n${task}`,
+      `Review this PR. Keep "Candidate-only review." behavior working.\n\n${task}`,
+      `Review how the prompt formats:\n\n${candidate}`,
+      `Candidate-only review. Explain why non-generated candidate prose must not suppress opening guidance.`,
+    ];
+    for (const ordinaryTask of falsePositiveTasks) {
+      expect(taskPrompt({ role: "review", task: ordinaryTask })).toContain(REVIEWER_REPORT_OPENING);
+      expect(
+        taskPrompt({ role: "review", task: ordinaryTask }, { preinjectedRootContext: workspace }),
+      ).toContain(REVIEWER_REPORT_OPENING);
     }
   });
 });

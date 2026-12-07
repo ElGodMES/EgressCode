@@ -1,7 +1,9 @@
 import type { OrchestrationV2Run, RunId, ThreadId } from "@egresscode/contracts";
 import { normalizeProjectPathForComparison } from "@egresscode/shared/path";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
@@ -15,6 +17,8 @@ export const INSPECTOR_SOFT_CALL_WARN = 18;
 export const INSPECTOR_HARD_CALL_CAP = 25;
 export const INSPECTOR_SOFT_LINE_WARN = 2_000;
 export const INSPECTOR_HARD_LINE_CAP = 3_000;
+/** Wholly duplicate zero-line reads a run may make before they count against the call cap. */
+export const INSPECTOR_FREE_DUPLICATE_READS = 6;
 const STALL_REPEAT_WARN_THRESHOLD = 3;
 const STALL_REPEAT_BLOCK_THRESHOLD = 6;
 
@@ -203,6 +207,11 @@ export interface InspectorReadUsageResult {
   readonly softWarning: string | undefined;
 }
 
+export type InspectorReadUsageRecorder = (
+  returnedLines: number,
+  options?: { readonly duplicate?: boolean },
+) => InspectorReadUsageResult | undefined;
+
 export interface RecordSearchActionInput {
   readonly runKey: string | undefined;
   readonly threadId?: ThreadId | string | undefined;
@@ -247,10 +256,18 @@ export interface WorkspaceRunStateShape {
     boundaryOrdinal: number,
   ) => void;
   readonly hasThreadState: (threadId: ThreadId | string) => boolean;
+  /** Reserves one call when allowed; pair each allowed check with one `recordInspectorReadUsage` or `releaseInspectorReadReservation`. */
   readonly checkInspectorReadBudget: (runKey: string | undefined) => InspectorReadBudgetCheckResult;
+  /** Releases an unused reservation when an invocation is cancelled before settling. */
+  readonly releaseInspectorReadReservation: (runKey: string | undefined) => void;
+  /**
+   * Settles a reserved call. A zero-line call is refunded while the duplicate allowance lasts only
+   * when `options.duplicate === true`.
+   */
   readonly recordInspectorReadUsage: (
     runKey: string | undefined,
     returnedLines: number,
+    options?: { readonly duplicate?: boolean },
   ) => InspectorReadUsageResult;
   readonly getCachedDelegatedRole: (runKey: string) => {
     readonly resolved: boolean;
@@ -286,6 +303,8 @@ interface ReadCaches {
 interface RunStateEntry extends ReadCaches {
   inspectorCalls: number;
   inspectorLines: number;
+  inspectorReservedCalls: number;
+  inspectorFreeCalls: number;
   delegatedRoleResolved: boolean;
   delegatedRole: DelegatedLineageRole | undefined;
   consecutiveUnproductiveActions: number;
@@ -588,6 +607,8 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
       ...createReadCaches(),
       inspectorCalls: 0,
       inspectorLines: 0,
+      inspectorReservedCalls: 0,
+      inspectorFreeCalls: 0,
       delegatedRoleResolved: false,
       delegatedRole: undefined,
       consecutiveUnproductiveActions: 0,
@@ -1036,9 +1057,9 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
     if (runKey === undefined) {
       return { allowed: true, calls: 0, lines: 0 };
     }
-    const runState = runStates.peek(runKey);
-    const calls = runState?.inspectorCalls ?? 0;
-    const lines = runState?.inspectorLines ?? 0;
+    const peeked = runStates.peek(runKey);
+    const calls = peeked?.inspectorCalls ?? 0;
+    const lines = peeked?.inspectorLines ?? 0;
     if (calls >= INSPECTOR_HARD_CALL_CAP || lines >= INSPECTOR_HARD_LINE_CAP) {
       return {
         allowed: false,
@@ -1047,21 +1068,50 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
         message: `Leaf-inspector read budget exhausted (${calls}/${INSPECTOR_HARD_CALL_CAP} calls, ${lines}/3,000 lines). Do not call ec_ws_read or ec_ws_search again; synthesize your evidence brief from the gathered findings and finish now.`,
       };
     }
-    return { allowed: true, calls, lines };
+    // Charge up front so parallel calls checked before any of them settles cannot overshoot.
+    const runState = getOrCreateRunState(runKey);
+    runState.inspectorCalls += 1;
+    runState.inspectorReservedCalls += 1;
+    return { allowed: true, calls: runState.inspectorCalls, lines };
+  };
+
+  const releaseInspectorReadReservation = (runKey: string | undefined): void => {
+    if (runKey === undefined) return;
+    const runState = runStates.peek(runKey);
+    if (runState === undefined || runState.inspectorReservedCalls <= 0) return;
+    runState.inspectorReservedCalls -= 1;
+    if (runState.inspectorCalls > 0) {
+      runState.inspectorCalls -= 1;
+    }
   };
 
   const recordInspectorReadUsage = (
     runKey: string | undefined,
     returnedLines: number,
+    options?: { readonly duplicate?: boolean },
   ): InspectorReadUsageResult => {
     if (runKey === undefined) {
       return { calls: 0, lines: 0, softWarning: undefined };
     }
-    const existing = runStates.get(runKey);
-    const runState = existing ?? getOrCreateRunState(runKey);
-    runState.inspectorCalls += 1;
+    const runState = getOrCreateRunState(runKey);
+    if (runState.inspectorReservedCalls > 0) {
+      runState.inspectorReservedCalls -= 1;
+    } else {
+      runState.inspectorCalls += 1;
+    }
     const addedLines = Number.isFinite(returnedLines) ? Math.max(0, Math.trunc(returnedLines)) : 0;
     runState.inspectorLines += addedLines;
+    // Only explicit zero-line duplicates refund while the bounded free allowance lasts.
+    if (
+      addedLines === 0 &&
+      options?.duplicate === true &&
+      runState.inspectorFreeCalls < INSPECTOR_FREE_DUPLICATE_READS
+    ) {
+      runState.inspectorFreeCalls += 1;
+      if (runState.inspectorCalls > 0) {
+        runState.inspectorCalls -= 1;
+      }
+    }
     const calls = runState.inspectorCalls;
     const lines = runState.inspectorLines;
     const softWarning =
@@ -1140,6 +1190,7 @@ function makeWorkspaceRunStateStore(): WorkspaceRunStateShape {
     syncThreadContextBoundary,
     hasThreadState,
     checkInspectorReadBudget,
+    releaseInspectorReadReservation,
     recordInspectorReadUsage,
     getCachedDelegatedRole,
     setCachedDelegatedRole,
@@ -1308,7 +1359,10 @@ export const resolveWorkspaceCallerIdentity = Effect.fn("WorkspaceRunState.resol
           runStatuses: ACTIVE_RUN_STATUSES,
           includeLatestRun: true,
         }),
-      ).pipe(Effect.catchCause(() => Effect.undefined));
+      ).pipe(
+        Effect.catch(() => Effect.undefined),
+        Effect.catchDefect(() => Effect.undefined),
+      );
       if (records !== undefined) {
         selectedRun = selectActiveOrLatestRun(records.runs);
         callerThreadRecord = records.thread;
@@ -1354,7 +1408,8 @@ export const resolveWorkspaceCallerIdentity = Effect.fn("WorkspaceRunState.resol
         resolveCallerDelegatedRole(scope, threads, callerThreadRecord),
       ).pipe(
         Effect.map((role) => ({ ok: true as const, role })),
-        Effect.catchCause(() => Effect.succeed({ ok: false as const, role: undefined })),
+        Effect.orElseSucceed(() => ({ ok: false as const, role: undefined })),
+        Effect.catchDefect(() => Effect.succeed({ ok: false as const, role: undefined })),
       );
       if (resolved.ok) {
         delegatedRole = resolved.role;
@@ -1371,3 +1426,41 @@ export const resolveWorkspaceCallerIdentity = Effect.fn("WorkspaceRunState.resol
     };
   },
 );
+
+/**
+ * Reserves one inspector read/search call up front and settles the slot once on every exit:
+ * pure interruption releases the reservation, while failures, defects, and unsettled exits charge.
+ */
+export function withInspectorReadBudget<A, E, EDeny, R>(
+  store: WorkspaceRunStateShape,
+  runKey: string | undefined,
+  onDenied: (message: string) => EDeny,
+  use: (recordUsage: InspectorReadUsageRecorder) => Effect.Effect<A, E, R>,
+): Effect.Effect<A, E | EDeny, R> {
+  return Effect.acquireUseRelease(
+    Effect.sync(() => ({
+      budgetCheck: store.checkInspectorReadBudget(runKey),
+      settled: false,
+    })),
+    (reservation): Effect.Effect<A, E | EDeny, R> => {
+      if (!reservation.budgetCheck.allowed) {
+        return Effect.fail(onDenied(reservation.budgetCheck.message));
+      }
+      return use((returnedLines, options) => {
+        if (reservation.settled) return undefined;
+        reservation.settled = true;
+        return store.recordInspectorReadUsage(runKey, returnedLines, options);
+      });
+    },
+    (reservation, exit) =>
+      Effect.sync(() => {
+        if (!reservation.budgetCheck.allowed || reservation.settled) return;
+        reservation.settled = true;
+        if (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)) {
+          store.releaseInspectorReadReservation(runKey);
+          return;
+        }
+        store.recordInspectorReadUsage(runKey, 0, { duplicate: false });
+      }),
+  );
+}
