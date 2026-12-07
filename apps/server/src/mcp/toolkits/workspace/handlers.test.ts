@@ -6021,6 +6021,11 @@ it.live(
           const full = yield* call("ec_diff", { receiptId });
           expect(full).toEqual(expect.any(String));
           expect(expectText(full).split("\n").slice(1).join("\n")).toBe(patch);
+          for (const root of [workspaceRoot, path.join(workspaceRoot, "missing-checkout")]) {
+            expect(yield* call("ec_diff", { receiptId, root, maxLines: 2000, force: true })).toBe(
+              full,
+            );
+          }
           const page = expectText(yield* call("ec_diff", { receiptId, maxLines: 6 }));
           expect(page.split("\n")[0]).toContain("next_cursor=6");
           expect(page.split("\n").slice(1)).toEqual(first);
@@ -6299,7 +6304,6 @@ it.live(
             { baseRef: "HEAD" },
             { baseSha: "HEAD" },
             { staged: false },
-            { root: workspaceRoot },
             { cursor: "-1" },
             { cursor: "9007199254740992" },
             { paths: [""] },
@@ -6354,8 +6358,13 @@ it.live(
         );
 
         expect(
-          yield* call("ec_diff", { receiptId }).pipe(Effect.provide(layerFor(otherTeam))),
-        ).toMatchObject({ code: "invalid_request" });
+          yield* call("ec_diff", { receiptId, root: workspaceRoot }).pipe(
+            Effect.provide(layerFor(otherTeam)),
+          ),
+        ).toMatchObject({
+          code: "invalid_request",
+          message: "No saved patch found for this receipt in the caller's team.",
+        });
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

@@ -3504,14 +3504,9 @@ const runSavedReceiptDiff = Effect.fn("WorkspaceHandlers.runSavedReceiptDiff")(f
   inlineCapBytes: number,
   cache: DiffReadCache,
 ) {
-  if (
-    input.baseRef !== undefined ||
-    input.baseSha !== undefined ||
-    input.staged !== undefined ||
-    input.root !== undefined
-  ) {
+  if (input.baseRef !== undefined || input.baseSha !== undefined || input.staged !== undefined) {
     return yield* invalidRequest(
-      "Cannot combine 'receiptId' with 'baseRef', 'baseSha', 'staged', or 'root'.",
+      "Cannot combine 'receiptId' with 'baseRef', 'baseSha', or 'staged'.",
     );
   }
   const { offset, column } = yield* parseDiffCursor(input.cursor);
@@ -3530,6 +3525,7 @@ const runSavedReceiptDiff = Effect.fn("WorkspaceHandlers.runSavedReceiptDiff")(f
     return yield* invalidRequest("No saved patch found for this receipt in the caller's team.");
   }
 
+  // The saved receipt owns the root, even if the caller supplies a live workspace root.
   const { receipt, patch, exactFiles } = saved;
   const windowsRoot = /^(?:[a-z]:[\\/]|\\\\|\/\/)/i.test(receipt.root);
   const paths: string[] = [];
