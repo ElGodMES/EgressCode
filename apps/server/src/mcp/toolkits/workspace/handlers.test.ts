@@ -8370,6 +8370,110 @@ it.effect(
 );
 
 it.effect(
+  "leaf-inspector handlers charge failed, mixed zero-line, empty, and zero-hit calls while refunding only bounded wholly duplicate reads",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "ec-ws-inspector-mixed-",
+        });
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "small.ts"),
+          "export const alpha = 'budgetNeedle';\n",
+        );
+        yield* fs.writeFileString(path.join(workspaceRoot, "empty.ts"), "");
+        yield* fs.writeFileString(path.join(workspaceRoot, "other.ts"), "export const beta = 2;\n");
+
+        yield* Effect.gen(function* () {
+          // 1. Seed read cache (1/25).
+          const seeded = expectText(yield* call("ec_ws_read", { path: "small.ts" }));
+          expect(seeded).toContain("export const alpha = 'budgetNeedle';");
+
+          // 2. Wholly duplicate single and batch reads refund while within the 6-read allowance (still 1/25).
+          const dupSingle = expectText(yield* call("ec_ws_read", { path: "small.ts" }));
+          expect(dupSingle).toContain("already read earlier in this run");
+          expect(dupSingle).not.toContain("[inspector_budget:");
+
+          const dupBatch = expectText(
+            yield* call("ec_ws_read", {
+              reads: [{ path: "small.ts" }, { path: "small.ts" }],
+            }),
+          );
+          expect(dupBatch).toContain("already read earlier in this run");
+          expect(dupBatch).not.toContain("[inspector_budget:");
+
+          // 3. Mixed batch failing after a cached slice must stay charged (2/25).
+          const failedMixed = yield* call("ec_ws_read", {
+            reads: [{ path: "small.ts" }, { path: "missing-in-batch.ts" }],
+          });
+          expect(failedMixed).toMatchObject({ code: "invalid_request" });
+
+          // 4. Partially-duplicate zero-line batch (cached + empty) stays charged (3/25).
+          const partialZeroLine = expectText(
+            yield* call("ec_ws_read", {
+              reads: [{ path: "small.ts" }, { path: "empty.ts" }],
+            }),
+          );
+          expect(partialZeroLine).toContain("already read earlier in this run");
+          expect(partialZeroLine).toContain("empty.ts");
+
+          // 5. Empty single read stays charged (4/25).
+          const emptyRead = expectText(yield* call("ec_ws_read", { path: "empty.ts" }));
+          expect(emptyRead).toContain("empty.ts");
+
+          // 6. Zero-hit search stays charged (5/25).
+          const zeroSearch = expectText(
+            yield* call("ec_ws_search", {
+              query: "definitely_absent_needle",
+              literal: true,
+            }),
+          );
+          expect(zeroSearch).toContain("0 hits");
+
+          // 7. Exhaust the remaining 4 free duplicates (total 6 free); the 7th duplicate charges (6/25).
+          for (let i = 3; i <= 6; i += 1) {
+            const freeDup = expectText(yield* call("ec_ws_read", { path: "small.ts" }));
+            expect(freeDup).toContain("already read earlier in this run");
+          }
+          const seventhDup = expectText(yield* call("ec_ws_read", { path: "small.ts" }));
+          expect(seventhDup).toContain("already read earlier in this run");
+
+          // 8. Calls 7..25 reach soft warning at 18/25, cap at 25/25, and block call 26.
+          for (let i = 7; i <= 25; i += 1) {
+            const out = expectText(
+              yield* call("ec_ws_search", {
+                query: "definitely_absent_needle",
+                literal: true,
+              }),
+            );
+            if (i < 18) {
+              expect(out).not.toContain("[inspector_budget:");
+            } else {
+              expect(out).toContain(`[inspector_budget: ${i}/25 calls,`);
+            }
+          }
+
+          const blocked = yield* call("ec_ws_read", { path: "other.ts" });
+          expect(blocked).toMatchObject({ code: "capability_denied" });
+          expect(String((blocked as { message: string }).message)).toContain(
+            "Leaf-inspector read budget exhausted (25/25 calls,",
+          );
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: ThreadId.make("thread-inspector-mixed-charging"),
+              delegatedRole: "inspector",
+              workspaceRoot,
+            }),
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
   "ec_ws_read water-fills 6-slice ACP batches, donates dedup/small-slice budget, and emits clean deferred notices without false runState marks",
   () =>
     Effect.scoped(

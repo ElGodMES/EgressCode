@@ -128,6 +128,7 @@ import {
 import * as ReviewHandlers from "./toolkits/review/handlers.ts";
 import { ReviewToolkit } from "./toolkits/review/tools.ts";
 import { MAX_READ_LINES } from "./toolkits/workspace/limits.ts";
+import { resolveWorkspaceCallerIdentity, resolveWorkspaceRunState } from "./WorkspaceRunState.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ComponentWorkbenchService from "../workbench/ComponentWorkbenchService.ts";
 import * as ComputerHandlers from "./toolkits/computer/handlers.ts";
@@ -1887,20 +1888,39 @@ const withUpdatedCallToolContent = (
     ...(result._meta === undefined ? {} : { _meta: result._meta }),
   });
 
+type InspectorShortCircuitCharge =
+  | { readonly denied: true; readonly message: string }
+  | { readonly denied: false; readonly softWarning: string | undefined };
+
+/** Short-circuited duplicates skip the handler, so they settle against the store it charges. */
+const chargeInspectorShortCircuit = Effect.fn("McpHttpServer.chargeInspectorShortCircuit")(
+  function* (
+    mergedServices: Context.Context<never>,
+  ): Effect.fn.Return<InspectorShortCircuitCharge> {
+    return yield* Effect.gen(function* () {
+      const runState = yield* resolveWorkspaceRunState();
+      const caller = yield* resolveWorkspaceCallerIdentity(runState);
+      if (caller.delegatedRole !== "inspector" || caller.runKey === undefined) {
+        return { denied: false, softWarning: undefined } as const;
+      }
+      const check = runState.checkInspectorReadBudget(caller.runKey);
+      if (!check.allowed) return { denied: true, message: check.message } as const;
+      const usage = runState.recordInspectorReadUsage(caller.runKey, 0, { duplicate: true });
+      return { denied: false, softWarning: usage.softWarning } as const;
+    }).pipe(
+      Effect.provideContext(mergedServices),
+      Effect.catchDefect(() => Effect.succeed({ denied: false, softWarning: undefined } as const)),
+    );
+  },
+);
+
 const applyInspectorAfterCall = (
   guardrails: LeafInspectorGuardrails,
   plan: LeafInspectorCallPlan,
   result: McpSchema.CallToolResult,
 ): McpSchema.CallToolResult => {
   if (result.structuredContent !== undefined) {
-    const after = guardrails.afterCall(plan, "");
-    if (!after.telemetry.budgetWarningAppended || after.output.length === 0) {
-      return result;
-    }
-    return withUpdatedCallToolContent(result, [
-      ...result.content,
-      { type: "text", text: after.output },
-    ]);
+    return result;
   }
   const firstTextIndex = result.content.findIndex((block) => block.type === "text");
   const rawOutput =
@@ -2034,21 +2054,35 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
                       decision.telemetry.dedupedSliceCount,
                     );
                   }
-                  if (decision.telemetry.budgetBlocked) {
-                    span.attribute("mcp.inspector.budget_blocked", true);
-                  }
-                  if (decision.action === "block") {
-                    return plainTextToolResult(`capability_denied: ${decision.message}`, true);
-                  }
                   if (decision.action === "short_circuit") {
-                    return plainTextToolResult(decision.output);
+                    const charge = yield* chargeInspectorShortCircuit(mergedServices);
+                    if (charge.denied) {
+                      span.attribute("mcp.inspector.budget_blocked", true);
+                      return plainTextToolResult(`capability_denied: ${charge.message}`, true);
+                    }
+                    return plainTextToolResult(`${decision.output}${charge.softWarning ?? ""}`);
                   }
                   const effectiveArgs =
                     decision.telemetry.dedupedSliceCount > 0
                       ? clampGuardrailTrimmedReadArgs(name, decision.args)
                       : decision.args;
                   const result = yield* options.handle(effectiveArgs);
-                  if (result instanceof McpSchema.InputRequired || result.isError === true) {
+                  if (result instanceof McpSchema.InputRequired) {
+                    return result;
+                  }
+                  if (result.isError === true) {
+                    if (
+                      (name === "ec_ws_read" || name === "ec_ws_search") &&
+                      result.content.some(
+                        (block) =>
+                          block.type === "text" &&
+                          block.text.startsWith(
+                            "capability_denied: Leaf-inspector read budget exhausted",
+                          ),
+                      )
+                    ) {
+                      span.attribute("mcp.inspector.budget_blocked", true);
+                    }
                     return result;
                   }
                   return applyInspectorAfterCall(guardrailsState.guardrails, decision.plan, result);

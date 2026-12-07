@@ -6,8 +6,12 @@ import {
   type OrchestrationV2Run,
 } from "@egresscode/contracts";
 import { it as effectIt } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import { describe, expect, it, vi } from "vite-plus/test";
 
@@ -17,12 +21,14 @@ import * as McpInvocationContext from "./McpInvocationContext.ts";
 import {
   computeWorkspaceFileSignature,
   formatWorkspaceRunKey,
+  INSPECTOR_FREE_DUPLICATE_READS,
   INSPECTOR_HARD_CALL_CAP,
   INSPECTOR_HARD_LINE_CAP,
   INSPECTOR_SOFT_CALL_WARN,
   INSPECTOR_SOFT_LINE_WARN,
   resolveWorkspaceCallerIdentity,
   resolveWorkspaceRunState,
+  withInspectorReadBudget,
   WorkspaceRunState,
 } from "./WorkspaceRunState.ts";
 
@@ -1033,6 +1039,352 @@ describe("WorkspaceRunState store", () => {
           message:
             "Leaf-inspector read budget exhausted (4/25 calls, 3000/3,000 lines). Do not call ec_ws_read or ec_ws_search again; synthesize your evidence brief from the gathered findings and finish now.",
         });
+      }).pipe(Effect.provide(WorkspaceRunState.layerTest())),
+  );
+
+  effectIt.effect(
+    "keeps wholly duplicate inspector reads off the 25-call cap until the bounded allowance runs out",
+    () =>
+      Effect.gen(function* () {
+        expect(INSPECTOR_FREE_DUPLICATE_READS).toBe(6);
+        const store = yield* WorkspaceRunState;
+        const runKey = "thread-insp-free::run:r1";
+
+        for (let i = 1; i <= INSPECTOR_FREE_DUPLICATE_READS; i += 1) {
+          expect(store.checkInspectorReadBudget(runKey).allowed).toBe(true);
+          const usage = store.recordInspectorReadUsage(runKey, 0, { duplicate: true });
+          expect(usage).toEqual({ calls: 0, lines: 0, softWarning: undefined });
+        }
+
+        // The allowance is bounded: a looping duplicate is then charged like a genuine call.
+        expect(store.checkInspectorReadBudget(runKey).allowed).toBe(true);
+        expect(store.recordInspectorReadUsage(runKey, 0, { duplicate: true }).calls).toBe(1);
+
+        for (let i = 2; i <= INSPECTOR_HARD_CALL_CAP; i += 1) {
+          expect(store.checkInspectorReadBudget(runKey).allowed).toBe(true);
+          const usage = store.recordInspectorReadUsage(runKey, 10);
+          expect(usage.calls).toBe(i);
+        }
+        const denied = store.checkInspectorReadBudget(runKey);
+        expect(denied.allowed).toBe(false);
+        expect(denied.calls).toBe(INSPECTOR_HARD_CALL_CAP);
+        expect(denied.lines).toBe(240);
+      }).pipe(Effect.provide(WorkspaceRunState.layerTest())),
+  );
+
+  effectIt.effect(
+    "refunds only explicit zero-line duplicates and keeps failed, empty, and unflagged calls charged across interleavings",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* WorkspaceRunState;
+        const runKey = "thread-insp-handler-dedup::run:r1";
+        const slice = {
+          runKey,
+          threadId: "thread-insp-handler-dedup",
+          canonicalRoot: "/repo",
+          relPath: "src/a.ts",
+          displayPath: "src/a.ts",
+          startLine: 1,
+          endLine: 20,
+          fileSignature: "sig-a",
+        };
+
+        store.checkInspectorReadBudget(runKey);
+        expect(store.checkReadSlice(slice).deduplicated).toBe(false);
+        store.recordReadSlice(slice);
+        expect(store.recordInspectorReadUsage(runKey, 20).calls).toBe(1);
+
+        // Failed probe and empty search without explicit duplicate stay charged.
+        store.checkInspectorReadBudget(runKey);
+        expect(store.recordInspectorReadUsage(runKey, 0, { duplicate: false }).calls).toBe(2);
+        store.checkInspectorReadBudget(runKey);
+        expect(store.recordInspectorReadUsage(runKey, 0).calls).toBe(3);
+
+        // checkReadSlice alone must NOT mutate run-wide duplicate state: an interleaved failing
+        // probe or partially-duplicate zero-line batch settling without { duplicate: true } stays
+        // charged, while the explicit { duplicate: true } invocation is refunded.
+        store.checkInspectorReadBudget(runKey);
+        expect(store.checkReadSlice(slice).deduplicated).toBe(true);
+        store.checkInspectorReadBudget(runKey);
+        expect(store.recordInspectorReadUsage(runKey, 0, { duplicate: false }).calls).toBe(5);
+        expect(store.recordInspectorReadUsage(runKey, 0, { duplicate: true }).calls).toBe(4);
+      }).pipe(Effect.provide(WorkspaceRunState.layerTest())),
+  );
+
+  effectIt.effect(
+    "releases unused inspector call reservations on cancellation without disturbing settled usage",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* WorkspaceRunState;
+        const runKey = "thread-insp-release::run:r1";
+        for (let i = 1; i <= INSPECTOR_HARD_CALL_CAP - 1; i += 1) {
+          expect(store.checkInspectorReadBudget(runKey).allowed).toBe(true);
+          expect(store.recordInspectorReadUsage(runKey, 10, { duplicate: false }).calls).toBe(i);
+        }
+
+        // No-op when no reservation is outstanding.
+        store.releaseInspectorReadReservation(runKey);
+        expect(store.checkInspectorReadBudget(runKey)).toEqual({
+          allowed: true,
+          calls: 25,
+          lines: 240,
+        });
+        expect(store.checkInspectorReadBudget(runKey).allowed).toBe(false);
+
+        // Releasing the reserved slot restores 24/25 so a new call can reserve slot 25.
+        store.releaseInspectorReadReservation(runKey);
+        expect(store.checkInspectorReadBudget(runKey)).toEqual({
+          allowed: true,
+          calls: 25,
+          lines: 240,
+        });
+        expect(store.recordInspectorReadUsage(runKey, 5, { duplicate: false }).calls).toBe(25);
+
+        // Once settled, releaseInspectorReadReservation cannot undo the charged call.
+        store.releaseInspectorReadReservation(runKey);
+        expect(store.checkInspectorReadBudget(runKey).allowed).toBe(false);
+      }).pipe(Effect.provide(WorkspaceRunState.layerTest())),
+  );
+
+  effectIt.effect(
+    "reserves inspector calls at check time so concurrent checks cannot overshoot the call cap",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* WorkspaceRunState;
+        const runKey = "thread-insp-concurrent::run:r1";
+        for (let i = 1; i <= INSPECTOR_HARD_CALL_CAP - 1; i += 1) {
+          store.checkInspectorReadBudget(runKey);
+          store.recordInspectorReadUsage(runKey, 10);
+        }
+
+        // Three parallel calls check before any of them records usage: only one slot remains.
+        const first = store.checkInspectorReadBudget(runKey);
+        const second = store.checkInspectorReadBudget(runKey);
+        const third = store.checkInspectorReadBudget(runKey);
+        expect(first).toEqual({ allowed: true, calls: 25, lines: 240 });
+        expect(second.allowed).toBe(false);
+        expect(third.allowed).toBe(false);
+
+        // A reserved call that turns out to be a wholly duplicate read releases its slot.
+        const released = store.recordInspectorReadUsage(runKey, 0, { duplicate: true });
+        expect(released.calls).toBe(24);
+        const retry = store.checkInspectorReadBudget(runKey);
+        expect(retry.allowed).toBe(true);
+        const charged = store.recordInspectorReadUsage(runKey, 5);
+        expect(charged).toEqual({
+          calls: 25,
+          lines: 245,
+          softWarning:
+            "\n\n[inspector_budget: 25/25 calls, 245/3000 lines - wrap up exploration and synthesize your evidence brief soon]",
+        });
+        expect(store.checkInspectorReadBudget(runKey).allowed).toBe(false);
+      }).pipe(Effect.provide(WorkspaceRunState.layerTest())),
+  );
+
+  effectIt.effect(
+    "withInspectorReadBudget enforces the in-flight call cap and releases interrupted reservations",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* WorkspaceRunState;
+        const runKey = "thread-insp-with-budget-cancel::run:r1";
+        const deny = (message: string) => ({ code: "capability_denied" as const, message });
+
+        for (let i = 1; i <= INSPECTOR_HARD_CALL_CAP - 1; i += 1) {
+          const usage = yield* withInspectorReadBudget(store, runKey, deny, (recordUsage) =>
+            Effect.sync(() => recordUsage(10)),
+          );
+          expect(usage?.calls).toBe(i);
+        }
+
+        const entered = yield* Deferred.make<void>();
+        const inflight = yield* withInspectorReadBudget(store, runKey, deny, () =>
+          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never)),
+        ).pipe(Effect.forkChild);
+
+        yield* Deferred.await(entered);
+
+        // Slot 25 is held in flight: a concurrent invocation must be denied without overshoot.
+        const concurrentExit = yield* withInspectorReadBudget(store, runKey, deny, () =>
+          Effect.succeed("unexpected"),
+        ).pipe(Effect.exit);
+        expect(Exit.isFailure(concurrentExit)).toBe(true);
+        if (Exit.isFailure(concurrentExit)) {
+          expect(Cause.squash(concurrentExit.cause)).toMatchObject({
+            code: "capability_denied",
+          });
+        }
+
+        yield* Fiber.interrupt(inflight);
+        const interruptedExit = yield* Fiber.await(inflight);
+        expect(
+          Exit.isFailure(interruptedExit) && Cause.hasInterruptsOnly(interruptedExit.cause),
+        ).toBe(true);
+
+        // Interruption released slot 25 so the next invocation acquires and settles at 25/25.
+        const finalUsage = yield* withInspectorReadBudget(store, runKey, deny, (recordUsage) =>
+          Effect.sync(() => recordUsage(5, { duplicate: false })),
+        );
+        expect(finalUsage?.calls).toBe(INSPECTOR_HARD_CALL_CAP);
+        expect(finalUsage?.lines).toBe(245);
+
+        const exhaustedExit = yield* withInspectorReadBudget(store, runKey, deny, () =>
+          Effect.succeed("unexpected"),
+        ).pipe(Effect.exit);
+        expect(Exit.isFailure(exhaustedExit)).toBe(true);
+        if (Exit.isFailure(exhaustedExit)) {
+          expect(Cause.squash(exhaustedExit.cause)).toMatchObject({
+            code: "capability_denied",
+          });
+        }
+      }).pipe(Effect.provide(WorkspaceRunState.layerTest())),
+  );
+
+  effectIt.effect(
+    "withInspectorReadBudget settles typed failures, defects, and unsettled exits once as charged",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* WorkspaceRunState;
+        const runKey = "thread-insp-with-budget-settle::run:r1";
+        const deny = (message: string) => ({ code: "capability_denied" as const, message });
+
+        for (let i = 1; i <= 21; i += 1) {
+          yield* withInspectorReadBudget(store, runKey, deny, (recordUsage) =>
+            Effect.sync(() => recordUsage(10)),
+          );
+        }
+
+        // 22: typed failure settles charged.
+        const failExit = yield* withInspectorReadBudget(store, runKey, deny, () =>
+          Effect.fail("probe-failed"),
+        ).pipe(Effect.exit);
+        expect(Exit.isFailure(failExit)).toBe(true);
+
+        // 23: defect settles charged.
+        const dieExit = yield* withInspectorReadBudget(store, runKey, deny, () =>
+          Effect.die(new Error("boom")),
+        ).pipe(Effect.exit);
+        expect(Exit.hasDies(dieExit)).toBe(true);
+
+        // 24: unsettled success settles charged in release.
+        const unsettled = yield* withInspectorReadBudget(store, runKey, deny, () =>
+          Effect.succeed("ok-without-record"),
+        );
+        expect(unsettled).toBe("ok-without-record");
+
+        // 25: first recordUsage wins; duplicate call and subsequent fail do not double-charge.
+        const settledBeforeFailExit = yield* withInspectorReadBudget(
+          store,
+          runKey,
+          deny,
+          (recordUsage) =>
+            Effect.gen(function* () {
+              const first = recordUsage(40, { duplicate: false });
+              const second = recordUsage(999, { duplicate: false });
+              expect(first?.calls).toBe(25);
+              expect(first?.lines).toBe(250);
+              expect(second).toBeUndefined();
+              return yield* Effect.fail("after-settle");
+            }),
+        ).pipe(Effect.exit);
+        expect(Exit.isFailure(settledBeforeFailExit)).toBe(true);
+
+        // 26: exact settled state is 25/25 calls, 250/3,000 lines.
+        const blockedExit = yield* withInspectorReadBudget(store, runKey, deny, () =>
+          Effect.succeed("unexpected"),
+        ).pipe(Effect.exit);
+        expect(Exit.isFailure(blockedExit)).toBe(true);
+        if (Exit.isFailure(blockedExit)) {
+          expect(Cause.squash(blockedExit.cause)).toMatchObject({
+            code: "capability_denied",
+          });
+          const message = (Cause.squash(blockedExit.cause) as { message: string }).message;
+          expect(message).toContain("25/25 calls, 250/3,000 lines");
+        }
+      }).pipe(Effect.provide(WorkspaceRunState.layerTest())),
+  );
+
+  effectIt.effect(
+    "withInspectorReadBudget isolates duplicate refunds across interleaved fibers",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* WorkspaceRunState;
+        const deny = (message: string) => ({ code: "capability_denied" as const, message });
+
+        const runInterleaveCase = (settleDuplicate: boolean) =>
+          Effect.gen(function* () {
+            const runKey = `thread-insp-interleave-${String(settleDuplicate)}::run:r1`;
+            const slice = {
+              runKey,
+              threadId: `thread-insp-interleave-${String(settleDuplicate)}`,
+              canonicalRoot: "/repo",
+              relPath: "src/a.ts",
+              displayPath: "src/a.ts",
+              startLine: 1,
+              endLine: 20,
+              fileSignature: "sig-a",
+            };
+
+            yield* withInspectorReadBudget(store, runKey, deny, (recordUsage) =>
+              Effect.sync(() => {
+                expect(store.checkReadSlice(slice).deduplicated).toBe(false);
+                store.recordReadSlice(slice);
+                return recordUsage(10);
+              }),
+            );
+            for (let i = 2; i <= 21; i += 1) {
+              yield* withInspectorReadBudget(store, runKey, deny, (recordUsage) =>
+                Effect.sync(() => recordUsage(10)),
+              );
+            }
+
+            const aChecked = yield* Deferred.make<void>();
+            const releaseA = yield* Deferred.make<void>();
+            const fiberA = yield* withInspectorReadBudget(store, runKey, deny, (recordUsage) =>
+              Effect.gen(function* () {
+                expect(store.checkReadSlice(slice).deduplicated).toBe(true);
+                yield* Deferred.succeed(aChecked, undefined);
+                yield* Deferred.await(releaseA);
+                return recordUsage(0, { duplicate: settleDuplicate });
+              }),
+            ).pipe(Effect.forkChild);
+
+            yield* Deferred.await(aChecked);
+
+            // Interleaved failing call and zero-line non-duplicate call must stay charged
+            // and never steal Fiber A's refund.
+            const interleavedFail = yield* withInspectorReadBudget(store, runKey, deny, () =>
+              Effect.fail("interleaved-fail"),
+            ).pipe(Effect.exit);
+            expect(Exit.isFailure(interleavedFail)).toBe(true);
+
+            const interleavedZeroLine = yield* withInspectorReadBudget(
+              store,
+              runKey,
+              deny,
+              (recordUsage) => Effect.sync(() => recordUsage(0, { duplicate: false })),
+            );
+            expect(interleavedZeroLine?.calls).toBe(24);
+
+            yield* Deferred.succeed(releaseA, undefined);
+            const aUsage = yield* Fiber.join(fiberA);
+            expect(aUsage?.calls).toBe(settleDuplicate ? 23 : 24);
+
+            // Verify exact remaining call allowance after all fibers settle.
+            const expectedRemaining = settleDuplicate ? 2 : 1;
+            for (let k = 0; k < expectedRemaining; k += 1) {
+              const nextUsage = yield* withInspectorReadBudget(store, runKey, deny, (recordUsage) =>
+                Effect.sync(() => recordUsage(1)),
+              );
+              expect(nextUsage?.calls).toBe((settleDuplicate ? 23 : 24) + k + 1);
+            }
+            const exhausted = yield* withInspectorReadBudget(store, runKey, deny, () =>
+              Effect.succeed("unexpected"),
+            ).pipe(Effect.exit);
+            expect(Exit.isFailure(exhausted)).toBe(true);
+          });
+
+        yield* runInterleaveCase(true);
+        yield* runInterleaveCase(false);
       }).pipe(Effect.provide(WorkspaceRunState.layerTest())),
   );
 

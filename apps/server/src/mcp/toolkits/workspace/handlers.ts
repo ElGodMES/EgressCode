@@ -61,8 +61,10 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
   computeWorkspaceFileSignature,
+  type InspectorReadUsageRecorder,
   resolveWorkspaceCallerIdentity,
   resolveWorkspaceRunState,
+  withInspectorReadBudget,
   type WorkspaceCallerIdentity,
   type WorkspaceRunStateShape,
 } from "../../WorkspaceRunState.ts";
@@ -324,7 +326,9 @@ const readIgnoreLayers = Effect.fn("WorkspaceHandlers.readIgnoreLayers")(functio
   const read = (name: string, needed: boolean) =>
     !needed
       ? Effect.succeed(null)
-      : fileSystem.readFileString(path.join(directory, name)).pipe(Effect.orElseSucceed(() => null));
+      : fileSystem
+          .readFileString(path.join(directory, name))
+          .pipe(Effect.orElseSucceed(() => null));
   const ignore = yield* read(".ignore", present?.hasIgnore ?? true);
   const gitignore = yield* read(".gitignore", present?.hasGitignore ?? true);
   return {
@@ -499,12 +503,10 @@ const walkWorkspace = Effect.fn("WorkspaceHandlers.walkWorkspace")(function* (
       const sizes = yield* Effect.forEach(
         missingSizeIndices,
         (fileIndex) =>
-          fileSystem
-            .stat(path.join(absoluteDirectory, filesToEmit[fileIndex]!.name))
-            .pipe(
-              Effect.map((info) => (info.type === "File" ? Number(info.size) : undefined)),
-              Effect.orElseSucceed(() => undefined),
-            ),
+          fileSystem.stat(path.join(absoluteDirectory, filesToEmit[fileIndex]!.name)).pipe(
+            Effect.map((info) => (info.type === "File" ? Number(info.size) : undefined)),
+            Effect.orElseSucceed(() => undefined),
+          ),
         { concurrency: 16 },
       );
       for (let i = 0; i < missingSizeIndices.length; i += 1) {
@@ -2340,6 +2342,7 @@ interface GuardedWorkspaceInvocation {
   readonly runState: WorkspaceRunStateShape;
   readonly caller: WorkspaceCallerIdentity;
   readonly isInspector: boolean;
+  readonly recordInspectorUsage: InspectorReadUsageRecorder;
 }
 
 const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function* (
@@ -2358,7 +2361,7 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
     readonly context_lines?: number | undefined;
     readonly contextLines?: number | undefined;
   },
-  { runState, caller, isInspector }: GuardedWorkspaceInvocation,
+  { isInspector, recordInspectorUsage }: GuardedWorkspaceInvocation,
 ) {
   const query = input.query ?? input.pattern;
   if (query === undefined) {
@@ -2395,11 +2398,8 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
   const finalizeSearchOutput = (searchInput: FormatSearchInput): string => {
     const formatted = formatCappedSearchResult(searchInput, searchCapBytes);
     if (!isInspector) return formatted;
-    const usage = runState.recordInspectorReadUsage(
-      caller.runKey,
-      countSearchResultLines(formatted),
-    );
-    return usage.softWarning === undefined ? formatted : `${formatted}${usage.softWarning}`;
+    const usage = recordInspectorUsage(countSearchResultLines(formatted), { duplicate: false });
+    return usage?.softWarning === undefined ? formatted : `${formatted}${usage.softWarning}`;
   };
 
   if (scopeInfo.type === "File") {
@@ -3428,23 +3428,29 @@ const guardInspectorReadOrSearch = Effect.fn("WorkspaceHandlers.guardInspectorRe
     const runState = yield* resolveWorkspaceRunState();
     const caller = yield* resolveWorkspaceCallerIdentity(runState);
     const isInspector = caller.delegatedRole === "inspector" && caller.runKey !== undefined;
-    if (isInspector) {
-      const budgetCheck = runState.checkInspectorReadBudget(caller.runKey);
-      if (!budgetCheck.allowed) {
-        return yield* new OrchestratorMcpFailure({
-          code: "capability_denied",
-          message: budgetCheck.message,
-        });
-      }
+    if (!isInspector) {
+      return yield* run({
+        runState,
+        caller,
+        isInspector: false,
+        recordInspectorUsage: () => undefined,
+      });
     }
-    return yield* run({ runState, caller, isInspector }).pipe(
-      Effect.tapError(() =>
-        Effect.sync(() => {
-          if (isInspector) {
-            runState.recordInspectorReadUsage(caller.runKey, 0);
-          }
+    return yield* withInspectorReadBudget(
+      runState,
+      caller.runKey,
+      (message) =>
+        new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message,
         }),
-      ),
+      (recordInspectorUsage) =>
+        run({
+          runState,
+          caller,
+          isInspector: true,
+          recordInspectorUsage,
+        }),
     );
   },
 );
@@ -3928,7 +3934,7 @@ const handlers = {
   ),
   ec_ws_read: McpToolAccess.readsAsCaller(
     (input: Tool.Parameters<typeof WorkspaceToolkit.tools.ec_ws_read>) =>
-      guardInspectorReadOrSearch(({ runState, caller, isInspector }) =>
+      guardInspectorReadOrSearch(({ runState, caller, isInspector, recordInspectorUsage }) =>
         Effect.gen(function* () {
           const fileSystem = yield* FileSystem.FileSystem;
           const rootsContext = yield* resolveWorkspaceRootsContext();
@@ -4021,6 +4027,7 @@ const handlers = {
             formatted: string,
             isBatch: boolean,
             pendingRecords: ReadonlyArray<PendingReadRecord>,
+            duplicate: boolean,
           ): string => {
             const renderedBlocks = isBatch ? formatted.split("\n\n") : [formatted];
             for (const record of pendingRecords) {
@@ -4046,11 +4053,10 @@ const handlers = {
               });
             }
             if (!isInspector) return formatted;
-            const usage = runState.recordInspectorReadUsage(
-              caller.runKey,
-              countReadBlockContentLines(formatted),
-            );
-            const warned = `${formatted}${usage.softWarning ?? ""}`;
+            const usage = recordInspectorUsage(countReadBlockContentLines(formatted), {
+              duplicate,
+            });
+            const warned = `${formatted}${usage?.softWarning ?? ""}`;
             return serializedStringBytes(warned) <= capBytes ? warned : formatted;
           };
 
@@ -4156,7 +4162,7 @@ const handlers = {
                     },
                   ]
                 : [];
-            return finalizeReadOutput(formatted, false, pendingRecords);
+            return finalizeReadOutput(formatted, false, pendingRecords, dedup.deduplicated);
           }
 
           const slices = input.reads;
@@ -4485,7 +4491,9 @@ const handlers = {
             }
           }
 
-          return finalizeReadOutput(finalFormatted, true, pendingRecords);
+          const whollyDeduplicated =
+            prepared.length > 0 && prepared.every((entry) => entry.runDedupStub !== undefined);
+          return finalizeReadOutput(finalFormatted, true, pendingRecords, whollyDeduplicated);
         }),
       ),
   ),

@@ -67,95 +67,49 @@ describe("isAntigravitySpillOutputRelativePath", () => {
 });
 
 describe("LeafInspectorGuardrails", () => {
-  it("enforces 1..17 normal, 18..25 warning, and 26+ block on search/read while allowing scratchpad/checklist", () => {
+  it("counts every Inspector tool call for telemetry without appending budget warnings or blocking", () => {
     const guardrails = new LeafInspectorGuardrails();
     const runKey = buildInspectorRunKey("thread-1", "run-1");
+    const tools = ["ec_ws_map", "ec_scratchpad", "ec_checklist", "ec_ws_search"] as const;
 
-    for (let call = 1; call <= 17; call += 1) {
+    // The search/read budget lives in WorkspaceRunState; orientation and repeated calls past the
+    // old 25-call mark must neither warn nor block here.
+    for (let call = 1; call <= 40; call += 1) {
+      const toolName = tools[call % tools.length]!;
       const decision = guardrails.beforeCall({
         runKey,
-        toolName: "ec_ws_search",
-        args: { query: `q${call}` },
+        toolName,
+        args: toolName === "ec_ws_search" ? { query: `q${call}` } : { action: "read" },
       });
       assert.equal(decision.action, "proceed");
       if (decision.action !== "proceed") continue;
-      assert.deepEqual(decision.telemetry, {
-        callCount: call,
-        budgetWarningAppended: false,
-        budgetBlocked: false,
-        dedupedSliceCount: 0,
-      });
-      const after = guardrails.afterCall(decision.plan, `hit ${call}`);
-      assert.equal(after.output, `hit ${call}`);
-      assert.isFalse(after.telemetry.budgetWarningAppended);
+      assert.deepEqual(decision.telemetry, { callCount: call, dedupedSliceCount: 0 });
+      const after = guardrails.afterCall(decision.plan, `out ${call}`);
+      assert.equal(after.output, `out ${call}`);
+      assert.deepEqual(after.telemetry, { callCount: call, dedupedSliceCount: 0 });
     }
 
-    for (let call = 18; call <= 25; call += 1) {
-      const decision = guardrails.beforeCall({
-        runKey,
-        toolName: "ec_ws_search",
-        args: { query: `q${call}` },
-      });
-      assert.equal(decision.action, "proceed");
-      if (decision.action !== "proceed") continue;
-      assert.deepEqual(decision.telemetry, {
-        callCount: call,
-        budgetWarningAppended: true,
-        budgetBlocked: false,
-        dedupedSliceCount: 0,
-      });
-      const after = guardrails.afterCall(decision.plan, `hit ${call}`);
-      assert.include(after.output, `Inspector budget warning: call ${call}/25`);
-      assert.notInclude(after.output, "\u2014");
-      assert.isTrue(after.telemetry.budgetWarningAppended);
-    }
-
-    const blockedSearch = guardrails.beforeCall({
-      runKey,
-      toolName: "ec_ws_search",
-      args: { query: "too-late" },
-    });
-    assert.equal(blockedSearch.action, "block");
-    if (blockedSearch.action === "block") {
-      assert.include(blockedSearch.message, "26/25");
-      assert.include(blockedSearch.message, "synthesize");
-      assert.deepEqual(blockedSearch.telemetry, {
-        callCount: 26,
-        budgetWarningAppended: false,
-        budgetBlocked: true,
-        dedupedSliceCount: 0,
-      });
-    }
-
-    const blockedRead = guardrails.beforeCall({
+    const lateRead = guardrails.beforeCall({
       runKey,
       toolName: "ec_ws_read",
       args: { path: "src/app.ts" },
+      canonicalRoot: "/repo",
     });
-    assert.equal(blockedRead.action, "block");
-    if (blockedRead.action === "block") {
-      assert.equal(blockedRead.telemetry.callCount, 27);
-      assert.isTrue(blockedRead.telemetry.budgetBlocked);
+    assert.equal(lateRead.action, "proceed");
+    if (lateRead.action === "proceed") {
+      const after = guardrails.afterCall(lateRead.plan, makeReadBlock("src/app.ts", 1, 5, 5));
+      assert.notInclude(after.output, "budget");
     }
-
-    const scratchpadAllowed = guardrails.beforeCall({
+    const lateDuplicate = guardrails.beforeCall({
       runKey,
-      toolName: "ec_scratchpad",
-      args: { action: "read" },
+      toolName: "ec_ws_read",
+      args: { path: "src/app.ts" },
+      canonicalRoot: "/repo",
     });
-    assert.equal(scratchpadAllowed.action, "proceed");
-    if (scratchpadAllowed.action === "proceed") {
-      assert.isFalse(scratchpadAllowed.telemetry.budgetBlocked);
-    }
-
-    const checklistAllowed = guardrails.beforeCall({
-      runKey,
-      toolName: "ec_checklist",
-      args: { action: "list" },
-    });
-    assert.equal(checklistAllowed.action, "proceed");
-    if (checklistAllowed.action === "proceed") {
-      assert.isFalse(checklistAllowed.telemetry.budgetBlocked);
+    assert.equal(lateDuplicate.action, "short_circuit");
+    if (lateDuplicate.action === "short_circuit") {
+      assert.notInclude(lateDuplicate.output, "budget");
+      assert.deepEqual(lateDuplicate.telemetry, { callCount: 42, dedupedSliceCount: 1 });
     }
   });
 
@@ -1012,7 +966,7 @@ describe("LeafInspectorGuardrails", () => {
   });
 
   it("leaves invalid read aliases, mixed batch args, and invalid top-level/slice fields untouched even when cached", () => {
-    const guardrails = new LeafInspectorGuardrails({ warnAtCall: 50, maxCalls: 60 });
+    const guardrails = new LeafInspectorGuardrails();
     const runKey = buildInspectorRunKey("t-invalid-read-passthrough", "r1");
 
     const initial = guardrails.beforeCall({
@@ -1119,7 +1073,7 @@ describe("LeafInspectorGuardrails", () => {
   });
 
   it("preserves guardrail passthrough and cache short-circuit after sanitizeToolArguments in HTTP pipeline order", () => {
-    const guardrails = new LeafInspectorGuardrails({ warnAtCall: 50, maxCalls: 60 });
+    const guardrails = new LeafInspectorGuardrails();
     const runKey = buildInspectorRunKey("t-http-pipeline", "r1");
 
     const initial = guardrails.beforeCall({
@@ -1229,8 +1183,8 @@ describe("LeafInspectorGuardrails", () => {
     }
   });
 
-  it("bypasses read deduplication and trimming when force is true while enforcing call budget", () => {
-    const guardrails = new LeafInspectorGuardrails({ warnAtCall: 50, maxCalls: 60 });
+  it("bypasses read deduplication and trimming when force is true", () => {
+    const guardrails = new LeafInspectorGuardrails();
     const runKey = buildInspectorRunKey("t-force-reread", "r1");
 
     const seedRange = guardrails.beforeCall({
@@ -1420,39 +1374,10 @@ describe("LeafInspectorGuardrails", () => {
         max_lines: 10,
       });
     }
-
-    // 7. Call-count budget cap still blocks when force: true.
-    const budgetedGuardrails = new LeafInspectorGuardrails({ warnAtCall: 1, maxCalls: 2 });
-    const budgetRunKey = buildInspectorRunKey("t-force-budget", "r1");
-    assert.equal(
-      budgetedGuardrails.beforeCall({
-        runKey: budgetRunKey,
-        toolName: "ec_ws_read",
-        args: { path: "a.ts", force: true },
-        canonicalRoot: "/repo",
-      }).action,
-      "proceed",
-    );
-    assert.equal(
-      budgetedGuardrails.beforeCall({
-        runKey: budgetRunKey,
-        toolName: "ec_ws_read",
-        args: { path: "a.ts", force: true },
-        canonicalRoot: "/repo",
-      }).action,
-      "proceed",
-    );
-    const overBudgetForce = budgetedGuardrails.beforeCall({
-      runKey: budgetRunKey,
-      toolName: "ec_ws_read",
-      args: { path: "a.ts", force: true },
-      canonicalRoot: "/repo",
-    });
-    assert.equal(overBudgetForce.action, "block");
   });
 
   it("clears empty-file cache when a forced read returns line_truncated in aligned or partial-batch responses", () => {
-    const guardrails = new LeafInspectorGuardrails({ warnAtCall: 50, maxCalls: 60 });
+    const guardrails = new LeafInspectorGuardrails();
     const runKey = buildInspectorRunKey("t-empty-line-truncated", "r1");
 
     // Aligned single-read path: empty file grows to one long line that returns line_truncated.
@@ -1544,7 +1469,7 @@ describe("LeafInspectorGuardrails", () => {
   });
 
   it("invalidates stale seenSymbols when a forced symbol refresh is truncated or partial-batch", () => {
-    const guardrails = new LeafInspectorGuardrails({ warnAtCall: 50, maxCalls: 60 });
+    const guardrails = new LeafInspectorGuardrails();
     const runKey = buildInspectorRunKey("t-symbol-truncated-refresh", "r1");
 
     // Aligned forced symbol refresh returning symbol_truncated.
@@ -1642,7 +1567,7 @@ describe("LeafInspectorGuardrails", () => {
   });
 
   it("clips or clears cached intervals and out-of-bounds symbols when a file empties or shrinks", () => {
-    const guardrails = new LeafInspectorGuardrails({ warnAtCall: 50, maxCalls: 60 });
+    const guardrails = new LeafInspectorGuardrails();
     const runKey = buildInspectorRunKey("t-shrink-eof-clip", "r1");
 
     const seed = guardrails.beforeCall({
@@ -1757,7 +1682,7 @@ describe("LeafInspectorGuardrails", () => {
   });
 
   it("evicts stale seenSymbols on forced symbol reads with context_lines or max_lines", () => {
-    const guardrails = new LeafInspectorGuardrails({ warnAtCall: 50, maxCalls: 60 });
+    const guardrails = new LeafInspectorGuardrails();
     const runKey = buildInspectorRunKey("t-forced-symbol-context-max", "r1");
 
     const seedA = guardrails.beforeCall({
@@ -1854,7 +1779,7 @@ describe("LeafInspectorGuardrails", () => {
   });
 
   it("subtracts ambiguous line_truncated blocks across plausible candidates without recording positive coverage", () => {
-    const guardrails = new LeafInspectorGuardrails({ warnAtCall: 50, maxCalls: 60 });
+    const guardrails = new LeafInspectorGuardrails();
 
     const forcedRun = buildInspectorRunKey("t-ambiguous-truncated-forced", "r1");
     const seedLiteralForced = guardrails.beforeCall({
@@ -2042,7 +1967,7 @@ describe("LeafInspectorGuardrails", () => {
   });
 
   it("clears stale empty-file cache when an ambiguous partial batch reports non-empty totalLines", () => {
-    const guardrails = new LeafInspectorGuardrails({ warnAtCall: 50, maxCalls: 60 });
+    const guardrails = new LeafInspectorGuardrails();
 
     const truncatedRun = buildInspectorRunKey("t-ambiguous-eof-truncated", "r1");
     const seedEmptyTruncated = guardrails.beforeCall({
@@ -2126,7 +2051,7 @@ describe("LeafInspectorGuardrails", () => {
   });
 
   it("clips cached intervals and out-of-bounds symbols on a second ambiguous EOF after knownTotalLines was cleared", () => {
-    const guardrails = new LeafInspectorGuardrails({ warnAtCall: 50, maxCalls: 60 });
+    const guardrails = new LeafInspectorGuardrails();
     const runKey = buildInspectorRunKey("t-second-ambiguous-eof", "r1");
 
     const seed = guardrails.beforeCall({
@@ -2188,7 +2113,7 @@ describe("LeafInspectorGuardrails", () => {
   });
 
   it("evicts stale cached symbol locations on truncated or moved symbol refreshes", () => {
-    const guardrails = new LeafInspectorGuardrails({ warnAtCall: 50, maxCalls: 60 });
+    const guardrails = new LeafInspectorGuardrails();
 
     const partialTruncatedRun = buildInspectorRunKey("t-moved-symbol-partial-truncated", "r1");
     const seedPartialTruncated = guardrails.beforeCall({
@@ -4374,5 +4299,49 @@ describe("LeafInspectorGuardrails", () => {
       }).action,
       "short_circuit",
     );
+  });
+
+  it("keeps a trailing inspector_budget warning at the end when rebuilding a batch with a trailing stub", () => {
+    const guardrails = new LeafInspectorGuardrails();
+    const runKey = buildInspectorRunKey("t-trailing-budget-warning", "r1");
+
+    const seed = guardrails.beforeCall({
+      runKey,
+      toolName: "ec_ws_read",
+      args: { path: "cached.ts", start_line: 1, end_line: 5 },
+      canonicalRoot: "/repo",
+    });
+    assert.equal(seed.action, "proceed");
+    if (seed.action === "proceed") {
+      guardrails.afterCall(seed.plan, makeReadBlock("cached.ts", 1, 5, 10));
+    }
+
+    const mixedBatch = guardrails.beforeCall({
+      runKey,
+      toolName: "ec_ws_read",
+      args: {
+        reads: [
+          { path: "fresh.ts", start_line: 1, end_line: 3 },
+          { path: "cached.ts", start_line: 1, end_line: 5 },
+        ],
+      },
+      canonicalRoot: "/repo",
+    });
+    assert.equal(mixedBatch.action, "proceed");
+    if (mixedBatch.action === "proceed") {
+      const warning =
+        "[inspector_budget: 18/25 calls, 120/3000 lines - wrap up exploration and synthesize your evidence brief soon]";
+      const after = guardrails.afterCall(
+        mixedBatch.plan,
+        `${makeReadBlock("fresh.ts", 1, 3, 10)}\n\n${warning}`,
+      );
+      assert.isTrue(after.output.endsWith(`\n\n${warning}`));
+      assert.equal(after.output.indexOf(warning), after.output.lastIndexOf(warning));
+      assert.include(after.output, "cached.ts L1-5 [already read earlier in this run");
+      assert.isBelow(
+        after.output.indexOf("cached.ts L1-5 [already read earlier in this run"),
+        after.output.indexOf(warning),
+      );
+    }
   });
 });
