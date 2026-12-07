@@ -11164,10 +11164,13 @@ describe("OrchestratorMcpService thread stop", () => {
           task: parentTasks.find((task) => task.id === three.taskId)!,
         };
       }).pipe(
-        Effect.provide(dependencies),
-        Effect.provide(config),
-        Effect.provide(sinkLayer),
-        Effect.provide(NodeServices.layer),
+        Effect.provide(
+          Layer.mergeAll(
+            dependencies,
+            sinkLayer,
+            config.pipe(Layer.provideMerge(NodeServices.layer)),
+          ),
+        ),
       );
       const run = limited.run;
       const now = yield* DateTime.now;

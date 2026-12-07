@@ -4857,7 +4857,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         WHERE thread_id = ${threadId} AND ordinal IN (500, 580)
       `;
 
-      // A settled subagent of an old run is outside the window; its page carries its record.
+      // A settled subagent of an old run is outside the window; its page carries its turn item
+      // and its subagent record remains readable by ID.
       const subagentId = NodeId.make("node:bounded-sql-history:subagent");
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
@@ -4911,8 +4912,28 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           position: 589,
         }),
       );
+      const subagentPageItem = subagentPage.items.find(
+        (row) => row.sourceItemId === TurnItemId.make("turn-item:bounded-sql-history:580"),
+      )?.item;
+      assert.strictEqual(subagentPageItem?.type, "subagent");
       assert.deepEqual(
-        subagentPage.subagents?.map((agent) => [agent.id, agent.model]),
+        subagentPageItem?.type === "subagent"
+          ? [
+              subagentPageItem.subagentId,
+              subagentPageItem.origin,
+              subagentPageItem.driver,
+              subagentPageItem.providerInstanceId,
+              subagentPageItem.childThreadId,
+              subagentPageItem.prompt,
+              subagentPageItem.result,
+            ]
+          : null,
+        [subagentId, "provider_native", driver, providerInstanceId, null, "Look", "Done"],
+      );
+      assert.deepEqual(
+        (yield* projectionStore.getThreadRecords(threadId, ["subagents"], {
+          subagentIds: [subagentId],
+        })).subagents.map((agent) => [agent.id, agent.model]),
         [[subagentId, "claude-haiku-4-5-20251001"]],
       );
       yield* sql`DELETE FROM orchestration_v2_projection_subagents WHERE subagent_id = ${subagentId}`;
@@ -9226,6 +9247,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             delegatedTaskId: undefined,
             agentRoles: null,
             agentRoleAssignments: null,
+            agentTeams: null,
             parentThreadId: null,
             title: sqlShell.title,
             status: sqlShell.status,
@@ -12296,7 +12318,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       ]);
       assert.deepEqual((yield* store.getThreadShell(threadId))?.pendingBackgroundTasks, [
         {
-          taskId: "pull-request-watch:github.com/ElGodMES/EgressCode#7",
+          taskId: "pull-request-watch:github.com/elgodmes/egresscode#7",
           description: "Watching pull request #7",
           kind: "monitor",
           awaited: true,

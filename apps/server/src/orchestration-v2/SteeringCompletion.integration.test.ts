@@ -111,7 +111,7 @@ it.effect.each(
           cwd: repository,
           args,
         }),
-      ).pipe(Effect.provide(VcsProcess.layer), Effect.provide(NodeServices.layer));
+      ).pipe(Effect.provide(VcsProcess.layer.pipe(Layer.provide(NodeServices.layer))));
     if (boundCheckout) yield* git(["worktree", "add", "-b", "prepared", checkout]);
     const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
     const prepared =
@@ -527,11 +527,23 @@ it.effect.each(
               })),
             );
           }).pipe(
-            Effect.provide(Layer.mock(GitManager.GitManager)({})),
-            Effect.provide(Layer.merge(GitVcsDriver.layer, VcsDriverRegistry.layer)),
-            Effect.provide(VcsProcess.layer),
-            Effect.provide(ServerConfig.layerTest(repository, { prefix: "ec-switch-lease-" })),
-            Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+            Effect.provide(
+              Layer.mergeAll(
+                Layer.mock(GitManager.GitManager)({}),
+                GitVcsDriver.layer,
+                VcsDriverRegistry.layer,
+              ).pipe(
+                Layer.provideMerge(
+                  VcsProcess.layer.pipe(
+                    Layer.provideMerge(
+                      ServerConfig.layerTest(repository, { prefix: "ec-switch-lease-" }).pipe(
+                        Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
           );
           const branchSwitch = yield* workflow
             .switchRef({ cwd: checkout, refName: "moved-on-disk" })

@@ -146,7 +146,7 @@ export const ScratchpadToolkit = Toolkit.make(
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("ec_checklist", {
     description:
-      "Add: text or items[].text. Lead extend_cap: item, reason, rounds (default 12 reviews/8 fixes); 1st restricted: exhaustion/progress; awaiting_user: wait.",
+      "Add: text/items[].text. Lead extend_cap: item, reason, rounds (default 12 reviews/8 fixes); 1st restricted: exhaustion/progress; awaiting_user: wait.",
     parameters: Schema.Struct({
       ...ChecklistMetadataParams,
       action: Schema.Literals([

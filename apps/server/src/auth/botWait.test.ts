@@ -33,7 +33,7 @@ const mockRequestLayer = Layer.succeed(HttpServerRequest.HttpServerRequest, make
 const provideWait = <A, E, R>(
   effect: Effect.Effect<A, E, R>,
   layer: Layer.Layer<ThreadManagementService.ThreadManagementService>,
-) => effect.pipe(Effect.provide(layer), Effect.provide(mockRequestLayer));
+) => effect.pipe(Effect.provide(Layer.merge(layer, mockRequestLayer)));
 
 it.effect("returns a reply that commits during listener registration", () =>
   Effect.gen(function* () {

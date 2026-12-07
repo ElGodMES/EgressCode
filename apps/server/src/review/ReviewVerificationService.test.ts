@@ -1055,9 +1055,8 @@ describe("ReviewVerificationService", () => {
       const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-no-tests-" });
       const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-no-tests-base-" });
       const coderThreadId = ThreadId.make("thread:coder-no-tests");
-      const configLayer = Layer.mergeAll(
-        ServerConfig.layerTest(workspaceRoot, baseDir),
-        NodeServices.layer,
+      const configLayer = ServerConfig.layerTest(workspaceRoot, baseDir).pipe(
+        Layer.provideMerge(NodeServices.layer),
       );
       const scope = yield* Effect.gen(function* () {
         const teamScope = yield* teamScratchpadScope(ThreadId.make("thread:team-no-tests"));
@@ -1147,9 +1146,8 @@ describe("ReviewVerificationService", () => {
 
   const setupTargetTestChecklist = (workspaceRoot: string, baseDir: string, suffix: string) => {
     const coderThreadId = ThreadId.make(`thread:coder-${suffix}`);
-    const configLayer = Layer.mergeAll(
-      ServerConfig.layerTest(workspaceRoot, baseDir),
-      NodeServices.layer,
+    const configLayer = ServerConfig.layerTest(workspaceRoot, baseDir).pipe(
+      Layer.provideMerge(NodeServices.layer),
     );
     return Effect.gen(function* () {
       const teamScope = yield* teamScratchpadScope(ThreadId.make(`thread:team-${suffix}`));
@@ -1603,7 +1601,9 @@ describe("ReviewVerificationService", () => {
         return teamScope;
       }).pipe(
         Effect.provide(
-          Layer.mergeAll(ServerConfig.layerTest(workspaceRoot, baseDir), NodeServices.layer),
+          ServerConfig.layerTest(workspaceRoot, baseDir).pipe(
+            Layer.provideMerge(NodeServices.layer),
+          ),
         ),
       );
 
@@ -1647,9 +1647,8 @@ describe("ReviewVerificationService", () => {
             };
           }),
       });
-      const configLayer = Layer.mergeAll(
-        ServerConfig.layerTest(workspaceRoot, baseDir),
-        NodeServices.layer,
+      const configLayer = ServerConfig.layerTest(workspaceRoot, baseDir).pipe(
+        Layer.provideMerge(NodeServices.layer),
       );
       const verifyInput = (cursor: string | undefined) => ({
         mode: ScopedVerifyMode.make("test"),
@@ -1742,9 +1741,8 @@ describe("ReviewVerificationService", () => {
       const teamThreadId = ThreadId.make("thread:team-glob");
       const coderThreadId = ThreadId.make("thread:coder-glob");
       const baseSha = "c1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
-      const configLayer = Layer.mergeAll(
-        ServerConfig.layerTest(workspaceRoot, baseDir),
-        NodeServices.layer,
+      const configLayer = ServerConfig.layerTest(workspaceRoot, baseDir).pipe(
+        Layer.provideMerge(NodeServices.layer),
       );
       const scope = yield* Effect.gen(function* () {
         const teamScope = yield* teamScratchpadScope(teamThreadId);
@@ -1854,9 +1852,8 @@ describe("ReviewVerificationService", () => {
       const teamThreadId = ThreadId.make("thread:team-tc-trunc");
       const coderThreadId = ThreadId.make("thread:coder-tc-trunc");
       const baseSha = "d1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
-      const configLayer = Layer.mergeAll(
-        ServerConfig.layerTest(workspaceRoot, baseDir),
-        NodeServices.layer,
+      const configLayer = ServerConfig.layerTest(workspaceRoot, baseDir).pipe(
+        Layer.provideMerge(NodeServices.layer),
       );
       const scope = yield* Effect.gen(function* () {
         const teamScope = yield* teamScratchpadScope(teamThreadId);
@@ -3992,7 +3989,7 @@ describe("ReviewVerificationService", () => {
             baseSha,
           });
           return teamScope;
-        }).pipe(Effect.provide(Layer.mergeAll(configLayer, NodeServices.layer)));
+        }).pipe(Effect.provide(configLayer.pipe(Layer.provideMerge(NodeServices.layer))));
 
         const gitCalls: Array<ReadonlyArray<string>> = [];
         const spawner = ChildProcessSpawner.make(() =>
@@ -4198,7 +4195,7 @@ describe("ReviewVerificationService", () => {
             ],
           });
           return teamScope;
-        }).pipe(Effect.provide(Layer.mergeAll(configLayer, NodeServices.layer)));
+        }).pipe(Effect.provide(configLayer.pipe(Layer.provideMerge(NodeServices.layer))));
 
         const mockStepSpawner = ChildProcessSpawner.make(() =>
           Effect.succeed(
@@ -4369,7 +4366,7 @@ describe("ReviewVerificationService", () => {
             ],
           });
           return teamScope;
-        }).pipe(Effect.provide(Layer.mergeAll(configLayer, NodeServices.layer)));
+        }).pipe(Effect.provide(configLayer.pipe(Layer.provideMerge(NodeServices.layer))));
 
         const mockStepSpawner = ChildProcessSpawner.make(() =>
           Effect.succeed(
@@ -4569,7 +4566,7 @@ describe("ReviewVerificationService", () => {
             baseSha,
           });
           return teamScope;
-        }).pipe(Effect.provide(Layer.mergeAll(configLayer, NodeServices.layer)));
+        }).pipe(Effect.provide(configLayer.pipe(Layer.provideMerge(NodeServices.layer))));
 
         const gitCalls: Array<ReadonlyArray<string>> = [];
         const spawner = ChildProcessSpawner.make(() =>
@@ -5760,7 +5757,7 @@ describe("ReviewVerificationService", () => {
             ],
           });
           return teamScope;
-        }).pipe(Effect.provide(Layer.mergeAll(configLayer, NodeServices.layer)));
+        }).pipe(Effect.provide(configLayer.pipe(Layer.provideMerge(NodeServices.layer))));
 
         const spawner = ChildProcessSpawner.make(() =>
           Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: "[]" })),
