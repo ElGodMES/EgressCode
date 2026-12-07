@@ -25,6 +25,10 @@ import {
   type ParsedToolDiff,
 } from "@egresscode/client-runtime/work-log/tool-diff";
 import {
+  parseToolVerifyDiffResult,
+  type ParsedToolVerifyDiff,
+} from "@egresscode/client-runtime/work-log/tool-verify-diff";
+import {
   fileSearchWorkspaceCard,
   parseToolWorkspaceResult,
   webSearchWorkspaceCard,
@@ -47,6 +51,7 @@ import { EcWsReadOutput } from "./EcWsReadOutput";
 import type { ExpandedImagePreview } from "./ExpandedImagePreview";
 import { ShellCommandBlock } from "./ShellCommandBlock";
 import { ToolCallArgs, ToolDiffOutput } from "./ToolDiffOutput";
+import { ToolVerifyDiffOutput } from "./ToolVerifyDiffOutput";
 import { ToolWorkspaceOutput } from "./ToolWorkspaceOutput";
 import { useInitialOutputReady, type TurnItemSource } from "./timelineRowContext";
 
@@ -166,6 +171,7 @@ interface ToolOutputState {
   readonly failed?: boolean | undefined;
   readonly parsedDiff?: ParsedToolDiff | null | undefined;
   readonly parsedWorkspace?: ParsedToolWorkspace | null | undefined;
+  readonly parsedVerifyDiff?: ParsedToolVerifyDiff | null | undefined;
   readonly images: ReturnType<typeof turnItemOutputImages>;
   readonly environmentId: EnvironmentId;
   readonly pending: boolean;
@@ -194,6 +200,13 @@ function ToolOutput(props: ToolOutputState) {
     const diff =
       props.parsedDiff !== undefined ? props.parsedDiff : parseToolDiffOutput(props.output, props);
     if (diff) return <ToolDiffOutput diff={diff} />;
+    const verifyDiff =
+      props.parsedVerifyDiff !== undefined
+        ? props.parsedVerifyDiff
+        : parseToolVerifyDiffResult(props);
+    if (verifyDiff) {
+      return <ToolVerifyDiffOutput result={verifyDiff} workspaceRoot={props.workspaceRoot} />;
+    }
     const workspace =
       props.parsedWorkspace !== undefined ? props.parsedWorkspace : parseToolWorkspaceResult(props);
     return workspace ? (
@@ -265,11 +278,15 @@ function ToolCallBody(
     props.outputSlot === undefined && props.output
       ? parseToolDiffOutput(props.output, props)
       : null;
-  const parsedWorkspace =
+  const parsedVerifyDiff =
     props.outputSlot === undefined && props.output && parsedDiff === null
+      ? parseToolVerifyDiffResult(props)
+      : null;
+  const parsedWorkspace =
+    props.outputSlot === undefined && props.output && parsedDiff === null && !parsedVerifyDiff
       ? parseToolWorkspaceResult(props)
       : null;
-  const call = toolCallLines({ ...props, parsedDiff, parsedWorkspace });
+  const call = toolCallLines({ ...props, parsedDiff, parsedWorkspace, parsedVerifyDiff });
   const args = call.args?.filter(([key, value]) => {
     if (key === "root" && props.hideReadRoot) return false;
     return key !== "path" || value !== props.representedReadPath;
@@ -289,7 +306,12 @@ function ToolCallBody(
       ) : null}
       {call.argsText ? <StructuredValue value={call.argsText} highlightJson /> : null}
       {props.outputSlot ?? (
-        <ToolOutput {...props} parsedDiff={parsedDiff} parsedWorkspace={parsedWorkspace} />
+        <ToolOutput
+          {...props}
+          parsedDiff={parsedDiff}
+          parsedWorkspace={parsedWorkspace}
+          parsedVerifyDiff={parsedVerifyDiff}
+        />
       )}
       {props.exitCode !== undefined && props.exitCode !== 0 ? (
         <div className="text-destructive">

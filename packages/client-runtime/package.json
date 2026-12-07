@@ -503,6 +503,10 @@
       "types": "./src/work-log/toolWorkspace.ts",
       "default": "./src/work-log/toolWorkspace.ts"
     },
+    "./work-log/tool-verify-diff": {
+      "types": "./src/work-log/toolVerifyDiff.ts",
+      "default": "./src/work-log/toolVerifyDiff.ts"
+    },
     "./pull-request-link-input": {
       "types": "./src/pullRequestLinkInput.ts",
       "default": "./src/pullRequestLinkInput.ts"

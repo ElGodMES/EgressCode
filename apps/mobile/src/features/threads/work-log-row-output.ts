@@ -2,6 +2,7 @@ import type { OrchestrationV2TurnItem } from "@egresscode/contracts";
 import { ecToolResultIndicatesFailure } from "@egresscode/client-runtime/ecToolSummary";
 import { toolCallLines, turnItemOutputText } from "@egresscode/client-runtime/work-log/item-detail";
 import { parseToolDiffOutput } from "@egresscode/client-runtime/work-log/tool-diff";
+import { parseToolVerifyDiffResult } from "@egresscode/client-runtime/work-log/tool-verify-diff";
 import {
   fileSearchWorkspaceCard,
   parseToolWorkspaceResult,
@@ -69,13 +70,24 @@ export function selectWorkLogRowOutput(input: WorkLogRowOutputInput) {
   const toolFailed =
     shownItem.type === "dynamic_tool" &&
     (input.rowFailed || ecToolResultIndicatesFailure(shownItem.output));
+  const parsedVerifyDiff =
+    shownItem.type === "dynamic_tool" && !parsedDiff
+      ? parseToolVerifyDiffResult({
+          toolName: shownItem.toolName,
+          title: shownItem.title,
+          args: shownItem.input,
+          output: toolOutput,
+          status: shownItem.status,
+          failed: toolFailed,
+        })
+      : null;
   const parsedWorkspace = !input.expanded
     ? null
     : shownItem.type === "file_search"
       ? fileSearchWorkspaceCard(shownItem)
       : shownItem.type === "web_search"
         ? webSearchWorkspaceCard(shownItem)
-        : shownItem.type === "dynamic_tool" && !parsedDiff
+        : shownItem.type === "dynamic_tool" && !parsedDiff && !parsedVerifyDiff
           ? parseToolWorkspaceResult({
               toolName: shownItem.toolName,
               title: shownItem.title,
@@ -97,6 +109,7 @@ export function selectWorkLogRowOutput(input: WorkLogRowOutputInput) {
             output: toolOutput,
             parsedDiff,
             parsedWorkspace,
+            parsedVerifyDiff,
             status: shownItem.status,
             failed: toolFailed,
           })
@@ -105,5 +118,15 @@ export function selectWorkLogRowOutput(input: WorkLogRowOutputInput) {
           : shownItem.type === "web_search" && !parsedWorkspace
             ? toolCallLines({ args: { query: shownItem.patterns?.join(", ") } })
             : null;
-  return { shownItem, fetchedOutput, toolOutput, parsedDiff, parsedWorkspace, call };
+  return {
+    shownItem,
+    fetchedOutput,
+    toolOutput,
+    parsedDiff,
+    parsedWorkspace,
+    parsedVerifyDiff,
+    /** A card replaces the output, so the row opens even with no arguments or output text. */
+    hasCard: Boolean(parsedDiff || parsedWorkspace || parsedVerifyDiff),
+    call,
+  };
 }

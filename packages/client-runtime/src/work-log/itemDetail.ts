@@ -16,7 +16,17 @@ import * as DateTime from "effect/DateTime";
 
 import { matchesEcWsReplaceRoot } from "./ecWsReplacePath.ts";
 import { isJsonToolText, parseJson } from "./jsonText.ts";
-import { isEcWsReplaceToolCall, parseToolDiffOutput, type ParsedToolDiff } from "./toolDiff.ts";
+import {
+  isEcVerifyDiffToolCall,
+  isEcWsReplaceToolCall,
+  parseToolDiffOutput,
+  type ParsedToolDiff,
+} from "./toolDiff.ts";
+import {
+  parseToolVerifyDiffOutput,
+  verifyDiffCardArgKeys,
+  type ParsedToolVerifyDiff,
+} from "./toolVerifyDiff.ts";
 import {
   fileSearchWorkspaceCard,
   parseToolWorkspaceOutput,
@@ -155,6 +165,7 @@ interface ToolCallLinesInput {
   readonly output?: string | null | undefined;
   readonly parsedDiff?: ParsedToolDiff | null | undefined;
   readonly parsedWorkspace?: ParsedToolWorkspace | null | undefined;
+  readonly parsedVerifyDiff?: ParsedToolVerifyDiff | null | undefined;
   readonly sharedEditRoot?: string | null | undefined;
   readonly status?: OrchestrationV2TurnItem["status"] | undefined;
   readonly failed?: boolean | undefined;
@@ -196,6 +207,15 @@ function suppressedToolArgKeys(
   args: Record<string, unknown>,
 ): ReadonlySet<string> | null {
   if (!toolWorkspaceResultSettled(input)) return null;
+  if (isEcVerifyDiffToolCall(input)) {
+    const verify =
+      input.parsedVerifyDiff !== undefined
+        ? input.parsedVerifyDiff
+        : typeof input.output === "string"
+          ? parseToolVerifyDiffOutput(input.output, input)
+          : null;
+    return verify === null ? null : verifyDiffCardArgKeys(verify, args);
+  }
   if (!isEcWsReplaceToolCall(input)) {
     const workspace =
       input.parsedWorkspace !== undefined
