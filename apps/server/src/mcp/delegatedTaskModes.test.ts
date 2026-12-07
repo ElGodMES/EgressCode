@@ -269,9 +269,7 @@ describe("reviewer report opening", () => {
         task: `${candidate}\n\n${formatHandoffContext("diff")}\n\n${task}`,
       }),
     ).not.toContain(REVIEWER_REPORT_OPENING);
-    expect(taskPrompt({ role: "review", task: candidate })).not.toContain(
-      REVIEWER_REPORT_OPENING,
-    );
+    expect(taskPrompt({ role: "review", task: candidate })).not.toContain(REVIEWER_REPORT_OPENING);
     for (const role of ["implementation", "planner", "inspector", "test"] as const) {
       expect(taskPrompt({ role, task })).not.toContain(REVIEWER_REPORT_OPENING);
     }
@@ -290,9 +288,7 @@ describe("reviewer report opening", () => {
       `Candidate-only review. Explain why non-generated candidate prose must not suppress opening guidance.`,
     ];
     for (const ordinaryTask of falsePositiveTasks) {
-      expect(taskPrompt({ role: "review", task: ordinaryTask })).toContain(
-        REVIEWER_REPORT_OPENING,
-      );
+      expect(taskPrompt({ role: "review", task: ordinaryTask })).toContain(REVIEWER_REPORT_OPENING);
       expect(
         taskPrompt({ role: "review", task: ordinaryTask }, { preinjectedRootContext: workspace }),
       ).toContain(REVIEWER_REPORT_OPENING);

@@ -1801,54 +1801,58 @@ it.effect("ec_ws_symbols traces multiline workspace imports through barrels and 
   ).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("ec_ws_symbols preserves opaque barrel aliases, reexport cycles, and import-export chains", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-symbol-cycles-" });
-      const files = {
-        "packages/contracts/package.json": JSON.stringify({
-          name: "@egresscode/contracts",
-          exports: { ".": "./src/index.ts", "./cycle": "./src/cycle_a.ts" },
-        }),
-        "packages/contracts/src/foo.ts": "export const SecretTarget = 1;\n",
-        "packages/contracts/src/rebound.ts":
-          'import { SecretTarget as Mid } from "./foo.js";\nexport { Mid as OpaqueAlias };\n',
-        "packages/contracts/src/index.ts": 'export * from "./rebound.js";\n',
-        "packages/contracts/src/cycle_a.ts": 'export * from "./cycle_b.js";\n',
-        "packages/contracts/src/cycle_b.ts":
-          'export * from "./cycle_a.js";\nexport { SecretTarget as CycledAlias } from "./foo.js";\n',
-        "apps/server/src/opaque_consumer.ts":
-          'import { OpaqueAlias } from "@egresscode/contracts";\nconst value = OpaqueAlias;\n',
-        "apps/server/src/cycle_consumer.ts":
-          'import { CycledAlias } from "@egresscode/contracts/cycle";\nconst cycled = CycledAlias;\n',
-        "apps/web/src/external_only.ts":
-          'import * as Effect from "effect/Effect";\nconst SecretTarget = Effect;\n',
-      };
-      for (const [file, source] of Object.entries(files)) {
-        yield* fs.makeDirectory(path.dirname(path.join(workspaceRoot, file)), { recursive: true });
-        yield* fs.writeFileString(path.join(workspaceRoot, file), source);
-      }
-      yield* Effect.gen(function* () {
-        const scoped = expectText(
-          yield* call("ec_ws_symbols", {
-            name: "SecretTarget",
-            path: "packages/contracts/src/foo.ts",
+it.effect(
+  "ec_ws_symbols preserves opaque barrel aliases, reexport cycles, and import-export chains",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-symbol-cycles-" });
+        const files = {
+          "packages/contracts/package.json": JSON.stringify({
+            name: "@egresscode/contracts",
+            exports: { ".": "./src/index.ts", "./cycle": "./src/cycle_a.ts" },
           }),
-        );
-        expect(scoped).toContain("packages/contracts/src/foo.ts (1 symbols)");
-        expect(scoped).toContain("1 export SecretTarget:");
-        expect(scoped).toContain("apps/server/src/opaque_consumer.ts (2 symbols)");
-        expect(scoped).toContain("1 import OpaqueAlias:");
-        expect(scoped).toContain("2 ref OpaqueAlias: const value = OpaqueAlias;");
-        expect(scoped).toContain("apps/server/src/cycle_consumer.ts (2 symbols)");
-        expect(scoped).toContain("1 import CycledAlias:");
-        expect(scoped).toContain("2 ref CycledAlias: const cycled = CycledAlias;");
-        expect(scoped).not.toContain("apps/web/src/external_only.ts");
-      }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
-    }),
-  ).pipe(Effect.provide(NodeServices.layer)),
+          "packages/contracts/src/foo.ts": "export const SecretTarget = 1;\n",
+          "packages/contracts/src/rebound.ts":
+            'import { SecretTarget as Mid } from "./foo.js";\nexport { Mid as OpaqueAlias };\n',
+          "packages/contracts/src/index.ts": 'export * from "./rebound.js";\n',
+          "packages/contracts/src/cycle_a.ts": 'export * from "./cycle_b.js";\n',
+          "packages/contracts/src/cycle_b.ts":
+            'export * from "./cycle_a.js";\nexport { SecretTarget as CycledAlias } from "./foo.js";\n',
+          "apps/server/src/opaque_consumer.ts":
+            'import { OpaqueAlias } from "@egresscode/contracts";\nconst value = OpaqueAlias;\n',
+          "apps/server/src/cycle_consumer.ts":
+            'import { CycledAlias } from "@egresscode/contracts/cycle";\nconst cycled = CycledAlias;\n',
+          "apps/web/src/external_only.ts":
+            'import * as Effect from "effect/Effect";\nconst SecretTarget = Effect;\n',
+        };
+        for (const [file, source] of Object.entries(files)) {
+          yield* fs.makeDirectory(path.dirname(path.join(workspaceRoot, file)), {
+            recursive: true,
+          });
+          yield* fs.writeFileString(path.join(workspaceRoot, file), source);
+        }
+        yield* Effect.gen(function* () {
+          const scoped = expectText(
+            yield* call("ec_ws_symbols", {
+              name: "SecretTarget",
+              path: "packages/contracts/src/foo.ts",
+            }),
+          );
+          expect(scoped).toContain("packages/contracts/src/foo.ts (1 symbols)");
+          expect(scoped).toContain("1 export SecretTarget:");
+          expect(scoped).toContain("apps/server/src/opaque_consumer.ts (2 symbols)");
+          expect(scoped).toContain("1 import OpaqueAlias:");
+          expect(scoped).toContain("2 ref OpaqueAlias: const value = OpaqueAlias;");
+          expect(scoped).toContain("apps/server/src/cycle_consumer.ts (2 symbols)");
+          expect(scoped).toContain("1 import CycledAlias:");
+          expect(scoped).toContain("2 ref CycledAlias: const cycled = CycledAlias;");
+          expect(scoped).not.toContain("apps/web/src/external_only.ts");
+        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect(
