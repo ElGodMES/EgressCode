@@ -151,4 +151,53 @@ describe("selectWorkLogRowOutput", () => {
     expect(selected.hasCard).toBe(true);
     expect(select({ projectedItem: tool("Glob", {}, ""), expanded: false }).hasCard).toBe(false);
   });
+
+  it("cards a fetched ec_diff stat whose start a provider cut off", () => {
+    const rows = Array.from(
+      { length: 120 },
+      (_, index) => " .../assets/very-long-binary-name-" + index + ".png | Bin 0 -> 9 bytes",
+    );
+    const full = ["diff L1-121/121 (working, stat)", ...rows, " 120 files changed"].join("\n");
+    const output = "[Earlier output truncated]\n\n" + full.slice(-8_000);
+    const args = {
+      ServerName: "eccode",
+      ToolName: "ec_diff",
+      Arguments: { root: "C:\\repo", statOnly: true },
+    };
+    const projectedItem = { ...tool("call_mcp_tool", args, undefined), outputOmitted: true };
+    const selected = select({
+      projectedItem,
+      fetchSettled: true,
+      fetchedItem: tool("call_mcp_tool", args, { content: [{ type: "text", text: output }] }),
+    });
+    expect(selected.parsedDiff?.header).toMatchObject({
+      kind: "ec-diff",
+      rangeLabel: null,
+      earlierOutputTruncated: true,
+      flags: [{ value: "stat" }],
+    });
+    expect(selected.parsedDiff?.lines[0]?.kind).toBe("meta-note");
+    expect(selected.parsedDiff?.lines.at(-1)?.kind).toBe("stat-summary");
+    expect(selected.hasCard).toBe(true);
+  });
+
+  it("cards an ec_diff patch cut inside its serialized content blocks", () => {
+    const rows = Array.from({ length: 600 }, (_, index) =>
+      index % 2 === 0 ? "-  const old" + index + ' = "a";' : "+  const next" + index + ' = "b";',
+    );
+    const full = ["diff L1-601/601 (working)", "@@ -1,300 +1,300 @@", ...rows].join("\n");
+    const blocks = JSON.stringify([{ type: "content", content: { type: "text", text: full } }]);
+    const output = "[Earlier output truncated]\n\n" + blocks.slice(-8_000);
+    const args = { ServerName: "eccode", ToolName: "ec_diff", Arguments: { root: "C:\\repo" } };
+    const selected = select({
+      projectedItem: tool("call_mcp_tool", args, { content: [{ type: "text", text: output }] }),
+      fetchesDetail: false,
+    });
+    expect(selected.parsedDiff?.header).toMatchObject({ earlierOutputTruncated: true, flags: [] });
+    expect(selected.parsedDiff?.lines.at(-1)).toMatchObject({
+      kind: "addition",
+      content: '  const next599 = "b";',
+    });
+    expect(selected.hasCard).toBe(true);
+  });
 });

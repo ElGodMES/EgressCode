@@ -4,7 +4,7 @@ import {
   unwrapMcpWrapperToolCall,
 } from "@egresscode/shared/ecMcpToolPresentation";
 
-import { isJsonToolText } from "./jsonText.ts";
+import { isJsonToolText, parseJson } from "./jsonText.ts";
 import { workEntryMcpWrapper, type WorkLogPresentationEntry } from "./presentation.ts";
 
 export interface ToolIdentity {
@@ -34,7 +34,16 @@ export function isEcToolCall(input: ToolIdentity, toolId: string, label: RegExp)
 }
 
 export function isEcDiffToolCall(input: ToolIdentity): boolean {
-  return isEcToolCall(input, "ec_diff", DIFF_LABEL);
+  return isEcToolCall(withRecordArgs(input), "ec_diff", DIFF_LABEL);
+}
+
+/** Some providers record tool input as JSON text rather than an object. */
+function withRecordArgs(input: ToolIdentity): ToolIdentity {
+  if (typeof input.args !== "string" || !input.args.trimStart().startsWith("{")) return input;
+  const args = parseJson(input.args);
+  return typeof args === "object" && args !== null && !Array.isArray(args)
+    ? { ...input, args }
+    : input;
 }
 
 export function isEcWsReplaceToolCall(input: ToolIdentity): boolean {
@@ -171,6 +180,8 @@ export type ToolDiffHeader =
       readonly kind: "ec-diff";
       readonly rangeLabel: string | null;
       readonly emptyLabel: string | null;
+      /** A provider kept only the tail, so the range header and earlier rows are gone. */
+      readonly earlierOutputTruncated?: true;
       readonly flags: ReadonlyArray<ToolDiffHeaderFlag>;
     }
   | {
@@ -268,6 +279,17 @@ const GIT_FILE_META =
 const HUNK_HEADER = /^((@@@?) -\d+(?:,\d+)?(?: -\d+(?:,\d+)?)* \+\d+(?:,\d+)? \2)(?:[ \t](.*))?$/;
 const META_NOTE =
   /^(?:\\ No newline at end of file|\[truncated\]|\[\.\.\. delegated receipt patch truncated \.\.\.\]| {2}\.\.\. \(\d+ lines omitted\))$/;
+const STAT_SUMMARY =
+  /^(\d+ files? changed)(?:, (\d+ insertions?\(\+\)))?(?:, (\d+ deletions?\(-\)))?$/;
+// Antigravity keeps only the tail of long tool text, behind this line and a blank line.
+const EARLIER_OUTPUT_TRUNCATED = "[Earlier output truncated]";
+// A cut text block's tail: the closing quote of its text, then only closers and `isError: false`.
+const TEXT_BLOCK_END = /"(?:\s*[}\]]|\s*,\s*"(?:isError|is_error)"\s*:\s*false)+\s*$/;
+const MAX_TEXT_BLOCK_DECODES = 3;
+// git --stat file rows, for a cut page that kept neither its summary nor its arguments.
+const STAT_FILE_ROW = /^ \S(?:.*\S)? +\| +(?:\d+(?: \+*-*)?|Bin(?: \d+ -> \d+ bytes)?)$/;
+const CHANGED_ROW = /^[+-]/;
+const PATCH_ROW = /^[ +\-\\]/;
 
 function hasUnifiedDiffStructure(rows: ReadonlyArray<string>): boolean {
   const first = rows[0];
@@ -282,10 +304,7 @@ function hasUnifiedDiffStructure(rows: ReadonlyArray<string>): boolean {
 }
 
 function parseStatRow(text: string): DiffRow {
-  const summary =
-    /^(\d+ files? changed)(?:, (\d+ insertions?\(\+\)))?(?:, (\d+ deletions?\(-\)))?$/.exec(
-      text.trim(),
-    );
+  const summary = STAT_SUMMARY.exec(text.trim());
   if (summary?.[1] !== undefined) {
     const [, filesText, insertionsText, deletionsText] = summary;
     return {
@@ -320,24 +339,130 @@ function parseCodeRow(text: string, prefixLength: 1 | 2): DiffRow {
   return { kind: "context", marker: " ", content };
 }
 
-export function parseToolDiffOutput(text: string, _options?: ToolIdentity): ParsedToolDiff | null {
-  const rows = text.split("\n");
-  const header = parseHeader(rows[0]?.replace(/\r$/, "") ?? "");
-  if (header === null && !hasUnifiedDiffStructure(rows)) return null;
+function ecDiffStatOnlyArg(input: ToolIdentity): boolean | undefined {
+  const options = withRecordArgs(input);
+  const wrapper = unwrapMcpWrapperToolCall(options);
+  const args =
+    wrapper?.argumentsRecord ??
+    (typeof options.args === "object" && options.args !== null && !Array.isArray(options.args)
+      ? (options.args as Record<string, unknown>)
+      : undefined);
+  const value = args?.statOnly;
+  if (value === true || value === "true") return true;
+  if (value === false || value === "false") return false;
+  return undefined;
+}
+
+function escapedByBackslashes(text: string, index: number): boolean {
+  let count = 0;
+  for (let at = index - 1; at >= 0 && text[at] === "\\"; at--) count++;
+  return count % 2 === 1;
+}
+
+/**
+ * Decodes the JSON-escaped text of a content block whose start a provider cut off. Backslashes
+ * or a quote at the cut have unknown escape parity, so they are dropped with the character they
+ * may escape; they only belong to the partial first row, which is never parsed.
+ */
+function decodeCutTextBlock(fragment: string): string | null {
+  const end = TEXT_BLOCK_END.exec(fragment);
+  if (!end || escapedByBackslashes(fragment, end.index)) return null;
+  const content = fragment.slice(0, end.index);
+  const start = /^(?:\\+[\s\S]?|")/.exec(content)?.[0].length ?? 0;
+  const decoded = parseJson('"' + content.slice(start) + '"');
+  return typeof decoded === "string" ? decoded : null;
+}
+
+/** JSON text holds no raw newlines, so a one-line cut tail may still be encoded content blocks. */
+function decodeCutTextBlocks(body: string): string {
+  let text = body;
+  for (let level = 0; level < MAX_TEXT_BLOCK_DECODES && !text.trimEnd().includes("\n"); level++) {
+    const decoded = decodeCutTextBlock(text);
+    if (decoded === null) break;
+    text = decoded;
+  }
+  return text;
+}
+
+function looksLikeStat(body: ReadonlyArray<string>): boolean {
+  const rows = body.filter((row) => !META_NOTE.test(row));
+  if (STAT_SUMMARY.test(rows.at(-1)?.trim() ?? "")) return true;
+  return rows.length > 0 && rows.every((row) => STAT_FILE_ROW.test(row));
+}
+
+/**
+ * A cut ec_diff result lost its header and starts at an arbitrary character, so its first
+ * row stays raw. Only accept a tail whose whole rows all fit the requested output shape.
+ */
+function earlierTruncatedHeader(
+  rows: ReadonlyArray<string>,
+  bodyStart: number,
+  options: ToolIdentity | undefined,
+): ToolDiffHeader | null {
+  if (!options || !isEcDiffToolCall(options)) return null;
+  const body = rows
+    .slice(bodyStart)
+    .map((row) => row.replace(/\r$/, ""))
+    .filter((row) => row.trim() !== "");
+  if (body.length === 0) return null;
+  const stat = ecDiffStatOnlyArg(options) ?? looksLikeStat(body);
+  const fits = stat
+    ? body.every((row) => META_NOTE.test(row) || parseStatRow(row).kind !== "meta-note")
+    : body.every(
+        (row) =>
+          PATCH_ROW.test(row) ||
+          row.startsWith(GIT_FILE_HEADER) ||
+          HUNK_HEADER.test(row) ||
+          GIT_FILE_META.test(row) ||
+          META_NOTE.test(row),
+      ) &&
+      body.some(
+        (row) => CHANGED_ROW.test(row) || row.startsWith(GIT_FILE_HEADER) || HUNK_HEADER.test(row),
+      );
+  if (!fits) return null;
+  return {
+    kind: "ec-diff",
+    rangeLabel: null,
+    emptyLabel: null,
+    earlierOutputTruncated: true,
+    flags: stat ? [{ key: null, value: "stat", kind: "muted" }] : [],
+  };
+}
+
+export function parseToolDiffOutput(text: string, options?: ToolIdentity): ParsedToolDiff | null {
+  let rows = text.split("\n");
+  const firstRow = rows[0]?.replace(/\r$/, "") ?? "";
+  const cut = firstRow === EARLIER_OUTPUT_TRUNCATED;
+  const cutStart = cut && rows[1]?.replace(/\r$/, "") === "" ? 2 : 1;
+  if (cut && options && isEcDiffToolCall(options)) {
+    const body = rows.slice(cutStart).join("\n");
+    const decoded = decodeCutTextBlocks(body);
+    if (decoded !== body) rows = [...rows.slice(0, cutStart), ...decoded.split("\n")];
+  }
+  const header = cut ? earlierTruncatedHeader(rows, cutStart + 1, options) : parseHeader(firstRow);
+  if (header === null && (cut || !hasUnifiedDiffStructure(rows))) return null;
 
   const stat =
     header?.kind === "ec-diff" &&
     header.flags.some((flag) => flag.key === null && flag.value === "stat");
   // A paginated workspace patch can begin inside a hunk without repeating its header.
   let inHunk = header?.kind === "ec-diff" && !stat;
-  let offset = header === null ? 0 : (rows[0]?.length ?? 0) + 1;
+  const start = cut ? cutStart : header === null ? 0 : 1;
+  let offset = rows.slice(0, start).reduce((total, row) => total + row.length + 1, 0);
   const lines: ToolDiffLine[] = [];
-  for (let index = header === null ? 0 : 1; index < rows.length; index += 1) {
+  for (let index = start; index < rows.length; index += 1) {
     const raw = rows[index] ?? "";
     if (index === rows.length - 1 && raw === "") break;
     const row = raw.replace(/\r$/, "");
     let parsed: DiffRow;
-    if (META_NOTE.test(row)) {
+    if (cut && index === start) {
+      // The cut can land mid-row, so its first row is shown as received, never parsed.
+      if (row === "") {
+        offset += raw.length + 1;
+        continue;
+      }
+      parsed = { kind: "meta-note", text: row };
+    } else if (META_NOTE.test(row)) {
       parsed = { kind: "meta-note", text: row };
     } else if (stat) {
       parsed = parseStatRow(row);

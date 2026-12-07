@@ -11,7 +11,9 @@ import {
   isEcWsReplaceWorkEntry,
   parseToolDiffOutput,
   tokenizeDiffCodeLine,
+  type ToolDiffLine,
 } from "./toolDiff.ts";
+import { turnItemOutputText } from "./itemDetail.ts";
 
 it("identifies lesson reads without treating a foreign wrapper as an EC tool", () => {
   expect(isEcLessonReadWorkEntry({ label: "Reading workspace lessons" })).toBe(true);
@@ -334,6 +336,275 @@ describe("parseToolDiffOutput", () => {
     "@@ -1 +1 @@\n+ lone hunk",
   ])("does not infer a diff from %s", (text) => {
     expect(parseToolDiffOutput(text, { toolName: "ec_diff" })).toBeNull();
+  });
+});
+
+describe("parseToolDiffOutput with a provider-truncated start", () => {
+  // Antigravity keeps the last 8,000 characters of long tool text behind this marker.
+  const acpTail = (text: string) => "[Earlier output truncated]\n\n" + text.slice(-8_000);
+  const wrapped = (Arguments: Record<string, unknown>) => ({
+    toolName: "call_mcp_tool",
+    args: { ServerName: "eccode", ToolName: "ec_diff", Arguments },
+  });
+  const statRows = Array.from(
+    { length: 120 },
+    (_, index) =>
+      " .../fixtures/screenshots/very-long-binary-asset-name-" +
+      String(index).padStart(3, "0") +
+      ".png | Bin 0 -> " +
+      (1_000 + index) +
+      " bytes",
+  );
+  const statOutput = [
+    "diff L1-121/121 (working, base=HEAD~1, stat)",
+    ...statRows,
+    " 120 files changed, 0 insertions(+), 0 deletions(-)",
+  ].join("\n");
+  const statTail = acpTail(statOutput);
+  const statArgs = { root: "C:\\repo", paths: ["apps"], baseRef: "HEAD~1", statOnly: true };
+  const statFlag = { key: null, value: "stat", kind: "muted" };
+  const truncatedHeader = (stat: boolean) => ({
+    kind: "ec-diff",
+    rangeLabel: null,
+    emptyLabel: null,
+    earlierOutputTruncated: true,
+    flags: stat ? [statFlag] : [],
+  });
+
+  it("labels a cut stat, keeps the partial first row raw, and parses only whole rows", () => {
+    const tail = statTail.slice("[Earlier output truncated]\n\n".length);
+    const partial = tail.slice(0, tail.indexOf("\n"));
+    expect(statRows).not.toContain(partial);
+    const parsed = parseToolDiffOutput(statTail, wrapped(statArgs));
+    expect(parsed?.header).toEqual(truncatedHeader(true));
+    expect(parsed?.lines[0]).toMatchObject({ kind: "meta-note", text: partial });
+    const files = parsed?.lines.filter((line) => line.kind === "stat-file") ?? [];
+    const whole = tail.split("\n").slice(1, -1);
+    expect(files.map((line) => line.kind === "stat-file" && " " + line.path)).toEqual(
+      whole.map((row) => row.slice(0, row.lastIndexOf("|")).trimEnd()),
+    );
+    expect(files[0]).toMatchObject({ detail: expect.stringMatching(/^Bin 0 -> \d+ bytes$/) });
+    expect(parsed?.lines.at(-1)).toMatchObject({
+      kind: "stat-summary",
+      filesText: "120 files changed",
+    });
+    expect(parsed?.lines).toHaveLength(tail.split("\n").length);
+  });
+
+  it("infers a cut stat from its surviving summary when arguments are missing", () => {
+    expect(parseToolDiffOutput(statTail, { toolName: "mcp_eccode_ec_diff" })?.header).toEqual(
+      truncatedHeader(true),
+    );
+  });
+
+  it.each([
+    ["a final [truncated] note", acpTail(statOutput + "\n[truncated]")],
+    [
+      "a paginated page without its summary",
+      acpTail(statOutput.slice(0, statOutput.lastIndexOf("\n"))),
+    ],
+  ])("infers a cut stat behind %s when arguments are missing", (_label, tail) => {
+    const parsed = parseToolDiffOutput(tail, { toolName: "mcp_eccode_ec_diff" });
+    expect(parsed?.header).toEqual(truncatedHeader(true));
+    expect(parsed?.lines.filter((line) => line.kind === "stat-file").length).toBeGreaterThan(50);
+  });
+
+  it("reads statOnly from stringified wrapper arguments", () => {
+    const args = JSON.stringify({ ServerName: "eccode", ToolName: "ec_diff", Arguments: statArgs });
+    expect(parseToolDiffOutput(statTail, { toolName: "call_mcp_tool", args })?.header).toEqual(
+      truncatedHeader(true),
+    );
+    const patchArgsText = JSON.stringify({ statOnly: false });
+    expect(parseToolDiffOutput(statTail, { toolName: "ec_diff", args: patchArgsText })).toBeNull();
+  });
+
+  const patchRows = (prefix: string, count: number) =>
+    Array.from({ length: count }, (_, index) =>
+      index % 3 === 0
+        ? "-  const " + prefix + index + " = old(" + index + ");"
+        : index % 3 === 1
+          ? "+  const " + prefix + index + " = next(" + index + ");"
+          : "   keep(" + index + ");",
+    );
+  const patchOutput = [
+    "diff L1-420/420 (working, base=HEAD~1)",
+    "diff --git a/src/big.ts b/src/big.ts",
+    "index 1234567..abcdef0 100644",
+    "--- a/src/big.ts",
+    "+++ b/src/big.ts",
+    "@@ -1,400 +1,400 @@ export function big()",
+    ...patchRows("value", 400),
+    "diff --git a/src/small.ts b/src/small.ts",
+    "--- a/src/small.ts",
+    "+++ b/src/small.ts",
+    "@@ -3,2 +3,2 @@",
+    "-small(1);",
+    "+small(2);",
+    "\\ No newline at end of file",
+  ].join("\r\n");
+  const patchTail = acpTail(patchOutput);
+  const patchArgs = { root: "C:\\repo", paths: ["src"], baseRef: "HEAD~1", statOnly: false };
+
+  it("restores a cut patch that begins mid-hunk without inventing its file header", () => {
+    const tail = patchTail.slice("[Earlier output truncated]\n\n".length);
+    const partial = tail.slice(0, tail.indexOf("\n")).replace(/\r$/, "");
+    const parsed = parseToolDiffOutput(patchTail, wrapped(patchArgs));
+    expect(parsed?.header).toEqual(truncatedHeader(false));
+    expect(parsed?.lines[0]).toMatchObject({ kind: "meta-note", text: partial });
+    expect(parsed?.lines.slice(1, 4).map((line) => line.kind)).toEqual(
+      expect.arrayContaining(["addition", "deletion", "context"]),
+    );
+    expect(parsed?.lines.filter((line) => line.kind === "file-header")).toEqual([
+      expect.objectContaining({ text: "diff --git a/src/small.ts b/src/small.ts" }),
+    ]);
+    expect(parsed?.lines.at(-1)).toMatchObject({ kind: "meta-note" });
+    expect(parsed?.lines).toHaveLength(tail.split("\n").length);
+    const firstCode = parsed?.lines[1];
+    expect(firstCode?.id).toBe(patchTail.indexOf("\n", 28) + 1 + ":" + firstCode?.kind);
+  });
+
+  it.each([
+    ["no tool identity", patchTail, undefined],
+    ["another tool", patchTail, { toolName: "ec_ws_read", args: patchArgs }],
+    [
+      "a foreign MCP server",
+      patchTail,
+      {
+        ...wrapped(patchArgs),
+        args: { ServerName: "github", ToolName: "ec_diff", Arguments: patchArgs },
+      },
+    ],
+    [
+      "cut prose",
+      "[Earlier output truncated]\n\nerror: something\nfailed badly\n",
+      { toolName: "ec_diff" },
+    ],
+    ["a stat request with patch rows", patchTail, wrapped(statArgs)],
+    ["a patch request with stat rows", statTail, wrapped(patchArgs)],
+    ["only a partial row", "[Earlier output truncated]\n\n+partial", { toolName: "ec_diff" }],
+    [
+      "a cut JSON tail of another tool",
+      acpTail(JSON.stringify([{ type: "text", text: patchOutput }])),
+      { toolName: "ec_ws_read" },
+    ],
+    [
+      "a cut JSON tail that reports an error",
+      acpTail(
+        JSON.stringify([
+          {
+            type: "text",
+            text: JSON.stringify({ content: [{ type: "text", text: patchOutput }], isError: true }),
+          },
+        ]),
+      ),
+      wrapped(patchArgs),
+    ],
+    [
+      "a cut JSON tail that ends inside an object",
+      acpTail(JSON.stringify([{ type: "text", text: patchOutput, extra: 1 }])),
+      wrapped(patchArgs),
+    ],
+  ] as const)("keeps the raw view for %s", (_label, text, options) => {
+    expect(parseToolDiffOutput(text, options)).toBeNull();
+  });
+
+  // Antigravity cuts the serialized content blocks, so the client sees a JSON-escaped tail.
+  const now = DateTime.makeUnsafe("2026-12-07T00:00:00.000Z");
+  const deliveredText = (output: string) =>
+    turnItemOutputText({
+      id: TurnItemId.make("diff"),
+      threadId: ThreadId.make("thread"),
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 0,
+      type: "dynamic_tool",
+      toolName: "call_mcp_tool",
+      title: null,
+      status: "completed",
+      input: {},
+      output,
+      startedAt: now,
+      completedAt: now,
+      updatedAt: now,
+    }) ?? "";
+  const withoutIds = (lines: ReadonlyArray<ToolDiffLine>) =>
+    lines.map(({ id: _id, ...line }) => line);
+  const expectWholeRowsRestored = (
+    text: string,
+    full: string,
+    options: Parameters<typeof parseToolDiffOutput>[1],
+    stat: boolean,
+  ) => {
+    const parsed = parseToolDiffOutput(text, options);
+    expect(parsed?.header).toEqual(truncatedHeader(stat));
+    expect(parsed?.lines[0]?.kind).toBe("meta-note");
+    const whole = parsed?.lines.slice(1) ?? [];
+    expect(whole.length).toBeGreaterThan(20);
+    const original = parseToolDiffOutput(full, options)?.lines ?? [];
+    expect(withoutIds(whole)).toEqual(withoutIds(original.slice(-whole.length)));
+    return whole;
+  };
+  const envelopes = [
+    ["a text block", (text: string) => JSON.stringify([{ type: "text", text }])],
+    [
+      "a content block",
+      (text: string) => JSON.stringify([{ type: "content", content: { type: "text", text } }]),
+    ],
+    [
+      "an MCP result inside a text block",
+      (text: string) =>
+        JSON.stringify([
+          {
+            type: "text",
+            text: JSON.stringify({ content: [{ type: "text", text }], isError: false }),
+          },
+        ]),
+    ],
+  ] as const;
+
+  describe.each(envelopes)("inside %s", (_name, envelope) => {
+    it.each([
+      ["stat", statOutput, wrapped(statArgs), true],
+      ["stat without statOnly", statOutput, { toolName: "mcp_eccode_ec_diff" }, true],
+      ["patch", patchOutput, wrapped(patchArgs), false],
+      ["patch without statOnly", patchOutput, wrapped({ root: "C:\\repo" }), false],
+    ] as const)("restores a cut %s", (_label, full, options, stat) => {
+      const text = deliveredText(acpTail(envelope(full)));
+      expect(text.startsWith("[Earlier output truncated]\n\n")).toBe(true);
+      expectWholeRowsRestored(text, full, options, stat);
+    });
+  });
+
+  describe("when the cut lands inside an escape", () => {
+    // Source rows hold a literal backslash-n and quotes, which JSON escapes as \\n and \".
+    const escapeRows = Array.from({ length: 1_000 }, (_, index) =>
+      index % 2 === 0 ? '-  log("old\\n' + index + '");' : '+  log("new\\n' + index + '");',
+    );
+    const full = ["diff L1-1002/1002 (working)", "@@ -1,500 +1,500 @@", ...escapeRows].join("\n");
+    // The tail after a cut at `at`, still JSON-escaped, closing its text block.
+    const tailFrom = (at: number) =>
+      JSON.stringify([{ type: "text", text: full.slice(at) }]).slice(
+        '[{"type":"text","text":"'.length,
+      );
+    const near = full.length - 6_000;
+    const literalBackslash = full.indexOf("\\n", near);
+    const newline = full.indexOf("\n", near);
+    const quote = full.indexOf('"', near);
+
+    it.each([
+      // A lone backslash before `n` must not become a newline that splits the partial row.
+      ["a literal backslash", "\\" + tailFrom(literalBackslash + 1), literalBackslash],
+      ["a newline escape", "n" + tailFrom(newline + 1), newline],
+      ["an escaped quote", '"' + tailFrom(quote + 1), quote],
+    ] as const)("keeps the partial row whole after %s", (_label, fragment, at) => {
+      const text = deliveredText("[Earlier output truncated]\n\n" + fragment);
+      const whole = expectWholeRowsRestored(text, full, { toolName: "ec_diff" }, false);
+      expect(whole).toHaveLength(full.slice(at + 1).split("\n").length - 1);
+    });
   });
 });
 

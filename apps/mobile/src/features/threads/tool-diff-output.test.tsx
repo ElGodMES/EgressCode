@@ -27,8 +27,12 @@ vi.mock("../../components/ui/AppText", () => ({
   ),
 }));
 
-function renderDiff(output: string) {
-  const diff = parseToolDiffOutput(output);
+vi.mock("gt-react-native", () => ({
+  T: ({ children }: NativeProps) => children,
+}));
+
+function renderDiff(output: string, options?: Parameters<typeof parseToolDiffOutput>[1]) {
+  const diff = parseToolDiffOutput(output, options);
   if (!diff) throw new Error("Expected a valid diff fixture");
   return renderToStaticMarkup(<ToolDiffOutputView diff={diff} />);
 }
@@ -104,3 +108,29 @@ it("preserves diffstat counts and empty diff status", () => {
   expect(empty).toContain("0 diff lines");
   expect(empty).toContain("not a git repository");
 });
+
+it.each([
+  ["stat", { statOnly: true }, ">stat</span>"],
+  ["patch", { statOnly: false }, null],
+] as const)(
+  "leads a provider-cut %s header with its label, never an empty one",
+  (_name, args, flag) => {
+    const rows = Array.from({ length: 400 }, (_, index) =>
+      args.statOnly ? " src/file-" + index + ".ts | 2 +-" : "+  const next" + index + " = 2;",
+    );
+    const full = ["diff L1-400/400 (working" + (args.statOnly ? ", stat)" : ")"), ...rows].join(
+      "\n",
+    );
+    const cut =
+      "[Earlier output truncated]\n\n" +
+      JSON.stringify([{ type: "text", text: full }]).slice(-8_000);
+    const html = renderDiff(cut, { toolName: "ec_diff", args });
+    const header = /gap-x-2 gap-y-1 border-b[^"]*">(.*?)<\/div>/.exec(html)?.[1] ?? "";
+    expect(header).toMatch(
+      /^<span class="[^"]*text-warning-foreground"[^>]*>Earlier output not shown<\/span>/,
+    );
+    expect(header).not.toMatch(/<span[^>]*><\/span>/);
+    if (flag) expect(header).toContain(flag);
+    else expect(header.match(/<span/g)).toHaveLength(1);
+  },
+);

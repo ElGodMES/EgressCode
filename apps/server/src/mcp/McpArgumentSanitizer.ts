@@ -62,6 +62,8 @@ const SINGLE_PATH_TOOLS = new Set([
 ]);
 
 const ROOT_ONLY_TOOLS = new Set(["ec_ws_recent"]);
+// Read-only tools that may take their root from an absolute path; ec_ws_replace never does.
+const ROOT_INFERRING_READ_TOOLS = new Set(["ec_ws_search", "ec_ws_map", "ec_ws_symbols"]);
 const VERIFY_CWD_TOOLS = new Set(["ec_verify", "ec_verify_diff"]);
 const STRING_CURSOR_TOOLS = new Set([
   "ec_ws_search",
@@ -1011,6 +1013,13 @@ export const sanitizeToolArguments = <T = unknown>(
   if (SINGLE_PATH_TOOLS.has(toolName)) {
     const rawRoot = typeof next.root === "string" ? next.root : undefined;
     const hasExplicitRoot = rawRoot !== undefined && rawRoot.trim().length > 0;
+    const inferredReadRoot =
+      !hasExplicitRoot &&
+      ROOT_INFERRING_READ_TOOLS.has(toolName) &&
+      typeof next.path === "string" &&
+      isAbsoluteLikePath(stripOuterQuotesAndTrim(next.path), mode)
+        ? matchCandidateAgainstRoots(next.path, effectiveRoots, context, mode).match
+        : undefined;
 
     if (hasExplicitRoot) {
       const rootOutcome = matchCandidateAgainstRoots(rawRoot, effectiveRoots, context, mode);
@@ -1308,6 +1317,12 @@ export const sanitizeToolArguments = <T = unknown>(
           }
         }
       }
+    } else if (inferredReadRoot !== undefined) {
+      ensureCopy();
+      next.root = inferredReadRoot.canonicalRoot;
+      next.path = inferredReadRoot.relativeSubpath || ".";
+      coercions.add("root_inferred_from_abs_path");
+      if (inferredReadRoot.viaAlias) coercions.add("root_alias_canonicalized");
     } else if (typeof next.path === "string" && next.path.length > 0) {
       const unquoted = stripOuterQuotesAndTrim(next.path);
       if (!isAbsoluteLikePath(unquoted, mode)) {
