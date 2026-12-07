@@ -1,7 +1,9 @@
-import type {
-  OrchestrationV2ConversationMessage,
-  OrchestrationV2PlanArtifact,
-  OrchestrationV2Run,
+import {
+  MessageId,
+  ThreadId,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2PlanArtifact,
+  type OrchestrationV2Run,
 } from "@egresscode/contracts";
 import { expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
@@ -27,16 +29,18 @@ it("formats Eastern offsets for standard and daylight instants", () => {
 it("pages messages and rejects unknown cursors", () => {
   const at = (id: string, offset: number) =>
     ({
-      id,
+      id: MessageId.make(id),
       role: "user",
       text: id,
-      createdAt: DateTime.makeUnsafe(new Date(Date.UTC(2026, 0, 1, 0, offset)).toISOString()),
+      createdAt: DateTime.makeUnsafe(Date.UTC(2026, 0, 1, 0, offset)),
       updatedAt: january,
-      threadId: "thread-1",
+      threadId: ThreadId.make("thread-1"),
       runId: null,
       nodeId: null,
       streaming: false,
       attachments: [],
+      createdBy: "user",
+      creationSource: "web",
     }) satisfies OrchestrationV2ConversationMessage;
   const messages = [at("m1", 0), at("m2", 1), at("m3", 2)];
   const first = pageBotThreadMessages({ messages, limit: 2 });
