@@ -317,13 +317,16 @@ const decidePath = (layers: ReadonlyArray<IgnoreLayer>, entryPath: string, isFol
 
 const readIgnoreLayers = Effect.fn("WorkspaceHandlers.readIgnoreLayers")(function* (
   directory: string,
+  present?: { readonly hasIgnore: boolean; readonly hasGitignore: boolean },
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const read = (name: string) =>
-    fileSystem.readFileString(path.join(directory, name)).pipe(Effect.orElseSucceed(() => null));
-  const ignore = yield* read(".ignore");
-  const gitignore = yield* read(".gitignore");
+  const read = (name: string, needed: boolean) =>
+    !needed
+      ? Effect.succeed(null)
+      : fileSystem.readFileString(path.join(directory, name)).pipe(Effect.orElseSucceed(() => null));
+  const ignore = yield* read(".ignore", present?.hasIgnore ?? true);
+  const gitignore = yield* read(".gitignore", present?.hasGitignore ?? true);
   return {
     ignore: ignore === null ? undefined : parseIgnoreFile(ignore),
     gitignore: gitignore === null ? undefined : parseIgnoreFile(gitignore),
@@ -387,11 +390,13 @@ const walkWorkspace = Effect.fn("WorkspaceHandlers.walkWorkspace")(function* (
   rootAbsolute: string,
   scopeRelative: string,
 ) {
+  const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const entries: WalkedEntry[] = [];
   let truncated = false;
 
-  const scan = Effect.fn("WorkspaceHandlers.walkWorkspace.dir")(function* (
+  // Hot-path per-directory scanner inside traced walkWorkspace.
+  const scan = Effect.fnUntraced(function* (
     absoluteDirectory: string,
     relativeDirectory: string,
     layers: ReadonlyArray<IgnoreLayer>,
@@ -401,13 +406,26 @@ const walkWorkspace = Effect.fn("WorkspaceHandlers.walkWorkspace")(function* (
       NodeFS.promises.readdir(absoluteDirectory, { withFileTypes: true }).catch(() => null),
     );
     if (children === null) return pending;
+    let hasIgnore = false;
+    let hasGitignore = false;
+    if (relativeDirectory !== "") {
+      for (const child of children) {
+        const lower = child.name.toLowerCase();
+        if (lower === ".ignore") hasIgnore = true;
+        else if (lower === ".gitignore") hasGitignore = true;
+      }
+    }
     const layer =
       relativeDirectory === ""
         ? layers[0]!
-        : { directory: relativeDirectory, ...(yield* readIgnoreLayers(absoluteDirectory)) };
+        : {
+            directory: relativeDirectory,
+            ...(yield* readIgnoreLayers(absoluteDirectory, { hasIgnore, hasGitignore })),
+          };
     const nextLayers = relativeDirectory === "" ? layers : [...layers, layer];
     const dirs: Array<{ name: string; relative: string; descend: boolean }> = [];
-    const files: WalkedEntry[] = [];
+    const fileCandidates: Array<{ name: string; relative: string; size?: number }> = [];
+    const unknownChildren: Array<{ name: string; relative: string; isSymlink: boolean }> = [];
     for (const child of children) {
       const relative = relativeDirectory ? `${relativeDirectory}/${child.name}` : child.name;
       if (child.isDirectory()) {
@@ -416,36 +434,96 @@ const walkWorkspace = Effect.fn("WorkspaceHandlers.walkWorkspace")(function* (
         dirs.push({ name: child.name, relative, descend: true });
         continue;
       }
-      const isSymlinkedDirectory =
-        child.isSymbolicLink() &&
-        (yield* Effect.promise(() =>
-          NodeFS.promises.stat(path.join(absoluteDirectory, child.name)).then(
-            (stats) => stats.isDirectory(),
-            () => false,
-          ),
-        ));
-      if (isSymlinkedDirectory) {
-        if (decidePath(nextLayers, relative, true) === "ignored") continue;
-        dirs.push({ name: child.name, relative, descend: false });
+      if (!child.isSymbolicLink() && (typeof child.isFile !== "function" || child.isFile())) {
+        if (decidePath(nextLayers, relative, false) === "ignored") continue;
+        fileCandidates.push({ name: child.name, relative });
         continue;
       }
-      if (decidePath(nextLayers, relative, false) === "ignored") continue;
-      const size = yield* Effect.promise(() =>
-        NodeFS.promises.stat(path.join(absoluteDirectory, child.name)).then(
-          (stats) => stats.size,
-          () => undefined,
-        ),
+      unknownChildren.push({ name: child.name, relative, isSymlink: child.isSymbolicLink() });
+    }
+    if (unknownChildren.length > 0) {
+      const unknownTargets = yield* Effect.forEach(
+        unknownChildren,
+        (child) =>
+          Effect.gen(function* () {
+            const full = path.join(absoluteDirectory, child.name);
+            const info = yield* fileSystem.stat(full).pipe(Effect.orElseSucceed(() => undefined));
+            if (info === undefined) {
+              return { isDir: false, descend: false, size: undefined };
+            }
+            if (info.type === "Directory") {
+              const isSymlink =
+                child.isSymlink ||
+                (yield* Effect.promise(() =>
+                  NodeFS.promises.lstat(full).then(
+                    (stats) => stats.isSymbolicLink(),
+                    () => true,
+                  ),
+                ));
+              return { isDir: true, descend: !isSymlink, size: undefined };
+            }
+            return {
+              isDir: false,
+              descend: false,
+              size: info.type === "File" ? Number(info.size) : undefined,
+            };
+          }),
+        { concurrency: 16 },
       );
-      files.push({ path: relative, kind: "file", ...(size === undefined ? {} : { size }) });
+      for (let index = 0; index < unknownChildren.length; index += 1) {
+        const child = unknownChildren[index]!;
+        const target = unknownTargets[index]!;
+        if (target.isDir) {
+          if (target.descend && SKIP_DIRECTORIES.has(child.name)) continue;
+          if (decidePath(nextLayers, child.relative, true) === "ignored") continue;
+          dirs.push({ name: child.name, relative: child.relative, descend: target.descend });
+        } else {
+          if (decidePath(nextLayers, child.relative, false) === "ignored") continue;
+          fileCandidates.push({
+            name: child.name,
+            relative: child.relative,
+            ...(target.size === undefined ? {} : { size: target.size }),
+          });
+        }
+      }
     }
     dirs.sort((a, b) => a.name.localeCompare(b.name));
-    files.sort((a, b) => a.path.localeCompare(b.path));
-    for (const file of files) {
-      if (entries.length >= MAX_WALK_ENTRIES) {
-        truncated = true;
-        return pending;
+    fileCandidates.sort((a, b) => a.relative.localeCompare(b.relative));
+    const remainingSlots = Math.max(0, MAX_WALK_ENTRIES - entries.length);
+    const filesToEmit = fileCandidates.slice(0, remainingSlots);
+    const missingSizeIndices: number[] = [];
+    for (let index = 0; index < filesToEmit.length; index += 1) {
+      if (filesToEmit[index]!.size === undefined) missingSizeIndices.push(index);
+    }
+    if (missingSizeIndices.length > 0) {
+      const sizes = yield* Effect.forEach(
+        missingSizeIndices,
+        (fileIndex) =>
+          fileSystem
+            .stat(path.join(absoluteDirectory, filesToEmit[fileIndex]!.name))
+            .pipe(
+              Effect.map((info) => (info.type === "File" ? Number(info.size) : undefined)),
+              Effect.orElseSucceed(() => undefined),
+            ),
+        { concurrency: 16 },
+      );
+      for (let i = 0; i < missingSizeIndices.length; i += 1) {
+        const size = sizes[i];
+        if (size !== undefined) {
+          filesToEmit[missingSizeIndices[i]!]!.size = size;
+        }
       }
-      entries.push(file);
+    }
+    for (const file of filesToEmit) {
+      entries.push({
+        path: file.relative,
+        kind: "file",
+        ...(file.size === undefined ? {} : { size: file.size }),
+      });
+    }
+    if (fileCandidates.length > remainingSlots) {
+      truncated = true;
+      return pending;
     }
     for (const directory of dirs) {
       if (entries.length >= MAX_WALK_ENTRIES) {
@@ -2547,32 +2625,42 @@ const KEYWORDS_TS = new Set([
  * the source. Delimiters stay in place.
  */
 const stripNonCode = (language: "rust" | "typescript", source: string): string => {
-  const chars = source.split("");
-  const length = chars.length;
+  const length = source.length;
   let index = 0;
+  let flushed = 0;
+  const parts: string[] = [];
   const blank = (from: number, to: number) => {
-    for (let i = from; i < to && i < length; i += 1) {
-      if (chars[i] !== "\n") chars[i] = " ";
+    const limit = Math.min(to, length);
+    if (limit <= from) return;
+    if (from > flushed) parts.push(source.slice(flushed, from));
+    const nl = source.indexOf("\n", from);
+    if (nl === -1 || nl >= limit) {
+      parts.push(" ".repeat(limit - from));
+    } else {
+      parts.push(source.slice(from, limit).replace(/[^\n]/g, " "));
     }
+    flushed = limit;
   };
   while (index < length) {
-    const char = chars[index]!;
-    const next = chars[index + 1];
-    if (char === "/" && next === "/") {
+    const code = source.charCodeAt(index);
+    const next = source.charCodeAt(index + 1);
+    if (code === 47 && next === 47) {
       let end = index;
-      while (end < length && chars[end] !== "\n") end += 1;
+      while (end < length && source.charCodeAt(end) !== 10) end += 1;
       blank(index, end);
       index = end;
       continue;
     }
-    if (char === "/" && next === "*") {
+    if (code === 47 && next === 42) {
       let depth = 1;
       let end = index + 2;
       while (end < length && depth > 0) {
-        if (chars[end] === "/" && chars[end + 1] === "*") {
+        const c = source.charCodeAt(end);
+        const n = source.charCodeAt(end + 1);
+        if (c === 47 && n === 42) {
           depth += 1;
           end += 2;
-        } else if (chars[end] === "*" && chars[end + 1] === "/") {
+        } else if (c === 42 && n === 47) {
           depth -= 1;
           end += 2;
         } else {
@@ -2583,15 +2671,15 @@ const stripNonCode = (language: "rust" | "typescript", source: string): string =
       index = end;
       continue;
     }
-    if (char === '"' || char === "'") {
+    if (code === 34 || code === 39) {
       // Rust lifetimes ('a, 'static) are not char literals: a quote whose closing
       // mate is not exactly one character (or one escape) away stays code.
       if (
         language === "rust" &&
-        char === "'" &&
+        code === 39 &&
         !(
-          (chars[index + 1] !== "\\" && chars[index + 2] === "'") ||
-          (chars[index + 1] === "\\" &&
+          (source.charCodeAt(index + 1) !== 92 && source.charCodeAt(index + 2) === 39) ||
+          (source.charCodeAt(index + 1) === 92 &&
             /^'\\(?:x[0-9a-fA-F]{2}|u\{[^}]*\}|.)'/.test(source.slice(index, index + 10)))
         )
       ) {
@@ -2600,34 +2688,36 @@ const stripNonCode = (language: "rust" | "typescript", source: string): string =
       }
       let end = index + 1;
       while (end < length) {
-        if (chars[end] === "\\") {
+        const c = source.charCodeAt(end);
+        if (c === 92) {
           end += 2;
           continue;
         }
-        if (chars[end] === char || chars[end] === "\n") break;
+        if (c === code || c === 10) break;
         end += 1;
       }
-      const closed = chars[end] === char;
+      const closed = source.charCodeAt(end) === code;
       blank(index + 1, end);
       index = closed ? end + 1 : end;
       continue;
     }
-    if (language === "typescript" && char === "`") {
+    if (language === "typescript" && code === 96) {
       let end = index + 1;
       while (end < length) {
-        if (chars[end] === "\\") {
+        const c = source.charCodeAt(end);
+        if (c === 92) {
           end += 2;
           continue;
         }
-        if (chars[end] === "`") break;
+        if (c === 96) break;
         end += 1;
       }
-      const closed = chars[end] === "`";
+      const closed = source.charCodeAt(end) === 96;
       blank(index + 1, end);
       index = closed ? end + 1 : end;
       continue;
     }
-    if (language === "rust" && (char === "r" || char === "b") && /[#"]/.test(next ?? "")) {
+    if (language === "rust" && (code === 114 || code === 98) && (next === 35 || next === 34)) {
       const rawMatch = /^(?:b?r)(#*)"/.exec(source.slice(index, index + 12));
       if (rawMatch !== null) {
         const terminator = `"${"#".repeat(rawMatch[1]!.length)}`;
@@ -2642,7 +2732,9 @@ const stripNonCode = (language: "rust" | "typescript", source: string): string =
     }
     index += 1;
   }
-  return chars.join("");
+  if (flushed === 0) return source;
+  if (flushed < length) parts.push(source.slice(flushed));
+  return parts.join("");
 };
 
 interface SymbolScanHit {
@@ -2859,20 +2951,54 @@ const scanTypeScriptFile = (
   return hits;
 };
 
-const scanWorkspaceSymbols = Effect.fn("WorkspaceHandlers.scanWorkspaceSymbols")(function* (
+const rawSourceFromText = (text: string): string =>
+  text.includes("\r")
+    ? splitSourceLines(text).join("\n")
+    : text.endsWith("\n")
+      ? text.slice(0, -1)
+      : text;
+
+// Hot-path per-file symbol scanner inside traced ec_ws_symbols.
+const scanWorkspaceSymbols = Effect.fnUntraced(function* (
   graph: Effect.Success<ReturnType<typeof makeWorkspaceSymbolGraph>>,
   file: string,
   language: "rust" | "typescript",
-  sourceLines: ReadonlyArray<string>,
+  text: string,
   wantedName: string | undefined,
+  keepResolvedModule?: (module: string) => boolean,
 ) {
-  const source = sourceLines.join("\n");
+  if (
+    language === "typescript" &&
+    keepResolvedModule !== undefined &&
+    !text.includes("./") &&
+    !text.includes("../") &&
+    !text.includes("@egresscode/")
+  ) {
+    return [];
+  }
+  const source = rawSourceFromText(text);
   const code = stripNonCode(language, source);
+  const bindings =
+    language === "rust" ? scanRustBindings(code) : scanTypeScriptBindings(code, source);
+  let reachableSources: Set<string> | undefined;
+  if (language === "typescript" && keepResolvedModule !== undefined) {
+    const checkedSources = new Set<string>();
+    for (const binding of bindings) {
+      const specifier = binding.source;
+      if (specifier === undefined || !/^(?:\.\.?\/|@egresscode\/)/.test(specifier)) continue;
+      if (checkedSources.has(specifier)) continue;
+      checkedSources.add(specifier);
+      if (yield* graph.canReachScope(file, specifier, keepResolvedModule)) {
+        reachableSources ??= new Set();
+        reachableSources.add(specifier);
+      }
+    }
+    if (reachableSources === undefined) return [];
+  }
+  const sourceLines = splitSourceLines(text);
   const codeLines = code.split("\n");
   const hits: SymbolScanHit[] = [];
   const definitions: Array<Set<string>> = codeLines.map(() => new Set());
-  const bindings =
-    language === "rust" ? scanRustBindings(code) : scanTypeScriptBindings(code, source);
   const resolvedBindings = new Map<string, string>();
   const lineStarts = [0];
   if (bindings.length > 0) {
@@ -2892,6 +3018,12 @@ const scanWorkspaceSymbols = Effect.fn("WorkspaceHandlers.scanWorkspaceSymbols")
     const index = lineIndexAt(binding.offset);
     definitions[index]!.add(binding.local);
     definitions[lineIndexAt(binding.importedOffset)]!.add(binding.imported);
+    if (
+      reachableSources !== undefined &&
+      (binding.source === undefined || !reachableSources.has(binding.source))
+    ) {
+      continue;
+    }
     const resolved = yield* graph.resolveBinding(file, language, binding, wantedName);
     const wildcard = binding.local === "*";
     if (wildcard && wantedName !== undefined && resolved === undefined) continue;
@@ -2922,6 +3054,13 @@ const scanWorkspaceSymbols = Effect.fn("WorkspaceHandlers.scanWorkspaceSymbols")
       ...(resolved === undefined ? {} : { resolvedModule: resolved.file }),
     });
   }
+  // Only resolved binding hits, and references inheriting an import binding's module, can
+  // pass the filter, so a file without a kept binding hit cannot contribute anything.
+  if (
+    keepResolvedModule !== undefined &&
+    !hits.some((hit) => hit.resolvedModule !== undefined && keepResolvedModule(hit.resolvedModule))
+  )
+    return [];
   if (language === "rust") scanRustFile(codeLines, sourceLines, wantedName, hits, definitions);
   else scanTypeScriptFile(codeLines, sourceLines, wantedName, hits, definitions);
   if (wantedName !== undefined) {
@@ -3630,87 +3769,110 @@ const handlers = {
         let analyzedSymbols = false;
         let searchedOther = false;
         let skippedOversized = false;
-        for (const candidate of candidates) {
-          const inScope = fileInSearchScope(candidate.path, scope.relative);
-          const language = languageOf(candidate.path);
-          const isSymbolLanguage = SYMBOL_LANGUAGES.has(language);
-          if (!isSymbolLanguage && input.name === undefined) continue;
-          const size = candidate.size ?? 0;
-          if (size > MAX_SEARCH_FILE_BYTES) {
-            skippedOversized = true;
-            continue;
-          }
-          const text = yield* readWorkspaceSymbolSource(scope.root, candidate.path);
-          if (text === undefined || isBinaryText(text)) continue;
-          const sourceLines = splitSourceLines(text);
-          if (isSymbolLanguage) {
-            analyzedSymbols ||= inScope;
-            const scanLanguage = language === "rust" ? "rust" : "typescript";
-            const scanned = yield* scanWorkspaceSymbols(
-              graph,
-              candidate.path,
-              scanLanguage,
-              sourceLines,
-              input.name,
-            );
-            let fileCount = 0;
-            for (const hit of scanned) {
-              if (
-                !inScope &&
-                (hit.resolvedModule === undefined ||
-                  !fileInSearchScope(hit.resolvedModule, scope.relative))
-              )
-                continue;
-              if (inScope && diagnosticsRequested && input.name !== undefined) {
-                const rank =
-                  (hit.matchRank ?? 0) * 2 +
-                  Number(hit.relationKind === "import" || hit.kind === "reference");
-                diagnosticMatches.set(
-                  candidate.path,
-                  Math.min(rank, diagnosticMatches.get(candidate.path) ?? Infinity),
-                );
+        const keepInScope = (module: string) => fileInSearchScope(module, scope.relative);
+        const scanConcurrency = 16;
+        for (let offset = 0; offset < candidates.length; offset += scanConcurrency) {
+          const chunk = candidates.slice(offset, offset + scanConcurrency);
+          const chunkOutcomes = yield* Effect.forEach(
+            chunk,
+            (candidate) =>
+              Effect.gen(function* () {
+                const inScope = fileInSearchScope(candidate.path, scope.relative);
+                const language = languageOf(candidate.path);
+                const isSymbolLanguage = SYMBOL_LANGUAGES.has(language);
+                if (!isSymbolLanguage && input.name === undefined) return undefined;
+                const size = candidate.size ?? 0;
+                if (size > MAX_SEARCH_FILE_BYTES) {
+                  return { kind: "oversized" as const };
+                }
+                const text = yield* readWorkspaceSymbolSource(scope.root, candidate.path);
+                if (text === undefined || isBinaryText(text)) return undefined;
+                if (isSymbolLanguage) {
+                  const scanLanguage = language === "rust" ? "rust" : "typescript";
+                  const scanned = yield* scanWorkspaceSymbols(
+                    graph,
+                    candidate.path,
+                    scanLanguage,
+                    text,
+                    input.name,
+                    inScope ? undefined : keepInScope,
+                  );
+                  if (!inScope && scanned.length === 0) return undefined;
+                  return { kind: "symbol" as const, path: candidate.path, inScope, scanned };
+                }
+                const sourceLines = splitSourceLines(text);
+                const matcher = new RegExp(`\\b${escapeRegExp(input.name!)}\\b`, "g");
+                const found = searchFileLines(sourceLines, matcher, 0);
+                return { kind: "other" as const, path: candidate.path, found };
+              }),
+            { concurrency: scanConcurrency },
+          );
+          for (const outcome of chunkOutcomes) {
+            if (outcome === undefined) continue;
+            if (outcome.kind === "oversized") {
+              skippedOversized = true;
+              continue;
+            }
+            if (outcome.kind === "symbol") {
+              analyzedSymbols ||= outcome.inScope;
+              let fileCount = 0;
+              for (const hit of outcome.scanned) {
+                if (
+                  !outcome.inScope &&
+                  (hit.resolvedModule === undefined ||
+                    !fileInSearchScope(hit.resolvedModule, scope.relative))
+                )
+                  continue;
+                if (outcome.inScope && diagnosticsRequested && input.name !== undefined) {
+                  const rank =
+                    (hit.matchRank ?? 0) * 2 +
+                    Number(hit.relationKind === "import" || hit.kind === "reference");
+                  diagnosticMatches.set(
+                    outcome.path,
+                    Math.min(rank, diagnosticMatches.get(outcome.path) ?? Infinity),
+                  );
+                }
+                if (kind !== "all" && hit.kind !== kind) continue;
+                fileCount += 1;
+                if (input.name !== undefined || collected.length < MAX_SYMBOL_HITS) {
+                  collected.push({
+                    file: outcome.path,
+                    line: hit.line,
+                    column: hit.column,
+                    context: hit.context,
+                    kind: hit.kind,
+                    ...(hit.relationKind === undefined ? {} : { relationKind: hit.relationKind }),
+                    ...(hit.sourceModule === undefined ? {} : { sourceModule: hit.sourceModule }),
+                    ...(hit.matchRank === undefined ? {} : { matchRank: hit.matchRank }),
+                    name: hit.name,
+                  });
+                }
               }
-              if (kind !== "all" && hit.kind !== kind) continue;
-              fileCount += 1;
-              collected.push({
-                file: candidate.path,
-                line: hit.line,
-                column: hit.column,
-                context: hit.context,
-                kind: hit.kind,
-                ...(hit.relationKind === undefined ? {} : { relationKind: hit.relationKind }),
-                ...(hit.sourceModule === undefined ? {} : { sourceModule: hit.sourceModule }),
-                ...(hit.matchRank === undefined ? {} : { matchRank: hit.matchRank }),
-                name: hit.name,
-              });
-            }
-            if (fileCount > 0) {
-              perFileTotals.set(
-                candidate.path,
-                (perFileTotals.get(candidate.path) ?? 0) + fileCount,
-              );
-              totalObserved += fileCount;
-            }
-          } else {
-            searchedOther = true;
-            const matcher = new RegExp(`\\b${escapeRegExp(input.name!)}\\b`, "g");
-            const found = searchFileLines(sourceLines, matcher, 0);
-            for (const hit of found.hits) {
-              collected.push({
-                file: candidate.path,
-                line: hit.line,
-                column: hit.column,
-                context: hit.context,
-                kind: "match",
-                name: input.name,
-              });
-            }
-            if (found.total > 0) {
-              perFileTotals.set(
-                candidate.path,
-                (perFileTotals.get(candidate.path) ?? 0) + found.total,
-              );
-              totalObserved += found.total;
+              if (fileCount > 0) {
+                perFileTotals.set(outcome.path, (perFileTotals.get(outcome.path) ?? 0) + fileCount);
+                totalObserved += fileCount;
+              }
+            } else {
+              searchedOther = true;
+              for (const hit of outcome.found.hits) {
+                if (input.name !== undefined || collected.length < MAX_SYMBOL_HITS) {
+                  collected.push({
+                    file: outcome.path,
+                    line: hit.line,
+                    column: hit.column,
+                    context: hit.context,
+                    kind: "match",
+                    name: input.name,
+                  });
+                }
+              }
+              if (outcome.found.total > 0) {
+                perFileTotals.set(
+                  outcome.path,
+                  (perFileTotals.get(outcome.path) ?? 0) + outcome.found.total,
+                );
+                totalObserved += outcome.found.total;
+              }
             }
           }
         }
