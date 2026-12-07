@@ -91,4 +91,39 @@ describe("selectWorkLogRowOutput", () => {
       call: null,
     });
   });
+
+  it("cards a fetched ec_verify_diff result and keeps failed calls raw", () => {
+    const args = { baseRef: "abc1234", scopedOnly: true, paths: ["src/a.ts"] };
+    const output = JSON.stringify({
+      runId: "run",
+      cwd: "/repo",
+      status: "passed",
+      startedAt: "2026-12-06T00:00:00Z",
+      completedAt: "2026-12-06T00:00:01Z",
+      checks: [],
+      diagnostics: [],
+      truncated: false,
+    });
+    const projectedItem = {
+      ...tool("eccode.ec_verify_diff", args, undefined),
+      outputOmitted: true,
+    };
+    const selected = select({
+      projectedItem,
+      fetchSettled: true,
+      fetchedItem: tool("eccode.ec_verify_diff", args, output),
+    });
+    expect(selected.parsedVerifyDiff?.status).toBe("passed");
+    expect(selected.parsedWorkspace).toBeNull();
+    expect(selected.call?.args?.map(([key]) => key)).toEqual(["paths"]);
+    const failed = select({
+      projectedItem,
+      rowFailed: true,
+      fetchSettled: true,
+      fetchedItem: tool("eccode.ec_verify_diff", args, output),
+    });
+    expect(failed.parsedVerifyDiff).toBeNull();
+    expect(failed.call?.args?.map(([key]) => key)).toEqual(Object.keys(args));
+    expect(select({ projectedItem }).parsedVerifyDiff).toBeNull();
+  });
 });

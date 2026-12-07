@@ -3,6 +3,7 @@ import { unwrapMcpWrapperToolCall } from "@egresscode/shared/ecMcpToolPresentati
 
 import {
   isEcToolCall,
+  isEcVerifyDiffWorkEntry,
   matchesEcWorkEntry,
   parseHeaderFlag,
   type ToolDiffHeaderFlag,
@@ -66,9 +67,9 @@ export function nativeSearchToolId(input: ToolIdentity): NativeSearchToolId | nu
     : null;
 }
 
-/** Rows that render a workspace card skip the plain read-path shortcut. */
+/** Rows that render a workspace or verification card skip the plain read-path shortcut. */
 export function isToolWorkspaceCardWorkEntry(entry: ToolWorkEntry): boolean {
-  if (isEcWorkspaceWorkEntry(entry)) return true;
+  if (isEcWorkspaceWorkEntry(entry) || isEcVerifyDiffWorkEntry(entry)) return true;
   const payload = entry.structuredPayload;
   return (
     payload?.type === "dynamic_tool" &&

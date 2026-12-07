@@ -17,6 +17,8 @@ const GENERIC_NAME = /^(?:tool|running tool|tool call|terminal)$/i;
 const DIFF_LABEL = /^(?:diff|diffing|diffed) the workspace$/i;
 const REPLACE_LABEL =
   /^(?:edit|editing|edited|stopped editing|declined to edit|failed to edit) workspace files$/i;
+const VERIFY_DIFF_LABEL =
+  /^(?:verify|verifying|verified|stopped verifying|declined to verify|failed to verify) the diff$/i;
 
 function isNamedTool(name: string | null | undefined): name is string {
   return !!name?.trim() && !GENERIC_NAME.test(name.trim());
@@ -39,6 +41,10 @@ export function isEcWsReplaceToolCall(input: ToolIdentity): boolean {
   return isEcToolCall(input, "ec_ws_replace", REPLACE_LABEL);
 }
 
+export function isEcVerifyDiffToolCall(input: ToolIdentity): boolean {
+  return isEcToolCall(input, "ec_verify_diff", VERIFY_DIFF_LABEL);
+}
+
 export type ToolWorkEntry = Pick<
   WorkLogPresentationEntry,
   "label" | "toolTitle" | "toolData" | "structuredPayload" | "detail"
@@ -51,6 +57,11 @@ export function isEcWsReplaceWorkEntry(entry: ToolWorkEntry): boolean {
 
 export function isEcDiffWorkEntry(entry: ToolWorkEntry): boolean {
   return matchesEcWorkEntry(entry, "ec_diff", DIFF_LABEL);
+}
+
+export function isEcVerifyDiffWorkEntry(entry: ToolWorkEntry): boolean {
+  if (entry.itemType !== undefined && entry.itemType !== "dynamic_tool") return false;
+  return matchesEcWorkEntry(entry, "ec_verify_diff", VERIFY_DIFF_LABEL);
 }
 
 export function isEcLessonReadWorkEntry(entry: ToolWorkEntry): boolean {

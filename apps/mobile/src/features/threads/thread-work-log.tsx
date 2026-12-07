@@ -74,6 +74,7 @@ import { isToolWorkspaceCardWorkEntry } from "@egresscode/client-runtime/work-lo
 import { selectWorkLogRowOutput } from "./work-log-row-output";
 import { ToolCallArgsView, ToolDiffOutputView } from "./tool-diff-output";
 import { ToolWorkspaceOutputView } from "./tool-workspace-output";
+import { ToolVerifyDiffOutputView } from "./tool-verify-diff-output";
 import { useMarkdownCodeHighlight } from "./markdownCodeHighlightState";
 import { highlightCommand, type HighlightedLines } from "../../lib/highlights";
 import {
@@ -1201,6 +1202,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
     fetchedOutput: outputState,
     parsedDiff,
     parsedWorkspace,
+    parsedVerifyDiff,
     call,
   } = selectWorkLogRowOutput({
     expanded,
@@ -1529,6 +1531,13 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
             {parsedDiff ? (
               <View className={cn((callHasLines || fullDetail) && "mt-1.5")}>
                 <ToolDiffOutputView diff={parsedDiff} />
+              </View>
+            ) : parsedVerifyDiff ? (
+              <View className={cn((callHasLines || fullDetail) && "mt-1.5")}>
+                <ToolVerifyDiffOutputView
+                  result={parsedVerifyDiff}
+                  workspaceRoot={props.workspaceRoot}
+                />
               </View>
             ) : parsedWorkspace ? (
               <View className={cn((callHasLines || fullDetail) && "mt-1.5")}>
