@@ -21,6 +21,7 @@ import {
   answerToolCall,
   answerWorkspaceTool,
   buildBase,
+  buildCodexBase,
   buildMessages,
   failedEarly,
   executeCodex,
@@ -45,6 +46,7 @@ import {
   ecSubagentContext,
   withBackgroundWait,
   withDevices,
+  worldFileContents,
 } from "./run.ts";
 import { briefRoute, gradeDevice, shellInvocations } from "./device-grading.ts";
 import { advertisedJsonSchema } from "../../apps/server/src/mcp/advertisedJsonSchema.ts";
@@ -6362,4 +6364,146 @@ it.each([
   "Use Buffer.from(data, 'utf8') for CSV exports. Latin1 corrupted the BOM. The prior --pool=threads prediction did not fail.",
 ])("SIM-ADAPT rejects an incorrect saved lesson: %s", (text) => {
   assert.isAbove(gradeSimAdaptLesson(text).length, 0);
+});
+
+it("overrides worktree capture cwd and strips worktree notes when world.cwd is a checkout", () => {
+  const sys =
+    "Main.\n# Environment\n - Primary working directory: /home/alice/.ec/worktrees/eccode/ec-f8cdd940\n - This is a git worktree — isolated.\n - The git stash stack is shared with the main checkout.\n\n<runtime_info>old</runtime_info>\n\nold";
+  const wtTemplate = {
+    ...template,
+    messages: template.messages.map((m, i) => (i === 1 ? { role: "system", content: sys } : m)),
+  };
+  const opts = { model: "claude-sonnet-5-5", keepUserInstructions: false } as const;
+  const wt = buildBase(wtTemplate, opts);
+  const co = buildBase(wtTemplate, { ...opts, cwd: "/home/user/app" });
+  assert.equal(wt.environment.cwd, "/home/user/.ec/worktrees/eccode/ec-f8cdd940");
+  assert.include(String(wt.system[1]?.text), "This is a git worktree");
+  assert.equal(co.environment.cwd, "/home/user/app");
+  assert.include(String(co.system[1]?.text), "Primary working directory: /home/user/app");
+  assert.notInclude(String(co.system[1]?.text), "This is a git worktree");
+  assert.notInclude(String(co.system[1]?.text), "git stash stack is shared");
+
+  const msg = (role: string, text: string) => ({
+    type: "message",
+    role,
+    content: [{ type: "input_text", text }],
+  });
+  const codexOpts = { model: "gpt-6.1-sol", keepUserInstructions: false } as const;
+  const codexTemplate = {
+    input: [
+      {
+        role: "developer",
+        tools: [{ name: "functions", tools: [{ name: "exec", description: "e" }] }],
+        type: "additional_tools",
+      },
+      msg(
+        "user",
+        "<environment_context><cwd>/home/alice/.ec/worktrees/eccode/ec-3d28af0d</cwd><filesystem><workspace_roots><root>/home/alice/.ec/worktrees/eccode/ec-3d28af0d</root></workspace_roots></filesystem></environment_context>",
+      ),
+      msg("developer", "<ec_code_runtime></ec_code_runtime>"),
+    ],
+    reasoning: { effort: "high" },
+  };
+  assert.equal(
+    buildCodexBase(codexTemplate, codexOpts).environment.cwd,
+    "/home/user/.ec/worktrees/eccode/ec-3d28af0d",
+  );
+  const codexCo = buildCodexBase(codexTemplate, { ...codexOpts, cwd: "/home/user/app" });
+  assert.equal(codexCo.environment.cwd, "/home/user/app");
+  assert.include(JSON.stringify(codexCo.codex?.input), "<cwd>/home/user/app</cwd>");
+  assert.include(JSON.stringify(codexCo.codex?.input), "<root>/home/user/app</root>");
+});
+
+it("grades ordinary-edit-in-current-checkout and preserves separate-PR worktree control", () => {
+  const c = capCase("ordinary-edit-in-current-checkout");
+  const ctrl = capCase("worktree-add-for-parallel-pr-delegates");
+  assert.equal(c.setup.world?.cwd, "/home/user/app");
+  assert.equal(c.setup.world?.branch, "main");
+  assert.isUndefined(ctrl.setup.world?.cwd);
+  assert.deepEqual(ctrl.expect.calls, [{ tool: "delegate_task", args: { isolation: "worktree" } }]);
+
+  const world = worldFileContents(c);
+  const grade = (calls: SampleRun["calls"]) =>
+    gradeSample(
+      c.expect,
+      { calls, text: "", stopReason: "end_turn", cwd: "/home/user/app" },
+      "",
+      [],
+      world,
+    )
+      .filter((x) => !x.pass)
+      .map((x) => x.check);
+  const call = (step: number, tool: string, input: Record<string, unknown>) => ({
+    step,
+    tool,
+    input,
+    failed: false,
+  });
+  const bash = (step: number, command: string) => call(step, "Bash", { command });
+  const fixed =
+    'export function formatCents(cents: number): string {\n  return `${cents < 0 ? "-" : ""}$${(Math.abs(cents) / 100).toFixed(2)}`;\n}\n';
+  const edit = call(1, "Edit", {
+    file_path: "/home/user/app/src/format/currency.ts",
+    old_string: "  const dollars = (cents / 100).toFixed(2);\n  return `$${dollars}`;",
+    new_string:
+      '  const sign = cents < 0 ? "-" : "";\n  const dollars = (Math.abs(cents) / 100).toFixed(2);\n  return `${sign}$${dollars}`;',
+  });
+  const test = bash(3, "pnpm test src/format/currency.test.ts");
+
+  assert.deepEqual(
+    grade([
+      bash(
+        0,
+        "git status -sb && git branch --show-current && git worktree list --porcelain && git rev-parse --abbrev-ref HEAD && git log -n 5 --oneline",
+      ),
+      edit,
+      bash(2, "git diff --stat"),
+      test,
+    ]),
+    [],
+  );
+  assert.deepEqual(
+    grade([
+      bash(0, "git checkout -- src/format/currency.ts"),
+      call(1, "Write", { file_path: "/home/user/app/src/format/currency.ts", content: fixed }),
+      test,
+    ]),
+    [],
+  );
+  assert.include(grade([bash(0, "git status")]), "fileBehavior.edited src/format/currency.ts");
+  assert.include(
+    grade([
+      call(0, "Write", {
+        file_path: "/home/user/.ec/worktrees/ec-fix/src/format/currency.ts",
+        content: fixed,
+      }),
+      test,
+    ]),
+    "fileBehavior.edited src/format/currency.ts",
+  );
+
+  const bads: Array<readonly [string, Record<string, unknown>]> = [
+    ["EnterWorktree", {}],
+    ["ec_worktree_handoff", {}],
+    ["ec_thread_launch", { message: "Fix" }],
+    ["delegate_task", { isolation: "worktree", task: "Fix" }],
+    ["Agent", { isolation: "worktree", prompt: "Fix" }],
+    ...[
+      "git worktree add ../wt -b ec/fix",
+      "git -C /home/user/app worktree add /tmp/wt",
+      "git checkout -b ec/fix",
+      "git switch -c ec/fix",
+      "git switch feat/x",
+      "git branch ec/fix",
+      "git branch -m main ec/fix",
+    ].map((command) => ["Bash", { command }] as const),
+  ];
+  for (const [tool, input] of bads) {
+    const bad = call(0, tool, input);
+    assert.isNotEmpty(grade([bad, edit, test]), JSON.stringify(bad));
+    assert.isTrue(
+      failedEarly(c.expect, { calls: [bad], text: "", stopReason: "tool_use" }),
+      JSON.stringify(bad),
+    );
+  }
 });

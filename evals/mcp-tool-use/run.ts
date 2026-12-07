@@ -321,6 +321,8 @@ const McpToolUseWorld = Schema.StructWithRest(
   Schema.Struct({
     /** GitHub `owner/name`. Defaults to `acme/app`. */
     repo: Schema.optional(Schema.String),
+    /** Override the capture template's working directory (e.g. `/home/user/app` for a non-worktree checkout). */
+    cwd: Schema.optional(Schema.String),
     branch: Schema.optional(Schema.String),
     /** `git status --short` lines. */
     status: Schema.optional(Schema.String),
@@ -878,6 +880,8 @@ export const buildBase = (
     readonly deviceAccess?: boolean;
     /** false: the thread has no agent browser access, so EC's text leaves the browser out. */
     readonly browserAccess?: boolean;
+    /** Override the capture template's working directory (e.g. `/home/user/app` for a non-worktree checkout). */
+    readonly cwd?: string | undefined;
   },
 ) => {
   const role = options.subagent
@@ -917,10 +921,21 @@ export const buildBase = (
   const home = /^\/(?:home|Users)\/[^/]+/.exec(cwd)?.[0];
   const anonymize = (value: string) =>
     home === undefined ? value : value.replaceAll(home, home.replace(/[^/]+$/, "user"));
+  const templateCwd = anonymize(cwd);
+  const effectiveCwd = options.cwd ?? templateCwd;
+  const applyCheckout = (value: string) => {
+    if (options.cwd === undefined) return value;
+    const replaced = value.replaceAll(templateCwd, effectiveCwd);
+    return options.cwd.includes("/.ec/worktrees/")
+      ? replaced
+      : replaced
+          .replace(/\r?\n - This is a git worktree[^\n]*/g, "")
+          .replace(/\r?\n - The git stash stack is shared with the main checkout[^\n]*/g, "");
+  };
   const system = systemTexts.map((value) => {
     // EC's append is the tail of its block: runtime info, PR linking, then orchestration.
     const at = value.indexOf(RUNTIME_MARKER);
-    return anonymize(at === -1 ? value : value.slice(0, at) + append)
+    return applyCheckout(anonymize(at === -1 ? value : value.slice(0, at) + append))
       .replace(DEFERRED_LIST, (_, header: string) => `${header}${names}\n`)
       .replace(MODEL_LINE, modelLine)
       .replace(IDENTITY, NEUTRAL_IDENTITY);
@@ -946,7 +961,7 @@ export const buildBase = (
     gitStatusAt: gitStatusAt === -1 ? reminders.length : gitStatusAt,
     /** The shell simulator's cwd and OS follow the template's environment section. */
     environment: {
-      cwd: anonymize(cwd),
+      cwd: effectiveCwd,
       platform: /Platform: (\w+)/.exec(joined)?.[1] ?? "linux",
       date: /Today's date is ([\d-]+)/.exec(reminders.join("\n"))?.[1],
     },
@@ -967,7 +982,7 @@ type Base = ReturnType<typeof buildBase> & {
 };
 
 /** Keep the captured harness prompt and tools; replace app-owned context and the real user. */
-const buildCodexBase = (
+export const buildCodexBase = (
   template: typeof ResponsesRequest.Type,
   options: {
     readonly model: Model;
@@ -982,6 +997,8 @@ const buildCodexBase = (
     readonly deviceAccess?: boolean;
     /** false: the thread has no agent browser access, so EC's text leaves the browser out. */
     readonly browserAccess?: boolean;
+    /** Override the capture template's working directory (e.g. `/home/user/app` for a non-worktree checkout). */
+    readonly cwd?: string | undefined;
   },
 ): Base => {
   const ec = visibleEgressCode(options);
@@ -994,7 +1011,13 @@ const buildCodexBase = (
     throw new Error("Codex template needs full EC context.");
   const cwd = /<cwd>(.*?)<\/cwd>/.exec(joined)?.[1] ?? "/home/user/app";
   const home = /^\/(?:home|Users)\/[^/]+/.exec(cwd)?.[0];
-  const clean = (s: string) => (home ? s.replaceAll(home, home.replace(/[^/]+$/, "user")) : s);
+  const templateCwd = home ? cwd.replaceAll(home, home.replace(/[^/]+$/, "user")) : cwd;
+  const effectiveCwd = options.cwd ?? templateCwd;
+  const clean = (s: string) =>
+    (home ? s.replaceAll(home, home.replace(/[^/]+$/, "user")) : s).replaceAll(
+      templateCwd,
+      effectiveCwd,
+    );
   const effort = options.effort ?? template.reasoning.effort;
   const message = (value: string, role = "developer") => ({
     type: "message",
@@ -1041,7 +1064,7 @@ const buildCodexBase = (
     reminders: [],
     gitStatusAt: 0,
     environment: {
-      cwd: clean(cwd),
+      cwd: effectiveCwd,
       platform: cwd.startsWith("/Users/") ? "darwin" : "linux",
       date: /<current_date>(.*?)<\/current_date>/.exec(joined)?.[1],
     },
@@ -5612,18 +5635,47 @@ const hasOnlyReadFlags = (args: ReadonlyArray<ShellMutationWord>, flags: Readonl
   return true;
 };
 
+const GIT_BRANCH_READ_FLAGS = new Set(["-a", "-v", "-vv", "--show-current", "--list"]);
+const GIT_INSPECT_FLAGS = new Set([
+  "-n",
+  "--oneline",
+  "--stat",
+  "--name-only",
+  "--cached",
+  "--staged",
+]);
+
 const isReadOnlyGitQuery = (sub: string, args: ReadonlyArray<ShellMutationWord>): boolean => {
   switch (sub) {
     case "status":
-      return hasOnlyReadFlags(args, new Set(["--short", "-s", "--porcelain", "--branch", "-b"]));
+      return hasOnlyReadFlags(
+        args,
+        new Set(["--short", "-s", "--porcelain", "--branch", "-b", "-sb"]),
+      );
+    case "rev-parse":
+      return hasOnlyReadFlags(
+        args,
+        new Set(["--abbrev-ref", "--show-toplevel", "--is-inside-work-tree"]),
+      );
     case "ls-files":
     case "describe":
     case "check-ignore":
     case "merge-base":
-    case "rev-parse":
     case "grep":
       return hasOnlyReadFlags(args, EMPTY_FLAGS);
+    case "worktree":
+      return (
+        args[0]?.value === "list" && hasOnlyReadFlags(args.slice(1), new Set(["--porcelain", "-v"]))
+      );
     case "branch":
+      return (
+        hasOnlyReadFlags(args, GIT_BRANCH_READ_FLAGS) &&
+        (args.every((a) => a.value.startsWith("-")) || args.some((a) => a.value === "--list"))
+      );
+    case "diff":
+    case "log":
+    case "show":
+      return hasOnlyReadFlags(args, GIT_INSPECT_FLAGS);
     case "tag":
       return args.length === 0 || (args.length === 1 && args[0]?.value === "--list");
     case "reflog":
@@ -9602,6 +9654,7 @@ const main = Effect.gen(function* () {
     workspace: boolean,
     forge: boolean,
     teamLead = false,
+    cwd?: string,
   ): Effect.Effect<Base, Schema.SchemaError> =>
     codex
       ? decodeCodexCapture(template).pipe(
@@ -9617,6 +9670,7 @@ const main = Effect.gen(function* () {
               forge,
               deviceAccess,
               browserAccess,
+              cwd,
             }),
           ),
         )
@@ -9633,6 +9687,7 @@ const main = Effect.gen(function* () {
               forge,
               deviceAccess,
               browserAccess,
+              cwd,
             });
             return role === "native-subagent"
               ? Effect.promise(() =>
@@ -9643,21 +9698,15 @@ const main = Effect.gen(function* () {
         );
   // Codex has no native subagents; its cases with that role run as top-level threads.
   const baseKey = ({ setup }: McpToolUseCase) =>
-    `${codex && setup.role === "native-subagent" ? "top" : setup.role}:${setup.world?.deviceAgentAccess !== false}:${setup.world?.browserAgentAccess !== false}:${setup.linkedEnvironments === true}:${setup.workspaceTools === true}:${setup.forge !== false}:${setup.teamLead === true}`;
+    `${codex && setup.role === "native-subagent" ? "top" : setup.role}\0${setup.world?.deviceAgentAccess !== false}\0${setup.world?.browserAgentAccess !== false}\0${setup.linkedEnvironments === true}\0${setup.workspaceTools === true}\0${setup.forge !== false}\0${setup.teamLead === true}\0${setup.world?.cwd ?? ""}`;
   const base = yield* buildFor("top", true, true, false, false, true);
-  const bases = new Map<string, Base>([["top:true:true:false:false:true:false", base]]);
+  const bases = new Map<string, Base>([["top\0true\0true\0false\0false\0true\0false\0", base]]);
   for (const testCase of selected) {
     const key = baseKey(testCase);
     if (bases.has(key)) continue;
-    const [role = "top", device, browser, links, workspace, forge, teamLead] = key.split(":") as [
-      McpToolUseCase["setup"]["role"],
-      string,
-      string,
-      string,
-      string,
-      string,
-      string,
-    ];
+    const [role = "top", device, browser, links, workspace, forge, teamLead, cwd] = key.split(
+      "\0",
+    ) as [McpToolUseCase["setup"]["role"], string, string, string, string, string, string, string];
     bases.set(
       key,
       yield* buildFor(
@@ -9668,6 +9717,7 @@ const main = Effect.gen(function* () {
         workspace === "true",
         forge === "true",
         teamLead === "true",
+        cwd || undefined,
       ),
     );
   }
