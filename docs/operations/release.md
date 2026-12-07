@@ -607,6 +607,21 @@ commit a version bump to `main`. Only run it when a real nightly release is acce
 Manual `channel=stable` is also a real stable-channel release. Omitting signing secrets only makes
 platform artifacts unsigned; it does not prevent publication.
 
+### Local Windows installer handoff
+
+Locally built Windows installers are handed off through the primary checkout's Git-ignored
+`release/` directory. On the maintainer workstation this is `C:\Github\EgressCode\release`; the path
+is workstation-specific, not a requirement for other maintainers.
+
+- Builds may stage in isolated worktrees or scratch directories. Staging is disposable, not delivery.
+- Copy the finished versioned installer (for example `EgressCode-0.1.35-x64.exe`) and its SHA-256
+  checksum into `release/`, then recompute the copied installer's digest and confirm it matches.
+- The mapped update feed on that workstation, `Z:\HWSCH\Web\egresscode-updates`, is a separate
+  distribution destination, not the default local handoff. Write to it, or any other mapped update
+  feed, only when explicitly asked.
+
+This handoff does not change GitHub publication or the desktop builder's behavior.
+
 ## 2) Apple signing + notarization setup (macOS)
 
 Required secrets used by the workflow:
