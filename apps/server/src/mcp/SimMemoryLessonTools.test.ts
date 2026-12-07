@@ -70,7 +70,6 @@ const makeLayer = (
   const shell = { ...liveThreadShell(threadId), projectId };
   const row = (id: ProjectId, root: string) => ({ projectId: id, workspaceRoot: root });
   const baseServices = Layer.mergeAll(
-    NodeServices.layer,
     ServerConfig.layerTest(workspaceRoot, { prefix: "ec-sim-lesson-tools-" }),
     Layer.succeed(McpInvocationContext.McpInvocationContext, {
       ...invocation,
@@ -120,7 +119,7 @@ const makeLayer = (
       }),
     }),
     Layer.succeed(VcsProcess.VcsProcess, VcsProcess.VcsProcess.of({ run: gitless })),
-  );
+  ).pipe(Layer.provideMerge(NodeServices.layer));
   const simMemory = SimMemoryService.layer.pipe(
     Layer.provideMerge(SimMemoryRepository.layer.pipe(Layer.provideMerge(Sqlite.layerMemory))),
     Layer.provideMerge(baseServices),

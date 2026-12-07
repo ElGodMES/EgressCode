@@ -1869,7 +1869,10 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
               fixIncrement: 0,
               reason: "Complete review",
             };
-            const next = yield* service.requestChecklistCapExtension(scope, { ...input, reason: "Check a new patch" });
+            const next = yield* service.requestChecklistCapExtension(scope, {
+              ...input,
+              reason: "Check a new patch",
+            });
             assert.equal(next.extension, "awaiting_user");
             assert.notEqual(next.items[0]?.capRequest?.requestId, before.requestId);
             assert.deepEqual(next.items[0]?.capExtensions, [before.grant]);
@@ -2051,7 +2054,8 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
           sidecar.items[checklistItemId]!.capExtensions[0]!.reviewIncrement = 100;
           yield* fs.writeFileString(metaPath, JSON.stringify(sidecar));
           assert.equal(
-            (yield* readTeamChecklist(scratchpadScope)).items[0]?.capExtensions?.[0]?.reviewIncrement,
+            (yield* readTeamChecklist(scratchpadScope)).items[0]?.capExtensions?.[0]
+              ?.reviewIncrement,
             100,
           );
 
@@ -2119,7 +2123,12 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
             });
           }
           const rejected = yield* Effect.flip(
-            service.requestChecklistCapExtension(scope, { ...input, reason: "Over ceiling", reviewIncrement: 0, fixIncrement: 2 }),
+            service.requestChecklistCapExtension(scope, {
+              ...input,
+              reason: "Over ceiling",
+              reviewIncrement: 0,
+              fixIncrement: 2,
+            }),
           );
           assert.include(rejected.message, "maximum of 8 cap extensions");
           const ceiling = {
@@ -2379,21 +2388,23 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
       }),
     ).pipe(
       Effect.provide(
-        ProviderReplayHarness.layerWithRegistry(
-          { name: "cap-merge-back-retry" },
-          ProviderAdapterRegistry.layerFromAdapters([
-            {
-              driver: codexDriver,
-              instanceId: codexInstanceId,
-              getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
-              planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
-              openSession: () => Effect.die("No provider process needed for cap approval"),
-            },
-          ]),
-          { runEffectWorker: false },
+        Layer.mergeAll(
+          ProviderReplayHarness.layerWithRegistry(
+            { name: "cap-merge-back-retry" },
+            ProviderAdapterRegistry.layerFromAdapters([
+              {
+                driver: codexDriver,
+                instanceId: codexInstanceId,
+                getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+                planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+                openSession: () => Effect.die("No provider process needed for cap approval"),
+              },
+            ]),
+            { runEffectWorker: false },
+          ),
+          NodeServices.layer,
         ),
       ),
-      Effect.provide(NodeServices.layer),
     ),
   );
 
@@ -3295,10 +3306,18 @@ describe("OrchestratorMcpService split review circuit breaker", () => {
               decision: "approve",
             });
             harness.settleTask(replay.taskId, "completed", "Implemented.");
-            yield* mutateTeamChecklist(team, { action: "update", id: checklistItemId, status: "pending" });
+            yield* mutateTeamChecklist(team, {
+              action: "update",
+              id: checklistItemId,
+              status: "pending",
+            });
             const eighth = yield* requestFix(9);
             harness.settleTask(eighth.taskId, "completed", "Implemented.");
-            yield* mutateTeamChecklist(team, { action: "update", id: checklistItemId, status: "pending" });
+            yield* mutateTeamChecklist(team, {
+              action: "update",
+              id: checklistItemId,
+              status: "pending",
+            });
             const absolute = yield* requestFix(10).pipe(Effect.flip);
             assert.deepEqual(absolute.cap, { ...blocked, count: 8, limit: 8 });
             assert.notInclude(absolute.message, "extend_cap");

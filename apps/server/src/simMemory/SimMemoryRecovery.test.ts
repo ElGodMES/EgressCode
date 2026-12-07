@@ -84,8 +84,7 @@ const makeFixture = (options?: {
           listShells: () => Effect.die("Unexpected project shell list"),
         }),
         persistence,
-        NodeServices.layer,
-      ),
+      ).pipe(Layer.provideMerge(NodeServices.layer)),
     );
     const start = Layer.build(Sim.layer).pipe(
       Effect.provideContext(base),
