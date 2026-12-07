@@ -515,6 +515,61 @@ describe("sanitizeToolArguments", () => {
     expect(replaceAbsNoRoot.coercions).not.toContain("root_inferred_from_abs_path");
   });
 
+  it("infers an additional root from an absolute path on read-only search, map, and symbols", () => {
+    const multiRoot: McpSanitizerRootContext = {
+      defaultRoot: "C:\\Github\\EgressCode",
+      allowedRoots: ["C:\\Github\\EgressCode", "Z:\\HWSCH\\Web"],
+      platform: "win32",
+    };
+    for (const toolName of ["ec_ws_search", "ec_ws_map", "ec_ws_symbols"]) {
+      const inside = sanitizeToolArguments(
+        toolName,
+        { query: "needle", path: "z:/hwsch/web/logs" },
+        multiRoot,
+      );
+      expect(inside.args).toEqual({ query: "needle", root: "Z:\\HWSCH\\Web", path: "logs" });
+      expect(inside.coercions).toContain("root_inferred_from_abs_path");
+
+      const wholeRoot = sanitizeToolArguments(toolName, { path: "Z:\\HWSCH\\Web" }, multiRoot);
+      expect(wholeRoot.args).toEqual({ root: "Z:\\HWSCH\\Web", path: "." });
+
+      for (const outside of [
+        "Z:\\HWSCH\\Web2\\logs",
+        "Z:\\HWSCH\\Web\\..\\Secrets",
+        "Z:\\HWSCH",
+        "D:\\Other\\logs",
+      ]) {
+        const rejected = sanitizeToolArguments(toolName, { path: outside }, multiRoot);
+        expect(rejected.args.root, outside).toBeUndefined();
+        expect(rejected.coercions).not.toContain("root_inferred_from_abs_path");
+      }
+
+      const explicitRoot = sanitizeToolArguments(
+        toolName,
+        { root: "C:\\Github\\EgressCode", path: "Z:\\HWSCH\\Web\\logs" },
+        multiRoot,
+      );
+      expect(explicitRoot.args.root).toBe("C:\\Github\\EgressCode");
+      expect(explicitRoot.coercions).not.toContain("root_inferred_from_abs_path");
+
+      const confined = sanitizeToolArguments(
+        toolName,
+        { path: "Z:\\HWSCH\\Web\\logs" },
+        { ...multiRoot, worktreeConfinementRoot: "C:\\Github\\EgressCode" },
+      );
+      expect(confined.args.root).toBeUndefined();
+      expect(confined.coercions).not.toContain("root_inferred_from_abs_path");
+    }
+
+    const replace = sanitizeToolArguments(
+      "ec_ws_replace",
+      { path: "Z:\\HWSCH\\Web\\logs\\a.txt", line: 1, old: "a", new: "b" },
+      multiRoot,
+    );
+    expect(replace.args.root).toBeUndefined();
+    expect(replace.coercions).not.toContain("root_inferred_from_abs_path");
+  });
+
   it("enforces worktreeConfinementRoot against main-checkout and sibling roots", () => {
     const confinedContext: McpSanitizerRootContext = {
       defaultRoot: "C:\\Worktrees\\coder-1",

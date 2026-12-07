@@ -4544,10 +4544,16 @@ it.effect(
         const path = yield* Path.Path;
         const workspaceMain = yield* fs.makeTempDirectoryScoped({ prefix: "ec-mcp-san-main-" });
         const workspaceWorktree = yield* fs.makeTempDirectoryScoped({ prefix: "ec-mcp-san-wt-" });
+        const workspaceExtra = yield* fs.makeTempDirectoryScoped({ prefix: "ec-mcp-san-extra-" });
         const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-mcp-san-base-" });
         const stateDir = path.join(baseDir, "userdata");
         const canonicalMain = yield* fs.realPath(workspaceMain);
         const canonicalWorktree = yield* fs.realPath(workspaceWorktree);
+        const canonicalExtra = yield* fs.realPath(workspaceExtra);
+        const extraLog = path.join(canonicalExtra, "logs", "app.log");
+        yield* fs.makeDirectory(path.join(canonicalExtra, "logs"), { recursive: true });
+        yield* fs.writeFileString(extraLog, "EXTRA_NEEDLE line\n");
+        yield* fs.writeFileString(path.join(baseDir, "outside.log"), "EXTRA_NEEDLE outside\n");
 
         yield* fs.makeDirectory(path.join(workspaceMain, "sub"), { recursive: true });
         yield* fs.writeFileString(path.join(workspaceMain, "sub", "nested.txt"), "nested line\n");
@@ -4688,7 +4694,7 @@ it.effect(
             }),
           ),
           Layer.provide(serverConfigLayer),
-          Layer.provide(ServerSettings.layerTest()),
+          Layer.provide(ServerSettings.layerTest({ additionalWorkspaceRoots: [canonicalExtra] })),
           Layer.provide(
             Layer.mock(McpSessionRegistry.McpSessionRegistry)({
               resolve: (token) => Effect.succeed(scopes.get(token)),
@@ -5048,6 +5054,41 @@ it.effect(
         expect(wtAbsMainRes.error).toBeUndefined();
         expect(wtAbsMainRes.result?.isError).toBe(true);
         expect(wtAbsMainRes.result?.content?.[0]?.text).toMatch(/^invalid_request: /);
+
+        // Read-only search takes an authorized additional root from an absolute path;
+        // outside paths, a worktree-confined caller, an explicit root, and edits stay rejected.
+        const spansBeforeExtra = traced.spans.length;
+        const extraSearch = yield* callMain("ec_ws_search", {
+          query: "EXTRA_NEEDLE",
+          path: path.join(canonicalExtra, "logs"),
+        });
+        expect(extraSearch.error).toBeUndefined();
+        expect(extraSearch.result?.isError).toBe(false);
+        expect(extraSearch.result?.content?.[0]?.text).toContain("app.log");
+        const extraSpan = traced.spans
+          .slice(spansBeforeExtra)
+          .find((span) => span.name === "mcp.tool.ec_ws_search");
+        expect(
+          String(Object.fromEntries(extraSpan?.attributes ?? [])["mcp.sanitizer.coercion_kinds"]),
+        ).toContain("root_inferred_from_abs_path");
+        for (const [call, args] of [
+          [callMain, { query: "EXTRA_NEEDLE", path: baseDir }],
+          [callMain, { query: "EXTRA_NEEDLE", path: path.join(canonicalExtra, "..") }],
+          [callMain, { query: "EXTRA_NEEDLE", root: canonicalMain, path: canonicalExtra }],
+          [callWt, { query: "EXTRA_NEEDLE", path: path.join(canonicalExtra, "logs") }],
+        ] as const) {
+          const rejected = yield* call("ec_ws_search", args);
+          expect(rejected.result?.isError, JSON.stringify(args)).toBe(true);
+          expect(rejected.result?.content?.[0]?.text ?? "").not.toContain("EXTRA_NEEDLE");
+        }
+        const extraReplace = yield* callMain("ec_ws_replace", {
+          path: extraLog,
+          line: 1,
+          old: "EXTRA_NEEDLE line",
+          new: "mutated",
+        });
+        expect(extraReplace.result?.isError).toBe(true);
+        expect(yield* fs.readFileString(extraLog)).toBe("EXTRA_NEEDLE line\n");
 
         // 5. Read-only Antigravity spill-file read succeeds; replace and transcript.jsonl are rejected.
         const spillReadRes = yield* callMain("ec_ws_read", { path: spillOutputPath });

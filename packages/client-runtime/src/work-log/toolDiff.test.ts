@@ -337,6 +337,139 @@ describe("parseToolDiffOutput", () => {
   });
 });
 
+describe("parseToolDiffOutput with a provider-truncated start", () => {
+  // Antigravity keeps the last 8,000 characters of long tool text behind this marker.
+  const acpTail = (text: string) => "[Earlier output truncated]\n\n" + text.slice(-8_000);
+  const wrapped = (Arguments: Record<string, unknown>) => ({
+    toolName: "call_mcp_tool",
+    args: { ServerName: "eccode", ToolName: "ec_diff", Arguments },
+  });
+  const statRows = Array.from(
+    { length: 120 },
+    (_, index) =>
+      " .../fixtures/screenshots/very-long-binary-asset-name-" +
+      String(index).padStart(3, "0") +
+      ".png | Bin 0 -> " +
+      (1_000 + index) +
+      " bytes",
+  );
+  const statOutput = [
+    "diff L1-121/121 (working, base=HEAD~1, stat)",
+    ...statRows,
+    " 120 files changed, 0 insertions(+), 0 deletions(-)",
+  ].join("\n");
+  const statTail = acpTail(statOutput);
+  const statArgs = { root: "C:\\repo", paths: ["apps"], baseRef: "HEAD~1", statOnly: true };
+  const truncatedFlag = { key: null, value: "earlier output truncated", kind: "warning" };
+
+  it("labels a cut stat, keeps the partial first row raw, and parses only whole rows", () => {
+    const tail = statTail.slice("[Earlier output truncated]\n\n".length);
+    const partial = tail.slice(0, tail.indexOf("\n"));
+    expect(statRows).not.toContain(partial);
+    const parsed = parseToolDiffOutput(statTail, wrapped(statArgs));
+    expect(parsed?.header).toEqual({
+      kind: "ec-diff",
+      rangeLabel: null,
+      emptyLabel: null,
+      flags: [truncatedFlag, { key: null, value: "stat", kind: "muted" }],
+    });
+    expect(parsed?.lines[0]).toMatchObject({ kind: "meta-note", text: partial });
+    const files = parsed?.lines.filter((line) => line.kind === "stat-file") ?? [];
+    const whole = tail.split("\n").slice(1, -1);
+    expect(files.map((line) => line.kind === "stat-file" && " " + line.path)).toEqual(
+      whole.map((row) => row.slice(0, row.lastIndexOf("|")).trimEnd()),
+    );
+    expect(files[0]).toMatchObject({ detail: expect.stringMatching(/^Bin 0 -> \d+ bytes$/) });
+    expect(parsed?.lines.at(-1)).toMatchObject({
+      kind: "stat-summary",
+      filesText: "120 files changed",
+    });
+    expect(parsed?.lines).toHaveLength(tail.split("\n").length);
+  });
+
+  it("infers a cut stat from its surviving summary when arguments are missing", () => {
+    expect(parseToolDiffOutput(statTail, { toolName: "mcp_eccode_ec_diff" })?.header).toEqual({
+      kind: "ec-diff",
+      rangeLabel: null,
+      emptyLabel: null,
+      flags: [truncatedFlag, { key: null, value: "stat", kind: "muted" }],
+    });
+  });
+
+  const patchRows = (prefix: string, count: number) =>
+    Array.from({ length: count }, (_, index) =>
+      index % 3 === 0
+        ? "-  const " + prefix + index + " = old(" + index + ");"
+        : index % 3 === 1
+          ? "+  const " + prefix + index + " = next(" + index + ");"
+          : "   keep(" + index + ");",
+    );
+  const patchOutput = [
+    "diff L1-420/420 (working, base=HEAD~1)",
+    "diff --git a/src/big.ts b/src/big.ts",
+    "index 1234567..abcdef0 100644",
+    "--- a/src/big.ts",
+    "+++ b/src/big.ts",
+    "@@ -1,400 +1,400 @@ export function big()",
+    ...patchRows("value", 400),
+    "diff --git a/src/small.ts b/src/small.ts",
+    "--- a/src/small.ts",
+    "+++ b/src/small.ts",
+    "@@ -3,2 +3,2 @@",
+    "-small(1);",
+    "+small(2);",
+    "\\ No newline at end of file",
+  ].join("\r\n");
+  const patchTail = acpTail(patchOutput);
+  const patchArgs = { root: "C:\\repo", paths: ["src"], baseRef: "HEAD~1", statOnly: false };
+
+  it("restores a cut patch that begins mid-hunk without inventing its file header", () => {
+    const tail = patchTail.slice("[Earlier output truncated]\n\n".length);
+    const partial = tail.slice(0, tail.indexOf("\n")).replace(/\r$/, "");
+    const parsed = parseToolDiffOutput(patchTail, wrapped(patchArgs));
+    expect(parsed?.header).toEqual({
+      kind: "ec-diff",
+      rangeLabel: null,
+      emptyLabel: null,
+      flags: [truncatedFlag],
+    });
+    expect(parsed?.lines[0]).toMatchObject({ kind: "meta-note", text: partial });
+    expect(parsed?.lines.slice(1, 4).map((line) => line.kind)).toEqual(
+      expect.arrayContaining(["addition", "deletion", "context"]),
+    );
+    expect(parsed?.lines.filter((line) => line.kind === "file-header")).toEqual([
+      expect.objectContaining({ text: "diff --git a/src/small.ts b/src/small.ts" }),
+    ]);
+    expect(parsed?.lines.at(-1)).toMatchObject({ kind: "meta-note" });
+    expect(parsed?.lines).toHaveLength(tail.split("\n").length);
+    const firstCode = parsed?.lines[1];
+    expect(firstCode?.id).toBe(patchTail.indexOf("\n", 28) + 1 + ":" + firstCode?.kind);
+  });
+
+  it.each([
+    ["no tool identity", patchTail, undefined],
+    ["another tool", patchTail, { toolName: "ec_ws_read", args: patchArgs }],
+    [
+      "a foreign MCP server",
+      patchTail,
+      {
+        ...wrapped(patchArgs),
+        args: { ServerName: "github", ToolName: "ec_diff", Arguments: patchArgs },
+      },
+    ],
+    [
+      "cut prose",
+      "[Earlier output truncated]\n\nerror: something\nfailed badly\n",
+      { toolName: "ec_diff" },
+    ],
+    ["a stat request with patch rows", patchTail, wrapped(statArgs)],
+    ["a patch request with stat rows", statTail, wrapped(patchArgs)],
+    ["only a partial row", "[Earlier output truncated]\n\n+partial", { toolName: "ec_diff" }],
+  ] as const)("keeps the raw view for %s", (_label, text, options) => {
+    expect(parseToolDiffOutput(text, options)).toBeNull();
+  });
+});
+
 describe("tokenizeDiffCodeLine", () => {
   it("preserves text and offsets while distinguishing code categories", () => {
     const code =

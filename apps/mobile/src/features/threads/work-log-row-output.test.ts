@@ -151,4 +151,32 @@ describe("selectWorkLogRowOutput", () => {
     expect(selected.hasCard).toBe(true);
     expect(select({ projectedItem: tool("Glob", {}, ""), expanded: false }).hasCard).toBe(false);
   });
+
+  it("cards a fetched ec_diff stat whose start a provider cut off", () => {
+    const rows = Array.from(
+      { length: 120 },
+      (_, index) => " .../assets/very-long-binary-name-" + index + ".png | Bin 0 -> 9 bytes",
+    );
+    const full = ["diff L1-121/121 (working, stat)", ...rows, " 120 files changed"].join("\n");
+    const output = "[Earlier output truncated]\n\n" + full.slice(-8_000);
+    const args = {
+      ServerName: "eccode",
+      ToolName: "ec_diff",
+      Arguments: { root: "C:\\repo", statOnly: true },
+    };
+    const projectedItem = { ...tool("call_mcp_tool", args, undefined), outputOmitted: true };
+    const selected = select({
+      projectedItem,
+      fetchSettled: true,
+      fetchedItem: tool("call_mcp_tool", args, { content: [{ type: "text", text: output }] }),
+    });
+    expect(selected.parsedDiff?.header).toMatchObject({
+      kind: "ec-diff",
+      rangeLabel: null,
+      flags: [{ value: "earlier output truncated", kind: "warning" }, { value: "stat" }],
+    });
+    expect(selected.parsedDiff?.lines[0]?.kind).toBe("meta-note");
+    expect(selected.parsedDiff?.lines.at(-1)?.kind).toBe("stat-summary");
+    expect(selected.hasCard).toBe(true);
+  });
 });
