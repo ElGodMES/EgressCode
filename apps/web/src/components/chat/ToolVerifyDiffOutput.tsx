@@ -1,8 +1,10 @@
 import type { ReviewDiagnosticSource, ReviewVerifyCheckResult } from "@egresscode/contracts";
 import type { ToolDiffHeaderFlag } from "@egresscode/client-runtime/work-log/tool-diff";
-import type {
-  ParsedToolVerifyDiff,
-  VerifyDiffStatus,
+import {
+  verifyDiffBaseRefLabel,
+  withUniqueKeys,
+  type ParsedToolVerifyDiff,
+  type VerifyDiffStatus,
 } from "@egresscode/client-runtime/work-log/tool-verify-diff";
 import { formatDuration } from "@egresscode/shared/orchestrationTiming";
 import { useGT } from "gt-react";
@@ -158,9 +160,9 @@ function CheckRow(props: {
   );
 }
 
-function PartialLog(props: { readonly text: string; readonly defaultOpen: boolean }) {
+function PartialLog(props: { readonly text: string }) {
   const gt = useGT();
-  const [open, setOpen] = useState(props.defaultOpen);
+  const [open, setOpen] = useState(false);
   const logId = useId();
   return (
     <div className="border-t border-border/40 first:border-t-0" data-tool-verify-partial-log>
@@ -190,48 +192,52 @@ function Diagnostics(props: {
       <div className="border-y border-border/50 bg-muted/35 px-2.5 py-1 font-medium text-muted-foreground">
         {gt("Diagnostics ({count})", { count: diagnostics.length })}
       </div>
-      {diagnostics.map((diagnostic) => (
-        <div
-          key={diagnostic.id}
-          className={cn("px-2.5 py-0.5", wrap)}
-          data-tool-verify-diagnostic={diagnostic.severity}
-        >
-          <span className="text-foreground/90">
-            {formatWorkspaceRelativePath(diagnostic.file, props.workspaceRoot)}
-          </span>
-          {diagnostic.line !== undefined ? (
-            <span className="tabular-nums text-muted-foreground">
-              :{diagnostic.line}
-              {diagnostic.column !== undefined ? `:${diagnostic.column}` : ""}
-            </span>
-          ) : null}{" "}
-          <span
-            className={cn(
-              "rounded px-1 py-px",
-              diagnostic.severity === "error"
-                ? "bg-destructive/10 text-destructive"
-                : diagnostic.severity === "warning"
-                  ? "bg-warning/15 text-warning-foreground"
-                  : "bg-muted/70 text-muted-foreground",
-            )}
+      {withUniqueKeys(diagnostics, (diagnostic) => diagnostic.id).map(
+        ({ key, item: diagnostic }) => (
+          <div
+            key={key}
+            className={cn("px-2.5 py-0.5", wrap)}
+            data-tool-verify-diagnostic={diagnostic.severity}
           >
-            {diagnostic.code ? `${diagnostic.code}/${diagnostic.severity}` : diagnostic.severity}
-          </span>{" "}
-          {showSource ? (
-            <span className="text-muted-foreground">{copy.source(diagnostic.source)} </span>
-          ) : null}
-          <span className="whitespace-pre-wrap text-foreground/85">{diagnostic.message}</span>
-        </div>
-      ))}
+            <span className="text-foreground/90">
+              {formatWorkspaceRelativePath(diagnostic.file, props.workspaceRoot)}
+            </span>
+            {diagnostic.line !== undefined ? (
+              <span className="tabular-nums text-muted-foreground">
+                :{diagnostic.line}
+                {diagnostic.column !== undefined ? `:${diagnostic.column}` : ""}
+              </span>
+            ) : null}{" "}
+            <span
+              className={cn(
+                "rounded px-1 py-px",
+                diagnostic.severity === "error"
+                  ? "bg-destructive/10 text-destructive"
+                  : diagnostic.severity === "warning"
+                    ? "bg-warning/15 text-warning-foreground"
+                    : "bg-muted/70 text-muted-foreground",
+              )}
+            >
+              {diagnostic.code ? `${diagnostic.code}/${diagnostic.severity}` : diagnostic.severity}
+            </span>{" "}
+            {showSource ? (
+              <span className="text-muted-foreground">{copy.source(diagnostic.source)} </span>
+            ) : null}
+            <span className="whitespace-pre-wrap text-foreground/85">{diagnostic.message}</span>
+          </div>
+        ),
+      )}
     </div>
   );
 }
 
-/** Opens a failed check's log only when no diagnostic already explains the failure. */
+/** Opens a failed check's log only when no error diagnostic already explains the failure. */
 function opensLog(check: ReviewVerifyCheckResult, result: ParsedToolVerifyDiff): boolean {
   return (
     (check.status === "failed" || check.status === "cancelled") &&
-    !result.diagnostics.some((diagnostic) => diagnostic.source === check.source)
+    !result.diagnostics.some(
+      (diagnostic) => diagnostic.source === check.source && diagnostic.severity === "error",
+    )
   );
 }
 
@@ -245,8 +251,11 @@ export function ToolVerifyDiffOutput(props: {
   const passed = result.checks.filter((check) => check.status === "passed").length;
   const flags: ToolDiffHeaderFlag[] = [
     ...(result.baseRef
-      ? [{ key: "base", value: result.baseRef.slice(0, 12), kind: "ref" } as const]
+      ? [{ key: "base", value: verifyDiffBaseRefLabel(result.baseRef), kind: "ref" } as const]
       : []),
+    ...(result.statusKnown
+      ? []
+      : [{ key: null, value: gt("status cut off"), kind: "warning" } as const]),
     ...(result.scopedOnly ? [{ key: null, value: gt("scoped"), kind: "muted" } as const] : []),
     ...(result.receiptId
       ? [{ key: "receipt", value: result.receiptId.slice(0, 8), kind: "ref" } as const]
@@ -289,14 +298,18 @@ export function ToolVerifyDiffOutput(props: {
         >
           {result.statusKnown
             ? gt("Earlier output was cut off. Some checks may be missing.")
-            : gt(
-                "Earlier output was cut off, so the overall result is unknown. Showing the checks that survived.",
-              )}
+            : result.status === "incomplete"
+              ? gt(
+                  "Earlier output was cut off, so the overall result is unknown. Showing the checks that survived.",
+                )
+              : gt(
+                  "Earlier output was cut off, including the overall status. The result shown comes from the checks that survived.",
+                )}
         </div>
       ) : null}
-      {result.partialLog ? <PartialLog text={result.partialLog} defaultOpen={empty} /> : null}
-      {result.checks.map((check) => (
-        <CheckRow key={check.source} check={check} defaultOpen={opensLog(check, result)} />
+      {result.partialLog ? <PartialLog text={result.partialLog} /> : null}
+      {withUniqueKeys(result.checks, (check) => check.source).map(({ key, item: check }) => (
+        <CheckRow key={key} check={check} defaultOpen={opensLog(check, result)} />
       ))}
       {empty && !result.partialLog ? (
         <div className="px-2.5 py-1 text-muted-foreground italic">{gt("No checks ran.")}</div>

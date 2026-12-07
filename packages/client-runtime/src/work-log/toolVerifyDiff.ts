@@ -1,4 +1,5 @@
 import {
+  CandidateReceipt,
   ReviewDiagnosticItem,
   ReviewVerifyCheckResult,
   ReviewVerifyDiffResult,
@@ -38,6 +39,7 @@ const EARLIER_TRUNCATED = /^\s*\[Earlier output truncated\]\s*/;
 const isResult = Schema.is(ReviewVerifyDiffResult);
 const isCheck = Schema.is(ReviewVerifyCheckResult);
 const isDiagnostic = Schema.is(ReviewDiagnosticItem);
+const isCandidateReceipt = Schema.is(CandidateReceipt);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -131,7 +133,7 @@ function scanBackward(text: string): BackwardScan | null {
       if (stack.length === 0) skeleton.push(char);
       continue;
     }
-    if (root === null) {
+    if (root === null || stack.length === 0) {
       if (/\s/.test(char ?? "")) continue;
       return null;
     }
@@ -159,6 +161,15 @@ function keyBefore(text: string, start: number): string | null {
   return /"([A-Za-z]+)"\s*:\s*$/.exec(text.slice(Math.max(0, start - 40), start))?.[1] ?? null;
 }
 
+/**
+ * Reads a top-level field from the scan skeleton, where nested containers are `0`. A key may
+ * open the skeleton when the cut landed right before it, since its quotes are unescaped.
+ */
+function topLevelValue(skeleton: string, key: string, value: string): string | null {
+  const pattern = new RegExp(`(?:^|[{,])\\s*"${key}"\\s*:\\s*(${value})\\s*(?=[,}])`);
+  return pattern.exec(skeleton)?.[1] ?? null;
+}
+
 function parseEntry(text: string, entry: ScanEntry): unknown {
   return entry.start === null ? undefined : parseJson(text.slice(entry.start, entry.end + 1));
 }
@@ -184,7 +195,7 @@ function recoverFragment(text: string, scan: BackwardScan): RecoveredFragment | 
     const key = field.start === null ? null : keyBefore(text, field.start);
     if (key === "candidateReceipt") {
       const receipt = parseEntry(text, field);
-      if (isRecord(receipt) && typeof receipt.id === "string") receiptId = receipt.id;
+      if (isCandidateReceipt(receipt)) receiptId = receipt.id;
       continue;
     }
     if (field.closer !== "]" || (key !== null && key !== "checks" && key !== "diagnostics")) {
@@ -204,8 +215,15 @@ function recoverFragment(text: string, scan: BackwardScan): RecoveredFragment | 
     const diagnosticsNext = nextStart !== null && keyBefore(text, nextStart) === "diagnostics";
     if (key === null && (sawCheck || diagnosticsNext)) partialChecks = field;
   }
-  const status = /[{,]"status":"(passed|failed|cancelled)"/.exec(scan.skeleton)?.[1];
-  const truncated = /[{,]"truncated":true[,}]/.test(scan.skeleton);
+  // The run's own fields follow `status`, so a status without them belongs to some other object.
+  const resultShaped =
+    topLevelValue(scan.skeleton, "checks", "0") !== null &&
+    topLevelValue(scan.skeleton, "diagnostics", "0") !== null &&
+    topLevelValue(scan.skeleton, "truncated", "true|false") !== null;
+  const status = resultShaped
+    ? topLevelValue(scan.skeleton, "status", '"(?:passed|failed|cancelled)"')?.slice(1, -1)
+    : undefined;
+  const truncated = topLevelValue(scan.skeleton, "truncated", "true|false") === "true";
   // A check's log is its last field, so a string cut off right before that check closes is a log.
   const owner = scan.leadingString?.owner;
   const partialLog =
@@ -328,4 +346,36 @@ export function parseToolVerifyDiffResult(
 }
 
 /** Arguments the card shows itself, so the argument table can drop them. */
-export const VERIFY_DIFF_CARD_ARG_KEYS: ReadonlySet<string> = new Set(["baseRef", "scopedOnly"]);
+export function verifyDiffCardArgKeys(
+  parsed: ParsedToolVerifyDiff,
+  args: Readonly<Record<string, unknown>>,
+): ReadonlySet<string> {
+  const keys = new Set<string>();
+  if (parsed.baseRef !== null && typeof args.baseRef === "string") keys.add("baseRef");
+  if (parsed.scopedOnly && args.scopedOnly === true) keys.add("scopedOnly");
+  return keys;
+}
+
+const FULL_COMMIT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
+
+/**
+ * Pairs records with React keys. Untrusted output can repeat a check source or diagnostic id,
+ * so a repeat gets its occurrence number instead of colliding.
+ */
+export function withUniqueKeys<T>(
+  items: ReadonlyArray<T>,
+  keyOf: (item: T) => string,
+): ReadonlyArray<{ readonly key: string; readonly item: T }> {
+  const seen = new Map<string, number>();
+  return items.map((item) => {
+    const base = keyOf(item);
+    const count = (seen.get(base) ?? 0) + 1;
+    seen.set(base, count);
+    return { key: count === 1 ? base : `${base}#${count}`, item };
+  });
+}
+
+/** Shortens a full commit SHA like `git log --oneline`; branch and tag names stay whole. */
+export function verifyDiffBaseRefLabel(baseRef: string): string {
+  return FULL_COMMIT_SHA.test(baseRef) ? baseRef.slice(0, 12) : baseRef;
+}

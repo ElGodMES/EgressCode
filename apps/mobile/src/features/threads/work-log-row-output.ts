@@ -125,6 +125,8 @@ export function selectWorkLogRowOutput(input: WorkLogRowOutputInput) {
     parsedDiff,
     parsedWorkspace,
     parsedVerifyDiff,
+    /** A card replaces the output, so the row opens even with no arguments or output text. */
+    hasCard: Boolean(parsedDiff || parsedWorkspace || parsedVerifyDiff),
     call,
   };
 }

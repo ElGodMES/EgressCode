@@ -1,8 +1,10 @@
 import type { ReviewDiagnosticSource, ReviewVerifyCheckResult } from "@egresscode/contracts";
 import type { ToolDiffHeaderFlag } from "@egresscode/client-runtime/work-log/tool-diff";
-import type {
-  ParsedToolVerifyDiff,
-  VerifyDiffStatus,
+import {
+  verifyDiffBaseRefLabel,
+  withUniqueKeys,
+  type ParsedToolVerifyDiff,
+  type VerifyDiffStatus,
 } from "@egresscode/client-runtime/work-log/tool-verify-diff";
 import { formatDuration } from "@egresscode/shared/orchestrationTiming";
 import { workspaceRelativeFilePath } from "@egresscode/shared/path";
@@ -143,9 +145,9 @@ function CheckRow(props: {
   );
 }
 
-function PartialLog(props: { readonly text: string; readonly defaultOpen: boolean }) {
+function PartialLog(props: { readonly text: string }) {
   const gt = useGT();
-  const [open, setOpen] = useState(props.defaultOpen);
+  const [open, setOpen] = useState(false);
   return (
     <View>
       <View className="px-2 py-1">
@@ -165,11 +167,13 @@ function displayPath(path: string, workspaceRoot: string | null | undefined): st
   return relative && relative !== "." ? relative : path;
 }
 
-/** Opens a failed check's log only when no diagnostic already explains the failure. */
+/** Opens a failed check's log only when no error diagnostic already explains the failure. */
 function opensLog(check: ReviewVerifyCheckResult, result: ParsedToolVerifyDiff): boolean {
   return (
     (check.status === "failed" || check.status === "cancelled") &&
-    !result.diagnostics.some((diagnostic) => diagnostic.source === check.source)
+    !result.diagnostics.some(
+      (diagnostic) => diagnostic.source === check.source && diagnostic.severity === "error",
+    )
   );
 }
 
@@ -185,8 +189,11 @@ export function ToolVerifyDiffOutputView({
   const passed = result.checks.filter((check) => check.status === "passed").length;
   const flags: ToolDiffHeaderFlag[] = [
     ...(result.baseRef
-      ? [{ key: "base", value: result.baseRef.slice(0, 12), kind: "ref" } as const]
+      ? [{ key: "base", value: verifyDiffBaseRefLabel(result.baseRef), kind: "ref" } as const]
       : []),
+    ...(result.statusKnown
+      ? []
+      : [{ key: null, value: gt("status cut off"), kind: "warning" } as const]),
     ...(result.scopedOnly ? [{ key: null, value: gt("scoped"), kind: "muted" } as const] : []),
     ...(result.receiptId
       ? [{ key: "receipt", value: result.receiptId.slice(0, 8), kind: "ref" } as const]
@@ -218,15 +225,19 @@ export function ToolVerifyDiffOutputView({
         >
           {result.statusKnown
             ? gt("Earlier output was cut off. Some checks may be missing.")
-            : gt(
-                "Earlier output was cut off, so the overall result is unknown. Showing the checks that survived.",
-              )}
+            : result.status === "incomplete"
+              ? gt(
+                  "Earlier output was cut off, so the overall result is unknown. Showing the checks that survived.",
+                )
+              : gt(
+                  "Earlier output was cut off, including the overall status. The result shown comes from the checks that survived.",
+                )}
         </Text>
       ) : null}
-      {result.partialLog ? <PartialLog text={result.partialLog} defaultOpen={empty} /> : null}
-      {result.checks.map((check, index) => (
+      {result.partialLog ? <PartialLog text={result.partialLog} /> : null}
+      {withUniqueKeys(result.checks, (check) => check.source).map(({ key, item: check }, index) => (
         <CheckRow
-          key={check.source}
+          key={key}
           check={check}
           defaultOpen={opensLog(check, result)}
           first={index === 0 && !result.partialLog}
@@ -240,34 +251,36 @@ export function ToolVerifyDiffOutputView({
           <Text className={mono + " border-y border-border-subtle px-2 py-1 font-medium " + muted}>
             {gt("Diagnostics ({count})", { count: result.diagnostics.length })}
           </Text>
-          {result.diagnostics.map((diagnostic) => (
-            <Text key={diagnostic.id} selectable className={mono + " px-2 py-0.5 text-foreground"}>
-              {displayPath(diagnostic.file, workspaceRoot)}
-              {diagnostic.line !== undefined ? (
-                <RNText className={muted} style={tabular}>
-                  :{diagnostic.line}
-                  {diagnostic.column !== undefined ? `:${diagnostic.column}` : ""}
-                </RNText>
-              ) : null}{" "}
-              <RNText
-                className={
-                  diagnostic.severity === "error"
-                    ? "text-danger-foreground"
-                    : diagnostic.severity === "warning"
-                      ? "text-warning-foreground"
-                      : muted
-                }
-              >
-                {diagnostic.code
-                  ? `${diagnostic.code}/${diagnostic.severity}`
-                  : diagnostic.severity}
-              </RNText>{" "}
-              {showSource ? (
-                <RNText className={muted}>{copy.source(diagnostic.source)} </RNText>
-              ) : null}
-              {diagnostic.message}
-            </Text>
-          ))}
+          {withUniqueKeys(result.diagnostics, (diagnostic) => diagnostic.id).map(
+            ({ key, item: diagnostic }) => (
+              <Text key={key} selectable className={mono + " px-2 py-0.5 text-foreground"}>
+                {displayPath(diagnostic.file, workspaceRoot)}
+                {diagnostic.line !== undefined ? (
+                  <RNText className={muted} style={tabular}>
+                    :{diagnostic.line}
+                    {diagnostic.column !== undefined ? `:${diagnostic.column}` : ""}
+                  </RNText>
+                ) : null}{" "}
+                <RNText
+                  className={
+                    diagnostic.severity === "error"
+                      ? "text-danger-foreground"
+                      : diagnostic.severity === "warning"
+                        ? "text-warning-foreground"
+                        : muted
+                  }
+                >
+                  {diagnostic.code
+                    ? `${diagnostic.code}/${diagnostic.severity}`
+                    : diagnostic.severity}
+                </RNText>{" "}
+                {showSource ? (
+                  <RNText className={muted}>{copy.source(diagnostic.source)} </RNText>
+                ) : null}
+                {diagnostic.message}
+              </Text>
+            ),
+          )}
         </>
       ) : null}
     </View>

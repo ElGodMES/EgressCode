@@ -4,7 +4,12 @@ import type { ReviewVerifyDiffResult } from "@egresscode/contracts";
 import { toolCallLines } from "./itemDetail.ts";
 import { isEcVerifyDiffToolCall, isEcVerifyDiffWorkEntry } from "./toolDiff.ts";
 import { isToolWorkspaceCardWorkEntry } from "./toolWorkspace.ts";
-import { parseToolVerifyDiffOutput, parseToolVerifyDiffResult } from "./toolVerifyDiff.ts";
+import {
+  parseToolVerifyDiffOutput,
+  parseToolVerifyDiffResult,
+  verifyDiffBaseRefLabel,
+  withUniqueKeys,
+} from "./toolVerifyDiff.ts";
 
 const ACP_MARKER = "[Earlier output truncated]\n\n";
 const acpTail = (text: string, chars = 8_000) => ACP_MARKER + text.slice(-chars);
@@ -178,6 +183,72 @@ describe("parseToolVerifyDiffOutput", () => {
     expect(parsed?.checks).toHaveLength(3);
   });
 
+  it("keeps status and truncated from pretty-printed truncated JSON", () => {
+    const small = result({
+      status: "passed",
+      checks: result().checks.map(({ logTail: _, ...check }) => check),
+      diagnostics: [],
+      truncated: true,
+    });
+    const pretty = JSON.stringify(small, null, 2);
+    const cutAtStatus = pretty.slice(pretty.indexOf('"status"'));
+    const cutBeforeStatus = pretty.slice(pretty.indexOf('"cwd"'));
+    for (const tail of [cutBeforeStatus, cutAtStatus]) {
+      const parsed = parseToolVerifyDiffOutput(ACP_MARKER + tail, identity);
+      expect(parsed).toMatchObject({
+        status: "passed",
+        statusKnown: true,
+        truncated: true,
+      });
+      expect(parsed?.checks).toHaveLength(3);
+    }
+  });
+
+  it("recovers an empty verification result only when its structure survived", () => {
+    const empty = result({ status: "passed", checks: [], diagnostics: [], truncated: false });
+    const text = JSON.stringify(empty);
+    const parsed = parseToolVerifyDiffOutput(acpTail(text, text.length - 20), identity);
+    expect(parsed).toMatchObject({
+      status: "passed",
+      statusKnown: true,
+      checks: [],
+      diagnostics: [],
+      truncated: false,
+    });
+  });
+
+  it("rejects status-only truncated payloads and preceding non-JSON prose", () => {
+    for (const bad of [
+      ACP_MARKER + '{"status":"passed"}',
+      ACP_MARKER + '{"status":"failed"}',
+      ACP_MARKER + '{"status": "passed", "checks": []}',
+      ACP_MARKER + 'Command crashed: {"status":"passed"}',
+      ACP_MARKER + 'Command crashed: {"status":"failed","error":"boom"}',
+      ACP_MARKER + 'Crash: {"status":"passed","checks":[],"diagnostics":[],"truncated":false}',
+    ]) {
+      expect(parseToolVerifyDiffOutput(bad, identity)).toBeNull();
+    }
+  });
+
+  it("never takes a status from a non-result object that holds surviving checks", () => {
+    const check = result().checks[2]!;
+    const parsed = parseToolVerifyDiffOutput(
+      ACP_MARKER + `"x","status":"passed","checks":[${JSON.stringify(check)}]}`,
+      identity,
+    );
+    expect(parsed).toMatchObject({ status: "incomplete", statusKnown: false });
+  });
+
+  it("ignores malformed candidateReceipt values when recovering tails", () => {
+    const withBadReceipt = {
+      ...result({ checks: [], diagnostics: [] }),
+      candidateReceipt: { id: "   " },
+    };
+    const text = JSON.stringify(withBadReceipt);
+    const parsed = parseToolVerifyDiffOutput(acpTail(text, text.length - 20), identity);
+    expect(parsed?.receiptId).toBeNull();
+  });
+
   it("never reads a cut-off log as a verification result", () => {
     const fake = JSON.stringify(result({ status: "passed", diagnostics: [] }));
     const real = result({
@@ -210,6 +281,28 @@ describe("parseToolVerifyDiffOutput", () => {
   });
 });
 
+describe("verifyDiffBaseRefLabel", () => {
+  it("shortens only full commit SHAs", () => {
+    const sha1 = "2fef0f42c448c27887feea36793e4d3c1347bd5a";
+    expect(verifyDiffBaseRefLabel(sha1)).toBe("2fef0f42c448");
+    expect(verifyDiffBaseRefLabel("a".repeat(64))).toBe("a".repeat(12));
+    for (const ref of ["origin/release-2026", "abc1234", "HEAD~3", "g".repeat(40)]) {
+      expect(verifyDiffBaseRefLabel(ref)).toBe(ref);
+    }
+  });
+});
+
+describe("withUniqueKeys", () => {
+  it("numbers repeated keys from untrusted output", () => {
+    expect(withUniqueKeys(["lint", "test", "lint", "lint"], (value) => value)).toEqual([
+      { key: "lint", item: "lint" },
+      { key: "test", item: "test" },
+      { key: "lint#2", item: "lint" },
+      { key: "lint#3", item: "lint" },
+    ]);
+  });
+});
+
 describe("ec_verify_diff toolCallLines", () => {
   const args = { baseRef: "abc1234", scopedOnly: true, paths: ["src/a.ts"], verifyCmd: "vp test" };
   const output = JSON.stringify(result());
@@ -217,6 +310,38 @@ describe("ec_verify_diff toolCallLines", () => {
   it("drops arguments the card shows and keeps the rest", () => {
     const lines = toolCallLines({ ...identity, args, output, status: "completed" });
     expect(lines.args?.map(([key]) => key)).toEqual(["paths", "verifyCmd"]);
+  });
+
+  it("preserves scopedOnly: false and empty or null baseRef values not shown by the card", () => {
+    expect(
+      toolCallLines({
+        ...identity,
+        args: { scopedOnly: false, paths: ["src/a.ts"] },
+        output,
+        status: "completed",
+      }).args?.map(([key]) => key),
+    ).toEqual(["scopedOnly", "paths"]);
+
+    for (const baseRef of ["", "   ", null] as const) {
+      expect(
+        toolCallLines({
+          ...identity,
+          args: { baseRef, scopedOnly: true },
+          output,
+          status: "completed",
+        }).args?.map(([key]) => key),
+      ).toEqual(["baseRef"]);
+    }
+  });
+
+  it("drops a branch baseRef the card shows in full", () => {
+    const lines = toolCallLines({
+      ...identity,
+      args: { baseRef: "origin/release-2026", paths: ["src/a.ts"] },
+      output,
+      status: "completed",
+    });
+    expect(lines.args?.map(([key]) => key)).toEqual(["paths"]);
   });
 
   it("keeps every argument when the call failed or the output is unreadable", () => {

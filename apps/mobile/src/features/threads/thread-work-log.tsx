@@ -1203,6 +1203,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
     parsedDiff,
     parsedWorkspace,
     parsedVerifyDiff,
+    hasCard,
     call,
   } = selectWorkLogRowOutput({
     expanded,
@@ -1436,8 +1437,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
       (reasoning ||
         fullDetail ||
         callHasLines ||
-        parsedDiff ||
-        parsedWorkspace ||
+        hasCard ||
         fetchedOutput ||
         (!streamsOutput && failedExitCode) ||
         viewedImagePath ||

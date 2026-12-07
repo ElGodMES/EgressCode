@@ -126,4 +126,29 @@ describe("selectWorkLogRowOutput", () => {
     expect(failed.call?.args?.map(([key]) => key)).toEqual(Object.keys(args));
     expect(select({ projectedItem }).parsedVerifyDiff).toBeNull();
   });
+
+  it.each([
+    ["no arguments", {}],
+    ["only arguments the card shows", { baseRef: "abc1234", scopedOnly: true }],
+  ])("opens an inline ec_verify_diff card with %s", (_name, args) => {
+    const output = JSON.stringify({
+      runId: "run",
+      cwd: "/repo",
+      status: "passed",
+      startedAt: "2026-12-06T00:00:00Z",
+      completedAt: "2026-12-06T00:00:01Z",
+      checks: [],
+      diagnostics: [],
+      truncated: false,
+    });
+    const selected = select({
+      projectedItem: tool("eccode.ec_verify_diff", args, output),
+      fetchesDetail: false,
+    });
+    expect(selected.fetchedOutput).toBeNull();
+    expect(selected.call).toEqual({ command: null, args: null, argsText: null });
+    expect(selected.parsedVerifyDiff?.status).toBe("passed");
+    expect(selected.hasCard).toBe(true);
+    expect(select({ projectedItem: tool("Glob", {}, ""), expanded: false }).hasCard).toBe(false);
+  });
 });

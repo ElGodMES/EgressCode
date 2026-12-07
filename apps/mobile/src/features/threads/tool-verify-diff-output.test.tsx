@@ -117,8 +117,67 @@ it("explains recovered ACP output and keeps the cut-off log collapsed", () => {
   const parsed = parseToolVerifyDiffOutput(output, identity);
   if (!parsed) throw new Error("Expected a recovered card");
   const shown = text(renderToStaticMarkup(<ToolVerifyDiffOutputView result={parsed} />));
-  expect(shown).toContain("overall result is unknown");
+  // A surviving failed check means the run failed, but the card says the status itself was cut.
+  expect(parsed).toMatchObject({ status: "failed", statusKnown: false });
+  expect(shown).toContain("Failed");
+  expect(shown).toContain("status cut off");
+  expect(shown).toContain("including the overall status");
   expect(shown).toContain("Log from an earlier check");
   expect(shown).not.toContain("xxxx");
   expect(shown).toContain("Tests");
+});
+
+it("keeps long non-SHA baseRef intact and opens failed log when diagnostics are only warnings", () => {
+  const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const parsed = parseToolVerifyDiffOutput(
+      JSON.stringify(
+        result({
+          checks: [
+            {
+              source: "typecheck",
+              status: "failed",
+              exitCode: 2,
+              durationMs: 500,
+              errorCount: 0,
+              warningCount: 1,
+              logTail: "fatal typecheck log",
+            },
+            {
+              source: "typecheck",
+              status: "passed",
+              exitCode: 0,
+              durationMs: 100,
+              errorCount: 0,
+              warningCount: 0,
+            },
+          ],
+          diagnostics: [
+            {
+              id: "dup",
+              source: "typecheck",
+              severity: "warning",
+              file: "src/a.ts",
+              message: "warn one",
+            },
+            {
+              id: "dup",
+              source: "typecheck",
+              severity: "info",
+              file: "src/b.ts",
+              message: "info two",
+            },
+          ],
+        }),
+      ),
+      { toolName: "ec_verify_diff", args: { baseRef: "origin/release-2026" } },
+    );
+    if (!parsed) throw new Error("Expected a verification card");
+    const shown = text(renderToStaticMarkup(<ToolVerifyDiffOutputView result={parsed} />));
+    expect(shown).toContain("base=origin/release-2026");
+    expect(shown).toContain("fatal typecheck log");
+    expect(errorSpy.mock.calls.flat().join(" ")).not.toContain("same key");
+  } finally {
+    errorSpy.mockRestore();
+  }
 });

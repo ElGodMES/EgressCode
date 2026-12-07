@@ -98,6 +98,7 @@ const picturedOutput =
 function verifyItem(
   output: unknown,
   status: OrchestrationV2TurnItem["status"] = "completed",
+  args: Record<string, unknown> = verifyArgs,
 ): OrchestrationV2ProjectedTurnItem {
   return {
     position: 0,
@@ -121,7 +122,7 @@ function verifyItem(
       updatedAt: DateTime.makeUnsafe("2026-12-06T10:00:15Z"),
       type: "dynamic_tool",
       toolName: "call_mcp_tool",
-      input: { ServerName: "eccode", ToolName: "ec_verify_diff", Arguments: verifyArgs },
+      input: { ServerName: "eccode", ToolName: "ec_verify_diff", Arguments: args },
       output,
     },
   };
@@ -142,11 +143,18 @@ it("replaces the pictured truncated ACP output with a card of the surviving chec
   expect(argLabels(screen.container)).toEqual(["cwd", "paths"]);
   expect(screen.container.textContent).not.toContain('\\"source\\"');
   const header = verify?.querySelector("[data-tool-verify-header]")?.textContent ?? "";
-  for (const label of ["Failed", "1/2 checks passed", "base=2fef0f42c448", "scoped"]) {
+  for (const label of [
+    "Failed",
+    "status cut off",
+    "1/2 checks passed",
+    "base=2fef0f42c448",
+    "scoped",
+  ]) {
     expect(header).toContain(label);
   }
+  // The lint failure makes the run failed, but the card says the overall status was cut off.
   expect(verify?.querySelector("[data-tool-verify-notice]")?.textContent).toContain(
-    "overall result is unknown",
+    "including the overall status",
   );
   const checks = Array.from(verify?.querySelectorAll("[data-tool-verify-check]") ?? [], (row) =>
     row.getAttribute("data-tool-verify-check"),
@@ -187,6 +195,9 @@ it("shows an intact failed run and opens a log no diagnostic explains", async ()
   );
   const verify = card(screen.container);
   expect(verify?.querySelector("[data-tool-verify-notice]")).toBeNull();
+  expect(verify?.querySelector("[data-tool-verify-header]")?.textContent).not.toContain(
+    "status cut off",
+  );
   expect(verify?.querySelector("[data-tool-verify-header]")?.textContent).toContain("14s");
   const log = verify?.querySelector("[data-tool-verify-log]");
   expect(log?.textContent).toBe("error TS2307: Cannot find module './missing'.\nFound 1 error.");
@@ -250,6 +261,90 @@ it("expands from the work log and toggles logs without collapsing the row", asyn
   await screen.getByRole("button", { name: "Log", exact: true }).first().click();
   await expect.element(screen.getByText("oxlint line 11", { exact: false })).toBeVisible();
   expect(screen.container.querySelectorAll("[data-tool-verify-diff-output]")).toHaveLength(1);
+});
+
+it("keeps long non-SHA baseRef intact and preserves unshown baseRef/scopedOnly args", async () => {
+  const item = verifyItem(JSON.stringify(verifyResult()), "completed", {
+    baseRef: "origin/release-2026",
+    scopedOnly: false,
+    paths: ["src/a.ts"],
+  });
+  await using screen = await render(
+    <V2ItemInspector projectedItem={item} environmentId={environmentId} />,
+  );
+  const header =
+    card(screen.container)?.querySelector("[data-tool-verify-header]")?.textContent ?? "";
+  expect(header).toContain("base=origin/release-2026");
+  expect(header).not.toContain("scoped");
+  expect(argLabels(screen.container)).toEqual(["scopedOnly", "paths"]);
+
+  const blankBase = verifyItem(JSON.stringify(verifyResult()), "completed", {
+    baseRef: "",
+    scopedOnly: true,
+  });
+  await using blankScreen = await render(
+    <V2ItemInspector projectedItem={blankBase} environmentId={environmentId} />,
+  );
+  expect(argLabels(blankScreen.container)).toEqual(["baseRef"]);
+});
+
+it("opens failed check log when only warning diagnostics exist and handles duplicate keys", async () => {
+  const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const duplicate = verifyResult({
+      checks: [
+        {
+          source: "lint",
+          status: "failed",
+          exitCode: 1,
+          durationMs: 200,
+          errorCount: 0,
+          warningCount: 1,
+          logTail: "lint failed without error diagnostic",
+        },
+        {
+          source: "lint",
+          status: "passed",
+          exitCode: 0,
+          durationMs: 100,
+          errorCount: 0,
+          warningCount: 0,
+          logTail: "second lint pass",
+        },
+      ],
+      diagnostics: [
+        {
+          id: "dup-1",
+          source: "lint",
+          severity: "warning",
+          file: "src/a.ts",
+          message: "first warning",
+        },
+        {
+          id: "dup-1",
+          source: "lint",
+          severity: "info",
+          file: "src/b.ts",
+          message: "second info",
+        },
+      ],
+    });
+    await using screen = await render(
+      <V2ItemInspector
+        projectedItem={verifyItem(JSON.stringify(duplicate))}
+        environmentId={environmentId}
+      />,
+    );
+    const verify = card(screen.container);
+    expect(verify?.querySelectorAll("[data-tool-verify-check]")).toHaveLength(2);
+    expect(verify?.querySelectorAll("[data-tool-verify-diagnostic]")).toHaveLength(2);
+    expect(verify?.querySelector("[data-tool-verify-log]")?.textContent).toBe(
+      "lint failed without error diagnostic",
+    );
+    expect(errorSpy.mock.calls.flat().join(" ")).not.toContain("same key");
+  } finally {
+    errorSpy.mockRestore();
+  }
 });
 
 it("wraps the card in a 260px panel in both themes", async () => {

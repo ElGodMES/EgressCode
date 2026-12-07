@@ -24,7 +24,7 @@ import {
 } from "./toolDiff.ts";
 import {
   parseToolVerifyDiffOutput,
-  VERIFY_DIFF_CARD_ARG_KEYS,
+  verifyDiffCardArgKeys,
   type ParsedToolVerifyDiff,
 } from "./toolVerifyDiff.ts";
 import {
@@ -214,7 +214,7 @@ function suppressedToolArgKeys(
         : typeof input.output === "string"
           ? parseToolVerifyDiffOutput(input.output, input)
           : null;
-    return verify === null ? null : VERIFY_DIFF_CARD_ARG_KEYS;
+    return verify === null ? null : verifyDiffCardArgKeys(verify, args);
   }
   if (!isEcWsReplaceToolCall(input)) {
     const workspace =
