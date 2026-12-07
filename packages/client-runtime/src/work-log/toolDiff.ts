@@ -4,7 +4,7 @@ import {
   unwrapMcpWrapperToolCall,
 } from "@egresscode/shared/ecMcpToolPresentation";
 
-import { isJsonToolText } from "./jsonText.ts";
+import { isJsonToolText, parseJson } from "./jsonText.ts";
 import { workEntryMcpWrapper, type WorkLogPresentationEntry } from "./presentation.ts";
 
 export interface ToolIdentity {
@@ -34,7 +34,16 @@ export function isEcToolCall(input: ToolIdentity, toolId: string, label: RegExp)
 }
 
 export function isEcDiffToolCall(input: ToolIdentity): boolean {
-  return isEcToolCall(input, "ec_diff", DIFF_LABEL);
+  return isEcToolCall(withRecordArgs(input), "ec_diff", DIFF_LABEL);
+}
+
+/** Some providers record tool input as JSON text rather than an object. */
+function withRecordArgs(input: ToolIdentity): ToolIdentity {
+  if (typeof input.args !== "string" || !input.args.trimStart().startsWith("{")) return input;
+  const args = parseJson(input.args);
+  return typeof args === "object" && args !== null && !Array.isArray(args)
+    ? { ...input, args }
+    : input;
 }
 
 export function isEcWsReplaceToolCall(input: ToolIdentity): boolean {
@@ -171,6 +180,8 @@ export type ToolDiffHeader =
       readonly kind: "ec-diff";
       readonly rangeLabel: string | null;
       readonly emptyLabel: string | null;
+      /** A provider kept only the tail, so the range header and earlier rows are gone. */
+      readonly earlierOutputTruncated?: true;
       readonly flags: ReadonlyArray<ToolDiffHeaderFlag>;
     }
   | {
@@ -272,6 +283,11 @@ const STAT_SUMMARY =
   /^(\d+ files? changed)(?:, (\d+ insertions?\(\+\)))?(?:, (\d+ deletions?\(-\)))?$/;
 // Antigravity keeps only the tail of long tool text, behind this line and a blank line.
 const EARLIER_OUTPUT_TRUNCATED = "[Earlier output truncated]";
+// A cut text block's tail: the closing quote of its text, then only closers and `isError: false`.
+const TEXT_BLOCK_END = /"(?:\s*[}\]]|\s*,\s*"(?:isError|is_error)"\s*:\s*false)+\s*$/;
+const MAX_TEXT_BLOCK_DECODES = 3;
+// git --stat file rows, for a cut page that kept neither its summary nor its arguments.
+const STAT_FILE_ROW = /^ \S(?:.*\S)? +\| +(?:\d+(?: \+*-*)?|Bin(?: \d+ -> \d+ bytes)?)$/;
 const CHANGED_ROW = /^[+-]/;
 const PATCH_ROW = /^[ +\-\\]/;
 
@@ -323,7 +339,8 @@ function parseCodeRow(text: string, prefixLength: 1 | 2): DiffRow {
   return { kind: "context", marker: " ", content };
 }
 
-function ecDiffStatOnlyArg(options: ToolIdentity): boolean | undefined {
+function ecDiffStatOnlyArg(input: ToolIdentity): boolean | undefined {
+  const options = withRecordArgs(input);
   const wrapper = unwrapMcpWrapperToolCall(options);
   const args =
     wrapper?.argumentsRecord ??
@@ -334,6 +351,43 @@ function ecDiffStatOnlyArg(options: ToolIdentity): boolean | undefined {
   if (value === true || value === "true") return true;
   if (value === false || value === "false") return false;
   return undefined;
+}
+
+function escapedByBackslashes(text: string, index: number): boolean {
+  let count = 0;
+  for (let at = index - 1; at >= 0 && text[at] === "\\"; at--) count++;
+  return count % 2 === 1;
+}
+
+/**
+ * Decodes the JSON-escaped text of a content block whose start a provider cut off. Backslashes
+ * or a quote at the cut have unknown escape parity, so they are dropped with the character they
+ * may escape; they only belong to the partial first row, which is never parsed.
+ */
+function decodeCutTextBlock(fragment: string): string | null {
+  const end = TEXT_BLOCK_END.exec(fragment);
+  if (!end || escapedByBackslashes(fragment, end.index)) return null;
+  const content = fragment.slice(0, end.index);
+  const start = /^(?:\\+[\s\S]?|")/.exec(content)?.[0].length ?? 0;
+  const decoded = parseJson('"' + content.slice(start) + '"');
+  return typeof decoded === "string" ? decoded : null;
+}
+
+/** JSON text holds no raw newlines, so a one-line cut tail may still be encoded content blocks. */
+function decodeCutTextBlocks(body: string): string {
+  let text = body;
+  for (let level = 0; level < MAX_TEXT_BLOCK_DECODES && !text.trimEnd().includes("\n"); level++) {
+    const decoded = decodeCutTextBlock(text);
+    if (decoded === null) break;
+    text = decoded;
+  }
+  return text;
+}
+
+function looksLikeStat(body: ReadonlyArray<string>): boolean {
+  const rows = body.filter((row) => !META_NOTE.test(row));
+  if (STAT_SUMMARY.test(rows.at(-1)?.trim() ?? "")) return true;
+  return rows.length > 0 && rows.every((row) => STAT_FILE_ROW.test(row));
 }
 
 /**
@@ -351,7 +405,7 @@ function earlierTruncatedHeader(
     .map((row) => row.replace(/\r$/, ""))
     .filter((row) => row.trim() !== "");
   if (body.length === 0) return null;
-  const stat = ecDiffStatOnlyArg(options) ?? STAT_SUMMARY.test(body.at(-1)?.trim() ?? "");
+  const stat = ecDiffStatOnlyArg(options) ?? looksLikeStat(body);
   const fits = stat
     ? body.every((row) => META_NOTE.test(row) || parseStatRow(row).kind !== "meta-note")
     : body.every(
@@ -366,24 +420,25 @@ function earlierTruncatedHeader(
         (row) => CHANGED_ROW.test(row) || row.startsWith(GIT_FILE_HEADER) || HUNK_HEADER.test(row),
       );
   if (!fits) return null;
-  const truncated: ToolDiffHeaderFlag = {
-    key: null,
-    value: "earlier output truncated",
-    kind: "warning",
-  };
   return {
     kind: "ec-diff",
     rangeLabel: null,
     emptyLabel: null,
-    flags: stat ? [truncated, { key: null, value: "stat", kind: "muted" }] : [truncated],
+    earlierOutputTruncated: true,
+    flags: stat ? [{ key: null, value: "stat", kind: "muted" }] : [],
   };
 }
 
 export function parseToolDiffOutput(text: string, options?: ToolIdentity): ParsedToolDiff | null {
-  const rows = text.split("\n");
+  let rows = text.split("\n");
   const firstRow = rows[0]?.replace(/\r$/, "") ?? "";
   const cut = firstRow === EARLIER_OUTPUT_TRUNCATED;
   const cutStart = cut && rows[1]?.replace(/\r$/, "") === "" ? 2 : 1;
+  if (cut && options && isEcDiffToolCall(options)) {
+    const body = rows.slice(cutStart).join("\n");
+    const decoded = decodeCutTextBlocks(body);
+    if (decoded !== body) rows = [...rows.slice(0, cutStart), ...decoded.split("\n")];
+  }
   const header = cut ? earlierTruncatedHeader(rows, cutStart + 1, options) : parseHeader(firstRow);
   if (header === null && (cut || !hasUnifiedDiffStructure(rows))) return null;
 

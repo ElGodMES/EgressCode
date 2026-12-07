@@ -7,6 +7,7 @@ import {
   type ToolDiffLine,
 } from "@egresscode/client-runtime/work-log/tool-diff";
 import { isJavaScriptReplTool } from "@egresscode/shared/toolActivity";
+import { T } from "gt-react";
 import { Fragment, type ReactNode } from "react";
 import { cn } from "../../lib/utils";
 
@@ -120,11 +121,15 @@ function DiffHeader({ header }: { readonly header: ToolDiffHeader }) {
     >
       {header.kind === "ec-diff" ? (
         <>
-          {header.rangeLabel ? (
+          {header.earlierOutputTruncated ? (
+            <span className="rounded bg-warning/15 px-1.5 py-px text-warning-foreground">
+              <T>Earlier output not shown</T>
+            </span>
+          ) : header.rangeLabel ? (
             <span className="font-medium tabular-nums text-foreground/90">{header.rangeLabel}</span>
-          ) : (
+          ) : header.emptyLabel ? (
             <span className="text-muted-foreground">{header.emptyLabel}</span>
-          )}
+          ) : null}
           <ToolHeaderFlags flags={header.flags} />
         </>
       ) : (

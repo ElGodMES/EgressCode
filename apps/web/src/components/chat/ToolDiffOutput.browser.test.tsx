@@ -197,6 +197,10 @@ it("keeps diff metadata inline and preserves syntax-highlighted patch text", asy
 });
 
 const acpTail = (text: string) => "[Earlier output truncated]\n\n" + text.slice(-8_000);
+// Antigravity can cut the serialized content blocks, leaving a JSON-escaped tail.
+const cutTextBlock = (text: string) => acpTail(JSON.stringify([{ type: "text", text }]));
+const cutContentBlock = (text: string) =>
+  acpTail(JSON.stringify([{ type: "content", content: { type: "text", text } }]));
 const wrappedDiffArgs = (Arguments: Record<string, unknown>) => ({
   ServerName: "eccode",
   ToolName: "ec_diff",
@@ -211,46 +215,86 @@ const binaryStatRows = Array.from(
     (1_000 + index) +
     " bytes",
 );
-const cutStat = acpTail(
-  [
-    "diff L1-121/121 (working, stat)",
-    ...binaryStatRows,
-    " 120 files changed, 0 insertions(+), 0 deletions(-)",
-  ].join("\n"),
-);
-const cutPatch = acpTail(
-  [
-    "diff L1-402/402 (working)",
-    "diff --git a/" + path + " b/" + path,
-    "@@ -1,400 +1,400 @@",
-    ...Array.from({ length: 800 }, (_, index) =>
-      index % 2 === 0 ? "-  const old" + index + " = 1;" : "+  const next" + index + " = 2;",
-    ),
-  ].join("\n"),
-);
+const statFull = [
+  "diff L1-121/121 (working, stat)",
+  ...binaryStatRows,
+  " 120 files changed, 0 insertions(+), 0 deletions(-)",
+].join("\n");
+const patchFull = [
+  "diff L1-402/402 (working)",
+  "diff --git a/" + path + " b/" + path,
+  "@@ -1,400 +1,400 @@",
+  ...Array.from({ length: 800 }, (_, index) =>
+    index % 2 === 0 ? "-  const old" + index + ' = "a";' : "+  const next" + index + ' = "b";',
+  ),
+].join("\n");
 
 it.each([
-  { name: "stat", output: cutStat, statOnly: true, rowKind: "stat-file" },
-  { name: "patch", output: cutPatch, statOnly: false, rowKind: "addition" },
+  { name: "stat", output: acpTail(statFull), full: statFull, statOnly: true, rowKind: "stat-file" },
+  {
+    name: "patch",
+    output: acpTail(patchFull),
+    full: patchFull,
+    statOnly: false,
+    rowKind: "addition",
+  },
+  {
+    name: "stat in a text block",
+    output: cutTextBlock(statFull),
+    full: statFull,
+    statOnly: true,
+    rowKind: "stat-file",
+  },
+  {
+    name: "patch in a text block",
+    output: cutTextBlock(patchFull),
+    full: patchFull,
+    statOnly: false,
+    rowKind: "addition",
+  },
+  {
+    name: "stat in a content block without statOnly",
+    output: cutContentBlock(statFull),
+    full: statFull,
+    statOnly: undefined,
+    rowKind: "stat-file",
+  },
+  {
+    name: "patch in a content block without statOnly",
+    output: cutContentBlock(patchFull),
+    full: patchFull,
+    statOnly: undefined,
+    rowKind: "addition",
+  },
 ])(
   "shows a provider-cut $name as a labeled diff card, not raw text",
-  async ({ output, statOnly, rowKind }) => {
-    const args = wrappedDiffArgs({ root, paths: ["apps"], baseRef: "HEAD~1", statOnly });
+  async ({ output, full, statOnly, rowKind }) => {
+    const args = wrappedDiffArgs({
+      root,
+      paths: ["apps"],
+      baseRef: "HEAD~1",
+      ...(statOnly === undefined ? {} : { statOnly }),
+    });
     await using screen = await render(
       inspector({ content: [{ type: "text", text: output }] }, args, "call_mcp_tool"),
     );
     const diff = screen.container.querySelector("[data-tool-diff-output]");
     expect(diff).not.toBeNull();
-    const header = diff?.querySelector("[data-tool-diff-header]")?.textContent ?? "";
-    expect(header).toContain("earlier output truncated");
-    expect(header.includes("stat")).toBe(statOnly);
+    const headerElement = diff?.querySelector("[data-tool-diff-header]");
+    const header = headerElement?.textContent ?? "";
+    expect(headerElement?.firstElementChild?.textContent).toBe("Earlier output not shown");
+    expect(Array.from(headerElement?.children ?? [], (child) => child.textContent)).not.toContain(
+      "",
+    );
+    expect(header.includes("stat")).toBe(rowKind === "stat-file");
     expect(header).not.toMatch(/L\d+-\d+/);
     const first = diff?.querySelector("[data-diff-line-kind]");
     expect(first?.getAttribute("data-diff-line-kind")).toBe("meta-note");
-    expect(output).toContain(first?.textContent ?? "missing");
+    expect(full).toContain(first?.textContent ?? "missing");
     expect(diff?.querySelector('[data-diff-line-kind="' + rowKind + '"]')).not.toBeNull();
     expect(diff?.querySelector('[data-diff-line-kind="file-header"]')).toBeNull();
     expect(screen.container.textContent).not.toContain("[Earlier output truncated]");
+    expect(screen.container.textContent).not.toContain('"}]');
   },
 );
 

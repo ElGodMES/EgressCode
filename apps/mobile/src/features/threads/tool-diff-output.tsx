@@ -7,6 +7,7 @@ import {
   type ToolDiffLine,
 } from "@egresscode/client-runtime/work-log/tool-diff";
 import { isJavaScriptReplTool } from "@egresscode/shared/toolActivity";
+import { T } from "gt-react-native";
 import { Fragment, type ReactNode } from "react";
 import { Text as RNText, View, type TextStyle } from "react-native";
 import { AppText as Text } from "../../components/ui/AppText";
@@ -121,16 +122,28 @@ export function ToolHeaderFlagsView(props: { readonly flags: ReadonlyArray<ToolD
 }
 
 function DiffHeader({ header }: { readonly header: ToolDiffHeader }) {
+  const ecDiffLabel = header.kind === "ec-diff" ? (header.rangeLabel ?? header.emptyLabel) : null;
   return (
     <View className="flex-row flex-wrap items-baseline gap-x-2 gap-y-1 border-b border-border-subtle px-2 py-1.5">
       {header.kind === "ec-diff" ? (
         <>
-          <Text
-            className={mono + (header.rangeLabel ? " font-medium text-foreground" : " " + muted)}
-            style={tabular}
-          >
-            {header.rangeLabel ?? header.emptyLabel}
-          </Text>
+          {header.earlierOutputTruncated ? (
+            <Text
+              className={
+                mono +
+                " rounded bg-adaptive-amber-500-a10-400-a10 px-1.5 py-px text-warning-foreground"
+              }
+            >
+              <T>Earlier output not shown</T>
+            </Text>
+          ) : ecDiffLabel ? (
+            <Text
+              className={mono + (header.rangeLabel ? " font-medium text-foreground" : " " + muted)}
+              style={tabular}
+            >
+              {ecDiffLabel}
+            </Text>
+          ) : null}
           <ToolHeaderFlagsView flags={header.flags} />
         </>
       ) : (
