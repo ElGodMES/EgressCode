@@ -17,11 +17,13 @@ import {
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as SchemaTransformation from "effect/SchemaTransformation";
 import * as Struct from "effect/Struct";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 
 import * as ServerConfig from "../../../config.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
+import { UnadvertisedAliases } from "../../advertisedJsonSchema.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
 const dependencies = [
@@ -144,7 +146,7 @@ export const ScratchpadToolkit = Toolkit.make(
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("ec_checklist", {
     description:
-      "Lead extend_cap: item, reason, rounds (default to 12 reviews/8 fixes). First restricted grant: exhaustion/progress. awaiting_user: wait.",
+      "Add: text/items[].text. Lead extend_cap: item, reason, rounds (default 12 reviews/8 fixes); 1st restricted: exhaustion/progress; awaiting_user: wait.",
     parameters: Schema.Struct({
       ...ChecklistMetadataParams,
       action: Schema.Literals([
@@ -181,15 +183,40 @@ export const ScratchpadToolkit = Toolkit.make(
       ),
       expectedRevision: ExpectedRevisionParam,
     }).pipe((parameters) =>
-      Schema.StructWithRest(parameters, [Schema.Record(Schema.String, Schema.Unknown)])
+      Schema.StructWithRest(
+        Schema.Struct({
+          ...parameters.fields,
+          title: Schema.optional(Schema.String.check(Schema.isMaxLength(500))),
+        }),
+        [Schema.Record(Schema.String, Schema.Unknown)],
+      )
         .check(
           Schema.makeFilter((input) => {
-            if (input.action !== "extend_cap") return;
-            const key = Object.keys(input).find((key) => !Object.hasOwn(parameters.fields, key));
-            if (key !== undefined) return { path: [key], issue: "Unknown cap extension field." };
+            if (input.action === "extend_cap") {
+              const key = Object.keys(input).find((key) => !Object.hasOwn(parameters.fields, key));
+              if (key !== undefined) return { path: [key], issue: "Unknown cap extension field." };
+              return;
+            }
+            if (input.action !== "add" && input.title !== undefined) {
+              return {
+                path: ["title"],
+                issue: "'title' is only supported when action is 'add'.",
+              };
+            }
           }),
         )
-        .pipe(Schema.decodeTo(parameters)),
+        .pipe(
+          Schema.decodeTo(
+            parameters,
+            SchemaTransformation.transform({
+              decode: ({ title, ...rest }) => ({
+                ...rest,
+                ...(rest.text === undefined && title !== undefined ? { text: title } : {}),
+              }),
+              encode: (input) => input,
+            }),
+          ),
+        ),
     ),
     success: Schema.Struct({
       extension: Schema.optionalKey(Schema.Literals(["awaiting_user", "granted"])),
@@ -205,6 +232,7 @@ export const ScratchpadToolkit = Toolkit.make(
     failure: OrchestratorMcpFailure,
     dependencies,
   })
+    .annotate(UnadvertisedAliases, new Set(["title"]))
     .annotate(Tool.Title, "Manage workspace checklist")
     .annotate(Tool.Readonly, true)
     .annotate(Tool.Destructive, false)

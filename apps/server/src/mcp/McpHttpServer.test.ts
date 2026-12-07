@@ -5565,3 +5565,429 @@ it.effect(
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.effect(
+  "MCP input compatibility: ec_lesson_search limit and ec_checklist add title alias over HTTP",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "ec-mcp-compat-ws-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-mcp-compat-state-" });
+        const canonicalWorkspace = yield* fs.realPath(workspace);
+        const projectId = ProjectId.make("project-mcp-compat");
+        const compatThreadId = ThreadId.make("thread-mcp-compat");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+
+        const registry = yield* McpSessionRegistry.__testing.make().pipe(
+          Effect.provideService(ServerEnvironment.ServerEnvironment, {
+            getEnvironmentId: Effect.succeed(environmentId),
+          } as ServerEnvironment.ServerEnvironment["Service"]),
+          Effect.provide(NodeCrypto.layer),
+        );
+        const credential = yield* registry.issue({
+          threadId: compatThreadId,
+          providerInstanceId,
+        });
+        const configLayer = ServerConfig.layerTest(canonicalWorkspace, baseDir);
+        const checklistScope = yield* teamScratchpadScope(compatThreadId).pipe(
+          Effect.provide(configLayer),
+        );
+        const support = makeWorkspaceSupportLayer({
+          projects: { [projectId]: canonicalWorkspace },
+          threadProjects: { [compatThreadId]: projectId },
+          lessonRuns: () => [
+            {
+              ordinal: 1,
+              workspacePreparation: { type: "root", root: canonicalWorkspace },
+              lessonRootBinding: { projectId, root: canonicalWorkspace },
+            },
+          ],
+        });
+
+        const serverLayer = McpHttpServer.layerMcpTransport(
+          Layer.merge(
+            McpHttpServer.toolkitRegistration(LessonToolkit, LessonHandlers.layer),
+            McpHttpServer.toolkitRegistration(ScratchpadToolkit, ScratchpadHandlers.layer).pipe(
+              Layer.provide(Layer.mock(OrchestratorMcpService.OrchestratorMcpService)({})),
+            ),
+          ),
+        ).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(WorkspaceNativePathIdentity, () => undefined),
+              Layer.mock(ProjectStore.ProjectStoreV2)({
+                list: () =>
+                  Effect.succeed([
+                    {
+                      ...makeWorkspaceProjectRecord(projectId, canonicalWorkspace),
+                      projectId,
+                      hasCustomTitle: false,
+                    },
+                  ]),
+                get: (id) =>
+                  Effect.succeed(
+                    id === projectId
+                      ? {
+                          _tag: "Some",
+                          value: {
+                            ...makeWorkspaceProjectRecord(projectId, canonicalWorkspace),
+                            projectId,
+                            hasCustomTitle: false,
+                          },
+                        }
+                      : { _tag: "None" },
+                  ) as never,
+              }),
+              configLayer,
+              ServerSettings.layerTest(),
+              Layer.succeed(McpSessionRegistry.McpSessionRegistry, registry),
+              Layer.succeed(McpHttpServer.McpClientAuthenticator, {
+                authenticate: () => Effect.undefined,
+              }),
+            ).pipe(Layer.provideMerge(support)),
+          ),
+        );
+
+        yield* HttpRouter.serve(serverLayer, { disableListenLog: true, disableLogger: true }).pipe(
+          Layer.build,
+        );
+        const httpClient = yield* HttpClient.HttpClient;
+
+        const rpcFor = (protocolVersion: "2025-06-18" | "2026-07-28") =>
+          Effect.gen(function* () {
+            const baseHeaders = {
+              accept: "application/json, text/event-stream",
+              authorization: credential.config.authorizationHeader,
+            };
+            let sessionId: string | undefined;
+            if (protocolVersion === "2025-06-18") {
+              const init = yield* httpClient.post("/mcp", {
+                headers: baseHeaders,
+                body: HttpBody.text(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 1,
+                    method: "initialize",
+                    params: {
+                      protocolVersion,
+                      capabilities: {},
+                      clientInfo: { name: "compat-test", version: "1.0.0" },
+                    },
+                  }),
+                  "application/json",
+                ),
+              });
+              expect(init.status).toBe(200);
+              sessionId = init.headers["mcp-session-id"]!;
+            }
+            let nextId = 2;
+            return (method: "tools/list" | "tools/call", params: Record<string, unknown>) =>
+              httpClient
+                .post("/mcp", {
+                  headers: {
+                    ...baseHeaders,
+                    "mcp-protocol-version": protocolVersion,
+                    ...(sessionId === undefined ? {} : { "mcp-session-id": sessionId }),
+                    ...(protocolVersion === "2026-07-28"
+                      ? {
+                          "mcp-method": method,
+                          ...(method === "tools/call" && typeof params.name === "string"
+                            ? { "mcp-name": params.name }
+                            : {}),
+                        }
+                      : {}),
+                  },
+                  body: HttpBody.text(
+                    JSON.stringify({
+                      jsonrpc: "2.0",
+                      id: nextId++,
+                      method,
+                      params:
+                        protocolVersion === "2026-07-28"
+                          ? {
+                              ...params,
+                              _meta: {
+                                "io.modelcontextprotocol/protocolVersion": protocolVersion,
+                                "io.modelcontextprotocol/clientCapabilities": {},
+                                "io.modelcontextprotocol/clientInfo": {
+                                  name: "compat-test",
+                                  version: "1.0.0",
+                                },
+                              },
+                            }
+                          : params,
+                    }),
+                    "application/json",
+                  ),
+                })
+                .pipe(
+                  Effect.flatMap((res) => {
+                    expect(res.status).toBe(200);
+                    return res.json;
+                  }),
+                  Effect.map(
+                    (body) =>
+                      body as {
+                        readonly error?: { readonly code: number; readonly message: string };
+                        readonly result?: {
+                          readonly tools?: ReadonlyArray<{
+                            readonly name: string;
+                            readonly description?: string;
+                            readonly inputSchema: {
+                              readonly properties?: Record<string, unknown>;
+                            };
+                          }>;
+                          readonly isError?: boolean;
+                          readonly structuredContent?: unknown;
+                          readonly content?: ReadonlyArray<{
+                            readonly type: string;
+                            readonly text?: string;
+                          }>;
+                        };
+                      },
+                  ),
+                );
+          });
+
+        const rpc = yield* rpcFor("2026-07-28");
+        const rpcLegacy = yield* rpcFor("2025-06-18");
+
+        const listed = yield* rpc("tools/list", {});
+        const toolsByName = new Map(
+          (listed.result?.tools ?? []).map((tool) => [tool.name, tool] as const),
+        );
+        const searchTool = toolsByName.get("ec_lesson_search");
+        expect(searchTool?.inputSchema.properties).toMatchObject({
+          query: { type: "string", minLength: 1, maxLength: 500 },
+          limit: { type: "integer", minimum: 1, maximum: 40 },
+        });
+        const checklistTool = toolsByName.get("ec_checklist");
+        expect(checklistTool?.inputSchema.properties).toHaveProperty("text");
+        expect(checklistTool?.inputSchema.properties).toHaveProperty("items");
+        expect(checklistTool?.inputSchema.properties).not.toHaveProperty("title");
+        expect(checklistTool?.description).toContain("text");
+        expect(checklistTool?.description).toContain("items[].text");
+
+        for (let i = 0; i < 41; i += 1) {
+          const added = yield* rpc("tools/call", {
+            name: "ec_lesson_add",
+            arguments: { text: `CompatSearch token lesson ${i}` },
+          });
+          expect(added.result?.isError).toBe(false);
+        }
+
+        const limited = yield* rpc("tools/call", {
+          name: "ec_lesson_search",
+          arguments: { query: "compatsearch", limit: 4 },
+        });
+        expect(limited.error).toBeUndefined();
+        expect(limited.result?.isError).toBe(false);
+        const limitedData = limited.result?.structuredContent as {
+          readonly lessons: ReadonlyArray<{ readonly text: string }>;
+        };
+        expect(limitedData.lessons).toHaveLength(4);
+
+        const defaultHits = yield* rpc("tools/call", {
+          name: "ec_lesson_search",
+          arguments: { query: "compatsearch" },
+        });
+        const defaultData = defaultHits.result?.structuredContent as {
+          readonly lessons: ReadonlyArray<{ readonly text: string }>;
+        };
+        expect(defaultData.lessons).toHaveLength(40);
+        expect(limitedData.lessons).toEqual(defaultData.lessons.slice(0, 4));
+
+        const emptySearch = yield* rpc("tools/call", {
+          name: "ec_lesson_search",
+          arguments: { query: "compat-no-such-lesson", limit: 4 },
+        });
+        expect(emptySearch.result?.isError).toBe(false);
+        expect(emptySearch.result?.structuredContent).toEqual({
+          root: canonicalWorkspace,
+          lessons: [],
+        });
+
+        for (const badLimit of [0, 41, 2.5]) {
+          const invalidNew = yield* rpc("tools/call", {
+            name: "ec_lesson_search",
+            arguments: { query: "compatsearch", limit: badLimit },
+          });
+          expect(invalidNew.result?.isError).toBe(true);
+          const invalidOld = yield* rpcLegacy("tools/call", {
+            name: "ec_lesson_search",
+            arguments: { query: "compatsearch", limit: badLimit },
+          });
+          expect(invalidOld.error?.code).toBe(-32602);
+        }
+
+        const initialRead = yield* rpc("tools/call", {
+          name: "ec_checklist",
+          arguments: { action: "read" },
+        });
+        expect(initialRead.result?.isError).toBe(false);
+        const initialBody = initialRead.result?.structuredContent as {
+          readonly revision: string;
+          readonly items: ReadonlyArray<unknown>;
+        };
+        expect(initialBody.items).toEqual([]);
+
+        const emptyAdd = yield* rpc("tools/call", {
+          name: "ec_checklist",
+          arguments: { action: "add" },
+        });
+        expect(emptyAdd.result?.isError).toBe(true);
+        const emptyAddText = emptyAdd.result?.content?.[0]?.text ?? "";
+        expect(emptyAddText).toContain("Pass 'items' or 'text'");
+        expect(emptyAddText).not.toContain("title");
+
+        const afterEmptyRead = yield* rpc("tools/call", {
+          name: "ec_checklist",
+          arguments: { action: "read" },
+        });
+        expect(afterEmptyRead.result?.structuredContent).toEqual(initialBody);
+
+        const titleAdd = yield* rpc("tools/call", {
+          name: "ec_checklist",
+          arguments: { action: "add", title: "Diagnose workspace diff receipt/root rejection" },
+        });
+        expect(titleAdd.error).toBeUndefined();
+        expect(titleAdd.result?.isError).toBe(false);
+        const titleAddBody = titleAdd.result?.structuredContent as {
+          readonly revision: string;
+          readonly items: ReadonlyArray<{ readonly id: string; readonly text: string }>;
+        };
+        expect(titleAddBody.items).toEqual([
+          expect.objectContaining({
+            id: expect.stringMatching(/^chk_[0-9a-f]{12}$/),
+            text: "Diagnose workspace diff receipt/root rejection",
+          }),
+        ]);
+        expect(Object.hasOwn(titleAddBody.items[0]!, "title")).toBe(false);
+        const firstId = titleAddBody.items[0]!.id;
+
+        const itemsPrecedence = yield* rpc("tools/call", {
+          name: "ec_checklist",
+          arguments: {
+            action: "add",
+            items: [{ text: "From items" }],
+            text: "From text",
+            title: "From title",
+          },
+        });
+        expect(itemsPrecedence.result?.isError).toBe(false);
+
+        const textPrecedence = yield* rpc("tools/call", {
+          name: "ec_checklist",
+          arguments: {
+            action: "add",
+            text: "Explicit text",
+            title: "From title",
+          },
+        });
+        expect(textPrecedence.result?.isError).toBe(false);
+
+        const emptyItemsFallback = yield* rpc("tools/call", {
+          name: "ec_checklist",
+          arguments: {
+            action: "add",
+            items: [],
+            title: "Fallback from empty items",
+          },
+        });
+        expect(emptyItemsFallback.result?.isError).toBe(false);
+
+        const persistedRead = yield* rpc("tools/call", {
+          name: "ec_checklist",
+          arguments: { action: "read" },
+        });
+        const persistedBody = persistedRead.result?.structuredContent as {
+          readonly revision: string;
+          readonly items: ReadonlyArray<{ readonly id: string; readonly text: string }>;
+        };
+        expect(persistedBody.items.map((item) => item.text)).toEqual([
+          "Diagnose workspace diff receipt/root rejection",
+          "From items",
+          "Explicit text",
+          "Fallback from empty items",
+        ]);
+        const checklistFile = yield* fs.readFileString(checklistScope.checklistPath);
+        expect(checklistFile).toContain("Diagnose workspace diff receipt/root rejection");
+        expect(checklistFile).not.toContain("From title");
+
+        const blankTitleAdd = yield* rpc("tools/call", {
+          name: "ec_checklist",
+          arguments: { action: "add", title: "   " },
+        });
+        expect(blankTitleAdd.result?.isError).toBe(true);
+        expect(blankTitleAdd.result?.content?.[0]?.text ?? "").toContain("Pass 'items' or 'text'");
+
+        const explicitEmptyTextPrecedence = yield* rpc("tools/call", {
+          name: "ec_checklist",
+          arguments: { action: "add", text: "", title: "Ignored when explicit text is present" },
+        });
+        expect(explicitEmptyTextPrecedence.result?.isError).toBe(true);
+        expect(explicitEmptyTextPrecedence.result?.content?.[0]?.text ?? "").toContain(
+          "Pass 'items' or 'text'",
+        );
+
+        const overLimitTitle = yield* rpc("tools/call", {
+          name: "ec_checklist",
+          arguments: { action: "add", title: "x".repeat(501) },
+        });
+        expect(overLimitTitle.result?.isError).toBe(true);
+        expect(overLimitTitle.result?.content?.[0]?.text ?? "").toContain("500");
+
+        for (const nonAddArgs of [
+          { action: "read", title: "Nope" },
+          { action: "add_item", title: "Nope" },
+          { action: "update", id: firstId, title: "Nope" },
+          { action: "extend_cap", checklistItemId: firstId, reason: "progress", title: "Nope" },
+        ]) {
+          const nonAddNew = yield* rpc("tools/call", {
+            name: "ec_checklist",
+            arguments: nonAddArgs,
+          });
+          expect(nonAddNew.result?.isError).toBe(true);
+          expect(nonAddNew.result?.content?.[0]?.text ?? "").toMatch(/title|Unknown cap extension/);
+          const nonAddOld = yield* rpcLegacy("tools/call", {
+            name: "ec_checklist",
+            arguments: nonAddArgs,
+          });
+          expect(nonAddOld.error?.code).toBe(-32602);
+        }
+
+        for (const unknownArgs of [
+          { action: "add", title: "Valid", bogus: 1 },
+          { action: "add", text: "Valid", bogus: 1 },
+        ]) {
+          const unknownNew = yield* rpc("tools/call", {
+            name: "ec_checklist",
+            arguments: unknownArgs,
+          });
+          expect(unknownNew.result?.isError).toBe(true);
+          const unknownMsg = unknownNew.result?.content?.[0]?.text ?? "";
+          expect(unknownMsg).toContain('Unknown argument "bogus"');
+          expect(unknownMsg).not.toContain("title");
+        }
+
+        const finalRead = yield* rpc("tools/call", {
+          name: "ec_checklist",
+          arguments: { action: "read" },
+        });
+        expect(finalRead.result?.structuredContent).toEqual(persistedBody);
+        expect(path.basename(checklistScope.checklistPath)).toBe("checklist.md");
+
+        const nullTextFallback = yield* rpc("tools/call", {
+          name: "ec_checklist",
+          arguments: { action: "add", text: null, title: "Null text fallback" },
+        });
+        expect(nullTextFallback.result?.isError).toBe(false);
+        const nullTextBody = nullTextFallback.result?.structuredContent as {
+          readonly items: ReadonlyArray<{ readonly text: string }>;
+        };
+        expect(nullTextBody.items.at(-1)?.text).toBe("Null text fallback");
+      }),
+    ).pipe(Effect.provide(Layer.mergeAll(NodeHttpServer.layerTest, NodeServices.layer))),
+);
