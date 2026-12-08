@@ -1350,6 +1350,131 @@ describe("ReviewVerificationService", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect.each([
+    {
+      name: "focused pass",
+      exitCode: 0,
+      stdout: " Test Files  1 passed (1)\n      Tests  39 passed (39)\n",
+      commandPassed: true,
+      counts: { passed: 39, failed: 0 },
+    },
+    {
+      name: "real command failure",
+      exitCode: 1,
+      stdout: [
+        " FAIL  apps/server/src/target.test.ts > target name",
+        "AssertionError: expected 1 to be 2",
+        " Test Files  1 failed (1)",
+        "      Tests  1 failed | 38 passed (39)",
+      ].join("\n"),
+      commandPassed: false,
+      counts: { passed: 38, failed: 1 },
+    },
+  ])(
+    "linked verify reports command outcome apart from named dirty-path findings ($name)",
+    (testCase) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-split-" });
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-split-base-" });
+        const { readItem, options } = yield* setupTargetTestChecklist(
+          workspaceRoot,
+          baseDir,
+          "split-outcome",
+        );
+        const outside = ["apps/server/src/outsideA.ts", "apps/server/src/outsideB.ts"];
+        const changed = ["apps/server/src/target.test.ts", ...outside];
+        const diffText = outside
+          .flatMap((file) => [
+            `diff --git a/${file} b/${file}`,
+            `--- a/${file}`,
+            `+++ b/${file}`,
+            "@@ -1,1 +1,2 @@",
+            " export const y = 1;",
+            "+export const z = 2;",
+          ])
+          .join("\n");
+        const layer = makeTestLayer({
+          workspaceRoot,
+          baseDir,
+          spawner: ChildProcessSpawner.make(() =>
+            Effect.succeed(
+              makeStaticHandle({ exitCode: testCase.exitCode, stdout: testCase.stdout }),
+            ),
+          ),
+          changedFiles: changed,
+          gitExecute: (gitInput) =>
+            Effect.succeed({
+              exitCode: ChildProcessSpawner.ExitCode(0),
+              stdout: mockRawGitDiff(gitInput.args, changed, diffText),
+              stderr: "",
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            }),
+        });
+        const input = {
+          mode: "test" as const,
+          cwd: TrimmedNonEmptyString.make(workspaceRoot),
+          files: [TrimmedNonEmptyString.make("apps/server/src/target.test.ts")],
+          maxBytes: 900,
+        };
+
+        const pages = yield* Effect.gen(function* () {
+          const service = yield* ReviewVerificationService.ReviewVerificationService;
+          const collected = [yield* service.verify(input, options)];
+          let offset = collected[0]!.failures.length;
+          while (collected.at(-1)!.truncated && collected.length < 5) {
+            const page = yield* service.verify({ ...input, cursor: String(offset) }, options);
+            offset += page.failures.length;
+            collected.push(page);
+          }
+          return collected;
+        }).pipe(Effect.provide(layer), Effect.provideService(HostProcess.Platform, "linux"));
+
+        const first = pages[0]!;
+        assert.isAbove(pages.length, 1);
+        assert.strictEqual(first.passed, false);
+        assert.strictEqual(first.exitCode, 1);
+        assert.deepInclude(first.commandOutcome, {
+          passed: testCase.commandPassed,
+          exitCode: testCase.exitCode,
+        });
+        assert.strictEqual(first.commandOutcome?.counts.total, 39);
+        assert.strictEqual(first.commandOutcome?.counts.passed, testCase.counts.passed);
+        assert.strictEqual(first.commandOutcome?.counts.failed, testCase.counts.failed);
+        assert.deepStrictEqual(first.scopeFindings, {
+          count: 2,
+          paths: outside,
+          pathsTruncated: false,
+          rules: ["out_of_scope_file"],
+        });
+        assert.include(
+          first.continuationHint ?? "",
+          `Command ${testCase.commandPassed ? "passed" : "failed"} (exit ${testCase.exitCode}`,
+        );
+        const failureFiles = pages.flatMap((page) => page.failures.map((failure) => failure.file));
+        for (const file of outside) assert.include(failureFiles, file);
+        if (!testCase.commandPassed) {
+          assert.isTrue(
+            pages.some((page) =>
+              page.failures.some((failure) => failure.code !== "out_of_scope_file"),
+            ),
+          );
+        }
+        for (const page of pages.slice(1)) {
+          assert.deepStrictEqual(page.commandOutcome, first.commandOutcome);
+          assert.deepStrictEqual(page.scopeFindings, first.scopeFindings);
+        }
+
+        const item = yield* readItem;
+        assert.strictEqual(item?.verificationRetryCount, 1);
+        assert.deepStrictEqual(
+          (item?.verificationEvidence ?? []).map((entry) => entry.passed),
+          [false],
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect(
     "verify supports typecheck, lint, and check_changed modes with verbatim diagnostics",
     () =>
@@ -2969,6 +3094,14 @@ describe("ReviewVerificationService", () => {
             (d) => d.file === "apps/app/src/outOfScope.ts" && d.code === "out_of_scope_file",
           ),
         );
+        assert.isUndefined(diffResult.partial);
+        assert.strictEqual(diffResult.scopedChecksStatus, "passed");
+        assert.deepStrictEqual(diffResult.scopeFindings, {
+          count: 2,
+          paths: ["apps/app/src/inScope.ts", "apps/app/src/outOfScope.ts"],
+          pathsTruncated: false,
+          rules: ["// TODO", "out_of_scope_file"],
+        });
 
         const scopedResult = yield* Effect.gen(function* () {
           const service = yield* ReviewVerificationService.ReviewVerificationService;
@@ -2999,6 +3132,76 @@ describe("ReviewVerificationService", () => {
           ),
         );
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("verifyDiff omits scopedChecksStatus when a partial run skips every check", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-skipped-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-verify-skipped-base-" });
+      yield* fs.makeDirectory(path.join(workspaceRoot, "apps", "app", "src"), { recursive: true });
+      yield* fs.writeFileString(
+        path.join(workspaceRoot, "package.json"),
+        encodeJson({ name: "root", private: true }),
+      );
+      yield* fs.writeFileString(path.join(workspaceRoot, "README.md"), "# Docs\nmore\n");
+      const changed = ["README.md", "apps/app/src/outOfScope.ts"];
+      const diffText = [
+        "diff --git a/README.md b/README.md",
+        "--- a/README.md",
+        "+++ b/README.md",
+        "@@ -1,1 +1,2 @@",
+        " # Docs",
+        "+more",
+        "diff --git a/apps/app/src/outOfScope.ts b/apps/app/src/outOfScope.ts",
+        "--- a/apps/app/src/outOfScope.ts",
+        "+++ b/apps/app/src/outOfScope.ts",
+        "@@ -1,1 +1,2 @@",
+        " export const y = 1;",
+        "+export const z = 2;",
+      ].join("\n");
+      const testLayer = makeTestLayer({
+        workspaceRoot,
+        baseDir,
+        spawner: ChildProcessSpawner.make(() =>
+          Effect.succeed(makeStaticHandle({ exitCode: 0, stdout: "" })),
+        ),
+        changedFiles: changed,
+        gitExecute: (gitInput) =>
+          Effect.succeed({
+            exitCode: ChildProcessSpawner.ExitCode(0),
+            stdout: mockRawGitDiff(gitInput.args, changed, diffText),
+            stderr: "",
+            stdoutTruncated: false,
+            stderrTruncated: false,
+          }),
+      });
+
+      const result = yield* Effect.gen(function* () {
+        const service = yield* ReviewVerificationService.ReviewVerificationService;
+        return yield* service.verifyDiff(
+          {
+            runId: TrimmedNonEmptyString.make("run-all-skipped"),
+            cwd: TrimmedNonEmptyString.make(workspaceRoot),
+            paths: [TrimmedNonEmptyString.make("README.md")],
+            scopedOnly: true,
+          },
+          { checklistItem: { id: "item-docs", files: ["README.md"] } },
+        );
+      }).pipe(Effect.provide(testLayer));
+
+      assert.isTrue(result.partial);
+      assert.isTrue(result.checks.every((check) => check.status !== "passed"));
+      assert.isUndefined(result.scopedChecksStatus);
+      assert.strictEqual(result.status, "failed");
+      assert.deepStrictEqual(result.scopeFindings, {
+        count: 1,
+        paths: ["apps/app/src/outOfScope.ts"],
+        pathsTruncated: false,
+        rules: ["out_of_scope_file"],
+      });
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.live.each(["markers", "per-file failure", "scope only"] as const)(
@@ -3154,6 +3357,14 @@ describe("ReviewVerificationService", () => {
         }
         assert.strictEqual(diffResult.status, "failed");
         assert.strictEqual(scopedResult.passed, false);
+        const expectedPaths = [...new Set(expected.map(([file]) => file as string))].sort();
+        assert.isTrue(diffResult.partial);
+        assert.isFalse(diffResult.checks.some((check) => check.status === "passed"));
+        assert.isUndefined(diffResult.scopedChecksStatus);
+        assert.strictEqual(diffResult.scopeFindings?.count, expected.length);
+        assert.deepStrictEqual([...(diffResult.scopeFindings?.paths ?? [])].sort(), expectedPaths);
+        assert.deepInclude(scopedResult.commandOutcome, { passed: true, exitCode: 0 });
+        assert.deepStrictEqual(scopedResult.scopeFindings, diffResult.scopeFindings);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 

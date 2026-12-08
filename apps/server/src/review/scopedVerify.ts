@@ -1,8 +1,10 @@
 import type {
+  ScopedVerifyCommandOutcome,
   ScopedVerifyCounts,
   ScopedVerifyFailure,
   ScopedVerifyMode,
   ScopedVerifyResult,
+  VerificationScopeFindings,
 } from "@egresscode/contracts";
 import { normalizeUtf8ProcessOutput } from "@egresscode/shared/shell";
 
@@ -863,6 +865,26 @@ function fitSingleFailureToBudget(
   return entry;
 }
 
+function fitScopeFindings(
+  findings: VerificationScopeFindings,
+  maxBytes: number,
+): VerificationScopeFindings | undefined {
+  if (jsonUtf8Bytes(findings) <= maxBytes) return findings;
+  let fitted: VerificationScopeFindings = { ...findings, paths: [], pathsTruncated: true };
+  if (jsonUtf8Bytes(fitted) > maxBytes) fitted = { ...fitted, rules: [] };
+  if (jsonUtf8Bytes(fitted) > maxBytes) return undefined;
+  const paths: Array<string> = [];
+  for (const candidate of findings.paths) {
+    if (jsonUtf8Bytes({ ...fitted, paths: [...paths, candidate] }) <= maxBytes) {
+      paths.push(candidate);
+    }
+  }
+  return { ...fitted, paths };
+}
+
+// Room kept for the minimum failure's line, column, and text beside the scope sample.
+const SCOPE_FINDINGS_FAILURE_RESERVE_BYTES = 32;
+
 export function paginateAndCapScopedVerifyResult(params: {
   readonly passed: boolean;
   readonly exitCode: number;
@@ -873,6 +895,8 @@ export function paginateAndCapScopedVerifyResult(params: {
   readonly offset: number;
   readonly maxBytes: number;
   readonly rawOutputTruncated?: boolean | undefined;
+  readonly commandOutcome?: ScopedVerifyCommandOutcome | undefined;
+  readonly scopeFindings?: VerificationScopeFindings | undefined;
 }): ScopedVerifyResult {
   const maxBytes = Math.max(512, params.maxBytes);
   const totalFailures = params.allFailures.length;
@@ -884,8 +908,20 @@ export function paginateAndCapScopedVerifyResult(params: {
   const rawTruncationNote = rawTruncated
     ? "Raw command output exceeded capture limit; counts may be incomplete."
     : undefined;
+  const outcome = params.commandOutcome;
+  const scopeNote =
+    outcome !== undefined && params.scopeFindings !== undefined
+      ? `Command ${outcome.passed ? "passed" : "failed"} (exit ${outcome.exitCode}; ${
+          outcome.counts.total === 0 && outcome.counts.passed === 0 && outcome.counts.failed === 0
+            ? `${outcome.counts.errors} error(s)`
+            : `${outcome.counts.passed} passed, ${outcome.counts.failed} failed`
+        }). Result also includes ${params.scopeFindings.count} live diff finding(s) outside the command run.`
+      : undefined;
   const formatHint = (detail: string | undefined, isTruncated: boolean): string | undefined => {
     const parts: Array<string> = [];
+    if (scopeNote !== undefined) {
+      parts.push(scopeNote);
+    }
     if (scopeSummary !== undefined && (isTruncated || (params.counts.unrelatedErrors ?? 0) > 0)) {
       parts.push(scopeSummary);
     }
@@ -899,12 +935,43 @@ export function paginateAndCapScopedVerifyResult(params: {
   };
   const baseCommand = fitJsonPrefix(params.command, Math.floor(maxBytes / 3), "...");
 
-  const baseEnvelope = {
+  const envelopeWithoutScope = {
     passed: params.passed,
     exitCode: params.exitCode,
     durationMs: params.durationMs,
     command: baseCommand,
     counts: params.counts,
+    ...(params.commandOutcome !== undefined ? { commandOutcome: params.commandOutcome } : {}),
+  };
+  const firstFailure = params.allFailures[Math.min(params.offset, totalFailures - 1)];
+  const minimalPageBytes = jsonUtf8Bytes({
+    ...envelopeWithoutScope,
+    command: "",
+    failures: [
+      {
+        file: "",
+        message: "",
+        ...(firstFailure?.line !== undefined ? { line: firstFailure.line } : {}),
+        ...(firstFailure?.column !== undefined ? { column: firstFailure.column } : {}),
+      },
+    ],
+    truncated: true,
+    continuationHint: `Re-run with cursor="${totalFailures}".`,
+    scopeFindings: null,
+  });
+  const scopeFindings =
+    params.scopeFindings === undefined
+      ? undefined
+      : fitScopeFindings(
+          params.scopeFindings,
+          Math.min(
+            Math.floor(maxBytes / 4),
+            maxBytes - minimalPageBytes - SCOPE_FINDINGS_FAILURE_RESERVE_BYTES,
+          ),
+        );
+  const baseEnvelope = {
+    ...envelopeWithoutScope,
+    ...(scopeFindings !== undefined ? { scopeFindings } : {}),
   };
 
   const fitPageHeader = (
@@ -918,7 +985,16 @@ export function paginateAndCapScopedVerifyResult(params: {
     if (jsonUtf8Bytes(page) > maxBytes) {
       page = compactHint === undefined ? base : { ...base, continuationHint: compactHint };
     }
-    return { ...page, command: fitJsonPrefix(baseCommand, maxBytes - jsonUtf8Bytes(page), "...") };
+    // Shed optional context before the cursor hint so pagination keeps making progress.
+    for (const key of ["scopeFindings", "commandOutcome", "continuationHint"] as const) {
+      if (jsonUtf8Bytes(page) <= maxBytes) break;
+      const { [key]: _dropped, ...rest } = page;
+      page = rest;
+    }
+    return {
+      ...page,
+      command: fitJsonPrefix(baseCommand, Math.max(0, maxBytes - jsonUtf8Bytes(page)), "..."),
+    };
   };
 
   if (params.offset >= totalFailures) {

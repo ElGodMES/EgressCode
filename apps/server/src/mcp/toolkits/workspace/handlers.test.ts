@@ -183,7 +183,8 @@ const makeLayer = (input: {
             origin: "app_owned" as const,
             childThreadId: shell.id,
             prompt:
-              input.subagentPrompt ?? taskPrompt({ task: "Edit workspace", role: "implementation" }),
+              input.subagentPrompt ??
+              taskPrompt({ task: "Edit workspace", role: "implementation" }),
             ...(input.subagentAssignedRole === undefined
               ? {}
               : { assignedRole: input.subagentAssignedRole }),
@@ -2943,7 +2944,7 @@ it.effect("lists core workspace tools and defers map and recent for delegated co
     );
     for (const name of ["ec_ws_search", "ec_ws_symbols", "ec_ws_read", "ec_ws_replace"]) {
       expect(exposure.isListed("session", name, "coder")).toBe(true);
-      expect(exposure.isListed("session", name)).toBe(false);
+      expect(exposure.isListed("session", name)).toBe(name !== "ec_ws_symbols");
     }
     for (const name of ["ec_ws_map", "ec_ws_recent"]) {
       expect(exposure.isListed("session", name, "coder")).toBe(false);

@@ -38,6 +38,7 @@ import {
   type ScopedVerifyFailure,
   type ScopedVerifyInput,
   type ScopedVerifyResult,
+  type VerificationScopeFindings,
   type ThreadId,
   type VerificationEvidence,
 } from "@egresscode/contracts";
@@ -628,6 +629,20 @@ function toForbiddenDiffScopedFailure(violation: VerificationDiffFinding): Scope
     ...(violation.line !== undefined ? { line: violation.line } : {}),
     code: violation.rule,
     message: violation.message,
+  };
+}
+
+const MAX_SCOPE_FINDING_PATHS = 10;
+
+function summarizeScopeFindings(
+  violations: ReadonlyArray<VerificationDiffFinding>,
+): VerificationScopeFindings {
+  const paths = [...new Set(violations.map((violation) => violation.file))];
+  return {
+    count: violations.length,
+    paths: paths.slice(0, MAX_SCOPE_FINDING_PATHS),
+    pathsTruncated: paths.length > MAX_SCOPE_FINDING_PATHS,
+    rules: [...new Set(violations.map((violation) => violation.rule))],
   };
 }
 
@@ -3892,6 +3907,11 @@ export const make = Effect.gen(function* () {
         scopedPaths: linkedItem === undefined ? explicitPaths : undefined,
         linkedItem,
       });
+      const scopedChecksStatus = completedChecks.some((check) => check.status === "failed")
+        ? ("failed" as const)
+        : completedChecks.some((check) => check.status === "passed")
+          ? ("passed" as const)
+          : undefined;
       if (forbiddenViolations.length > 0) {
         appendDiagnostics(forbiddenViolations.map(toForbiddenDiffDiagnostic), false);
         const lintCheckIndex = completedChecks.findIndex((check) => check.source === "lint");
@@ -4037,6 +4057,13 @@ export const make = Effect.gen(function* () {
         checks: completedChecks,
         diagnostics: collectedDiagnostics,
         truncated: diagnosticsTruncated,
+        ...(forbiddenViolations.length > 0
+          ? {
+              ...(scopedChecksStatus !== undefined ? { scopedChecksStatus } : {}),
+              scopeFindings: summarizeScopeFindings(forbiddenViolations),
+            }
+          : {}),
+        ...(isPartialRun ? { partial: true } : {}),
       } satisfies ReviewVerifyDiffResult;
     });
 
@@ -4305,10 +4332,12 @@ export const make = Effect.gen(function* () {
         const allFailures: Array<ScopedVerifyFailure> = [...params.allFailures];
         const effectiveRoot = diffWorkspace?.effectiveRoot ?? candidateCwd;
         const forbiddenFailures: Array<ScopedVerifyFailure> = [];
+        let scopeFindings: VerificationScopeFindings | undefined;
 
         if (diffWorkspace !== undefined) {
           const forbiddenViolations = yield* scanDiffEvidence({ ...diffWorkspace, linkedItem });
           if (forbiddenViolations.length > 0) {
+            scopeFindings = summarizeScopeFindings(forbiddenViolations);
             for (const violation of forbiddenViolations) {
               forbiddenFailures.push(toForbiddenDiffScopedFailure(violation));
             }
@@ -4406,6 +4435,16 @@ export const make = Effect.gen(function* () {
             allFailures,
             ...(params.rawOutputTruncated !== undefined
               ? { rawOutputTruncated: params.rawOutputTruncated }
+              : {}),
+            ...(scopeFindings !== undefined
+              ? {
+                  commandOutcome: {
+                    passed: params.passed,
+                    exitCode: params.exitCode,
+                    counts: params.counts,
+                  },
+                  scopeFindings,
+                }
               : {}),
           },
         };

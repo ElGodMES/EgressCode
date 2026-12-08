@@ -2420,6 +2420,18 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         ["performanceUnderReviewerToken", scopeFor("performanceUnderReviewerToken")],
         ["reviewerUnderPerformanceToken", scopeFor("reviewerUnderPerformanceToken")],
         ["coderToken", scopeFor("coderToken")],
+        ["plainChildToken", scopeFor("plainChildToken")],
+        // liveThreadShell runs on codex, so this root owns an active run.
+        [
+          "activeRootToken",
+          {
+            ...scopeFor("activeRootToken"),
+            thread: {
+              ...scopeFor("activeRootToken").thread,
+              providerInstanceId: ProviderInstanceId.make("codex"),
+            },
+          },
+        ],
         ["unknownRoleToken", scopeFor("unknownRoleToken")],
       ]);
       const parentId = ThreadId.make("thread-parent");
@@ -2451,6 +2463,7 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
           ThreadId.make("thread-performanceToken"),
         ),
         delegatedTask("coderToken", taskPrompt({ role: "implementation", task: survey })),
+        delegatedTask("plainChildToken", taskPrompt({ task: survey })),
       ];
       const lineageReads: ThreadId[] = [];
       const threadsLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
@@ -2521,6 +2534,16 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         tool("ec_ws_map"),
         tool("ec_ws_read"),
         tool("ec_ws_recent"),
+        Tool.make("ec_ws_replace", {
+          description: "ec_ws_replace",
+          success: Schema.Struct({}),
+          failure: OrchestratorMcpFailure,
+          failureMode: "return",
+          dependencies: [
+            McpInvocationContext.McpInvocationContext,
+            ThreadManagementService.ThreadManagementService,
+          ],
+        }).annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
         tool("ec_ws_search"),
         tool("ec_ws_symbols"),
         tool("ec_diff", "Shows workspace git diff."),
@@ -2554,6 +2577,7 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
               ec_ws_map: reads,
               ec_ws_read: reads,
               ec_ws_recent: reads,
+              ec_ws_replace: McpToolAccess.actsAsCaller(() => Effect.succeed({})),
               ec_ws_search: reads,
               ec_ws_symbols: reads,
               ec_diff: reads,
@@ -2659,19 +2683,22 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
       const other = yield* session("otherToken", false);
       const orchestratorCore = [
         "delegate_task",
-        "ec_build_hint",
         "ec_diff",
-        "ec_lesson_read",
-        "ec_lesson_search",
         "ec_scratchpad",
         "ec_verify",
         "ec_verify_diff",
+        "ec_ws_read",
+        "ec_ws_replace",
+        "ec_ws_search",
+      ].sort();
+      const rootSearchable = [
+        "ec_build_hint",
         "ec_candidate_evidence",
-      ].sort();
-      const directDeferred = [
-        ...orchestratorCore.filter((name) => name !== "ec_candidate_evidence"),
-        "tool_search",
-      ].sort();
+        "ec_lesson_read",
+        "ec_lesson_search",
+      ];
+      // Resolved root sessions list tool_search with or without the deferred header.
+      const directDeferred = [...orchestratorCore, "tool_search"].sort();
       const plannerCore = [
         "delegate_task",
         "ec_build_hint",
@@ -2694,6 +2721,7 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
       ].sort();
       const coderCore = [
         ...inspectorTools.filter((name) => name !== "ec_ws_map" && name !== "ec_ws_recent"),
+        "ec_ws_replace",
         "ec_build_hint",
         "ec_diff",
         "ec_verify",
@@ -2717,16 +2745,27 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         "preview_open",
         "schedule_task",
       ].sort();
-      expect(yield* other.listed, "fresh eager lead without tool_search").toEqual(orchestratorCore);
+      expect(yield* other.listed, "fresh eager root lists tool_search").toEqual(directDeferred);
       expect(yield* deferring.listed).toEqual(directDeferred);
       // Unlisted tools stay callable.
       expect((yield* deferring.call("schedule_task", {})).structuredContent).toEqual({});
+      for (const root of [deferring, other]) {
+        for (const name of ["ec_ws_read", "ec_ws_search"]) {
+          expect((yield* root.call(name, {})).structuredContent, `root ${name}`).toEqual({});
+        }
+        // Authorized for root: the idle fixture thread fails liveness, not capability.
+        expect(yield* root.call("ec_ws_replace", {})).toMatchObject({
+          isError: true,
+          content: [{ type: "text", text: expect.stringContaining("parent_not_active") }],
+        });
+      }
 
       expect(
         (yield* deferring.call("tool_search", { query: "browser" })).structuredContent,
       ).toEqual({ tools: [{ name: "preview_open", description: "Opens a browser preview." }] });
       expect(yield* deferring.listed).toEqual([...directDeferred, "preview_open"].sort());
-      expect(yield* other.listed).toEqual(orchestratorCore);
+      // Loads belong to the searching provider session only.
+      expect(yield* other.listed).toEqual(directDeferred);
 
       // An EnabledWhen-hidden tool is neither found nor loaded, so no list_changed goes out.
       const hiddenSearch = yield* deferring.searchText("zebracorn outside_probe");
@@ -2752,6 +2791,10 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
           parentId,
         ]);
         expect((yield* inspector.call("ec_diff", {})).structuredContent).toEqual({});
+        expect(yield* inspector.call("ec_ws_replace", {})).toMatchObject({
+          isError: true,
+          content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
+        });
         expect(yield* inspector.call("ec_verify", {})).toMatchObject({
           isError: true,
           content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
@@ -2766,6 +2809,10 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         expect((yield* planner.call("ec_thread_search", {})).structuredContent).toEqual({});
         expect((yield* planner.call("ec_diff", {})).structuredContent).toEqual({});
         expect(yield* planner.call("ec_verify", {})).toMatchObject({
+          isError: true,
+          content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
+        });
+        expect(yield* planner.call("ec_ws_replace", {})).toMatchObject({
           isError: true,
           content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
         });
@@ -2790,6 +2837,10 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
         ).toEqual({});
         expect((yield* reviewer.call("ec_thread_read", {})).structuredContent).toEqual({});
         expect(yield* reviewer.call("delegate_task", {})).toMatchObject({
+          isError: true,
+          content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
+        });
+        expect(yield* reviewer.call("ec_ws_replace", {})).toMatchObject({
           isError: true,
           content: [{ type: "text", text: expect.stringContaining("capability_denied") }],
         });
@@ -2973,6 +3024,43 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
       expect(parsedBridge.find((entry) => entry.id === 4)?.result).toMatchObject({
         structuredContent: {},
       });
+
+      // Moved root tools stay callable unlisted, and a search lists them in that session only.
+      for (const deferred of [false, true]) {
+        const root = yield* session(deferred ? "deferringToken" : "otherToken", deferred);
+        for (const name of rootSearchable) {
+          const args = name === "ec_build_hint" ? { action: "check" } : {};
+          expect((yield* root.call(name, args)).structuredContent, name).toEqual({});
+        }
+      }
+      const eagerRoot = yield* session("otherToken", false);
+      const rootSearch = yield* eagerRoot.call("tool_search", {
+        query: rootSearchable.join(" "),
+      });
+      expect(
+        (rootSearch.structuredContent as { tools: ReadonlyArray<{ name: string }> }).tools
+          .map(({ name }) => name)
+          .sort(),
+      ).toEqual(rootSearchable);
+      expect(yield* eagerRoot.listed).toEqual([...directDeferred, ...rootSearchable].sort());
+      expect(yield* (yield* session("otherToken", true)).listed).toEqual(
+        [...directDeferred, ...rootSearchable].sort(),
+      );
+      expect(yield* deferring.listed).toEqual(
+        [...directDeferred, "component_workbench", "preview_open"].sort(),
+      );
+
+      for (const deferred of [false, true]) {
+        const activeRoot = yield* session("activeRootToken", deferred);
+        expect(yield* activeRoot.listed).toContain("ec_ws_replace");
+        expect((yield* activeRoot.call("ec_ws_replace", {})).structuredContent).toEqual({});
+      }
+
+      // A delegated child without a typed role keeps the eager root core and no tool_search.
+      const plainChild = yield* session("plainChildToken", false);
+      expect(yield* plainChild.listed).toEqual(orchestratorCore);
+      yield* plainChild.call("tool_search", { query: rootSearchable.join(" ") });
+      expect(yield* plainChild.listed).toEqual(orchestratorCore);
 
       const unresolved = yield* session("unknownRoleToken", false);
       expect(yield* unresolved.listed).toEqual(

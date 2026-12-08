@@ -258,7 +258,27 @@ it.effect("trims eager tools/list for delegated roles while keeping tool_search 
     expect(exposure.isListed("s-orchestrator", "tool_search", undefined)).toBe(true);
     expect(exposure.isListed("s-orchestrator", "delegate_task", undefined)).toBe(true);
     expect(exposure.isListed("s-orchestrator", "pull_request_read", undefined)).toBe(false);
-    expect(exposure.isListed("s-orchestrator", "ec_ws_read", undefined)).toBe(false);
+    // Root sessions (solo or team lead) edit directly, so workspace read/search/replace stay eager.
+    const rootWorkspaceTools = ["ec_ws_read", "ec_ws_replace", "ec_ws_search"];
+    for (const tool of rootWorkspaceTools) {
+      expect(exposure.isListed("s-orchestrator", tool, undefined), `root deferred ${tool}`).toBe(
+        true,
+      );
+      expect(McpToolAccess.isToolEagerlyListedForDelegatedRole(undefined, tool)).toBe(true);
+    }
+    // Lower-frequency root tools wait for tool_search, then list in the searching session only.
+    for (const tool of McpToolExposure.ORCHESTRATOR_SEARCHABLE_TOOLS) {
+      expect(McpToolAccess.isToolListedForDelegatedRole(undefined, tool), tool).toBe(true);
+      expect(McpToolAccess.isToolEagerlyListedForDelegatedRole(undefined, tool), tool).toBe(false);
+      expect(exposure.isListed("s-root-search", tool, undefined), tool).toBe(false);
+    }
+    expect(exposure.isListed("s-orchestrator", "ec_ws_map", undefined)).toBe(false);
+    expect(exposure.isListed("s-orchestrator", "ec_ws_recent", undefined)).toBe(false);
+    for (const role of ["inspector", "planner", "reviewer"] as const) {
+      expect(exposure.isListed(`s-${role}`, "ec_ws_replace", role), `${role} replace`).toBe(false);
+      expect(McpToolAccess.isToolListedForDelegatedRole(role, "ec_ws_replace")).toBe(false);
+      expect(McpToolAccess.isToolEagerlyListedForDelegatedRole(role, "ec_ws_replace")).toBe(false);
+    }
 
     yield* exposure.search(
       "s-planner",
@@ -341,6 +361,19 @@ it.effect("trims eager tools/list for delegated roles while keeping tool_search 
     expect(exposure.isListed("s-orchestrator", "ec_lesson_add")).toBe(false);
     yield* exposure.search("s-orchestrator", "ec_lesson_add");
     expect(exposure.isListed("s-orchestrator", "ec_lesson_add")).toBe(true);
+
+    const rootFound = yield* exposure.search(
+      "s-root-search",
+      [...McpToolExposure.ORCHESTRATOR_SEARCHABLE_TOOLS].join(" "),
+      [undefined],
+    );
+    expect(rootFound.map(({ name }) => name).sort()).toEqual(
+      [...McpToolExposure.ORCHESTRATOR_SEARCHABLE_TOOLS].sort(),
+    );
+    for (const tool of McpToolExposure.ORCHESTRATOR_SEARCHABLE_TOOLS) {
+      expect(exposure.isListed("s-root-search", tool, undefined), tool).toBe(true);
+      expect(exposure.isListed("s-root-other", tool, undefined), tool).toBe(false);
+    }
 
     yield* exposure.search("s-inspector", "pull_request_read ec_diff ec_verify");
     expect(exposure.isListed("s-inspector", "pull_request_read", "inspector")).toBe(false);

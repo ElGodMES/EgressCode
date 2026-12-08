@@ -237,6 +237,161 @@ describe("Pi MCP tool exposure", () => {
     assert.equal(bridge.requests.at(-1)?.method, "tools/call");
   });
 
+  it.each([
+    { label: "writable", replace: true },
+    { label: "read-only", replace: false },
+  ])("keeps listed workspace tools direct for a $label catalog", async ({ replace }) => {
+    const bridge = await loadMcpBridge({
+      modern: true,
+      toolSearchAvailable: true,
+      activatesOnRegistration: true,
+      extraTools: [
+        { name: "ec_ws_read", description: "Read slices.", annotations: { readOnlyHint: true } },
+        { name: "ec_ws_search", description: "Search.", annotations: { readOnlyHint: true } },
+        ...(replace ? [{ name: "ec_ws_replace", description: "Replace text." }] : []),
+        { name: "ec_ws_map", description: "Map.", annotations: { readOnlyHint: true } },
+      ],
+    });
+    await bridge.handlers.get("session_start")!({ systemPrompt: "" }, discoveryContext);
+    const exposures = new Map(
+      bridge.tools
+        .filter((tool) => tool.name.startsWith("mcp__eccode__"))
+        .map((tool) => [tool.name, tool.exposure]),
+    );
+    assert.equal(exposures.get("mcp__eccode__ec_ws_read"), "direct");
+    assert.equal(exposures.get("mcp__eccode__ec_ws_search"), "direct");
+    assert.equal(exposures.get("mcp__eccode__ec_ws_replace"), replace ? "direct" : undefined);
+    assert.equal(exposures.get("mcp__eccode__ec_ws_map"), "deferred");
+    assert.equal(exposures.get("mcp__eccode__preview_snapshot"), "deferred");
+    assert.include(bridge.declaredTools(), "mcp__eccode__ec_ws_read");
+    assert.include(bridge.getActiveTools(), "mcp__ec_code__ec_ws_search");
+    assert.notInclude(bridge.declaredTools(), "mcp__eccode__ec_ws_map");
+  });
+
+  const lessonSchema = {
+    type: "object",
+    properties: { id: { type: "string" } },
+    required: ["id"],
+  };
+  const searchableTools = [
+    {
+      name: "ec_lesson_read",
+      description: "Read lessons.",
+      inputSchema: lessonSchema,
+      annotations: { readOnlyHint: true },
+    },
+    { name: "ec_build_hint", description: "Build hint.", inputSchema: lessonSchema },
+  ];
+  const lastText = (result: { content: ReadonlyArray<{ text?: string }> }) =>
+    result.content.at(-1)?.text ?? "";
+
+  it("registers and runs tools EC tool_search loads after startup", async () => {
+    const bridge = await loadMcpBridge({
+      modern: true,
+      toolSearchAvailable: true,
+      activatesOnRegistration: true,
+      runtimeMode: "approval-required",
+      allowsTool: (name) => !name.endsWith("__ec_build_hint"),
+      searchableTools,
+      searchHits: ["ec_lesson_read", "ec_build_hint", "ec_unlisted"],
+    });
+    await bridge.handlers.get("session_start")!({ systemPrompt: "" }, discoveryContext);
+    const exposure = (name: string) => bridge.tools.find((tool) => tool.name === name)?.exposure;
+    assert.equal(exposure("mcp__eccode__tool_search"), "direct");
+    assert.include(bridge.declaredTools(), "mcp__eccode__tool_search");
+    assert.isUndefined(exposure("mcp__eccode__ec_lesson_read"));
+    const toolCount = bridge.tools.length;
+
+    const search = await bridge.callModelTool("mcp__eccode__tool_search", { query: "lesson" });
+    assert.isUndefined(search.isError);
+    assert.equal(
+      lastText(search),
+      "Loaded in Pi: mcp__eccode__ec_lesson_read. Not available in this Pi session: ec_build_hint, ec_unlisted.",
+    );
+    assert.deepEqual(
+      bridge.requests.slice(-2).map((request) => request.method),
+      ["tools/call", "tools/list"],
+    );
+    for (const transport of bridge.transports.slice(1)) {
+      assert.equal(transport.sessionId, "fixture-session");
+      assert.equal(transport.authorization, "Bearer fixture-token");
+    }
+    const loaded = bridge.tools.find((tool) => tool.name === "mcp__eccode__ec_lesson_read");
+    assert.equal(loaded?.exposure, "direct");
+    assert.deepEqual(loaded?.parameters, lessonSchema);
+    assert.include(bridge.declaredTools(), "mcp__eccode__ec_lesson_read");
+    assert.include(bridge.getActiveTools(), "mcp__ec_code__ec_lesson_read");
+    assert.isFalse(bridge.tools.some((tool) => /ec_build_hint|ec_unlisted/.test(tool.name)));
+    assert.equal(bridge.tools.length, toolCount + 2);
+
+    const toolCall = bridge.handlers.get("tool_call") as unknown as (
+      event: { toolName: string; input: unknown },
+      ctx: { ui: { confirm: () => never } },
+    ) => Promise<unknown>;
+    assert.isUndefined(
+      await toolCall(
+        { toolName: "mcp__eccode__ec_lesson_read", input: {} },
+        { ui: { confirm: () => assert.fail("read-only tool asked for approval") } },
+      ),
+    );
+    const read = await bridge.callModelTool("mcp__eccode__ec_lesson_read", { id: "a" });
+    assert.equal(read.content[0]?.text, "browser snapshot");
+    assert.deepEqual(bridge.requests.at(-1)?.params, {
+      name: "ec_lesson_read",
+      arguments: { id: "a" },
+    });
+
+    await Promise.all([
+      bridge.callModelTool("mcp__eccode__tool_search", { query: "lesson" }),
+      bridge.callModelTool("mcp__ec_code__tool_search", { query: "lesson" }),
+    ]);
+    assert.equal(bridge.tools.length, toolCount + 2);
+    assert.equal(exposure("mcp__eccode__ec_lesson_read"), "direct");
+    assert.include(bridge.declaredTools(), "mcp__eccode__ec_lesson_read");
+    assert.include(bridge.getActiveTools(), "mcp__ec_code__ec_lesson_read");
+  });
+
+  it.each([
+    { label: "a failed search", options: { searchFails: true }, relists: false, note: undefined },
+    { label: "an empty search", options: { searchHits: [] }, relists: false, note: undefined },
+    {
+      label: "a failed re-list",
+      options: { relistFails: true },
+      relists: true,
+      note: "Pi could not load the found tools (ec_lesson_read, ec_build_hint): MCP tools/list failed (503)",
+    },
+  ])("loads nothing after $label", async ({ options, relists, note }) => {
+    const bridge = await loadMcpBridge({
+      modern: true,
+      toolSearchAvailable: true,
+      activatesOnRegistration: true,
+      searchableTools,
+      ...options,
+    });
+    await bridge.handlers.get("session_start")!({ systemPrompt: "" }, discoveryContext);
+    const toolCount = bridge.tools.length;
+    const search = await bridge.callModelTool("mcp__eccode__tool_search", { query: "lesson" });
+    assert.equal(bridge.requests.at(-1)?.method, relists ? "tools/list" : "tools/call");
+    if (note === undefined) assert.notInclude(lastText(search), "Pi");
+    else assert.include(lastText(search), note);
+    assert.equal(bridge.tools.length, toolCount);
+    assert.notInclude(bridge.getActiveTools(), "mcp__eccode__ec_lesson_read");
+  });
+
+  it("registers tools EC tool_search loads on Pi without tool exposure", async () => {
+    const bridge = await loadMcpBridge({ searchableTools, searchHits: ["ec_lesson_read"] });
+    const search = await bridge.tools
+      .find((tool) => tool.name === "mcp__eccode__tool_search")!
+      .execute("search", { query: "lesson" });
+    assert.equal(lastText(search), "Loaded in Pi: mcp__eccode__ec_lesson_read.");
+    const loaded = bridge.tools.find((tool) => tool.name === "mcp__eccode__ec_lesson_read");
+    assert.isUndefined(loaded?.exposure);
+    assert.include(bridge.getActiveTools(), "mcp__eccode__ec_lesson_read");
+    assert.isFalse(bridge.tools.some((tool) => tool.name.startsWith("mcp__ec_code__")));
+    await loaded!.execute("read", { id: "a" });
+    assert.equal(bridge.requests.at(-1)?.method, "tools/call");
+  });
+
   it("restores gateway declarations after model switches and older tree loadouts without excluded tools", async () => {
     const bridge = await loadMcpBridge({
       modern: true,

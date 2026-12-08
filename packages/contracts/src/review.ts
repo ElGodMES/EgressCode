@@ -244,6 +244,15 @@ export const ReviewVerifyDiffInput = Schema.Struct({
 });
 export type ReviewVerifyDiffInput = typeof ReviewVerifyDiffInput.Type;
 
+// Live diff findings (owned-scope or forbidden-pattern) kept apart from command outcomes.
+export const VerificationScopeFindings = Schema.Struct({
+  count: Schema.Int,
+  paths: Schema.Array(Schema.String),
+  pathsTruncated: Schema.Boolean,
+  rules: Schema.Array(Schema.String),
+});
+export type VerificationScopeFindings = typeof VerificationScopeFindings.Type;
+
 export const ReviewVerifyDiffResult = Schema.Struct({
   runId: TrimmedNonEmptyString,
   cwd: TrimmedNonEmptyString,
@@ -254,6 +263,9 @@ export const ReviewVerifyDiffResult = Schema.Struct({
   diagnostics: Schema.Array(ReviewDiagnosticItem),
   truncated: Schema.Boolean,
   candidateReceipt: Schema.optionalKey(CandidateReceipt),
+  scopedChecksStatus: Schema.optionalKey(Schema.Literals(["passed", "failed"])),
+  scopeFindings: Schema.optionalKey(VerificationScopeFindings),
+  partial: Schema.optionalKey(Schema.Boolean),
 });
 export type ReviewVerifyDiffResult = typeof ReviewVerifyDiffResult.Type;
 
@@ -304,6 +316,13 @@ export const ScopedVerifyFailure = Schema.Struct({
 });
 export type ScopedVerifyFailure = typeof ScopedVerifyFailure.Type;
 
+export const ScopedVerifyCommandOutcome = Schema.Struct({
+  passed: Schema.Boolean,
+  exitCode: Schema.Int,
+  counts: ScopedVerifyCounts,
+});
+export type ScopedVerifyCommandOutcome = typeof ScopedVerifyCommandOutcome.Type;
+
 export const ScopedVerifyResult = Schema.Struct({
   passed: Schema.Boolean,
   exitCode: Schema.Int,
@@ -313,6 +332,8 @@ export const ScopedVerifyResult = Schema.Struct({
   failures: Schema.Array(ScopedVerifyFailure),
   truncated: Schema.Boolean,
   continuationHint: Schema.optionalKey(Schema.String),
+  commandOutcome: Schema.optionalKey(ScopedVerifyCommandOutcome),
+  scopeFindings: Schema.optionalKey(VerificationScopeFindings),
 });
 export type ScopedVerifyResult = typeof ScopedVerifyResult.Type;
 

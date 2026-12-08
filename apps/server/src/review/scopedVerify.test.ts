@@ -1,6 +1,10 @@
 import { describe, expect, it } from "@effect/vitest";
 
-import { parseScopedTypecheckOutput, parseScopedVitestOutput } from "./scopedVerify.ts";
+import {
+  paginateAndCapScopedVerifyResult,
+  parseScopedTypecheckOutput,
+  parseScopedVitestOutput,
+} from "./scopedVerify.ts";
 
 const FOOTER_PASS_3 =
   " Test Files  1 passed (1)\n      Tests  3 passed (3)\n   Start at  10:00:00\n   Duration  1.20s\n";
@@ -187,5 +191,65 @@ describe("parseScopedTypecheckOutput error attribution", () => {
     expect(parsed.errorFailures.unrelated.map((failure) => failure.code)).toEqual(["TS2304"]);
     expect(parsed.counts.targetFileErrors).toBe(1);
     expect(parsed.counts.unrelatedErrors).toBe(1);
+  });
+});
+
+describe("paginateAndCapScopedVerifyResult scope findings cap", () => {
+  const counts = { total: 39, passed: 39, failed: 0, skipped: 0, errors: 0, warnings: 0 };
+  const commandOutcome = { passed: true, exitCode: 0, counts };
+
+  it.each([
+    ["ascii", "nested/"],
+    ["multibyte", "ネスト/"],
+  ] as const)("keeps every %s page within maxBytes with cursor progress", (_label, segment) => {
+    const maxBytes = 512;
+    const paths = Array.from(
+      { length: 10 },
+      (_, index) => `unrelated/${segment.repeat(21)}file-${index}.ts`,
+    );
+    const allFailures = paths.map((file) => ({
+      file,
+      code: "out_of_scope_file",
+      message: `${file} is outside the checklist item's file scope.`,
+    }));
+    const scopeFindings = {
+      count: 12,
+      paths,
+      pathsTruncated: true,
+      rules: ["out_of_scope_file"],
+    };
+
+    const pages = [];
+    let offset = 0;
+    for (let guard = 0; guard < 20; guard += 1) {
+      const page = paginateAndCapScopedVerifyResult({
+        passed: false,
+        exitCode: 1,
+        durationMs: 1234,
+        command: "vp test run apps/server/src/review/ReviewVerificationService.test.ts",
+        counts: { ...counts, failed: 10, errors: 10 },
+        allFailures,
+        offset,
+        maxBytes,
+        commandOutcome,
+        scopeFindings,
+      });
+      pages.push({ offset, page });
+      const next = /cursor="(\d+)"/.exec(page.continuationHint ?? "")?.[1];
+      if (next === undefined) break;
+      expect(Number(next)).toBeGreaterThan(offset);
+      offset = Number(next);
+    }
+
+    for (const { page } of pages) {
+      expect(Buffer.byteLength(JSON.stringify(page), "utf8")).toBeLessThanOrEqual(maxBytes);
+      expect(page.failures.length).toBeGreaterThan(0);
+      expect(page.commandOutcome).toEqual(commandOutcome);
+      expect(page.scopeFindings?.count).toBe(12);
+      expect(page.scopeFindings?.pathsTruncated).toBe(true);
+      expect(page.scopeFindings?.paths.length ?? 0).toBeLessThan(paths.length);
+    }
+    const last = pages.at(-1)!;
+    expect(last.offset + last.page.failures.length).toBe(allFailures.length);
   });
 });

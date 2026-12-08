@@ -2515,6 +2515,26 @@ const resolveToolDiscoveryRoles = Effect.fn("McpHttpServer.resolveToolDiscoveryR
   );
 });
 
+/** Untyped delegated children also resolve no roles, so root status needs the thread record. */
+const resolveTopLevelThread = Effect.fn("McpHttpServer.resolveTopLevelThread")(function* (
+  scope: McpInvocationContext.McpInvocationScope,
+  threadsAtRegistration: Option.Option<ThreadManagementService.ThreadManagementService["Service"]>,
+) {
+  if (scope.thread === undefined || scope.thread.subagent === true) return false;
+  const threadsAtCall = yield* Effect.serviceOption(
+    ThreadManagementService.ThreadManagementService,
+  );
+  const threads = Option.orElse(threadsAtCall, () => threadsAtRegistration);
+  if (Option.isNone(threads)) return false;
+  return yield* threads.value.getThreadRecords(scope.thread.threadId, []).pipe(
+    Effect.map(
+      ({ thread }) =>
+        thread.delegatedFrom == null && thread.lineage?.relationshipToParent !== "subagent",
+    ),
+    Effect.orElseSucceed(() => false),
+  );
+});
+
 // An unresolved lineage can introspect the workspace, but cannot discover the scratchpad.
 const unresolvedCatalogRoles = ["inspector", "reviewer"] as const;
 
@@ -2594,8 +2614,9 @@ const layerToolExposure = Layer.effect(
 );
 
 /**
- * A provider session that sends `MCP_TOOL_EXPOSURE_HEADER: deferred` lists only
- * the direct tools and what its `tool_search` calls loaded, within its role's list.
+ * A provider session that sends `MCP_TOOL_EXPOSURE_HEADER: deferred`, or a resolved root
+ * session, lists only the direct tools and what its `tool_search` calls loaded, within its
+ * role's list.
  * Calls reach McpToolAccess for authorization.
  */
 const layerDeferredListing = McpServer.visibility(
@@ -2609,6 +2630,7 @@ const layerDeferredListing = McpServer.visibility(
       Effect.Effect<{
         readonly roles: ToolDiscoveryRoles;
         readonly exposureRoles: ReturnType<typeof toolExposureRoles>;
+        readonly resolvedRoot: boolean;
       }>
     >();
     // Untraced: it runs once per tool on every list request.
@@ -2622,16 +2644,27 @@ const layerDeferredListing = McpServer.visibility(
       let cachedCatalogRoles = catalogRolesByScope.get(scope);
       if (cachedCatalogRoles === undefined) {
         cachedCatalogRoles = yield* Effect.cached(
-          resolveToolDiscoveryRoles(scope, threadsAtRegistration).pipe(
-            Effect.map((roles) => ({ roles, exposureRoles: toolExposureRoles(roles) })),
-          ),
+          Effect.gen(function* () {
+            const roles = yield* resolveToolDiscoveryRoles(scope, threadsAtRegistration);
+            const exposureRoles = toolExposureRoles(roles);
+            const resolvedRoot =
+              roles !== undefined &&
+              roles.length === 0 &&
+              (yield* resolveTopLevelThread(scope, threadsAtRegistration));
+            return { roles, exposureRoles, resolvedRoot };
+          }),
         );
         catalogRolesByScope.set(scope, cachedCatalogRoles);
       }
-      const { roles, exposureRoles } = yield* cachedCatalogRoles;
+      const { roles, exposureRoles, resolvedRoot } = yield* cachedCatalogRoles;
       if (!isToolListedForLineage(roles, target)) return false;
       const providerSessionId = scope.thread.providerSessionId;
-      if (headers[MCP_TOOL_EXPOSURE_HEADER] !== "deferred" || providerSessionId === undefined) {
+      // A resolved top-level session lists tool_search and what it loaded even without the
+      // header, so root tools left out of the initial list stay reachable in that session.
+      if (
+        providerSessionId === undefined ||
+        (headers[MCP_TOOL_EXPOSURE_HEADER] !== "deferred" && !resolvedRoot)
+      ) {
         return (
           target !== McpToolExposure.TOOL_SEARCH &&
           exposureRoles.every((role) =>

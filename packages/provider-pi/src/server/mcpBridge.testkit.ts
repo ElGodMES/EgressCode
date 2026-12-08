@@ -63,6 +63,22 @@ export async function loadMcpBridge(
     readonly allowsTool?: (name: string) => boolean;
     readonly runtimeMode?: string;
     readonly inputSchema?: Record<string, unknown>;
+    readonly extraTools?: ReadonlyArray<{
+      readonly name: string;
+      readonly description: string;
+      readonly annotations?: { readonly readOnlyHint?: boolean };
+    }>;
+    // Server-deferred tools: absent from tools/list until EC's tool_search loads them.
+    readonly searchableTools?: ReadonlyArray<{
+      readonly name: string;
+      readonly description: string;
+      readonly inputSchema: Record<string, unknown>;
+      readonly annotations?: { readonly readOnlyHint?: boolean };
+    }>;
+    // Names tool_search reports; defaults to every searchable tool.
+    readonly searchHits?: ReadonlyArray<string>;
+    readonly searchFails?: boolean;
+    readonly relistFails?: boolean;
   } = {},
 ) {
   const handlers = new Map<string, AgentStartHook>();
@@ -73,8 +89,11 @@ export async function loadMcpBridge(
   const transports: Array<{
     readonly url: string;
     readonly authorization: string;
+    readonly sessionId: string | undefined;
     readonly signal: AbortSignal | undefined;
   }> = [];
+  const searchable = options.searchableTools ?? [];
+  const searchLoaded = new Set<string>();
   const servers: Array<{ readonly name: string; readonly config: Record<string, unknown> }> = [];
   const catalog = [
     {
@@ -89,11 +108,33 @@ export async function loadMcpBridge(
       annotations: { readOnlyHint: false },
     },
     { name: "preview_snapshot", description: "Inspect the collaborative browser." },
+    ...(options.extraTools ?? []),
+    ...(searchable.length > 0
+      ? [
+          {
+            name: "tool_search",
+            description: "Load more eccode tools.",
+            annotations: { readOnlyHint: true },
+          },
+        ]
+      : []),
   ].map((tool) => ({
     ...tool,
     inputSchema: options.inputSchema ?? { type: "object", properties: {} },
     outputSchema: { type: "object", properties: { count: { type: "number" } } },
   }));
+  const toolSearchResult = () => {
+    if (options.searchFails) {
+      return { content: [{ type: "text", text: "tool_search failed" }], isError: true };
+    }
+    const hits = options.searchHits ?? searchable.map((tool) => tool.name);
+    for (const hit of hits) if (searchable.some((tool) => tool.name === hit)) searchLoaded.add(hit);
+    const tools = hits.map((name) => ({ name, description: name }));
+    return {
+      content: [{ type: "text", text: JSON.stringify({ tools }) }],
+      structuredContent: { tools },
+    };
+  };
   const source = NodeModule.stripTypeScriptTypes(
     PI_EC_MCP_EXTENSION_SOURCE.replace(/^import .*;$/gm, "").replace(
       "export default async function",
@@ -121,22 +162,33 @@ export async function loadMcpBridge(
       transports.push({
         url,
         authorization: transport.headers.authorization!,
+        sessionId: transport.headers["mcp-session-id"],
         signal: transport.signal,
       });
       const request = JSON.parse(transport.body) as {
         id: number;
         method: string;
-        params?: unknown;
+        params?: { name?: string };
       };
       requests.push(request);
+      if (request.method === "tools/list" && options.relistFails && searchLoaded.size > 0) {
+        return new Response("relist unavailable", { status: 503 });
+      }
       const result =
         request.method === "tools/list"
-          ? { tools: catalog }
-          : request.method === "tools/call"
-            ? (options.result ?? { content: [{ type: "text", text: "browser snapshot" }] })
-            : {};
+          ? { tools: [...catalog, ...searchable.filter((tool) => searchLoaded.has(tool.name))] }
+          : request.method === "tools/call" &&
+              request.params?.name === "tool_search" &&
+              searchable.length > 0
+            ? toolSearchResult()
+            : request.method === "tools/call"
+              ? (options.result ?? { content: [{ type: "text", text: "browser snapshot" }] })
+              : {};
       return new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }), {
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          ...(request.method === "initialize" ? { "mcp-session-id": "fixture-session" } : {}),
+        },
       });
     },
     pi: {

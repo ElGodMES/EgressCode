@@ -402,10 +402,22 @@ export default async function ecMcpExtension(pi: ExtensionAPI) {
   // Tool exposure arrived with registerMcpServer in Pi 0.99. Keep the HTTP
   // bridge as the credential owner: mcp.json overrides native registrations.
   const supportsExposure = "registerMcpServer" in pi && typeof pi.registerMcpServer === "function";
-  const directTools = new Set(["orchestrator_capabilities", "delegate_task", "task_status"]);
+  // Only names the server listed for this caller register, so read-only roles never get replace.
+  const directTools = new Set([
+    "orchestrator_capabilities",
+    "delegate_task",
+    "task_status",
+    "ec_ws_read",
+    "ec_ws_search",
+    "ec_ws_replace",
+    "tool_search",
+  ]);
   const ALIAS_PREFIX = "mcp__ec_code__";
   let deferOptionalTools = supportsExposure;
-  const isDeferred = (name: string) => deferOptionalTools && !directTools.has(name);
+  // Names a successful EC tool_search loaded and the authorized re-list then described.
+  const searchLoadedTools = new Set<string>();
+  const isDeferred = (name: string) =>
+    deferOptionalTools && !directTools.has(name) && !searchLoadedTools.has(name);
   // An alias follows its public tool: gone when --exclude-tools removed it,
   // off while a direct one is off.
   const followsPublicTool = (
@@ -420,54 +432,116 @@ export default async function ecMcpExtension(pi: ExtensionAPI) {
   const client = createMcpClient(endpoint, token);
   let started: Promise<void> | undefined;
 
-  const registerTools = () => {
+  const registerTool = (tool: McpTool) => {
     // Preserve public names for saved loadouts and tool selectors. The alias,
     // Pi's own MCP name for Egress Code, reserves it against Pi's configured MCP servers.
     // model-only keeps it out of codemode; it hides its own declaration.
     const prefixes = supportsExposure ? ["mcp__eccode__", ALIAS_PREFIX] : ["mcp__eccode__"];
-    readOnlyMcpTools.clear();
-    for (const tool of catalog) {
-      const name = tool.name;
-      for (const prefix of prefixes) {
-        const toolName = \`\${prefix}\${name}\`;
-        if (tool.annotations?.readOnlyHint === true) readOnlyMcpTools.add(toolName);
-        const isAlias = prefix === ALIAS_PREFIX;
-        const exposure = isAlias ? "model-only" : isDeferred(name) ? "deferred" : "direct";
-        pi.registerTool({
-          name: toolName,
-          label: name,
-          description: tool.description ?? name,
-          parameters: jsonSchemaToTypebox(tool.inputSchema),
-          ...(supportsExposure ? { outputSchema: mcpOutputSchema(tool) } : {}),
-          ...(supportsExposure ? { exposure } : {}),
-          ...(isAlias ? { prepareLoadout: () => ({ hiddenDeclarations: [toolName] }) } : {}),
-          async execute(_toolCallId, params, signal) {
-            // Another extension may switch the public tool off after reconciliation.
-            if (
-              isAlias &&
-              !followsPublicTool(name, new Set(pi.getAllTools().map((tool) => tool.name)), pi.getActiveTools())
-            ) {
-              return { content: [{ type: "text", text: \`Tool \${toolName} not found\` }], details: {}, isError: true };
-            }
-            const result = await client.callTool(
-              name,
-              (params ?? {}) as Record<string, unknown>,
-              signal,
-            );
-            const content = mcpModelContent(result);
-            if (isMcpToolError(result) && !content.some((part) => part.type === "text" && part.text.length > 0)) {
-              content.push({ type: "text", text: "MCP tool eccode/" + name + " returned an error" });
-            }
-            return {
-              content,
-              structuredContent: mcpScriptResult(result),
-              details: { server: "eccode", tool: name },
-              ...(isMcpToolError(result) ? { isError: true } : {}),
-            };
-          },
-        });
-      }
+    const name = tool.name;
+    for (const prefix of prefixes) {
+      const toolName = \`\${prefix}\${name}\`;
+      if (tool.annotations?.readOnlyHint === true) readOnlyMcpTools.add(toolName);
+      else readOnlyMcpTools.delete(toolName);
+      const isAlias = prefix === ALIAS_PREFIX;
+      const exposure = isAlias ? "model-only" : isDeferred(name) ? "deferred" : "direct";
+      pi.registerTool({
+        name: toolName,
+        label: name,
+        description: tool.description ?? name,
+        parameters: jsonSchemaToTypebox(tool.inputSchema),
+        ...(supportsExposure ? { outputSchema: mcpOutputSchema(tool) } : {}),
+        ...(supportsExposure ? { exposure } : {}),
+        ...(isAlias ? { prepareLoadout: () => ({ hiddenDeclarations: [toolName] }) } : {}),
+        async execute(_toolCallId, params, signal) {
+          // Another extension may switch the public tool off after reconciliation.
+          if (
+            isAlias &&
+            !followsPublicTool(name, new Set(pi.getAllTools().map((tool) => tool.name)), pi.getActiveTools())
+          ) {
+            return { content: [{ type: "text", text: \`Tool \${toolName} not found\` }], details: {}, isError: true };
+          }
+          const result = await client.callTool(
+            name,
+            (params ?? {}) as Record<string, unknown>,
+            signal,
+          );
+          const content = mcpModelContent(result);
+          if (isMcpToolError(result) && !content.some((part) => part.type === "text" && part.text.length > 0)) {
+            content.push({ type: "text", text: "MCP tool eccode/" + name + " returned an error" });
+          }
+          if (name === "tool_search") {
+            const note = await loadSearchedTools(result, signal);
+            if (note !== undefined) content.push({ type: "text", text: note });
+          }
+          return {
+            content,
+            structuredContent: mcpScriptResult(result),
+            details: { server: "eccode", tool: name },
+            ...(isMcpToolError(result) ? { isError: true } : {}),
+          };
+        },
+      });
     }
+  };
+
+  const registerTools = () => {
+    readOnlyMcpTools.clear();
+    for (const tool of catalog) registerTool(tool);
+  };
+
+  // An alias is callable only while active.
+  const syncAliases = () => {
+    const registered = new Set(pi.getAllTools().map((tool) => tool.name));
+    const loaded = pi.getActiveTools();
+    const aliases = catalog
+      .filter((tool) => registered.has(ALIAS_PREFIX + tool.name) && followsPublicTool(tool.name, registered, loaded))
+      .map((tool) => ALIAS_PREFIX + tool.name);
+    const kept = loaded.filter((name) => !name.startsWith(ALIAS_PREFIX) || aliases.includes(name));
+    const added = aliases.filter((name) => !loaded.includes(name));
+    if (added.length > 0 || kept.length !== loaded.length) pi.setActiveTools([...kept, ...added]);
+  };
+
+  // EC's tool_search loads matches into this session's tools/list and announces it with
+  // list_changed, which this bridge does not receive. Re-list over the same session and
+  // register only matches the authorized list describes. Loaded names are never unloaded.
+  const loadSearchedTools = async (result: unknown, signal?: AbortSignal) => {
+    if (isMcpToolError(result) || typeof result !== "object" || result === null) return undefined;
+    const hits = (result as { structuredContent?: { tools?: unknown } }).structuredContent?.tools;
+    const names = Array.isArray(hits)
+      ? [...new Set(hits.flatMap((hit) => typeof hit?.name === "string" && hit.name !== "tool_search" ? [hit.name] : []))]
+      : [];
+    if (names.length === 0) return undefined;
+    let listed: McpTool[];
+    try {
+      listed = await client.listTools(signal);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return \`Pi could not load the found tools (\${names.join(", ")}): \${message}\`;
+    }
+    const found = listed.filter((tool) => names.includes(tool.name));
+    const byName = new Map(catalog.map((tool) => [tool.name, tool]));
+    for (const tool of found) {
+      byName.set(tool.name, tool);
+      searchLoadedTools.add(tool.name);
+    }
+    catalog = [...byName.values()];
+    for (const tool of found) registerTool(tool);
+    const publicNames = found.map((tool) => "mcp__eccode__" + tool.name);
+    const canTrackTools = typeof pi.getAllTools === "function" && typeof pi.getActiveTools === "function";
+    let ready = publicNames;
+    if (canTrackTools) {
+      const registered = new Set(pi.getAllTools().map((tool) => tool.name));
+      const missing = publicNames.filter((toolName) => registered.has(toolName) && !pi.getActiveTools().includes(toolName));
+      if (missing.length > 0 && typeof pi.setActiveTools === "function") pi.setActiveTools([...pi.getActiveTools(), ...missing]);
+      if (supportsExposure) syncAliases();
+      const active = pi.getActiveTools();
+      ready = publicNames.filter((toolName) => registered.has(toolName) && active.includes(toolName));
+    }
+    const unavailable = names.filter((hit) => !ready.includes("mcp__eccode__" + hit));
+    return [
+      ...(ready.length > 0 ? ["Loaded in Pi: " + ready.join(", ") + "."] : []),
+      ...(unavailable.length > 0 ? ["Not available in this Pi session: " + unavailable.join(", ") + "."] : []),
+    ].join(" ");
   };
 
   const ensureStarted = () => {
@@ -507,15 +581,7 @@ export default async function ecMcpExtension(pi: ExtensionAPI) {
     ];
     const missing = required.filter((name) => !pi.getActiveTools().includes(name));
     if (missing.length > 0) pi.setActiveTools([...pi.getActiveTools(), ...missing]);
-    // An alias is callable only while active.
-    const registered = new Set(pi.getAllTools().map((tool) => tool.name));
-    const loaded = pi.getActiveTools();
-    const aliases = catalog
-      .filter((tool) => registered.has(ALIAS_PREFIX + tool.name) && followsPublicTool(tool.name, registered, loaded))
-      .map((tool) => ALIAS_PREFIX + tool.name);
-    const kept = loaded.filter((name) => !name.startsWith(ALIAS_PREFIX) || aliases.includes(name));
-    const added = aliases.filter((name) => !loaded.includes(name));
-    if (added.length > 0 || kept.length !== loaded.length) pi.setActiveTools([...kept, ...added]);
+    syncAliases();
   };
 
   // Tree navigation restores its saved loadout after session_start.

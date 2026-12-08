@@ -78,24 +78,33 @@ export const CODER_CORE_TOOLS: ReadonlySet<string> = new Set([
   "ec_build_hint",
 ]);
 
-// Omit lesson writes so both candidate tools fit the lead's initial list.
+// Root threads (solo and team lead) share this list: lineage cannot tell them apart and one
+// provider session serves both kinds of run. Lessons, build hints and candidate evidence stay
+// callable through tool_search so direct workspace edits fit the initial list budget.
 export const ORCHESTRATOR_CORE_TOOLS: ReadonlySet<string> = new Set([
+  "ec_ws_search",
+  "ec_ws_read",
+  "ec_ws_replace",
   "delegate_task",
   "task_status",
   "task_cancel",
   "ec_scratchpad",
   "ec_checklist",
-  "ec_lesson_read",
-  "ec_lesson_search",
-  "ec_build_hint",
   "ec_diff",
   "ec_verify",
   "ec_verify_diff",
-  "ec_candidate_evidence",
   "send_to_user",
 ]);
 
-/** What a deferring client lists before it searches. Pi's extension declares the same three. */
+/** Root tools moved behind tool_search; registration and call authorization are unchanged. */
+export const ORCHESTRATOR_SEARCHABLE_TOOLS: ReadonlySet<string> = new Set([
+  "ec_candidate_evidence",
+  "ec_lesson_read",
+  "ec_lesson_search",
+  "ec_build_hint",
+]);
+
+/** What a deferring client lists before it searches. Pi also declares the three orchestration tools and workspace read, search and replace direct. */
 const DIRECT_TOOLS: ReadonlySet<string> = new Set([
   "orchestrator_capabilities",
   "delegate_task",
@@ -130,10 +139,7 @@ function isDirectToolForRole(role: DelegatedLineageRole | undefined, tool: strin
     case "coder":
       return (CODER_CORE_TOOLS.has(tool) && tool !== "ec_build_hint") || tool === TOOL_SEARCH;
     case undefined:
-      return (
-        (ORCHESTRATOR_CORE_TOOLS.has(tool) && tool !== "ec_candidate_evidence") ||
-        tool === TOOL_SEARCH
-      );
+      return ORCHESTRATOR_CORE_TOOLS.has(tool) || tool === TOOL_SEARCH;
     default:
       return DIRECT_TOOLS.has(tool);
   }
