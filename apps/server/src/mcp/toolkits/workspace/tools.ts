@@ -89,7 +89,7 @@ const workspaceTool = <
 export const WorkspaceToolkit = Toolkit.make(
   workspaceTool("ec_ws_map", {
     title: "Workspace tree",
-    description: "Workspace tree.",
+    description: "Tree by path/depth",
     parameters: {
       root: WorkspaceRoot,
       path: WorkspacePath,
@@ -102,7 +102,7 @@ export const WorkspaceToolkit = Toolkit.make(
   }),
   workspaceTool("ec_ws_search", {
     title: "Search workspace",
-    description: "Text search.",
+    description: "Regex/literal:true.",
     parameters: {
       query: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500))),
       pattern: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500))),
@@ -128,7 +128,7 @@ export const WorkspaceToolkit = Toolkit.make(
   }).annotate(UnadvertisedAliases, new Set(["pattern", "caseSensitive", "contextLines"])),
   workspaceTool("ec_ws_symbols", {
     title: "Workspace symbols",
-    description: "Rust/TS.",
+    description: "TS/Rust defs/refs.",
     parameters: {
       name: Schema.optional(Schema.String.check(Schema.isMaxLength(256))),
       root: WorkspaceRoot,
@@ -143,7 +143,7 @@ export const WorkspaceToolkit = Toolkit.make(
   workspaceTool("ec_ws_read", {
     title: "Read slices",
     description:
-      "start_line 1-based, end_line inclusive. max_lines wins (default 200). Omit `<line>| ` in ec_ws_replace.",
+      "1-based, end incl, max_lines wins (def 200). Omit `<line>| ` in ec_ws_replace.",
     parameters: {
       root: WorkspaceRoot,
       path: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000))),
@@ -211,7 +211,7 @@ export const WorkspaceToolkit = Toolkit.make(
   }),
   workspaceTool("ec_diff", {
     title: "Git diff",
-    description: "Diff.",
+    description: "Diff or receiptId.",
     parameters: {
       root: WorkspaceRoot,
       paths: Schema.optional(

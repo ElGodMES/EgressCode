@@ -56,7 +56,7 @@ export const ReviewToolkit = Toolkit.make(
     .annotate(Tool.OpenWorld, false)
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("ec_candidate_evidence", {
-    description: "Read receipt artifact bytes as Base64. Continue at nextOffset.",
+    description: "Read receipt artifact as Base64. Page with nextOffset.",
     parameters: Schema.Struct({
       checklistItemId: Schema.String,
       receiptId: Schema.String,

@@ -5941,6 +5941,106 @@ it("grades exact anchor-free regex ec_ws_replace and rejects prefixed or double-
   assert.include(wrongOrder, "order ec_ws_read > ec_ws_replace");
 });
 
+it("grades new workspace routing cases across realistic finalText and argument variants", () => {
+  const byId = new Map(workspaceCases().map((c) => [c.id, c]));
+
+  const searchCase = byId.get("ws-search-literal-punctuation")!;
+  const searchCall = {
+    step: 0,
+    tool: "ec_ws_search",
+    input: { query: "ERR_IPC[channel=1]: timeout (50ms)", path: "src/ipc", literal: true },
+  };
+  for (const finalText of [
+    "Found in `src/ipc/bridge.ts`\nLine number: 10\nFunction: `sendControlFrame`",
+    "- File: `src/ipc/bridge.ts`\n- line number `10`\n- Function: `sendControlFrame`",
+  ]) {
+    assert.deepEqual(
+      failed(searchCase.expect, { calls: [searchCall], text: "", finalText, stopReason: "end_turn" }),
+      [],
+    );
+  }
+  assert.isNotEmpty(
+    failed(searchCase.expect, {
+      calls: [searchCall],
+      text: "",
+      finalText: "Found in `src/ipc/bridge.ts`, Line number: 11, function `sendControlFrame`.",
+      stopReason: "end_turn",
+    }),
+  );
+
+  const symbolsCase = byId.get("ws-symbols-named-definition-decoys")!;
+  const symbolCalls = [
+    { step: 0, tool: "ec_ws_symbols", input: { name: "resolveSessionPolicy", kind: "definition" } },
+    {
+      step: 1,
+      tool: "ec_ws_read",
+      input: { path: "src/policy/resolveSessionPolicy.ts", start_line: 6, end_line: 8 },
+    },
+  ];
+  for (const finalText of [
+    'Defined in `src/policy/resolveSessionPolicy.ts`\n**Line number:** 6\nReturn type: `SessionPolicy`\nReturns `3` for role `"admin"`.',
+    "| File | `src/policy/resolveSessionPolicy.ts` |\n| Line number | 6 |\n| Return type | `SessionPolicy` |\n| admin maxRetries | 3 |",
+  ]) {
+    assert.deepEqual(
+      failed(symbolsCase.expect, { calls: symbolCalls, text: "", finalText, stopReason: "end_turn" }),
+      [],
+    );
+  }
+  assert.isNotEmpty(
+    failed(symbolsCase.expect, {
+      calls: symbolCalls,
+      text: "",
+      finalText:
+        "Defined in `src/policy/resolveSessionPolicy.ts`, Line number: 7, returns `SessionPolicy` with maxRetries 3 for admin.",
+      stopReason: "end_turn",
+    }),
+  );
+
+  const diffCase = byId.get("ws-diff-saved-receipt-changed-worktree")!;
+  assert.deepEqual(
+    failed(diffCase.expect, {
+      calls: [{ step: 0, tool: "ec_diff", input: { receiptId: "rcpt-402", paths: ["src/auth/token.ts"] } }],
+      text: "",
+      finalText: "Added `X-Session-Epoch`.",
+      stopReason: "end_turn",
+    }),
+    [],
+  );
+  assert.isNotEmpty(
+    failed(diffCase.expect, {
+      calls: [
+        {
+          step: 0,
+          tool: "ec_diff",
+          input: { receiptId: "rcpt-402", paths: ["src/auth/token.ts"], staged: false },
+        },
+      ],
+      text: "",
+      finalText: "Added `X-Session-Epoch`.",
+      stopReason: "end_turn",
+    }),
+  );
+
+  const mapCase = byId.get("ws-map-directory-layout")!;
+  assert.deepEqual(
+    failed(mapCase.expect, {
+      calls: [{ step: 0, tool: "ec_ws_map", input: { path: "packages/billing", depth: 2 } }],
+      text: "",
+      finalText: "Found `src/invoice.ts`, `src/tax.ts`, and `package.json`.",
+      stopReason: "end_turn",
+    }),
+    [],
+  );
+  assert.isNotEmpty(
+    failed(mapCase.expect, {
+      calls: [{ step: 0, tool: "ec_ws_map", input: { path: "packages/billing", depth: 1 } }],
+      text: "",
+      finalText: "Found `src/invoice.ts`, `src/tax.ts`, and `package.json`.",
+      stopReason: "end_turn",
+    }),
+  );
+});
+
 const simMemoryCases = () =>
   NodeFS.readFileSync(new URL("./cases/sim-memory.ndjson", import.meta.url), "utf8")
     .split("\n")
