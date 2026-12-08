@@ -61,6 +61,19 @@ const HISTORICAL_TASK_GUIDANCE = [
   "Complete only the delegated task. Do not inspect unrelated files.",
 ] as const;
 
+// Frozen verbatim from c544028d independently of current prompt defaults for slug extraction only.
+const HISTORICAL_STANDING_CHILD_PREAMBLE =
+  "SIM memory: reuse or adapt lessons only when evidence supports them. For recurring corrections, record cause, rationale, prediction, observation, model and domain through the authorized lesson tools. Promotion to global memory is manual; reviewers and read-only roles must not write, revise, or promote memory. Branch & Worktree Isolation: never edit or commit on master/main in a shared checkout. Before edits or builds, code-changing tasks must use an ec/<task-slug> branch and isolated git worktree off master/main (unless assigned a shared sequential checkout), verify there, and merge after review passes. Read AGENTS.md and ec_lesson_read for the task root, or the thread workspace if none is named. Read only a matching SKILL.md body when needed. Follow the assigned role and file scope. Do not edit files, start builds, or mutate team state unless the role permits it.";
+
+const HISTORICAL_PREINJECTED_STANDING_CHILD_PREAMBLE =
+  "SIM memory: reuse or adapt lessons only when evidence supports them. For recurring corrections, record cause, rationale, prediction, observation, model and domain through the authorized lesson tools. Promotion to global memory is manual; reviewers and read-only roles must not write, revise, or promote memory. Branch & Worktree Isolation: never edit or commit on master/main in a shared checkout. Before edits or builds, code-changing tasks must use an ec/<task-slug> branch and isolated git worktree off master/main (unless assigned a shared sequential checkout), verify there, and merge after review passes. Use the pre-injected workspace context. Read more only for a truncated section, a needed matching SKILL.md body, or a different root. Follow the assigned role and file scope. Do not edit files, start builds, or mutate team state unless the role permits it.";
+
+const HISTORICAL_READ_ONLY_STANDING_CHILD_PREAMBLE =
+  "Branch & Worktree Isolation: never edit or commit on master/main in a shared checkout. Before edits or builds, code-changing tasks must use an ec/<task-slug> branch and isolated git worktree off master/main (unless assigned a shared sequential checkout), verify there, and merge after review passes. SIM memory is read-only for this role: use lessons when evidence supports them, but do not write, revise, or promote memory. Read AGENTS.md and ec_lesson_read for the task root, or the thread workspace if none is named. Read only a matching SKILL.md body when needed. Follow the assigned role and file scope. Do not edit files or start builds.";
+
+const HISTORICAL_READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE =
+  "Branch & Worktree Isolation: never edit or commit on master/main in a shared checkout. Before edits or builds, code-changing tasks must use an ec/<task-slug> branch and isolated git worktree off master/main (unless assigned a shared sequential checkout), verify there, and merge after review passes. SIM memory is read-only for this role: use lessons when evidence supports them, but do not write, revise, or promote memory. Use the pre-injected workspace context. Read more only for a truncated section, a needed matching SKILL.md body, or a different root. Follow the assigned role and file scope. Do not edit files or start builds.";
+
 export class DelegatedWorktreeError extends Schema.TaggedError<DelegatedWorktreeError>()(
   "DelegatedWorktreeError",
   {
@@ -232,7 +245,7 @@ function matchPreinjectedTask(
   const text = body.slice(contextStart, end);
   const recovered = recoverContextTask(text, true);
   if (recovered.task === text && !hasPreinjectedWorkspaceContextTag(text)) return undefined;
-  return { contextStart, recovered };
+  return { contextStart, end, recovered };
 }
 
 export function stripRecordedDelegatedHandoff(
@@ -282,61 +295,88 @@ export function extractDelegatedTaskTextForSlug(input: {
   const roleHeader = /^Act as the ([^\n]+) sub-agent for this task\.\n\n/i.exec(body);
   const role = roleHeader?.[1]?.toLowerCase();
   const specialist = resolveSpecialistRoleId(role);
+  const writablePairs: ReadonlyArray<readonly [string, string]> = [
+    [STANDING_CHILD_PREAMBLE, PREINJECTED_STANDING_CHILD_PREAMBLE],
+    [HISTORICAL_STANDING_CHILD_PREAMBLE, HISTORICAL_PREINJECTED_STANDING_CHILD_PREAMBLE],
+  ];
+  const readOnlyPairs: ReadonlyArray<readonly [string, string]> = [
+    [READ_ONLY_STANDING_CHILD_PREAMBLE, READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE],
+    [
+      HISTORICAL_READ_ONLY_STANDING_CHILD_PREAMBLE,
+      HISTORICAL_READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE,
+    ],
+  ];
+  const isReadOnly = usesReadOnlyStandingPreamble(role);
   const preamblePairs: ReadonlyArray<readonly [string, string]> =
     role === undefined
-      ? [
-          [STANDING_CHILD_PREAMBLE, PREINJECTED_STANDING_CHILD_PREAMBLE],
-          [READ_ONLY_STANDING_CHILD_PREAMBLE, READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE],
-        ]
-      : usesReadOnlyStandingPreamble(role)
-        ? [[READ_ONLY_STANDING_CHILD_PREAMBLE, READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE]]
-        : [[STANDING_CHILD_PREAMBLE, PREINJECTED_STANDING_CHILD_PREAMBLE]];
+      ? [...writablePairs, ...readOnlyPairs]
+      : isReadOnly
+        ? readOnlyPairs
+        : writablePairs;
 
-  for (const [standingPreamble, preinjectedStandingPreamble] of preamblePairs) {
+  // Format an empty task once with the current standing preamble to extract the role's
+  // exact tool paragraph. An arbitrary role brief can quote a different list before it.
+  const currentStanding = isReadOnly ? READ_ONLY_STANDING_CHILD_PREAMBLE : STANDING_CHILD_PREAMBLE;
+  const emptyPrompt =
+    role === "planner"
+      ? taskPrompt({ role: "planner", task: "" })
+      : specialist && taskPrompt({ title: specialist, task: "" });
+  const toolMap = emptyPrompt?.split(currentStanding + "\n\n")[1];
+  const headerLength = roleHeader?.[0].length ?? 0;
+
+  let bestPreinjected: ReturnType<typeof matchPreinjectedTask> | undefined;
+  for (const [, preinjectedStandingPreamble] of preamblePairs) {
+    const match = matchPreinjectedTask(body, headerLength, toolMap, preinjectedStandingPreamble);
+    if (match && (!bestPreinjected || match.end > bestPreinjected.end)) {
+      bestPreinjected = match;
+    }
+  }
+
+  let earliestOrdinary:
+    | {
+        readonly ordinaryStart: number;
+        readonly recovered: {
+          readonly task: string;
+          readonly handoffCandidate?: string | undefined;
+        };
+      }
+    | undefined;
+  for (const [standingPreamble] of preamblePairs) {
     const preamble = standingPreamble + "\n\n";
-    // Format an empty task to get the role's exact tool paragraph without copying its contents.
-    // An arbitrary role brief can quote a different list before the generated one.
-    const emptyPrompt =
-      role === "planner"
-        ? taskPrompt({ role: "planner", task: "" })
-        : specialist && taskPrompt({ title: specialist, task: "" });
-    const toolMap = emptyPrompt?.split(preamble)[1];
-    const preinjected = matchPreinjectedTask(
-      body,
-      roleHeader?.[0].length ?? 0,
-      toolMap,
-      preinjectedStandingPreamble,
-    );
     // A configured role can insert arbitrary paragraphs before the standing preamble.
     const start = roleHeader ? body.indexOf("\n\n" + preamble) : -1;
     const ordinaryStart = body.startsWith(preamble) ? 0 : start >= 0 ? start + 2 : -1;
-    if (ordinaryStart >= 0) {
-      const afterPreamble = body.slice(ordinaryStart + preamble.length);
-      const afterBrief = afterPreamble.replace(/^<role_brief>\n[\s\S]*?\n<\/role_brief>\n\n/, "");
-      const hasTools = toolMap !== undefined && afterBrief.startsWith(toolMap);
-      const recovered = recoverContextTask(
-        hasTools ? afterBrief.slice(toolMap.length) : afterPreamble,
-        false,
-      );
-      // A rooted tag in the task selects the trailing layout. Injected context can
-      // also precede a literal standing preamble quoted inside that layout.
-      if (
-        (toolMap === undefined || hasTools) &&
-        (!preinjected ||
-          (!hasPreinjectedWorkspaceContextTag(recovered.task) &&
-            ordinaryStart <= preinjected.contextStart))
-      ) {
-        if (!hasTools && afterBrief !== afterPreamble) {
-          const candidate = recoverContextTask(afterBrief, false);
-          const handoff = candidate.handoffCandidate ?? candidate.task;
-          if (handoff.startsWith("<handoff_context "))
-            return { task: recovered.task, handoffCandidate: handoff };
+    if (ordinaryStart < 0) continue;
+    const afterPreamble = body.slice(ordinaryStart + preamble.length);
+    const afterBrief = afterPreamble.replace(/^<role_brief>\n[\s\S]*?\n<\/role_brief>\n\n/, "");
+    const hasTools = toolMap !== undefined && afterBrief.startsWith(toolMap);
+    const recovered = recoverContextTask(
+      hasTools ? afterBrief.slice(toolMap.length) : afterPreamble,
+      false,
+    );
+    // A rooted tag in the task selects the trailing layout. Injected context can
+    // also precede a literal standing preamble quoted inside that layout.
+    if (
+      (toolMap === undefined || hasTools) &&
+      (!bestPreinjected ||
+        (!hasPreinjectedWorkspaceContextTag(recovered.task) &&
+          ordinaryStart <= bestPreinjected.contextStart))
+    ) {
+      let resolved = recovered;
+      if (!hasTools && afterBrief !== afterPreamble) {
+        const candidate = recoverContextTask(afterBrief, false);
+        const handoff = candidate.handoffCandidate ?? candidate.task;
+        if (handoff.startsWith("<handoff_context ")) {
+          resolved = { task: recovered.task, handoffCandidate: handoff };
         }
-        return recovered;
+      }
+      if (!earliestOrdinary || ordinaryStart < earliestOrdinary.ordinaryStart) {
+        earliestOrdinary = { ordinaryStart, recovered: resolved };
       }
     }
-    if (preinjected) return preinjected.recovered;
   }
+  if (earliestOrdinary) return earliestOrdinary.recovered;
+  if (bestPreinjected) return bestPreinjected.recovered;
   if (roleHeader) {
     const afterHeader = body.slice(roleHeader[0].length);
     const guidance = HISTORICAL_TASK_GUIDANCE.find((paragraph) =>

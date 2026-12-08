@@ -188,6 +188,23 @@ choose one in the scope line at the top to see or change only that checkout's se
 Settings a repository can also declare in `ec.json`, such as the workspace for new threads,
 resolve in one order: a project override, then the environment setting, then `ec.json`, then the
 built-in default. Leave a setting on **Inherit** to let the next tier decide.
+
+New interactive threads default to **Current checkout** (`"local"`), working in the open project
+checkout on its current branch (including `main` or `master`) without creating a new branch or
+worktree. Shared delegated subtasks inherit that checkout and branch.
+
+To isolate work in a separate branch and directory instead, choose **New worktree** for a draft,
+set **Settings → Threads → Workspace** to **New worktree** (as an environment default or project
+override) or `"defaultThreadEnvMode": "worktree"` in `ec.json`, or ask for explicit worktree
+isolation (separate checkouts, branches, or pull requests) when delegating. To reuse an existing
+worktree without creating another checkout and branch, use **New thread in this worktree** for a
+new interactive thread or reuse the existing worktree when delegating follow-up work.
+
+If a delegated task was queued before updating Egress Code, its saved prompt still reflects the
+older wrapper and may carry outdated checkout or workspace-context instructions when it starts.
+Cancel that queued task and delegate the original request afresh so it receives the current
+checkout policy and workspace context instructions.
+
 Browser access changes apply when an agent session next starts.
 
 New worktrees initialize git submodules recursively. If that step is slow because the repository

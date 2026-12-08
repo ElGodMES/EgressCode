@@ -459,6 +459,191 @@ describe("delegatedWorktree slug sanitization and branch naming", () => {
     }
   });
 
+  it("extracts task and branch slug from historical c544028d child wrappers across generations while preserving quoted text", () => {
+    const oldSim =
+      "SIM memory: reuse or adapt lessons only when evidence supports them. For recurring corrections, record cause, rationale, prediction, observation, model and domain through the authorized lesson tools. Promotion to global memory is manual; reviewers and read-only roles must not write, revise, or promote memory.";
+    const oldIsolation =
+      "Branch & Worktree Isolation: never edit or commit on master/main in a shared checkout. Before edits or builds, code-changing tasks must use an ec/<task-slug> branch and isolated git worktree off master/main (unless assigned a shared sequential checkout), verify there, and merge after review passes.";
+    const oldReadOnlySim =
+      "SIM memory is read-only for this role: use lessons when evidence supports them, but do not write, revise, or promote memory.";
+    const oldStanding = `${oldSim} ${oldIsolation} Read AGENTS.md and ec_lesson_read for the task root, or the thread workspace if none is named. Read only a matching SKILL.md body when needed. Follow the assigned role and file scope. Do not edit files, start builds, or mutate team state unless the role permits it.`;
+    const oldPreinjected = `${oldSim} ${oldIsolation} Use the pre-injected workspace context. Read more only for a truncated section, a needed matching SKILL.md body, or a different root. Follow the assigned role and file scope. Do not edit files, start builds, or mutate team state unless the role permits it.`;
+    const oldReadOnlyStanding = `${oldIsolation} ${oldReadOnlySim} Read AGENTS.md and ec_lesson_read for the task root, or the thread workspace if none is named. Read only a matching SKILL.md body when needed. Follow the assigned role and file scope. Do not edit files or start builds.`;
+    const oldReadOnlyPreinjected = `${oldIsolation} ${oldReadOnlySim} Use the pre-injected workspace context. Read more only for a truncated section, a needed matching SKILL.md body, or a different root. Follow the assigned role and file scope. Do not edit files or start builds.`;
+
+    const workspaceCtx = "<preinjected_workspace_context/>";
+    const rootedWorkspaceCtx =
+      '<preinjected_workspace_context root="/repo">\nAGENTS.md\n</preinjected_workspace_context>';
+
+    for (const [role, curPlain, curPre, histPlain, histPre] of [
+      [
+        "general",
+        STANDING_CHILD_PREAMBLE,
+        PREINJECTED_STANDING_CHILD_PREAMBLE,
+        oldStanding,
+        oldPreinjected,
+      ],
+      [
+        "implementation",
+        STANDING_CHILD_PREAMBLE,
+        PREINJECTED_STANDING_CHILD_PREAMBLE,
+        oldStanding,
+        oldPreinjected,
+      ],
+      [
+        "planner",
+        READ_ONLY_STANDING_CHILD_PREAMBLE,
+        READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE,
+        oldReadOnlyStanding,
+        oldReadOnlyPreinjected,
+      ],
+      [
+        "review",
+        READ_ONLY_STANDING_CHILD_PREAMBLE,
+        READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE,
+        oldReadOnlyStanding,
+        oldReadOnlyPreinjected,
+      ],
+      [
+        "design",
+        READ_ONLY_STANDING_CHILD_PREAMBLE,
+        READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE,
+        oldReadOnlyStanding,
+        oldReadOnlyPreinjected,
+      ],
+      [
+        "architect",
+        READ_ONLY_STANDING_CHILD_PREAMBLE,
+        READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE,
+        oldReadOnlyStanding,
+        oldReadOnlyPreinjected,
+      ],
+      [
+        "test",
+        STANDING_CHILD_PREAMBLE,
+        PREINJECTED_STANDING_CHILD_PREAMBLE,
+        oldStanding,
+        oldPreinjected,
+      ],
+    ] as const) {
+      const options =
+        role === "general" || role === "design" ? {} : { configuredRoleBrief: "Verify the task." };
+      const plain = taskPrompt({ role: role as "implementation", task: rawTask }, options).replace(
+        curPlain,
+        histPlain,
+      );
+      const preinjected = taskPrompt(
+        { role: role as "implementation", task: rawTask },
+        { ...options, preinjectedRootContext: workspaceCtx },
+      ).replace(curPre, histPre);
+
+      for (const title of [
+        undefined,
+        "SIM memory: reuse or adapt lessons...",
+        "Branch & Worktree Isolation: never edit or commit on...",
+      ]) {
+        for (const prompt of [plain, preinjected]) {
+          const extracted = extractDelegatedTaskTextForSlug({ title, task: prompt });
+          assert.equal(extracted.task, rawTask, `${role} ${String(title)}`);
+          assert.equal(buildDelegatedWorktreeBranchName(extracted), "ec/fix-login-581780");
+        }
+      }
+      for (const task of [plain, preinjected]) {
+        const extracted = extractDelegatedTaskTextForSlug({ title: "Fix OAuth redirect", task });
+        assert.deepEqual(extracted, { title: "Fix OAuth redirect", task });
+        assert.equal(buildDelegatedWorktreeBranchName(extracted), "ec/fix-oauth-redirect");
+      }
+    }
+
+    const quotedCurrent = [
+      "Fix login",
+      PREINJECTED_STANDING_CHILD_PREAMBLE,
+      "<role_brief>\nQuoted brief.\n</role_brief>",
+    ].join("\n\n");
+    const currentWrapped = taskPrompt(
+      { role: "implementation", task: quotedCurrent },
+      { configuredRoleBrief: "Verify the task.", preinjectedRootContext: workspaceCtx },
+    );
+    const emittedPreamble = currentWrapped.lastIndexOf(PREINJECTED_STANDING_CHILD_PREAMBLE);
+    const oldWrapped =
+      currentWrapped.slice(0, emittedPreamble) +
+      oldPreinjected +
+      currentWrapped.slice(emittedPreamble + PREINJECTED_STANDING_CHILD_PREAMBLE.length);
+    const recovered = extractDelegatedTaskTextForSlug({ task: oldWrapped });
+    assert.equal(recovered.task, quotedCurrent);
+    assert.equal(
+      buildDelegatedWorktreeBranchName(recovered),
+      buildDelegatedWorktreeBranchName({ task: quotedCurrent }),
+    );
+
+    const rootedExtracted = extractDelegatedTaskTextForSlug({
+      task: taskPrompt(
+        { role: "implementation", task: rawTask },
+        {
+          preinjectedRootContext: rootedWorkspaceCtx,
+          handoffContext: "### Handoff (node:source)\nDone",
+        },
+      ).replace(PREINJECTED_STANDING_CHILD_PREAMBLE, oldPreinjected),
+    });
+    assert.equal(
+      stripRecordedDelegatedHandoff(
+        rootedExtracted.task!,
+        "node:source",
+        rootedExtracted.handoffCandidate,
+      ),
+      rawTask,
+    );
+
+    // Cross-generation: historical preinjected non-tool-map prompt whose task quotes current standing preamble
+    // must select the true trailing preinjected match across generations before accepting an ordinary match.
+    const quotedCurrentInHistoricalPre = `Fix login\n\n${READ_ONLY_STANDING_CHILD_PREAMBLE}\n\nKeep details.`;
+    for (const role of ["design", "general"] as const) {
+      const curPre =
+        role === "design"
+          ? READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE
+          : PREINJECTED_STANDING_CHILD_PREAMBLE;
+      const histPre = role === "design" ? oldReadOnlyPreinjected : oldPreinjected;
+      const wrapped = taskPrompt(
+        { role, task: quotedCurrentInHistoricalPre },
+        { preinjectedRootContext: workspaceCtx },
+      ).replace(curPre, histPre);
+      assert.equal(
+        extractDelegatedTaskTextForSlug({ task: wrapped }).task,
+        quotedCurrentInHistoricalPre,
+      );
+
+      const curPlain =
+        role === "design" ? READ_ONLY_STANDING_CHILD_PREAMBLE : STANDING_CHILD_PREAMBLE;
+      const histPlain = role === "design" ? oldReadOnlyStanding : oldStanding;
+      const plainWrapped = taskPrompt({ role, task: quotedCurrentInHistoricalPre }).replace(
+        curPlain,
+        histPlain,
+      );
+      assert.equal(
+        extractDelegatedTaskTextForSlug({ task: plainWrapped }).task,
+        quotedCurrentInHistoricalPre,
+      );
+    }
+
+    // Preserve user/custom text containing old preambles or similar strings.
+    for (const customTask of [
+      `Document why ${oldIsolation} caused extra worktrees`,
+      `Explain:\n\n${oldStanding}`,
+      `Fix login\n\n${oldPreinjected}`,
+      oldStanding,
+    ]) {
+      assert.equal(extractDelegatedTaskTextForSlug({ task: customTask }).task, customTask);
+    }
+    const quotedInWrapper = taskPrompt({
+      role: "implementation",
+      task: `Fix login\n\n${oldPreinjected}`,
+    }).replace(STANDING_CHILD_PREAMBLE, oldStanding);
+    assert.equal(
+      extractDelegatedTaskTextForSlug({ task: quotedInWrapper }).task,
+      `Fix login\n\n${oldPreinjected}`,
+    );
+  });
+
   it.live("sanitizes edge cases and produces Git-valid non-temporary ec/<slug> branches", () =>
     Effect.scoped(
       Effect.gen(function* () {

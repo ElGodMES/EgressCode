@@ -777,10 +777,10 @@ describe("ServerSettings agentRoles across versions", () => {
     expect(orchestrator?.prompt).toContain("Copy the roster's role");
     expect(orchestrator?.prompt).toContain('ec_scratchpad(action:"append")');
     expect(orchestrator?.prompt).toContain(
-      "Use shared isolation and wait for ordinary writers, including fixes; parallelize reads.",
+      "Use shared isolation + wait for ordinary writers (even fixes); parallelize reads.",
     );
     expect(orchestrator?.prompt).toContain(
-      "Use worktree isolation and async only when asked or separate branches are needed",
+      "Use worktree + async only if asked or separate branches are needed",
     );
     expect(orchestrator?.prompt).toContain('role "review"');
     expect(orchestrator?.prompt).toContain("reuseWorktreeFromTaskId");
