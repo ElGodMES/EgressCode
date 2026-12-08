@@ -1709,6 +1709,286 @@ describe("delegatedRootContext", () => {
   );
 
   it.effect(
+    "presents only the explicitly assigned Coder item scope first and isolates sibling in-progress items",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-coder-scope-" });
+          const teamScope = yield* teamScratchpadScope(ThreadId.make("thread:coder-sibling-iso"));
+          yield* mutateTeamChecklist(teamScope, {
+            action: "set",
+            items: [
+              {
+                id: "coder-a",
+                text: "Implement alpha route",
+                status: "in_progress",
+                owner: "Coder",
+                files: ["src/alpha.ts"],
+                acceptanceCriteria: "Handle alpha edge case",
+                verifyCmd: "vp test run src/alpha.test.ts",
+              },
+              {
+                id: "coder-b",
+                text: "Implement beta route",
+                status: "in_progress",
+                owner: "Coder",
+                files: ["src/beta.ts"],
+                acceptanceCriteria: "SECRET_SIBLING_ACCEPTANCE",
+                verifyCmd: "vp test run src/beta.test.ts",
+              },
+            ],
+          });
+          yield* mutateTeamScratchpad(teamScope, {
+            action: "append",
+            author: "Planner",
+            heading: "Beta spec",
+            kind: "verified_fact",
+            verified: true,
+            root,
+            files: ["src/beta.ts"],
+            note: "Same-root secondary note.",
+          });
+          yield* mutateTeamScratchpad(teamScope, {
+            action: "append",
+            author: "Planner",
+            heading: "Alpha spec",
+            kind: "verified_fact",
+            verified: true,
+            root,
+            files: ["src/alpha.ts"],
+            note: "Alpha route verified fact.",
+          });
+          yield* mutateTeamScratchpad(teamScope, {
+            action: "append",
+            author: "Planner",
+            heading: "Foreign root spec",
+            kind: "verified_fact",
+            verified: true,
+            root: `${root}-other`,
+            files: ["src/other.ts"],
+            note: "FOREIGN_ROOT_SCRATCHPAD_NOTE",
+          });
+
+          const loader = createDelegatedRootContextLoader();
+          const assignedCtx = yield* loadPreinjectedRootContext(loader, {
+            root,
+            teamScope,
+            role: "coder",
+            delegatedRole: "coder",
+            activeChecklistItemId: "coder-a",
+            task: "Implement src/alpha.ts edge case.",
+          });
+          expect(assignedCtx).toBeDefined();
+          const teamBlock = assignedCtx!.match(
+            /<preinjected_team_state>([\s\S]*?)<\/preinjected_team_state>/,
+          )?.[1];
+          expect(teamBlock).toBeDefined();
+          expect(teamBlock!).toContain("Assigned checklist item (sole assigned scope):");
+          expect(teamBlock!).toContain("- Item: coder-a [in_progress] Implement alpha route");
+          expect(teamBlock!).toContain("- Owned paths: src/alpha.ts");
+          expect(teamBlock!).toContain("- Acceptance criteria: Handle alpha edge case");
+          expect(teamBlock!).toContain("- Expected check: vp test run src/alpha.test.ts");
+          expect(teamBlock!.indexOf("Assigned checklist item")).toBeLessThan(
+            teamBlock!.indexOf("Checklist:"),
+          );
+          expect(teamBlock!.indexOf("Assigned checklist item")).toBeLessThan(
+            teamBlock!.indexOf("Scratchpad:"),
+          );
+          expect(teamBlock!.indexOf("Alpha route verified fact.")).toBeLessThan(
+            teamBlock!.indexOf("Same-root secondary note."),
+          );
+          expect(teamBlock!).not.toContain("src/beta.ts");
+          expect(teamBlock!).not.toContain("SECRET_SIBLING_ACCEPTANCE");
+          expect(teamBlock!).not.toContain("vp test run src/beta.test.ts");
+          expect(teamBlock!).not.toContain("FOREIGN_ROOT_SCRATCHPAD_NOTE");
+          expect(teamBlock!).toContain("- [in_progress] coder-b (Coder) Implement beta route");
+
+          // Without an explicit checklistItemId, Coder never guesses an in_progress item as assigned.
+          for (const missingId of [undefined, "", "   "]) {
+            const unassignedCtx = yield* loadPreinjectedRootContext(loader, {
+              root,
+              teamScope,
+              role: "coder",
+              delegatedRole: "coder",
+              activeChecklistItemId: missingId,
+              task: "Implement src/alpha.ts edge case.",
+            });
+            expect(unassignedCtx).toBeDefined();
+            expect(unassignedCtx!).not.toContain("Assigned checklist item");
+            expect(unassignedCtx!).not.toContain("verifyCmd=");
+            expect(unassignedCtx!).not.toContain("acceptanceCriteria=");
+            expect(unassignedCtx!).not.toContain("files=[");
+          }
+
+          // Bounded child context preserves Owned paths, Acceptance criteria, and Expected check together.
+          const boundedScope = yield* teamScratchpadScope(ThreadId.make("thread:coder-bounded"));
+          yield* mutateTeamChecklist(boundedScope, {
+            action: "set",
+            items: [
+              {
+                id: "coder-bounded",
+                text: "Bounded coder item",
+                status: "in_progress",
+                files: Array.from(
+                  { length: 24 },
+                  (_, index) => `src/${"nested/".repeat(12)}file-${index}.ts`,
+                ),
+                acceptanceCriteria: "Keep bounded acceptance visible ".repeat(80).trim(),
+                verifyCmd: "vp test run src/bounded.test.ts",
+              },
+            ],
+          });
+          const boundedCtx = yield* loadPreinjectedRootContext(loader, {
+            root,
+            teamScope: boundedScope,
+            role: "coder",
+            delegatedRole: "coder",
+            activeChecklistItemId: "coder-bounded",
+            task: "Update bounded coder item.",
+          });
+          expect(boundedCtx).toBeDefined();
+          const assignedSection = boundedCtx!.split("Checklist:")[0]!;
+          expect(assignedSection).toContain("- Owned paths: src/");
+          expect(assignedSection).toContain(
+            "- Acceptance criteria: Keep bounded acceptance visible",
+          );
+          expect(assignedSection).toContain("- Expected check: vp test run src/bounded.test.ts");
+        }),
+      ).pipe(Effect.scoped, Effect.provide(configuredRootContextLayer)),
+  );
+
+  it.effect(
+    "gates explicit assigned scope to verified Coder/implementer roles and matching canonical or fallback workspace roots",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const worktreeRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-coder-wt-" });
+          const fallbackRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-coder-main-" });
+          const foreignRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-coder-foreign-" });
+          const normalizedFallback = `${fallbackRoot.replaceAll("\\", "/")}/`;
+          const teamScope = yield* teamScratchpadScope(
+            ThreadId.make("thread:coder-role-root-gate"),
+          );
+          yield* mutateTeamChecklist(teamScope, {
+            action: "set",
+            items: [
+              {
+                id: "item-trusted",
+                text: "Trusted fallback root task",
+                status: "in_progress",
+                owner: "Coder",
+                root: normalizedFallback,
+                files: ["src/trusted.ts"],
+                acceptanceCriteria: "TRUSTED_ACCEPTANCE_CRITERIA",
+                verifyCmd: "vp test run src/trusted.test.ts",
+              },
+              {
+                id: "item-foreign",
+                text: "Foreign root task",
+                status: "in_progress",
+                owner: "Coder",
+                root: path.join(foreignRoot, "nested"),
+                files: ["src/foreign.ts"],
+                acceptanceCriteria: "FOREIGN_ACCEPTANCE_CRITERIA",
+                verifyCmd: "vp test run src/foreign.test.ts",
+              },
+              {
+                id: "item-sibling-prefix",
+                text: "Sibling prefix root task",
+                status: "in_progress",
+                owner: "Coder",
+                root: `${worktreeRoot}-sibling`,
+                files: ["src/sibling.ts"],
+                acceptanceCriteria: "SIBLING_ACCEPTANCE_CRITERIA",
+                verifyCmd: "vp test run src/sibling.test.ts",
+              },
+            ],
+          });
+
+          const loader = createDelegatedRootContextLoader();
+
+          // Non-Coder, non-Reviewer roles and unverified roles (omitPeerNotes: true) never receive assigned scope or active details.
+          for (const nonCoder of [
+            { role: "planner", delegatedRole: "planner", omitPeerNotes: false },
+            { role: "inspector", delegatedRole: "inspector", omitPeerNotes: false },
+            { role: "designer", delegatedRole: "designer", omitPeerNotes: false },
+            { role: "researcher", delegatedRole: "researcher", omitPeerNotes: false },
+            { role: "orchestrator", delegatedRole: "orchestrator", omitPeerNotes: false },
+            { role: "coder", delegatedRole: "coder", omitPeerNotes: true },
+          ] as const) {
+            const ctx = yield* loadPreinjectedRootContext(loader, {
+              root: worktreeRoot,
+              fallbackRoot,
+              teamScope,
+              role: nonCoder.role,
+              delegatedRole: nonCoder.delegatedRole,
+              omitPeerNotes: nonCoder.omitPeerNotes,
+              activeChecklistItemId: "item-trusted",
+              task: "Check item-trusted.",
+            });
+            expect(ctx).toBeDefined();
+            expect(ctx!).not.toContain("Assigned checklist item");
+            expect(ctx!).not.toContain("- Owned paths:");
+            expect(ctx!).not.toContain("TRUSTED_ACCEPTANCE_CRITERIA");
+            expect(ctx!).not.toContain("vp test run src/trusted.test.ts");
+            expect(ctx!).not.toContain("files=[");
+            expect(ctx!).not.toContain("verifyCmd=");
+            expect(ctx!).not.toContain("acceptanceCriteria=");
+          }
+
+          // Exact Coder/implementer variants accept normalized fallbackRoot items.
+          for (const coderVariant of [
+            { role: "coder", delegatedRole: "implementer" },
+            { role: undefined, delegatedRole: "implementation" },
+          ] as const) {
+            const coderCtx = yield* loadPreinjectedRootContext(loader, {
+              root: worktreeRoot,
+              fallbackRoot,
+              teamScope,
+              ...(coderVariant.role === undefined ? {} : { role: coderVariant.role }),
+              delegatedRole: coderVariant.delegatedRole,
+              activeChecklistItemId: "item-trusted",
+              task: "Implement src/trusted.ts.",
+            });
+            expect(coderCtx).toBeDefined();
+            expect(coderCtx!).toContain("Assigned checklist item (sole assigned scope):");
+            expect(coderCtx!).toContain("- Owned paths: src/trusted.ts");
+            expect(coderCtx!).toContain("- Acceptance criteria: TRUSTED_ACCEPTANCE_CRITERIA");
+            expect(coderCtx!).toContain("- Expected check: vp test run src/trusted.test.ts");
+          }
+
+          // Foreign-root and sibling-prefix-root items must not expose paths/commands in assigned section OR legacy Checklist line.
+          for (const untrustedId of ["item-foreign", "item-sibling-prefix"] as const) {
+            const foreignCtx = yield* loadPreinjectedRootContext(loader, {
+              root: worktreeRoot,
+              fallbackRoot,
+              teamScope,
+              role: "coder",
+              delegatedRole: "coder",
+              activeChecklistItemId: untrustedId,
+              task: "Attempt foreign item.",
+            });
+            expect(foreignCtx).toBeDefined();
+            expect(foreignCtx!).not.toContain("Assigned checklist item");
+            expect(foreignCtx!).not.toContain("src/foreign.ts");
+            expect(foreignCtx!).not.toContain("FOREIGN_ACCEPTANCE_CRITERIA");
+            expect(foreignCtx!).not.toContain("vp test run src/foreign.test.ts");
+            expect(foreignCtx!).not.toContain("src/sibling.ts");
+            expect(foreignCtx!).not.toContain("SIBLING_ACCEPTANCE_CRITERIA");
+            expect(foreignCtx!).not.toContain("vp test run src/sibling.test.ts");
+            expect(foreignCtx!).not.toContain("files=[");
+            expect(foreignCtx!).not.toContain("verifyCmd=");
+            expect(foreignCtx!).not.toContain("acceptanceCriteria=");
+            expect(foreignCtx!).toContain(`- [in_progress] ${untrustedId} (Coder)`);
+          }
+        }),
+      ).pipe(Effect.scoped, Effect.provide(configuredRootContextLayer)),
+  );
+
+  it.effect(
     "omits all scratchpad entries and exposes full 40-char baseSha and verification receipts for independent reviewers",
     () =>
       Effect.scoped(

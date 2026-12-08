@@ -145,6 +145,13 @@ import {
   formatDelegatedCompletionBanner,
 } from "./delegatedCompletionBanner.ts";
 import { reactiveWakeInteractionMode } from "./reactiveWakePolicy.ts";
+import {
+  computePrivateRelativePrefixes,
+  formatSelectiveAdaptiveTeamState,
+  isSoloOrientationEligible,
+  resolveBoundSoloWorkspaceRoot,
+} from "./soloOrientationBrief.ts";
+export { formatSelectiveAdaptiveTeamState };
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import { canForkBusySourceNatively, isActiveRun } from "./CommandPolicy.ts";
 import { contextBoundaryOrdinal, isScheduledFreshRun } from "./contextBoundary.ts";
@@ -399,117 +406,6 @@ export function adaptiveInstructionOptionsFromDecision(
   };
 }
 
-function truncateUtf8ToByteBudget(
-  text: string,
-  maxBytes: number,
-  truncationMarker = "\n[...truncated for adaptive budget]",
-): string {
-  if (maxBytes <= 0) return "";
-  if (utf8ByteLength(text) <= maxBytes) return text;
-  const markerBytes = utf8ByteLength(truncationMarker);
-  if (maxBytes <= markerBytes) {
-    let acc = "";
-    for (const char of text) {
-      if (utf8ByteLength(`${acc}${char}`) > maxBytes) break;
-      acc += char;
-    }
-    return acc;
-  }
-  const contentBudget = maxBytes - markerBytes;
-  const keptLines: Array<string> = [];
-  let usedBytes = 0;
-  for (const line of text.split("\n")) {
-    const separatorBytes = keptLines.length === 0 ? 0 : 1;
-    const lineBytes = utf8ByteLength(line);
-    if (usedBytes + separatorBytes + lineBytes > contentBudget) {
-      if (keptLines.length === 0) {
-        let partial = "";
-        for (const char of line) {
-          if (utf8ByteLength(`${partial}${char}`) > contentBudget) break;
-          partial += char;
-        }
-        if (partial.length > 0) keptLines.push(partial);
-      }
-      break;
-    }
-    keptLines.push(line);
-    usedBytes += separatorBytes + lineBytes;
-  }
-  return `${keptLines.join("\n")}${truncationMarker}`;
-}
-
-export function formatSelectiveAdaptiveTeamState(input: {
-  readonly mode: AdaptiveExecutionDecision["resolvedMode"];
-  readonly activatedCapabilities: AdaptiveExecutionDecision["activatedCapabilities"];
-  readonly checklistItems?: ReadonlyArray<OrchestrationV2ThreadScratchpadItem>;
-  readonly scratchpadNotes?: string;
-  readonly maxBytes: number;
-}): string | undefined {
-  if (input.maxBytes <= 0) return undefined;
-  const wantsChecklist = input.activatedCapabilities.includes("checklist");
-  const wantsScratchpad = input.activatedCapabilities.includes("scratchpad");
-  if (!wantsChecklist && !wantsScratchpad) return undefined;
-
-  const capsAttr = input.activatedCapabilities.join(",");
-  const openTag = `<preinjected_team_state mode="${input.mode}" capabilities="${capsAttr}">\n`;
-  const closeTag = "\n</preinjected_team_state>";
-  const wrapperBytes = utf8ByteLength(openTag) + utf8ByteLength(closeTag);
-  const bodyBudget = input.maxBytes - wrapperBytes;
-  if (bodyBudget <= 32) return undefined;
-
-  const checklistLines =
-    wantsChecklist && input.checklistItems !== undefined && input.checklistItems.length > 0
-      ? input.checklistItems.map(
-          (item) =>
-            `- [${item.status}] ${item.id}${item.owner ? ` (${item.owner})` : ""} ${item.text}`,
-        )
-      : [];
-  const trimmedScratchpad =
-    wantsScratchpad && input.scratchpadNotes !== undefined ? input.scratchpadNotes.trim() : "";
-
-  if (checklistLines.length === 0 && trimmedScratchpad.length === 0) {
-    return undefined;
-  }
-
-  const sections: Array<string> = [];
-  if (checklistLines.length > 0 && trimmedScratchpad.length > 0) {
-    const halfBudget = Math.floor((bodyBudget - 2) / 2);
-    sections.push(
-      truncateUtf8ToByteBudget(
-        `Checklist:\n${checklistLines.join("\n")}`,
-        halfBudget,
-        "\n[...more checklist items via ec_checklist]",
-      ),
-    );
-    const remaining = Math.max(64, bodyBudget - utf8ByteLength(sections[0]!) - 2);
-    sections.push(
-      truncateUtf8ToByteBudget(
-        `Scratchpad:\n${trimmedScratchpad}`,
-        remaining,
-        "\n[...more scratchpad notes via ec_scratchpad]",
-      ),
-    );
-  } else if (checklistLines.length > 0) {
-    sections.push(
-      truncateUtf8ToByteBudget(
-        `Checklist:\n${checklistLines.join("\n")}`,
-        bodyBudget,
-        "\n[...more checklist items via ec_checklist]",
-      ),
-    );
-  } else {
-    sections.push(
-      truncateUtf8ToByteBudget(
-        `Scratchpad:\n${trimmedScratchpad}`,
-        bodyBudget,
-        "\n[...more scratchpad notes via ec_scratchpad]",
-      ),
-    );
-  }
-
-  return `${openTag}${sections.join("\n\n")}${closeTag}`;
-}
-
 function formatAdaptiveModeTransitionNote(
   transition: ExecutionModeTransition,
   nextDecision: AdaptiveExecutionDecision,
@@ -742,16 +638,39 @@ export const layer: Layer.Layer<
           : null;
         const bannerTasks: Array<DelegatedCompletionBannerTask> = [];
         for (const task of orderedTasks) {
+          let taskContextReadFailed = false;
           const taskContext =
             input.teamScope === undefined
               ? undefined
               : yield* readTeamDelegatedTaskContext(input.teamScope, task.id).pipe(
                   Effect.catchCauseIf(
                     (cause) => !Cause.hasInterruptsOnly(cause),
-                    () => Effect.undefined,
+                    () => {
+                      taskContextReadFailed = true;
+                      return Effect.undefined;
+                    },
                   ),
                 );
           const receipt = receipts.find((candidate) => candidate.taskId === task.id);
+          const expectedChildThreadId = task.childThreadId ?? task.remoteChild?.threadId ?? null;
+          const expectedChecklistItemId = taskContext?.checklistItemId?.trim() || undefined;
+          const receiptChecklistItemId = receipt?.checklistItemId?.trim() || undefined;
+          const receiptChildMismatch =
+            receipt !== undefined &&
+            (receipt.childThreadId !== expectedChildThreadId ||
+              (taskContext !== undefined &&
+                taskContext.childThreadId !== null &&
+                taskContext.childThreadId !== expectedChildThreadId));
+          const receiptChecklistMismatch =
+            receipt !== undefined &&
+            (taskContext !== undefined
+              ? receiptChecklistItemId !== expectedChecklistItemId
+              : receiptChecklistItemId !== undefined);
+          const receiptValid =
+            receipt !== undefined &&
+            !taskContextReadFailed &&
+            !receiptChildMismatch &&
+            !receiptChecklistMismatch;
           const title = task.title?.trim() || task.remoteChild?.title?.trim() || task.id;
           const threadLink =
             task.remoteChild !== undefined
@@ -768,10 +687,24 @@ export const layer: Layer.Layer<
           bannerTasks.push({
             title,
             taskId: task.id,
-            role: taskContext?.ownerRole ?? receipt?.ownerRole,
-            checklistItemId: taskContext?.checklistItemId ?? receipt?.checklistItemId,
+            role: taskContext?.ownerRole,
+            checklistItemId: expectedChecklistItemId,
             status: task.status,
-            receipt: receipt?.status,
+            receipt: receiptValid ? receipt.status : undefined,
+            evidence:
+              receipt === undefined
+                ? { receiptStatus: "none" }
+                : !receiptValid
+                  ? { receiptStatus: "invalid" }
+                  : {
+                      receiptStatus: receipt.status,
+                      checks: receipt.checks.map((check) => ({
+                        source: check.source,
+                        passed: check.exitCode === 0 && check.errorCount === 0,
+                        exitCode: check.exitCode,
+                        errorCount: check.errorCount,
+                      })),
+                    },
             threadLink,
             summary: task.result ?? "",
           });
@@ -918,19 +851,22 @@ export const layer: Layer.Layer<
         readonly decision: AdaptiveExecutionDecision;
         readonly teamScope: Effect.Success<ReturnType<typeof teamScratchpadScope>>;
         readonly taskText: string;
-        readonly root: string | undefined;
+        readonly scratchpadRoot: string | undefined;
+        readonly boundWorkspaceRoot: string | undefined;
         readonly maxBytes: number;
       }) {
         if (input.maxBytes <= 0) return undefined;
         const wantsChecklist = input.decision.activatedCapabilities.includes("checklist");
         const wantsScratchpad = input.decision.activatedCapabilities.includes("scratchpad");
-        if (!wantsChecklist && !wantsScratchpad) return undefined;
+        const wantsSoloOrientation = isSoloOrientationEligible(input.decision);
+        if (!wantsChecklist && !wantsScratchpad && !wantsSoloOrientation) return undefined;
 
         const checklistItems = wantsChecklist
           ? yield* readTeamChecklist(input.teamScope).pipe(
               Effect.map((result) => result.items),
-              Effect.catchCause(() =>
-                Effect.succeed<ReadonlyArray<OrchestrationV2ThreadScratchpadItem>>([]),
+              Effect.catchCauseIf(
+                (cause) => !Cause.hasInterruptsOnly(cause),
+                () => Effect.succeed<ReadonlyArray<OrchestrationV2ThreadScratchpadItem>>([]),
               ),
             )
           : undefined;
@@ -941,20 +877,31 @@ export const layer: Layer.Layer<
         const scratchpadNotes = wantsScratchpad
           ? yield* queryScratchpadRelevant(input.teamScope, {
               query: input.taskText,
-              ...(input.root !== undefined ? { root: input.root } : {}),
+              ...(input.scratchpadRoot !== undefined ? { root: input.scratchpadRoot } : {}),
               maxBytes: scratchpadBudget,
               limit: 10,
               excludeHypotheses: true,
             }).pipe(
               Effect.map((result) => result.notes),
-              Effect.catchCause(() => Effect.succeed("")),
+              Effect.catchCauseIf(
+                (cause) => !Cause.hasInterruptsOnly(cause),
+                () => Effect.succeed(""),
+              ),
             )
           : undefined;
+        const privateRelativePrefixes = computePrivateRelativePrefixes(input.boundWorkspaceRoot, [
+          serverConfig.stateDir,
+          serverConfig.secretsDir,
+        ]);
         return formatSelectiveAdaptiveTeamState({
           mode: input.decision.resolvedMode,
           activatedCapabilities: input.decision.activatedCapabilities,
           ...(checklistItems !== undefined ? { checklistItems } : {}),
           ...(scratchpadNotes !== undefined ? { scratchpadNotes } : {}),
+          ...(input.boundWorkspaceRoot !== undefined
+            ? { workspaceRoot: input.boundWorkspaceRoot }
+            : {}),
+          ...(privateRelativePrefixes.length > 0 ? { privateRelativePrefixes } : {}),
           maxBytes: input.maxBytes,
         });
       },
@@ -987,6 +934,8 @@ export const layer: Layer.Layer<
       readonly activeTeamSlot: string | null | undefined;
       readonly telemetryMonitor: ExecutionTelemetryMonitor.ExecutionTelemetryMonitor["Service"];
       readonly resolveTargetRoot: (taskText: string) => Effect.Effect<string | undefined>;
+      readonly boundWorkspaceRoot: string | undefined;
+      readonly isStartingAttempt: () => Effect.Effect<boolean, unknown>;
       readonly lessonRootBindingForRoot: (
         root: string | undefined,
       ) => OrchestrationV2Run["lessonRootBinding"];
@@ -1108,6 +1057,56 @@ export const layer: Layer.Layer<
         };
       }
 
+      const makeFreshSessionOrientationLoader = (targetDecision: AdaptiveExecutionDecision) =>
+        isSoloOrientationEligible(targetDecision)
+          ? (usedBytes = 0) =>
+              Effect.gen(function* () {
+                if (!(yield* input.isStartingAttempt())) return undefined;
+                const byteBudget = resolveAdaptiveContextByteBudget({
+                  resolvedMode: targetDecision.resolvedMode,
+                  activatedCapabilities: targetDecision.activatedCapabilities,
+                  usageSaver: usageSaverSettings,
+                  ...(knownModelWindow !== undefined
+                    ? { contextWindowTokens: knownModelWindow }
+                    : {}),
+                });
+                const remainingBudget = Math.max(0, byteBudget - usedBytes);
+                if (remainingBudget <= 64) return undefined;
+                const scratchpadRoot = targetDecision.activatedCapabilities.includes("scratchpad")
+                  ? yield* input.resolveTargetRoot(providerMessage.text)
+                  : undefined;
+                const teamScope = yield* teamScratchpadScope(teamThreadId);
+                const note = yield* loadSelectiveModeContext({
+                  decision: targetDecision,
+                  teamScope,
+                  taskText: providerMessage.text,
+                  scratchpadRoot,
+                  boundWorkspaceRoot: input.boundWorkspaceRoot,
+                  maxBytes: remainingBudget,
+                });
+                if (note !== undefined && (yield* input.isStartingAttempt())) {
+                  const updatedTelemetry = yield* input.telemetryMonitor.recordContextInjection({
+                    scopeKey,
+                    bytes: utf8ByteLength(note),
+                  });
+                  yield* recordAdaptiveStateToScratchpadStore(teamScope, {
+                    adaptiveDecision: targetDecision,
+                    telemetry: updatedTelemetry,
+                  }).pipe(
+                    Effect.catchCauseIf(
+                      (cause) => !Cause.hasInterruptsOnly(cause),
+                      () => Effect.void,
+                    ),
+                  );
+                }
+                return note;
+              }).pipe(
+                Effect.provideService(FileSystem.FileSystem, fileSystem),
+                Effect.provideService(Path.Path, path),
+                Effect.provideService(ServerConfig.ServerConfig, serverConfig),
+              )
+          : undefined;
+
       if (
         input.activeTeamSlot != null &&
         adaptiveSettings.executionMode !== "native" &&
@@ -1182,6 +1181,9 @@ export const layer: Layer.Layer<
           teamContextSimMemory,
           preinjectedLessons,
           adaptiveContextNote: undefined,
+          ...(decision.resolvedMode !== "team"
+            ? { loadFreshSessionOrientation: makeFreshSessionOrientationLoader(decision) }
+            : {}),
         };
       }
 
@@ -1228,7 +1230,9 @@ export const layer: Layer.Layer<
           usageSaver: usageSaverSettings,
           ...(knownModelWindow !== undefined ? { contextWindowTokens: knownModelWindow } : {}),
         });
-        const root = yield* input.resolveTargetRoot(providerMessage.text);
+        const scratchpadRoot = decision.activatedCapabilities.includes("scratchpad")
+          ? yield* input.resolveTargetRoot(providerMessage.text)
+          : undefined;
         const teamScope = yield* teamScratchpadScope(teamThreadId);
         const selectiveBudget = Math.max(0, byteBudget - utf8ByteLength(transitionNote) - 2);
         const selectiveContext =
@@ -1237,7 +1241,8 @@ export const layer: Layer.Layer<
                 decision,
                 teamScope,
                 taskText: providerMessage.text,
-                root,
+                scratchpadRoot,
+                boundWorkspaceRoot: input.boundWorkspaceRoot,
                 maxBytes: selectiveBudget,
               })
             : undefined;
@@ -1251,7 +1256,13 @@ export const layer: Layer.Layer<
           modeTransition: transitionResult.transition,
           telemetry: updatedTelemetry,
         }).pipe(Effect.catchCause(() => Effect.void));
-        return { decision, instructionOptions, teamContext: undefined, adaptiveContextNote };
+        return {
+          decision,
+          instructionOptions,
+          teamContext: undefined,
+          adaptiveContextNote,
+          loadFreshSessionOrientation: undefined,
+        };
       }
 
       setThreadAdaptiveState(scopeKey, {
@@ -1288,6 +1299,7 @@ export const layer: Layer.Layer<
         instructionOptions,
         teamContext: undefined,
         adaptiveContextNote: undefined,
+        loadFreshSessionOrientation: makeFreshSessionOrientationLoader(decision),
       };
     });
 
@@ -1306,6 +1318,7 @@ export const layer: Layer.Layer<
       readonly resolvedRuntimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
       readonly isTurnOne: boolean;
       readonly telemetryMonitor: ExecutionTelemetryMonitor.ExecutionTelemetryMonitor["Service"];
+      readonly isStartingAttempt: () => Effect.Effect<boolean, unknown>;
     }) {
       const { projection, run, providerThread, session, providerMessage, resolvedRuntimePolicy } =
         input;
@@ -1366,7 +1379,15 @@ export const layer: Layer.Layer<
         }
       }
 
-      const boundRoot = boundRunWorkspaceRoot(projection.runs) ?? undefined;
+      const boundRunRoot = boundRunWorkspaceRoot(projection.runs);
+      const boundRoot = boundRunRoot ?? undefined;
+      const boundWorkspaceRoot = resolveBoundSoloWorkspaceRoot({
+        worktreePath: projection.thread.worktreePath,
+        boundRunRoot,
+        projectWorkspaceRoot: project?.workspaceRoot,
+        worktreesDir: serverConfig.worktreesDir,
+        privateRoots: [serverConfig.stateDir, serverConfig.secretsDir],
+      });
       const lessonRootBindingForRoot = (root: string | undefined) =>
         provenLessonRootBinding(projection.runs, projection.thread.projectId, root);
       const resolveTargetRoot = Effect.fn("ProviderTurnStartService.resolveTargetRoot")(function* (
@@ -1506,7 +1527,9 @@ export const layer: Layer.Layer<
           };
         }
         if (!isPureNative) {
-          const root = yield* resolveTargetRoot(providerMessage.text);
+          const scratchpadRoot = decision.activatedCapabilities.includes("scratchpad")
+            ? yield* resolveTargetRoot(providerMessage.text)
+            : undefined;
           const teamScope = yield* teamScratchpadScope(teamThreadId);
           yield* recordAdaptiveStateToScratchpadStore(teamScope, {
             adaptiveDecision: decision,
@@ -1516,7 +1539,8 @@ export const layer: Layer.Layer<
             decision,
             teamScope,
             taskText: providerMessage.text,
-            root,
+            scratchpadRoot,
+            boundWorkspaceRoot,
             maxBytes: byteBudget,
           });
           if (adaptiveContextNote !== undefined) {
@@ -1567,6 +1591,8 @@ export const layer: Layer.Layer<
         activeTeamSlot,
         telemetryMonitor: input.telemetryMonitor,
         resolveTargetRoot,
+        boundWorkspaceRoot,
+        isStartingAttempt: input.isStartingAttempt,
         lessonRootBindingForRoot,
       });
     });
@@ -2431,8 +2457,12 @@ export const layer: Layer.Layer<
         firstRun?.id === targetRun.id &&
         projection.providerTurns.length === 0;
       const telemetryMonitor = yield* resolveTelemetryMonitor;
+      let loadFreshSessionOrientation:
+        | ((usedBytes?: number) => Effect.Effect<string | undefined, unknown>)
+        | undefined;
       const isRootUserTurn =
         projection.thread.lineage.parentThreadId === null &&
+        projection.thread.lineage.sideChat !== true &&
         !isDelegatedAppThread(projection.thread) &&
         !goalCommand &&
         !isCompactionCommandMessage(providerMessage) &&
@@ -2450,6 +2480,7 @@ export const layer: Layer.Layer<
           resolvedRuntimePolicy,
           isTurnOne,
           telemetryMonitor,
+          isStartingAttempt: () => isCurrentAttemptInStatus("starting"),
         });
         teamContext = adaptiveResult.teamContext;
         preinjectedLessons =
@@ -2460,6 +2491,10 @@ export const layer: Layer.Layer<
             : [];
         adaptiveContextNote = adaptiveResult.adaptiveContextNote;
         adaptiveInstructionOptions = adaptiveResult.instructionOptions;
+        loadFreshSessionOrientation =
+          "loadFreshSessionOrientation" in adaptiveResult
+            ? adaptiveResult.loadFreshSessionOrientation
+            : undefined;
       }
       const canInjectDelegatedWorktreeContext =
         providerMessage.role === "user" &&
@@ -3522,6 +3557,28 @@ export const layer: Layer.Layer<
           hostEnvironmentXml === undefined
             ? undefined
             : `${HOST_ENVIRONMENT_GUIDANCE}\n\n${hostEnvironmentXml}`;
+      }
+      if (
+        isRootUserTurn &&
+        !nativeThreadHasTurns &&
+        loadFreshSessionOrientation !== undefined &&
+        (adaptiveContextNote === undefined ||
+          !adaptiveContextNote.includes("<preinjected_team_state"))
+      ) {
+        if (!(yield* isCurrentAttemptInStatus("starting"))) {
+          return;
+        }
+        const freshOrientation = yield* loadFreshSessionOrientation(
+          adaptiveContextNote === undefined ? 0 : utf8ByteLength(adaptiveContextNote) + 2,
+        );
+        if (!(yield* isCurrentAttemptInStatus("starting"))) {
+          return;
+        }
+        if (freshOrientation !== undefined) {
+          adaptiveContextNote = [adaptiveContextNote, freshOrientation]
+            .filter(Boolean)
+            .join("\n\n");
+        }
       }
       if (manualResume && unsentResumeMessage === undefined && session.resumeTurn === undefined) {
         yield* settleStartFailure({

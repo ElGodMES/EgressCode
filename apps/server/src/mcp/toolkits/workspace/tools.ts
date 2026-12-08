@@ -142,8 +142,7 @@ export const WorkspaceToolkit = Toolkit.make(
   }).annotate(UnadvertisedAliases, new Set(["include_diagnostics", "includeDiagnostics"])),
   workspaceTool("ec_ws_read", {
     title: "Read slices",
-    description:
-      "1-based, end incl, max_lines wins (def 200). Omit `<line>| ` in ec_ws_replace.",
+    description: "1-based, end incl, max_lines wins (def 200). Omit `<line>| ` in ec_ws_replace.",
     parameters: {
       root: WorkspaceRoot,
       path: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_000))),

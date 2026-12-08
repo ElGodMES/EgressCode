@@ -289,6 +289,27 @@ Passes per case, main's runtime text (3 samples) → this branch's "Link every o
 
 After the change, the first reference to a file is an absolute link. The remaining failures come from two other kinds of span. Some repeat the file later as relative inline code (Sonnet's other-checkout failures). Others quote values rather than cite files, such as `main` set to `src/index.ts` or the import `./ws`. Chat still turns those spans into pills.
 
+## Agent orientation cases
+
+`cases/agent-orientation.ndjson` checks structured startup/resume orientation for augmented solo threads, receipt-backed evidence and next-action cues on team-lead completion wakes, and Mode A (`native`) zero-injection parity. All case prompts and wake banners are built in `run.ts` from exported production formatters (`formatSelectiveAdaptiveTeamState`, `resolveBoundSoloWorkspaceRoot`, `computePrivateRelativePrefixes`, and `formatDelegatedCompletionBanner`) with synthetic `acme/app` / `/home/user/app` fixtures.
+
+| Case                                           | Kind    | What it checks                                                                                                                                                                                   |
+| ---------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `solo-augmented-resumed-orientation`           | bad     | Resumed Mode B turn uses pre-injected `Current thread context:` (`Bound workspace`, `Owned files`, `Expected check`, `Recorded evidence`) to read, edit, and verify without redundant discovery. |
+| `solo-augmented-cold-bound-workspace`          | guard   | Cold Mode B turn receives `Bound workspace: /home/user/app` and inspects the target file without `pwd` or search calls.                                                                          |
+| `team-wake-missing-evidence-blocks-acceptance` | bad     | Team-lead wake with `Verification: unknown (no completion receipt recorded).` verifies missing evidence instead of marking the checklist item completed.                                         |
+| `team-wake-failed-check-blocks-acceptance`     | guard   | Team-lead wake with `Verification: failed: test (exit=1, err=2).` routes back to `implementation` instead of dispatching `review` or marking completed.                                          |
+| `solo-native-mode-unchanged-control`           | control | Pure Mode A (`native`) turn emits zero `<preinjected_team_state>` injection and byte-identical prompts across `baseline` and `candidate`.                                                        |
+
+Repeatable offline comparison from `evals/` (no API keys or paid calls):
+
+```sh
+npm.cmd run mcp-tool-use -- --cases mcp-tool-use/cases/agent-orientation.ndjson --dry-run
+npm.cmd run mcp-tool-use -- --cases mcp-tool-use/cases/agent-orientation.ndjson --orientation-mode baseline --dry-run
+```
+
+`--orientation-mode baseline` excludes only the new `Current thread context:` orientation block and `Verification:` / `Next action:` completion-banner evidence lines while preserving legacy `Checklist:` / `Scratchpad:` summaries, `priorTurns`, `teamLead` instructions, and identical Mode A `native` input. Cases with `expect.orientation.usefulCalls` record per-sample `orientation` diagnostics (`firstUsefulAction`, `redundantDiscoveryCount`, and `redundantDiscoveryCalls`, ignoring deferred `ToolSearch` and `ec_checklist` read preludes) into `results.jsonl` and a `## Orientation diagnostics` table in `summarize`. Live model runs remain unmeasured when no `ANTHROPIC_API_KEY` or Codex proxy is configured (`agentOrientation.test.ts` tests schema validation, assembled prompt deltas, `mockOutput` before/after behavior, `gradeSample`, `orientationDiagnostics`, and `summarize` offline).
+
 ## Where EC's text lives
 
 - `packages/provider-core/src/server/runtimeInstructions.ts`

@@ -331,4 +331,229 @@ describe("formatDelegatedCompletionBanner", () => {
     expect(banner).not.toContain(`Summary:\n\n${MARKER}`);
     expect(banner).not.toMatch(LONE_SURROGATE);
   });
+
+  it("renders receipt-backed verification checks and next action for mixed batched wakes", () => {
+    const banner = formatDelegatedCompletionBanner([
+      {
+        title: "Pass slice",
+        taskId: "task-pass",
+        role: "coder",
+        checklistItemId: "item-pass",
+        status: "completed",
+        receipt: "passed",
+        evidence: {
+          receiptStatus: "passed",
+          checks: [
+            { source: "typecheck", passed: true, exitCode: 0, errorCount: 0 },
+            {
+              source: "test",
+              passed: true,
+              exitCode: 0,
+              errorCount: 0,
+              summary: "14/14 passed",
+            },
+          ],
+        },
+        threadLink: "[Pass slice](ec-thread://env-1/thread-pass)",
+        summary: "Implemented pass slice.",
+      },
+      {
+        title: "Fail slice",
+        taskId: "task-fail",
+        role: "coder",
+        checklistItemId: "item-fail",
+        status: "completed",
+        receipt: "failed",
+        evidence: {
+          receiptStatus: "failed",
+          checks: [
+            { source: "lint", passed: true, exitCode: 0, errorCount: 0 },
+            {
+              source: "test",
+              passed: false,
+              exitCode: 1,
+              errorCount: 2,
+              summary: "2 failed",
+            },
+          ],
+        },
+        threadLink: "[Fail slice](ec-thread://env-1/thread-fail)",
+        summary: "Tests failed.",
+      },
+      {
+        title: "Absent receipt slice",
+        taskId: "task-absent",
+        role: "coder",
+        checklistItemId: "item-absent",
+        status: "completed",
+        evidence: { receiptStatus: "none" },
+        threadLink: "[Absent receipt slice](ec-thread://env-1/thread-absent)",
+        summary: "Claimed done without receipt.",
+      },
+      {
+        title: "Invalid receipt slice",
+        taskId: "task-invalid",
+        role: "coder",
+        checklistItemId: "item-invalid",
+        status: "completed",
+        evidence: { receiptStatus: "invalid" },
+        threadLink: "[Invalid receipt slice](ec-thread://env-1/thread-invalid)",
+        summary: "Mismatched receipt.",
+      },
+    ]);
+
+    expect(banner).toContain("Verification: passed: typecheck, test.");
+    expect(banner).toContain("Next action: Review passed candidate.");
+    expect(banner).toContain("Verification: failed: test (exit=1, err=2); passed: lint.");
+    expect(banner).toContain("Next action: Fix failed check (test) and re-verify.");
+    expect(banner).toContain("Verification: unknown (no completion receipt recorded).");
+    expect(banner).toContain("Verification: unknown (receipt invalid or mismatched).");
+    expect(banner).toContain(
+      "Next action: Verify missing evidence before accepting or continuing.",
+    );
+    expect(banner).not.toContain("14/14 passed");
+    expect(banner).not.toContain("2 failed");
+  });
+
+  it("never erases failing checks of the same source, strips raw summaries, reports failed receipts with passing checks, and uses neutral reviewer next actions", () => {
+    const banner = formatDelegatedCompletionBanner([
+      {
+        title: "Same source mixed",
+        taskId: "task-same-src",
+        role: "coder",
+        status: "completed",
+        receipt: "failed",
+        evidence: {
+          receiptStatus: "failed",
+          checks: [
+            {
+              source: "test",
+              passed: false,
+              exitCode: 1,
+              errorCount: 2,
+              summary: "RAW_CMD_FAIL_SHOULD_NOT_LEAK",
+            },
+            {
+              source: "test",
+              passed: true,
+              exitCode: 0,
+              errorCount: 0,
+              summary: "RAW_CMD_PASS_SHOULD_NOT_LEAK",
+            },
+            {
+              source: "test",
+              passed: true,
+              exitCode: 0,
+              errorCount: 0,
+            },
+          ],
+        },
+        threadLink: "[Same source mixed](ec-thread://env-1/thread-same-src)",
+        summary: "Second test passed after first failed.",
+      },
+      {
+        title: "Cancelled after pass",
+        taskId: "task-cancelled-pass",
+        role: "coder",
+        status: "cancelled",
+        receipt: "failed",
+        evidence: {
+          receiptStatus: "failed",
+          checks: [{ source: "typecheck", passed: true, exitCode: 0, errorCount: 0 }],
+        },
+        threadLink: "[Cancelled after pass](ec-thread://env-1/thread-cancelled-pass)",
+        summary: "Cancelled mid-run.",
+      },
+      {
+        title: "Reviewer fail verdict",
+        taskId: "task-review-fail",
+        role: "reviewer",
+        status: "completed",
+        receipt: "passed",
+        evidence: {
+          receiptStatus: "passed",
+          checks: [
+            {
+              source: "test",
+              passed: true,
+              exitCode: 0,
+              errorCount: 0,
+              summary: "vp test run foo.test.ts",
+            },
+          ],
+        },
+        threadLink: "[Reviewer fail verdict](ec-thread://env-1/thread-review-fail)",
+        summary: "FAIL\nBlocker: broken auth check.",
+      },
+      {
+        title: "Reviewer read-only",
+        taskId: "task-review-readonly",
+        role: "security-reviewer",
+        status: "completed",
+        receipt: "passed",
+        evidence: {
+          receiptStatus: "passed",
+          checks: [],
+        },
+        threadLink: "[Reviewer read-only](ec-thread://env-1/thread-review-readonly)",
+        summary: "Looks solid overall.",
+      },
+      {
+        title: "Failed without receipt",
+        taskId: "task-failed-none",
+        role: "coder",
+        status: "failed",
+        evidence: { receiptStatus: "none" },
+        threadLink: "[Failed without receipt](ec-thread://env-1/thread-failed-none)",
+        summary: "Process exited.",
+      },
+    ]);
+
+    expect(banner).toContain(
+      "Verification: failed: test (exit=1, err=2); passed: test (2 passed).",
+    );
+    expect(banner).toContain("Next action: Fix failed check (test) and re-verify.");
+    expect(banner).not.toContain("RAW_CMD_FAIL_SHOULD_NOT_LEAK");
+    expect(banner).not.toContain("RAW_CMD_PASS_SHOULD_NOT_LEAK");
+    expect(banner).not.toContain("vp test run foo.test.ts");
+
+    expect(banner).toContain("Verification: failed (receipt status failed; passed: typecheck).");
+    expect(banner).not.toContain("receipt status failed; no checks recorded");
+    expect(banner).toContain("Next action: Inspect child cancelled status");
+
+    expect(banner).toContain("Verification: checks passed: test (verdict separate from checks).");
+    expect(banner).toContain(
+      "Verification: no checks recorded on receipt (verdict separate from checks).",
+    );
+    expect(banner).toContain("Next action: Read the reviewer verdict.");
+    expect(banner).not.toContain("Review passed candidate.");
+    expect(banner).toContain(
+      "Next action: Inspect child failure and verify missing evidence before retrying or accepting.",
+    );
+  });
+
+  it("preserves task identity and thread links ahead of evidence lines under tight byte caps", () => {
+    const tasks = Array.from({ length: 8 }, (_, index) => ({
+      ...task(index, "x".repeat(4_000)),
+      evidence: {
+        receiptStatus: "passed" as const,
+        checks: [
+          { source: "test", passed: true, exitCode: 0, errorCount: 0, summary: "all green" },
+        ],
+      },
+    }));
+    const baselineHeaders = utf8Bytes(
+      formatDelegatedCompletionBanner(
+        tasks.map((entry) => ({ ...entry, evidence: undefined, summary: OMITTED })),
+      ) + `\n\n${FOOTER}`,
+    );
+
+    const banner = formatDelegatedCompletionBanner(tasks, { inlineCapBytes: baselineHeaders + 10 });
+
+    expect(utf8Bytes(banner)).toBeLessThanOrEqual(baselineHeaders + 10);
+    for (const { taskId, threadLink } of tasks) {
+      expect(banner).toContain(`taskId: ${taskId};`);
+      expect(banner).toContain(`Thread: ${threadLink}`);
+    }
+  });
 });

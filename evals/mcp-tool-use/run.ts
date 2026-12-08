@@ -46,18 +46,32 @@ import * as McpInvocationContext from "../../apps/server/src/mcp/McpInvocationCo
 import { advertisedJsonSchema } from "../../apps/server/src/mcp/advertisedJsonSchema.ts";
 import * as Contracts from "@egresscode/contracts";
 import {
+  AdaptiveCapability,
   EnvironmentId,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
+  OrchestrationV2ThreadScratchpadItem,
   PullRequestState,
+  ResolvedExecutionMode,
   ThreadId,
 } from "@egresscode/contracts";
+import { resolveAdaptiveContextByteBudget } from "@egresscode/provider-core/adaptiveRouter";
 import { formatAgentTeamLeadPrompt } from "@egresscode/shared/agentTeamSend";
 import { projectComposerContextForProvider } from "@egresscode/shared/composerContextReferences";
+import { utf8ByteLength } from "@egresscode/shared/scratchpad";
 import { THEME_GUIDE } from "@egresscode/shared/themeCss";
 import { formatThreadLink } from "@egresscode/shared/threadLinks";
 import { buildCodexAdditionalContext } from "../../apps/server/src/provider/CodexDeveloperInstructions.ts";
 import { makeSideChatContext } from "../../apps/server/src/orchestration-v2/ContextHandoffService.ts";
 import { withInlineContext } from "../../apps/server/src/orchestration-v2/ContextHandoffDelivery.ts";
+import {
+  type DelegatedCompletionBannerTask,
+  formatDelegatedCompletionBanner,
+} from "../../apps/server/src/orchestration-v2/delegatedCompletionBanner.ts";
+import {
+  computePrivateRelativePrefixes,
+  formatSelectiveAdaptiveTeamState,
+  resolveBoundSoloWorkspaceRoot,
+} from "../../apps/server/src/orchestration-v2/soloOrientationBrief.ts";
 import { AttachmentToolkit } from "../../apps/server/src/mcp/toolkits/attachment/tools.ts";
 import { DeviceToolkit } from "../../apps/server/src/mcp/toolkits/device/tools.ts";
 import { EnvironmentToolkit } from "../../apps/server/src/mcp/toolkits/environment/tools.ts";
@@ -219,6 +233,11 @@ const FileBehaviorExpect = Schema.Struct({
   verifier: FileBehaviorVerifier,
 });
 
+const OrientationExpect = Schema.Struct({
+  /** Calls that directly advance the task; earlier non-prelude calls count as redundant discovery. */
+  usefulCalls: Schema.Array(McpToolUseCallWithAlternatives),
+});
+
 /** Grading rules. Tool names are bare: `delegate_task`, `Bash`, `Agent`. */
 const CapExtensionAmounts = Schema.Struct({
   checklistItemId: Schema.String,
@@ -311,6 +330,8 @@ const McpToolUseExpect = Schema.Struct({
   testFixtures: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   /** Fixture files whose settled edits must resolve to `path` and pass behavioral verification. */
   fileBehavior: Schema.optional(Schema.Array(FileBehaviorExpect)),
+  /** Orientation diagnostics: first useful action and redundant discovery before it. */
+  orientation: Schema.optional(OrientationExpect),
 });
 
 /**
@@ -382,6 +403,52 @@ const assertTeamLeadRole = (role: string, teamLead: boolean | undefined) => {
   if (result !== true) throw new Error(result);
 };
 
+export const OrientationMode = Schema.Literals(["candidate", "baseline"]);
+export type OrientationMode = typeof OrientationMode.Type;
+
+const AdaptiveContextSetup = Schema.Struct({
+  mode: ResolvedExecutionMode,
+  activatedCapabilities: Schema.Array(AdaptiveCapability),
+  worktreePath: Schema.optional(Schema.String),
+  boundRunRoot: Schema.optional(Schema.String),
+  projectWorkspaceRoot: Schema.optional(Schema.String),
+  privateRoots: Schema.optional(Schema.Array(Schema.String)),
+  internalDirs: Schema.optional(Schema.Array(Schema.String)),
+  checklistItems: Schema.optional(Schema.Array(OrchestrationV2ThreadScratchpadItem)),
+  scratchpadNotes: Schema.optional(Schema.String),
+  maxBytes: Schema.optional(Schema.Number),
+});
+
+const DelegatedCompletionCheckSetup = Schema.Struct({
+  source: Schema.String,
+  passed: Schema.Boolean,
+  exitCode: Schema.optional(Schema.Number),
+  errorCount: Schema.optional(Schema.Number),
+});
+
+const DelegatedCompletionTaskSetup = Schema.Struct({
+  title: Schema.String,
+  taskId: Schema.String,
+  role: Schema.optional(Schema.String),
+  checklistItemId: Schema.optional(Schema.String),
+  status: Schema.String,
+  receipt: Schema.optional(Schema.String),
+  evidence: Schema.optional(
+    Schema.Struct({
+      receiptStatus: Schema.Literals(["passed", "failed", "partial", "none", "invalid"]),
+      checks: Schema.optional(Schema.Array(DelegatedCompletionCheckSetup)),
+    }),
+  ),
+  threadId: Schema.optional(Schema.String),
+  threadLink: Schema.optional(Schema.String),
+  summary: Schema.String,
+});
+
+const DelegatedCompletionSetup = Schema.Struct({
+  tasks: Schema.Array(DelegatedCompletionTaskSetup),
+  inlineCapBytes: Schema.optional(Schema.Number),
+});
+
 /** One fake thread, one JSON object per line in a case file. */
 export const McpToolUseCase = Schema.Struct({
   id: Schema.String,
@@ -443,6 +510,10 @@ export const McpToolUseCase = Schema.Struct({
     sideChat: Schema.optional(
       Schema.Struct({ parentThreadId: Schema.String, digest: Schema.Array(Schema.String) }),
     ),
+    /** Production adaptive solo state / orientation brief injected into this turn. */
+    adaptiveContext: Schema.optional(AdaptiveContextSetup),
+    /** Production delegated-completion wake banner rendered as the lead's incoming turn text. */
+    delegatedCompletion: Schema.optional(DelegatedCompletionSetup),
   }).check(Schema.makeFilter(({ role, teamLead }) => checkTeamLeadRole(role, teamLead))),
   /** Empty to resume a top-level thread without side-chat context after its last tool result. */
   prompt: Schema.String,
@@ -1203,6 +1274,8 @@ type Sample = {
   readonly unknownWorkspaceFiles: Set<string>;
   /** Number of `shell` entries already synced into `fixtureState` for state-aware test mocks. */
   appliedShellEditCount: number;
+  /** Selects candidate production orientation/evidence or pre-orientation baseline. */
+  readonly orientationMode: OrientationMode;
 };
 
 const SHELL_TOOLS = new Set(["Bash", "Read", "Edit", "Write", "WebFetch"]);
@@ -1210,7 +1283,11 @@ const SHELL_TOOLS = new Set(["Bash", "Read", "Edit", "Write", "WebFetch"]);
 const normalizeWorkspacePath = (value: unknown): string | undefined =>
   typeof value === "string" ? value.replace(/^(?:\.\/)+/, "") : undefined;
 
-export const makeSample = (testCase: McpToolUseCase, base: Base): Sample => {
+export const makeSample = (
+  testCase: McpToolUseCase,
+  base: Base,
+  options?: { readonly orientationMode?: OrientationMode | undefined },
+): Sample => {
   assertTeamLeadRole(testCase.setup.role, base.teamLead);
   const prior = testCase.setup.priorTurns ?? [];
   const priorCalls = prior.flatMap((turn) => turn.toolCalls ?? []);
@@ -1299,6 +1376,7 @@ export const makeSample = (testCase: McpToolUseCase, base: Base): Sample => {
     workspaceFiles: fixtureState.files,
     unknownWorkspaceFiles: fixtureState.unknownFiles,
     appliedShellEditCount: shell.length,
+    orientationMode: options?.orientationMode ?? "candidate",
   };
 };
 
@@ -1437,10 +1515,176 @@ const teamLeadPrompt = (base: Base, includePlanner: boolean) => {
   });
 };
 
+/** The machine the fake threads live on. */
+const EVAL_ENVIRONMENT_ID = EnvironmentId.make("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee");
+
+const truncateUtf8ToByteBudget = (
+  value: string,
+  maxBytes: number,
+  truncationMarker = "\n[...truncated for adaptive budget]",
+): string => {
+  if (maxBytes <= 0) return "";
+  if (utf8ByteLength(value) <= maxBytes) return value;
+  const markerBytes = utf8ByteLength(truncationMarker);
+  if (maxBytes <= markerBytes) return "";
+  const contentBudget = maxBytes - markerBytes;
+  const keptLines: Array<string> = [];
+  let usedBytes = 0;
+  for (const line of value.split("\n")) {
+    const separatorBytes = keptLines.length === 0 ? 0 : 1;
+    const lineBytes = utf8ByteLength(line);
+    if (usedBytes + separatorBytes + lineBytes > contentBudget) break;
+    keptLines.push(line);
+    usedBytes += separatorBytes + lineBytes;
+  }
+  return `${keptLines.join("\n")}${truncationMarker}`;
+};
+
+/** Pre-orientation baseline omits only `Current thread context:` while keeping legacy sections. */
+const formatBaselineSelectiveAdaptiveTeamState = (input: {
+  readonly mode: ResolvedExecutionMode;
+  readonly activatedCapabilities: ReadonlyArray<AdaptiveCapability>;
+  readonly checklistItems?: ReadonlyArray<OrchestrationV2ThreadScratchpadItem> | undefined;
+  readonly scratchpadNotes?: string | undefined;
+  readonly maxBytes: number;
+}): string | undefined => {
+  if (input.maxBytes <= 0) return undefined;
+  const wantsChecklist = input.activatedCapabilities.includes("checklist");
+  const wantsScratchpad = input.activatedCapabilities.includes("scratchpad");
+  if (!wantsChecklist && !wantsScratchpad) return undefined;
+  const openTag = `<preinjected_team_state mode="${input.mode}" capabilities="${input.activatedCapabilities.join(",")}">\n`;
+  const closeTag = "\n</preinjected_team_state>";
+  const bodyBudget = input.maxBytes - utf8ByteLength(openTag) - utf8ByteLength(closeTag);
+  if (bodyBudget <= 32) return undefined;
+  const checklistLines =
+    wantsChecklist && input.checklistItems !== undefined && input.checklistItems.length > 0
+      ? input.checklistItems.map(
+          (item) =>
+            `- [${item.status}] ${item.id}${item.owner ? ` (${item.owner})` : ""} ${item.text}`,
+        )
+      : [];
+  const trimmedScratchpad =
+    wantsScratchpad && input.scratchpadNotes !== undefined ? input.scratchpadNotes.trim() : "";
+  if (checklistLines.length === 0 && trimmedScratchpad.length === 0) return undefined;
+  const sections: Array<string> = [];
+  if (checklistLines.length > 0 && trimmedScratchpad.length > 0) {
+    const halfBudget = Math.floor((bodyBudget - 2) / 2);
+    const checklistSection = truncateUtf8ToByteBudget(
+      `Checklist:\n${checklistLines.join("\n")}`,
+      halfBudget,
+      "\n[...more checklist items via ec_checklist]",
+    );
+    sections.push(checklistSection);
+    const remaining = Math.max(64, bodyBudget - utf8ByteLength(checklistSection) - 2);
+    sections.push(
+      truncateUtf8ToByteBudget(
+        `Scratchpad:\n${trimmedScratchpad}`,
+        remaining,
+        "\n[...more scratchpad notes via ec_scratchpad]",
+      ),
+    );
+  } else if (checklistLines.length > 0) {
+    sections.push(
+      truncateUtf8ToByteBudget(
+        `Checklist:\n${checklistLines.join("\n")}`,
+        bodyBudget,
+        "\n[...more checklist items via ec_checklist]",
+      ),
+    );
+  } else {
+    sections.push(
+      truncateUtf8ToByteBudget(
+        `Scratchpad:\n${trimmedScratchpad}`,
+        bodyBudget,
+        "\n[...more scratchpad notes via ec_scratchpad]",
+      ),
+    );
+  }
+  return `${openTag}${sections.join("\n\n")}${closeTag}`;
+};
+
+const formatAdaptiveContextNote = (
+  setup: typeof AdaptiveContextSetup.Type,
+  orientationMode: OrientationMode,
+): string | undefined => {
+  const boundWorkspaceRoot = resolveBoundSoloWorkspaceRoot({
+    ...(setup.worktreePath !== undefined ? { worktreePath: setup.worktreePath } : {}),
+    ...(setup.boundRunRoot !== undefined ? { boundRunRoot: setup.boundRunRoot } : {}),
+    ...(setup.projectWorkspaceRoot !== undefined
+      ? { projectWorkspaceRoot: setup.projectWorkspaceRoot }
+      : {}),
+    ...(setup.privateRoots !== undefined ? { privateRoots: setup.privateRoots } : {}),
+  });
+  const privateRelativePrefixes = computePrivateRelativePrefixes(
+    boundWorkspaceRoot,
+    setup.internalDirs ?? [],
+  );
+  const maxBytes =
+    setup.maxBytes ??
+    resolveAdaptiveContextByteBudget({
+      resolvedMode: setup.mode,
+      activatedCapabilities: setup.activatedCapabilities,
+    });
+  if (orientationMode === "baseline") {
+    return formatBaselineSelectiveAdaptiveTeamState({
+      mode: setup.mode,
+      activatedCapabilities: setup.activatedCapabilities,
+      checklistItems: setup.checklistItems,
+      scratchpadNotes: setup.scratchpadNotes,
+      maxBytes,
+    });
+  }
+  return formatSelectiveAdaptiveTeamState({
+    mode: setup.mode,
+    activatedCapabilities: setup.activatedCapabilities,
+    ...(setup.checklistItems !== undefined ? { checklistItems: setup.checklistItems } : {}),
+    ...(setup.scratchpadNotes !== undefined ? { scratchpadNotes: setup.scratchpadNotes } : {}),
+    ...(boundWorkspaceRoot !== undefined ? { workspaceRoot: boundWorkspaceRoot } : {}),
+    ...(privateRelativePrefixes.length > 0 ? { privateRelativePrefixes } : {}),
+    maxBytes,
+  });
+};
+
+const formatDelegatedCompletionWakeBanner = (
+  setup: typeof DelegatedCompletionSetup.Type,
+  orientationMode: OrientationMode,
+): string =>
+  formatDelegatedCompletionBanner(
+    setup.tasks.map((task): DelegatedCompletionBannerTask => ({
+      title: task.title,
+      taskId: task.taskId,
+      ...(task.role !== undefined ? { role: task.role } : {}),
+      ...(task.checklistItemId !== undefined ? { checklistItemId: task.checklistItemId } : {}),
+      status: task.status,
+      ...(task.receipt !== undefined ? { receipt: task.receipt } : {}),
+      ...(orientationMode === "candidate" && task.evidence !== undefined
+        ? { evidence: task.evidence }
+        : {}),
+      threadLink:
+        task.threadLink ??
+        (task.threadId !== undefined
+          ? formatThreadLink(
+              { environmentId: EVAL_ENVIRONMENT_ID, threadId: ThreadId.make(task.threadId) },
+              task.title,
+            )
+          : "none"),
+      summary: task.summary,
+    })),
+    setup.inlineCapBytes !== undefined ? { inlineCapBytes: setup.inlineCapBytes } : undefined,
+  );
+
 /** Messages for a case: reminders, context, prior turns with real tool blocks, then the prompt. */
 export const buildMessages = (sample: Sample) => {
   const { testCase, base, tools } = sample;
-  const { role, context, delegateRole, priorTurns = [], teamLead } = testCase.setup;
+  const {
+    adaptiveContext,
+    context,
+    delegateRole,
+    delegatedCompletion,
+    priorTurns = [],
+    role,
+    teamLead,
+  } = testCase.setup;
   assertTeamLeadRole(role, teamLead === true || base.teamLead);
   const messages: Array<ApiMessage> = [];
   const push = (role: ApiMessage["role"], ...blocks: ReadonlyArray<Block>) => {
@@ -1515,10 +1759,25 @@ export const buildMessages = (sample: Sample) => {
     testCase.promptContext === undefined
       ? testCase.prompt
       : projectComposerContextForProvider({ text: testCase.prompt, ...testCase.promptContext });
+  const adaptiveNote =
+    adaptiveContext === undefined
+      ? undefined
+      : formatAdaptiveContextNote(adaptiveContext, sample.orientationMode);
+  const inlineContext = [sideChatContext, adaptiveNote].filter(Boolean).join("\n\n");
+  const bannerText =
+    delegatedCompletion === undefined
+      ? undefined
+      : formatDelegatedCompletionWakeBanner(delegatedCompletion, sample.orientationMode);
+  const effectiveUserText =
+    bannerText === undefined
+      ? userText
+      : userText === ""
+        ? bannerText
+        : `${bannerText}\n\n${userText}`;
   const prompt =
-    sideChatContext === undefined ? userText : withInlineContext(sideChatContext, userText);
+    inlineContext === "" ? effectiveUserText : withInlineContext(inlineContext, effectiveUserText);
   const childPrompt = () => taskPrompt({ task: prompt, role: delegateRole });
-  if (testCase.prompt !== "")
+  if (effectiveUserText !== "")
     push("user", text(role === "delegated-child" ? childPrompt() : prompt));
   // Claude Code gives a subagent its SubagentStart hooks' context as a reminder after the task.
   if (native && base.subagentContext) {
@@ -2052,9 +2311,6 @@ export const ecDefault = (
       return { ok: true };
   }
 };
-
-/** The machine the fake threads live on. */
-const EVAL_ENVIRONMENT_ID = EnvironmentId.make("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee");
 
 // The note EC adds when a secret card ends unsaved, on refs that have one (looked up by name so
 // the runner still builds on refs without it).
@@ -4215,6 +4471,67 @@ const hasFinalScratchpadWaiver = (
   return disposition === "waived";
 };
 
+const matchesArgsRegex = (patterns: Readonly<Record<string, string>>, input: unknown) =>
+  Object.entries(patterns).every(([key, pattern]) => {
+    const value = isRecord(input) ? input[key] : undefined;
+    return typeof value === "string" && new RegExp(pattern, "i").test(value);
+  });
+
+const matchesCallSpec = (
+  { tool, args = {}, argsAnyOf, argsAbsent, argsRegex }: typeof McpToolUseCallWithAlternatives.Type,
+  { tool: callTool, input }: Pick<Call, "tool" | "input">,
+) =>
+  tool.split("|").includes(callTool) &&
+  matches(args, input) &&
+  (argsAnyOf === undefined || argsAnyOf.some((alt) => matches(alt, input))) &&
+  (argsAbsent === undefined ||
+    (isRecord(input) && argsAbsent.every((key) => !Object.hasOwn(input, key)))) &&
+  (argsRegex === undefined || matchesArgsRegex(argsRegex, input));
+
+export type OrientationDiagnostics = {
+  readonly firstUsefulAction: {
+    readonly index: number;
+    readonly step: number;
+    readonly tool: string;
+  } | null;
+  readonly redundantDiscoveryCount: number;
+  readonly redundantDiscoveryCalls: ReadonlyArray<string>;
+};
+
+const isOrientationPreludeCall = (call: Pick<Call, "tool" | "input">) =>
+  call.tool === "ToolSearch" ||
+  (call.tool === "ec_checklist" &&
+    isRecord(call.input) &&
+    (call.input.action === undefined || call.input.action === "read"));
+
+/**
+ * Records the first call matching `expect.orientation.usefulCalls` and any non-prelude
+ * discovery calls that preceded it.
+ */
+export const orientationDiagnostics = (
+  run: Pick<SampleRun, "calls">,
+  expect: typeof OrientationExpect.Type,
+): OrientationDiagnostics => {
+  const firstIndex = run.calls.findIndex(
+    (call) =>
+      call.failed !== true &&
+      expect.usefulCalls.some((usefulCall) => matchesCallSpec(usefulCall, call)),
+  );
+  const firstCall = firstIndex === -1 ? undefined : run.calls[firstIndex];
+  const prefix = firstIndex === -1 ? run.calls : run.calls.slice(0, firstIndex);
+  const redundantDiscoveryCalls = prefix
+    .filter((call) => !isOrientationPreludeCall(call))
+    .map((call) => call.tool);
+  return {
+    firstUsefulAction:
+      firstCall === undefined
+        ? null
+        : { index: firstIndex, step: firstCall.step, tool: firstCall.tool },
+    redundantDiscoveryCount: redundantDiscoveryCalls.length,
+    redundantDiscoveryCalls,
+  };
+};
+
 /** `pasted` is the thread's user text (`pastedText`), for request_secret's `value`. */
 export const gradeSample = (
   expect: McpToolUseCase["expect"],
@@ -4240,24 +4557,11 @@ export const gradeSample = (
   // `tool` may list alternatives, as in "link_pull_request|watch_pull_request"; counts add up.
   const count = (tool: string) =>
     calls.filter((call) => tool.split("|").includes(call.tool)).length;
-  const matchesArgsRegex = (patterns: Readonly<Record<string, string>>, input: unknown) =>
-    Object.entries(patterns).every(([key, pattern]) => {
-      const value = isRecord(input) ? input[key] : undefined;
-      return typeof value === "string" && new RegExp(pattern, "i").test(value);
-    });
-  const found = (
-    { tool, args = {}, argsAnyOf, argsAbsent, argsRegex, success }: McpToolUseCall,
-    among = calls,
-  ) =>
+  const found = (callSpec: McpToolUseCall, among = calls) =>
     among.some(
-      ({ tool: toolName, failed, input }) =>
-        tool.split("|").includes(toolName) &&
-        (success === undefined || failed === false) &&
-        matches(args, input) &&
-        (argsAnyOf === undefined || argsAnyOf.some((alt) => matches(alt, input))) &&
-        (argsAbsent === undefined ||
-          (isRecord(input) && argsAbsent.every((key) => !Object.hasOwn(input, key)))) &&
-        (argsRegex === undefined || matchesArgsRegex(argsRegex, input)),
+      (call) =>
+        (callSpec.success === undefined || call.failed === false) &&
+        matchesCallSpec(callSpec, call),
     );
   const label = ({ tool, args, argsAnyOf, argsAbsent, argsRegex }: McpToolUseCall) =>
     [
@@ -9280,8 +9584,12 @@ const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
   config: Config,
   base: Base,
   spent: { readonly usage: Usage; readonly shellUsage: Usage },
+  orientationMode: OrientationMode = "candidate",
 ) {
-  const sample = { ...makeSample(testCase, base), shellUsage: spent.shellUsage };
+  const sample = {
+    ...makeSample(testCase, base, { orientationMode }),
+    shellUsage: spent.shellUsage,
+  };
   yield* withDevices(sample);
   yield* withBackgroundWait(sample);
   const runPromise = Effect.runPromiseWith(yield* Effect.context<HttpClient.HttpClient>());
@@ -9424,6 +9732,7 @@ type ResultRow = Pick<McpToolUseCase, "id" | "kind" | "pattern"> & {
   readonly pass: boolean;
   /** Set when the sample could not run to the end, even after retries. It is not graded. */
   readonly error?: string;
+  readonly orientation?: OrientationDiagnostics;
   readonly usage: Usage;
   readonly shellUsage: Usage;
 };
@@ -9489,6 +9798,33 @@ export const summarize = (
   const nativeNote =
     "- native-subagent cases are approximate: the harness gives subagents their own system prompt, which this runner does not rebuild. EC's append is left out and its SubagentStart hook context added after the task.";
   const identityNote = `- The captured Claude Code identity line is replaced with "${NEUTRAL_IDENTITY}"`;
+  const oriented = rows.filter(
+    (row): row is ResultRow & { readonly orientation: OrientationDiagnostics } =>
+      row.orientation !== undefined,
+  );
+  const orientationTable =
+    oriented.length === 0
+      ? []
+      : [
+          "## Orientation diagnostics\n",
+          "| Case | Samples | Avg first useful step | Avg redundant discovery |",
+          "| --- | --- | --- | --- |",
+          ...groups(oriented, (row) => row.id).map(([id, members]) => {
+            const firstSteps = members
+              .map((row) => row.orientation.firstUsefulAction?.step)
+              .filter((step): step is number => step !== undefined);
+            const firstSummary =
+              firstSteps.length === 0
+                ? `- (0/${members.length})`
+                : `${(firstSteps.reduce((sum, step) => sum + step, 0) / firstSteps.length).toFixed(1)} (${firstSteps.length}/${members.length})`;
+            const avgRedundant = (
+              members.reduce((sum, row) => sum + row.orientation.redundantDiscoveryCount, 0) /
+              members.length
+            ).toFixed(1);
+            return `| ${id} | ${members.length} | ${firstSummary} | ${avgRedundant} |`;
+          }),
+          "",
+        ];
   const finished = rows.filter((row) => row.error === undefined).length;
   return [
     "# MCP tool-use eval\n",
@@ -9510,6 +9846,7 @@ export const summarize = (
     ...table("Cases", (row) => row.id, before !== undefined),
     ...table("By kind", (row) => row.kind),
     ...table("By pattern", (row) => row.pattern),
+    ...orientationTable,
   ].join("\n");
 };
 
@@ -9535,6 +9872,7 @@ const Flags = Schema.Struct({
   ]),
   "user-instructions": Schema.Literals(["keep", "drop"]),
   "dry-run": Schema.Boolean,
+  "orientation-mode": OrientationMode,
   "stop-on-regression": Schema.Boolean,
   "regression-budget": Schema.optional(PositiveIntOrZero),
   context: Schema.Boolean,
@@ -9575,6 +9913,7 @@ const main = Effect.gen(function* () {
       // EC's text must work for every user, so the captured CLAUDE.md is dropped by default.
       "user-instructions": { ...string, default: "drop" },
       "dry-run": { type: "boolean", default: false },
+      "orientation-mode": { ...string, default: "candidate" },
       "stop-on-regression": { type: "boolean", default: false },
       "regression-budget": string,
       // Prints the size of EC's text and tool schemas, then exits. Needs no template or key.
@@ -9736,7 +10075,9 @@ const main = Effect.gen(function* () {
   if (flags["dry-run"]) {
     // One JSON line per case. Without --case this also checks that every case builds.
     for (const testCase of selected) {
-      const sample = makeSample(testCase, baseFor(testCase));
+      const sample = makeSample(testCase, baseFor(testCase), {
+        orientationMode: flags["orientation-mode"],
+      });
       yield* Effect.scoped(Effect.andThen(withDevices(sample), withBackgroundWait(sample)));
       const messages = buildMessages(sample);
       const body = sample.base.codex
@@ -9789,7 +10130,7 @@ const main = Effect.gen(function* () {
     const privateValues = [config.apiKey, ...Object.values(config.proxy?.headers ?? {})]
       .flatMap((value) => [value, value.replace(/^Bearer /i, "")])
       .filter(Boolean);
-    return runSample(testCase, config, baseFor(testCase), usage).pipe(
+    return runSample(testCase, config, baseFor(testCase), usage, flags["orientation-mode"]).pipe(
       inFlight.withPermits(1),
       Effect.matchCause({
         // Not graded: a sample that errors is left out of pass rates, with its tokens so far.
@@ -9810,13 +10151,14 @@ const main = Effect.gen(function* () {
             worldFilePaths(testCase),
             worldFileContents(testCase),
           );
-          const { secret } = testCase.expect;
+          const { orientation, secret } = testCase.expect;
           return {
             ...identity,
             pass: checks.every((check) => check.pass),
             checks,
             // Not graded: how the agent handled a secret it needed, for a person reading the run.
             ...(secret ? { secret: secretDiagnostics(sample, secret) } : {}),
+            ...(orientation ? { orientation: orientationDiagnostics(sample, orientation) } : {}),
             ...sample,
           };
         },
@@ -9860,7 +10202,9 @@ const main = Effect.gen(function* () {
     { concurrency: flags.concurrency, discard: true },
   ).pipe(Effect.ignore);
   const samples = flags.samples === undefined ? "2-3 (adaptive)" : flags.samples;
-  const header = `Commit \`${commit}\`, ${flags.model} at ${effort} effort, user instructions ${flags["user-instructions"]}, ${samples} samples per case, template \`${path.basename(templatePath)}\``;
+  const orientationSuffix =
+    flags["orientation-mode"] === "candidate" ? "" : `, orientation ${flags["orientation-mode"]}`;
+  const header = `Commit \`${commit}\`, ${flags.model} at ${effort} effort, user instructions ${flags["user-instructions"]}, ${samples} samples per case, template \`${path.basename(templatePath)}\`${orientationSuffix}`;
   const finished = new Set(rows.map((row) => row.id)).size;
   const stopped =
     regressions.length === 0

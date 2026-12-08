@@ -2029,11 +2029,7 @@ export const reconstructPreinjectedLessonsFromPrompt = Effect.fn(
     readonly deliveredPrompt: string;
     readonly lessonRootBinding: NonNullable<OrchestrationV2Run["lessonRootBinding"]> | undefined;
     readonly role: LessonRole | undefined;
-  }): Effect.fn.Return<
-    PreinjectedLessons | undefined,
-    never,
-    FileSystem.FileSystem | Path.Path
-  > {
+  }): Effect.fn.Return<PreinjectedLessons | undefined, never, FileSystem.FileSystem | Path.Path> {
     if (input.lessonRootBinding === undefined) return undefined;
     const path = yield* Path.Path;
     const binding = input.lessonRootBinding;
@@ -2500,11 +2496,9 @@ interface TeamAdaptiveDecisionReadResult {
 }
 
 const readTeamAdaptiveDecision = Effect.fn("DelegatedRootContext.readTeamAdaptiveDecision")(
-  function* (teamScope: TeamScratchpadScope): Effect.fn.Return<
-    TeamAdaptiveDecisionReadResult,
-    never,
-    FileSystem.FileSystem | Path.Path
-  > {
+  function* (
+    teamScope: TeamScratchpadScope,
+  ): Effect.fn.Return<TeamAdaptiveDecisionReadResult, never, FileSystem.FileSystem | Path.Path> {
     let storeReadFailed = false;
     const configOption = yield* Effect.serviceOption(ServerConfig.ServerConfig);
     const threadsOption = yield* Effect.serviceOption(
@@ -2621,6 +2615,80 @@ function formatChecklistItemLine(
   return line.trimEnd() + marker;
 }
 
+function formatAssignedChecklistSection(
+  item: OrchestrationV2ThreadScratchpadItem,
+  maxBytes: number,
+): string {
+  if (maxBytes <= 0) return "";
+  const marker = "[...more item details via ec_checklist]";
+  const headerLines = [
+    "Assigned checklist item (sole assigned scope):",
+    `- Item: ${item.id} [${item.status}] ${item.text.trim()}`,
+  ];
+  const files = (item.files ?? []).map((file) => file.trim()).filter(Boolean);
+  const acceptance = item.acceptanceCriteria?.trim() ?? "";
+  const verifyCmd = item.verifyCmd?.trim() ?? "";
+  const lines = [...headerLines];
+  let remaining = Math.max(0, maxBytes - utf8ByteLength(lines.join("\n")) - 1);
+
+  const reserveForLater = (hasAcceptance: boolean, hasVerify: boolean): number =>
+    (hasAcceptance ? 160 : 0) + (hasVerify ? 160 : 0);
+
+  if (files.length > 0 && remaining > 40) {
+    const label = "- Owned paths: ";
+    const pathBudget = Math.min(
+      remaining,
+      Math.max(128, remaining - reserveForLater(acceptance.length > 0, verifyCmd.length > 0)),
+    );
+    const fullLine = `${label}${files.join(", ")}`;
+    if (utf8ByteLength(fullLine) <= pathBudget) {
+      lines.push(fullLine);
+    } else {
+      const available = pathBudget - utf8ByteLength(label);
+      const omitted = (count: number) => `... (+${files.length - count} more)`;
+      const kept: Array<string> = [];
+      let used = 0;
+      for (const file of files) {
+        const count = kept.length + 1;
+        const nextUsed = used + utf8ByteLength(file) + (count > 1 ? 2 : 0);
+        const reserve = count < files.length ? 2 + utf8ByteLength(omitted(count)) : 0;
+        if (nextUsed + reserve > available) break;
+        kept.push(file);
+        used = nextUsed;
+      }
+      if (kept.length === 0) {
+        const firstSlice = sliceUtf8Cleanly(
+          files[0]!,
+          Math.max(0, available - 2 - utf8ByteLength(omitted(1))),
+        );
+        if (firstSlice.length > 0) kept.push(firstSlice);
+      }
+      if (kept.length < files.length) kept.push(omitted(kept.length));
+      lines.push(`${label}${kept.join(", ")}`);
+    }
+    remaining = Math.max(0, maxBytes - utf8ByteLength(lines.join("\n")) - 1);
+  }
+
+  const pushBoundedField = (label: string, value: string, reserveBytes: number) => {
+    if (value.length === 0 || remaining <= utf8ByteLength(label) + 8) return;
+    const budget = Math.min(remaining, Math.max(80, remaining - reserveBytes));
+    const full = `${label}${value}`;
+    if (utf8ByteLength(full) <= budget) {
+      lines.push(full);
+    } else {
+      const ellipsis = "...";
+      const contentBudget = Math.max(0, budget - utf8ByteLength(label) - ellipsis.length);
+      lines.push(`${label}${sliceUtf8Cleanly(value, contentBudget).trimEnd()}${ellipsis}`);
+    }
+    remaining = Math.max(0, maxBytes - utf8ByteLength(lines.join("\n")) - 1);
+  };
+
+  pushBoundedField("- Acceptance criteria: ", acceptance, verifyCmd.length > 0 ? 160 : 0);
+  pushBoundedField("- Expected check: ", verifyCmd, 0);
+
+  return truncateUtf8OnLineBoundary(lines.join("\n"), maxBytes, marker).text;
+}
+
 function formatVerificationReceiptsSection(
   receipts: ReadonlyArray<CompletionReceiptSummary>,
   maxBytes: number,
@@ -2668,24 +2736,24 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
   if (input.teamScope === undefined) return selection;
 
   const teamScope = input.teamScope;
-  const finalizeResult = Effect.fn("DelegatedRootContext.finalizePreinjectedSelection")(
-    function* (result: PreinjectedRootContextSelection) {
-      if (input.skipTelemetry !== true && result.text !== undefined && result.text.length > 0) {
-        const monitorOption = yield* Effect.serviceOption(
-          ExecutionTelemetryMonitor.ExecutionTelemetryMonitor,
-        );
-        if (Option.isSome(monitorOption)) {
-          yield* monitorOption.value
-            .recordContextInjection({
-              scopeKey: teamScope.teamThreadId,
-              bytes: utf8ByteLength(result.text),
-            })
-            .pipe(Effect.ignoreCause);
-        }
+  const finalizeResult = Effect.fn("DelegatedRootContext.finalizePreinjectedSelection")(function* (
+    result: PreinjectedRootContextSelection,
+  ) {
+    if (input.skipTelemetry !== true && result.text !== undefined && result.text.length > 0) {
+      const monitorOption = yield* Effect.serviceOption(
+        ExecutionTelemetryMonitor.ExecutionTelemetryMonitor,
+      );
+      if (Option.isSome(monitorOption)) {
+        yield* monitorOption.value
+          .recordContextInjection({
+            scopeKey: teamScope.teamThreadId,
+            bytes: utf8ByteLength(result.text),
+          })
+          .pipe(Effect.ignoreCause);
       }
-      return result;
-    },
-  );
+    }
+    return result;
+  });
 
   let teamStateReadFailed = false;
   let adaptiveDecision = input.adaptiveDecision;
@@ -2783,9 +2851,45 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
       : `<preinjected_workspace_context root="${escapeXmlAttribute(input.root)}" />`);
 
   const sectionBudget = Math.max(1_024, adaptiveBudgetBytes);
-  const activeId = input.activeChecklistItemId?.trim();
+  const rawActiveId = input.activeChecklistItemId?.trim();
+  const activeId = rawActiveId !== undefined && rawActiveId.length > 0 ? rawActiveId : undefined;
+  const explicitRole = (input.delegatedRole?.trim() || input.role?.trim() || "").toLowerCase();
+  const isExplicitCoderRole =
+    !omitPeerNotes &&
+    (explicitRole === "coder" ||
+      explicitRole === "implementer" ||
+      explicitRole === "implementation");
+  const trustedItemRoots = new Set<string>();
+  if (canonicalRoot !== undefined && canonicalRoot.length > 0) {
+    trustedItemRoots.add(normalizeProjectPathForComparison(canonicalRoot));
+  }
+  const trimmedFallbackRoot = input.fallbackRoot?.trim();
+  if (trimmedFallbackRoot !== undefined && trimmedFallbackRoot.length > 0) {
+    trustedItemRoots.add(normalizeProjectPathForComparison(trimmedFallbackRoot));
+  }
+  const isItemInTrustedRoot = (item: OrchestrationV2ThreadScratchpadItem): boolean => {
+    if (item.root === undefined) return true;
+    const trimmed = item.root.trim();
+    if (trimmed.length === 0) return false;
+    return trustedItemRoots.has(normalizeProjectPathForComparison(trimmed));
+  };
   const isActive = (item: OrchestrationV2ThreadScratchpadItem) =>
-    activeId === undefined ? item.status === "in_progress" : item.id === activeId;
+    independentReviewer
+      ? activeId !== undefined
+        ? item.id === activeId
+        : item.status === "in_progress"
+      : isExplicitCoderRole &&
+        activeId !== undefined &&
+        item.id === activeId &&
+        isItemInTrustedRoot(item);
+  const assignedItem =
+    isExplicitCoderRole && activeId !== undefined
+      ? checklist.items.find((item) => item.id === activeId && isItemInTrustedRoot(item))
+      : undefined;
+  const assignedSection =
+    assignedItem === undefined
+      ? ""
+      : formatAssignedChecklistSection(assignedItem, Math.min(2_048, sectionBudget));
   const ordered = checklist.items.toSorted((a, b) => Number(isActive(b)) - Number(isActive(a)));
   const checklistMarker = "[...more checklist items via ec_checklist]";
   const fullItems = ordered.map((item) =>
@@ -2824,6 +2928,7 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
     : "";
 
   const sections = [
+    assignedSection,
     checklistText.length === 0 ? "" : `Checklist:\n${checklistText}`,
     scratchpadNotes.trim().length === 0 ? "" : `Scratchpad:\n${scratchpadNotes}`,
     receiptsSection,

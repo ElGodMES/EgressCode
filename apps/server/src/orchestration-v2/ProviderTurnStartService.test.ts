@@ -7225,6 +7225,13 @@ effectIt.effect(
         ownerRole: "coder",
         baseSha: null,
       });
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId: remoteTaskId,
+        childThreadId: null,
+        checklistItemId: "item-receipt-fallback",
+        ownerRole: "inspector",
+        baseSha: null,
+      });
       yield* recordTeamCompletionReceipt(scope, {
         id: TrimmedNonEmptyString.make(`rcpt_${localTaskId}`),
         taskId: localTaskId,
@@ -7244,7 +7251,7 @@ effectIt.effect(
       yield* recordTeamCompletionReceipt(scope, {
         id: TrimmedNonEmptyString.make(`rcpt_${remoteTaskId}`),
         taskId: remoteTaskId,
-        childThreadId: null,
+        childThreadId: remoteChildThreadId,
         checklistItemId: "item-receipt-fallback",
         ownerRole: "inspector",
         baseSha: null,
@@ -7657,5 +7664,666 @@ effectIt.effect(
       expect(hostEnvHarness.projection().messages[0]?.text).toBe(
         "Stored wake text for host env check.",
       );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "delivers receipt-backed verification and next actions for mixed child wakes while keeping stored messages intact",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-lead-evidence-" });
+      const parentThreadId = ThreadId.make("thread-native-account-command");
+      const passTaskId = NodeId.make("task-ev-pass");
+      const failTaskId = NodeId.make("task-ev-fail");
+      const absentTaskId = NodeId.make("task-ev-absent");
+      const mismatchTaskId = NodeId.make("task-ev-mismatch");
+      const passChildId = ThreadId.make("thread-ev-pass");
+      const failChildId = ThreadId.make("thread-ev-fail");
+      const absentChildId = ThreadId.make("thread-ev-absent");
+      const mismatchChildId = ThreadId.make("thread-ev-mismatch");
+      const wrongChildId = ThreadId.make("thread-ev-other-child");
+      const envId = EnvironmentId.make("env-ev-1");
+
+      const scope = yield* teamScratchpadScope(parentThreadId).pipe(
+        Effect.provideService(ServerConfig.ServerConfig, {
+          stateDir: root,
+        } as ServerConfig.ServerConfig["Service"]),
+      );
+      const checklist = yield* mutateTeamChecklist(scope, {
+        action: "set",
+        items: [
+          { id: "item-ev-pass", text: "Implement pass slice", status: "in_progress" },
+          { id: "item-ev-fail", text: "Implement fail slice", status: "in_progress" },
+          { id: "item-ev-absent", text: "Implement absent slice", status: "in_progress" },
+          { id: "item-ev-mismatch", text: "Implement mismatch slice", status: "in_progress" },
+          {
+            id: "item-ev-dependent",
+            text: "SHOULD_NOT_INVENT_READY_NEXT_ITEM",
+            status: "pending",
+            dependsOn: ["item-ev-pass"],
+          },
+        ],
+      });
+      expect(checklist.items).toHaveLength(5);
+
+      for (const [taskId, childThreadId, checklistItemId] of [
+        [passTaskId, passChildId, "item-ev-pass"],
+        [failTaskId, failChildId, "item-ev-fail"],
+        [absentTaskId, absentChildId, "item-ev-absent"],
+        [mismatchTaskId, mismatchChildId, "item-ev-mismatch"],
+      ] as const) {
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId,
+          childThreadId,
+          checklistItemId,
+          ownerRole: "coder",
+          baseSha: null,
+        });
+      }
+
+      yield* recordTeamCompletionReceipt(scope, {
+        id: TrimmedNonEmptyString.make("rcpt_ev_pass"),
+        taskId: passTaskId,
+        childThreadId: passChildId,
+        checklistItemId: "item-ev-pass",
+        ownerRole: "coder",
+        baseSha: null,
+        headSha: null,
+        root: TrimmedNonEmptyString.make(root),
+        files: [TrimmedNonEmptyString.make("src/pass.ts")],
+        additions: 8,
+        deletions: 1,
+        status: "passed",
+        checks: [
+          {
+            source: "typecheck",
+            exitCode: 0,
+            errorCount: 0,
+            warningCount: 0,
+          },
+          {
+            source: "test",
+            exitCode: 0,
+            errorCount: 0,
+            warningCount: 0,
+            summary: "6/6 passed",
+          },
+        ],
+        completedAt: "2026-12-08T00:00:00.000Z",
+      });
+      yield* recordTeamCompletionReceipt(scope, {
+        id: TrimmedNonEmptyString.make("rcpt_ev_fail"),
+        taskId: failTaskId,
+        childThreadId: failChildId,
+        checklistItemId: "item-ev-fail",
+        ownerRole: "coder",
+        baseSha: null,
+        headSha: null,
+        root: TrimmedNonEmptyString.make(root),
+        files: [TrimmedNonEmptyString.make("src/fail.ts")],
+        additions: 4,
+        deletions: 2,
+        status: "failed",
+        checks: [
+          {
+            source: "test",
+            exitCode: 1,
+            errorCount: 3,
+            warningCount: 0,
+            summary: "3 failed",
+          },
+        ],
+        completedAt: "2026-12-08T00:01:00.000Z",
+      });
+      yield* recordTeamCompletionReceipt(scope, {
+        id: TrimmedNonEmptyString.make("rcpt_ev_mismatch"),
+        taskId: mismatchTaskId,
+        childThreadId: wrongChildId,
+        checklistItemId: "item-ev-mismatch",
+        ownerRole: "coder",
+        baseSha: null,
+        headSha: null,
+        root: TrimmedNonEmptyString.make(root),
+        files: [TrimmedNonEmptyString.make("src/mismatch.ts")],
+        additions: 1,
+        deletions: 0,
+        status: "passed",
+        checks: [
+          {
+            source: "test",
+            exitCode: 0,
+            errorCount: 0,
+            warningCount: 0,
+            summary: "SPOOFED_CHECK_MUST_NOT_TRUST",
+          },
+        ],
+        completedAt: "2026-12-08T00:02:00.000Z",
+      });
+
+      const storedWakeText = "Stored wake text stays unchanged.";
+      const harness = makeLocalCommandHarness({
+        text: storedWakeText,
+        createdBy: "agent",
+        fileSystem,
+        workspaceRoot: root,
+        stateDir: root,
+        environmentId: envId,
+        teamTasks: [
+          {
+            id: passTaskId,
+            threadId: parentThreadId,
+            childThreadId: passChildId,
+            origin: "app_owned",
+            title: "Pass task",
+            status: "completed",
+            result: "Pass summary.",
+          },
+          {
+            id: failTaskId,
+            threadId: parentThreadId,
+            childThreadId: failChildId,
+            origin: "app_owned",
+            title: "Fail task",
+            status: "completed",
+            result: "Fail summary.",
+          },
+          {
+            id: absentTaskId,
+            threadId: parentThreadId,
+            childThreadId: absentChildId,
+            origin: "app_owned",
+            title: "Absent task",
+            status: "completed",
+            result: "Claimed complete without receipt.",
+          },
+          {
+            id: mismatchTaskId,
+            threadId: parentThreadId,
+            childThreadId: mismatchChildId,
+            origin: "app_owned",
+            title: "Mismatch task",
+            status: "completed",
+            result: "Claimed complete with wrong receipt.",
+          },
+        ] as unknown as ReadonlyArray<OrchestrationV2ThreadProjection["subagents"][number]>,
+      });
+      const initial = harness.projection();
+      harness.setProjection({
+        ...initial,
+        messages: initial.messages.map((message) => ({
+          ...message,
+          creationSource: "server",
+          delegatedCompletion: {
+            generation: 1,
+            parentRunId: RunId.make("original-run"),
+            taskIds: [passTaskId, failTaskId, absentTaskId, mismatchTaskId],
+          },
+        })),
+      });
+
+      yield* harness.start;
+
+      expect(harness.startTurn).toHaveBeenCalledOnce();
+      const sentText = harness.startTurn.mock.calls[0]![0].message.text;
+      expect(sentText).toContain("Verification: passed: typecheck, test.");
+      expect(sentText).toContain("Next action: Review passed candidate.");
+      expect(sentText).toContain("Verification: failed: test (exit=1, err=3).");
+      expect(sentText).toContain("Next action: Fix failed check (test) and re-verify.");
+      expect(sentText).toContain("Verification: unknown (no completion receipt recorded).");
+      expect(sentText).toContain("Verification: unknown (receipt invalid or mismatched).");
+      expect(sentText).toContain(
+        "Next action: Verify missing evidence before accepting or continuing.",
+      );
+      expect(sentText).not.toContain("6/6 passed");
+      expect(sentText).not.toContain("3 failed");
+      expect(sentText).not.toContain("SPOOFED_CHECK_MUST_NOT_TRUST");
+      expect(sentText).not.toContain("SHOULD_NOT_INVENT_READY_NEXT_ITEM");
+      expect(harness.projection().messages[0]?.text).toBe(storedWakeText);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "enforces strict child thread, checklist binding, and context-read validation on lead completion wakes",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "ec-lead-receipt-strict-" });
+      const parentThreadId = ThreadId.make("thread-native-account-command");
+      const envId = EnvironmentId.make("env-strict-1");
+      const remoteEnvId = EnvironmentId.make("env-strict-remote");
+      const scope = yield* teamScratchpadScope(parentThreadId).pipe(
+        Effect.provideService(ServerConfig.ServerConfig, {
+          stateDir: root,
+        } as ServerConfig.ServerConfig["Service"]),
+      );
+
+      const localNullReceiptTask = NodeId.make("task-strict-local-null");
+      const remoteValidTask = NodeId.make("task-strict-remote-valid");
+      const remoteNullTask = NodeId.make("task-strict-remote-null");
+      const nullChildLegacyTask = NodeId.make("task-strict-null-legacy");
+      const nullChildWrongTask = NodeId.make("task-strict-null-wrong");
+      const boundMissingChecklistTask = NodeId.make("task-strict-bound-missing");
+      const boundNormalizedTask = NodeId.make("task-strict-bound-norm");
+      const unassignedCleanTask = NodeId.make("task-strict-unassigned-clean");
+      const unassignedStampedTask = NodeId.make("task-strict-unassigned-stamped");
+      const unregisteredClaimedTask = NodeId.make("task-strict-unregistered-claimed");
+      const reviewerPassedChecksTask = NodeId.make("task-strict-reviewer-fail-prose");
+
+      const localNullChildId = ThreadId.make("thread-strict-local-null");
+      const remoteValidChildId = ThreadId.make("thread-strict-remote-valid");
+      const remoteNullChildId = ThreadId.make("thread-strict-remote-null");
+      const wrongThreadId = ThreadId.make("thread-strict-wrong");
+      const boundMissingChildId = ThreadId.make("thread-strict-bound-missing");
+      const boundNormChildId = ThreadId.make("thread-strict-bound-norm");
+      const unassignedCleanChildId = ThreadId.make("thread-strict-unassigned-clean");
+      const unassignedStampedChildId = ThreadId.make("thread-strict-unassigned-stamped");
+      const unregisteredClaimedChildId = ThreadId.make("thread-strict-unregistered-claimed");
+      const reviewerChildId = ThreadId.make("thread-strict-reviewer");
+
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId: localNullReceiptTask,
+        childThreadId: localNullChildId,
+        checklistItemId: "item-local-null",
+        ownerRole: "coder",
+        baseSha: null,
+      });
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId: remoteValidTask,
+        childThreadId: null,
+        checklistItemId: "item-remote-valid",
+        ownerRole: "coder",
+        baseSha: null,
+      });
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId: remoteNullTask,
+        childThreadId: null,
+        checklistItemId: "item-remote-null",
+        ownerRole: "coder",
+        baseSha: null,
+      });
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId: boundMissingChecklistTask,
+        childThreadId: boundMissingChildId,
+        checklistItemId: "item-bound-expected",
+        ownerRole: "coder",
+        baseSha: null,
+      });
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId: boundNormalizedTask,
+        childThreadId: boundNormChildId,
+        checklistItemId: " item-bound-norm ",
+        ownerRole: "coder",
+        baseSha: null,
+      });
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId: unassignedCleanTask,
+        childThreadId: unassignedCleanChildId,
+        ownerRole: "coder",
+        baseSha: null,
+      });
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId: unassignedStampedTask,
+        childThreadId: unassignedStampedChildId,
+        ownerRole: "coder",
+        baseSha: null,
+      });
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId: reviewerPassedChecksTask,
+        childThreadId: reviewerChildId,
+        checklistItemId: "item-review-target",
+        ownerRole: "reviewer",
+        baseSha: null,
+      });
+
+      const mkReceipt = (
+        id: string,
+        taskId: NodeId,
+        childThreadId: ThreadId | null,
+        extra: {
+          checklistItemId?: string;
+          ownerRole?: string;
+          source?: "test" | "typecheck" | "lint";
+        } = {},
+      ) => ({
+        id: TrimmedNonEmptyString.make(id),
+        taskId,
+        childThreadId,
+        ...(extra.checklistItemId === undefined ? {} : { checklistItemId: extra.checklistItemId }),
+        ...(extra.ownerRole === undefined ? {} : { ownerRole: extra.ownerRole }),
+        baseSha: null,
+        headSha: null,
+        root: TrimmedNonEmptyString.make(root),
+        files: [],
+        additions: 0,
+        deletions: 0,
+        status: "passed" as const,
+        checks: [
+          {
+            source: extra.source ?? ("test" as const),
+            exitCode: 0,
+            errorCount: 0,
+            warningCount: 0,
+          },
+        ],
+        completedAt: "2026-12-08T01:00:00.000Z",
+      });
+
+      yield* recordTeamCompletionReceipt(
+        scope,
+        mkReceipt("rcpt_s1", localNullReceiptTask, null, { checklistItemId: "item-local-null" }),
+      );
+      yield* recordTeamCompletionReceipt(
+        scope,
+        mkReceipt("rcpt_s2", remoteValidTask, remoteValidChildId, {
+          checklistItemId: "item-remote-valid",
+          source: "typecheck",
+        }),
+      );
+      yield* recordTeamCompletionReceipt(
+        scope,
+        mkReceipt("rcpt_s3", remoteNullTask, null, { checklistItemId: "item-remote-null" }),
+      );
+      yield* recordTeamCompletionReceipt(
+        scope,
+        mkReceipt("rcpt_s4", nullChildLegacyTask, null, {
+          ownerRole: "reviewer",
+          source: "lint",
+        }),
+      );
+      yield* recordTeamCompletionReceipt(
+        scope,
+        mkReceipt("rcpt_s5", nullChildWrongTask, wrongThreadId),
+      );
+      yield* recordTeamCompletionReceipt(
+        scope,
+        mkReceipt("rcpt_s6", boundMissingChecklistTask, boundMissingChildId, {
+          checklistItemId: "   ",
+        }),
+      );
+      yield* recordTeamCompletionReceipt(
+        scope,
+        mkReceipt("rcpt_s7", boundNormalizedTask, boundNormChildId, {
+          checklistItemId: "item-bound-norm",
+          source: "typecheck",
+        }),
+      );
+      yield* recordTeamCompletionReceipt(
+        scope,
+        mkReceipt("rcpt_s8", unassignedCleanTask, unassignedCleanChildId, {
+          source: "typecheck",
+        }),
+      );
+      yield* recordTeamCompletionReceipt(
+        scope,
+        mkReceipt("rcpt_s9", unassignedStampedTask, unassignedStampedChildId, {
+          checklistItemId: "item-unexpected",
+        }),
+      );
+      yield* recordTeamCompletionReceipt(
+        scope,
+        mkReceipt("rcpt_s10", unregisteredClaimedTask, unregisteredClaimedChildId, {
+          checklistItemId: "item-unverified-claim",
+        }),
+      );
+      yield* recordTeamCompletionReceipt(
+        scope,
+        mkReceipt("rcpt_s11", reviewerPassedChecksTask, reviewerChildId, {
+          checklistItemId: "item-review-target",
+          ownerRole: "reviewer",
+        }),
+      );
+
+      const storedWakeText = "Stored wake text must stay untouched.";
+      const allTaskIds = [
+        localNullReceiptTask,
+        remoteValidTask,
+        remoteNullTask,
+        nullChildLegacyTask,
+        nullChildWrongTask,
+        boundMissingChecklistTask,
+        boundNormalizedTask,
+        unassignedCleanTask,
+        unassignedStampedTask,
+        unregisteredClaimedTask,
+        reviewerPassedChecksTask,
+      ];
+      const harness = makeLocalCommandHarness({
+        text: storedWakeText,
+        createdBy: "agent",
+        fileSystem,
+        workspaceRoot: root,
+        stateDir: root,
+        environmentId: envId,
+        teamTasks: [
+          {
+            id: localNullReceiptTask,
+            threadId: parentThreadId,
+            childThreadId: localNullChildId,
+            origin: "app_owned",
+            title: "Local null receipt",
+            status: "completed",
+            result: "Done.",
+          },
+          {
+            id: remoteValidTask,
+            threadId: parentThreadId,
+            childThreadId: null,
+            remoteChild: {
+              environmentId: remoteEnvId,
+              threadId: remoteValidChildId,
+              label: "Remote",
+              title: "Remote valid",
+            },
+            origin: "app_owned",
+            title: "Remote valid",
+            status: "completed",
+            result: "Done.",
+          },
+          {
+            id: remoteNullTask,
+            threadId: parentThreadId,
+            childThreadId: null,
+            remoteChild: {
+              environmentId: remoteEnvId,
+              threadId: remoteNullChildId,
+              label: "Remote",
+              title: "Remote null receipt",
+            },
+            origin: "app_owned",
+            title: "Remote null receipt",
+            status: "completed",
+            result: "Done.",
+          },
+          {
+            id: nullChildLegacyTask,
+            threadId: parentThreadId,
+            childThreadId: null,
+            origin: "app_owned",
+            title: "Null child legacy",
+            status: "completed",
+            result: "Legacy done.",
+          },
+          {
+            id: nullChildWrongTask,
+            threadId: parentThreadId,
+            childThreadId: null,
+            origin: "app_owned",
+            title: "Null child wrong thread",
+            status: "completed",
+            result: "Wrong done.",
+          },
+          {
+            id: boundMissingChecklistTask,
+            threadId: parentThreadId,
+            childThreadId: boundMissingChildId,
+            origin: "app_owned",
+            title: "Bound missing checklist",
+            status: "completed",
+            result: "Done.",
+          },
+          {
+            id: boundNormalizedTask,
+            threadId: parentThreadId,
+            childThreadId: boundNormChildId,
+            origin: "app_owned",
+            title: "Bound normalized",
+            status: "completed",
+            result: "Done.",
+          },
+          {
+            id: unassignedCleanTask,
+            threadId: parentThreadId,
+            childThreadId: unassignedCleanChildId,
+            origin: "app_owned",
+            title: "Unassigned clean",
+            status: "completed",
+            result: "Done.",
+          },
+          {
+            id: unassignedStampedTask,
+            threadId: parentThreadId,
+            childThreadId: unassignedStampedChildId,
+            origin: "app_owned",
+            title: "Unassigned stamped",
+            status: "completed",
+            result: "Done.",
+          },
+          {
+            id: unregisteredClaimedTask,
+            threadId: parentThreadId,
+            childThreadId: unregisteredClaimedChildId,
+            origin: "app_owned",
+            title: "Unregistered claimed",
+            status: "completed",
+            result: "Done.",
+          },
+          {
+            id: reviewerPassedChecksTask,
+            threadId: parentThreadId,
+            childThreadId: reviewerChildId,
+            origin: "app_owned",
+            title: "Reviewer with passing check",
+            status: "completed",
+            result: "FAIL\nBlocker: broken auth.",
+          },
+        ] as unknown as ReadonlyArray<OrchestrationV2ThreadProjection["subagents"][number]>,
+      });
+      const initial = harness.projection();
+      harness.setProjection({
+        ...initial,
+        messages: initial.messages.map((message) => ({
+          ...message,
+          creationSource: "server",
+          delegatedCompletion: {
+            generation: 1,
+            parentRunId: RunId.make("original-run"),
+            taskIds: allTaskIds,
+          },
+        })),
+      });
+
+      yield* harness.start;
+      expect(harness.startTurn).toHaveBeenCalledOnce();
+      const sentText = harness.startTurn.mock.calls[0]![0].message.text;
+      const blockFor = (taskId: NodeId): string => {
+        const marker = `taskId: ${taskId};`;
+        const start = sentText.indexOf(marker);
+        expect(start).toBeGreaterThan(-1);
+        const nextTask = sentText.indexOf('\n\nDelegated task "', start);
+        return nextTask === -1 ? sentText.slice(start) : sentText.slice(start, nextTask);
+      };
+
+      expect(blockFor(localNullReceiptTask)).toContain(
+        "Verification: unknown (receipt invalid or mismatched).",
+      );
+      expect(blockFor(remoteValidTask)).toContain("receipt: passed.");
+      expect(blockFor(remoteValidTask)).toContain("Verification: passed: typecheck.");
+      expect(blockFor(remoteNullTask)).toContain(
+        "Verification: unknown (receipt invalid or mismatched).",
+      );
+      expect(blockFor(nullChildLegacyTask)).toContain("role: unknown;");
+      expect(blockFor(nullChildLegacyTask)).toContain("receipt: passed.");
+      expect(blockFor(nullChildLegacyTask)).toContain("Next action: Review passed candidate.");
+      expect(blockFor(nullChildWrongTask)).toContain(
+        "Verification: unknown (receipt invalid or mismatched).",
+      );
+      expect(blockFor(boundMissingChecklistTask)).toContain(
+        "Verification: unknown (receipt invalid or mismatched).",
+      );
+      expect(blockFor(boundNormalizedTask)).toContain("receipt: passed.");
+      expect(blockFor(boundNormalizedTask)).toContain("Verification: passed: typecheck.");
+      expect(blockFor(unassignedCleanTask)).toContain("receipt: passed.");
+      expect(blockFor(unassignedCleanTask)).toContain("Verification: passed: typecheck.");
+      expect(blockFor(unassignedStampedTask)).toContain(
+        "Verification: unknown (receipt invalid or mismatched).",
+      );
+      expect(blockFor(unregisteredClaimedTask)).toContain(
+        "Verification: unknown (receipt invalid or mismatched).",
+      );
+      expect(blockFor(reviewerPassedChecksTask)).toContain(
+        "Verification: checks passed: test (verdict separate from checks).",
+      );
+      expect(blockFor(reviewerPassedChecksTask)).toContain(
+        "Next action: Read the reviewer verdict.",
+      );
+      expect(blockFor(reviewerPassedChecksTask)).not.toContain("Review passed candidate.");
+      expect(harness.projection().messages[0]?.text).toBe(storedWakeText);
+
+      // Context read failure (delegated-tasks.json unreadable while receipts.json succeeds) must mark receipt invalid.
+      const failingContextFs: FileSystem.FileSystem = {
+        ...fileSystem,
+        readFileString: (filePath, encoding) =>
+          filePath.includes("delegated-tasks.json")
+            ? Effect.fail(
+                PlatformError.systemError({
+                  _tag: "PermissionDenied",
+                  module: "FileSystem",
+                  method: "readFileString",
+                  pathOrDescriptor: filePath,
+                  description: "Simulated delegated-tasks read failure",
+                }),
+              )
+            : fileSystem.readFileString(filePath, encoding),
+      };
+      const ctxErrHarness = makeLocalCommandHarness({
+        text: storedWakeText,
+        createdBy: "agent",
+        fileSystem: failingContextFs,
+        workspaceRoot: root,
+        stateDir: root,
+        environmentId: envId,
+        teamTasks: [
+          {
+            id: boundNormalizedTask,
+            threadId: parentThreadId,
+            childThreadId: boundNormChildId,
+            origin: "app_owned",
+            title: "Bound normalized",
+            status: "completed",
+            result: "Done.",
+          },
+        ] as unknown as ReadonlyArray<OrchestrationV2ThreadProjection["subagents"][number]>,
+      });
+      const ctxErrInitial = ctxErrHarness.projection();
+      ctxErrHarness.setProjection({
+        ...ctxErrInitial,
+        messages: ctxErrInitial.messages.map((message) => ({
+          ...message,
+          creationSource: "server",
+          delegatedCompletion: {
+            generation: 1,
+            parentRunId: RunId.make("original-run"),
+            taskIds: [boundNormalizedTask],
+          },
+        })),
+      });
+      yield* ctxErrHarness.start;
+      const ctxErrSent = ctxErrHarness.startTurn.mock.calls[0]![0].message.text;
+      expect(ctxErrSent).toContain("role: unknown;");
+      expect(ctxErrSent).toContain("receipt: none.");
+      expect(ctxErrSent).toContain("Verification: unknown (receipt invalid or mismatched).");
+      expect(ctxErrSent).not.toContain("Verification: passed:");
+      expect(ctxErrHarness.projection().messages[0]?.text).toBe(storedWakeText);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
