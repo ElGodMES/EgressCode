@@ -888,6 +888,84 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
   }
 });
 
+it("adds concise checkpoint handoff guidance only to Planner and Coder/implementation prompts", () => {
+  const sampleContext =
+    '<preinjected_workspace_context root="/repo">\n### AGENTS.md\n# Rules\n</preinjected_workspace_context>';
+  const expectedSnippets = [
+    'ec_scratchpad(action: "append", kind: "checkpoint"',
+    "root: <primary root>",
+    "files: [<one canonical relative file>]",
+    "verified: false",
+    "Finding:",
+    "Evidence:",
+    "Next:",
+    "Checkpoint: <entryId>",
+    "Do not checkpoint routine reads, guesses, or repeated observations",
+  ];
+
+  const checkpointInputs: ReadonlyArray<Parameters<typeof taskPrompt>[0]> = [
+    { role: "planner", task: "Plan the auth fix." },
+    { role: "implementation", task: "Implement the auth fix." },
+    { role: "coder" as Parameters<typeof taskPrompt>[0]["role"], task: "Implement the auth fix." },
+    {
+      role: "implementer" as Parameters<typeof taskPrompt>[0]["role"],
+      task: "Implement the auth fix.",
+    },
+    { role: "implementation", teammateId: "coder", task: "Implement the auth fix." },
+  ];
+
+  for (const input of checkpointInputs) {
+    for (const preinjectedRootContext of [undefined, sampleContext]) {
+      const prompt = taskPrompt(input, { preinjectedRootContext });
+      for (const snippet of expectedSnippets) {
+        expect(
+          prompt,
+          `${JSON.stringify(input)} (${preinjectedRootContext ? "preinjected" : "plain"})`,
+        ).toContain(snippet);
+      }
+    }
+  }
+
+  const excludedInputs: ReadonlyArray<Parameters<typeof taskPrompt>[0]> = [
+    { role: "review", task: "Audit the change." },
+    { role: "reviewer" as Parameters<typeof taskPrompt>[0]["role"], task: "Audit the change." },
+    {
+      role: "security-reviewer" as Parameters<typeof taskPrompt>[0]["role"],
+      task: "Audit security.",
+    },
+    { role: "debugger" as Parameters<typeof taskPrompt>[0]["role"], task: "Debug the crash." },
+    { role: "implementation", teammateId: "debugger", task: "Debug the crash." },
+    { role: "implementation", task: "Debugger: debug the crash." },
+    { role: "test", task: "Run behavior tests." },
+    {
+      role: "test-engineer" as Parameters<typeof taskPrompt>[0]["role"],
+      task: "Run behavior tests.",
+    },
+    {
+      role: "integration-specialist" as Parameters<typeof taskPrompt>[0]["role"],
+      task: "Wire across surfaces.",
+    },
+    { role: "architect" as Parameters<typeof taskPrompt>[0]["role"], task: "Audit boundaries." },
+    { role: "research", task: "Research options." },
+    { role: "researcher" as Parameters<typeof taskPrompt>[0]["role"], task: "Research options." },
+    { role: "design", task: "Review UI specs." },
+    { role: "inspector", task: "Locate callers." },
+    {
+      role: "performance-specialist" as Parameters<typeof taskPrompt>[0]["role"],
+      task: "Measure bottleneck.",
+    },
+    { role: "general", task: "Handle misc work." },
+  ];
+
+  for (const input of excludedInputs) {
+    for (const preinjectedRootContext of [undefined, sampleContext]) {
+      const prompt = taskPrompt(input, { preinjectedRootContext });
+      expect(prompt, `${JSON.stringify(input)}`).not.toContain("Checkpoint: <entryId>");
+      expect(prompt, `${JSON.stringify(input)}`).not.toContain('kind: "checkpoint"');
+    }
+  }
+});
+
 it("aligns built-in workspace read limits across all roles and preserves custom briefs verbatim", () => {
   const sampleContext =
     '<preinjected_workspace_context root="/repo">\n### AGENTS.md\n# Rules\n</preinjected_workspace_context>';

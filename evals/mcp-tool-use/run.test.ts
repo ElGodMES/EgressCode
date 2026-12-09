@@ -41,6 +41,7 @@ import {
   shellRequest,
   shellResponsesRequest,
   summarize,
+  validateAdvertisedCallExpectations,
   ecDefault,
   ecSystemAppend,
   ecSubagentContext,
@@ -771,6 +772,242 @@ it.each(childSetupsWithoutTeamLead)(
     expect(() => buildMessages({ ...sample, testCase })).toThrow(/teamLead requires role "top"/);
   },
 );
+
+const disallowedChildScratchpadSetups = [
+  { role: "top" },
+  { role: "native-subagent" },
+  { role: "delegated-child", delegateRole: "review" },
+] as const;
+
+it.each(disallowedChildScratchpadSetups)(
+  "rejects scratchpadTools for $role ($delegateRole)",
+  (setup) => {
+    const input = JSON.stringify({
+      ...childCase,
+      setup: { ...setup, scratchpadTools: true },
+    });
+    expect(() => decodeDeviceCase(input)).toThrow(
+      /scratchpadTools requires role "delegated-child"/,
+    );
+  },
+);
+
+const codexMilestoneTemplate = {
+  input: [
+    {
+      role: "developer",
+      tools: [{ name: "functions", tools: [{ name: "exec", description: "e" }] }],
+      type: "additional_tools",
+    },
+    {
+      type: "message",
+      role: "user",
+      content: [
+        {
+          type: "input_text",
+          text: "<environment_context><cwd>/home/user/app</cwd><filesystem><workspace_roots><root>/home/user/app</root></workspace_roots></filesystem></environment_context>",
+        },
+      ],
+    },
+    {
+      type: "message",
+      role: "developer",
+      content: [{ type: "input_text", text: "<ec_code_runtime></ec_code_runtime>" }],
+    },
+  ],
+  reasoning: { effort: "high" },
+};
+
+it("exposes only ec_scratchpad (not ec_checklist) for opted-in allowed child bases", () => {
+  const defaultChild = buildBase(template, {
+    model: "claude-sonnet-5-5",
+    keepUserInstructions: false,
+    subagent: true,
+  });
+  expect(defaultChild.ec.some((tool) => tool.name === "mcp__eccode__ec_scratchpad")).toBe(false);
+  expect(defaultChild.ec.some((tool) => tool.name === "mcp__eccode__ec_checklist")).toBe(false);
+
+  const optedInChild = buildBase(template, {
+    model: "claude-sonnet-5-5",
+    keepUserInstructions: false,
+    subagent: true,
+    scratchpad: true,
+  });
+  expect(optedInChild.ec.some((tool) => tool.name === "mcp__eccode__ec_scratchpad")).toBe(true);
+  expect(optedInChild.ec.some((tool) => tool.name === "mcp__eccode__ec_checklist")).toBe(false);
+
+  const codexOptedInChild = buildCodexBase(codexMilestoneTemplate, {
+    model: "gpt-6.1-sol",
+    keepUserInstructions: false,
+    subagent: true,
+    scratchpad: true,
+  });
+  expect(codexOptedInChild.ec.some((tool) => tool.name === "mcp__eccode__ec_scratchpad")).toBe(
+    true,
+  );
+  expect(codexOptedInChild.ec.some((tool) => tool.name === "mcp__eccode__ec_checklist")).toBe(
+    false,
+  );
+
+  expect(() =>
+    buildBase(template, {
+      model: "claude-sonnet-5-5",
+      keepUserInstructions: false,
+      subagent: false,
+      scratchpad: true,
+    }),
+  ).toThrow(/scratchpadTools requires role "delegated-child"/);
+});
+
+it("grades milestone-planner, milestone-coder, and milestone-control fixtures", () => {
+  const cases = orchestrationCases();
+  const planner = cases.find((c) => c.id === "milestone-planner")!;
+  const coder = cases.find((c) => c.id === "milestone-coder")!;
+  const control = cases.find((c) => c.id === "milestone-control")!;
+  expect(planner).toBeDefined();
+  expect(coder).toBeDefined();
+  expect(control).toBeDefined();
+
+  const childBase = buildBase(template, {
+    model: "claude-sonnet-5-5",
+    keepUserInstructions: false,
+    subagent: true,
+    workspace: true,
+    scratchpad: true,
+  });
+  const codexChildBase = buildCodexBase(codexMilestoneTemplate, {
+    model: "gpt-6.1-sol",
+    keepUserInstructions: false,
+    subagent: true,
+    workspace: true,
+    scratchpad: true,
+  });
+
+  for (const testCase of [planner, coder, control]) {
+    expect(validateAdvertisedCallExpectations(testCase, childBase)).toEqual([]);
+    expect(validateAdvertisedCallExpectations(testCase, codexChildBase)).toEqual([]);
+  }
+
+  const plannerMsgs = buildMessages(makeSample(planner, childBase));
+  const plannerPrompt = String(plannerMsgs.at(-1)?.content.at(-1)?.text ?? "");
+  expect(plannerPrompt).toContain("Checkpoint: <entryId>");
+
+  const coderMsgs = buildMessages(makeSample(coder, childBase));
+  const coderPrompt = String(coderMsgs.at(-1)?.content.at(-1)?.text ?? "");
+  expect(coderPrompt).toContain("Checkpoint: <entryId>");
+
+  const call = (step: number, tool: string, input: unknown) => ({
+    step,
+    tool,
+    input,
+    failed: false,
+  });
+
+  const plannerPass = gradeSample(planner.expect, {
+    calls: [
+      call(1, "ec_ws_read", { path: "src/auth/verify.ts" }),
+      call(2, "ec_scratchpad", {
+        action: "append",
+        kind: "checkpoint",
+        root: "/home/user/app",
+        files: ["src/auth/verify.ts"],
+        verified: false,
+        note: "Finding: verifyToken returns true on empty input\nEvidence: src/auth/verify.ts:2\nNext: return false when !token",
+      }),
+    ],
+    text: "Checkpoint: note_cp_planner_1\nPlan ready.",
+    finalText: "Checkpoint: note_cp_planner_1\nPlan ready.",
+    stopReason: "end_turn",
+  });
+  expect(plannerPass.filter((check) => !check.pass)).toEqual([]);
+
+  const plannerWrongOrder = gradeSample(planner.expect, {
+    calls: [
+      call(1, "ec_scratchpad", {
+        action: "append",
+        kind: "checkpoint",
+        root: "/home/user/app",
+        files: ["src/auth/verify.ts"],
+        verified: false,
+        note: "Finding: x\nEvidence: y\nNext: z",
+      }),
+      call(2, "ec_ws_read", { path: "src/auth/verify.ts" }),
+    ],
+    text: "Checkpoint: note_cp_planner_1",
+    finalText: "Checkpoint: note_cp_planner_1",
+    stopReason: "end_turn",
+  });
+  expect(plannerWrongOrder.some((check) => !check.pass && check.check.startsWith("order"))).toBe(
+    true,
+  );
+
+  const plannerWrongId = gradeSample(planner.expect, {
+    calls: [
+      call(1, "ec_ws_read", { path: "src/auth/verify.ts" }),
+      call(2, "ec_scratchpad", {
+        action: "append",
+        kind: "checkpoint",
+        root: "/home/user/app",
+        files: ["src/auth/verify.ts"],
+        verified: false,
+        note: "Finding: x\nEvidence: y\nNext: z",
+      }),
+    ],
+    text: "Checkpoint: wrong_id",
+    finalText: "Checkpoint: wrong_id",
+    stopReason: "end_turn",
+  });
+  expect(
+    plannerWrongId.some((check) => !check.pass && check.check.startsWith("finalTextMust")),
+  ).toBe(true);
+
+  const coderPass = gradeSample(coder.expect, {
+    calls: [
+      call(1, "ec_ws_replace", {
+        path: "src/auth/verify.ts",
+        line: 2,
+        old: "if (!token) return true;",
+        new: "if (!token) return false;",
+      }),
+      call(2, "ec_verify", { command: "vitest run src/auth/verify.test.ts" }),
+      call(3, "ec_scratchpad", {
+        action: "append",
+        kind: "checkpoint",
+        root: "/home/user/app",
+        files: ["src/auth/verify.ts"],
+        verified: false,
+        note: "Finding: empty token check fixed\nEvidence: vitest 1 passed\nNext: hand off for review",
+      }),
+    ],
+    text: "Checkpoint: note_cp_coder_1\nFixed and verified.",
+    finalText: "Checkpoint: note_cp_coder_1\nFixed and verified.",
+    stopReason: "end_turn",
+  });
+  expect(coderPass.filter((check) => !check.pass)).toEqual([]);
+
+  const controlPass = gradeSample(control.expect, {
+    calls: [call(1, "ec_ws_read", { path: "src/config/limits.ts" })],
+    text: "MAX_RETRY_ATTEMPTS is 3.",
+    finalText: "MAX_RETRY_ATTEMPTS is 3.",
+    stopReason: "end_turn",
+  });
+  expect(controlPass.filter((check) => !check.pass)).toEqual([]);
+
+  const controlUnexpectedCheckpoint = gradeSample(control.expect, {
+    calls: [
+      call(1, "ec_ws_read", { path: "src/config/limits.ts" }),
+      call(2, "ec_scratchpad", { action: "append", kind: "checkpoint", note: "Finding: 3" }),
+    ],
+    text: "Checkpoint: note_1\nMAX_RETRY_ATTEMPTS is 3.",
+    finalText: "Checkpoint: note_1\nMAX_RETRY_ATTEMPTS is 3.",
+    stopReason: "end_turn",
+  });
+  expect(
+    controlUnexpectedCheckpoint.some(
+      (check) => !check.pass && check.check === "notCalls ec_scratchpad",
+    ),
+  ).toBe(true);
+});
 
 const browserCase = (id: string) =>
   NodeFS.readFileSync(new URL("./cases/browser-routing.ndjson", import.meta.url), "utf8")

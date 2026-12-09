@@ -475,6 +475,9 @@ const REVIEWER_TOOL_MAP = [
   `- \`ec_ws_read\`: <=${MAX_BATCH_READ_SLICES} slices/call, max_lines<=${MAX_READ_LINES} (${DEFAULT_READ_LINES} def/${MAX_BATCH_READ_LINES} batch), {path,symbol,context_lines?}, force: true.`,
 ].join("\n");
 
+const DELEGATED_CHECKPOINT_GUIDANCE =
+  'Checkpoint: only after a substantive source-backed finding or verification that changes the next step, call ec_scratchpad(action: "append", kind: "checkpoint", root: <primary root>, files: [<one canonical relative file>], verified: false) with note lines Finding:, Evidence:, and Next: (one line each), then put Checkpoint: <entryId> (the exact returned entryId) alone on line 1 of your final handoff. Do not checkpoint routine reads, guesses, or repeated observations.';
+
 // Leads read reviewer reports through clipped inline task results, so the actionable part leads.
 export const REVIEWER_REPORT_OPENING =
   'Open your final report with a block the lead can act on if the rest is clipped: line 1 PASS or FAIL; one "Blocker:" line per blocker (file:line, trigger, impact, fix) or "Blockers: none"; "Verification:" with each command, result and decisive output line, or what could not run; unverified acceptance criteria. Detail and ADVISORY notes follow.';
@@ -978,8 +981,8 @@ function plannerTaskPrompt(task: string, options?: DelegatedTaskPromptOptions): 
   const preinjected = hasActualPreinjectedWorkspaceContext(task, options);
   const configuredBrief = formatConfiguredRoleBrief(task, options);
   const body = preinjected
-    ? `${PLANNER_TOOL_MAP}\n\n${preinjectedPromptHead(options)}${task}\n\n${READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE}${configuredBrief}`
-    : `${READ_ONLY_STANDING_CHILD_PREAMBLE}${configuredBrief}\n\n${PLANNER_TOOL_MAP}${formatDelegatedPromptContext(options)}\n\n${task}`;
+    ? `${PLANNER_TOOL_MAP}\n\n${DELEGATED_CHECKPOINT_GUIDANCE}\n\n${preinjectedPromptHead(options)}${task}\n\n${READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE}${configuredBrief}`
+    : `${READ_ONLY_STANDING_CHILD_PREAMBLE}${configuredBrief}\n\n${PLANNER_TOOL_MAP}\n\n${DELEGATED_CHECKPOINT_GUIDANCE}${formatDelegatedPromptContext(options)}\n\n${task}`;
   return `${PLANNER_PROMPT_MARKER}
 
 Act as the planner sub-agent for this task.
@@ -1109,6 +1112,13 @@ export function localTaskLaunch(
   const toolMapSection = toolMap === undefined ? "" : `\n\n${toolMap}`;
   const isReadOnlyRolePrompt =
     isReadOnlySpecialist || usesReadOnlyStandingPreamble(promptRole, headerPrompt, headerTitle);
+  const normalizedAssignedRole: string = assignedRole;
+  const isCoderCheckpointRole =
+    !isReadOnlyRolePrompt &&
+    (normalizedAssignedRole === "implementation" ||
+      normalizedAssignedRole === "coder" ||
+      normalizedAssignedRole === "implementer");
+  const checkpointSection = isCoderCheckpointRole ? `\n\n${DELEGATED_CHECKPOINT_GUIDANCE}` : "";
   const standingPreamble = isReadOnlyRolePrompt
     ? READ_ONLY_STANDING_CHILD_PREAMBLE
     : STANDING_CHILD_PREAMBLE;
@@ -1118,12 +1128,12 @@ export function localTaskLaunch(
   if (!preinjected) {
     return {
       assignedRole,
-      childMessage: `Act as the ${promptRole} sub-agent for this task.\n\n${roleBriefSection}${candidateGuidanceSection}${reportOpeningSection}${readOnlyGuardrailSection}${standingPreamble}${configuredBrief}${toolMapSection}${formatDelegatedPromptContext(options)}\n\n${input.task}`,
+      childMessage: `Act as the ${promptRole} sub-agent for this task.\n\n${roleBriefSection}${candidateGuidanceSection}${reportOpeningSection}${readOnlyGuardrailSection}${standingPreamble}${configuredBrief}${toolMapSection}${checkpointSection}${formatDelegatedPromptContext(options)}\n\n${input.task}`,
     };
   }
   const head = preinjectedPromptHead(options);
   return {
     assignedRole,
-    childMessage: `Act as the ${promptRole} sub-agent for this task.\n\n${roleBriefSection}${candidateGuidanceSection}${reportOpeningSection}${readOnlyGuardrailSection}${toolMapSection === "" ? "" : `${toolMap}\n\n`}${head}${input.task}\n\n${preinjectedPreamble}${configuredBrief}`,
+    childMessage: `Act as the ${promptRole} sub-agent for this task.\n\n${roleBriefSection}${candidateGuidanceSection}${reportOpeningSection}${readOnlyGuardrailSection}${toolMapSection === "" ? "" : `${toolMap}\n\n`}${isCoderCheckpointRole ? `${DELEGATED_CHECKPOINT_GUIDANCE}\n\n` : ""}${head}${input.task}\n\n${preinjectedPreamble}${configuredBrief}`,
   };
 }

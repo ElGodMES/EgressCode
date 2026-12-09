@@ -98,7 +98,11 @@ import {
   latestRootProviderFailure,
   runRanAfter,
 } from "@egresscode/shared/orchestrationV2ThreadError";
-import { isAbsolutePath, normalizeProjectPathForDispatch } from "@egresscode/shared/path";
+import {
+  isAbsolutePath,
+  normalizeProjectPathForComparison,
+  normalizeProjectPathForDispatch,
+} from "@egresscode/shared/path";
 import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import {
   agentTeamTeammateLane,
@@ -340,6 +344,7 @@ import {
   readTeamCompletionReceiptPatch,
   readTeamDelegatedTaskBudgetHistory,
   readTeamDelegatedTaskContext,
+  readTeamFileCheckpoint,
   readTeamScratchpadNotes,
   reassignChecklistItem,
   recordTeamCompletionReceipt,
@@ -760,6 +765,121 @@ export function formatHandoffPointer(input: {
       ? take(`- excerpt: ${singleLine(input.summary)}`, remaining - 1)
       : undefined;
   return [header, entry, files, hint, excerpt]
+    .filter((line): line is string => line !== undefined)
+    .join("\n");
+}
+
+const CHECKPOINT_HANDOFF_PREFIX_RE =
+  /^Requested model [^\n]+; the provider reported running [^\n]+\.\n\n/;
+
+export function parseCheckpointHandoffId(summary: string): string | undefined {
+  const stripped = summary
+    .replace(CHECKPOINT_HANDOFF_PREFIX_RE, "")
+    .replace(/^\uFEFF/, "")
+    .trimStart();
+  const nl = stripped.indexOf("\n");
+  const firstLine = (nl === -1 ? stripped : stripped.slice(0, nl)).trim();
+  const match = /^Checkpoint:\s*([A-Za-z0-9_.:-]+)\s*$/i.exec(firstLine);
+  return match?.[1];
+}
+
+function parseCheckpointNoteFields(note: string):
+  | {
+      readonly finding: string;
+      readonly evidence: string;
+      readonly next: string;
+    }
+  | undefined {
+  let finding: string | undefined;
+  let evidence: string | undefined;
+  let next: string | undefined;
+  for (const rawLine of note.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.length === 0) continue;
+    const findingMatch = /^(?:[-*]\s+)?Finding:\s*(.+)$/i.exec(line);
+    if (findingMatch) {
+      if (finding !== undefined) return undefined;
+      finding = singleLine(findingMatch[1]!);
+      continue;
+    }
+    const evidenceMatch = /^(?:[-*]\s+)?Evidence:\s*(.+)$/i.exec(line);
+    if (evidenceMatch) {
+      if (evidence !== undefined) return undefined;
+      evidence = singleLine(evidenceMatch[1]!);
+      continue;
+    }
+    const nextMatch = /^(?:[-*]\s+)?Next:\s*(.+)$/i.exec(line);
+    if (nextMatch) {
+      if (next !== undefined) return undefined;
+      next = singleLine(nextMatch[1]!);
+      continue;
+    }
+  }
+  if (!finding || !evidence || !next) return undefined;
+  return { finding, evidence, next };
+}
+
+function shortReceiptRevision(headSha: string | null | undefined): string | undefined {
+  const trimmed = headSha?.trim();
+  if (!trimmed) return undefined;
+  return trimmed.slice(0, 12);
+}
+
+export function formatCheckpointHandoff(input: {
+  readonly status: string;
+  readonly entryId: string;
+  readonly checkpoint?: { readonly path: string; readonly note: string } | undefined;
+  readonly receiptStatus?: CompletionReceiptSummary["status"] | undefined;
+  readonly shortRevision?: string | undefined;
+  readonly maxBytes?: number;
+}): string {
+  const maxBytes = Math.max(0, input.maxBytes ?? HANDOFF_POINTER_MAX_BYTES);
+  const entryId = singleLine(input.entryId);
+  const status = singleLine(input.status);
+  const receiptLine =
+    input.receiptStatus !== undefined
+      ? `- receipt: ${singleLine(input.receiptStatus)}${
+          input.shortRevision ? ` (${singleLine(input.shortRevision)})` : ""
+        }`
+      : undefined;
+
+  if (input.checkpoint !== undefined) {
+    const fields = parseCheckpointNoteFields(input.checkpoint.note);
+    if (fields !== undefined) {
+      const verifiedLines = [
+        `Checkpoint (${status}): ec_scratchpad(action: "read", id: ${JSON.stringify(entryId)})`,
+        `- source: ${singleLine(input.checkpoint.path)}`,
+        ...(receiptLine === undefined ? [] : [receiptLine]),
+        `- reported finding: ${fields.finding}`,
+        `- reported evidence: ${fields.evidence}`,
+        `- reported next: ${fields.next}`,
+      ];
+      const candidate = verifiedLines.join("\n");
+      if (Buffer.byteLength(candidate, "utf8") <= maxBytes) {
+        return candidate;
+      }
+    }
+  }
+
+  let remaining = maxBytes + 1;
+  const take = (line: string, cap: number) => {
+    const room = Math.min(cap, remaining - 1);
+    if (room < 8) return undefined;
+    const clipped = clipUtf8(line, room);
+    if (clipped.length === 0) return undefined;
+    remaining -= Buffer.byteLength(clipped, "utf8") + 1;
+    return clipped;
+  };
+  const readHint = take(
+    `- read: ec_scratchpad(action: "read", id: ${JSON.stringify(entryId)})`,
+    140,
+  );
+  const reservedReceipt = receiptLine !== undefined ? take(receiptLine, 80) : undefined;
+  const header = take(
+    `Checkpoint ${entryId} (${status}): unverified here; recheck source before relying on it.`,
+    220,
+  );
+  return [header, readHint, reservedReceipt]
     .filter((line): line is string => line !== undefined)
     .join("\n");
 }
@@ -3488,6 +3608,143 @@ const make = Effect.gen(function* () {
 
   const resolveDelegatedTaskTargetRoot = (...args: Parameters<typeof resolveDelegatedTaskTarget>) =>
     resolveDelegatedTaskTarget(...args).pipe(Effect.map((target) => target.root));
+
+  const resolveFreshPrimarySharedCheckpointRoot = Effect.fn(
+    "OrchestratorMcpService.resolveFreshPrimarySharedCheckpointRoot",
+  )(function* (input: {
+    readonly parentThread: Pick<
+      OrchestrationV2ThreadShell,
+      "id" | "projectId" | "worktreePath" | "lineage" | "delegatedFrom" | "deletedAt"
+    > & { readonly forkedFrom?: OrchestrationV2ThreadShell["forkedFrom"] | undefined };
+    readonly taskText: string;
+    readonly isolation: OrchestratorMcpDelegateTaskInput["isolation"];
+    readonly resumed: boolean;
+    readonly reusedWorktree: boolean;
+    readonly hasWorktreeStrategy?: boolean | undefined;
+    readonly capturedRoot?: string | undefined;
+  }) {
+    const isEligibleTopLevelParent = (
+      thread: Pick<
+        OrchestrationV2ThreadShell,
+        "worktreePath" | "lineage" | "delegatedFrom" | "deletedAt"
+      > & { readonly forkedFrom?: OrchestrationV2ThreadShell["forkedFrom"] | undefined },
+    ) =>
+      thread.deletedAt == null &&
+      thread.delegatedFrom == null &&
+      thread.forkedFrom == null &&
+      thread.lineage != null &&
+      thread.lineage.parentThreadId == null &&
+      thread.lineage.relationshipToParent == null &&
+      thread.lineage.sideChat !== true &&
+      (thread.worktreePath == null || thread.worktreePath.trim().length === 0);
+
+    if (
+      input.resumed ||
+      input.reusedWorktree ||
+      input.isolation === "worktree" ||
+      input.hasWorktreeStrategy === true ||
+      !isEligibleTopLevelParent(input.parentThread)
+    ) {
+      return undefined;
+    }
+
+    const projectOption = yield* projects
+      .getById(input.parentThread.projectId)
+      .pipe(Effect.catchCause(() => Effect.succeedNone));
+    if (Option.isNone(projectOption)) return undefined;
+    const project = projectOption.value;
+    if (project.id !== input.parentThread.projectId) return undefined;
+    const projectRoot = project.workspaceRoot?.trim();
+    if (!projectRoot || !isAbsolutePath(projectRoot)) return undefined;
+    const normalizedProjectKey = normalizeProjectPathForComparison(projectRoot);
+
+    const settings = yield* serverSettings.getSettings.pipe(
+      Effect.catchCause(() => Effect.undefined),
+    );
+    if (settings === undefined) return undefined;
+
+    const records = yield* threadManagement
+      .getProjectThreadRecords(
+        { projectId: input.parentThread.projectId, threadId: input.parentThread.id },
+        ["runs"],
+      )
+      .pipe(Effect.catchCause(() => Effect.succeed(null)));
+    if (
+      records === null ||
+      records.thread == null ||
+      records.thread.id !== input.parentThread.id ||
+      records.thread.projectId !== input.parentThread.projectId ||
+      !isEligibleTopLevelParent(records.thread) ||
+      !Array.isArray(records.runs)
+    ) {
+      return undefined;
+    }
+
+    for (const run of records.runs) {
+      if (
+        run.worktreeBindingProjectId != null ||
+        run.preparedWorktreeRepository != null ||
+        run.preparedWorktreeRoot != null ||
+        run.preparedWorktreeBranch != null
+      ) {
+        return undefined;
+      }
+      if (run.lessonRootBinding !== undefined) {
+        const bindingRoot = run.lessonRootBinding.root?.trim();
+        if (
+          run.lessonRootBinding.projectId !== input.parentThread.projectId ||
+          !bindingRoot ||
+          !isAbsolutePath(bindingRoot) ||
+          normalizeProjectPathForComparison(bindingRoot) !== normalizedProjectKey
+        ) {
+          return undefined;
+        }
+      }
+      const prep = run.workspacePreparation;
+      if (prep !== undefined) {
+        if (prep.type !== "root") return undefined;
+        if (prep.root !== undefined) {
+          const prepRoot = typeof prep.root === "string" ? prep.root.trim() : "";
+          if (
+            !prepRoot ||
+            !isAbsolutePath(prepRoot) ||
+            normalizeProjectPathForComparison(prepRoot) !== normalizedProjectKey
+          ) {
+            return undefined;
+          }
+        }
+      }
+    }
+
+    const additionalRoots = resolveProjectSettings(settings, input.parentThread.projectId, project)
+      .settings.additionalWorkspaceRoots;
+    const selectedRoot = selectWorkspaceRoot({
+      task: input.taskText,
+      projectRoot,
+      additionalRoots,
+      allowHomeFallback: false,
+    })?.trim();
+    if (
+      !selectedRoot ||
+      !isAbsolutePath(selectedRoot) ||
+      normalizeProjectPathForComparison(selectedRoot) !== normalizedProjectKey
+    ) {
+      return undefined;
+    }
+
+    if (input.capturedRoot !== undefined) {
+      const captured = input.capturedRoot.trim();
+      if (
+        !captured ||
+        !isAbsolutePath(captured) ||
+        normalizeProjectPathForComparison(captured) !== normalizedProjectKey
+      ) {
+        return undefined;
+      }
+    }
+
+    return normalizeProjectPathForDispatch(projectRoot);
+  });
 
   const loadChildWorkspace = Effect.fn("OrchestratorMcpService.loadChildWorkspace")(function* (
     parentThread: Pick<
@@ -6975,6 +7232,7 @@ const make = Effect.gen(function* () {
       readonly checklistItemId?: string | undefined;
       readonly dispatchTask: string;
       readonly independentReviewer?: boolean | undefined;
+      readonly checkpointSharedRoot?: string | undefined;
       readonly parentThread?:
         | Pick<OrchestrationV2ThreadShell, "worktreePath" | "projectId">
         | undefined;
@@ -7373,6 +7631,38 @@ const make = Effect.gen(function* () {
           verificationLines.join("\n"),
         ];
         summaries.push({ id, summary: reviewerSections.join("\n\n"), ecDiffCall });
+        continue;
+      }
+
+      const checkpointId = parseCheckpointHandoffId(summary);
+      if (checkpointId !== undefined) {
+        const receivingCheckpointSharedRoot = options.checkpointSharedRoot;
+        const sourceCheckpointSharedRoot = taskContext?.checkpointSharedRoot;
+        const canVerifyCheckpoint =
+          Option.isSome(store) &&
+          receivingCheckpointSharedRoot !== undefined &&
+          sourceCheckpointSharedRoot !== undefined &&
+          normalizeProjectPathForComparison(sourceCheckpointSharedRoot) ===
+            normalizeProjectPathForComparison(receivingCheckpointSharedRoot);
+        const verifiedCheckpoint = canVerifyCheckpoint
+          ? yield* store.value
+              .provide(
+                readTeamFileCheckpoint(store.value.scope, {
+                  id: checkpointId,
+                  root: receivingCheckpointSharedRoot,
+                }),
+              )
+              .pipe(Effect.catchCause(() => Effect.undefined))
+          : undefined;
+        const checkpointPacket = formatCheckpointHandoff({
+          status: task?.status ?? "completed",
+          entryId: checkpointId,
+          checkpoint: verifiedCheckpoint,
+          receiptStatus: receipt?.status,
+          shortRevision: shortReceiptRevision(receipt?.headSha),
+          maxBytes: HANDOFF_POINTER_MAX_BYTES - Buffer.byteLength(`### Handoff (${id})\n`, "utf8"),
+        });
+        summaries.push({ id, summary: checkpointPacket });
         continue;
       }
 
@@ -10004,6 +10294,7 @@ const make = Effect.gen(function* () {
           readonly expectedPreviousClaimToken?: string | undefined;
           readonly allowFailedReassign?: boolean | undefined;
           readonly root?: string | undefined;
+          readonly checkpointSharedRoot?: string | undefined;
           readonly baseSha: string | null;
           readonly receiptGitBaseline?: TeamDelegatedTaskContext["receiptGitBaseline"];
           readonly receiptWorktree?: TeamDelegatedTaskContext["receiptWorktree"];
@@ -10156,6 +10447,9 @@ const make = Effect.gen(function* () {
               ? {}
               : { handoffTaskIds: registration.handoffTaskIds }),
             root: normalizedRoot,
+            ...(registration.checkpointSharedRoot === undefined
+              ? {}
+              : { checkpointSharedRoot: registration.checkpointSharedRoot }),
           };
           yield* store.value.provide(
             recordTeamDelegatedTaskContext(store.value.scope, intentContext),
@@ -10236,6 +10530,7 @@ const make = Effect.gen(function* () {
           readonly resumedFromTaskId?: NodeId | undefined;
           readonly priorChildThreadId?: ThreadId | null | undefined;
           readonly root?: string | undefined;
+          readonly checkpointSharedRoot?: string | undefined;
           readonly baseSha: string | null;
           readonly receiptGitBaseline?: TeamDelegatedTaskContext["receiptGitBaseline"];
           readonly receiptWorktree?: TeamDelegatedTaskContext["receiptWorktree"];
@@ -10286,6 +10581,9 @@ const make = Effect.gen(function* () {
                 ? {}
                 : { handoffTaskIds: registration.handoffTaskIds }),
               root: normalizedRoot,
+              ...(registration.checkpointSharedRoot === undefined
+                ? {}
+                : { checkpointSharedRoot: registration.checkpointSharedRoot }),
             });
           }
           return;
@@ -10398,6 +10696,13 @@ const make = Effect.gen(function* () {
             ? {}
             : { handoffTaskIds: mergedHandoffTaskIds }),
           root: mergedRoot,
+          ...(existing?.checkpointSharedRoot !== undefined ||
+          registration.checkpointSharedRoot !== undefined
+            ? {
+                checkpointSharedRoot:
+                  existing?.checkpointSharedRoot ?? registration.checkpointSharedRoot,
+              }
+            : {}),
           checklistSettledKey: existing?.checklistSettledKey,
           scratchpadRecordedKey: existing?.scratchpadRecordedKey,
         };
@@ -11205,12 +11510,22 @@ const make = Effect.gen(function* () {
             roleHeaderTask,
             roleHeaderTitle,
           );
+          const receivingCheckpointSharedRoot = isRetryOfAcceptedDelegation
+            ? undefined
+            : yield* resolveFreshPrimarySharedCheckpointRoot({
+                parentThread: parent.thread,
+                taskText: delegateInput.task,
+                isolation: delegateInput.isolation,
+                resumed: resumeFromTaskId !== undefined,
+                reusedWorktree: reuseWorktreeFromTaskId !== undefined,
+              });
           const handoff = isRetryOfAcceptedDelegation
             ? undefined
             : yield* loadHandoffContext(scope, delegateInput.handoffTaskIds, {
                 independentReviewer,
                 checklistItemId: requestedChecklistItemId,
                 dispatchTask: delegateInput.task,
+                checkpointSharedRoot: receivingCheckpointSharedRoot,
                 parentThread: parent.thread,
               });
           const handoffContext = handoff?.text;
@@ -12450,6 +12765,17 @@ const make = Effect.gen(function* () {
             }
             if (!accepted && checkRetry)
               yield* checkRetry(reviewItemId, effectiveReviewDiffFingerprint);
+            const checkpointSharedRoot = accepted
+              ? undefined
+              : yield* resolveFreshPrimarySharedCheckpointRoot({
+                  parentThread: parent.thread,
+                  taskText: delegateInput.task,
+                  isolation: delegateInput.isolation,
+                  resumed: resumeFromTaskId !== undefined,
+                  reusedWorktree: reuseWorktreeFromTaskId !== undefined,
+                  hasWorktreeStrategy: workspaceStrategy !== undefined,
+                  capturedRoot,
+                });
             return yield* Effect.uninterruptible(
               Effect.gen(function* () {
                 if (!accepted) {
@@ -12477,6 +12803,7 @@ const make = Effect.gen(function* () {
                     expectedPreviousClaimToken: priorClaimToken,
                     allowFailedReassign: resumeSource !== undefined,
                     root: capturedRoot,
+                    ...(checkpointSharedRoot === undefined ? {} : { checkpointSharedRoot }),
                     baseSha: capturedBaseSha,
                     receiptGitBaseline,
                     receiptWorktree,
@@ -12708,6 +13035,7 @@ const make = Effect.gen(function* () {
                   resumedFromTaskId: resumeFromTaskId,
                   priorChildThreadId: reservationOwner,
                   root: capturedRoot,
+                  ...(checkpointSharedRoot === undefined ? {} : { checkpointSharedRoot }),
                   baseSha: capturedBaseSha,
                   receiptGitBaseline,
                   receiptWorktree,

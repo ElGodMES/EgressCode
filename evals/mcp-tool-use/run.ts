@@ -403,6 +403,24 @@ const assertTeamLeadRole = (role: string, teamLead: boolean | undefined) => {
   if (result !== true) throw new Error(result);
 };
 
+const checkChildScratchpadRole = (
+  role: string,
+  delegateRole: string | undefined,
+  scratchpadTools: boolean | undefined,
+) =>
+  scratchpadTools !== true ||
+  (role === "delegated-child" && delegateRole !== "review") ||
+  'scratchpadTools requires role "delegated-child" with an allowed non-review delegateRole';
+
+const assertChildScratchpadRole = (
+  role: string,
+  delegateRole: string | undefined,
+  scratchpadTools: boolean | undefined,
+) => {
+  const result = checkChildScratchpadRole(role, delegateRole, scratchpadTools);
+  if (result !== true) throw new Error(result);
+};
+
 export const OrientationMode = Schema.Literals(["candidate", "baseline"]);
 export type OrientationMode = typeof OrientationMode.Type;
 
@@ -472,6 +490,8 @@ export const McpToolUseCase = Schema.Struct({
     delegateRole: Schema.optional(OrchestratorMcpTaskRole),
     /** Replays a top-level team lead with the shipped first-turn instructions and team tools. */
     teamLead: Schema.optional(Schema.Boolean),
+    /** Include `ec_scratchpad` (only) for an allowed delegated child role. */
+    scratchpadTools: Schema.optional(Schema.Boolean),
     context: Schema.optional(Schema.String),
     priorTurns: Schema.optional(
       Schema.Array(
@@ -514,7 +534,13 @@ export const McpToolUseCase = Schema.Struct({
     adaptiveContext: Schema.optional(AdaptiveContextSetup),
     /** Production delegated-completion wake banner rendered as the lead's incoming turn text. */
     delegatedCompletion: Schema.optional(DelegatedCompletionSetup),
-  }).check(Schema.makeFilter(({ role, teamLead }) => checkTeamLeadRole(role, teamLead))),
+  }).check(
+    Schema.makeFilter(({ role, delegateRole, teamLead, scratchpadTools }) => {
+      const lead = checkTeamLeadRole(role, teamLead);
+      if (lead !== true) return lead;
+      return checkChildScratchpadRole(role, delegateRole, scratchpadTools);
+    }),
+  ),
   /** Empty to resume a top-level thread without side-chat context after its last tool result. */
   prompt: Schema.String,
   /** Records for the context chips `prompt` links, projected as EC sends them. */
@@ -664,6 +690,7 @@ const toApiTool = (tool: Tool.Any): ApiTool => ({
 });
 const egressTools: ReadonlyArray<ApiTool> = ecSourceTools.map(toApiTool);
 const teamTools: ReadonlyArray<ApiTool> = teamSourceTools.map(toApiTool);
+const childScratchpadTool: ApiTool = toApiTool(ScratchpadToolkit.tools.ec_scratchpad);
 const workspaceTools: ReadonlyArray<ApiTool> = workspaceSourceTools.map(toApiTool);
 /** True on refs whose WorkspaceToolkit returns plain text (`Schema.String`) instead of JSON structs. */
 export const workspaceUsesPlainText =
@@ -807,6 +834,7 @@ const hiddenWithoutForge = enabledWhen(McpInvocationContext.hiddenWithoutForge);
 const visibleEgressCode = (options: {
   readonly subagent?: boolean;
   readonly teamLead?: boolean;
+  readonly scratchpad?: boolean;
   readonly links?: boolean;
   readonly workspace?: boolean;
   readonly forge?: boolean;
@@ -818,6 +846,9 @@ const visibleEgressCode = (options: {
       !(options.subagent === true && hiddenFromSubagents.has(tool.name)),
   ),
   ...(options.teamLead === true ? teamTools : []),
+  ...(options.teamLead !== true && options.subagent === true && options.scratchpad === true
+    ? [childScratchpadTool]
+    : []),
   ...(options.workspace === true ? workspaceTools : []),
 ];
 
@@ -942,6 +973,7 @@ export const buildBase = (
     readonly keepUserInstructions: boolean;
     readonly subagent?: boolean;
     readonly teamLead?: boolean;
+    readonly scratchpad?: boolean;
     readonly links?: boolean;
     readonly workspace?: boolean;
     readonly forge?: boolean;
@@ -961,6 +993,7 @@ export const buildBase = (
       ? "native-subagent"
       : "top";
   assertTeamLeadRole(role, options.teamLead);
+  assertChildScratchpadRole(role, undefined, options.scratchpad);
   const ec = visibleEgressCode(options);
   const firstAssistant = template.messages.findIndex((message) => message.role === "assistant");
   const head = template.messages.slice(0, firstAssistant === -1 ? undefined : firstAssistant);
@@ -1027,6 +1060,7 @@ export const buildBase = (
   return {
     model,
     teamLead: options.teamLead === true,
+    scratchpad: options.subagent === true && options.scratchpad === true,
     system: system.map(text),
     reminders: reminders.filter((_, i) => i !== gitStatusAt).map((value) => text(anonymize(value))),
     gitStatusAt: gitStatusAt === -1 ? reminders.length : gitStatusAt,
@@ -1061,6 +1095,7 @@ export const buildCodexBase = (
     readonly effort?: string | undefined;
     readonly subagent?: boolean;
     readonly teamLead?: boolean;
+    readonly scratchpad?: boolean;
     readonly links?: boolean;
     readonly workspace?: boolean;
     readonly forge?: boolean;
@@ -1072,6 +1107,12 @@ export const buildCodexBase = (
     readonly cwd?: string | undefined;
   },
 ): Base => {
+  assertTeamLeadRole(options.subagent ? "delegated-child" : "top", options.teamLead);
+  assertChildScratchpadRole(
+    options.subagent ? "delegated-child" : "top",
+    undefined,
+    options.scratchpad,
+  );
   const ec = visibleEgressCode(options);
   const contentText = (item: Block) =>
     Array.isArray(item.content)
@@ -1131,6 +1172,7 @@ export const buildCodexBase = (
   return {
     model: options.model,
     teamLead: options.teamLead === true,
+    scratchpad: options.subagent === true && options.scratchpad === true,
     system: [],
     reminders: [],
     gitStatusAt: 0,
@@ -1289,6 +1331,11 @@ export const makeSample = (
   options?: { readonly orientationMode?: OrientationMode | undefined },
 ): Sample => {
   assertTeamLeadRole(testCase.setup.role, base.teamLead);
+  assertChildScratchpadRole(
+    testCase.setup.role,
+    testCase.setup.delegateRole,
+    testCase.setup.scratchpadTools === true || base.scratchpad,
+  );
   const prior = testCase.setup.priorTurns ?? [];
   const priorCalls = prior.flatMap((turn) => turn.toolCalls ?? []);
   const repo = testCase.setup.world?.repo ?? "acme/app";
@@ -1683,9 +1730,11 @@ export const buildMessages = (sample: Sample) => {
     delegatedCompletion,
     priorTurns = [],
     role,
+    scratchpadTools,
     teamLead,
   } = testCase.setup;
   assertTeamLeadRole(role, teamLead === true || base.teamLead);
+  assertChildScratchpadRole(role, delegateRole, scratchpadTools === true || base.scratchpad);
   const messages: Array<ApiMessage> = [];
   const push = (role: ApiMessage["role"], ...blocks: ReadonlyArray<Block>) => {
     const last = messages.at(-1);
@@ -9994,6 +10043,7 @@ const main = Effect.gen(function* () {
     forge: boolean,
     teamLead = false,
     cwd?: string,
+    scratchpad = false,
   ): Effect.Effect<Base, Schema.SchemaError> =>
     codex
       ? decodeCodexCapture(template).pipe(
@@ -10004,6 +10054,7 @@ const main = Effect.gen(function* () {
               effort: flags.effort,
               subagent: role === "delegated-child",
               teamLead,
+              scratchpad,
               links,
               workspace,
               forge,
@@ -10021,6 +10072,7 @@ const main = Effect.gen(function* () {
               subagent: role === "delegated-child",
               nativeSubagent: role === "native-subagent",
               teamLead,
+              scratchpad,
               links,
               workspace,
               forge,
@@ -10037,15 +10089,26 @@ const main = Effect.gen(function* () {
         );
   // Codex has no native subagents; its cases with that role run as top-level threads.
   const baseKey = ({ setup }: McpToolUseCase) =>
-    `${codex && setup.role === "native-subagent" ? "top" : setup.role}\0${setup.world?.deviceAgentAccess !== false}\0${setup.world?.browserAgentAccess !== false}\0${setup.linkedEnvironments === true}\0${setup.workspaceTools === true}\0${setup.forge !== false}\0${setup.teamLead === true}\0${setup.world?.cwd ?? ""}`;
+    `${codex && setup.role === "native-subagent" ? "top" : setup.role}\0${setup.world?.deviceAgentAccess !== false}\0${setup.world?.browserAgentAccess !== false}\0${setup.linkedEnvironments === true}\0${setup.workspaceTools === true}\0${setup.forge !== false}\0${setup.teamLead === true}\0${setup.scratchpadTools === true}\0${setup.world?.cwd ?? ""}`;
   const base = yield* buildFor("top", true, true, false, false, true);
-  const bases = new Map<string, Base>([["top\0true\0true\0false\0false\0true\0false\0", base]]);
+  const bases = new Map<string, Base>([
+    ["top\0true\0true\0false\0false\0true\0false\0false\0", base],
+  ]);
   for (const testCase of selected) {
     const key = baseKey(testCase);
     if (bases.has(key)) continue;
-    const [role = "top", device, browser, links, workspace, forge, teamLead, cwd] = key.split(
-      "\0",
-    ) as [McpToolUseCase["setup"]["role"], string, string, string, string, string, string, string];
+    const [role = "top", device, browser, links, workspace, forge, teamLead, scratchpad, cwd] =
+      key.split("\0") as [
+        McpToolUseCase["setup"]["role"],
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ];
     bases.set(
       key,
       yield* buildFor(
@@ -10057,6 +10120,7 @@ const main = Effect.gen(function* () {
         forge === "true",
         teamLead === "true",
         cwd || undefined,
+        scratchpad === "true",
       ),
     );
   }
