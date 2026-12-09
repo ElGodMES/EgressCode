@@ -1,5 +1,5 @@
 diff --git a/out/targets/nsis/NsisTarget.js b/out/targets/nsis/NsisTarget.js
-index 8a3462b185b078a260483635e6d774e2ece6e269..105778c145ab63a26444179215c643a7f22148a0 100644
+index 8a3462b185b078a260483635e6d774e2ece6e269..09c8341827240736c0a677d5f1ee16f6262f5e33 100644
 --- a/out/targets/nsis/NsisTarget.js
 +++ b/out/targets/nsis/NsisTarget.js
 @@ -366,7 +366,9 @@ class NsisTarget extends core_1.Target {
@@ -14,22 +14,150 @@ index 8a3462b185b078a260483635e6d774e2ece6e269..105778c145ab63a26444179215c643a7
                  await nsisUtil_1.UninstallerReader.exec(installerPath, uninstallerPath);
              }
 diff --git a/templates/nsis/include/allowOnlyOneInstallerInstance.nsh b/templates/nsis/include/allowOnlyOneInstallerInstance.nsh
+index 7d08e55f5ddf70e51ebd965803d001561bca6d71..c2ab846d5573b79818b4f904c5f3e5157b9b89df 100644
 --- a/templates/nsis/include/allowOnlyOneInstallerInstance.nsh
 +++ b/templates/nsis/include/allowOnlyOneInstallerInstance.nsh
-@@ -103,6 +103,9 @@
+@@ -2,8 +2,10 @@
+     !include "nsProcess.nsh"
+ !endif
+ 
++# Every PowerShell call is bounded: a hung one would hold the single-instance mutex forever.
++!define /ifndef POWERSHELL_TIMEOUT_MS 30000
++
+ !ifmacrondef customCheckAppRunning
+-  !include "getProcessInfo.nsh"
+   Var pid
+ !endif
+ 
+@@ -29,102 +31,94 @@
+   launch:
  !macroend
-
+ 
++!macro SELECT_NATIVE_POWERSHELL _PATH
++  StrCpy ${_PATH} "$WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
++  # WoW64 callers need Sysnative to bypass System32 redirection.
++  ${if} ${FileExists} "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
++    StrCpy ${_PATH} "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
++  ${endIf}
++!macroend
++
+ !macro CHECK_APP_RUNNING
+-  Var /GLOBAL CmdPath
+   Var /GLOBAL PowerShellPath
+-  StrCpy $CmdPath "$SYSDIR\cmd.exe"
+-  StrCpy $PowerShellPath "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
++  !insertmacro SELECT_NATIVE_POWERSHELL $PowerShellPath
+   !ifmacrodef customCheckAppRunning
+     !insertmacro customCheckAppRunning
+   !else
+-    !insertmacro IS_POWERSHELL_AVAILABLE
+     !insertmacro _CHECK_APP_RUNNING
+   !endif
+ !macroend
+ 
+-!macro IS_POWERSHELL_AVAILABLE
+-  Var /GLOBAL IsPowerShellAvailable ; 0 = available, 1 = not available
+-  # Try running PowerShell with a simple command to check if it's available
+-  nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -C "if (Get-Command Get-CimInstance -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"`
+-  Pop $0  # Return code (0 = success, other = error)
+-
+-  ${if} $0 == 0
+-    # PowerShell is available, check if it's not blocked by policies
+-    nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -C "if ((Get-ExecutionPolicy -Scope Process) -eq 'Restricted') { exit 1 } else { exit 0 }"`
+-    Pop $0
+-  ${endIf}
+-
+-  ${if} $0 != 0
+-    StrCpy $0 1
+-  ${endIf}
+ 
+-  StrCpy $IsPowerShellAvailable $0
++!macro IS_POWERSHELL_AVAILABLE
++  Var /GLOBAL IsPowerShellAvailable ; 0 = available, other = unavailable
++  nsExec::Exec /TIMEOUT=${POWERSHELL_TIMEOUT_MS} `"$PowerShellPath" -NoProfile -NonInteractive -C "if (Get-Command Get-CimInstance -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"`
++  Pop $IsPowerShellAvailable
+ !macroend
+ 
+-!macro FIND_PROCESS _FILE _RETURN
++# 40 = running, 41 = clear. Any other exit, including PowerShell's own 1, is unknown.
++!macro QUERY_APP_PROCESSES _ACTION _RETURN
++  StrCpy ${_RETURN} 2
+   ${if} $IsPowerShellAvailable == 0
+-    nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -C "if ((Get-CimInstance -ClassName Win32_Process | ? {$$_.Path -and $$_.Path.StartsWith('$INSTDIR', 'CurrentCultureIgnoreCase')}).Count -gt 0) { exit 0 } else { exit 1 }"`
++    System::Call 'kernel32::SetEnvironmentVariable(t "ECCODE_NSIS_TARGET_DIR", t "$INSTDIR") i.s'
+     Pop ${_RETURN}
+-  ${else}
+-    !ifdef INSTALL_MODE_PER_ALL_USERS
+-      # exact match via findstr anchored to the start of each CSV line
+-      nsExec::Exec `"$CmdPath" /C tasklist /FI "IMAGENAME eq ${_FILE}" /FO CSV /NH | "$SYSDIR\findstr.exe" /B /I /C:"\"${_FILE}\""`
++    ${if} ${_RETURN} != 0
++      nsExec::Exec /TIMEOUT=${POWERSHELL_TIMEOUT_MS} `"$PowerShellPath" -NoProfile -NonInteractive -C "$$ErrorActionPreference = 'Stop'; try { if ([Environment]::Is64BitOperatingSystem -and ![Environment]::Is64BitProcess) { exit 2 }; $$dir = [IO.Path]::GetFullPath($$env:ECCODE_NSIS_TARGET_DIR).TrimEnd('\'); $$snapshot = @(Get-CimInstance -ClassName Win32_Process); if ($$PID -notin $$snapshot.ProcessId) { exit 2 }; $$processes = @($$snapshot | Where-Object { $$_.ProcessId -ne $pid }); if ($$processes | Where-Object { !$$_.ExecutablePath -and ($$_.Name -eq '${APP_EXECUTABLE_FILENAME}' -or [IO.File]::Exists([IO.Path]::Combine($$dir, $$_.Name))) }) { exit 2 }; $$owned = @($$processes | Where-Object { $$_.ExecutablePath -and [IO.Path]::GetDirectoryName($$_.ExecutablePath).TrimEnd('\') -eq $$dir }); if (!$$owned.Count) { exit 41 }; ${_ACTION}; exit 40 } catch { exit 2 }"`
+       Pop ${_RETURN}
+-    !else
+-      # find process owned by current user — anchored exact match
+-      nsExec::Exec `"$CmdPath" /C tasklist /FI "USERNAME eq %USERNAME%" /FI "IMAGENAME eq ${_FILE}" /FO CSV /NH | "$SYSDIR\findstr.exe" /B /I /C:"\"${_FILE}\""`
+-      Pop ${_RETURN}
+-    !endif
+-  ${endIf}
+-!macroend
+-
+-!macro KILL_PROCESS _FILE _FORCE
+-  Push $0
+-  ${if} ${_FORCE} == 1
+-    ${if} $IsPowerShellAvailable == 0
+-      StrCpy $0 "-Force"
++      System::Call 'kernel32::SetEnvironmentVariable(t "ECCODE_NSIS_TARGET_DIR", p 0)'
+     ${else}
+-      StrCpy $0 "/F"
++      StrCpy ${_RETURN} 2
+     ${endIf}
+-  ${else}
+-    StrCpy $0 ""
+   ${endIf}
++!macroend
+ 
+-  ${if} $IsPowerShellAvailable == 0
+-    nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -C "Get-CimInstance -ClassName Win32_Process | ? {$$_.Path -and $$_.Path.StartsWith('$INSTDIR', 'CurrentCultureIgnoreCase')} | % { Stop-Process -Id $$_.ProcessId $0 }"`
+-  ${else}
+-    !ifdef INSTALL_MODE_PER_ALL_USERS
+-      nsExec::Exec `taskkill /IM "${_FILE}" /FI "PID ne $pid"`
+-    !else
+-      nsExec::Exec `"$CmdPath" /C taskkill $0 /IM "${_FILE}" /FI "PID ne $pid" /FI "USERNAME eq %USERNAME%"`
+-    !endif
++!macro FIND_PROCESS _RETURN
++  !insertmacro QUERY_APP_PROCESSES "Out-Null" ${_RETURN}
++  ${if} ${_RETURN} != 40
++  ${andIf} ${_RETURN} != 41
++    Goto APP_PROCESS_UNVERIFIED
+   ${endIf}
+-  Pop $0
+-!macroend 
++!macroend
++
++!macro KILL_PROCESS _FORCE
++  !insertmacro QUERY_APP_PROCESSES "foreach ($$app in $$owned) { $$p = Get-Process -Id $$app.ProcessId; if ($$p.Path -eq $$app.ExecutablePath) { Stop-Process -InputObject $$p ${_FORCE} } }" $R0
++!macroend
+ 
  !macro _CHECK_APP_RUNNING
+-  ${GetProcessInfo} 0 $pid $1 $2 $3 $4
+-  ${if} $3 != "${APP_EXECUTABLE_FILENAME}"
 +  Var /GLOBAL appRunningMessage
 +  Var /GLOBAL appClosingMessage
 +  Var /GLOBAL appCannotBeClosedMessage
-   ${GetProcessInfo} 0 $pid $1 $2 $3 $4
-   ${if} $3 != "${APP_EXECUTABLE_FILENAME}"
++  System::Call 'kernel32::GetCurrentProcessId() i.s'
++  Pop $pid
++  ${if} $pid != 0
      ${if} ${isUpdated}
-@@ -112,17 +115,23 @@
-
-     !insertmacro FIND_PROCESS "${APP_EXECUTABLE_FILENAME}" $R0
-     ${if} $R0 == 0
+       # allow app to exit without explicit kill
+       Sleep 300
+     ${endIf}
+ 
+-    !insertmacro FIND_PROCESS "${APP_EXECUTABLE_FILENAME}" $R0
+-    ${if} $R0 == 0
++    appProcessCheck:
++    !insertmacro IS_POWERSHELL_AVAILABLE
++    !insertmacro FIND_PROCESS $R0
++    ${if} $R0 == 40
 +      StrCpy $appRunningMessage "$(appRunning)"
 +      StrCpy $appClosingMessage "$(appClosing)"
 +      StrCpy $appCannotBeClosedMessage "$(appCannotBeClosed)"
@@ -44,20 +172,153 @@ diff --git a/templates/nsis/include/allowOnlyOneInstallerInstance.nsh b/template
 -      MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "$(appRunning)" /SD IDOK IDOK doStopProcess
 +      MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "$appRunningMessage" /SD IDOK IDOK doStopProcess
        Quit
-
+ 
        doStopProcess:
-
+ 
 -      DetailPrint "$(appClosing)"
 +      DetailPrint "$appClosingMessage"
-
-       !insertmacro KILL_PROCESS "${APP_EXECUTABLE_FILENAME}" 0
+ 
+-      !insertmacro KILL_PROCESS "${APP_EXECUTABLE_FILENAME}" 0
++      !insertmacro KILL_PROCESS ""
        # to ensure that files are not "in-use"
-@@ -153,7 +162,7 @@
+       Sleep 300
+ 
+@@ -134,13 +128,13 @@
+       loop:
+         IntOp $R1 $R1 + 1
+ 
+-        !insertmacro FIND_PROCESS "${APP_EXECUTABLE_FILENAME}" $R0
+-        ${if} $R0 == 0
++        !insertmacro FIND_PROCESS $R0
++        ${if} $R0 == 40
+           # wait to give a chance to exit gracefully
+           Sleep 1000
+-          !insertmacro KILL_PROCESS "${APP_EXECUTABLE_FILENAME}" 1 # 1 = force kill
+-          !insertmacro FIND_PROCESS "${APP_EXECUTABLE_FILENAME}" $R0
+-          ${if} $R0 == 0
++          !insertmacro KILL_PROCESS "-Force"
++          !insertmacro FIND_PROCESS $R0
++          ${if} $R0 == 40
+             DetailPrint `Waiting for "${PRODUCT_NAME}" to close.`
+             Sleep 2000
+           ${else}
+@@ -153,12 +147,23 @@
          # App likely running with elevated permissions.
          # Ask user to close it manually
          ${if} $R1 > 1
 -          MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(appCannotBeClosed)" /SD IDCANCEL IDRETRY loop
 +          MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$appCannotBeClosedMessage" /SD IDCANCEL IDRETRY loop
++          SetErrorLevel 2
            Quit
          ${else}
            Goto loop
+         ${endIf}
+       not_running:
+     ${endIf}
++    Goto appProcessCheckDone
++
++    APP_PROCESS_UNVERIFIED:
++      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(appCannotBeClosed)" /SD IDCANCEL IDRETRY appProcessCheck
++      SetErrorLevel 2
++      Quit
++    appProcessCheckDone:
++  ${else}
++    SetErrorLevel 2
++    Quit
+   ${endIf}
+ !macroend
+diff --git a/templates/nsis/include/installUtil.nsh b/templates/nsis/include/installUtil.nsh
+index 47367741632726ba0886ac516461dbe98b7aea58..66ec4bd60e09e5d0fdfa2fa02451c77bea4847ae 100644
+--- a/templates/nsis/include/installUtil.nsh
++++ b/templates/nsis/include/installUtil.nsh
+@@ -138,6 +138,74 @@ FunctionEnd
+   Call handleUninstallResult
+ !macroend
+ 
++# Legacy builds can terminate by image name or by a path prefix without a boundary.
++# Check both rules against the previous install before either launch.
++!define /ifndef NSIS_LEGACY_APP_NAMES "'${APP_EXECUTABLE_FILENAME}'"
++!macro EXEC_OLD_UNINSTALLER _PATH _ID
++  legacyProcessCheck_${_ID}:
++  System::Call 'kernel32::SetEnvironmentVariableW(w "ECCODE_NSIS_LEGACY_DIR", w "$installationDir") i.s'
++  Pop $R6
++  ${if} $R6 != 0
++    !insertmacro SELECT_NATIVE_POWERSHELL $R6
++    nsExec::Exec /TIMEOUT=${POWERSHELL_TIMEOUT_MS} `"$R6" -NoProfile -NonInteractive -C "$$ErrorActionPreference = 'Stop'; try { if ([Environment]::Is64BitOperatingSystem -and ![Environment]::Is64BitProcess) { exit 2 }; $$dir = $$env:ECCODE_NSIS_LEGACY_DIR; if (!$$dir -or ![IO.Path]::IsPathRooted($$dir)) { exit 2 }; $$dir = $$dir.TrimEnd('\'); $$processes = @(Get-CimInstance -ClassName Win32_Process); if ($$PID -notin $$processes.ProcessId -or ($$processes | Where-Object { !$$_.Name })) { exit 2 }; if ($$processes | Where-Object { $$_.Name -in @(${NSIS_LEGACY_APP_NAMES}) -or ($$_.Path -and $$_.Path.StartsWith($$dir, 'CurrentCultureIgnoreCase')) }) { exit 40 }; exit 41 } catch { exit 2 }"`
++    Pop $R6
++    System::Call 'kernel32::SetEnvironmentVariableW(w "ECCODE_NSIS_LEGACY_DIR", p 0)'
++  ${else}
++    StrCpy $R6 2
++  ${endIf}
++  ${if} $R6 != 41
++    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(appCannotBeClosed)" /SD IDCANCEL IDRETRY legacyProcessCheck_${_ID}
++    SetErrorLevel 2
++    Quit
++  ${endIf}
++
++  # Historical builds check Process policy explicitly. Force the name-only branch
++  # on all architectures, including when CIM cannot read an unrelated image path.
++  # The snapshot cannot prevent a same-name process starting before ExecWait.
++  # Save the raw value, including an empty value, without NSIS string truncation.
++  System::Call 'kernel32::GetEnvironmentVariableW(w "PSExecutionPolicyPreference", p 0, i 0) i.s'
++  Pop $R7
++  StrCpy $R8 0
++  ${if} $R7 != 0
++    IntOp $R8 $R7 * 2
++    System::Alloc $R8
++    Pop $R8
++    ${if} $R8 == 0
++      SetErrorLevel 2
++      Quit
++    ${endIf}
++    System::Call 'kernel32::GetEnvironmentVariableW(w "PSExecutionPolicyPreference", p $R8, i $R7) i.s'
++    Pop $R6
++  ${endIf}
++  System::Call 'kernel32::SetEnvironmentVariableW(w "PSExecutionPolicyPreference", w "Restricted") i.s'
++  Pop $R6
++  ${if} $R6 == 0
++    SetErrorLevel 2
++    Quit
++  ${endIf}
++
++  ClearErrors
++  ExecWait '"${_PATH}" /S /KEEP_APP_DATA $0 _?=$installationDir' $R0
++
++  StrCpy $R7 0
++  ${if} ${Errors}
++    StrCpy $R7 1
++  ${endIf}
++  System::Call 'kernel32::SetEnvironmentVariableW(w "PSExecutionPolicyPreference", p $R8) i.s'
++  Pop $R6
++  ${if} $R6 == 0
++    SetErrorLevel 2
++    Quit
++  ${endIf}
++  ${if} $R8 != 0
++    System::Free $R8
++  ${endIf}
++  ClearErrors
++  ${if} $R7 == 1
++    SetErrors
++  ${endIf}
++!macroend
++
+ # http://stackoverflow.com/questions/24595887/waiting-for-nsis-uninstaller-to-finish-in-nsis-installer-either-fails-or-the-uni
+ Function uninstallOldVersion
+   Var /GLOBAL uninstallerFileName
+@@ -221,13 +289,13 @@ Function uninstallOldVersion
+     ${endIf}
+ 
+   OneMoreAttempt:
+-    ExecWait '"$uninstallerFileNameTemp" /S /KEEP_APP_DATA $0 _?=$installationDir' $R0
++    !insertmacro EXEC_OLD_UNINSTALLER "$uninstallerFileNameTemp" 0
+     ifErrors TryInPlace CheckResult
+ 
+     TryInPlace:
+       # the execution failed - might have been caused by some group policy restrictions
+       # we try to execute the uninstaller in place
+-      ExecWait '"$uninstallerFileName" /S /KEEP_APP_DATA $0 _?=$installationDir' $R0
++      !insertmacro EXEC_OLD_UNINSTALLER "$uninstallerFileName" 1
+       ifErrors DoesNotExist
+ 
+     CheckResult:
