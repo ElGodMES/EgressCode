@@ -304,16 +304,24 @@ it.effect("enqueueCommand fails queued work when readiness fails", () =>
 it.effect("automatic pull only updates enabled, behind, clean default-branch checkouts", () =>
   Effect.gen(function* () {
     const pulled: string[] = [];
+    const workingTreeReads: string[] = [];
+    const facts = (cwd: string) => ({
+      isRepo: true,
+      isDefaultBranch: cwd !== "/feature",
+      hasUpstream: true,
+      aheadCount: cwd === "/ahead" ? 1 : 0,
+      behindCount: cwd === "/current" ? 0 : 1,
+    });
+    const localStatus = (cwd: string) =>
+      Effect.sync(() => {
+        workingTreeReads.push(cwd);
+        return { ...facts(cwd), hasWorkingTreeChanges: cwd === "/dirty" } as never;
+      });
     const git = {
-      statusDetails: (cwd: string) =>
-        Effect.succeed({
-          isRepo: true,
-          isDefaultBranch: cwd !== "/feature",
-          hasUpstream: true,
-          hasWorkingTreeChanges: cwd === "/dirty",
-          aheadCount: cwd === "/ahead" ? 1 : 0,
-          behindCount: cwd === "/current" ? 0 : 1,
-        } as never),
+      statusDetails: localStatus,
+      statusDetailsRemote: (cwd: string) => Effect.succeed(facts(cwd) as never),
+      // The working-tree scan is the expensive part, so only a behind checkout may pay for it.
+      statusDetailsLocal: localStatus,
       pullCurrentBranch: (cwd: string) =>
         Effect.sync(() => {
           pulled.push(cwd);
@@ -356,6 +364,7 @@ it.effect("automatic pull only updates enabled, behind, clean default-branch che
     ).pipe(Effect.provideService(GitVcsDriver.GitVcsDriver, git));
 
     assert.deepStrictEqual(pulled, ["/clean"]);
+    assert.deepStrictEqual(workingTreeReads.toSorted(), ["/clean", "/dirty"]);
 
     pulled.length = 0;
     yield* ServerRuntimeStartup.autoPullProjects(
