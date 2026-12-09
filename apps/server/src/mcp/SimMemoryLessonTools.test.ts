@@ -3,6 +3,7 @@ import { expect, it } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  NodeId,
   ProjectId,
   ProviderInstanceId,
   ThreadId,
@@ -65,9 +66,23 @@ const makeLayer = (
   options?: {
     readonly client?: McpInvocationContext.McpInvocationScope["client"];
     readonly additionalWorkspaceRoots?: ReadonlyArray<string>;
+    readonly delegatedRole?: string;
   },
 ) => {
-  const shell = { ...liveThreadShell(threadId), projectId };
+  const parentThreadId = ThreadId.make("thread:sim-memory-parent");
+  const shell = {
+    ...liveThreadShell(threadId),
+    projectId,
+    ...(options?.delegatedRole !== undefined
+      ? {
+          lineage: {
+            rootThreadId: parentThreadId,
+            parentThreadId,
+            relationshipToParent: "subagent" as const,
+          },
+        }
+      : {}),
+  };
   const row = (id: ProjectId, root: string) => ({ projectId: id, workspaceRoot: root });
   const baseServices = Layer.mergeAll(
     ServerConfig.layerTest(workspaceRoot, { prefix: "ec-sim-lesson-tools-" }),
@@ -97,8 +112,24 @@ const makeLayer = (
     }),
     Layer.mock(ThreadManagement.ThreadManagementService)({
       getThreadShell: (id) => Effect.succeed(id === threadId ? shell : null),
-      getThreadRecords: (id) =>
-        Effect.succeed(idleThreadProjection(id === threadId ? shell : liveThreadShell(id))),
+      getThreadRecords: (id) => {
+        if (id === parentThreadId && options?.delegatedRole !== undefined) {
+          const parentShell = { ...liveThreadShell(parentThreadId), projectId };
+          return Effect.succeed({
+            ...idleThreadProjection(parentShell),
+            subagents: [
+              {
+                id: NodeId.make("task:sim-ro-delegate"),
+                childThreadId: threadId,
+                assignedRole: options.delegatedRole,
+                prompt: `Role: ${options.delegatedRole}`,
+                status: "running",
+              },
+            ],
+          } as never);
+        }
+        return Effect.succeed(idleThreadProjection(id === threadId ? shell : liveThreadShell(id)));
+      },
       getProjectThreadRecords: () =>
         Effect.succeed({
           thread: shell,
@@ -364,6 +395,63 @@ it.effect(
           });
           expect((observeDenied as { code?: unknown }).code).toBe("capability_denied");
         }).pipe(Effect.provide(readOnlyLayer));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([
+  "design",
+  "review",
+  "planner",
+  "inspector",
+  "architect",
+  "researcher",
+  "performance-specialist",
+])(
+  "denies ec_lesson_add, ec_lesson_revise, and ec_lesson_record_observation for delegated %s threads",
+  (delegatedRole) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: `ec-sim-ro-${delegatedRole}-ws-` }),
+        );
+        const otherRoot = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: `ec-sim-ro-${delegatedRole}-other-` }),
+        );
+
+        const delegatedLayer = makeLayer(root, otherRoot, { delegatedRole });
+        yield* Effect.gen(function* () {
+          const readResult = yield* call("ec_lesson_read", { root, includeAll: true });
+          expect(readResult?.lessons).toEqual([]);
+
+          const searchResult = yield* call("ec_lesson_search", { root, query: "anything" });
+          expect(searchResult?.lessons).toEqual([]);
+
+          const addDenied = yield* callFailure("ec_lesson_add", {
+            root,
+            text: `Delegated ${delegatedRole} must not add lessons.`,
+          });
+          expect((addDenied as { code?: unknown }).code).toBe("capability_denied");
+
+          const reviseDenied = yield* callFailure("ec_lesson_revise", {
+            root,
+            id: "00000001",
+            expectedRevision: 1,
+            mode: "update_in_place",
+            text: `Delegated ${delegatedRole} must not revise lessons.`,
+          });
+          expect((reviseDenied as { code?: unknown }).code).toBe("capability_denied");
+
+          const observeDenied = yield* callFailure("ec_lesson_record_observation", {
+            root,
+            id: "00000001",
+            model: "gpt-5",
+            result: "fail",
+            summary: `Delegated ${delegatedRole} must not observe lessons.`,
+          });
+          expect((observeDenied as { code?: unknown }).code).toBe("capability_denied");
+        }).pipe(Effect.provide(delegatedLayer));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
