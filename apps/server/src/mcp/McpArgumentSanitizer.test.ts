@@ -330,7 +330,7 @@ describe("sanitizeToolArguments", () => {
     });
   });
 
-  it("leaves a conflicting saved ec_diff root and its paths for the handler to reject", () => {
+  it("does not rebase saved ec_diff paths against a supplied root", () => {
     const args = {
       receiptId: "rcpt_saved",
       root: "C:\\Github\\EgressCode\\apps\\server",
