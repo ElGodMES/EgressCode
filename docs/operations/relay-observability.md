@@ -142,8 +142,8 @@ largest caller). Slow Postgres instead points at the database or Hyperdrive.
 recent relay deploys before suspecting hosts: a host-side problem does not move this many
 environments at once.
 
-**Push delivery failing.** Look at the `relay.apns_deliveries.process_signed_job` or `relay.fcm.process`
-error messages. An expired APNs key or FCM service account fails every job.
+**Push delivery failing.** Look at the `relay.apns_deliveries.process_signed_job` error messages.
+An expired APNs key can fail every job.
 
 **Cloudflare API rate limited / near its limit.** The warning fires on sustained 429s; the page fires
 when they are frequent enough to stall provisioning. Compare the call volume on the dashboard with the
@@ -165,6 +165,26 @@ see [Managed tunnel cleanup rollout](release.md#managed-tunnel-cleanup-rollout).
 **Links degraded / database slow.** Warnings for slow degradation. Link failures above 20% over six
 hours have so far meant provisioning running into the 9 s deadline, with Postgres latency as the
 usual cause.
+
+## Retiring the legacy Android push queues
+
+Roll out per relay stage in two deployments. The relay workflow deploys on pushes to `main`.
+Keep the retirement revision off `main` until the production drain evidence is recorded.
+
+1. First deploy an intermediate revision with no FCM producers or credentials in the runtime.
+   Retain the existing `RelayFcmDeliveryQueue` and `RelayFcmDeliveryDeadLetterQueue` resource
+   identities and consumer binding. In its batch handler, explicitly acknowledge each message
+   without parsing its body, retrying it, or contacting Firebase. Keep the APNs consumer, DLQ,
+   and cron unchanged.
+2. Confirm there are no remaining writers, and verify that backlog and in-flight deliveries
+   have reached zero after the existing retry window. Record the stage, queue counts and time,
+   and the old DLQ disposition. Archive its messages securely if retained, or record approval
+   to discard them. Do not redrive them into APNs. Only then deploy the revision removing the FCM
+   resources and revoke the old Firebase key and remove the unused GitHub secret.
+
+Verify an iPhone alert and Live Activity update/end in staging before approving production.
+Check the APNs queue remains connected to its original DLQ and EC Connect still serves its
+existing endpoints.
 
 ## Mobile crashes and errors
 

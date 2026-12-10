@@ -20,10 +20,8 @@ import * as AgentActivityRows from "./AgentActivityRows.ts";
 import * as EnvironmentLinks from "../environments/EnvironmentLinks.ts";
 import * as LiveActivities from "./LiveActivities.ts";
 import * as ApnsDeliveries from "./ApnsDeliveries.ts";
-import * as FcmDeliveries from "./FcmDeliveries.ts";
 
 export type AgentActivityPublishError =
-  | FcmDeliveries.FcmDeliveryError
   | AgentActivityRows.AgentActivityRowUpsertPersistenceError
   | AgentActivityRows.AgentActivityRowDeletePersistenceError
   | AgentActivityRows.AgentActivityRowListPersistenceError
@@ -56,7 +54,6 @@ const make = Effect.gen(function* () {
   const links = yield* EnvironmentLinks.EnvironmentLinks;
   const liveActivities = yield* LiveActivities.LiveActivities;
   const apnsDeliveries = yield* ApnsDeliveries.ApnsDeliveries;
-  const fcmDeliveries = yield* FcmDeliveries.FcmDeliveries;
 
   const publishForDeliveryUser = Effect.fnUntraced(function* (input: {
     readonly deliveryUser: EnvironmentLinks.AgentAwarenessDeliveryUserRecord;
@@ -68,7 +65,7 @@ const make = Effect.gen(function* () {
     // so skip the per-user activity query otherwise.
     const liveActivityAggregate =
       input.deliveryUser.liveActivitiesEnabled &&
-      targets.some((target) => target.platform !== "android" && target.activity_push_token)
+      targets.some((target) => target.activity_push_token)
         ? makeAggregateState({
             activeStates: yield* rows.listForUser({ userId: input.deliveryUser.userId }),
             terminalState: input.state && isTerminalPhase(input.state) ? input.state : null,
@@ -77,17 +74,13 @@ const make = Effect.gen(function* () {
         : null;
     return yield* Effect.forEach(
       targets,
-      Effect.fnUntraced(function* (target) {
-        if (target.platform === "android") {
-          return yield* fcmDeliveries.enqueue({ target, state: input.state });
-        }
-        return yield* apnsDeliveries.sendForTarget({
+      (target) =>
+        apnsDeliveries.sendForTarget({
           target,
           aggregate: liveActivityAggregate,
           state: input.deliveryUser.notificationsEnabled ? input.state : null,
           nowMs: input.nowMs,
-        });
-      }),
+        }),
       { concurrency: 4 },
     );
   });
@@ -100,20 +93,10 @@ const make = Effect.gen(function* () {
         "relay.mobile.device_id": input.deviceId,
         "relay.operation": "replayForLiveActivityRegistration",
       });
-      const { activeStates, targets } = yield* Effect.all(
-        {
-          activeStates: rows.listForUser({ userId: input.userId }),
-          targets: liveActivities.listTargets({ userId: input.userId }),
-        },
-        { concurrency: 2 },
-      );
-      const target = targets.find((row) => row.device_id === input.deviceId) ?? null;
-      if (target === null) {
-        return null;
-      }
-      if (target.platform === "android") {
-        return yield* fcmDeliveries.enqueue({ target, state: null, replay: true });
-      }
+      const targets = yield* liveActivities.listTargets({ userId: input.userId });
+      const target = targets.find((row) => row.device_id === input.deviceId);
+      if (!target) return null;
+      const activeStates = yield* rows.listForUser({ userId: input.userId });
       const now = yield* DateTime.now;
       const aggregate = makeAggregateState({
         activeStates,

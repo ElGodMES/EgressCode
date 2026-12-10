@@ -37,6 +37,9 @@ describe("LiveActivities", () => {
     const insertedValues: Array<Record<string, unknown>> = [];
     const conflictSets: Array<Record<string, unknown> | undefined> = [];
     const fakeDb = {
+      $client: { withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect },
+      execute: () => Effect.void,
+      delete: () => ({ where: () => ({ returning: () => Effect.succeed([]) }) }),
       select: () => ({
         from: () => ({
           where: () =>

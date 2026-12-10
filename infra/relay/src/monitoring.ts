@@ -101,11 +101,11 @@ const relayMonitors: ReadonlyArray<RelayMonitor> = [
     severity: "page",
     name: "EC Connect relay: push delivery failing",
     description:
-      "Share of APNs and FCM delivery jobs failing over 15 min, e.g. an expired APNs key or FCM credential. Healthy: APNs under 0.3%, FCM under 4%.",
+      "Share of APNs delivery jobs failing over 15 min, e.g. an expired APNs key. Healthy: under 0.3%.",
     query: (dataset) =>
       [
         `['${dataset}']`,
-        `| where name in ("relay.apns_deliveries.process_signed_job", "relay.fcm.process")`,
+        `| where name == "relay.apns_deliveries.process_signed_job"`,
         `| summarize total = count(), failed = countif(error == true)`,
         `| project failure_pct = iff(total >= 100, 100.0 * failed / total, 0.0)`,
       ].join("\n"),
@@ -267,7 +267,7 @@ const relayDashboardCharts = (dataset: string): ReadonlyArray<QueryChart> => {
     timeSeries(
       "push",
       "Push delivery jobs",
-      `${source}\n| where name in ("relay.apns_deliveries.process_signed_job", "relay.fcm.process")\n| summarize delivered = countif(error != true), failed = countif(error == true) by bin_auto(_time), service = iff(name == "relay.fcm.process", "fcm", "apns")`,
+      `${source}\n| where name == "relay.apns_deliveries.process_signed_job"\n| summarize delivered = countif(error != true), failed = countif(error == true) by bin_auto(_time)`,
     ),
     timeSeries(
       "tunnel-cleanup",

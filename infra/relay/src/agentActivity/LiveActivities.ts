@@ -141,74 +141,93 @@ const make = Effect.gen(function* () {
       yield* Effect.annotateCurrentSpan({
         "relay.mobile.device_id": input.registration.deviceId,
       });
-      yield* Effect.gen(function* () {
-        const updatedAt = DateTime.formatIso(yield* DateTime.now);
-        const registration = input.registration;
-        const [current] = yield* db
-          .select({
-            activityPushToken: relayLiveActivities.activityPushToken,
-            remoteStartedAt: relayLiveActivities.remoteStartedAt,
-          })
-          .from(relayLiveActivities)
-          .where(
-            and(
-              eq(relayLiveActivities.userId, input.userId),
-              eq(relayLiveActivities.deviceId, registration.deviceId),
-            ),
-          );
-        // Foreground token refresh must retain the original arming time or grace can swallow an owed end event.
-        const armedAt =
-          (current?.activityPushToken === registration.activityPushToken
-            ? current.remoteStartedAt
-            : null) ?? updatedAt;
+      const registration = input.registration;
+      yield* db.$client
+        .withTransaction(
+          Effect.gen(function* () {
+            yield* db.execute(
+              sql`select pg_advisory_xact_lock(hashtext(${`relay-device:${input.userId}`}), hashtext(${registration.deviceId}))`,
+            );
+            const updatedAt = DateTime.formatIso(yield* DateTime.now);
+            // Live Activity registration is iOS-only. Retire the old platform before arming its replacement.
+            const retiredNonIosDevices = yield* db
+              .delete(relayMobileDevices)
+              .where(
+                and(
+                  eq(relayMobileDevices.userId, input.userId),
+                  eq(relayMobileDevices.deviceId, registration.deviceId),
+                  sql`${relayMobileDevices.platform} <> 'ios'`,
+                ),
+              )
+              .returning({ deviceId: relayMobileDevices.deviceId });
+            const [current] = yield* db
+              .select({
+                activityPushToken: relayLiveActivities.activityPushToken,
+                remoteStartedAt: relayLiveActivities.remoteStartedAt,
+              })
+              .from(relayLiveActivities)
+              .where(
+                and(
+                  eq(relayLiveActivities.userId, input.userId),
+                  eq(relayLiveActivities.deviceId, registration.deviceId),
+                ),
+              );
+            // Foreground token refresh must retain the original arming time or grace can swallow an owed end event.
+            const armedAt =
+              (retiredNonIosDevices.length === 0 &&
+              current?.activityPushToken === registration.activityPushToken
+                ? current.remoteStartedAt
+                : null) ?? updatedAt;
 
-        yield* db
-          .update(relayLiveActivities)
-          .set({
-            activityPushToken: null,
-            remoteStartQueuedAt: null,
-            remoteStartedAt: null,
-            endedAt: updatedAt,
-            updatedAt,
-          })
-          .where(eq(relayLiveActivities.activityPushToken, registration.activityPushToken));
+            yield* db
+              .update(relayLiveActivities)
+              .set({
+                activityPushToken: null,
+                remoteStartQueuedAt: null,
+                remoteStartedAt: null,
+                endedAt: updatedAt,
+                updatedAt,
+              })
+              .where(eq(relayLiveActivities.activityPushToken, registration.activityPushToken));
 
-        yield* db
-          .insert(relayLiveActivities)
-          .values({
-            userId: input.userId,
-            deviceId: registration.deviceId,
-            activityPushToken: registration.activityPushToken,
-            remoteStartQueuedAt: null,
-            remoteStartedAt: armedAt,
-            endedAt: null,
-            lastAggregateJson: null,
-            lastLiveActivityDeliveryAt: null,
-            createdAt: updatedAt,
-            updatedAt,
-          })
-          .onConflictDoUpdate({
-            target: [relayLiveActivities.userId, relayLiveActivities.deviceId],
-            set: {
-              activityPushToken: registration.activityPushToken,
-              remoteStartQueuedAt: null,
-              remoteStartedAt: armedAt,
-              endedAt: null,
-              lastAggregateJson: null,
-              lastLiveActivityDeliveryAt: null,
-              updatedAt,
-            },
-          });
-      }).pipe(
-        Effect.mapError(
-          (cause) =>
-            new LiveActivityRegistrationPersistenceError({
-              userId: input.userId,
-              deviceId: input.registration.deviceId,
-              cause,
-            }),
-        ),
-      );
+            yield* db
+              .insert(relayLiveActivities)
+              .values({
+                userId: input.userId,
+                deviceId: registration.deviceId,
+                activityPushToken: registration.activityPushToken,
+                remoteStartQueuedAt: null,
+                remoteStartedAt: armedAt,
+                endedAt: null,
+                lastAggregateJson: null,
+                lastLiveActivityDeliveryAt: null,
+                createdAt: updatedAt,
+                updatedAt,
+              })
+              .onConflictDoUpdate({
+                target: [relayLiveActivities.userId, relayLiveActivities.deviceId],
+                set: {
+                  activityPushToken: registration.activityPushToken,
+                  remoteStartQueuedAt: null,
+                  remoteStartedAt: armedAt,
+                  endedAt: null,
+                  lastAggregateJson: null,
+                  lastLiveActivityDeliveryAt: null,
+                  updatedAt,
+                },
+              });
+          }),
+        )
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new LiveActivityRegistrationPersistenceError({
+                userId: input.userId,
+                deviceId: input.registration.deviceId,
+                cause,
+              }),
+          ),
+        );
     }),
 
     listTargets: Effect.fn("relay.live_activities.list_targets")(function* (input) {
@@ -239,7 +258,9 @@ const make = Effect.gen(function* () {
             eq(relayLiveActivities.deviceId, relayMobileDevices.deviceId),
           ),
         )
-        .where(eq(relayMobileDevices.userId, input.userId))
+        .where(
+          and(eq(relayMobileDevices.userId, input.userId), eq(relayMobileDevices.platform, "ios")),
+        )
         .pipe(
           Effect.flatMap((rows) =>
             Effect.forEach(
@@ -279,6 +300,14 @@ const make = Effect.gen(function* () {
             device_id: relayLiveActivities.deviceId,
           })
           .from(relayLiveActivities)
+          .innerJoin(
+            relayMobileDevices,
+            and(
+              eq(relayMobileDevices.userId, relayLiveActivities.userId),
+              eq(relayMobileDevices.deviceId, relayLiveActivities.deviceId),
+              eq(relayMobileDevices.platform, "ios"),
+            ),
+          )
           .where(
             and(
               isNotNull(relayLiveActivities.activityPushToken),

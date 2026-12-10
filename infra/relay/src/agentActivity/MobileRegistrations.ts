@@ -53,6 +53,7 @@ const make = Effect.gen(function* () {
         "relay.mobile.device_id": input.payload.deviceId,
         "relay.mobile.platform": input.payload.platform,
       });
+      if (input.payload.platform === "android") return { ok: true as const };
       yield* devices.register({ userId: input.userId, registration: input.payload });
       yield* publisher
         .replayForLiveActivityRegistration({

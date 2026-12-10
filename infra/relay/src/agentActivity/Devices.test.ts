@@ -5,12 +5,12 @@ import * as Layer from "effect/Layer";
 import * as RelayDb from "../db.ts";
 import * as Devices from "./Devices.ts";
 
-const deviceRow = (pushToken: string | null) => ({
+const deviceRow = (platform: "ios" | "android", pushToken: string | null) => ({
   deviceId: "device-1",
-  label: "Pixel 9",
-  platform: "android",
-  iosMajorVersion: null,
-  androidApiLevel: 36,
+  label: "Phone",
+  platform,
+  iosMajorVersion: platform === "ios" ? 18 : null,
+  androidApiLevel: platform === "android" ? 36 : null,
   appVersion: "2.2.0",
   pushToken,
   preferences: {
@@ -26,22 +26,27 @@ const deviceRow = (pushToken: string | null) => ({
 
 describe("Devices", () => {
   it.effect.each([
-    [null, false],
-    ["fcm-token", true],
-  ] as const)("lists notifications for push token %s as enabled: %s", ([pushToken, enabled]) => {
-    const fakeDb = {
-      select: () => ({
-        from: () => ({ where: () => Effect.succeed([deviceRow(pushToken)]) }),
-      }),
-    } as unknown as RelayDb.RelayDb["Service"];
+    ["ios", null, false],
+    ["ios", "apns-token", true],
+    ["android", "fcm-token", false],
+  ] as const)(
+    "lists %s notifications for push token %s as enabled: %s",
+    ([platform, pushToken, enabled]) => {
+      const fakeDb = {
+        select: () => ({
+          from: () => ({ where: () => Effect.succeed([deviceRow(platform, pushToken)]) }),
+        }),
+      } as unknown as RelayDb.RelayDb["Service"];
 
-    return Effect.gen(function* () {
-      const devices = yield* Devices.Devices;
-      const [device] = yield* devices.listForUser({ userId: "user-1" });
+      return Effect.gen(function* () {
+        const devices = yield* Devices.Devices;
+        const [device] = yield* devices.listForUser({ userId: "user-1" });
 
-      expect(device?.notifications.enabled).toBe(enabled);
-    }).pipe(
-      Effect.provide(Devices.layer.pipe(Layer.provide(Layer.succeed(RelayDb.RelayDb, fakeDb)))),
-    );
-  });
+        expect(device?.notifications.enabled).toBe(enabled);
+        expect(device?.liveActivities.enabled).toBe(platform === "ios");
+      }).pipe(
+        Effect.provide(Devices.layer.pipe(Layer.provide(Layer.succeed(RelayDb.RelayDb, fakeDb)))),
+      );
+    },
+  );
 });

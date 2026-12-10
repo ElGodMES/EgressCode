@@ -7,8 +7,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
-import { and, eq } from "drizzle-orm";
-import { sql } from "drizzle-orm";
+import { and, eq, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 
 import * as RelayDb from "../db.ts";
 import { relayLiveActivities, relayMobileDevices } from "../persistence/schema.ts";
@@ -70,6 +69,12 @@ export class Devices extends Context.Service<
   }
 >()("eccode-relay/agentActivity/Devices") {}
 
+const isDeviceRegistrationPersistenceError = Schema.is(DeviceRegistrationPersistenceError);
+
+// Partial re-registration may keep routing only for the original transport.
+const keepSamePlatform = (incoming: SQL, stored: SQLWrapper) =>
+  sql`coalesce(${incoming}, case when excluded.platform = ${relayMobileDevices.platform} then ${stored} end)`;
+
 const make = Effect.gen(function* () {
   const db = yield* RelayDb.RelayDb;
 
@@ -81,92 +86,98 @@ const make = Effect.gen(function* () {
       const updatedAt = DateTime.formatIso(yield* DateTime.now);
       const registration = input.registration;
 
-      // Alchemy's lazy drizzle proxies become Effects only at yield*; Effect.all sends raw proxies into a spinning fiber.
-      if (registration.pushToken) {
-        yield* db
-          .update(relayMobileDevices)
-          .set({ pushToken: null, updatedAt })
-          .where(eq(relayMobileDevices.pushToken, registration.pushToken))
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new DeviceRegistrationPersistenceError({
-                  userId: input.userId,
-                  deviceId: registration.deviceId,
-                  stage: "claim-push-token",
-                  cause,
-                }),
-            ),
-          );
-      }
-      if (registration.pushToStartToken) {
-        yield* db
-          .update(relayMobileDevices)
-          .set({ pushToStartToken: null, updatedAt })
-          .where(eq(relayMobileDevices.pushToStartToken, registration.pushToStartToken))
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new DeviceRegistrationPersistenceError({
-                  userId: input.userId,
-                  deviceId: registration.deviceId,
-                  stage: "claim-push-to-start-token",
-                  cause,
-                }),
-            ),
-          );
-      }
+      const registrationError =
+        (stage: DeviceRegistrationPersistenceError["stage"]) => (cause: unknown) =>
+          new DeviceRegistrationPersistenceError({
+            userId: input.userId,
+            deviceId: registration.deviceId,
+            stage,
+            cause,
+          });
 
-      yield* db
-        .insert(relayMobileDevices)
-        .values({
-          userId: input.userId,
-          deviceId: registration.deviceId,
-          label: registration.label,
-          platform: registration.platform,
-          iosMajorVersion: registration.iosMajorVersion ?? null,
-          androidApiLevel: registration.androidApiLevel ?? null,
-          appVersion: registration.appVersion ?? null,
-          bundleId: registration.bundleId ?? null,
-          apsEnvironment: registration.apsEnvironment ?? null,
-          pushToken: registration.pushToken ?? null,
-          pushToStartToken: registration.pushToStartToken ?? null,
-          preferencesJson: registration.preferences,
-          createdAt: updatedAt,
-          updatedAt,
-        })
-        .onConflictDoUpdate({
-          target: [relayMobileDevices.userId, relayMobileDevices.deviceId],
-          set: {
-            platform: registration.platform,
-            label: registration.label,
-            iosMajorVersion: registration.iosMajorVersion ?? null,
-            androidApiLevel: registration.androidApiLevel ?? null,
-            appVersion: registration.appVersion ?? null,
-            // Older builds must preserve newer routing fields on re-registration.
-            bundleId: sql`coalesce(excluded.bundle_id, ${relayMobileDevices.bundleId})`,
-            apsEnvironment: sql`coalesce(
-                excluded.aps_environment,
-                ${relayMobileDevices.apsEnvironment}
-              )`,
-            pushToken: sql`coalesce(excluded.push_token, ${relayMobileDevices.pushToken})`,
-            pushToStartToken: sql`coalesce(
-                excluded.push_to_start_token,
-                ${relayMobileDevices.pushToStartToken}
-              )`,
-            preferencesJson: registration.preferences,
-            updatedAt,
-          },
-        })
-        .pipe(
-          Effect.mapError(
-            (cause) =>
-              new DeviceRegistrationPersistenceError({
+      yield* db.$client
+        .withTransaction(
+          Effect.gen(function* () {
+            // Serialize registrations for the same device, even when its device row does not exist yet.
+            yield* db.execute(
+              sql`select pg_advisory_xact_lock(hashtext(${`relay-device:${input.userId}`}), hashtext(${registration.deviceId}))`,
+            );
+            if (registration.pushToken) {
+              yield* db
+                .update(relayMobileDevices)
+                .set({ pushToken: null, updatedAt })
+                .where(eq(relayMobileDevices.pushToken, registration.pushToken))
+                .pipe(Effect.mapError(registrationError("claim-push-token")));
+            }
+            if (registration.pushToStartToken) {
+              yield* db
+                .update(relayMobileDevices)
+                .set({ pushToStartToken: null, updatedAt })
+                .where(eq(relayMobileDevices.pushToStartToken, registration.pushToStartToken))
+                .pipe(Effect.mapError(registrationError("claim-push-to-start-token")));
+            }
+            yield* db.delete(relayLiveActivities).where(
+              and(
+                eq(relayLiveActivities.userId, input.userId),
+                eq(relayLiveActivities.deviceId, registration.deviceId),
+                sql`exists (
+                  select 1 from ${relayMobileDevices}
+                  where ${relayMobileDevices.userId} = ${input.userId}
+                    and ${relayMobileDevices.deviceId} = ${registration.deviceId}
+                    and ${relayMobileDevices.platform} <> ${registration.platform}
+                )`,
+              ),
+            );
+            yield* db
+              .insert(relayMobileDevices)
+              .values({
                 userId: input.userId,
                 deviceId: registration.deviceId,
-                stage: "upsert-device",
-                cause,
-              }),
+                label: registration.label,
+                platform: registration.platform,
+                iosMajorVersion: registration.iosMajorVersion ?? null,
+                androidApiLevel: registration.androidApiLevel ?? null,
+                appVersion: registration.appVersion ?? null,
+                bundleId: registration.bundleId ?? null,
+                apsEnvironment: registration.apsEnvironment ?? null,
+                pushToken: registration.pushToken ?? null,
+                pushToStartToken: registration.pushToStartToken ?? null,
+                preferencesJson: registration.preferences,
+                createdAt: updatedAt,
+                updatedAt,
+              })
+              .onConflictDoUpdate({
+                target: [relayMobileDevices.userId, relayMobileDevices.deviceId],
+                set: {
+                  platform: registration.platform,
+                  label: registration.label,
+                  iosMajorVersion: registration.iosMajorVersion ?? null,
+                  androidApiLevel: registration.androidApiLevel ?? null,
+                  appVersion: registration.appVersion ?? null,
+                  bundleId: keepSamePlatform(sql`excluded.bundle_id`, relayMobileDevices.bundleId),
+                  apsEnvironment: keepSamePlatform(
+                    sql`excluded.aps_environment`,
+                    relayMobileDevices.apsEnvironment,
+                  ),
+                  pushToken: keepSamePlatform(
+                    sql`excluded.push_token`,
+                    relayMobileDevices.pushToken,
+                  ),
+                  pushToStartToken: keepSamePlatform(
+                    sql`excluded.push_to_start_token`,
+                    relayMobileDevices.pushToStartToken,
+                  ),
+                  preferencesJson: registration.preferences,
+                  updatedAt,
+                },
+              });
+          }),
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            isDeviceRegistrationPersistenceError(cause)
+              ? cause
+              : registrationError("upsert-device")(cause),
           ),
         );
     }),
@@ -242,14 +253,17 @@ const make = Effect.gen(function* () {
         appVersion: row.appVersion,
         notifications: {
           // Clients keep the preference on while the device has no token; nothing is delivered then.
-          enabled: row.preferences.notificationsEnabled && row.pushToken !== null,
+          enabled:
+            row.platform === "ios" &&
+            row.preferences.notificationsEnabled &&
+            row.pushToken !== null,
           notifyOnApproval: row.preferences.notifyOnApproval,
           notifyOnInput: row.preferences.notifyOnInput,
           notifyOnCompletion: row.preferences.notifyOnCompletion,
           notifyOnFailure: row.preferences.notifyOnFailure,
         },
         liveActivities: {
-          enabled: row.preferences.liveActivitiesEnabled,
+          enabled: row.platform === "ios" && row.preferences.liveActivitiesEnabled,
         },
         updatedAt: row.updatedAt,
       }));
