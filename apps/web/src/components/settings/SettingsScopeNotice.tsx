@@ -23,6 +23,28 @@ import {
   settingsScopeProjectMachines,
 } from "./settingsScopeAxis";
 
+export function ServerSettingsSectionBoundary({ children }: { children: ReactNode }) {
+  const { scope, connectedEnvironments } = useSettingsScope();
+  const gt = useGT();
+  if (scope.kind === "unavailable") {
+    return (
+      <SettingsScopeNotice inline target="environment">
+        {scope.message}
+      </SettingsScopeNotice>
+    );
+  }
+  if (scope.kind !== "all" && connectedEnvironments.length === 0) {
+    return (
+      <p role="status" className="px-3 text-sm text-muted-foreground sm:px-4">
+        {scope.kind === "environment"
+          ? gt("Reconnect {label} to change its settings.", { label: scope.label })
+          : gt("Reconnect an environment to change its settings.")}
+      </p>
+    );
+  }
+  return children;
+}
+
 interface ScopeChoice {
   label: string;
   secondary?: string;

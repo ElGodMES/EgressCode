@@ -435,11 +435,9 @@ it("commits role renames on blur and preserves usageSaver when resetting adaptiv
     | Partial<UnifiedSettings>
     | undefined;
   expect(adaptivePatch?.adaptiveExecution).toEqual({
-    ...DEFAULT_UNIFIED_SETTINGS.adaptiveExecution,
-    usageSaver: {
-      mode: "efficiency-first",
-      preserveVerificationQuality: false,
-    },
+    executionMode: DEFAULT_UNIFIED_SETTINGS.adaptiveExecution.executionMode,
+    capabilities: DEFAULT_UNIFIED_SETTINGS.adaptiveExecution.capabilities,
+    orchestrationPolicy: DEFAULT_UNIFIED_SETTINGS.adaptiveExecution.orchestrationPolicy,
   });
 });
 

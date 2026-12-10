@@ -11723,6 +11723,7 @@ const make = Effect.gen(function* () {
                 parent.thread.projectId,
               ).settings;
               const orchestrationPolicy =
+                resolvedProjectSettings.adaptiveExecution?.orchestrationPolicy ??
                 settings.adaptiveExecution?.orchestrationPolicy ??
                 DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY;
               effectiveUsageSaver =

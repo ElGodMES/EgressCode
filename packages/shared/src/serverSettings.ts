@@ -1,5 +1,9 @@
 import type { ModelPreferences } from "@egresscode/contracts/settings";
 import {
+  type AdaptiveExecutionSettings,
+  type AdaptiveExecutionSettingsPatch,
+  DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+  DEFAULT_USAGE_SAVER_SETTINGS,
   DEFAULT_MODEL_BY_PROVIDER,
   DEFAULT_TEXT_GENERATION_MODEL,
   DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
@@ -18,12 +22,16 @@ import {
   type ProjectId,
   type ProjectScopedServerSettingKey,
   ProjectSettingsOverrides,
+  type ProjectSettingsOverridesPatch,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
   ServerSettings,
   legacyTeam2Assignments,
   type ServerSettingsPatch,
+  type UsageSaverCustomBudget,
+  type UsageSaverSettings,
+  type UsageSaverSettingsPatch,
   withIdleCompaction,
 } from "@egresscode/contracts";
 import * as Option from "effect/Option";
@@ -334,9 +342,46 @@ export function syncAgentTeamsFromLegacyFields<T extends AgentTeamSettingsFields
   };
 }
 
+function applyUsageSaverBudgetPatch(
+  current: UsageSaverSettings,
+  patch: UsageSaverSettingsPatch,
+): UsageSaverSettings {
+  const { customBudget: currentBudget, ...currentSettings } = current;
+  const { customBudget: budgetPatch, ...settings } = patch;
+  const next = deepMerge({ ...DEFAULT_USAGE_SAVER_SETTINGS, ...currentSettings }, settings);
+
+  if (budgetPatch === undefined) {
+    return currentBudget === undefined ? next : { ...next, customBudget: currentBudget };
+  }
+  if (budgetPatch === null) return next;
+
+  const budget = { ...currentBudget };
+  for (const key of Object.keys(budgetPatch) as (keyof UsageSaverCustomBudget)[]) {
+    const value = budgetPatch[key];
+    if (value === null) delete budget[key];
+    else if (value !== undefined) budget[key] = value;
+  }
+  return Object.keys(budget).length > 0 ? { ...next, customBudget: budget } : next;
+}
+
+function applyAdaptiveExecutionPatch(
+  current: AdaptiveExecutionSettings,
+  patch: AdaptiveExecutionSettingsPatch,
+): AdaptiveExecutionSettings {
+  const { usageSaver, ...policy } = patch;
+  const base = deepMerge(DEFAULT_ADAPTIVE_EXECUTION_SETTINGS, current);
+  return {
+    ...deepMerge(base, policy),
+    usageSaver:
+      usageSaver === undefined
+        ? base.usageSaver
+        : applyUsageSaverBudgetPatch(base.usageSaver, usageSaver),
+  };
+}
+
 const knownProjectOverrideKeys = new Set(Object.keys(ProjectSettingsOverrides.fields));
 
-function pickOverrideKeys(entry: ProjectSettingsOverrides | undefined, known: boolean) {
+function pickOverrideKeys(entry: ProjectSettingsOverridesPatch | undefined, known: boolean) {
   return Object.fromEntries(
     Object.entries<unknown>(entry ?? {}).filter(
       ([key]) => knownProjectOverrideKeys.has(key) === known,
@@ -346,20 +391,37 @@ function pickOverrideKeys(entry: ProjectSettingsOverrides | undefined, known: bo
 
 // Older clients omit providerInstances during whole-entry replacement; preserve it to avoid wiping overrides.
 function mergeProjectSettingsOverridesPatch(
-  current: Readonly<Record<string, ProjectSettingsOverrides>>,
-  patch: Readonly<Record<string, ProjectSettingsOverrides | null>>,
+  current: ServerSettings,
+  patch: Readonly<Record<string, ProjectSettingsOverridesPatch | null>>,
 ): Record<string, ProjectSettingsOverrides> {
-  const next = new Map(Object.entries(current));
+  const next = new Map(Object.entries(current.projectSettingsOverrides));
   for (const [projectId, entry] of Object.entries(patch)) {
     if (entry === null) {
       next.delete(projectId);
       continue;
     }
-    const storedProviderInstances = current[projectId]?.providerInstances;
+    const stored = next.get(projectId);
+    const storedProviderInstances = stored?.providerInstances;
     next.set(projectId, {
       // Preserve downgraded storage, but reject new unknown writes so clients can detect unsupported settings.
-      ...pickOverrideKeys(current[projectId], false),
+      ...pickOverrideKeys(stored, false),
       ...pickOverrideKeys(entry, true),
+      ...(entry.usageSaver !== undefined
+        ? {
+            usageSaver: applyUsageSaverBudgetPatch(
+              stored?.usageSaver ?? current.usageSaver,
+              entry.usageSaver,
+            ),
+          }
+        : {}),
+      ...(entry.adaptiveExecution !== undefined
+        ? {
+            adaptiveExecution: applyAdaptiveExecutionPatch(
+              stored?.adaptiveExecution ?? current.adaptiveExecution,
+              entry.adaptiveExecution,
+            ),
+          }
+        : {}),
       ...(Object.hasOwn(entry, "providerInstances") || storedProviderInstances === undefined
         ? {}
         : { providerInstances: storedProviderInstances }),
@@ -410,7 +472,7 @@ function translateLegacyProjectOverridePatch(
   }
   const currentEntries: Readonly<Record<string, ProjectSettingsOverrides>> =
     current.projectSettingsOverrides;
-  const entries = new Map<string, ProjectSettingsOverrides | null>(
+  const entries = new Map<string, ProjectSettingsOverridesPatch | null>(
     Object.entries(rest.projectSettingsOverrides ?? {}),
   );
   // Canonical entries outrank legacy maps, including deliberately omitted keys.
@@ -422,7 +484,7 @@ function translateLegacyProjectOverridePatch(
     if (map === undefined) return;
     for (const [projectId, value] of Object.entries(map)) {
       if (canonicalProjectIds.has(projectId)) continue;
-      const entry: ProjectSettingsOverrides = {
+      const entry: ProjectSettingsOverridesPatch = {
         ...(entries.get(projectId) ?? currentEntries[projectId]),
       };
       if (value === null || value === undefined) {
@@ -486,6 +548,8 @@ export function applyServerSettingsPatch(
     usageModelAliases: usageModelAliasesPatch,
     // Entry replacement: deepMerge would keep keys the client meant to clear.
     projectSettingsOverrides: projectSettingsOverridesPatch,
+    usageSaver,
+    adaptiveExecution,
     projectAgentBrowserAccessOverrides: _legacyBrowserAccess,
     projectAutoPullOverrides: _legacyAutoPull,
     projectScriptOverrides: _legacyScripts,
@@ -583,6 +647,17 @@ export function applyServerSettingsPatch(
     ...next,
     favorites,
     providerModelPreferences: nextModelPreferences,
+    ...(usageSaver !== undefined
+      ? { usageSaver: applyUsageSaverBudgetPatch(current.usageSaver, usageSaver) }
+      : {}),
+    ...(adaptiveExecution !== undefined
+      ? {
+          adaptiveExecution: applyAdaptiveExecutionPatch(
+            current.adaptiveExecution,
+            adaptiveExecution,
+          ),
+        }
+      : {}),
     ...(worktreeCleanupPatch === undefined
       ? {}
       : {
@@ -669,10 +744,7 @@ export function applyServerSettingsPatch(
       ? {
           projectSettingsOverrides: Object.fromEntries(
             Object.entries(
-              mergeProjectSettingsOverridesPatch(
-                current.projectSettingsOverrides,
-                projectSettingsOverridesPatch,
-              ),
+              mergeProjectSettingsOverridesPatch(current, projectSettingsOverridesPatch),
             ).filter(([, entry]) => Object.keys(entry).length > 0),
           ),
         }

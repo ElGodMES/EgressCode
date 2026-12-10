@@ -16,7 +16,7 @@ import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScroll
 import { EmptyState } from "../../components/ui/EmptyState";
 import { useAuth, useUser } from "@clerk/expo";
 import { useNavigation, useNavigationState } from "@react-navigation/native";
-import { use, type ComponentProps } from "react";
+import { use } from "react";
 import { Platform, View } from "react-native";
 import { useNativeColumnLayoutMetrics } from "../../native/native-layout-metrics";
 import { deriveProjectGroupLabel } from "@egresscode/client-runtime/state/project-grouping";
@@ -28,9 +28,9 @@ import { useSavedRemoteConnections } from "../../state/use-remote-environment-re
 import { SettingsRow } from "./components/SettingsRow";
 import { SettingsSection, SettingsSidebarContext } from "./components/SettingsSection";
 import { SettingsScreen } from "./components/SettingsScreen";
-import type { SettingsPageTarget } from "./components/settings-page-targets";
 import { useSettingsEnvironmentMenu } from "./components/SettingsEnvironmentFilterHeader";
 import { useSettingsEnvironmentFilter } from "./settings-environment-filter";
+import { buildSettingsIndexSections, type SettingsListRow } from "./settings-index";
 import { filterSettingsSections } from "./settings-search";
 import { usePaneRole } from "../../components/ui/Pane";
 import { useGT, useMessages } from "gt-react-native";
@@ -102,13 +102,6 @@ export function SettingsListScreen(props: {
   );
 }
 
-type SettingsListRow = ComponentProps<typeof SettingsRow> & { readonly id: string };
-
-interface SettingsListSection {
-  readonly title?: string;
-  readonly rows: readonly SettingsListRow[];
-}
-
 function ConfiguredSettingsRouteScreen() {
   const gt = useGT();
   const navigation = useNavigation();
@@ -178,16 +171,8 @@ function SettingsList(props: { readonly connections: readonly SettingsListRow[] 
   const workspace = useWorkspaceTabs();
   const query = workspace?.state.tabs.settings.query ?? "";
   const overflowRows = useOverflowRows();
-  const indexSections = useSettingsIndexSections();
-  const sections = filterSettingsSections(
-    [
-      { rows: overflowRows },
-      { title: gt("Connections"), rows: props.connections },
-      ...indexSections,
-    ],
-    query,
-    m,
-  );
+  const indexSections = useSettingsIndexSections(props.connections, overflowRows);
+  const sections = filterSettingsSections(indexSections, query, m);
 
   return (
     <View collapsable={false} className="flex-1">
@@ -209,7 +194,7 @@ function SettingsList(props: { readonly connections: readonly SettingsListRow[] 
         {sections.length ? (
           sections.map((section, index) => (
             <SettingsSection key={section.title ?? `untitled-${index}`} title={section.title}>
-              {section.rows.map(({ id, ...row }) => (
+              {section.rows.map(({ id, searchOnly: _searchOnly, ...row }) => (
                 <SettingsRow key={id} {...row} />
               ))}
             </SettingsSection>
@@ -226,8 +211,12 @@ function SettingsList(props: { readonly connections: readonly SettingsListRow[] 
   );
 }
 
-function useSettingsIndexSections(): SettingsListSection[] {
+function useSettingsIndexSections(
+  connections: readonly SettingsListRow[],
+  overflow: readonly SettingsListRow[],
+) {
   const gt = useGT();
+  const m = useMessages();
   const { selectedTargets, projectGroups, selectedProjectKey } = useSettingsEnvironmentFilter();
   const noServerTargets = selectedTargets.length === 0;
   const selectedProject = projectGroups.find((group) => group.key === selectedProjectKey);
@@ -245,62 +234,16 @@ function useSettingsIndexSections(): SettingsListSection[] {
           members: scopedProjectMembers,
         })
       : (selectedProject?.label ?? gt("Unavailable project"));
-  const page = (
-    target: SettingsPageTarget,
-    icon: SettingsListRow["icon"],
-    label: string,
-    extra?: Pick<SettingsListRow, "disabled" | "value">,
-  ): SettingsListRow => ({ id: target, icon, label, target, ...extra });
-  const serverPage = (target: SettingsPageTarget, icon: SettingsListRow["icon"], label: string) =>
-    page(target, icon, label, { disabled: noServerTargets });
-  // The same pages and groups as Settings on web, minus what mobile has no setting for.
-  return [
+  return buildSettingsIndexSections(
     {
-      rows: [
-        page("SettingsOrganization", "gearshape", gt("General")),
-        page("SettingsAppearance", "paintbrush", gt("Appearance")),
-        page("SettingsFollowUp", "bubble.left.and.bubble.right", gt("Chat")),
-        ...(navigationCustomizationAvailable()
-          ? [page("SettingsNavigation", "line.3.horizontal", gt("Navigation tabs"))]
-          : []),
-        page("SettingsKeyboard", "keyboard", gt("Keyboard")),
-        page("SettingsVoice", "mic", gt("Voice")),
-      ],
+      connections,
+      overflow,
+      noServerTargets,
+      projectLabel: selectedProjectKey !== null ? projectLabel : undefined,
+      showNavigationTabs: navigationCustomizationAvailable(),
     },
-    {
-      title: gt("Agents"),
-      rows: [
-        serverPage("SettingsProviderAccounts", "person.crop.circle", gt("Providers")),
-        serverPage("SettingsThreads", "text.bubble", gt("Threads")),
-        page("SettingsScheduledTasks", "clock", gt("Scheduled tasks")),
-      ],
-    },
-    {
-      title: gt("Code"),
-      rows: [
-        page(
-          "SettingsProjectOverview",
-          "folder",
-          gt("Projects"),
-          selectedProjectKey !== null ? { value: projectLabel } : undefined,
-        ),
-        serverPage(
-          "SettingsEnvironmentSourceControl",
-          "arrow.triangle.branch",
-          gt("Source control & issues"),
-        ),
-        serverPage("SettingsWorktrees", "square.on.square", gt("Worktrees")),
-      ],
-    },
-    {
-      rows: [
-        serverPage("SettingsEnvironmentMaintenance", "arrow.clockwise", gt("Maintenance")),
-        page("SettingsLabs", "flask", gt("Labs")),
-        page("SettingsAbout", "info.circle", gt("About")),
-        page("SettingsArchive", "archivebox", gt("Archive")),
-      ],
-    },
-  ];
+    m,
+  );
 }
 
 function useOverflowRows(): SettingsListRow[] {

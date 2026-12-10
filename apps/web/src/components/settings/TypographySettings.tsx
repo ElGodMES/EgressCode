@@ -14,7 +14,7 @@ import {
 import * as Schema from "effect/Schema";
 import { useGT } from "gt-react";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
-import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings";
+import { updateClientSettings, useClientSettings } from "../../hooks/useSettings";
 import { isMacPlatform } from "../../lib/utils";
 import { Input } from "../ui/input";
 import {
@@ -58,7 +58,7 @@ function resolveFontDefaultFamilies() {
 
 function useFontDefaultFamilies() {
   const gt = useGT();
-  const settings = useScopedSettings();
+  const settings = useClientSettings();
   const [defaults] = useState(resolveFontDefaultFamilies);
   const sans = defaults.sans ?? gt("System default");
   return {
@@ -71,8 +71,8 @@ function useFontDefaultFamilies() {
 function InterfaceFontRow({ preview }: { preview?: ReactNode }) {
   const gt = useGT();
   const searchableSetting = useSearchableSetting();
-  const settings = useScopedSettings();
-  const updateSettings = useUpdateScopedSettings();
+  const settings = useClientSettings();
+  const updateSettings = updateClientSettings;
   const defaults = useFontDefaultFamilies();
   return (
     <FontFamilySettingsRow
@@ -105,8 +105,8 @@ function InterfaceFontRow({ preview }: { preview?: ReactNode }) {
 function PromptFontRow() {
   const gt = useGT();
   const searchableSetting = useSearchableSetting();
-  const settings = useScopedSettings();
-  const updateSettings = useUpdateScopedSettings();
+  const settings = useClientSettings();
+  const updateSettings = updateClientSettings;
   const defaults = useFontDefaultFamilies();
   return (
     <FontFamilySettingsRow
@@ -149,8 +149,8 @@ function CodeFontRow({
 }) {
   const gt = useGT();
   const searchableSetting = useSearchableSetting();
-  const settings = useScopedSettings();
-  const updateSettings = useUpdateScopedSettings();
+  const settings = useClientSettings();
+  const updateSettings = updateClientSettings;
   const defaults = useFontDefaultFamilies();
   return (
     <FontFamilySettingsRow
@@ -185,8 +185,8 @@ function CodeFontRow({
 function TerminalFontRow() {
   const gt = useGT();
   const searchableSetting = useSearchableSetting();
-  const settings = useScopedSettings();
-  const updateSettings = useUpdateScopedSettings();
+  const settings = useClientSettings();
+  const updateSettings = updateClientSettings;
   const defaults = useFontDefaultFamilies();
   return (
     <FontFamilySettingsRow
@@ -229,8 +229,8 @@ function TerminalFontRow() {
 function FontSmoothingRow() {
   const gt = useGT();
   const searchableSetting = useSearchableSetting();
-  const settings = useScopedSettings();
-  const updateSettings = useUpdateScopedSettings();
+  const settings = useClientSettings();
+  const updateSettings = updateClientSettings;
   if (!isMacPlatform(navigator.platform)) return null;
   return (
     <SettingsRow
@@ -260,8 +260,8 @@ function FontSmoothingRow() {
 function WordWrapRow() {
   const gt = useGT();
   const searchableSetting = useSearchableSetting();
-  const settings = useScopedSettings();
-  const updateSettings = useUpdateScopedSettings();
+  const settings = useClientSettings();
+  const updateSettings = updateClientSettings;
   return (
     <SettingsRow
       {...searchableSetting("word-wrap")}
@@ -324,7 +324,7 @@ function SeparateFontsRow({
 
 function SimpleFontRows() {
   const gt = useGT();
-  const settings = useScopedSettings();
+  const settings = useClientSettings();
   return (
     <>
       <InterfaceFontRow preview={<PromptFontPreview />} />

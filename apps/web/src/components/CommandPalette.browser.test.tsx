@@ -1,5 +1,6 @@
 import { threadKey } from "@egresscode/client-runtime/state/entities";
 import { EnvironmentId, ProjectId, ThreadId } from "@egresscode/contracts";
+import { GTProvider } from "gt-react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -8,6 +9,7 @@ import { openCommandPalette } from "../commandPaletteBus";
 import { useCommandPaletteStore } from "../commandPaletteStore";
 import { LAST_USED_PROJECT_STORAGE_KEY } from "../hooks/useHandleNewThread";
 import { removeLocalStorageItem } from "../hooks/useLocalStorage";
+import zh from "../i18n/translations/zh.json";
 import { makeThreadFixture } from "../test-fixtures";
 import type { Project, Thread } from "../types";
 import { CommandPalette } from "./CommandPalette";
@@ -233,6 +235,29 @@ describe("CommandPalette open intents", () => {
     const input = page.getByPlaceholder("Search commands, projects, and threads...");
     await expect.element(input).toHaveFocus();
     await expect.element(input).toHaveValue("acme");
+  });
+
+  it("finds localized settings by their Chinese and English titles", async () => {
+    setup();
+    const translations = Object.fromEntries(
+      Object.entries(zh).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+    );
+    await using _screen = await render(
+      <GTProvider locale="zh" translations={{ zh: translations }}>
+        <CommandPalette>{null}</CommandPalette>
+      </GTProvider>,
+    );
+
+    openCommandPalette({ query: "项目权限" });
+    const result = page.getByRole("option", { name: /项目权限/ });
+    await expect.element(result).toBeVisible();
+    await expect.element(result.getByText("Settings · 项目与工作树")).toBeVisible();
+
+    const input = page.getByRole("combobox");
+    await input.fill("");
+    await expect.element(result).not.toBeInTheDocument();
+    await input.fill("Project permissions");
+    await expect.element(result).toBeVisible();
   });
 
   it("opens a searched project's latest listed thread, not a newer subagent, delegated task, or parked thread", async () => {

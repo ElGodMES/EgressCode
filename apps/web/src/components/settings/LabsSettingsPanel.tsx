@@ -1,8 +1,11 @@
 import { useAuth } from "@clerk/react";
 import { Link } from "@tanstack/react-router";
+import { T, useGT } from "gt-react";
 import { managedCapabilityDenial } from "@egresscode/contracts";
 
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
+import { updateClientSettings, useClientSettings } from "../../hooks/useSettings";
+import { ServerSettingsSectionBoundary } from "./SettingsScopeNotice";
 import { useEcConnectAuthPrompt } from "../clerk/useEcConnectAuthPrompt";
 import { Button } from "../ui/button";
 import { Switch } from "../ui/switch";
@@ -19,20 +22,16 @@ export function LabsSettingsPanel() {
     <SettingsPageContainer>
       <SettingsSection id="beta" title="Beta">
         <BoringSidebarRow />
-        {/* Clerk is only mounted when this build has EC Connect. */}
-        {hasCloudPublicConfig() ? <GuestLinksRowWithSignIn /> : <GuestLinksRow />}
-        <LinkedEnvironmentsRow />
-        <PromptSuggestionsRow />
-        <SimlockHostsRow />
-        <FastWorktreeCheckoutRow />
+        <ServerSettingsSectionBoundary>
+          <PromptSuggestionsRow />
+        </ServerSettingsSectionBoundary>
       </SettingsSection>
     </SettingsPageContainer>
   );
 }
 
 function BoringSidebarRow() {
-  const settings = useScopedSettings();
-  const updateSettings = useUpdateScopedSettings();
+  const settings = useClientSettings();
   return (
     <SettingsRow
       {...searchableSetting("boring-sidebar")}
@@ -40,7 +39,9 @@ function BoringSidebarRow() {
       control={
         <Switch
           checked={settings.boringSidebarEnabled}
-          onCheckedChange={(checked) => updateSettings({ boringSidebarEnabled: Boolean(checked) })}
+          onCheckedChange={(checked) =>
+            updateClientSettings({ boringSidebarEnabled: Boolean(checked) })
+          }
           aria-label="Boring sidebar (group by project)"
         />
       }
@@ -55,8 +56,7 @@ function BoringSidebarRow() {
 }
 
 function BoringSidebarMultilineRow() {
-  const settings = useScopedSettings();
-  const updateSettings = useUpdateScopedSettings();
+  const settings = useClientSettings();
   return (
     <SettingsRow
       {...searchableSetting("boring-sidebar-multiline")}
@@ -66,12 +66,22 @@ function BoringSidebarMultilineRow() {
         <Switch
           checked={settings.boringSidebarMultilineRows}
           onCheckedChange={(checked) =>
-            updateSettings({ boringSidebarMultilineRows: Boolean(checked) })
+            updateClientSettings({ boringSidebarMultilineRows: Boolean(checked) })
           }
           aria-label="Two-line folder rows"
         />
       }
     />
+  );
+}
+
+export function RemoteAccessSettings() {
+  const gt = useGT();
+  return (
+    <SettingsSection title={gt("Sharing")}>
+      {hasCloudPublicConfig() ? <GuestLinksRowWithSignIn /> : <GuestLinksRow />}
+      <LinkedEnvironmentsRow />
+    </SettingsSection>
   );
 }
 
@@ -115,10 +125,14 @@ function GuestLinksRow() {
       managed={settings.guestSharingEnabled ? undefined : connectDenial}
       description={
         <>
-          Share a thread with a guest who watches it live in a browser and sends messages you
-          approve. Needs EC Connect: sign in and link this machine in{" "}
-          <Link to="/settings/access" className="underline underline-offset-2">
-            Sharing & access
+          Let guests watch a thread live and send messages you approve. Sign in to EC Connect and
+          link this machine in{" "}
+          <Link
+            to="/settings/maintenance"
+            hash="connections-environment"
+            className="underline underline-offset-2"
+          >
+            <T>System &amp; iPhone</T>
           </Link>
           . Turning it off stops every guest link.
         </>
@@ -147,7 +161,11 @@ function LinkedEnvironmentsRow() {
         <>
           Let agents here work on your other machines, and theirs here. Turn it on for each machine,
           then link them in{" "}
-          <Link to="/settings/connections" className="underline underline-offset-2">
+          <Link
+            to="/settings/maintenance"
+            hash="remote-environments"
+            className="underline underline-offset-2"
+          >
             Connections
           </Link>
           . While off, nothing new starts over a link; running tasks finish.
@@ -190,7 +208,7 @@ function PromptSuggestionsRow() {
   );
 }
 
-function SimlockHostsRow() {
+export function SimlockHostsRow() {
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
   return (
@@ -231,7 +249,7 @@ function SimlockHostsRow() {
 }
 
 /** Shows only when every machine in scope is a Mac, since only macOS servers honor it. */
-function FastWorktreeCheckoutRow() {
+export function FastWorktreeCheckoutRow() {
   const { scope, connectedEnvironments } = useSettingsScope();
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();

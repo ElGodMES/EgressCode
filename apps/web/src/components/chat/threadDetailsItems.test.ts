@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  isDefaultThreadDetailsVisibility,
   resolveThreadDetailsVisibility,
   setThreadDetailsItem,
   THREAD_DETAILS_ITEMS,
@@ -33,4 +34,25 @@ describe("thread details items", () => {
     const hidden = { threadDetailsItems: { servers: false }, threadDetailsUsageEnabled: false };
     expect(setThreadDetailsItem(hidden, servers, true)).toEqual({});
   });
+});
+
+it("uses the team-thread default without losing an explicit hide", () => {
+  const settings = { threadDetailsItems: {}, threadDetailsUsageEnabled: false };
+  expect(resolveThreadDetailsVisibility(settings).agentTeam).toBe(false);
+  expect(resolveThreadDetailsVisibility(settings, true).agentTeam).toBe(true);
+  const item = THREAD_DETAILS_ITEMS.find((candidate) => candidate.id === "agentTeam")!;
+  const threadDetailsItems = setThreadDetailsItem(settings, item, false);
+  expect(resolveThreadDetailsVisibility({ ...settings, threadDetailsItems }, true).agentTeam).toBe(
+    false,
+  );
+});
+
+it("remembers an explicit hide from Preferences and offers reset", () => {
+  const defaults = { threadDetailsItems: {}, threadDetailsUsageEnabled: false };
+  const item = THREAD_DETAILS_ITEMS.find((candidate) => candidate.id === "agentTeam")!;
+  const enabled = { ...defaults, threadDetailsItems: setThreadDetailsItem(defaults, item, true) };
+  const hidden = { ...defaults, threadDetailsItems: setThreadDetailsItem(enabled, item, false) };
+  expect(resolveThreadDetailsVisibility(hidden, true).agentTeam).toBe(false);
+  expect(isDefaultThreadDetailsVisibility(hidden)).toBe(false);
+  expect(isDefaultThreadDetailsVisibility(defaults)).toBe(true);
 });

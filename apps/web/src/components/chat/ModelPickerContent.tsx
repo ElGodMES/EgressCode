@@ -10,6 +10,7 @@ import {
 import { resolveSelectableModel } from "@egresscode/shared/model";
 import { useAtomValue } from "@effect/atom-react";
 import { formatProviderUpdateRequiredNotice } from "@egresscode/client-runtime/providerUpdateRequiredModels";
+import { T } from "gt-react";
 import { useNavigate } from "@tanstack/react-router";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import {
@@ -374,6 +375,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     onRequestClose,
     onOpenProviderSetup,
   } = props;
+  const navigate = useNavigate();
   const [searchQuery, setSearchQuery] = useState("");
   const modelListRef = useRef<LegendListRef | null>(null);
   const pickerContentRef = useRef<HTMLDivElement>(null);
@@ -1053,28 +1055,45 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                     ? props.teamSendHeader.noTeamRolesLabel
                     : props.teamSendHeader.teamRolesSummaryLabel}
                 </span>
-                <InlineButton
-                  data-send-to-team-picker-toggle="true"
-                  aria-pressed={props.teamSendHeader.pressed}
-                  aria-label={props.teamSendHeader.sendToTeamLabel}
-                  disabled={props.teamSendHeader.disabled}
-                  title={props.teamSendHeader.disabledTooltip ?? undefined}
-                  onClick={props.teamSendHeader.onToggle}
-                  onKeyDown={(event) => {
-                    if (event.key === " " || event.key === "Enter") {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      if (props.teamSendHeader && !props.teamSendHeader.disabled) {
-                        props.teamSendHeader.onToggle();
+                <div className="flex items-center gap-1">
+                  {props.teamSendHeader.noRoles ? (
+                    <InlineButton
+                      onClick={() =>
+                        void navigate({
+                          to: "/settings/teams",
+                          ...(props.environmentId
+                            ? { search: { machine: props.environmentId } }
+                            : {}),
+                        })
                       }
-                    }
-                  }}
-                >
-                  {props.teamSendHeader.pressed ? (
-                    <CheckIcon className="me-1 size-3" aria-hidden="true" />
+                      onKeyDown={(event) => event.stopPropagation()}
+                    >
+                      <T>Set up team</T>
+                    </InlineButton>
                   ) : null}
-                  {props.teamSendHeader.sendToTeamLabel}
-                </InlineButton>
+                  <InlineButton
+                    data-send-to-team-picker-toggle="true"
+                    aria-pressed={props.teamSendHeader.pressed}
+                    aria-label={props.teamSendHeader.sendToTeamLabel}
+                    disabled={props.teamSendHeader.disabled}
+                    title={props.teamSendHeader.disabledTooltip ?? undefined}
+                    onClick={props.teamSendHeader.onToggle}
+                    onKeyDown={(event) => {
+                      if (event.key === " " || event.key === "Enter") {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        if (props.teamSendHeader && !props.teamSendHeader.disabled) {
+                          props.teamSendHeader.onToggle();
+                        }
+                      }
+                    }}
+                  >
+                    {props.teamSendHeader.pressed ? (
+                      <CheckIcon className="me-1 size-3" aria-hidden="true" />
+                    ) : null}
+                    {props.teamSendHeader.sendToTeamLabel}
+                  </InlineButton>
+                </div>
               </div>
             ) : null}
 

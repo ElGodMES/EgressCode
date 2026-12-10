@@ -5,12 +5,13 @@ import { usePrimaryCloudLinkState } from "~/cloud/cloudLinkState";
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
 import { isElectron } from "~/env";
 import { isLocalEnvironmentDisabled } from "~/localEnvironment";
+import { desktopNetworkAccessStateAtom } from "~/state/desktopNetworkAccess";
 import { desktopWslStateAtom } from "~/state/desktopWslState";
 import { useEnvironments, usePrimaryEnvironmentId } from "~/state/environments";
 import { usePeerLinkHosts } from "~/state/peerLinks";
 import { useEnvironmentQuery } from "~/state/query";
 import { useEnvironmentScope } from "~/state/session";
-import { isWslSettingsRowVisible } from "./ConnectionsSettings.logic";
+import { activeTailscaleHttpsEndpoint, isWslSettingsRowVisible } from "./ConnectionsSettings.logic";
 import { isProviderSettingsEnvironmentAvailable } from "./ProviderSettingsPanel.logic";
 import {
   filterAvailableSettingsSearchItems,
@@ -58,6 +59,12 @@ export function useAvailableSettingsSearchItems() {
     isElectron && canManageLocalBackend ? desktopWslStateAtom : null,
     useMessages(),
   );
+  const desktopNetwork = useEnvironmentQuery(
+    isElectron && canManageLocalBackend ? desktopNetworkAccessStateAtom : null,
+    useMessages(),
+  );
+  const tailscaleActive =
+    activeTailscaleHttpsEndpoint(desktopNetwork.data?.advertisedEndpoints ?? []) !== null;
   const cloudPublicConfig = hasCloudPublicConfig() === true;
   const wslSettingsRowVisible =
     isWslSettingsRowVisible({ state: desktopWsl.data, error: desktopWsl.error }) === true;
@@ -71,6 +78,7 @@ export function useAvailableSettingsSearchItems() {
     isWslSettingsRowVisible: wslSettingsRowVisible,
     hasThreadAutoSettlement,
     managedTunnelActive,
+    tailscaleActive,
     hasPeerLinkHost,
     hasFastWorktreeCheckoutEnvironment,
     hasTextGeneratorsEnvironment,

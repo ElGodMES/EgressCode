@@ -7,9 +7,7 @@ import { SettingsSidebarNav } from "./SettingsSidebarNav";
 import { SETTINGS_NAV_GROUPS, SETTINGS_SECTION_LABELS } from "./settingsSearch";
 
 vi.mock("./useAvailableSettingsSearchItems", () => ({
-  useAvailableSettingsSearchItems: () => [
-    { id: "theme", title: "Theme", to: "/settings/appearance" },
-  ],
+  useAvailableSettingsSearchItems: () => [{ id: "theme", title: "Theme", to: "/settings/general" }],
 }));
 
 it("ignores composing keys in the search", async () => {
@@ -39,9 +37,7 @@ it("ignores composing keys in the search", async () => {
   }
 
   await userEvent.keyboard("{Enter}");
-  await vi.waitFor(() =>
-    expect(screen.router?.state.location.pathname).toBe("/settings/appearance"),
-  );
+  await vi.waitFor(() => expect(screen.router?.state.location.hash).toBe("theme"));
 });
 
 function renderNav() {
@@ -79,6 +75,15 @@ it("moves Tab through every settings section", async () => {
   const sections = SETTINGS_NAV_GROUPS.flatMap((group) => group.paths).map(
     (to) => SETTINGS_SECTION_LABELS[to],
   );
+  expect(sections).toEqual([
+    "Agent Teams",
+    "Providers & tools",
+    "Memory",
+    "Projects & worktrees",
+    "Git & review",
+    "Preferences",
+    "System & iPhone",
+  ]);
   const tabbed: string[] = [];
   for (let step = 0; step < sections.length; step += 1) {
     await userEvent.tab();
@@ -93,7 +98,7 @@ it.each([1280, 390])("names each group by a heading outside it at %ipx wide", as
   await page.viewport(width, 800);
   await using _screen = await renderNav();
 
-  for (const name of ["Agents", "Code", "Connections"]) {
+  for (const name of ["Team", "Workspace", "App"]) {
     const heading = page.getByRole("heading", { name, level: 3 });
     await expect.element(heading).toBeInTheDocument();
     const group = page.getByRole("group", { name }).element();

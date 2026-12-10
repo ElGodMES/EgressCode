@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { DeviceHostUpdates } from "../device/DeviceHostUpdates";
 import { DeviceToolVersions } from "../device/DeviceToolVersions";
 import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings";
@@ -115,6 +116,7 @@ import {
 } from "./settingsLayout";
 import { searchableSetting } from "./settingsSearch";
 import { AdvancedSettings } from "./AdvancedSettings";
+import { SettingsDisclosure } from "./SettingsDisclosure";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { BrowserImportWizard, type WizardTarget } from "./BrowserImportWizard";
 import type { ImportOutcome } from "./browserImportWizard.logic";
@@ -1592,42 +1594,48 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
 }
 
 export function BrowserSettingsPanel() {
+  const gt = useGT();
   const desktopOnly = !isElectron;
   const desktopOnlyMessage = desktopOnly ? "Only available in the desktop app." : undefined;
 
   return (
     <SettingsPageContainer>
-      <SettingsSection id="browser-agent-access" title="Agent access">
+      <SettingsSection id="browser-agent-access" title={gt("Agent browser access")}>
         <AgentBrowserAccessSetting />
       </SettingsSection>
-      <SettingsSection id="browser" title="Browsing">
-        <SettingsUnavailableGroup message={desktopOnlyMessage}>
-          <BrowserProfilesSetting disabled={desktopOnly} />
-          <BrowserLinkTargetSetting disabled={desktopOnly} />
-          <BrowserAutoShowFloatingPreviewSetting disabled={desktopOnly} />
-        </SettingsUnavailableGroup>
-        {/* Not desktop-only: web clients search from server-run browser tabs too. */}
-        <BrowserSearchEngineSetting />
-        <AdvancedSettings
-          targetIds={[
-            searchableSetting("browser-default-viewport").id,
-            searchableSetting("browser-default-zoom").id,
-            searchableSetting("browser-default-appearance").id,
-          ]}
-        >
+      <SettingsDisclosure
+        id="browser-preferences"
+        title={gt("Browser profiles, presentation & recording")}
+      >
+        <SettingsSection id="browser" title="Browsing">
           <SettingsUnavailableGroup message={desktopOnlyMessage}>
-            <BrowserViewportSetting disabled={desktopOnly} />
-            <BrowserZoomSetting disabled={desktopOnly} />
-            <BrowserAppearanceSetting disabled={desktopOnly} />
+            <BrowserProfilesSetting disabled={desktopOnly} />
+            <BrowserLinkTargetSetting disabled={desktopOnly} />
+            <BrowserAutoShowFloatingPreviewSetting disabled={desktopOnly} />
           </SettingsUnavailableGroup>
-        </AdvancedSettings>
-      </SettingsSection>
-      <SettingsSection id="browser-recordings" title="Recordings">
-        <SettingsUnavailableGroup message={desktopOnlyMessage}>
-          <BrowserRecordingFrameRateSetting disabled={desktopOnly} />
-          <BrowserRecordingInputSettings disabled={desktopOnly} />
-        </SettingsUnavailableGroup>
-      </SettingsSection>
+          {/* Not desktop-only: web clients search from server-run browser tabs too. */}
+          <BrowserSearchEngineSetting />
+          <AdvancedSettings
+            targetIds={[
+              searchableSetting("browser-default-viewport").id,
+              searchableSetting("browser-default-zoom").id,
+              searchableSetting("browser-default-appearance").id,
+            ]}
+          >
+            <SettingsUnavailableGroup message={desktopOnlyMessage}>
+              <BrowserViewportSetting disabled={desktopOnly} />
+              <BrowserZoomSetting disabled={desktopOnly} />
+              <BrowserAppearanceSetting disabled={desktopOnly} />
+            </SettingsUnavailableGroup>
+          </AdvancedSettings>
+        </SettingsSection>
+        <SettingsSection id="browser-recordings" title="Recordings">
+          <SettingsUnavailableGroup message={desktopOnlyMessage}>
+            <BrowserRecordingFrameRateSetting disabled={desktopOnly} />
+            <BrowserRecordingInputSettings disabled={desktopOnly} />
+          </SettingsUnavailableGroup>
+        </SettingsSection>
+      </SettingsDisclosure>
     </SettingsPageContainer>
   );
 }

@@ -3,6 +3,10 @@ import { T, useGT } from "gt-react";
 import { LayersIcon } from "lucide-react";
 
 import { Button } from "../ui/button";
+import { ProjectDefaultsSettings } from "./ProjectDefaultsSettings";
+import { SettingsScopeSentence } from "./SettingsScopeSentence";
+import { NewProjectSettings } from "./SettingsPanels";
+import { WorktreesSettingsPanel } from "./WorktreesSettings";
 import { ProjectSettingsPanel } from "./ProjectSettingsPanel";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { SettingsScopeNotice } from "./SettingsScopeNotice";
@@ -37,7 +41,12 @@ export function ProjectsSettings() {
     (scope.kind === "unavailable" &&
       (scope.reason === "project-missing" || scope.reason === "checkout-missing"));
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <SettingsPageContainer showScope={false}>
+      <NewProjectSettings />
+      {!value.project && scope.kind !== "unavailable" ? (
+        <ProjectDefaultsSettings category="general" />
+      ) : null}
+      <SettingsScopeSentence />
       {value.project && projectScope ? (
         <ProjectSettingsPanel
           projectKey={value.project}
@@ -52,6 +61,7 @@ export function ProjectsSettings() {
           {gt("Choose a project to manage its name, icon, checkouts and actions.")}
         </SettingsScopeNotice>
       )}
-    </div>
+      <WorktreesSettingsPanel />
+    </SettingsPageContainer>
   );
 }

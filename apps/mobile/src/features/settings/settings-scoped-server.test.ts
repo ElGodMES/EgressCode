@@ -66,6 +66,51 @@ function environment(environmentId: EnvironmentId, settings: ServerSettings): Se
   } as SettingsTarget;
 }
 
+it.each([false, true])(
+  "uses each destination's Usage Saver policy for writes (project selected: %s)",
+  (projectSelected) => {
+    const first = { mode: "custom" as const, preserveVerificationQuality: true };
+    const second = { mode: "maximum-verification" as const, preserveVerificationQuality: false };
+    const targets = resolveMobileSettingsTargets(
+      [
+        environment(firstId, {
+          ...DEFAULT_SERVER_SETTINGS,
+          usageSaver: { ...first, customBudget: { maxTotalTokens: 9000, maxCostUsd: 5 } },
+        }),
+        environment(secondId, {
+          ...DEFAULT_SERVER_SETTINGS,
+          usageSaver: { ...second, customBudget: { maxTotalTokens: 18000, maxCostUsd: 7 } },
+        }),
+      ],
+      projectSelected
+        ? [
+            { environmentId: firstId, id: firstProject },
+            { environmentId: secondId, id: secondProject },
+          ]
+        : null,
+    );
+    const customBudget = { maxTotalTokens: null };
+    const writes = planMobileScopedSettingsPatch(targets, projectSelected, {
+      usageSaver: { customBudget },
+    });
+
+    expect(writes).toStrictEqual(
+      [
+        { environmentId: firstId, projectId: firstProject, policy: first },
+        { environmentId: secondId, projectId: secondProject, policy: second },
+      ].map(({ environmentId, projectId, policy }) => {
+        const usageSaver = { ...policy, customBudget };
+        return {
+          environmentId,
+          patch: projectSelected
+            ? { projectSettingsOverrides: { [projectId]: { usageSaver } } }
+            : { usageSaver },
+        };
+      }),
+    );
+  },
+);
+
 describe("mobile project settings scope", () => {
   it("edits each checkout's own override without changing either environment default", () => {
     const firstSettings: ServerSettings = {

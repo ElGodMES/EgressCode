@@ -10,11 +10,10 @@ import {
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { SettingsRow } from "./settingsLayout";
 import { searchableSetting } from "./settingsSearch";
-import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings";
+import { updateClientSettings, useClientSettings } from "../../hooks/useSettings";
 
 export function NotificationSettings() {
-  const mode = useScopedSettings((settings) => settings.notificationMode);
-  const updateSettings = useUpdateScopedSettings();
+  const mode = useClientSettings((settings) => settings.notificationMode);
   const [permissionMessage, setPermissionMessage] = useState<string | null>(null);
   const [requesting, setRequesting] = useState(false);
 
@@ -62,7 +61,7 @@ export function NotificationSettings() {
                 return;
               }
             }
-            updateSettings({ notificationMode: value });
+            void updateClientSettings({ notificationMode: value });
           }}
         >
           <SelectTrigger size="sm" className="w-full sm:w-56" aria-label="Thread notifications">

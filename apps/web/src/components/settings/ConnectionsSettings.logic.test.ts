@@ -1,6 +1,11 @@
-import { type DesktopWslState, EnvironmentId } from "@egresscode/contracts";
+import {
+  type AdvertisedEndpoint,
+  type DesktopWslState,
+  EnvironmentId,
+} from "@egresscode/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
+  activeTailscaleHttpsEndpoint,
   applyWslEnableSelection,
   isServerNetworkAccessible,
   parseManualDesktopSshTarget,
@@ -9,7 +14,26 @@ import {
   resolveTailscaleServeBaseUrl,
   selectQrEndpointOption,
   togglePairingScopeSelection,
+  visibleNetworkPairingEndpoints,
 } from "./ConnectionsSettings.logic";
+
+it("only exposes the Tailscale HTTPS control for an active endpoint", () => {
+  const endpoint = (id: string, status: AdvertisedEndpoint["status"]) =>
+    ({
+      id,
+      status,
+      httpBaseUrl: "https://example.test",
+    }) as AdvertisedEndpoint;
+  const lan = endpoint("desktop-lan:test", "available");
+  const inactive = endpoint("tailscale-magicdns:test", "unavailable");
+  const active = endpoint("tailscale-magicdns:test", "available");
+  expect(activeTailscaleHttpsEndpoint([lan, inactive])).toBeNull();
+  expect(activeTailscaleHttpsEndpoint([lan, active])).toBe(active);
+  const ip = endpoint("tailscale-ip:test", "available");
+  expect(visibleNetworkPairingEndpoints([lan, ip, inactive], true)).toEqual([lan]);
+  expect(visibleNetworkPairingEndpoints([lan, ip, active], true)).toEqual([lan, ip]);
+  expect(visibleNetworkPairingEndpoints([lan, ip, active], false)).toEqual([]);
+});
 
 describe("togglePairingScopeSelection", () => {
   it.each([
@@ -205,11 +229,11 @@ describe("resolveAccessEnvironmentId", () => {
       expected: laptop,
     },
     {
-      label: "drops a choice that is no longer listed",
-      primaryEnvironmentId: null,
+      label: "does not replace an explicit unavailable choice",
+      primaryEnvironmentId: service,
       environments: [{ environmentId: service, connected: true }],
       selected: laptop,
-      expected: service,
+      expected: null,
     },
     {
       label: "has nothing to show without environments",

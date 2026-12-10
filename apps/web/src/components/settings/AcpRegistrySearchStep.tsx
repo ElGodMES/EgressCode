@@ -63,12 +63,16 @@ function applyAcpRegistryPrepareResult(
  * AcpRegistrySearchStep. Pass `enabled: false` while the step is hidden so the
  * search is not kept subscribed.
  */
-export function useAcpRegistrySearch(environmentId: EnvironmentId, enabled: boolean) {
+export function useAcpRegistrySearch(
+  environmentId: EnvironmentId,
+  enabled: boolean,
+  initialQuery = "",
+) {
   const [input, setInput] = useState<{
     readonly text: string;
     readonly submitted: string;
     readonly typedAt: number | null;
-  }>({ text: "", submitted: "", typedAt: null });
+  }>({ text: initialQuery, submitted: initialQuery, typedAt: null });
   const typingSettled = useDeadlinePassed(
     input.typedAt === null ? null : input.typedAt + ACP_REGISTRY_SEARCH_DEBOUNCE_MS,
   );

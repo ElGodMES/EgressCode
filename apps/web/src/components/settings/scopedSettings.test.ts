@@ -1,5 +1,7 @@
 import {
+  AdaptiveExecutionSettings,
   DEFAULT_SERVER_SETTINGS,
+  UsageSaverSettings,
   EnvironmentAuthorizationError,
   EnvironmentId,
   ProjectId,
@@ -10,7 +12,9 @@ import {
 import { describe, expect, it, vi } from "vite-plus/test";
 import { applyServerSettingsPatch } from "@egresscode/shared/serverSettings";
 import * as Cause from "effect/Cause";
-import { resolveWorktreeCleanup } from "@egresscode/shared/projectSettings";
+import { resolveProjectSettings, resolveWorktreeCleanup } from "@egresscode/shared/projectSettings";
+import { deepMerge } from "@egresscode/shared/Struct";
+import * as Schema from "effect/Schema";
 
 import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
 import {
@@ -315,6 +319,141 @@ describe("scoped settings writes", () => {
           }),
         ),
       ).toEqual({ saved: [laptop.label], failed: unsupported });
+    });
+
+    it.each([
+      ["usageSaver", null],
+      ["usageSaver", { maxTotalTokens: null }],
+      ["adaptiveExecution", null],
+      ["adaptiveExecution", { maxTotalTokens: null }],
+    ] as const)(
+      "rejects a %s budget clear (%j) when the server still returns its old cap",
+      async (key, customBudget) => {
+        const staleUsageSaver = {
+          ...DEFAULT_SERVER_SETTINGS.usageSaver,
+          mode: "custom" as const,
+          customBudget: { maxTotalTokens: 9000, maxCostUsd: 1.23456 },
+        };
+        const settings = {
+          usageSaver: staleUsageSaver,
+          adaptiveExecution: {
+            ...DEFAULT_SERVER_SETTINGS.adaptiveExecution,
+            usageSaver: staleUsageSaver,
+          },
+        };
+        const oldServer = environment("Server", { settings });
+        const replacement = { customBudget };
+        const plan = planScopedSettingsPatch(
+          named,
+          [oldServer],
+          key === "usageSaver"
+            ? { usageSaver: replacement }
+            : { adaptiveExecution: { usageSaver: replacement } },
+        );
+        expect(
+          await outcome(
+            plan,
+            upgradedLaptop(settings).mockResolvedValue({
+              _tag: "Success",
+              value: oldServer.serverConfig!.settings,
+            }),
+          ),
+        ).toEqual({ saved: [], failed: unsupported });
+        const saved = applyServerSettingsPatch(
+          oldServer.serverConfig!.settings,
+          plan.serverWrites[0]!.patch,
+        );
+        expect(
+          await outcome(
+            plan,
+            upgradedLaptop(settings).mockResolvedValue({ _tag: "Success", value: saved }),
+          ),
+        ).toEqual({ saved: [server.label], failed: [] });
+      },
+    );
+
+    it.each([
+      ["usageSaver", "inherited"],
+      ["usageSaver", "overridden"],
+      ["usageSaver", "project-only"],
+      ["adaptiveExecution", "inherited"],
+      ["adaptiveExecution", "overridden"],
+      ["adaptiveExecution", "project-only"],
+    ] as const)("rejects a dropped project %s cap clear (%s)", async (key, source) => {
+      const hasOverride = source !== "inherited";
+      const machineCap = source === "project-only" ? undefined : 9000;
+      const policy = {
+        mode: "custom" as const,
+        preserveVerificationQuality: true,
+        ...(machineCap === undefined
+          ? {}
+          : { customBudget: { maxTotalTokens: machineCap, maxCostUsd: 5 } }),
+      };
+      const settings = {
+        ...DEFAULT_SERVER_SETTINGS,
+        usageSaver: policy,
+        adaptiveExecution: { ...DEFAULT_SERVER_SETTINGS.adaptiveExecution, usageSaver: policy },
+      };
+      const projectPolicy = {
+        ...policy,
+        customBudget: { maxTotalTokens: 12000, maxCostUsd: 5 },
+      };
+      const before = hasOverride
+        ? {
+            ...settings,
+            projectSettingsOverrides: {
+              [projectId]:
+                key === "usageSaver"
+                  ? { usageSaver: projectPolicy }
+                  : {
+                      adaptiveExecution: {
+                        ...settings.adaptiveExecution,
+                        usageSaver: projectPolicy,
+                      },
+                    },
+            },
+          }
+        : settings;
+      const selected = environment(server.label, { settings: before });
+      const replacement = { customBudget: { maxTotalTokens: null } };
+      const plan = planScopedSettingsPatch(
+        checkout,
+        [selected],
+        key === "usageSaver"
+          ? { usageSaver: replacement }
+          : { adaptiveExecution: { usageSaver: replacement } },
+      );
+      const effectiveBudget = (saved: ServerSettings) => {
+        const effective = resolveProjectSettings(saved, projectId).settings;
+        return (
+          key === "usageSaver" ? effective.usageSaver : effective.adaptiveExecution.usageSaver
+        ).customBudget;
+      };
+      const persist = (value: ServerSettings) =>
+        persistScopedSettingsPatch(plan, async () => ({ _tag: "Success", value }), vi.fn());
+
+      expect(effectiveBudget(before)?.maxTotalTokens).toBe(hasOverride ? 12000 : machineCap);
+      expect(effectiveBudget(settings)?.maxTotalTokens).toBe(machineCap);
+      const dropped = await persist(settings);
+      expect(dropped.savedEnvironmentCount).toBe(0);
+      expect(dropped.failedEnvironments.map(({ label, message }) => ({ label, message }))).toEqual(
+        unsupported,
+      );
+
+      const saved = applyServerSettingsPatch(before, plan.serverWrites[0]!.patch);
+      expect(effectiveBudget(saved)).toStrictEqual({ maxCostUsd: 5 });
+      expect(saved.usageSaver.customBudget?.maxTotalTokens).toBe(machineCap);
+      expect((await persist(saved)).savedEnvironmentCount).toBe(1);
+
+      if (hasOverride) {
+        const inherit = planScopedSettingsClear(checkout, [selected], [key]);
+        const inherited = await persistScopedSettingsPatch(
+          inherit,
+          async () => ({ _tag: "Success", value: settings }),
+          vi.fn(),
+        );
+        expect(inherited.savedEnvironmentCount).toBe(1);
+      }
     });
 
     it("accepts a write that matches what the environment already had", async () => {
@@ -853,7 +992,116 @@ describe("null patches at project scope", () => {
   });
 });
 
+describe("policy writes to legacy machines", () => {
+  it.each(["usageSaver", "adaptiveExecution", "adaptive capability"] as const)(
+    "preserves each machine's own settings through the legacy %s decoder",
+    (path) => {
+      const targets = [
+        laptop,
+        environment(server.label, {
+          settings: {
+            usageSaver: {
+              mode: "custom",
+              preserveVerificationQuality: true,
+              customBudget: { maxTotalTokens: 9000, maxCostUsd: 5 },
+            },
+            adaptiveExecution: {
+              ...DEFAULT_SERVER_SETTINGS.adaptiveExecution,
+              executionMode: "manual",
+              orchestrationPolicy: {
+                ...DEFAULT_SERVER_SETTINGS.adaptiveExecution.orchestrationPolicy,
+                maxParallelAgents: 1,
+              },
+              usageSaver: {
+                mode: "custom",
+                preserveVerificationQuality: true,
+                customBudget: { maxTotalTokens: 18000, maxCostUsd: 10 },
+              },
+            },
+          },
+        }),
+      ];
+      const verificationToggle = { preserveVerificationQuality: false };
+      const plan = planScopedSettingsPatch(
+        all,
+        targets,
+        path === "usageSaver"
+          ? { usageSaver: verificationToggle }
+          : path === "adaptiveExecution"
+            ? { adaptiveExecution: { usageSaver: verificationToggle } }
+            : { adaptiveExecution: { capabilities: { scratchpadPolicy: "disabled" } } },
+      );
+      const legacyPatch = Schema.decodeUnknownSync(
+        Schema.Struct({
+          usageSaver: Schema.optionalKey(UsageSaverSettings),
+          adaptiveExecution: Schema.optionalKey(AdaptiveExecutionSettings),
+        }),
+      );
+
+      expect(plan.serverWrites).toHaveLength(2);
+      for (const { patch, previous } of plan.serverWrites) {
+        const decoded = legacyPatch(JSON.parse(JSON.stringify(patch)));
+        const before =
+          path === "usageSaver" ? previous.usageSaver : previous.adaptiveExecution.usageSaver;
+        const sent =
+          path === "usageSaver" ? decoded.usageSaver : decoded.adaptiveExecution?.usageSaver;
+        const preserveVerificationQuality =
+          path === "adaptive capability" ? before.preserveVerificationQuality : false;
+        expect(sent).toStrictEqual({ mode: before.mode, preserveVerificationQuality });
+        const saved = deepMerge(previous, decoded);
+        expect(
+          path === "usageSaver" ? saved.usageSaver : saved.adaptiveExecution.usageSaver,
+        ).toStrictEqual({ ...before, preserveVerificationQuality });
+        expect(saved.adaptiveExecution.executionMode).toBe(
+          previous.adaptiveExecution.executionMode,
+        );
+        expect(saved.adaptiveExecution.orchestrationPolicy).toStrictEqual(
+          previous.adaptiveExecution.orchestrationPolicy,
+        );
+      }
+    },
+  );
+});
+
 describe("partial object patches at project scope", () => {
+  it("keeps each checkout's own policy limits when changing one capability", () => {
+    const checked = [laptop, server].map((entry, index) => {
+      const id = entry === laptop ? laptopProjectId : projectId;
+      const adaptiveExecution = {
+        ...DEFAULT_SERVER_SETTINGS.adaptiveExecution,
+        orchestrationPolicy: {
+          ...DEFAULT_SERVER_SETTINGS.adaptiveExecution.orchestrationPolicy,
+          maxParallelAgents: index + 2,
+        },
+        usageSaver: {
+          ...DEFAULT_SERVER_SETTINGS.usageSaver,
+          mode: "custom" as const,
+          customBudget: { maxTotalTokens: (index + 1) * 9000 },
+        },
+      };
+      return environment(entry.label, {
+        settings: { projectSettingsOverrides: { [id]: { adaptiveExecution } } },
+      });
+    });
+    const plan = planScopedSettingsPatch(project, checked, {
+      adaptiveExecution: { capabilities: { scratchpadPolicy: "enabled" } },
+    });
+    expect(plan.serverWrites).toHaveLength(2);
+    for (const target of checked) {
+      const id = target.environmentId === laptop.environmentId ? laptopProjectId : projectId;
+      const original =
+        target.serverConfig!.settings.projectSettingsOverrides[id]!.adaptiveExecution!;
+      const write = plan.serverWrites.find(
+        (write) => write.environmentId === target.environmentId,
+      )!;
+      const saved = applyServerSettingsPatch(write.previous, write.patch);
+      expect(saved.projectSettingsOverrides[id]?.adaptiveExecution).toEqual({
+        ...original,
+        capabilities: { ...original.capabilities, scratchpadPolicy: "enabled" },
+      });
+    }
+  });
+
   it("completes a writing style field patch from the target's effective value", () => {
     const environmentId = EnvironmentId.make("laptop");
     const projectId = ProjectId.make("fleet");

@@ -5,6 +5,7 @@ import {
   DEFAULT_CAPABILITY_ACTIVATION_POLICY,
   DEFAULT_USAGE_SAVER_SETTINGS,
   type AdaptiveExecutionSettings,
+  type AdaptiveExecutionSettingsPatch,
   type ClientSettingsPatch,
   type EnvironmentId,
   globalIdleCompaction,
@@ -15,11 +16,12 @@ import {
   type ProjectId,
   type ProjectScopedServerSettingKey,
   type ProjectSettingsOverrides,
+  type ProjectSettingsOverridesPatch,
   ServerSettings,
   type EcProjectFile,
   type ServerSettingsPatch,
-  type UsageSaverCustomBudget,
   type UsageSaverSettings,
+  type UsageSaverSettingsPatch,
 } from "@egresscode/contracts";
 import type { EnvironmentConnectionPhase } from "@egresscode/client-runtime/connection";
 import {
@@ -58,63 +60,36 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function sanitizeCustomBudget(
-  budget: UsageSaverCustomBudget | undefined,
-): UsageSaverCustomBudget | undefined {
-  if (budget === undefined) return undefined;
-  const cleaned: Record<string, number> = {};
-  for (const [key, value] of Object.entries(budget)) {
-    if (typeof value === "number" && Number.isFinite(value)) {
-      cleaned[key] = value;
-    }
-  }
-  return Object.keys(cleaned).length > 0 ? (cleaned as UsageSaverCustomBudget) : undefined;
-}
-
-/** Projects a Usage Saver patch onto base defaults without leaking stale custom budgets. */
-function projectUsageSaverSettings(
-  base: UsageSaverSettings | undefined,
-  patch: Partial<UsageSaverSettings>,
-): UsageSaverSettings {
-  const mode = patch.mode ?? base?.mode ?? DEFAULT_USAGE_SAVER_SETTINGS.mode;
-  const preserveVerificationQuality =
-    patch.preserveVerificationQuality ??
-    base?.preserveVerificationQuality ??
-    DEFAULT_USAGE_SAVER_SETTINGS.preserveVerificationQuality;
-  const customBudget =
-    mode !== "custom"
-      ? undefined
-      : Object.hasOwn(patch, "customBudget")
-        ? sanitizeCustomBudget(patch.customBudget)
-        : sanitizeCustomBudget(base?.customBudget);
+// Older decoders default omitted policy fields before merging a machine write.
+function usageSaverForDestination(
+  base: UsageSaverSettings = DEFAULT_USAGE_SAVER_SETTINGS,
+  patch?: UsageSaverSettingsPatch,
+): UsageSaverSettingsPatch {
   return {
-    mode,
-    preserveVerificationQuality,
-    ...(customBudget !== undefined ? { customBudget } : {}),
+    mode: patch?.mode ?? base.mode,
+    preserveVerificationQuality:
+      patch?.preserveVerificationQuality ?? base.preserveVerificationQuality,
+    ...(patch?.customBudget === undefined ? {} : { customBudget: patch.customBudget }),
   };
 }
 
-/** Projects an Adaptive Execution patch onto base defaults while preserving nested policy fields. */
-function projectAdaptiveExecutionSettings(
-  base: AdaptiveExecutionSettings | undefined,
-  patch: Partial<AdaptiveExecutionSettings>,
-): AdaptiveExecutionSettings {
+function adaptiveExecutionForDestination(
+  base: AdaptiveExecutionSettings = DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+  patch: AdaptiveExecutionSettingsPatch,
+): AdaptiveExecutionSettingsPatch {
   return {
-    executionMode:
-      patch.executionMode ??
-      base?.executionMode ??
-      DEFAULT_ADAPTIVE_EXECUTION_SETTINGS.executionMode,
+    executionMode: patch.executionMode ?? base.executionMode,
     capabilities: {
       ...DEFAULT_CAPABILITY_ACTIVATION_POLICY,
-      ...base?.capabilities,
+      ...base.capabilities,
       ...patch.capabilities,
     },
     orchestrationPolicy: {
       ...DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY,
-      ...base?.orchestrationPolicy,
+      ...base.orchestrationPolicy,
       ...patch.orchestrationPolicy,
     },
-    usageSaver: projectUsageSaverSettings(base?.usageSaver, patch.usageSaver ?? {}),
+    usageSaver: usageSaverForDestination(base.usageSaver, patch.usageSaver),
   };
 }
 
@@ -175,26 +150,7 @@ export function applyPendingScopedWrites<T extends ScopedSettingsEnvironment>(
       ) {
         return current;
       }
-      const patched = applyServerSettingsPatch(current, write.patch);
-      if (write.patch.adaptiveExecution === undefined && write.patch.usageSaver === undefined) {
-        return patched;
-      }
-      return {
-        ...patched,
-        ...(write.patch.adaptiveExecution !== undefined
-          ? {
-              adaptiveExecution: projectAdaptiveExecutionSettings(
-                current.adaptiveExecution,
-                write.patch.adaptiveExecution,
-              ),
-            }
-          : {}),
-        ...(write.patch.usageSaver !== undefined
-          ? {
-              usageSaver: projectUsageSaverSettings(current.usageSaver, write.patch.usageSaver),
-            }
-          : {}),
-      };
+      return applyServerSettingsPatch(current, write.patch);
     }, config.settings);
     if (settings === config.settings) return environment;
     // Legacy servers read `compactIdleThreads`, so project the mode back onto it.
@@ -335,7 +291,7 @@ function projectOverrideWrites(
     current: ProjectSettingsOverrides,
     settings: ServerSettings,
     projectId: ProjectId,
-  ) => ProjectSettingsOverrides | null,
+  ) => ProjectSettingsOverridesPatch | null,
 ): ScopedServerWrite[] {
   const byId = new Map(environments.map((environment) => [environment.environmentId, environment]));
   const writes = new Map<EnvironmentId, ScopedServerWrite>();
@@ -364,25 +320,24 @@ function projectOverrideWrites(
 
 /** Puts an idle compaction mode and adaptive/usage-saver objects in the form each destination server reads. */
 function forDestination(previous: ServerSettings, patch: ServerSettingsPatch): ServerSettingsPatch {
-  let next: ServerSettingsPatch = patch;
+  const { adaptiveExecution, usageSaver, ...rest } = patch;
+  let next: ServerSettingsPatch = {
+    ...rest,
+    ...(usageSaver === undefined
+      ? {}
+      : { usageSaver: usageSaverForDestination(previous.usageSaver, usageSaver) }),
+    ...(adaptiveExecution === undefined
+      ? {}
+      : {
+          adaptiveExecution: adaptiveExecutionForDestination(
+            previous.adaptiveExecution,
+            adaptiveExecution,
+          ),
+        }),
+  };
   if (next.idleCompaction !== undefined) {
     const { idleCompaction, compactIdleThreads: _legacy, ...rest } = next;
     next = { ...rest, ...idleCompactionPatch(previous, idleCompaction) };
-  }
-  if (next.adaptiveExecution !== undefined) {
-    next = {
-      ...next,
-      adaptiveExecution: projectAdaptiveExecutionSettings(
-        previous.adaptiveExecution,
-        next.adaptiveExecution,
-      ),
-    };
-  }
-  if (next.usageSaver !== undefined) {
-    next = {
-      ...next,
-      usageSaver: projectUsageSaverSettings(previous.usageSaver, next.usageSaver),
-    };
   }
   return next;
 }
@@ -435,17 +390,17 @@ export function planScopedSettingsPatch(
                   };
                   continue;
                 }
-                if (key === "adaptiveExecution" && isPlainObject(value)) {
-                  next[key] = projectAdaptiveExecutionSettings(
+                if (key === "adaptiveExecution" && serverPatch.adaptiveExecution !== undefined) {
+                  next[key] = adaptiveExecutionForDestination(
                     effective.adaptiveExecution,
-                    value as Partial<AdaptiveExecutionSettings>,
+                    serverPatch.adaptiveExecution,
                   );
                   continue;
                 }
-                if (key === "usageSaver" && isPlainObject(value)) {
-                  next[key] = projectUsageSaverSettings(
+                if (key === "usageSaver" && serverPatch.usageSaver !== undefined) {
+                  next[key] = usageSaverForDestination(
                     effective.usageSaver,
-                    value as Partial<UsageSaverSettings>,
+                    serverPatch.usageSaver,
                   );
                   continue;
                 }
@@ -474,7 +429,7 @@ export function planScopedSettingsPatch(
                 next[key] =
                   isPlainObject(value) && isPlainObject(base) ? { ...base, ...value } : value;
               }
-              return next as ProjectSettingsOverrides;
+              return next as ProjectSettingsOverridesPatch;
             })
         : scope.kind === "all" || scope.kind === "environment"
           ? connectedEnvironments.flatMap((environment) => {
@@ -610,9 +565,19 @@ function writeWasDropped(value: unknown, before: unknown, saved: unknown): boole
   if (isPlainObject(value) && !Array.isArray(before) && !Array.isArray(saved)) {
     const field = (source: unknown, key: string) =>
       isPlainObject(source) ? source[key] : undefined;
-    return Object.entries(value).some(([key, next]) =>
-      writeWasDropped(next, field(before, key), field(saved, key)),
-    );
+    return Object.entries(value).some(([key, next]) => {
+      const savedField = field(saved, key);
+      if (key === "customBudget") {
+        const savedBudget = isPlainObject(savedField) ? savedField : {};
+        if (next === null) return Object.keys(savedBudget).length > 0;
+        if (isPlainObject(next)) {
+          return Object.entries(next).some(
+            ([cap, limit]) => limit !== undefined && savedBudget[cap] !== (limit ?? undefined),
+          );
+        }
+      }
+      return writeWasDropped(next, field(before, key), savedField);
+    });
   }
   const unchanged =
     typeof value === "string" && typeof before === "string"
@@ -621,10 +586,64 @@ function writeWasDropped(value: unknown, before: unknown, saved: unknown): boole
   return !unchanged && Equal.equals(saved, before);
 }
 
+function droppedProjectBudgetOverride(
+  patch: UsageSaverSettingsPatch | undefined,
+  before: UsageSaverSettings,
+  savedOverride: UsageSaverSettings | undefined,
+): boolean {
+  return (
+    patch?.customBudget !== undefined &&
+    savedOverride === undefined &&
+    writeWasDropped({ customBudget: patch.customBudget }, before, before)
+  );
+}
+
+function projectPolicyWriteWasDropped(
+  patch: NonNullable<ServerSettingsPatch["projectSettingsOverrides"]>,
+  before: ServerSettings,
+  saved: ServerSettings,
+): boolean {
+  return Object.entries(patch).some(([id, entry]) => {
+    const projectId = id as ProjectId;
+    const oldOverride = before.projectSettingsOverrides[projectId];
+    const savedOverride = saved.projectSettingsOverrides[projectId];
+    if (entry === null) return writeWasDropped(entry, oldOverride, savedOverride);
+    const { adaptiveExecution, usageSaver, ...other } = entry;
+    if (writeWasDropped(other, oldOverride, savedOverride)) return true;
+    if (adaptiveExecution === undefined && usageSaver === undefined) return false;
+
+    // A missing override still has the machine's caps, which can mask a dropped clear.
+    const oldEffective = resolveProjectSettings(before, projectId).settings;
+    const savedEffective = resolveProjectSettings(saved, projectId).settings;
+    return (
+      (adaptiveExecution !== undefined &&
+        writeWasDropped(
+          adaptiveExecution,
+          oldEffective.adaptiveExecution,
+          savedEffective.adaptiveExecution,
+        )) ||
+      (usageSaver !== undefined &&
+        writeWasDropped(usageSaver, oldEffective.usageSaver, savedEffective.usageSaver)) ||
+      // An inherited match alone cannot prove a changed project budget was saved.
+      droppedProjectBudgetOverride(
+        usageSaver,
+        oldEffective.usageSaver,
+        savedOverride?.usageSaver,
+      ) ||
+      droppedProjectBudgetOverride(
+        adaptiveExecution?.usageSaver,
+        oldEffective.adaptiveExecution.usageSaver,
+        savedOverride?.adaptiveExecution?.usageSaver,
+      )
+    );
+  });
+}
+
 /** Older servers silently drop unknown keys; report them so rows cannot stay mixed forever. */
 function droppedSettingKeys(write: ScopedServerWrite, saved: ServerSettings | undefined) {
   if (saved === undefined) return [];
-  return Object.entries(write.patch).flatMap(([key, value]) =>
+  const { projectSettingsOverrides, ...patch } = write.patch;
+  const dropped = Object.entries(patch).flatMap(([key, value]) =>
     writeWasDropped(
       value,
       write.previous[key as keyof ServerSettings],
@@ -633,6 +652,13 @@ function droppedSettingKeys(write: ScopedServerWrite, saved: ServerSettings | un
       ? [key]
       : [],
   );
+  if (
+    projectSettingsOverrides !== undefined &&
+    projectPolicyWriteWasDropped(projectSettingsOverrides, write.previous, saved)
+  ) {
+    dropped.push("projectSettingsOverrides");
+  }
+  return dropped;
 }
 
 type ScopedSettingsPlan = ReturnType<typeof planScopedSettingsPatch>;

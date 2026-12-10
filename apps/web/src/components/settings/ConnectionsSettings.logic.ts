@@ -414,6 +414,27 @@ export function isTailscaleHttpsEndpoint(endpoint: AdvertisedEndpoint): boolean 
   return endpoint.id.startsWith("tailscale-magicdns:");
 }
 
+export function visibleNetworkPairingEndpoints(
+  endpoints: readonly AdvertisedEndpoint[],
+  networkAccessible: boolean,
+) {
+  if (!networkAccessible) return [];
+  const tailscaleActive = activeTailscaleHttpsEndpoint(endpoints) !== null;
+  return endpoints.filter(
+    (endpoint) =>
+      !isTailscaleHttpsEndpoint(endpoint) &&
+      (tailscaleActive || !endpoint.id.startsWith("tailscale-ip:")),
+  );
+}
+
+export function activeTailscaleHttpsEndpoint(endpoints: readonly AdvertisedEndpoint[]) {
+  return (
+    endpoints.find(
+      (endpoint) => isTailscaleHttpsEndpoint(endpoint) && endpoint.status === "available",
+    ) ?? null
+  );
+}
+
 export function endpointDefaultPreferenceKey(endpoint: AdvertisedEndpoint): string {
   if (endpoint.id.startsWith("desktop-loopback:")) {
     return "desktop-core:loopback:http";
@@ -490,7 +511,7 @@ export function endpointShareHint(
   }
 }
 
-/** An explicit choice while it is listed, else the primary, else a connected environment. */
+/** An explicit choice never falls back to a different environment. */
 export function resolveAccessEnvironmentId(input: {
   readonly primaryEnvironmentId: EnvironmentId | null;
   readonly environments: ReadonlyArray<{
@@ -501,7 +522,7 @@ export function resolveAccessEnvironmentId(input: {
 }): EnvironmentId | null {
   const isListed = (environmentId: EnvironmentId | null) =>
     input.environments.some((environment) => environment.environmentId === environmentId);
-  if (isListed(input.selected)) return input.selected;
+  if (input.selected !== null) return isListed(input.selected) ? input.selected : null;
   if (isListed(input.primaryEnvironmentId)) return input.primaryEnvironmentId;
   return (
     (input.environments.find((environment) => environment.connected) ?? input.environments[0])

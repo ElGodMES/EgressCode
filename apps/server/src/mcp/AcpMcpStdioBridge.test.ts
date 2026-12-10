@@ -342,102 +342,100 @@ describe("AcpMcpStdioBridge", () => {
     }),
   );
 
-  it.live(
-    "cancels in-flight requests before ending the session over the managed dispatcher",
-    () =>
-      Effect.gen(function* () {
-        const callStarted = yield* Deferred.make<void>();
-        const serverEvents: Array<string> = [];
-        const pendingCalls = new Set<NodeHttp.ServerResponse>();
-        const server = yield* Effect.acquireRelease(
-          Effect.callback<NodeHttp.Server>((resume) => {
-            const created = NodeHttp.createServer((request, response) => {
-              const chunks: Array<Buffer> = [];
-              request.on("data", (chunk: Buffer) => chunks.push(chunk));
-              request.on("end", () => {
-                if (request.method === "DELETE") {
-                  serverEvents.push(`DELETE ${request.headers["mcp-session-id"]}`);
-                  // A server ending the session cancels the session's open requests.
-                  for (const pending of pendingCalls) pending.destroy();
-                  response.writeHead(204).end();
-                  return;
-                }
-                const message = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
-                  readonly id?: unknown;
-                  readonly method?: string;
-                };
-                serverEvents.push(`POST ${message.method}`);
-                if (message.method === "initialize") {
-                  response
-                    .writeHead(200, {
-                      "content-type": "application/json",
-                      "mcp-session-id": "session-loopback",
-                    })
-                    .end(
-                      JSON.stringify({
-                        jsonrpc: "2.0",
-                        id: message.id,
-                        result: { protocolVersion: "2025-06-18" },
-                      }),
-                    );
-                  return;
-                }
-                pendingCalls.add(response);
-                response.on("close", () => {
-                  pendingCalls.delete(response);
-                  serverEvents.push(`closed ${message.method}`);
-                });
-                Deferred.doneUnsafe(callStarted, Effect.void);
+  it.live("cancels in-flight requests before ending the session over the managed dispatcher", () =>
+    Effect.gen(function* () {
+      const callStarted = yield* Deferred.make<void>();
+      const serverEvents: Array<string> = [];
+      const pendingCalls = new Set<NodeHttp.ServerResponse>();
+      const server = yield* Effect.acquireRelease(
+        Effect.callback<NodeHttp.Server>((resume) => {
+          const created = NodeHttp.createServer((request, response) => {
+            const chunks: Array<Buffer> = [];
+            request.on("data", (chunk: Buffer) => chunks.push(chunk));
+            request.on("end", () => {
+              if (request.method === "DELETE") {
+                serverEvents.push(`DELETE ${request.headers["mcp-session-id"]}`);
+                // A server ending the session cancels the session's open requests.
+                for (const pending of pendingCalls) pending.destroy();
+                response.writeHead(204).end();
+                return;
+              }
+              const message = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+                readonly id?: unknown;
+                readonly method?: string;
+              };
+              serverEvents.push(`POST ${message.method}`);
+              if (message.method === "initialize") {
+                response
+                  .writeHead(200, {
+                    "content-type": "application/json",
+                    "mcp-session-id": "session-loopback",
+                  })
+                  .end(
+                    JSON.stringify({
+                      jsonrpc: "2.0",
+                      id: message.id,
+                      result: { protocolVersion: "2025-06-18" },
+                    }),
+                  );
+                return;
+              }
+              pendingCalls.add(response);
+              response.on("close", () => {
+                pendingCalls.delete(response);
+                serverEvents.push(`closed ${message.method}`);
               });
+              Deferred.doneUnsafe(callStarted, Effect.void);
             });
-            created.listen(0, "127.0.0.1", () => resume(Effect.succeed(created)));
+          });
+          created.listen(0, "127.0.0.1", () => resume(Effect.succeed(created)));
+        }),
+        (created) =>
+          Effect.callback<void>((resume) => {
+            created.closeAllConnections();
+            created.close(() => resume(Effect.void));
           }),
-          (created) =>
-            Effect.callback<void>((resume) => {
-              created.closeAllConnections();
-              created.close(() => resume(Effect.void));
-            }),
-        );
-        const { port } = server.address() as { readonly port: number };
-        const undici = NodeModule.createRequire(import.meta.url)("undici") as {
-          fetch: (url: string, init?: RequestInit) => Promise<Response>;
-        };
-        const realFetch = undici.fetch;
-        const clientEvents: Array<string> = [];
-        using _fetchSpy = vi.spyOn(undici, "fetch").mockImplementation((url, init) => {
-          const label =
-            init?.method === "DELETE"
-              ? "DELETE"
-              : (JSON.parse(String(init?.body)) as { readonly method: string }).method;
-          clientEvents.push(`start ${label}`);
-          init?.signal?.addEventListener("abort", () => clientEvents.push(`abort ${label}`));
-          return realFetch(url, init);
-        });
-        const input = new NodeStream.PassThrough();
-        const written: Array<string> = [];
-        const fiber = yield* runAcpMcpStdioBridge({
-          endpoint: `http://127.0.0.1:${port}/mcp`,
-          authorization: "Bearer bridge-test",
-          input,
-          output: { write: (chunk) => written.push(chunk) },
-        }).pipe(Effect.forkChild);
+      );
+      const { port } = server.address() as { readonly port: number };
+      const undici = NodeModule.createRequire(import.meta.url)("undici") as {
+        fetch: (url: string, init?: RequestInit) => Promise<Response>;
+      };
+      const realFetch = undici.fetch;
+      const clientEvents: Array<string> = [];
+      using _fetchSpy = vi.spyOn(undici, "fetch").mockImplementation((url, init) => {
+        const label =
+          init?.method === "DELETE"
+            ? "DELETE"
+            : (JSON.parse(String(init?.body)) as { readonly method: string }).method;
+        clientEvents.push(`start ${label}`);
+        init?.signal?.addEventListener("abort", () => clientEvents.push(`abort ${label}`));
+        return realFetch(url, init);
+      });
+      const input = new NodeStream.PassThrough();
+      const written: Array<string> = [];
+      const fiber = yield* runAcpMcpStdioBridge({
+        endpoint: `http://127.0.0.1:${port}/mcp`,
+        authorization: "Bearer bridge-test",
+        input,
+        output: { write: (chunk) => written.push(chunk) },
+      }).pipe(Effect.forkChild);
 
-        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" })}\n`);
-        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call" })}\n`);
-        yield* Deferred.await(callStarted);
-        yield* Fiber.interrupt(fiber);
+      input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" })}\n`);
+      input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call" })}\n`);
+      yield* Deferred.await(callStarted);
+      yield* Fiber.interrupt(fiber);
 
-        expect(clientEvents).toEqual([
-          "start initialize",
-          "start tools/call",
-          "abort tools/call",
-          "start DELETE",
-        ]);
-        expect(serverEvents).toContain("DELETE session-loopback");
-        expect(written.map((chunk) => JSON.parse(chunk))).toEqual([
-          { jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-06-18" } },
-        ]);
-      }),
+      expect(clientEvents).toEqual([
+        "start initialize",
+        "start tools/call",
+        "abort tools/call",
+        "start DELETE",
+      ]);
+      expect(serverEvents).toContain("DELETE session-loopback");
+      expect(written.map((chunk) => JSON.parse(chunk))).toEqual([
+        { jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-06-18" } },
+      ]);
+    }),
   );
 
   it.effect("forwards a non-empty batch verbatim and unpacks the batched reply", () =>

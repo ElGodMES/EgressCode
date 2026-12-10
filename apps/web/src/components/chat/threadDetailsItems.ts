@@ -40,7 +40,12 @@ type ThreadDetailsItemSettings = Pick<
 >;
 
 // People who turned on the retired Labs toggle keep Usage and Context until they change them here.
-function defaultVisible(item: ThreadDetailsItem, settings: ThreadDetailsItemSettings) {
+function defaultVisible(
+  item: ThreadDetailsItem,
+  settings: ThreadDetailsItemSettings,
+  isTeamThread: boolean,
+) {
+  if (item.id === "agentTeam") return isTeamThread;
   return item.id === "usage" || item.id === "context"
     ? settings.threadDetailsUsageEnabled
     : item.defaultVisible;
@@ -48,27 +53,31 @@ function defaultVisible(item: ThreadDetailsItem, settings: ThreadDetailsItemSett
 
 export function resolveThreadDetailsVisibility(
   settings: ThreadDetailsItemSettings,
+  isTeamThread = false,
 ): ThreadDetailsVisibility {
   return Object.fromEntries(
     THREAD_DETAILS_ITEMS.map((item) => [
       item.id,
-      settings.threadDetailsItems[item.id] ?? defaultVisible(item, settings),
+      settings.threadDetailsItems[item.id] ?? defaultVisible(item, settings, isTeamThread),
     ]),
   ) as Record<ThreadDetailsItemId, boolean>;
 }
 
-/** Stores only choices that differ from the default, so a later default change reaches everyone else. */
 export function setThreadDetailsItem(
   settings: ThreadDetailsItemSettings,
   item: ThreadDetailsItem,
   visible: boolean,
 ): ClientSettings["threadDetailsItems"] {
   const { [item.id]: _previous, ...rest } = settings.threadDetailsItems;
-  return visible === defaultVisible(item, settings) ? rest : { ...rest, [item.id]: visible };
+  return item.id !== "agentTeam" && visible === defaultVisible(item, settings, false)
+    ? rest
+    : { ...rest, [item.id]: visible };
 }
 
-export function isDefaultThreadDetailsVisibility(visibility: ThreadDetailsVisibility) {
-  return THREAD_DETAILS_ITEMS.every((item) => visibility[item.id] === item.defaultVisible);
+export function isDefaultThreadDetailsVisibility(settings: ThreadDetailsItemSettings) {
+  return (
+    Object.keys(settings.threadDetailsItems).length === 0 && !settings.threadDetailsUsageEnabled
+  );
 }
 
 /** Also clears the retired Labs flag, so Usage and Context return to off. */

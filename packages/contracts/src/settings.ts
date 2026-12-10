@@ -25,9 +25,11 @@ import {
 } from "./baseSchemas.ts";
 import {
   AdaptiveExecutionSettings,
+  AdaptiveExecutionSettingsPatch,
   DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
   DEFAULT_USAGE_SAVER_SETTINGS,
   UsageSaverSettings,
+  UsageSaverSettingsPatch,
 } from "./adaptiveExecution.ts";
 import { UsageLimitSourceId } from "./usageLimitSourceId.ts";
 import { UsageModelFilter } from "./usage.ts";
@@ -1820,6 +1822,14 @@ export const ProjectSettingsOverrides = Schema.Struct({
 } satisfies Record<ProjectScopedServerSettingKey | "providerInstances", unknown>);
 export type ProjectSettingsOverrides = typeof ProjectSettingsOverrides.Type;
 
+export const ProjectSettingsOverridesPatch = Schema.Struct({
+  ...ProjectSettingsOverrides.fields,
+  sourceControlWritingStyle: Schema.optionalKey(SourceControlWritingStyleSettings),
+  adaptiveExecution: Schema.optionalKey(AdaptiveExecutionSettingsPatch),
+  usageSaver: Schema.optionalKey(UsageSaverSettingsPatch),
+});
+export type ProjectSettingsOverridesPatch = typeof ProjectSettingsOverridesPatch.Type;
+
 // Whole-entry writers must round-trip unknown keys; keep the type closed to catch misspellings.
 export const keepUnknownOverrideKeys = <Entry extends Schema.Struct<Schema.Struct.Fields>>(
   entry: Entry,
@@ -2495,17 +2505,7 @@ export const ServerSettingsPatch = Schema.Struct({
   fallbackModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   /** Replaces each project's override set; null removes it. Omitted providerInstances retains its stored value. */
   projectSettingsOverrides: Schema.optionalKey(
-    Schema.Record(
-      ProjectId,
-      Schema.NullOr(
-        keepUnknownOverrideKeys(
-          Schema.Struct({
-            ...ProjectSettingsOverrides.fields,
-            sourceControlWritingStyle: Schema.optionalKey(SourceControlWritingStyleSettings),
-          }),
-        ),
-      ),
-    ),
+    Schema.Record(ProjectId, Schema.NullOr(keepUnknownOverrideKeys(ProjectSettingsOverridesPatch))),
   ),
   enableAgentDeviceAccess: Schema.optionalKey(Schema.Boolean),
   enableDeviceSupport: Schema.optionalKey(Schema.Boolean),
@@ -2601,8 +2601,8 @@ export const ServerSettingsPatch = Schema.Struct({
   ),
 
   subagentTokenBudgets: Schema.optionalKey(SubagentTokenBudgets),
-  adaptiveExecution: Schema.optionalKey(AdaptiveExecutionSettings),
-  usageSaver: Schema.optionalKey(UsageSaverSettings),
+  adaptiveExecution: Schema.optionalKey(AdaptiveExecutionSettingsPatch),
+  usageSaver: Schema.optionalKey(UsageSaverSettingsPatch),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 

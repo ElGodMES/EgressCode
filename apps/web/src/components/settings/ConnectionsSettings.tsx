@@ -3,6 +3,11 @@ import { useSearch } from "@tanstack/react-router";
 import { ChevronRightIcon, EllipsisIcon } from "lucide-react";
 import { useAtomValue } from "@effect/atom-react";
 import { type ReactNode, useState } from "react";
+import { useGT } from "gt-react";
+
+import { SettingsDisclosure } from "./SettingsDisclosure";
+import { SettingsScopeNotice } from "./SettingsScopeNotice";
+import { isWindowsPlatform } from "../../lib/utils";
 import {
   AuthAccessReadScope,
   AuthAccessWriteScope,
@@ -37,6 +42,7 @@ import {
 } from "./ConnectionsSettings.logic";
 import { settingsScopeEnvironmentLabel } from "./settingsScopeAxis";
 import { useAccessEnvironment } from "./useAccessEnvironment";
+import { useSettingsScope } from "./SettingsScopeContext";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 import { ManagedByOrganization } from "../ManagedPolicy";
 import { LocalEnvironmentSetting } from "./LocalEnvironmentSetting";
@@ -126,7 +132,8 @@ import {
   toDesktopClientSessionRecord,
   selectPairingEndpoint,
   isServerNetworkAccessible,
-  isTailscaleHttpsEndpoint,
+  visibleNetworkPairingEndpoints,
+  activeTailscaleHttpsEndpoint,
   endpointDefaultPreferenceKey,
 } from "./ConnectionsSettings.logic";
 import {
@@ -167,15 +174,28 @@ function LocalVersionStatusLabel() {
 }
 
 /** Environments lists the machines this app connects to; access covers who may reach one of them. */
-export function ConnectionsSettings({ view }: { readonly view: "environments" | "access" }) {
+type SystemSettingsSections = {
+  readonly maintenance: ReactNode;
+  readonly advanced: ReactNode;
+  readonly advancedActive: boolean;
+};
+
+export function ConnectionsSettings({
+  view,
+  system,
+}: {
+  readonly view: "environments" | "access";
+  readonly system?: SystemSettingsSections;
+}) {
   return view === "access" ? (
-    <AccessSettings />
+    <AccessSettings system={system} />
   ) : (
     <ConnectionsSettingsContent view="environments" accessEnvironmentId={null} />
   );
 }
 
-function AccessSettings() {
+function AccessSettings({ system }: { readonly system: SystemSettingsSections | undefined }) {
+  const gt = useGT();
   // A link that names an environment, such as the MCP wizard's, opens the page on it. The
   // settings layout remounts this page when the link changes.
   const linkedEnvironmentId = useSearch({
@@ -184,8 +204,11 @@ function AccessSettings() {
       typeof search.machine === "string" ? EnvironmentId.make(search.machine) : null,
   });
   const [selectedEnvironmentId, setSelectedEnvironmentId] = useState(linkedEnvironmentId);
-  const { candidates, environment: accessEnvironment } =
-    useAccessEnvironment(selectedEnvironmentId);
+  const { scope } = useSettingsScope();
+  const { candidates, environment: accessEnvironment } = useAccessEnvironment(
+    selectedEnvironmentId,
+    scope.kind === "all" ? undefined : scope.environmentIds,
+  );
   const accessEnvironmentId = accessEnvironment?.environmentId ?? null;
   const picker =
     candidates.length > 1 && accessEnvironmentId !== null ? (
@@ -233,6 +256,15 @@ function AccessSettings() {
         </Select>
       </div>
     ) : null;
+  if (selectedEnvironmentId !== null && accessEnvironmentId === null) {
+    return (
+      <SettingsPageContainer>
+        <SettingsScopeNotice inline target="environment">
+          {gt("This environment is no longer available.")}
+        </SettingsScopeNotice>
+      </SettingsPageContainer>
+    );
+  }
   // Keyed so pairing credentials and pending work never carry over to another environment.
   return (
     <ConnectionsSettingsContent
@@ -240,6 +272,7 @@ function AccessSettings() {
       view="access"
       accessEnvironmentId={accessEnvironmentId}
       accessEnvironmentPicker={picker}
+      system={system}
     />
   );
 }
@@ -248,12 +281,15 @@ function ConnectionsSettingsContent({
   view,
   accessEnvironmentId,
   accessEnvironmentPicker = null,
+  system,
 }: {
   readonly view: "environments" | "access";
   readonly accessEnvironmentId: EnvironmentId | null;
   readonly accessEnvironmentPicker?: ReactNode;
+  readonly system?: SystemSettingsSections | undefined;
 }) {
   const desktopBridge = window.desktopBridge;
+  const gt = useGT();
   const { environments } = useEnvironments();
   const primaryEnvironment = usePrimaryEnvironment();
   const peerLinkHosts = usePeerLinkHosts();
@@ -767,10 +803,11 @@ function ConnectionsSettingsContent({
       void handleRevokeOtherDesktopClients();
     }
   };
-  const tailscaleHttpsEndpoint = desktopAdvertisedEndpoints.find(isTailscaleHttpsEndpoint) ?? null;
-  const visibleDesktopNetworkAdvertisedEndpoints = isLocalBackendNetworkAccessible
-    ? desktopAdvertisedEndpoints.filter((endpoint) => !isTailscaleHttpsEndpoint(endpoint))
-    : [];
+  const tailscaleHttpsEndpoint = activeTailscaleHttpsEndpoint(desktopAdvertisedEndpoints);
+  const visibleDesktopNetworkAdvertisedEndpoints = visibleNetworkPairingEndpoints(
+    desktopAdvertisedEndpoints,
+    isLocalBackendNetworkAccessible,
+  );
   const visibleDesktopAdvertisedEndpoints = tailscaleHttpsEndpoint
     ? [...visibleDesktopNetworkAdvertisedEndpoints, tailscaleHttpsEndpoint]
     : visibleDesktopNetworkAdvertisedEndpoints;
@@ -1196,6 +1233,11 @@ function ConnectionsSettingsContent({
   const accessServerConfig = accessEnvironment?.serverConfig ?? null;
   const primarySettings = (
     <>
+      {system ? (
+        <h2 id="pair-iphone" className="px-3 text-base font-semibold sm:px-4">
+          {gt("Pair iPhone")}
+        </h2>
+      ) : null}
       {accessEnvironmentPicker}
       {accessEnvironmentId !== null ? (
         <>
@@ -1290,8 +1332,16 @@ function ConnectionsSettingsContent({
               <>
                 {renderNetworkAccessRow()}
                 {renderEndpointRows()}
-                {renderTailscaleRow()}
-                {renderWslRow()}
+                {tailscaleHttpsEndpoint?.status === "available" ? renderTailscaleRow() : null}
+                {!system ? renderWslRow() : null}
+                {system && isWindowsPlatform(navigator.platform) ? (
+                  <SettingsRow
+                    title={gt("Windows host")}
+                    description={gt(
+                      "Keep Egress Code running while your iPhone is connected. On Windows, the background service can keep the server running after you close the app.",
+                    )}
+                  />
+                ) : null}
               </>
             ) : canManageLocalBackend ? (
               renderDisabledNetworkAccessRow()
@@ -1670,7 +1720,31 @@ function ConnectionsSettingsContent({
     </>
   );
 
-  if (showsAccess) return <SettingsPageContainer>{primarySettings}</SettingsPageContainer>;
+  if (showsAccess) {
+    return (
+      <SettingsPageContainer>
+        {primarySettings}
+        {system ? (
+          <>
+            {system.maintenance}
+            <SettingsDisclosure
+              id="system-advanced"
+              title={gt("Advanced")}
+              active={system.advancedActive || desktopWslState?.enabled === true}
+              matchesTarget={(id) =>
+                /^(wsl-backend|scheduled-tasks|archived-threads|remote-environments|guest-links|linked-environments-beta)$/.test(
+                  id,
+                )
+              }
+            >
+              {canManageLocalBackend && desktopBridge ? renderWslRow() : null}
+              {system.advanced}
+            </SettingsDisclosure>
+          </>
+        ) : null}
+      </SettingsPageContainer>
+    );
+  }
 
   return (
     <SettingsPageContainer>

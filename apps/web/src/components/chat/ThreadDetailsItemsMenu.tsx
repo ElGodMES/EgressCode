@@ -14,8 +14,13 @@ import {
 } from "./threadDetailsItems";
 
 /** Menu body that shows and hides thread details items. The card's context menu and Settings share it. */
-export function ThreadDetailsItemsMenuItems() {
-  const visibility = useClientSettings(resolveThreadDetailsVisibility);
+export function ThreadDetailsItemsMenuItems({
+  isTeamThread = false,
+}: { readonly isTeamThread?: boolean } = {}) {
+  const visibility = useClientSettings((settings) =>
+    resolveThreadDetailsVisibility(settings, isTeamThread),
+  );
+  const isDefault = useClientSettings(isDefaultThreadDetailsVisibility);
   const m = useMessages();
   return (
     <>
@@ -39,7 +44,7 @@ export function ThreadDetailsItemsMenuItems() {
       </MenuGroup>
       <MenuSeparator />
       <MenuItem
-        disabled={isDefaultThreadDetailsVisibility(visibility)}
+        disabled={isDefault}
         onClick={() => updateClientSettings(RESET_THREAD_DETAILS_ITEMS)}
       >
         <T>Reset to default</T>

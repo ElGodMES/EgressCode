@@ -56,7 +56,7 @@ import {
   resolveEnvironmentMachineKind,
 } from "@egresscode/contracts";
 import { useLocation, useNavigate } from "@tanstack/react-router";
-import { useGT } from "gt-react";
+import { useGT, useMessages } from "gt-react";
 import {
   ArrowLeftIcon,
   BookOpenIcon,
@@ -472,6 +472,7 @@ function OpenCommandPaletteDialog(props: {
   const navigate = useNavigate();
   const { pathname, search: locationSearch } = useLocation();
   const gt = useGT();
+  const m = useMessages();
   const { openChildSearch, setOpen } = props;
   // Keyed by palette session: the intent and restored search only seed this
   // mount, and closing must not change what the closing palette shows.
@@ -776,8 +777,7 @@ function OpenCommandPaletteDialog(props: {
       : null;
   // The palette sits above the Settings provider, which can select a machine absent from the URL.
   const memorySettingsScope =
-    settingsRouteSearch !== null &&
-    (pathname === "/settings/providers" || pathname === "/settings/secrets")
+    settingsRouteSearch !== null && pathname === "/settings/providers"
       ? selectSingleEnvironmentScope(
           settingsRouteSearch,
           resolveSettingsScope(settingsRouteSearch, projectGroups, environments),
@@ -1344,7 +1344,7 @@ function OpenCommandPaletteDialog(props: {
 
   const openConnectionSettings = () => {
     setOpen(false);
-    void navigate({ to: "/settings/connections" });
+    void navigate({ to: "/settings/maintenance", hash: "remote-environments" });
   };
   const addProjectEntry = resolveAddProjectEntry(
     addProjectEnvironmentOptions,
@@ -1925,7 +1925,7 @@ function OpenCommandPaletteDialog(props: {
     title: "Open settings",
     icon: <SettingsIcon className={ITEM_ICON_CLASS} />,
     run: async () => {
-      await navigate({ to: "/settings" });
+      await navigate({ to: "/settings/teams" });
     },
   });
 
@@ -2023,28 +2023,39 @@ function OpenCommandPaletteDialog(props: {
     availableSettingsSearchItems,
   )
     .filter((item) => item.id !== "sim-memory" || memorySearch !== null)
-    .map((item) => ({
-      kind: "action",
-      value: `setting:${item.id}`,
-      searchTerms: [item.title, SETTINGS_SECTION_LABELS[item.to], ...(item.searchTerms ?? [])],
-      title: item.title,
-      description: `Settings · ${SETTINGS_SECTION_LABELS[item.to]}`,
-      ...(item.secondary ? { secondary: true } : {}),
-      icon: <SettingsIcon className={ITEM_ICON_CLASS} />,
-      run: async () => {
-        await navigate({
-          to: item.to,
-          ...(item.id === "sim-memory" &&
-          memorySearch !== null &&
-          (memorySettingsScope !== null || paletteRouteTarget !== null)
-            ? { search: memorySearch }
-            : {}),
-          hash: item.targetId ?? item.id,
-          replace: pathname === item.to,
-          hashScrollIntoView: false,
-        });
-      },
-    }));
+    .map((item) => {
+      const title = m(item.title);
+      const rawSectionLabel = SETTINGS_SECTION_LABELS[item.to];
+      const sectionLabel = m(rawSectionLabel);
+      return {
+        kind: "action",
+        value: `setting:${item.id}`,
+        searchTerms: [
+          title,
+          ...(title !== item.title ? [item.title] : []),
+          sectionLabel,
+          ...(sectionLabel !== rawSectionLabel ? [rawSectionLabel] : []),
+          ...(item.searchTerms ?? []),
+        ],
+        title,
+        description: `Settings · ${sectionLabel}`,
+        ...(item.secondary ? { secondary: true } : {}),
+        icon: <SettingsIcon className={ITEM_ICON_CLASS} />,
+        run: async () => {
+          await navigate({
+            to: item.to,
+            ...(item.id === "sim-memory" &&
+            memorySearch !== null &&
+            (memorySettingsScope !== null || paletteRouteTarget !== null)
+              ? { search: memorySearch }
+              : {}),
+            hash: item.targetId ?? item.id,
+            replace: pathname === item.to,
+            hashScrollIntoView: false,
+          });
+        },
+      };
+    });
   const sourceSelectionViewValue =
     addProjectEnvironmentId === null ? null : `sources:${addProjectEnvironmentId}`;
   const activeGroups =

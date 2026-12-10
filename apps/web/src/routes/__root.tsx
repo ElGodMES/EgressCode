@@ -99,9 +99,10 @@ export const Route = createRootRoute({
       authGateState.status === "authenticated" &&
       getDesktopSnapShotBridge() &&
       shouldResumeSnapShotSetupOnStartup() &&
+      location.pathname !== "/settings/general" &&
       location.pathname !== "/settings/snap-shot"
     ) {
-      throw redirect({ to: "/settings/snap-shot", replace: true });
+      throw redirect({ to: "/settings/general", hash: "snap-shot-enabled", replace: true });
     }
     return {
       authGateState,

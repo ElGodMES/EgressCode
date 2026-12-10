@@ -50,8 +50,8 @@ import { supportsSharedSettingsSync } from "@egresscode/client-runtime/state/sha
 type SettingsPage = "threads" | "source-control" | "worktrees" | "maintenance";
 
 const PAGE_TITLES: Record<SettingsPage, string> = {
-  threads: msg("Threads", { $context: "settings page title" }),
-  "source-control": msg("Source control & issues"),
+  threads: msg("Agent Teams"),
+  "source-control": msg("Git & review"),
   worktrees: msg("Worktrees"),
   maintenance: msg("Maintenance"),
 };

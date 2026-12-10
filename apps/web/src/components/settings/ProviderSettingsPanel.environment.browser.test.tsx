@@ -649,3 +649,47 @@ describe("EnvironmentProviderSettings health check interval", () => {
     expect(state.updateSettings).not.toHaveBeenCalled();
   });
 });
+
+it("features the core providers without hiding a saved non-core provider or Devin", async () => {
+  await setup();
+  state.settings = {
+    ...DEFAULT_UNIFIED_SETTINGS,
+    providerInstances: {
+      [ProviderInstanceId.make("company_grok")]: {
+        driver: ProviderDriverKind.make("grok"),
+        displayName: "Company Grok",
+      },
+      [ProviderInstanceId.make("devin")]: {
+        driver: ProviderDriverKind.make("acpRegistry"),
+        displayName: "Devin",
+        config: { agentId: "devin" },
+      },
+    },
+  };
+  await using _screen = await render(panel());
+  for (const name of [
+    "Codex",
+    "Claude",
+    "OpenCode",
+    "Cursor",
+    "Antigravity",
+    "Devin",
+    "Company Grok",
+  ]) {
+    await expect
+      .element(page.getByRole("button", { name: new RegExp(name) }).first())
+      .toBeVisible();
+  }
+  expect(page.getByRole("button", { name: /Kiro/ }).query()).toBeNull();
+  expect(page.getByRole("button", { name: "Set up Devin" }).query()).toBeNull();
+});
+
+it("starts Devin setup at the prefilled ACP Registry search", async () => {
+  await setup();
+  await using _screen = await render(panel());
+  await userEvent.click(page.getByRole("button", { name: "Set up Devin" }));
+  await expect
+    .element(page.getByRole("searchbox", { name: "Search ACP Registry" }))
+    .toHaveValue("devin");
+  await expect.element(page.getByRole("radio", { name: /Codex/ })).not.toBeChecked();
+});

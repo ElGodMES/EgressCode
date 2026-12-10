@@ -1229,11 +1229,13 @@ it.effect.each([
           lastResult(
             toolkit.handle("ec_checklist", {
               action: "set",
-              items: payload.items.map(({ id, text, status }: { id: string; text: string; status: "pending" }) => ({
-                id,
-                text,
-                status,
-              })),
+              items: payload.items.map(
+                ({ id, text, status }: { id: string; text: string; status: "pending" }) => ({
+                  id,
+                  text,
+                  status,
+                }),
+              ),
               expectedRevision: payload.currentRevision,
             }),
           ),
@@ -1592,8 +1594,7 @@ it.effect(
           const longId = "i".repeat(64);
           const exactBoundaryFiles = Array.from(
             { length: 90 },
-            (_, index) =>
-              `src/b-${String(index).padStart(2, "0")}/${"x".repeat(167)}.ts`,
+            (_, index) => `src/b-${String(index).padStart(2, "0")}/${"x".repeat(167)}.ts`,
           );
           const oversizeItemId = "oversize-evidence";
           const secondEvidence = {
@@ -1685,7 +1686,9 @@ it.effect(
             16_384,
           );
           expect(secondEvidencePage.nextDetailOffset).toBeUndefined();
-          expect(secondEvidencePage.note).not.toContain("All items at this revision have been read");
+          expect(secondEvidencePage.note).not.toContain(
+            "All items at this revision have been read",
+          );
           expect(secondEvidencePage.items[0]?.verificationEvidence).toEqual([secondEvidence]);
 
           for (const action of ["set", "clear"] as const) {
@@ -1817,54 +1820,56 @@ it.effect(
     ).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("ec_checklist pages oversized capExtensions history individually under 16,384 bytes", () =>
-  Effect.gen(function* () {
-    const { asLead, configLayer, leadId } = yield* checklistCapFixture();
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const scope = yield* teamScratchpadScope(leadId).pipe(Effect.provide(configLayer));
-    const metaPath = path.join(scope.dir, "checklist-meta.json");
-    const expectedExtensions = Array.from({ length: 6 }, (_, index) => ({
-      recordedAt: isoAtOffsetMs(index * 1000),
-      reason: `${String(index)}:${"あ".repeat(998)}`,
-      reviewIncrement: 2,
-      fixIncrement: 1,
-    }));
-    const existingMeta = JSON.parse(yield* fs.readFileString(metaPath)) as {
-      version: number;
-      items: Record<string, Record<string, unknown>>;
-    };
-    existingMeta.items.target = {
-      ...existingMeta.items.target,
-      capExtensions: expectedExtensions,
-    };
-    yield* fs.writeFileString(metaPath, JSON.stringify(existingMeta, null, 2));
+it.effect(
+  "ec_checklist pages oversized capExtensions history individually under 16,384 bytes",
+  () =>
+    Effect.gen(function* () {
+      const { asLead, configLayer, leadId } = yield* checklistCapFixture();
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const scope = yield* teamScratchpadScope(leadId).pipe(Effect.provide(configLayer));
+      const metaPath = path.join(scope.dir, "checklist-meta.json");
+      const expectedExtensions = Array.from({ length: 6 }, (_, index) => ({
+        recordedAt: isoAtOffsetMs(index * 1000),
+        reason: `${String(index)}:${"あ".repeat(998)}`,
+        reviewIncrement: 2,
+        fixIncrement: 1,
+      }));
+      const existingMeta = JSON.parse(yield* fs.readFileString(metaPath)) as {
+        version: number;
+        items: Record<string, Record<string, unknown>>;
+      };
+      existingMeta.items.target = {
+        ...existingMeta.items.target,
+        capExtensions: expectedExtensions,
+      };
+      yield* fs.writeFileString(metaPath, JSON.stringify(existingMeta, null, 2));
 
-    yield* Effect.gen(function* () {
-      const toolkit = yield* ScratchpadToolkit;
-      const initial = (yield* lastResult(
-        toolkit.handle("ec_checklist", { action: "read", id: "target" }),
-      ))!;
-      expect(Buffer.byteLength(JSON.stringify(initial), "utf8")).toBeLessThanOrEqual(16_384);
-      expect(initial.revision).toMatch(/:partial$/);
-      expect(initial.truncated).toBe(true);
-      const collected = [...(initial.items[0]?.capExtensions ?? [])];
-      expect(collected.length).toBeLessThan(expectedExtensions.length);
-      let cursor: number | undefined = initial.nextDetailOffset;
-      expect(cursor).toBeDefined();
-      for (let step = 0; step < 10 && cursor !== undefined; step++) {
-        const offsetArg: number = cursor;
-        const page = (yield* lastResult(
-          toolkit.handle("ec_checklist", { action: "read", id: "target", offset: offsetArg }),
+      yield* Effect.gen(function* () {
+        const toolkit = yield* ScratchpadToolkit;
+        const initial = (yield* lastResult(
+          toolkit.handle("ec_checklist", { action: "read", id: "target" }),
         ))!;
-        expect(Buffer.byteLength(JSON.stringify(page), "utf8")).toBeLessThanOrEqual(16_384);
-        collected.push(...(page.items[0]?.capExtensions ?? []));
-        cursor = page.nextDetailOffset;
-      }
-      expect(cursor).toBeUndefined();
-      expect(collected).toEqual(expectedExtensions);
-    }).pipe(Effect.provide(asLead));
-  }).pipe(Effect.provide(NodeServices.layer)),
+        expect(Buffer.byteLength(JSON.stringify(initial), "utf8")).toBeLessThanOrEqual(16_384);
+        expect(initial.revision).toMatch(/:partial$/);
+        expect(initial.truncated).toBe(true);
+        const collected = [...(initial.items[0]?.capExtensions ?? [])];
+        expect(collected.length).toBeLessThan(expectedExtensions.length);
+        let cursor: number | undefined = initial.nextDetailOffset;
+        expect(cursor).toBeDefined();
+        for (let step = 0; step < 10 && cursor !== undefined; step++) {
+          const offsetArg: number = cursor;
+          const page = (yield* lastResult(
+            toolkit.handle("ec_checklist", { action: "read", id: "target", offset: offsetArg }),
+          ))!;
+          expect(Buffer.byteLength(JSON.stringify(page), "utf8")).toBeLessThanOrEqual(16_384);
+          collected.push(...(page.items[0]?.capExtensions ?? []));
+          cursor = page.nextDetailOffset;
+        }
+        expect(cursor).toBeUndefined();
+        expect(collected).toEqual(expectedExtensions);
+      }).pipe(Effect.provide(asLead));
+    }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect(
@@ -1916,9 +1921,9 @@ it.effect(
             verifyCmd: "vp test run src/small-target.test.ts",
             acceptanceCriteria: "Retains full target metadata",
           });
-          expect(added.items.find((item) => item.id === "large-active")?.files?.length ?? 0).toBeLessThan(
-            largeFiles.length,
-          );
+          expect(
+            added.items.find((item) => item.id === "large-active")?.files?.length ?? 0,
+          ).toBeLessThan(largeFiles.length);
         }).pipe(Effect.provide(makeLayer(threadId, false)));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -2043,9 +2048,7 @@ it.effect(
           const plainPaged = (yield* lastResult(
             toolkit.handle("ec_checklist", { action: "read", id: "oversized-plain", offset: 0 }),
           ))!;
-          expect(Buffer.byteLength(JSON.stringify(plainPaged), "utf8")).toBeLessThanOrEqual(
-            16_384,
-          );
+          expect(Buffer.byteLength(JSON.stringify(plainPaged), "utf8")).toBeLessThanOrEqual(16_384);
           expect(plainPaged.revision).toMatch(/:partial$/);
           expect(plainPaged.truncated).toBe(true);
           expect(plainPaged.note).not.toContain("All items at this revision have been read");
@@ -2092,9 +2095,7 @@ it.effect(
           const filesPaged = (yield* lastResult(
             toolkit.handle("ec_checklist", { action: "read", id: "oversized-files", offset: 0 }),
           ))!;
-          expect(Buffer.byteLength(JSON.stringify(filesPaged), "utf8")).toBeLessThanOrEqual(
-            16_384,
-          );
+          expect(Buffer.byteLength(JSON.stringify(filesPaged), "utf8")).toBeLessThanOrEqual(16_384);
           expect(filesPaged.nextDetailOffset).toBeUndefined();
           expect(filesPaged.note).not.toContain("All items at this revision have been read");
           expect(filesPaged.items).toHaveLength(1);
@@ -2169,9 +2170,7 @@ it.effect(
             Effect.ensuring(Effect.sync(() => stringifySpy.mockRestore())),
           );
 
-          expect(Buffer.byteLength(JSON.stringify(bulkResult), "utf8")).toBeLessThanOrEqual(
-            16_384,
-          );
+          expect(Buffer.byteLength(JSON.stringify(bulkResult), "utf8")).toBeLessThanOrEqual(16_384);
           expect(bulkResult?.revision).toMatch(/:partial$/);
           expect(bulkResult?.truncated).toBe(true);
           expect(bulkResult?.totalItems).toBe(100);
@@ -2496,7 +2495,9 @@ it.effect(
         // Scenario C: Caller A reconciles new generation, Caller B clears -> Caller A gets revision_conflict.
         const leadReconciledRestored = yield* readPages(allOffsets).pipe(Effect.provide(leadLayer));
         expect(leadReconciledRestored.note).toContain("All items at this revision have been read");
-        const childReconciledRestored = yield* readPages(allOffsets).pipe(Effect.provide(childLayer));
+        const childReconciledRestored = yield* readPages(allOffsets).pipe(
+          Effect.provide(childLayer),
+        );
         yield* Effect.gen(function* () {
           const toolkit = yield* ScratchpadToolkit;
           const cleared = (yield* lastResult(
@@ -2564,7 +2565,9 @@ it.effect(
           }
         }).pipe(Effect.provide(leadLayer));
 
-        const reReadPage2 = yield* readPages(allOffsets.slice(0, 2)).pipe(Effect.provide(leadLayer));
+        const reReadPage2 = yield* readPages(allOffsets.slice(0, 2)).pipe(
+          Effect.provide(leadLayer),
+        );
         expect(reReadPage2.note).toContain("All items at this revision have been read");
 
         const directPostBounce = yield* mutateTeamChecklist(scope, {
@@ -2814,9 +2817,7 @@ it.effect(
             { action: "read" as const, onlyCompleted: true },
             { action: "read" as const, owner: "nobody" },
           ]) {
-            const emptyZero = (yield* lastResult(
-              toolkit.handle("ec_checklist", emptyZeroQuery),
-            ))!;
+            const emptyZero = (yield* lastResult(toolkit.handle("ec_checklist", emptyZeroQuery)))!;
             expect(emptyZero).toEqual({
               revision: expect.stringMatching(/:partial$/),
               items: [],
@@ -2873,15 +2874,18 @@ it.effect(
           }
 
           const filteredPage = (yield* lastResult(
-            toolkit.handle("ec_checklist", { action: "read", status: "pending", offset: 0, limit: 2 }),
+            toolkit.handle("ec_checklist", {
+              action: "read",
+              status: "pending",
+              offset: 0,
+              limit: 2,
+            }),
           ))!;
           expect(filteredPage.revision).toMatch(/:partial$/);
           expect(filteredPage.truncated).toBe(true);
           expect(filteredPage.totalItems).toBe(15);
           expect(filteredPage.items).toHaveLength(2);
-          expect(filteredPage.omittedItemIds).toEqual(
-            pendingItems.slice(2).map((item) => item.id),
-          );
+          expect(filteredPage.omittedItemIds).toEqual(pendingItems.slice(2).map((item) => item.id));
           for (const active of activeItems) {
             expect(filteredPage.omittedItemIds).not.toContain(active.id);
           }
@@ -5739,9 +5743,9 @@ it.effect(
 
         const pendingReplay = (yield* lastResult(toolkit.handle("ec_checklist", input)))!;
         expect(pendingReplay.extension).toBe("awaiting_user");
-        expect(pendingReplay.items.find((item) => item.id === "target")?.capRequest?.requestId).toBe(
-          requestId,
-        );
+        expect(
+          pendingReplay.items.find((item) => item.id === "target")?.capRequest?.requestId,
+        ).toBe(requestId);
 
         yield* decideChecklistCapExtension({
           threadId: leadId,

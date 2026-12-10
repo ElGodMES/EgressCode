@@ -18,6 +18,7 @@ export function ThreadDetailsItemsRow() {
   const gt = useGT();
   const searchableSetting = useSearchableSetting();
   const visibility = useClientSettings(resolveThreadDetailsVisibility);
+  const isDefault = useClientSettings(isDefaultThreadDetailsVisibility);
   const enabled = THREAD_DETAILS_ITEMS.filter((item) => visibility[item.id]).length;
   return (
     <SettingsRow
@@ -26,7 +27,7 @@ export function ThreadDetailsItemsRow() {
         "Choose what the thread details card shows. You can also right-click the card.",
       )}
       resetAction={
-        isDefaultThreadDetailsVisibility(visibility) ? null : (
+        isDefault ? null : (
           <SettingResetButton
             ariaLabel={gt("Reset thread details to default")}
             onClick={() => updateClientSettings(RESET_THREAD_DETAILS_ITEMS)}

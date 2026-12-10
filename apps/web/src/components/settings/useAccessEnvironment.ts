@@ -9,14 +9,18 @@ import { settingsScopeEnvironmentLabel } from "./settingsScopeAxis";
  * The MCP wizard uses the same, so both name an environment alike. A desktop-local WSL backend
  * runs its own server with its own access, so it is a candidate too.
  */
-export function useAccessEnvironment(requested: EnvironmentId | null) {
+export function useAccessEnvironment(
+  requested: EnvironmentId | null,
+  eligibleEnvironmentIds?: readonly EnvironmentId[],
+) {
   const { environments } = useEnvironments();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
-  const candidates = environments.filter(
-    (environment) =>
-      environment.environmentId === primaryEnvironmentId ||
-      environment.environmentId === requested ||
-      environment.entry.enabled,
+  const candidates = environments.filter((environment) =>
+    eligibleEnvironmentIds === undefined
+      ? environment.environmentId === primaryEnvironmentId ||
+        environment.environmentId === requested ||
+        environment.entry.enabled
+      : eligibleEnvironmentIds.includes(environment.environmentId),
   );
   const environmentId = resolveAccessEnvironmentId({
     primaryEnvironmentId,

@@ -557,6 +557,14 @@ function AccessGatedProviderSettings({
   );
 }
 
+const FEATURED_SETTINGS_DRIVERS: ReadonlySet<string> = new Set([
+  "codex",
+  "claudeAgent",
+  "opencode",
+  "cursor",
+  "antigravity",
+]);
+
 const NO_PROJECT_IDS: readonly ProjectId[] = [];
 const NO_FAVORITES: UnifiedSettings["favorites"] = [];
 
@@ -608,7 +616,7 @@ export function EnvironmentProviderSettings({
     reportFailure: false,
   });
   const [isRefreshingProviders, setIsRefreshingProviders] = useState(false);
-  const [isAddInstanceDialogOpen, setIsAddInstanceDialogOpen] = useState(false);
+  const [addProvider, setAddProvider] = useState<"all" | "devin" | null>(null);
   const [selectedInstanceId, setSelectedInstanceId] = useState<ProviderInstanceId | null>(
     targetInstanceId ?? null,
   );
@@ -647,14 +655,6 @@ export function EnvironmentProviderSettings({
     },
   );
 
-  const visibleProviderSettings = PROVIDER_SETTINGS.filter(
-    (providerSettings) =>
-      providerSettings.provider !== "cursor" ||
-      serverProviders.some(
-        (provider) =>
-          provider.instanceId === defaultInstanceIdForDriver(ProviderDriverKind.make("cursor")),
-      ),
-  );
   const resolvedBackgroundActivity = resolveServerBackgroundActivitySettings(settings);
   const providerHealthPreset = getBackgroundActivityPresetSettings(
     resolvedBackgroundActivity.profile,
@@ -755,28 +755,30 @@ export function EnvironmentProviderSettings({
   }
 
   const defaultSlotIdsBySource = new Set<string>(
-    visibleProviderSettings.map((providerSettings) =>
+    PROVIDER_SETTINGS.map((providerSettings) =>
       String(defaultInstanceIdForDriver(providerSettings.provider)),
     ),
   );
 
   const rows: InstanceRow[] = [];
   const visibleDriverKinds = new Set<ProviderDriverKind>(
-    visibleProviderSettings.map((providerSettings) => providerSettings.provider),
+    PROVIDER_SETTINGS.map((providerSettings) => providerSettings.provider),
   );
 
-  for (const providerSettings of visibleProviderSettings) {
+  for (const providerSettings of PROVIDER_SETTINGS) {
     const driver = providerSettings.provider;
     const defaultInstanceId = defaultInstanceIdForDriver(driver);
     const explicitInstance = settings.providerInstances?.[defaultInstanceId];
     const isDirty = explicitInstance !== undefined;
     const hasDefaultSlot = providerSettings.hasDefaultInstance || explicitInstance !== undefined;
     if (
-      hasDefaultSlot &&
-      (driver === "codex" ||
-        driver === "claudeAgent" ||
+      (hasDefaultSlot || FEATURED_SETTINGS_DRIVERS.has(driver)) &&
+      (FEATURED_SETTINGS_DRIVERS.has(driver) ||
         isDirty ||
-        resolveProviderInstanceEnabled(explicitInstance ?? { driver }) ||
+        serverProviders.some(
+          (provider) =>
+            provider.instanceId === defaultInstanceId && provider.installed && provider.enabled,
+        ) ||
         defaultInstanceId === targetInstanceId)
     ) {
       rows.push({
@@ -809,13 +811,26 @@ export function EnvironmentProviderSettings({
     }
   }
 
+  const isDevin = (row: InstanceRow) =>
+    row.driver === "acpRegistry" &&
+    providerConfigString(row.explicitInstance?.config, "agentId") === "devin";
+  const isFeatured = (row: InstanceRow) =>
+    FEATURED_SETTINGS_DRIVERS.has(row.driver) || isDevin(row);
+  const featuredRows = rows.filter(isFeatured);
+  const otherRows = rows.filter((row) => !isFeatured(row));
+  const hasDevin = featuredRows.some(isDevin);
+  const canAddDevin =
+    canAddProvider &&
+    !hasDevin &&
+    (managedPolicy?.limits?.providers?.allowedDrivers?.some((driver) => driver === "acpRegistry") ??
+      true);
   const targetInstanceMissing =
     targetInstanceId !== undefined &&
     selectedInstanceId === targetInstanceId &&
     !rows.some((row) => row.instanceId === targetInstanceId);
   const selectedRow =
     rows.find((row) => row.instanceId === selectedInstanceId) ??
-    (targetInstanceMissing ? null : (rows[0] ?? null));
+    (targetInstanceMissing ? null : (featuredRows[0] ?? otherRows[0] ?? null));
 
   const persistInstance = async (
     instanceId: ProviderInstanceId,
@@ -1035,7 +1050,7 @@ export function EnvironmentProviderSettings({
                   <Button
                     size="icon-xs"
                     variant="ghost-muted"
-                    onClick={() => setIsAddInstanceDialogOpen(true)}
+                    onClick={() => setAddProvider("all")}
                     aria-label={gt("Add provider")}
                   >
                     <PlusIcon />
@@ -1111,12 +1126,23 @@ export function EnvironmentProviderSettings({
               className="@min-[48rem]/providers:min-h-0 @min-[48rem]/providers:flex-1"
             >
               <div className="divide-y divide-border/50">
-                {rows.map((row) => renderProviderInstance(row, "list"))}
+                {featuredRows.map((row) => renderProviderInstance(row, "list"))}
+                {canAddDevin ? (
+                  <button
+                    type="button"
+                    className="flex w-full cursor-pointer items-center gap-3 px-3 py-3 text-left text-sm hover:bg-muted/25 focus-visible:bg-muted/25 sm:px-4"
+                    onClick={() => setAddProvider("devin")}
+                  >
+                    <PlusIcon className="size-4 shrink-0" />
+                    <T>Set up Devin</T>
+                  </button>
+                ) : null}
+                {otherRows.map((row) => renderProviderInstance(row, "list"))}
                 {canAddProvider ? (
                   <button
                     type="button"
                     className="flex w-full cursor-pointer items-center gap-3 px-3 py-3 text-left text-sm text-muted-foreground transition-colors outline-none hover:bg-muted/25 hover:text-foreground focus-visible:bg-muted/25 focus-visible:text-foreground sm:px-4"
-                    onClick={() => setIsAddInstanceDialogOpen(true)}
+                    onClick={() => setAddProvider("all")}
                   >
                     <PlusIcon className="size-4 shrink-0" />
                     <T>Add provider</T>
@@ -1239,12 +1265,21 @@ export function EnvironmentProviderSettings({
         <CompactIdleThreadsRow />
       </SettingsSection>
 
-      {isAddInstanceDialogOpen && !readOnly ? (
+      {addProvider !== null && !readOnly ? (
         <AddProviderInstanceDialog
           open
           environmentId={environmentId}
           environmentLabel={environmentLabel}
-          onOpenChange={setIsAddInstanceDialogOpen}
+          onOpenChange={(open) => {
+            if (!open) setAddProvider(null);
+          }}
+          {...(addProvider === "devin"
+            ? {
+                initialDriver: ProviderDriverKind.make("acpRegistry"),
+                registryQuery: "devin",
+                showMoreProviders: true,
+              }
+            : {})}
           onCreated={setSelectedInstanceId}
         />
       ) : null}

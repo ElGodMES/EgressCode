@@ -30,6 +30,7 @@ import {
 } from "./serverSettings.ts";
 
 const decodeServerSettings = Schema.decodeUnknownSync(ServerSettings);
+const encodeServerSettings = Schema.encodeSync(ServerSettings);
 const decodeServerSettingsPatch = Schema.decodeUnknownSync(ServerSettingsPatch);
 
 const FOLDED_SERVER_SETTINGS = { ...DEFAULT_SERVER_SETTINGS, projectSettingsFolded: true };
@@ -975,6 +976,186 @@ describe("serverSettings helpers", () => {
     });
     expect(next.backgroundActivityProfile).toBe("balanced");
     expect(Duration.toMillis(next.automaticGitFetchInterval)).toBe(30_000);
+  });
+
+  describe("custom budget patches", () => {
+    const projectId = ProjectId.make("budget-project");
+    const adaptiveExecution = DEFAULT_SERVER_SETTINGS.adaptiveExecution;
+    const usageSaver = {
+      mode: "custom" as const,
+      preserveVerificationQuality: true,
+      customBudget: { maxTotalTokens: 9000, maxCostUsd: 5 },
+    };
+    const budgetPatch = (next: NonNullable<ServerSettingsPatch["usageSaver"]>) =>
+      decodeServerSettingsPatch({
+        usageSaver: next,
+        adaptiveExecution: { ...adaptiveExecution, usageSaver: next },
+        projectSettingsOverrides: {
+          [projectId]: {
+            usageSaver: next,
+            adaptiveExecution: { ...adaptiveExecution, usageSaver: next },
+          },
+        },
+      });
+    const readUsageSavers = (settings: ServerSettings) => [
+      settings.usageSaver,
+      settings.adaptiveExecution.usageSaver,
+      settings.projectSettingsOverrides[projectId]?.usageSaver,
+      settings.projectSettingsOverrides[projectId]?.adaptiveExecution?.usageSaver,
+    ];
+    const current = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, budgetPatch(usageSaver));
+
+    it.each([{ maxTotalTokens: 9000 }, {}, { maxCostUsd: undefined }])(
+      "preserves unmentioned caps in a legacy verification toggle (%j)",
+      (customBudget) => {
+        const saved = applyServerSettingsPatch(
+          current,
+          budgetPatch({ ...usageSaver, customBudget, preserveVerificationQuality: false }),
+        );
+        for (const value of readUsageSavers(saved)) {
+          expect(value).toStrictEqual({ ...usageSaver, preserveVerificationQuality: false });
+        }
+      },
+    );
+
+    it.each(["machine", "inherited project", "overridden project"] as const)(
+      "decodes and applies a sparse adaptive budget clear at %s scope",
+      (scope) => {
+        const policy = {
+          ...adaptiveExecution,
+          executionMode: "manual" as const,
+          capabilities: { ...adaptiveExecution.capabilities, checklistPolicy: "disabled" as const },
+          orchestrationPolicy: { ...adaptiveExecution.orchestrationPolicy, maxParallelAgents: 1 },
+          usageSaver,
+        };
+        const before = {
+          ...DEFAULT_SERVER_SETTINGS,
+          adaptiveExecution: scope === "overridden project" ? adaptiveExecution : policy,
+          projectSettingsOverrides:
+            scope === "overridden project" ? { [projectId]: { adaptiveExecution: policy } } : {},
+        };
+        const sparse = {
+          adaptiveExecution: { usageSaver: { customBudget: { maxTotalTokens: null } } },
+        };
+        const input =
+          scope === "machine" ? sparse : { projectSettingsOverrides: { [projectId]: sparse } };
+        const patch = decodeServerSettingsPatch(JSON.parse(JSON.stringify(input)));
+        const saved = applyServerSettingsPatch(before, patch);
+        const actual =
+          scope === "machine"
+            ? saved.adaptiveExecution
+            : saved.projectSettingsOverrides[projectId]?.adaptiveExecution;
+
+        expect(actual?.executionMode).toBe("manual");
+        expect(actual?.orchestrationPolicy.maxParallelAgents).toBe(1);
+        expect(actual?.capabilities).toStrictEqual(policy.capabilities);
+        expect(actual?.usageSaver).toStrictEqual({
+          ...usageSaver,
+          customBudget: { maxCostUsd: 5 },
+        });
+        expect(patch).toStrictEqual(input);
+        if (scope !== "machine")
+          expect(saved.adaptiveExecution).toStrictEqual(before.adaptiveExecution);
+      },
+    );
+
+    it("merges sparse adaptive capability and orchestration edits without defaulting sibling policies", () => {
+      const original = {
+        ...adaptiveExecution,
+        executionMode: "manual" as const,
+        capabilities: { ...adaptiveExecution.capabilities, checklistPolicy: "disabled" as const },
+        orchestrationPolicy: { ...adaptiveExecution.orchestrationPolicy, maxParallelAgents: 1 },
+      };
+      const sparse = {
+        adaptiveExecution: {
+          capabilities: { scratchpadPolicy: "enabled" },
+          orchestrationPolicy: { allowDynamicEscalation: false },
+        },
+      };
+      const patch = decodeServerSettingsPatch(sparse);
+      const saved = applyServerSettingsPatch(
+        {
+          ...current,
+          adaptiveExecution: original,
+          projectSettingsOverrides: { [projectId]: { adaptiveExecution: original } },
+        },
+        {
+          ...patch,
+          ...decodeServerSettingsPatch({ projectSettingsOverrides: { [projectId]: sparse } }),
+        },
+      );
+      const expected = {
+        ...original,
+        capabilities: { ...original.capabilities, scratchpadPolicy: "enabled" },
+        orchestrationPolicy: { ...original.orchestrationPolicy, allowDynamicEscalation: false },
+      };
+
+      expect(saved.adaptiveExecution).toStrictEqual(expected);
+      expect(saved.projectSettingsOverrides[projectId]?.adaptiveExecution).toStrictEqual(expected);
+      expect(patch).toStrictEqual(sparse);
+    });
+
+    it("removes an explicitly cleared field but keeps the other caps", () => {
+      const saved = applyServerSettingsPatch(
+        current,
+        budgetPatch({ ...usageSaver, customBudget: { maxTotalTokens: null } }),
+      );
+      for (const value of readUsageSavers(saved)) {
+        expect(value).toStrictEqual({ ...usageSaver, customBudget: { maxCostUsd: 5 } });
+      }
+    });
+
+    it.each([null, { maxMcpCalls: null }])(
+      "omits the custom budget after an explicit clear (%j)",
+      (customBudget) => {
+        const withLastCap = applyServerSettingsPatch(
+          DEFAULT_SERVER_SETTINGS,
+          budgetPatch({ ...usageSaver, customBudget: { maxMcpCalls: 8 } }),
+        );
+        const saved = applyServerSettingsPatch(
+          withLastCap,
+          budgetPatch({ ...usageSaver, customBudget }),
+        );
+        const reloaded = decodeServerSettings(encodeServerSettings(saved));
+
+        for (const usageSavers of [readUsageSavers(saved), readUsageSavers(reloaded)]) {
+          for (const value of usageSavers) {
+            expect(value).toStrictEqual({ mode: "custom", preserveVerificationQuality: true });
+          }
+        }
+      },
+    );
+
+    it.each([{}, { customBudget: undefined }])(
+      "preserves the custom budget when updating verification without a budget patch (%j)",
+      (fields) => {
+        const saved = applyServerSettingsPatch(
+          current,
+          budgetPatch({ ...fields, preserveVerificationQuality: false }),
+        );
+
+        const expected = { ...usageSaver, preserveVerificationQuality: false };
+        expect(readUsageSavers(saved)).toStrictEqual([expected, expected, expected, expected]);
+      },
+    );
+
+    it("keeps inherited machine caps when creating the first project override", () => {
+      const machine = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, { usageSaver });
+      const saved = applyServerSettingsPatch(
+        machine,
+        decodeServerSettingsPatch({
+          projectSettingsOverrides: {
+            [projectId]: { usageSaver: { customBudget: { maxTotalTokens: null } } },
+          },
+        }),
+      );
+
+      expect(saved.usageSaver).toStrictEqual(usageSaver);
+      expect(saved.projectSettingsOverrides[projectId]?.usageSaver).toStrictEqual({
+        ...usageSaver,
+        customBudget: { maxCostUsd: 5 },
+      });
+    });
   });
 
   it("replaces the complete background override record", () => {

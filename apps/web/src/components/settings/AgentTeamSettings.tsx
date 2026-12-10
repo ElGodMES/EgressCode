@@ -59,6 +59,7 @@ import type { ProviderInstanceEntry } from "../../providerInstances";
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope, useEnvironmentsWithScope } from "../../state/session";
 import { useOptionalSettingsScope } from "./SettingsScopeContext";
+import { scopedSettingsAreMixed, type ScopedSettingsPatch } from "./scopedSettings";
 import { useUpdateScopedSettings } from "./useScopedSettings";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -187,6 +188,12 @@ export function AgentTeamEditor({
   const selectedTeamIndex = selectedTeam
     ? teams.findIndex((team) => team.id === selectedTeam.id)
     : -1;
+
+  const assignments = selectedTeam?.assignments ?? {};
+  const missingAssignments = roles.filter((role) => !assignments[role.id]).length;
+  const unavailableAssignments = Object.values(assignments).filter(
+    (selection) => modelDisabledReason(selection.instanceId, selection.model) !== null,
+  ).length;
 
   const assignmentOnlyRoles: ReadonlyArray<AgentRole> = Object.keys(selectedTeam?.assignments ?? {})
     .filter((id) => roles.every((role) => role.id !== id))
@@ -341,6 +348,28 @@ export function AgentTeamEditor({
 
   return (
     <div className="mt-3 max-w-2xl space-y-3 pb-3.5" key={`${scopeKey}:${mixed}`}>
+      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        <span>
+          {missingAssignments === 0 && unavailableAssignments === 0
+            ? gt("All roles ready")
+            : gt("{missing} unassigned · {unavailable} unavailable", {
+                missing: missingAssignments,
+                unavailable: unavailableAssignments,
+              })}
+        </span>
+        <Button
+          size="xs"
+          variant="outline"
+          onClick={() =>
+            void navigate({
+              to: "/settings/providers",
+              ...(environmentId === null ? {} : { search: { machine: environmentId } }),
+            })
+          }
+        >
+          <T>Open provider settings</T>
+        </Button>
+      </div>
       <p className="text-xs text-muted-foreground">
         <T>
           Order teams by priority. Position 1 is your preferred default team; reordering keeps
@@ -783,8 +812,11 @@ export function AgentTeamSettings({
         role.fallbackModelSelection != null
       );
     });
+  const mixedAdaptive = scopeContext
+    ? scopedSettingsAreMixed(scopeContext.targets, ["adaptiveExecution"])
+    : mixed;
   const adaptiveDirty =
-    mixed ||
+    mixedAdaptive ||
     adaptive.executionMode !== DEFAULT_ADAPTIVE_EXECUTION_SETTINGS.executionMode ||
     adaptive.capabilities.scratchpadPolicy !==
       DEFAULT_ADAPTIVE_EXECUTION_SETTINGS.capabilities.scratchpadPolicy ||
@@ -803,7 +835,7 @@ export function AgentTeamSettings({
     adaptive.orchestrationPolicy.reservationConflictMode !==
       DEFAULT_ADAPTIVE_EXECUTION_SETTINGS.orchestrationPolicy.reservationConflictMode;
 
-  const updateAdaptive = (next: AdaptiveExecutionSettings) => {
+  const updateAdaptive = (next: NonNullable<ScopedSettingsPatch["adaptiveExecution"]>) => {
     if (effectiveReadOnly) return;
     updateSettings({ adaptiveExecution: next });
   };
@@ -862,25 +894,33 @@ export function AgentTeamSettings({
           ) : null
         }
       >
-        <AgentTeamEditor
-          entries={entries}
-          providers={providers}
-          settings={settings}
-          environmentId={environmentId}
-          scopeKey={scopeKey}
-          roles={roles}
-          teams={teams}
-          mixed={mixed}
-          readOnly={effectiveReadOnly}
-          modelDisabledReason={modelDisabledReason}
-          update={updateSettings}
-        />
+        {scopeContext?.scope.kind === "project" || scopeContext?.scope.kind === "checkout" ? (
+          <p className="px-1 pb-3 text-xs text-muted-foreground">
+            <T>
+              Team rosters are managed on the environment. Select an environment to edit its team.
+            </T>
+          </p>
+        ) : (
+          <AgentTeamEditor
+            entries={entries}
+            providers={providers}
+            settings={settings}
+            environmentId={environmentId}
+            scopeKey={scopeKey}
+            roles={roles}
+            teams={teams}
+            mixed={mixed}
+            readOnly={effectiveReadOnly}
+            modelDisabledReason={modelDisabledReason}
+            update={updateSettings}
+          />
+        )}
       </SettingsRow>
 
       <SettingsRow
         serverScoped
         settingKeys={["adaptiveExecution"]}
-        mixed={mixed}
+        mixed={mixedAdaptive}
         {...searchableSetting("adaptive-execution-mode")}
         description={gt(
           "Choose how turns pick between native single-agent (Mode A), augmented (Mode B), team orchestration (Mode C), or dynamic escalation (Mode D).",
@@ -891,8 +931,9 @@ export function AgentTeamSettings({
               ariaLabel={gt("execution strategy")}
               onClick={() =>
                 updateAdaptive({
-                  ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
-                  usageSaver: adaptive.usageSaver,
+                  executionMode: DEFAULT_ADAPTIVE_EXECUTION_SETTINGS.executionMode,
+                  capabilities: DEFAULT_ADAPTIVE_EXECUTION_SETTINGS.capabilities,
+                  orchestrationPolicy: DEFAULT_ADAPTIVE_EXECUTION_SETTINGS.orchestrationPolicy,
                 })
               }
             />
@@ -904,7 +945,7 @@ export function AgentTeamSettings({
             disabled={effectiveReadOnly}
             onValueChange={(value) => {
               if (value !== null) {
-                updateAdaptive({ ...adaptive, executionMode: value as ExecutionMode });
+                updateAdaptive({ executionMode: value as ExecutionMode });
               }
             }}
           >
@@ -925,10 +966,10 @@ export function AgentTeamSettings({
       <SettingsRow
         serverScoped
         settingKeys={["adaptiveExecution"]}
-        mixed={mixed}
+        mixed={mixedAdaptive}
         {...searchableSetting("adaptive-capability-policies")}
         description={gt(
-          "Control whether scratchpad and checklist activate automatically, stay enabled, or stay disabled.",
+          "Control whether scratchpad, checklist, and team routing activate automatically, stay enabled, or stay disabled.",
         )}
       >
         <div className="mt-2.5 flex max-w-2xl flex-wrap items-end gap-3 pb-3">
@@ -936,48 +977,47 @@ export function AgentTeamSettings({
             [
               { key: "scratchpadPolicy", label: gt("Scratchpad") },
               { key: "checklistPolicy", label: gt("Checklist") },
+              { key: "teamPolicy", label: gt("Team") },
             ] as const
-          ).map(({ key, label }) => {
-            const policy = adaptive.capabilities[key];
-            return (
-              <div key={key} className="flex min-w-36 flex-col gap-1">
-                <span className="text-xs text-muted-foreground">{label}</span>
-                <Select
-                  value={policy}
-                  disabled={effectiveReadOnly}
-                  onValueChange={(value) => {
-                    if (value !== null) {
-                      updateAdaptive({
-                        ...adaptive,
-                        capabilities: {
-                          ...adaptive.capabilities,
-                          [key]: value as CapabilityTogglePolicy,
-                        },
-                      });
-                    }
-                  }}
-                >
-                  <SelectTrigger aria-label={label} size="sm" className="w-full">
-                    <SelectValue>{capabilityPolicyLabel(policy)}</SelectValue>
-                  </SelectTrigger>
-                  <SelectPopup>
-                    {CAPABILITY_POLICY_OPTIONS.map((option) => (
-                      <SelectItem key={option} value={option}>
-                        {capabilityPolicyLabel(option)}
-                      </SelectItem>
-                    ))}
-                  </SelectPopup>
-                </Select>
-              </div>
-            );
-          })}
+          )
+            .filter(({ key }) => key !== "teamPolicy" || adaptive.executionMode === "manual")
+            .map(({ key, label }) => {
+              const policy = adaptive.capabilities[key];
+              return (
+                <div key={key} className="flex min-w-36 flex-col gap-1">
+                  <span className="text-xs text-muted-foreground">{label}</span>
+                  <Select
+                    value={policy}
+                    disabled={effectiveReadOnly}
+                    onValueChange={(value) => {
+                      if (value !== null) {
+                        updateAdaptive({
+                          capabilities: { [key]: value as CapabilityTogglePolicy },
+                        });
+                      }
+                    }}
+                  >
+                    <SelectTrigger aria-label={label} size="sm" className="w-full">
+                      <SelectValue>{capabilityPolicyLabel(policy)}</SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup>
+                      {CAPABILITY_POLICY_OPTIONS.map((option) => (
+                        <SelectItem key={option} value={option}>
+                          {capabilityPolicyLabel(option)}
+                        </SelectItem>
+                      ))}
+                    </SelectPopup>
+                  </Select>
+                </div>
+              );
+            })}
         </div>
       </SettingsRow>
 
       <SettingsRow
         serverScoped
         settingKeys={["adaptiveExecution"]}
-        mixed={mixed}
+        mixed={mixedAdaptive}
         {...searchableSetting("adaptive-orchestration-policy")}
         description={gt(
           "Bounds for parallel subagents, review rounds, and in-flight dynamic escalation.",
@@ -1006,13 +1046,7 @@ export function AgentTeamSettings({
                 if (!Number.isFinite(parsed)) return;
                 const clamped = Math.max(1, Math.min(16, parsed));
                 if (clamped !== adaptive.orchestrationPolicy.maxParallelAgents) {
-                  updateAdaptive({
-                    ...adaptive,
-                    orchestrationPolicy: {
-                      ...adaptive.orchestrationPolicy,
-                      maxParallelAgents: clamped,
-                    },
-                  });
+                  updateAdaptive({ orchestrationPolicy: { maxParallelAgents: clamped } });
                 }
               }}
             />
@@ -1040,13 +1074,7 @@ export function AgentTeamSettings({
                 const clamped = Math.max(0, Math.min(MAX_ADAPTIVE_REVIEW_ROUNDS, parsed));
                 event.target.value = String(clamped);
                 if (clamped !== adaptive.orchestrationPolicy.maxReviewRounds) {
-                  updateAdaptive({
-                    ...adaptive,
-                    orchestrationPolicy: {
-                      ...adaptive.orchestrationPolicy,
-                      maxReviewRounds: clamped,
-                    },
-                  });
+                  updateAdaptive({ orchestrationPolicy: { maxReviewRounds: clamped } });
                 }
               }}
             />
@@ -1058,13 +1086,7 @@ export function AgentTeamSettings({
               disabled={effectiveReadOnly}
               checked={adaptive.orchestrationPolicy.allowDynamicEscalation}
               onCheckedChange={(checked) => {
-                updateAdaptive({
-                  ...adaptive,
-                  orchestrationPolicy: {
-                    ...adaptive.orchestrationPolicy,
-                    allowDynamicEscalation: checked,
-                  },
-                });
+                updateAdaptive({ orchestrationPolicy: { allowDynamicEscalation: checked } });
               }}
             />
             <span className="text-xs text-foreground">
@@ -1077,7 +1099,7 @@ export function AgentTeamSettings({
       <SettingsRow
         serverScoped
         settingKeys={["adaptiveExecution"]}
-        mixed={mixed}
+        mixed={mixedAdaptive}
         {...searchableSetting("reservation-conflict-mode")}
         description={gt(
           "Warn when parallel agents reserve overlapping files, or enforce exclusive write leases.",
@@ -1089,9 +1111,7 @@ export function AgentTeamSettings({
             onValueChange={(value) => {
               if (value !== null) {
                 updateAdaptive({
-                  ...adaptive,
                   orchestrationPolicy: {
-                    ...adaptive.orchestrationPolicy,
                     reservationConflictMode: value as ReservationConflictMode,
                   },
                 });

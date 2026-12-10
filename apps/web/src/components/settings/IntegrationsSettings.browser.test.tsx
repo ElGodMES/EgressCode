@@ -132,6 +132,8 @@ it.each([
     { router: "/settings/browser" },
   );
 
+  await userEvent.click(screen.getByText("Browser profiles, presentation & recording"));
+
   for (const name of ["Search engine", "Open links in"]) {
     expect(isInert(screen.getByRole("combobox", { name }).element())).toBe(true);
   }

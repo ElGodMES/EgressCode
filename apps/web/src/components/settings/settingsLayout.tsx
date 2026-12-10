@@ -75,9 +75,14 @@ function SettingsSearchTargetProvider({
   return <SettingsSearchTargetContext value={value}>{children}</SettingsSearchTargetContext>;
 }
 
+const InsideSettingsPage = createContext(false);
+
 let pendingTargetScroll: AbortController | undefined;
 
 function scrollAndFocusSettingsTarget(target: HTMLElement, highlight = true): void {
+  for (let ancestor = target.parentElement; ancestor; ancestor = ancestor.parentElement) {
+    if (ancestor instanceof HTMLDetailsElement) ancestor.open = true;
+  }
   pendingTargetScroll?.abort();
   const prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const markedScrollTarget =
@@ -622,19 +627,24 @@ export function SettingsPageContainer({
   className,
   width = "readable",
   searchTargetFallbacks,
+  showScope = true,
 }: {
   children: ReactNode;
   className?: string;
   width?: WorkspacePageWidth;
+  showScope?: boolean;
   searchTargetFallbacks?: Readonly<Record<string, string | undefined>>;
 }) {
+  const embedded = useContext(InsideSettingsPage);
   const navigate = useNavigate();
+  const parentTarget = useContext(SettingsSearchTargetContext);
   const hash = useLocation({ select: (location) => location.hash });
-  const highlightTarget = useLocation({
-    select: (location) => location.state.settingsTargetHighlight !== false,
+  const targetNavigation = useLocation({
+    select: (location) => location.state.settingsTargetHighlight,
   });
   const targetId = hash.replace(/^#/, "") || null;
   const clearTargetHash = () => {
+    if (targetNavigation === undefined) return;
     void navigate({
       hash: "",
       replace: true,
@@ -644,10 +654,23 @@ export function SettingsPageContainer({
     });
   };
 
+  if (embedded) {
+    return (
+      <SettingsSearchTargetContext
+        value={{
+          ...parentTarget,
+          targetId: targetId === null ? null : (searchTargetFallbacks?.[targetId] ?? targetId),
+        }}
+      >
+        <div className={cn("flex min-w-0 flex-col gap-8", className)}>{children}</div>
+      </SettingsSearchTargetContext>
+    );
+  }
+
   return (
     <SettingsSearchTargetProvider
       targetId={targetId === null ? null : (searchTargetFallbacks?.[targetId] ?? targetId)}
-      highlightTarget={highlightTarget}
+      highlightTarget={targetNavigation !== false}
       onTargetHandled={clearTargetHash}
     >
       <div
@@ -655,8 +678,8 @@ export function SettingsPageContainer({
         data-settings-page-scroll
       >
         <WorkspacePageContainer width={width} className={cn("gap-8", className)}>
-          <SettingsScopeSentence />
-          {children}
+          {showScope ? <SettingsScopeSentence /> : null}
+          <InsideSettingsPage value={true}>{children}</InsideSettingsPage>
         </WorkspacePageContainer>
       </div>
     </SettingsSearchTargetProvider>

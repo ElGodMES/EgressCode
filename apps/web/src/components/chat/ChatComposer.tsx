@@ -2625,7 +2625,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           onToggle: () => setSendToTeam(!sendToTeam),
           roleCount: roleAssignmentCount,
           disabled: sendToTeamDisabled,
-          disabledTooltip: sendToTeamDisabledTooltip,
+          disabledTooltip:
+            sendToTeamDisabledTooltip === null ? null : composerMessages(sendToTeamDisabledTooltip),
           noRoles: roleAssignmentCount === 0,
           sendToTeamLabel: composerMessages(SEND_TO_TEAM_LABEL),
           noTeamRolesLabel: composerMessages(NO_TEAM_ROLES_LABEL),

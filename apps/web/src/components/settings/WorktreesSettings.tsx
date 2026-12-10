@@ -1,8 +1,10 @@
 import { DEFAULT_UNIFIED_SETTINGS } from "@egresscode/contracts/settings";
 import { useGT } from "gt-react";
 
+import { FastWorktreeCheckoutRow } from "./LabsSettingsPanel";
 import { AdvancedSettings } from "./AdvancedSettings";
 import { BranchNamingSettings } from "./BranchNamingSettings";
+import { SettingsSearchTarget } from "./settingsLayout";
 import { WorktreeSubmodulesRow } from "./ProjectDefaultsSettings";
 import { ScopedSwitch } from "./ScopedSwitch";
 import { useSettingsScope } from "./SettingsScopeContext";
@@ -64,16 +66,19 @@ export function WorktreesSettingsPanel() {
 
   return (
     <SettingsPageContainer>
-      <SettingsSection
-        id="worktree-creation"
-        title={gt("Creation", { $context: "settings section about creating worktrees" })}
-      >
-        {!isProjectScope && <WorktreesDirectoryRow />}
-        <StartFromRemoteRow />
-        <AdvancedSettings targetIds={[searchableSetting("worktree-submodules").id]}>
-          <WorktreeSubmodulesRow />
-        </AdvancedSettings>
-      </SettingsSection>
+      <SettingsSearchTarget id="worktrees">
+        <SettingsSection
+          id="worktree-creation"
+          title={gt("Creation", { $context: "settings section about creating worktrees" })}
+        >
+          {!isProjectScope && <WorktreesDirectoryRow />}
+          <StartFromRemoteRow />
+          <FastWorktreeCheckoutRow />
+          <AdvancedSettings targetIds={[searchableSetting("worktree-submodules").id]}>
+            <WorktreeSubmodulesRow />
+          </AdvancedSettings>
+        </SettingsSection>
+      </SettingsSearchTarget>
       <SettingsSection id="worktree-branches" title={gt("Branches")}>
         <BranchNamingSettings />
       </SettingsSection>

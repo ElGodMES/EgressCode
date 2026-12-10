@@ -214,7 +214,7 @@ export function ArchivedThreadsPanel() {
     <SettingsPageContainer>
       {archivedGroups.length === 0 ? (
         <SettingsSection
-          id={isLoadingArchive ? undefined : searchableSetting("archive").id}
+          id={isLoadingArchive ? undefined : "archived-threads"}
           title={searchableSetting("archive").title}
         >
           <SettingsRow
@@ -243,7 +243,7 @@ export function ArchivedThreadsPanel() {
         archivedGroups.map(({ key, project, title, threads: projectThreads }, index) => (
           <SettingsSection
             key={key}
-            id={index === 0 ? searchableSetting("archive").id : undefined}
+            id={index === 0 ? "archived-threads" : undefined}
             title={title}
             icon={<ProjectFavicon project={project} />}
           >

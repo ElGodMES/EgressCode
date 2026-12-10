@@ -112,6 +112,9 @@ const SETTINGS_SEARCH_TERMS = {
     msg("last project", { $context: "settings search keyword" }),
   ],
   SettingsThreads: [
+    msg("agent teams", { $context: "settings search keyword" }),
+    msg("teams", { $context: "settings search keyword" }),
+    msg("threads", { $context: "settings search keyword" }),
     msg("new threads", { $context: "settings search keyword" }),
     msg("default workspace", { $context: "settings search keyword" }),
     msg("default permissions", { $context: "settings search keyword" }),
@@ -167,12 +170,17 @@ const SETTINGS_SEARCH_TERMS = {
     "claude",
     "cursor",
     "opencode",
+    "antigravity",
+    "devin",
     msg("sign in", { $context: "settings search keyword" }),
     msg("login", { $context: "settings search keyword" }),
     msg("auth", { $context: "settings search keyword" }),
   ],
   SettingsEnvironmentSourceControl: [
     "git",
+    msg("review", { $context: "settings search keyword" }),
+    msg("source control", { $context: "settings search keyword" }),
+    msg("issues", { $context: "settings search keyword" }),
     msg("pull requests", { $context: "settings search keyword" }),
     msg("co-authors", { $context: "settings search keyword" }),
     msg("agent credits", { $context: "settings search keyword" }),
@@ -219,6 +227,7 @@ const termsById: ReadonlyMap<string, readonly string[]> = new Map(
 export interface SettingsSearchRow {
   readonly id: string;
   readonly label: string;
+  readonly searchOnly?: boolean;
 }
 
 export interface SettingsSearchSection<Row extends SettingsSearchRow> {
@@ -254,7 +263,7 @@ export function filterSettingsSections<
       )
     : null;
   return sections.flatMap((section) => {
-    const kept = matched ? section.rows.filter((row) => matched.has(row)) : section.rows;
+    const kept = section.rows.filter((row) => (matched ? matched.has(row) : !row.searchOnly));
     return kept.length ? [{ ...section, rows: kept }] : [];
   });
 }

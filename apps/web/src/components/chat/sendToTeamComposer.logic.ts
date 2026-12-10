@@ -1,3 +1,4 @@
+import { msg } from "gt-react";
 import { isReasoningControl } from "@egresscode/client-runtime/model-traits";
 import { getAntigravityProviderSendBlockReason } from "@egresscode/client-runtime/team-send-plan";
 import { withLegacyUltracodeEffort } from "@egresscode/shared/model";
@@ -62,7 +63,7 @@ export function sendToTeamDisabledTooltip(
   noRoles: boolean,
 ): string | null {
   if (noRoles) {
-    return "Assign roles in Settings → Agent team";
+    return msg("Assign roles in Settings → Agent Teams");
   }
   if (reason === null) {
     return null;

@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import {
   EnvironmentId,
   makeProviderSettingsSchema,
@@ -8,6 +8,7 @@ import { UNKNOWN_SOURCE_CONTROL_CLIENT } from "@egresscode/client-runtime/source
 import * as Schema from "effect/Schema";
 import { decodeMsg } from "gt-react";
 import { createHashHistory } from "@tanstack/react-router";
+import { getRouter } from "../../router";
 
 import {
   filterAvailableSettingsSearchItems,
@@ -39,7 +40,7 @@ const ITEMS: ReadonlyArray<SettingsSearchItem> = [
   {
     id: "network-access",
     title: "Network access",
-    to: "/settings/access",
+    to: "/settings/maintenance",
     searchTerms: ["remote pairing backend"],
   },
   {
@@ -64,7 +65,7 @@ describe("searchSettings", () => {
   it("matches titles, sections, and remembered setting details", () => {
     expect(searchSettings("word", ITEMS).map((item) => item.id)).toEqual(["word-wrap"]);
     expect(searchSettings("network", ITEMS).map((item) => item.id)).toEqual(["network-access"]);
-    expect(searchSettings("sharing", ITEMS).map((item) => item.id)).toEqual(["network-access"]);
+    expect(searchSettings("system", ITEMS).map((item) => item.id)).toEqual(["network-access"]);
     expect(searchSettings("claude", ITEMS).map((item) => item.id)).toEqual(["providers"]);
     expect(searchSettings("long lines", ITEMS).map((item) => item.id)).toEqual(["word-wrap"]);
     const spanish = (message: string) => (message === "Word wrap" ? "Ajuste de línea" : message);
@@ -72,7 +73,7 @@ describe("searchSettings", () => {
     for (const query of ["fallback", "fallback agent", "fallback model"]) {
       expect(searchSettings(query)[0]).toMatchObject({
         id: "fallback-model",
-        to: "/settings/threads",
+        to: "/settings/projects",
         scope: "environment-defaults",
       });
     }
@@ -80,13 +81,13 @@ describe("searchSettings", () => {
 
   it("hides the Secrets page from nav and search while the secrets feature is disabled", () => {
     expect(SETTINGS_NAV_GROUPS.flatMap((group) => group.paths)).not.toContain("/settings/secrets");
-    expect(searchSettings("1password").map((item) => item.to)).not.toContain("/settings/secrets");
+    expect(searchSettings("1password").map((item) => item.id)).not.toContain("secret-providers");
   });
 
   it("finds the Scheduled tasks page", () => {
     expect(searchSettings("scheduled tasks")[0]).toMatchObject({
       id: "scheduled-tasks",
-      to: "/settings/scheduled-tasks",
+      to: "/settings/maintenance",
     });
   });
 
@@ -181,7 +182,7 @@ describe("searchSettings", () => {
     expect(results(true)).toContainEqual(
       expect.objectContaining({
         id: "linked-environments",
-        to: "/settings/connections",
+        to: "/settings/maintenance",
         targetId: "linked-environments",
       }),
     );
@@ -212,7 +213,7 @@ describe("searchSettings", () => {
     expect(searchSettings("mod+b")[0]?.id).toBe("keybinding-sidebar.toggle");
     expect(searchSettings("copy link")[0]).toMatchObject({
       id: "keybinding-thread.copyReference",
-      to: "/settings/keybindings",
+      to: "/settings/general",
     });
   });
 
@@ -383,14 +384,13 @@ describe("MCP server search items", () => {
     expect(searchSettings(query).map((item) => item.id)).not.toContain("mcp-servers");
   });
 
-  it("routes MCP server searches to Source control & issues instead of Labs", () => {
+  it("routes MCP server searches to Providers & tools", () => {
     for (const query of ["mcp", "marketplace", "postgres", "playwright", "deepwiki"]) {
       const results = searchSettings(query);
-      expect(results.some((item) => item.to === "/settings/labs")).toBe(false);
       expect(results).toContainEqual(
         expect.objectContaining({
           id: "mcp-servers",
-          to: "/settings/source-control",
+          to: "/settings/providers",
           scope: "environment-defaults",
         }),
       );
@@ -403,7 +403,7 @@ describe("MCP server search items", () => {
     ).toBe(false);
     expect(searchSettings("postgres mcp")[0]).toMatchObject({
       id: mcpServerSettingsSearchId("postgres"),
-      to: "/settings/source-control",
+      to: "/settings/providers",
       scope: "environment-defaults",
       environmentOnly: true,
     });
@@ -419,12 +419,6 @@ describe("MCP server search items", () => {
 });
 
 describe("Memory settings route", () => {
-  let getRouter: typeof import("../../router").getRouter;
-
-  beforeAll(async () => {
-    ({ getRouter } = await import("../../router"));
-  });
-
   it("canonicalizes a legacy record link without losing the desktop hash anchor on reload", async () => {
     const { configuredHostedAppUrl } = await import("../../hostedPairing");
     const url = new URL(
@@ -485,30 +479,48 @@ describe("Memory settings route", () => {
 });
 
 describe("movedSettingsPath", () => {
-  it("sends old links to the page their row moved to", () => {
-    expect(movedSettingsPath("/settings/general", "text-generation-model")).toBe(
-      "/settings/threads",
-    );
-    expect(movedSettingsPath("/settings/connections", "authorized-clients")).toBe(
-      "/settings/access",
-    );
-    expect(movedSettingsPath("/settings/source-control", "worktree-branch-naming")).toBe(
-      "/settings/worktrees",
-    );
-    expect(movedSettingsPath("/settings/appearance", "diff-color-scheme")).toBe("/settings/diffs");
-    expect(movedSettingsPath("/settings/connections", "network-access")).toBe("/settings/access");
-    expect(movedSettingsPath("/settings/storage", "storage-worktrees")).toBe("/settings/worktrees");
-    expect(movedSettingsPath("/settings/storage", "")).toBe("/settings/maintenance");
-    expect(movedSettingsPath("/settings/integrations", "devices")).toBe("/settings/devices");
-    expect(movedSettingsPath("/settings/beta", "")).toBe("/settings/labs");
-    expect(movedSettingsPath("/settings/labs", "mcp-marketplace")).toBe("/settings/source-control");
+  it.each(["/settings/general", "/settings/threads", "/settings/teams"])(
+    "redirects %s default permissions to the project control when scoped to a project",
+    (path) => {
+      expect(movedSettingsPath(path, "#default-permissions", { project: "P" })).toEqual({
+        to: "/settings/projects",
+        hash: "project-default-permissions",
+      });
+    },
+  );
+
+  it("opens Browsing from the bare Integrations alias", () => {
+    expect(movedSettingsPath("/settings/integrations", "")).toEqual({
+      to: "/settings/providers",
+      hash: "browser",
+    });
   });
 
-  it("leaves current pages alone", () => {
-    expect(movedSettingsPath("/settings/general", "time-format")).toBeNull();
-    expect(movedSettingsPath("/settings/projects", "project-defaults")).toBeNull();
-    expect(movedSettingsPath("/settings/connections", "remote-environments")).toBeNull();
-    expect(movedSettingsPath("/settings/appearance", "theme")).toBeNull();
-    expect(movedSettingsPath("/settings/labs", "boring-sidebar")).toBeNull();
+  it("redirects the old mobile app promo to Pair iPhone", () => {
+    expect(movedSettingsPath("/settings/about", "#mobile-app")).toEqual({
+      to: "/settings/maintenance",
+      hash: "pair-iphone",
+    });
+  });
+
+  it.each([
+    ["/settings", "", "/settings/teams"],
+    ["/settings/appearance", "theme", "/settings/general"],
+    ["/settings/appearance", "diff-color-scheme", "/settings/source-control"],
+    ["/settings/connections", "authorized-clients", "/settings/maintenance"],
+    ["/settings/source-control", "worktree-branch-naming", "/settings/projects"],
+    ["/settings/storage", "storage-worktrees", "/settings/projects"],
+    ["/settings/integrations", "devices", "/settings/providers"],
+    ["/settings/providers", "usage-saver-budgets", "/settings/teams"],
+    ["/settings/labs", "mcp-marketplace", "/settings/providers"],
+    ["/settings/about", "legal", "/settings/maintenance"],
+    ["/settings/general", "time-format", null],
+    ["/settings/projects", "project-defaults", null],
+  ] as const)("redirects %s with anchor %s to %s", (path, anchor, destination) => {
+    expect(movedSettingsPath(path, anchor)).toEqual(
+      destination
+        ? { to: destination, hash: anchor === "mcp-marketplace" ? "mcp-servers" : anchor }
+        : null,
+    );
   });
 });

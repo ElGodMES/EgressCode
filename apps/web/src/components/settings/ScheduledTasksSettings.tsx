@@ -413,12 +413,12 @@ export function ScheduledTasksSettings(target: {
     setOpenedLinkTaskId(target.taskId);
     if (editor === null) setEditor({ environmentId: linkedEnvironmentId, task: linkedTask });
   }
-  const navigate = useNavigate({ from: "/settings/scheduled-tasks" });
+  const navigate = useNavigate({ from: "/settings/maintenance" });
   const closeEditor = () => {
     setEditor(null);
     if (target.taskId === undefined) return;
     void navigate({
-      to: "/settings/scheduled-tasks",
+      to: "/settings/maintenance",
       search: ({ taskId: _closed, ...rest }) => rest,
       replace: true,
     });
@@ -508,6 +508,21 @@ const scheduledTaskCreatePermissionsAtom = environmentAtomList(
 const scheduledTasksListAtom = environmentAtomList("web-scheduled-tasks-list", (environmentId) =>
   serverEnvironment.scheduledTasksLive({ environmentId, input: {} }),
 );
+
+export function useHasScheduledTasks() {
+  const { connectedEnvironments, scope } = useSettingsScope();
+  const ids = connectedEnvironments.map((environment) => environment.environmentId);
+  const queries = useAtomValue(scheduledTasksListAtom(environmentIdsKey(ids)));
+  return ids.some((environmentId, index) => {
+    const query = queries[index];
+    return (
+      query !== undefined &&
+      AsyncResult.getOrElse(query, () => null)?.tasks.some((task) =>
+        matchesScheduledTaskScope(scope, environmentId, task.projectId),
+      ) === true
+    );
+  });
+}
 
 function ScheduledTaskEnvironmentList({
   environmentId,

@@ -1714,7 +1714,12 @@ it.effect("raises a full item ceiling only by an approved one-fix proposal", () 
       expect(failure?.failure.code).toBe("invalid_request");
       const overage = yield* requestChecklistCapExtension(
         scope,
-        { checklistItemId: "target", reason: "Request two more fixes", reviewIncrement: 0, fixIncrement: 2 },
+        {
+          checklistItemId: "target",
+          reason: "Request two more fixes",
+          reviewIncrement: 0,
+          fixIncrement: 2,
+        },
         false,
       ).pipe(Effect.flip);
       expect(overage.message).toContain("maximum of 8 cap extensions");
@@ -2029,7 +2034,12 @@ it.effect("rejects a malformed recorded cap grant without rewriting the sidecar"
         items: [{ id: "target", text: "Apply review feedback" }],
       });
       const extend = (reason: string, reviewIncrement: number, fixIncrement: number) =>
-        approveChecklistCap(scope, { checklistItemId: "target", reason, reviewIncrement, fixIncrement });
+        approveChecklistCap(scope, {
+          checklistItemId: "target",
+          reason,
+          reviewIncrement,
+          fixIncrement,
+        });
       for (let i = 0; i < 8; i++) {
         yield* extend(`Review finding ${i} resolved.`, i < 6 ? 1 : 0, i < 6 ? 0 : 1);
       }

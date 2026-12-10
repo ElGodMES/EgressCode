@@ -1,5 +1,5 @@
 import { useRef } from "react";
-import { useMessages } from "gt-react";
+import { useGT, useMessages } from "gt-react";
 import {
   DEFAULT_SERVER_SETTINGS,
   type ModelSelection,
@@ -58,10 +58,15 @@ function isWorktreeSubmodules(value: string | null): value is WorktreeSubmodules
   return value !== null && (WORKTREE_SUBMODULES_OPTIONS as readonly string[]).includes(value);
 }
 
-export function ProjectDefaultsSettings({ category }: { category: ProjectSettingsCategory }) {
+export function ProjectDefaultsSettings({
+  category,
+}: {
+  category: ProjectSettingsCategory | "teams";
+}) {
   const { scope, target, targets, connectedEnvironments } = useSettingsScope();
   const settings = useScopedSettings();
   const messages = useMessages();
+  const gt = useGT();
   const clientSettings = useClientSettings();
   const updateSettings = useUpdateScopedSettings();
   const navigate = useNavigate();
@@ -331,17 +336,18 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
     </SettingsRow>
   );
 
-  const agentTeamRow = !isProjectScope ? (
-    <AgentTeamSettings
-      entries={entries}
-      providers={providers}
-      settings={settings}
-      environmentId={representative?.environmentId ?? null}
-      scopeKey={scopeKey}
-      mixed={agentTeamMixed}
-      modelDisabledReason={modelDisabledReason}
-    />
-  ) : null;
+  const agentTeamRow =
+    category === "teams" ? (
+      <AgentTeamSettings
+        entries={entries}
+        providers={providers}
+        settings={settings}
+        environmentId={representative?.environmentId ?? null}
+        scopeKey={scopeKey}
+        mixed={agentTeamMixed}
+        modelDisabledReason={modelDisabledReason}
+      />
+    ) : null;
 
   const fallbackRow = !isProjectScope ? (
     <SettingsRow
@@ -422,10 +428,99 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
     />
   ) : null;
 
+  const permissionsRow = (
+    <SettingsRow
+      serverScoped
+      settingKeys={["defaultRuntimeMode"]}
+      mixed={mixedPermissions}
+      {...searchableSetting(isProjectScope ? "project-default-permissions" : "default-permissions")}
+      description={
+        isProjectScope
+          ? gt(
+              "Permissions for new threads in this project. Child agents cannot exceed the parent thread’s permissions.",
+            )
+          : gt(
+              "Default permissions for new threads. Child agents cannot exceed the parent thread’s permissions.",
+            )
+      }
+      resetAction={
+        settings.defaultRuntimeMode !== DEFAULT_SERVER_SETTINGS.defaultRuntimeMode ? (
+          <SettingResetButton
+            ariaLabel="default permissions"
+            onClick={() =>
+              updateSettings({
+                defaultRuntimeMode: DEFAULT_SERVER_SETTINGS.defaultRuntimeMode,
+              })
+            }
+          />
+        ) : null
+      }
+      control={
+        <Select
+          value={mixedPermissions ? null : settings.defaultRuntimeMode}
+          onValueChange={(value) => {
+            if (value) updateSettings({ defaultRuntimeMode: value });
+          }}
+        >
+          <SelectTrigger size="sm" aria-label="Default permissions">
+            {!mixedPermissions && (
+              <PermissionIcon className="size-3.5 shrink-0 text-muted-foreground" />
+            )}
+            <SelectValue>
+              {mixedPermissions
+                ? "Mixed"
+                : resolveRuntimeModeOption(settings.defaultRuntimeMode, messages).label}
+            </SelectValue>
+          </SelectTrigger>
+          <SelectPopup align="end" alignItemWithTrigger={false}>
+            {runtimeModeOptions.map((mode) => {
+              const option = resolveRuntimeModeOption(mode, messages);
+              const Icon = option.icon;
+              const managedReason = firstManagedDenial(
+                connectedEnvironments.map((environment) => environment.serverConfig?.managedPolicy),
+                (policy) => managedRuntimeModeDenial(policy, mode),
+              );
+              return (
+                <SelectItem
+                  key={mode}
+                  value={mode}
+                  disabled={managedReason !== undefined}
+                  className="min-w-64"
+                >
+                  <div className="grid gap-0.5">
+                    <span className="inline-flex items-center gap-1.5 font-medium">
+                      <Icon className="size-3.5 shrink-0 text-muted-foreground" />
+                      {option.label}
+                    </span>
+                    <span className="text-xs leading-4 text-muted-foreground">
+                      {managedReason ?? option.description}
+                    </span>
+                  </div>
+                </SelectItem>
+              );
+            })}
+          </SelectPopup>
+        </Select>
+      }
+    />
+  );
+
   return (
     <SettingsSection
-      id={category === "source-control" ? "source-control-defaults" : "project-defaults"}
-      title={category === "source-control" ? "Repositories" : "New threads"}
+      id={
+        category === "teams"
+          ? "team-settings"
+          : category === "source-control"
+            ? "source-control-defaults"
+            : "project-defaults"
+      }
+      title={
+        category === "teams"
+          ? gt("Agent Teams")
+          : category === "source-control"
+            ? "Repositories"
+            : "New threads"
+      }
     >
       {category === "project" ? (
         <>
@@ -433,87 +528,19 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
           {fallbackRow}
           {workspaceRow}
           {workspaceRootsRow}
+          {permissionsRow}
+        </>
+      ) : category === "teams" ? (
+        <>
           {agentTeamRow}
+          {!isProjectScope ? permissionsRow : null}
         </>
       ) : category === "general" ? (
         <>
           {modelRow}
           {fallbackRow}
-          <SettingsRow
-            serverScoped
-            settingKeys={["defaultRuntimeMode"]}
-            mixed={mixedPermissions}
-            {...searchableSetting("default-permissions")}
-            description={
-              isProjectScope
-                ? "Permissions for new threads in this project."
-                : "Default permissions for new threads. Projects can override them."
-            }
-            resetAction={
-              settings.defaultRuntimeMode !== DEFAULT_SERVER_SETTINGS.defaultRuntimeMode ? (
-                <SettingResetButton
-                  ariaLabel="default permissions"
-                  onClick={() =>
-                    updateSettings({
-                      defaultRuntimeMode: DEFAULT_SERVER_SETTINGS.defaultRuntimeMode,
-                    })
-                  }
-                />
-              ) : null
-            }
-            control={
-              <Select
-                value={mixedPermissions ? null : settings.defaultRuntimeMode}
-                onValueChange={(value) => {
-                  if (value) updateSettings({ defaultRuntimeMode: value });
-                }}
-              >
-                <SelectTrigger size="sm" aria-label="Default permissions">
-                  {!mixedPermissions && (
-                    <PermissionIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                  )}
-                  <SelectValue>
-                    {mixedPermissions
-                      ? "Mixed"
-                      : resolveRuntimeModeOption(settings.defaultRuntimeMode, messages).label}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectPopup align="end" alignItemWithTrigger={false}>
-                  {runtimeModeOptions.map((mode) => {
-                    const option = resolveRuntimeModeOption(mode, messages);
-                    const Icon = option.icon;
-                    const managedReason = firstManagedDenial(
-                      connectedEnvironments.map(
-                        (environment) => environment.serverConfig?.managedPolicy,
-                      ),
-                      (policy) => managedRuntimeModeDenial(policy, mode),
-                    );
-                    return (
-                      <SelectItem
-                        key={mode}
-                        value={mode}
-                        disabled={managedReason !== undefined}
-                        className="min-w-64"
-                      >
-                        <div className="grid gap-0.5">
-                          <span className="inline-flex items-center gap-1.5 font-medium">
-                            <Icon className="size-3.5 shrink-0 text-muted-foreground" />
-                            {option.label}
-                          </span>
-                          <span className="text-xs leading-4 text-muted-foreground">
-                            {managedReason ?? option.description}
-                          </span>
-                        </div>
-                      </SelectItem>
-                    );
-                  })}
-                </SelectPopup>
-              </Select>
-            }
-          />
           {workspaceRow}
           {workspaceRootsRow}
-          {agentTeamRow}
         </>
       ) : (
         <>

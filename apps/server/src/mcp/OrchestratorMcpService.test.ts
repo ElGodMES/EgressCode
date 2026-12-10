@@ -29,6 +29,7 @@ import {
   OrchestratorMcpFailure,
   type OrchestratorMcpListScheduledTasksInput,
   type Project,
+  type ProjectSettingsOverrides,
   OrchestratorMcpTarget,
   type OrchestrationV2ThreadShell,
   type ScheduledTask,
@@ -20928,7 +20929,10 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
       readonly parentOptions?: OrchestrationV2ThreadShell["modelSelection"]["options"];
       readonly agentRoleAssignments?: Record<string, ModelSelection>;
       readonly plannerCaller?: boolean;
+      readonly keepDelegationsActive?: boolean;
+      readonly maxParallelAgents?: number;
       readonly maxReviewRounds?: number;
+      readonly projectSettings?: ProjectSettingsOverrides;
       readonly usageSaver?: Parameters<typeof resolveEffectiveSubagentBudget>[0]["usageSaver"];
       readonly beforeDispatch?: Effect.Effect<
         void,
@@ -21156,7 +21160,9 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                 }
                 yield* Ref.update(subagentsRef, (items) => [
                   ...items.map((item) =>
-                    item.status === "running" ? { ...item, status: "completed" as const } : item,
+                    !options?.keepDelegationsActive && item.status === "running"
+                      ? { ...item, status: "completed" as const }
+                      : item,
                   ),
                   {
                     id,
@@ -21219,10 +21225,15 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           ...options?.agentRoleAssignments,
         },
         ...(options?.usageSaver === undefined ? {} : { usageSaver: options.usageSaver }),
+        ...(options?.projectSettings === undefined
+          ? {}
+          : { projectSettingsOverrides: { [testProjectId]: options.projectSettings } }),
         adaptiveExecution: {
           ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
           orchestrationPolicy: {
             ...DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY,
+            maxParallelAgents:
+              options?.maxParallelAgents ?? DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY.maxParallelAgents,
             maxReviewRounds: options?.maxReviewRounds ?? 10,
           },
         },
@@ -22321,6 +22332,93 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
           Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
         );
       }),
+  );
+
+  it.effect.each([
+    { environmentLimit: 4, projectLimit: 1, usageSaverMode: "balanced", expectedLimit: 1 },
+    { environmentLimit: 1, projectLimit: 6, usageSaverMode: "efficiency-first", expectedLimit: 2 },
+  ] as const)(
+    "enforces the project parallel limit $projectLimit with $usageSaverMode",
+    ({ environmentLimit, projectLimit, usageSaverMode, expectedLimit }) =>
+      Effect.gen(function* () {
+        const { dependencies, planScope } = yield* makePlanDelegationFixture(undefined, {
+          keepDelegationsActive: true,
+          maxParallelAgents: environmentLimit,
+          usageSaver: { mode: "balanced", preserveVerificationQuality: true },
+          projectSettings: {
+            adaptiveExecution: {
+              ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+              orchestrationPolicy: {
+                ...DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY,
+                maxParallelAgents: projectLimit,
+              },
+            },
+            usageSaver: { mode: usageSaverMode, preserveVerificationQuality: true },
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          for (let index = 0; index < expectedLimit; index += 1) {
+            yield* service.delegateTask(planScope, {
+              role: "general",
+              task: "Check a project file.",
+              mode: "async",
+              clientRequestId: `project-parallel-${index}`,
+            });
+          }
+          const denied = yield* service
+            .delegateTask(planScope, {
+              role: "general",
+              task: "Check another project file.",
+              mode: "async",
+              clientRequestId: "project-parallel-over-limit",
+            })
+            .pipe(Effect.flip);
+          assert.equal(denied.code, "invalid_request");
+          assert.include(denied.message, `Maximum parallel delegated agents (${expectedLimit})`);
+        }).pipe(
+          Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))),
+        );
+      }),
+  );
+
+  it.effect("enforces the project review rounds limit for standalone local reviews", () =>
+    Effect.gen(function* () {
+      const { dependencies, planScope, settleTask } = yield* makePlanDelegationFixture(undefined, {
+        maxReviewRounds: 2,
+        projectSettings: {
+          adaptiveExecution: {
+            ...DEFAULT_ADAPTIVE_EXECUTION_SETTINGS,
+            orchestrationPolicy: {
+              ...DEFAULT_ADAPTIVE_ORCHESTRATION_POLICY,
+              maxReviewRounds: 1,
+            },
+          },
+        },
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const review = yield* service.delegateTask(planScope, {
+          role: "review",
+          task: "Review the diff.",
+          mode: "async",
+          clientRequestId: "project-review-first",
+        });
+        yield* settleTask(review.taskId, "completed");
+        const denied = yield* service
+          .delegateTask(planScope, {
+            role: "review",
+            task: "Review the diff again.",
+            mode: "async",
+            clientRequestId: "project-review-over-limit",
+          })
+          .pipe(Effect.flip);
+        assert.equal(denied.code, "invalid_request");
+        assert.include(denied.message, "Maximum review rounds (1) reached.");
+      }).pipe(Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provideMerge(dependencies))));
+    }),
   );
 
   it.effect(

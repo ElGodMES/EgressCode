@@ -707,7 +707,9 @@ type ChecklistDetailSliceEntry =
   | { readonly field: "dependsOn"; readonly value: string }
   | {
       readonly field: "verificationEvidence";
-      readonly value: NonNullable<OrchestrationV2ThreadScratchpadItem["verificationEvidence"]>[number];
+      readonly value: NonNullable<
+        OrchestrationV2ThreadScratchpadItem["verificationEvidence"]
+      >[number];
     }
   | { readonly field: "capExtensions"; readonly value: ChecklistCapExtensionEntry };
 
@@ -720,7 +722,9 @@ function flattenChecklistItemDetails(
     if (value !== undefined) {
       singles.push({
         field,
-        value: value as NonNullable<OrchestrationV2ThreadScratchpadItem[ChecklistSingleDetailField]>,
+        value: value as NonNullable<
+          OrchestrationV2ThreadScratchpadItem[ChecklistSingleDetailField]
+        >,
       });
     }
   }
@@ -740,7 +744,9 @@ function assignChecklistDetailSlice(
   entries: ReadonlyArray<ChecklistDetailSliceEntry>,
 ): Partial<OrchestrationV2ThreadScratchpadItem> {
   const singles: {
-    -readonly [K in keyof OrchestrationV2ThreadScratchpadItem]?: OrchestrationV2ThreadScratchpadItem[K];
+    -readonly [
+      K in keyof OrchestrationV2ThreadScratchpadItem
+    ]?: OrchestrationV2ThreadScratchpadItem[K];
   } = {};
   const files: string[] = [];
   const dependsOn: string[] = [];
@@ -846,7 +852,10 @@ function buildCompactSingleEntryPage(
       );
     }
   }
-  return buildResponse([], `Single detail entry omitted because it exceeded the ${capBytes}-byte cap.`);
+  return buildResponse(
+    [],
+    `Single detail entry omitted because it exceeded the ${capBytes}-byte cap.`,
+  );
 }
 
 function capChecklistForInline<
@@ -874,7 +883,9 @@ function capChecklistForInline<
   });
   const result = {
     ...response,
-    revision: isWholeChecklist ? response.revision : `${response.revision}${CHECKLIST_PARTIAL_REVISION_SUFFIX}`,
+    revision: isWholeChecklist
+      ? response.revision
+      : `${response.revision}${CHECKLIST_PARTIAL_REVISION_SUFFIX}`,
     items,
   };
   if (
@@ -962,7 +973,9 @@ function capChecklistForInline<
       const candidate = items[i]!;
       if (!primaryIds.has(candidate.id)) continue;
       const working: {
-        -readonly [K in keyof OrchestrationV2ThreadScratchpadItem]: OrchestrationV2ThreadScratchpadItem[K];
+        -readonly [
+          K in keyof OrchestrationV2ThreadScratchpadItem
+        ]: OrchestrationV2ThreadScratchpadItem[K];
       } = { ...candidate };
       for (const field of arrayFields) {
         const current = working[field];
@@ -1018,7 +1031,9 @@ function capChecklistForInline<
         continue;
       }
       const working: {
-        -readonly [K in keyof OrchestrationV2ThreadScratchpadItem]: OrchestrationV2ThreadScratchpadItem[K];
+        -readonly [
+          K in keyof OrchestrationV2ThreadScratchpadItem
+        ]: OrchestrationV2ThreadScratchpadItem[K];
       } = {
         ...candidate,
       };
@@ -1245,7 +1260,8 @@ function recordChecklistReadReconciliation(
       }
     }
   }
-  state.complete = allItems.length > 0 && allItems.every((item) => state.reconciledIds.has(item.id));
+  state.complete =
+    allItems.length > 0 && allItems.every((item) => state.reconciledIds.has(item.id));
   return state.complete;
 }
 
@@ -1280,9 +1296,7 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
   const capBytes = yield* resolveCallerInlineCapBytes();
   if (input.action === "extend_cap") {
     const response = yield* extendChecklistCap({ ...input, action: input.action });
-    const primaryIds = new Set(
-      input.checklistItemId?.trim() ? [input.checklistItemId.trim()] : [],
-    );
+    const primaryIds = new Set(input.checklistItemId?.trim() ? [input.checklistItemId.trim()] : []);
     const activeIds = new Set(primaryIds);
     for (const item of response.items) {
       if (item.status === "in_progress") activeIds.add(item.id);
@@ -1311,8 +1325,7 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
         (input.onlyCompleted !== true || item.status === "completed") &&
         (owner === undefined || item.owner === owner),
     );
-    const singleTarget =
-      uniqueIds.length === 1 && filtered.length === 1 ? filtered[0] : undefined;
+    const singleTarget = uniqueIds.length === 1 && filtered.length === 1 ? filtered[0] : undefined;
     const shouldPageSingleItemDetails = singleTarget !== undefined && input.offset !== undefined;
     if (shouldPageSingleItemDetails) {
       const fullEntries = flattenChecklistItemDetails(singleTarget);
@@ -1508,11 +1521,7 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
           deliveredFullLabel,
         },
       );
-      if (
-        allReconciled &&
-        response.note !== undefined &&
-        response.nextDetailOffset === undefined
-      ) {
+      if (allReconciled && response.note !== undefined && response.nextDetailOffset === undefined) {
         const candidate = {
           ...response,
           note: `${response.note} ${RECONCILED_CHECKLIST_NOTE}`,

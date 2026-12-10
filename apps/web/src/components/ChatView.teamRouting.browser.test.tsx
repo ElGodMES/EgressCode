@@ -1,5 +1,12 @@
 import { createMemoryHistory } from "@tanstack/react-router";
-import { DEFAULT_UNIFIED_SETTINGS, ProviderInstanceId } from "@egresscode/contracts";
+import {
+  DEFAULT_UNIFIED_SETTINGS,
+  EnvironmentId,
+  ProviderInstanceId,
+  type ServerSettingsPatch,
+} from "@egresscode/contracts";
+import { applyServerSettingsPatch } from "@egresscode/shared/serverSettings";
+import { AsyncResult } from "effect/reactivity";
 import { DEFAULT_CLIENT_SETTINGS } from "@egresscode/contracts/settings";
 import type * as Context from "effect/Context";
 import { expect, it, vi } from "vite-plus/test";
@@ -29,8 +36,23 @@ import { connectionAtomRuntime } from "~/connection/runtime";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { scopeProjectRef, scopeThreadRef } from "@egresscode/client-runtime/environment";
 import { render } from "../../test/render";
+import {
+  readEnvironment,
+  useEnvironments,
+  usePrimaryEnvironmentId,
+  type EnvironmentPresentation,
+} from "~/state/environments";
+import { readProjects } from "~/state/entities";
+import { buildSidebarProjectSnapshots } from "~/sidebarProjectGrouping";
+import { readEnvironmentScope, useEnvironmentsWithScope } from "~/state/session";
+import { useAtomCommand } from "~/state/use-atom-command";
+import { serverEnvironment } from "~/state/server";
 
-// The socket is the only fake layer; see test/appScenarios.renders.tsx.
+vi.mock(import("~/state/environments"), { spy: true });
+vi.mock(import("~/state/session"), { spy: true });
+vi.mock(import("~/state/use-atom-command"), { spy: true });
+
+// See test/appScenarios.renders.tsx for the fake socket driver.
 vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (importOriginal) => {
   const [actual, { fakeDriver }, Layer] = await Promise.all([
     importOriginal<{ readonly ConnectionDriver: Context.Key<unknown, FakeDriver> }>(),
@@ -44,6 +66,27 @@ vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
   ...(await original()),
   trackRpcRequestSent: () => {},
 }));
+
+async function installAdditionalMachine(
+  stack: DisposableStack,
+  makeMachine: (live: EnvironmentPresentation) => EnvironmentPresentation,
+) {
+  const actual =
+    await vi.importActual<typeof import("~/state/environments")>("~/state/environments");
+  const list = vi.mocked(useEnvironments).mockImplementation(() => {
+    const snapshot = actual.useEnvironments();
+    const live = snapshot.environments.find((entry) => entry.environmentId === ENVIRONMENT_ID);
+    if (!live) return snapshot;
+    const extra = makeMachine(live);
+    return {
+      ...snapshot,
+      environments: [extra, ...snapshot.environments],
+      presentationById: new Map([...snapshot.presentationById, [extra.environmentId, extra]]),
+    };
+  });
+  stack.defer(() => list.mockRestore());
+  return actual.readEnvironment;
+}
 
 async function selectAgentMode(mode: ReturnType<typeof page.getByRole>, optionLabel: string) {
   await userEvent.click(mode);
@@ -804,4 +847,318 @@ it("renders compact reasoning-effort suffixes on single-line 10-role team hover 
     expect(modelEffortEls[4]?.textContent).toBe("GPT-5.4");
     expect(modelEffortEls[4]?.querySelector('[data-slot="team-roster-effort"]')).toBeNull();
   });
+});
+
+it("edits only the draft machine’s roster after composer team setup", async () => {
+  await page.viewport(1440, 960);
+  using _environment = installFakeEnvironment([], { providers: [CODEX_PROVIDER] });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  using stack = new DisposableStack();
+  const primaryId = EnvironmentId.make("primary-machine");
+  const draftMachineId = ENVIRONMENT_ID;
+  const makePrimary = (live: EnvironmentPresentation) => ({
+    ...live,
+    label: "Primary machine",
+    environmentId: primaryId,
+    serverConfig: live.serverConfig && {
+      ...live.serverConfig,
+      settings: {
+        ...live.serverConfig.settings,
+        agentRoles: [{ id: "coder", label: "Primary machine's coder" }],
+      },
+    },
+  });
+  const readLive = await installAdditionalMachine(stack, makePrimary);
+  const primary = vi.mocked(usePrimaryEnvironmentId).mockReturnValue(primaryId);
+  stack.defer(() => primary.mockRestore());
+  const savedMachines = new Map<EnvironmentId, EnvironmentPresentation>();
+  const read = vi.mocked(readEnvironment).mockImplementation((id) => {
+    const saved = savedMachines.get(id);
+    if (saved) return saved;
+    if (id !== primaryId) return readLive(id);
+    const live = readLive(draftMachineId);
+    return live && makePrimary(live);
+  });
+  const allowed = vi.mocked(readEnvironmentScope).mockReturnValue(true);
+  const writable = vi
+    .mocked(useEnvironmentsWithScope)
+    .mockImplementation((selected) => new Set(selected.map((entry) => entry.environmentId)));
+  const commands = vi.mocked(useAtomCommand);
+  const { useAtomCommand: originalCommand } = await vi.importActual<
+    typeof import("~/state/use-atom-command")
+  >("~/state/use-atom-command");
+  const write = vi.fn(
+    async ({
+      environmentId,
+      input,
+    }: {
+      environmentId: EnvironmentId;
+      input: { patch: ServerSettingsPatch };
+    }) => {
+      const entry = readEnvironment(environmentId)!;
+      const saved = applyServerSettingsPatch(entry.serverConfig!.settings, input.patch);
+      savedMachines.set(environmentId, {
+        ...entry,
+        serverConfig: { ...entry.serverConfig!, settings: saved },
+      });
+      return AsyncResult.success(saved);
+    },
+  );
+  commands.mockImplementation(((command, options) => {
+    const run = originalCommand(command, options);
+    return Object.is(command, serverEnvironment.updateSettings) ? write : run;
+  }) as typeof useAtomCommand);
+  stack.defer(() => {
+    read.mockRestore();
+    allowed.mockRestore();
+    writable.mockRestore();
+    commands.mockRestore();
+  });
+  const errors = vi.spyOn(console, "error");
+  stack.defer(() => errors.mockRestore());
+  const draftId = DraftId.make("set-up-team");
+  const drafts = useComposerDraftStore.getState();
+  drafts.setProjectDraftThreadId(scopeProjectRef(draftMachineId, PROJECT_ID), draftId, {
+    branch: "main",
+  });
+  stack.defer(() => drafts.clearDraftThread(draftId));
+  const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
+  await router.load();
+  await using screen = await render(<AppRoot router={router} />, { router: false });
+  const picker = screen.container.querySelector<HTMLElement>("[data-chat-provider-model-picker]")!;
+  await userEvent.click(picker);
+  await expect
+    .element(page.getByRole("button", { name: "Send to team" }))
+    .toHaveAttribute("title", "Assign roles in Settings → Agent Teams");
+  await userEvent.click(page.getByRole("button", { name: "Set up team" }));
+  await vi.waitFor(() => {
+    expect(router.state.location.pathname).toBe("/settings/teams");
+    expect(router.state.location.search).toMatchObject({ machine: draftMachineId });
+  });
+  const coder = page.getByRole("textbox", { name: "Coder role name" });
+  await userEvent.fill(coder, "Draft machine coder");
+  await userEvent.tab();
+  await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+  expect(write.mock.calls[0]?.[0].environmentId).toBe(draftMachineId);
+  expect(readEnvironment(draftMachineId)?.serverConfig?.settings.agentRoles).toContainEqual(
+    expect.objectContaining({ id: "coder", label: "Draft machine coder" }),
+  );
+  expect(readEnvironment(primaryId)?.serverConfig?.settings.agentRoles).toEqual([
+    { id: "coder", label: "Primary machine's coder" },
+  ]);
+  await screen.unmount();
+  expect(errors.mock.calls.flat().map(String).join("\n")).not.toMatch(
+    /change in the order of Hooks|error occurred in the .*component/i,
+  );
+});
+
+it("redirects legacy settings with their scope and hash intact", async () => {
+  using _environment = installFakeEnvironment([], {});
+  const router = getRouter(createMemoryHistory({ initialEntries: ["/settings"] }));
+  await router.load();
+  expect(router.state.location.pathname).toBe("/settings/teams");
+  await router.navigate({
+    to: "/settings/worktrees",
+    search: { project: "my-project", machine: ENVIRONMENT_ID, checkout: "my-checkout" },
+    hash: "worktree-branches",
+  });
+  expect(router.state.location.pathname).toBe("/settings/projects");
+  expect(router.state.location.search).toMatchObject({
+    project: "my-project",
+    machine: ENVIRONMENT_ID,
+    checkout: "my-checkout",
+  });
+  expect(router.state.location.hash).toBe("worktree-branches");
+});
+
+it.each(["connections", "threads", "general"] as const)(
+  "reveals the control from legacy Settings %s links",
+  async (legacy) => {
+    const thread = threadWithHistory("legacy-setting", 1);
+    using _environment = installFakeEnvironment([thread]);
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const router = getRouter(
+      createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+    );
+    await router.load();
+    await using _screen = await render(<AppRoot router={router} />, { router: false });
+    await expect.element(page.getByText("Answer 0 for legacy-setting.")).toBeVisible();
+    if (legacy === "connections") {
+      await router.navigate({ to: "/settings/connections", hash: "" });
+      expect(router.state.location.pathname).toBe("/settings/maintenance");
+      expect(router.state.location.hash).toBe("remote-environments");
+      await expect
+        .element(page.getByRole("button", { name: "Add environment", exact: true }))
+        .toBeVisible();
+      return;
+    }
+    await vi.waitFor(() => expect(readProjects().length).toBeGreaterThan(0));
+    const [group] = buildSidebarProjectSnapshots({
+      projects: readProjects(),
+      settings: DEFAULT_CLIENT_SETTINGS,
+      primaryEnvironmentId: ENVIRONMENT_ID,
+      resolveEnvironmentLabel: () => "Render",
+    });
+    await router.navigate({
+      to: legacy === "threads" ? "/settings/threads" : "/settings/general",
+      search: { project: group!.projectKey },
+      hash: "default-permissions",
+    });
+    expect(router.state.location.pathname).toBe("/settings/projects");
+    await expect.element(page.getByRole("combobox", { name: "Default permissions" })).toBeVisible();
+    expect(router.state.location.search).toMatchObject({ project: group!.projectKey });
+    expect(router.state.location.hash).toBe("project-default-permissions");
+  },
+);
+
+it.each([
+  ["/settings/integrations", "/settings/providers", "browser", "Browsing"],
+  ["/settings/browser", "/settings/providers", "browser", "Browsing"],
+  ["/settings/beta", "/settings/general", "beta", "Beta"],
+] as const)("reveals the section from the bare legacy link %s", async (path, to, hash, heading) => {
+  using _environment = installFakeEnvironment([], {});
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(createMemoryHistory({ initialEntries: [path] }));
+  await router.load();
+  await using _screen = await render(<AppRoot router={router} />, { router: false });
+
+  expect(router.state.location.pathname).toBe(to);
+  expect(router.state.location.hash).toBe(hash);
+  const section = page.getByRole("heading", { name: heading, exact: true });
+  await expect.element(section).toBeVisible();
+  expect(section.element().closest("details")?.open).toBe(true);
+});
+
+it("lands on a visible budget anchor in Balanced mode from the legacy Providers link", async () => {
+  using _environment = installFakeEnvironment([], {});
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: ["/settings/providers#usage-saver-budgets"] }),
+  );
+  await router.load();
+  await using _screen = await render(<AppRoot router={router} />, { router: false });
+
+  expect(router.state.location.pathname).toBe("/settings/teams");
+  expect(router.state.location.hash).toBe("usage-saver-budgets");
+  const mode = page.getByRole("combobox", { name: "Usage saver mode" });
+  await expect.element(mode).toBeVisible();
+  await expect.element(mode).toHaveTextContent("Balanced");
+  const targets = document.querySelectorAll("#usage-saver-budgets");
+  expect(targets).toHaveLength(1);
+  expect(targets[0]).toBeVisible();
+  expect(targets[0]).toContainElement(mode.element());
+  expect(page.getByRole("spinbutton", { name: "Max total tokens" }).query()).toBeNull();
+});
+
+it("reveals Pair iPhone from the old mobile app link", async () => {
+  using _environment = installFakeEnvironment([], {});
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(createMemoryHistory({ initialEntries: ["/settings/about#mobile-app"] }));
+  await router.load();
+  await using _screen = await render(<AppRoot router={router} />, { router: false });
+
+  expect(router.state.location.pathname).toBe("/settings/maintenance");
+  expect(router.state.location.hash).toBe("pair-iphone");
+  const heading = page.getByRole("heading", { name: "Pair iPhone", exact: true });
+  await expect.element(heading).toBeVisible();
+  expect(heading.element().id).toBe(router.state.location.hash);
+});
+
+it("keeps Input & capture and Advanced folded until a deep link opens them", async () => {
+  using _environment = installFakeEnvironment([], {});
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(createMemoryHistory({ initialEntries: ["/settings/general"] }));
+  await router.load();
+  await using _screen = await render(<AppRoot router={router} />, { router: false });
+  const input = page.getByText("Input & capture", { exact: true });
+  await expect.element(input).toBeVisible();
+  expect(input.element().closest("details")?.open).toBe(false);
+  await router.navigate({ to: "/settings/voice" });
+  expect(router.state.location.hash).toBe("voice-input");
+  await expect.element(page.getByRole("heading", { name: "Input", exact: true })).toBeVisible();
+  await router.navigate({ to: "/settings/general", hash: "snap-shot" });
+  await expect
+    .element(page.getByRole("heading", { name: "SnapShots", exact: true, level: 2 }))
+    .toBeVisible();
+
+  await router.navigate({ to: "/settings/maintenance", hash: "" });
+  await expect.element(page.getByRole("heading", { name: "Pair iPhone" })).toBeVisible();
+  const advancedOpen = () => document.querySelector<HTMLDetailsElement>("#system-advanced")?.open;
+  expect(advancedOpen()).toBe(false);
+  expect(page.getByRole("heading", { name: "Mobile app" }).query()).toBeNull();
+  await router.navigate({ to: "/settings/scheduled-tasks" });
+  await expect.element(page.getByRole("heading", { name: "Scheduled tasks" })).toBeVisible();
+  expect(advancedOpen()).toBe(true);
+
+  await router.navigate({ to: "/settings/devices", hash: "" });
+  await expect.element(page.getByRole("heading", { name: "Devices", exact: true })).toBeVisible();
+  await router.navigate({ to: "/settings/labs", hash: "mcp-marketplace" });
+  await expect
+    .element(page.getByRole("heading", { name: "MCP servers", exact: true }))
+    .toBeVisible();
+  expect(router.state.location.hash).toBe("mcp-servers");
+
+  await router.navigate({
+    to: "/settings/maintenance",
+    search: { machine: "missing-env" },
+    hash: "",
+  });
+  await expect.element(page.getByText(/no longer available/)).toBeVisible();
+  expect(page.getByRole("heading", { name: "Pair iPhone" }).query()).toBeNull();
+  expect(page.getByRole("heading", { name: "Authorized clients" }).query()).toBeNull();
+});
+
+it("keeps device Diffs usable when a selected Git environment is offline", async () => {
+  using _environment = installFakeEnvironment([]);
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  using stack = new DisposableStack();
+  const offlineId = EnvironmentId.make("offline-machine");
+  await installAdditionalMachine(stack, (primary) => ({
+    ...primary,
+    environmentId: offlineId,
+    label: "Offline machine",
+    connection: { phase: "offline", error: null, traceId: null },
+  }));
+  const errors = vi.spyOn(console, "error");
+  stack.defer(() => errors.mockRestore());
+  const router = getRouter(createMemoryHistory({ initialEntries: ["/settings/general"] }));
+  await router.load();
+  await using screen = await render(<AppRoot router={router} />, { router: false });
+  await vi.waitFor(() =>
+    expect(readEnvironment(ENVIRONMENT_ID)?.connection.phase).toBe("connected"),
+  );
+  await router.navigate({
+    to: "/settings/source-control",
+    search: { machine: offlineId },
+  });
+  await expect
+    .element(page.getByText("Reconnect Offline machine to change its settings."))
+    .toBeVisible();
+  await expect.element(page.getByRole("heading", { name: "Diffs", exact: true })).toBeVisible();
+  expect(page.getByRole("heading", { name: "Version Control", exact: true }).query()).toBeNull();
+  await screen.unmount();
+  expect(errors.mock.calls.flat().map(String).join("\n")).not.toMatch(
+    /change in the order of Hooks|error occurred in the .*component/i,
+  );
 });

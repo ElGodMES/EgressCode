@@ -16,6 +16,7 @@ import {
   type ServerSettingsPatch,
   type UsageSaverMode,
   type UsageSaverSettings,
+  type UsageSaverSettingsPatch,
 } from "@egresscode/contracts";
 import { useEnvironmentsWithScope } from "../../state/session";
 import { AutoSettleDaysField } from "./components/AutoSettleDaysField";
@@ -482,7 +483,7 @@ function UsageSaverSettingsSection(props: {
   readonly defaultParallelAgents: number;
   readonly footer?: string | undefined;
   readonly disabled: boolean;
-  readonly onChange: (next: UsageSaverSettings) => void;
+  readonly onChange: (next: UsageSaverSettingsPatch) => void;
 }) {
   const gt = useGT();
   const { usageSaver, defaultParallelAgents, footer, disabled, onChange } = props;
@@ -533,7 +534,7 @@ function UsageSaverSettingsSection(props: {
             selected={usageSaver.mode === mode}
             separated={index > 0}
             disabled={disabled}
-            onPress={() => onChange({ ...usageSaver, mode })}
+            onPress={() => onChange({ mode })}
           />
         );
       })}
@@ -543,7 +544,7 @@ function UsageSaverSettingsSection(props: {
         subtitle={gt("Never skip required tests, typechecks, or review gates when reducing usage.")}
         value={usageSaver.preserveVerificationQuality}
         disabled={disabled}
-        onValueChange={(value) => onChange({ ...usageSaver, preserveVerificationQuality: value })}
+        onValueChange={(value) => onChange({ preserveVerificationQuality: value })}
       />
       {usageSaver.mode === "custom" ? (
         <View className="min-w-0 gap-3 border-t border-border-subtle px-4 py-3">
@@ -563,9 +564,7 @@ function UsageSaverSettingsSection(props: {
                 disabled={disabled || customParallelSubagents <= 1}
                 onPress={() =>
                   onChange({
-                    ...usageSaver,
                     customBudget: {
-                      ...usageSaver.customBudget,
                       maxParallelSubagents: Math.max(1, customParallelSubagents - 1),
                     },
                   })
@@ -583,9 +582,7 @@ function UsageSaverSettingsSection(props: {
                 disabled={disabled || customParallelSubagents >= 16}
                 onPress={() =>
                   onChange({
-                    ...usageSaver,
                     customBudget: {
-                      ...usageSaver.customBudget,
                       maxParallelSubagents: Math.min(16, customParallelSubagents + 1),
                     },
                   })
@@ -615,18 +612,7 @@ function UsageSaverSettingsSection(props: {
                     accessibilityLabel={gt("Max total tokens: {label}", { label })}
                     accessibilityState={{ checked: selected, disabled }}
                     disabled={disabled}
-                    onPress={() => {
-                      const nextBudget = { ...usageSaver.customBudget };
-                      if (preset === undefined) {
-                        delete nextBudget.maxTotalTokens;
-                      } else {
-                        nextBudget.maxTotalTokens = preset;
-                      }
-                      onChange({
-                        ...usageSaver,
-                        customBudget: nextBudget,
-                      });
-                    }}
+                    onPress={() => onChange({ customBudget: { maxTotalTokens: preset ?? null } })}
                     className={
                       selected
                         ? "min-h-[36px] items-center justify-center rounded-full border border-primary bg-primary px-3 py-1.5"

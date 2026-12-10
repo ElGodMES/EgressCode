@@ -46,14 +46,16 @@ export type ReservationConflictMode = typeof ReservationConflictMode.Type;
 
 export const MAX_ADAPTIVE_REVIEW_ROUNDS = 100;
 const DEFAULT_ADAPTIVE_REVIEW_ROUNDS = 100;
+const MaxAdaptiveParallelAgents = PositiveInt.check(Schema.isLessThanOrEqualTo(16));
+const MaxAdaptiveReviewRounds = NonNegativeInt.check(
+  Schema.isLessThanOrEqualTo(MAX_ADAPTIVE_REVIEW_ROUNDS),
+);
 
 export const AdaptiveOrchestrationPolicy = Schema.Struct({
-  maxParallelAgents: PositiveInt.check(Schema.isLessThanOrEqualTo(16)).pipe(
-    Schema.withDecodingDefault(Effect.succeed(4)),
+  maxParallelAgents: MaxAdaptiveParallelAgents.pipe(Schema.withDecodingDefault(Effect.succeed(4))),
+  maxReviewRounds: MaxAdaptiveReviewRounds.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_ADAPTIVE_REVIEW_ROUNDS)),
   ),
-  maxReviewRounds: NonNegativeInt.check(
-    Schema.isLessThanOrEqualTo(MAX_ADAPTIVE_REVIEW_ROUNDS),
-  ).pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_ADAPTIVE_REVIEW_ROUNDS))),
   escalationRiskThreshold: UnitInterval.pipe(Schema.withDecodingDefault(Effect.succeed(0.7))),
   allowDynamicEscalation: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   reservationConflictMode: ReservationConflictMode.pipe(
@@ -80,6 +82,8 @@ export const USAGE_SAVER_MODES = [
 export const UsageSaverMode = Schema.Literals(USAGE_SAVER_MODES);
 export type UsageSaverMode = typeof UsageSaverMode.Type;
 
+const MaxParallelSubagents = PositiveInt.check(Schema.isLessThanOrEqualTo(16));
+
 export const UsageSaverCustomBudget = Schema.Struct({
   maxInputTokens: Schema.optional(PositiveInt),
   maxOutputTokens: Schema.optional(PositiveInt),
@@ -87,9 +91,21 @@ export const UsageSaverCustomBudget = Schema.Struct({
   maxDurationMs: Schema.optional(PositiveInt),
   maxMcpCalls: Schema.optional(PositiveInt),
   maxCostUsd: Schema.optional(NonNegativeNumber),
-  maxParallelSubagents: Schema.optional(PositiveInt.check(Schema.isLessThanOrEqualTo(16))),
+  maxParallelSubagents: Schema.optional(MaxParallelSubagents),
 });
 export type UsageSaverCustomBudget = typeof UsageSaverCustomBudget.Type;
+
+// Null removes a cap, while omission leaves it untouched for existing clients.
+export const UsageSaverCustomBudgetPatch = Schema.Struct({
+  maxInputTokens: Schema.optional(Schema.NullOr(PositiveInt)),
+  maxOutputTokens: Schema.optional(Schema.NullOr(PositiveInt)),
+  maxTotalTokens: Schema.optional(Schema.NullOr(PositiveInt)),
+  maxDurationMs: Schema.optional(Schema.NullOr(PositiveInt)),
+  maxMcpCalls: Schema.optional(Schema.NullOr(PositiveInt)),
+  maxCostUsd: Schema.optional(Schema.NullOr(NonNegativeNumber)),
+  maxParallelSubagents: Schema.optional(Schema.NullOr(MaxParallelSubagents)),
+});
+export type UsageSaverCustomBudgetPatch = typeof UsageSaverCustomBudgetPatch.Type;
 
 export const UsageSaverSettings = Schema.Struct({
   mode: UsageSaverMode.pipe(Schema.withDecodingDefault(Effect.succeed("balanced" as const))),
@@ -99,6 +115,13 @@ export const UsageSaverSettings = Schema.Struct({
   ),
 });
 export type UsageSaverSettings = typeof UsageSaverSettings.Type;
+
+export const UsageSaverSettingsPatch = Schema.Struct({
+  mode: Schema.optionalKey(UsageSaverMode),
+  customBudget: Schema.optional(Schema.NullOr(UsageSaverCustomBudgetPatch)),
+  preserveVerificationQuality: Schema.optionalKey(Schema.Boolean),
+});
+export type UsageSaverSettingsPatch = typeof UsageSaverSettingsPatch.Type;
 
 export const DEFAULT_USAGE_SAVER_SETTINGS: UsageSaverSettings = {
   mode: "balanced",
@@ -118,6 +141,28 @@ export const AdaptiveExecutionSettings = Schema.Struct({
   ),
 });
 export type AdaptiveExecutionSettings = typeof AdaptiveExecutionSettings.Type;
+
+const CapabilityActivationPolicyPatch = Schema.Struct({
+  scratchpadPolicy: Schema.optionalKey(CapabilityTogglePolicy),
+  checklistPolicy: Schema.optionalKey(CapabilityTogglePolicy),
+  teamPolicy: Schema.optionalKey(CapabilityTogglePolicy),
+});
+
+const AdaptiveOrchestrationPolicyPatch = Schema.Struct({
+  maxParallelAgents: Schema.optionalKey(MaxAdaptiveParallelAgents),
+  maxReviewRounds: Schema.optionalKey(MaxAdaptiveReviewRounds),
+  escalationRiskThreshold: Schema.optionalKey(UnitInterval),
+  allowDynamicEscalation: Schema.optionalKey(Schema.Boolean),
+  reservationConflictMode: Schema.optionalKey(ReservationConflictMode),
+});
+
+export const AdaptiveExecutionSettingsPatch = Schema.Struct({
+  executionMode: Schema.optionalKey(ExecutionMode),
+  capabilities: Schema.optionalKey(CapabilityActivationPolicyPatch),
+  orchestrationPolicy: Schema.optionalKey(AdaptiveOrchestrationPolicyPatch),
+  usageSaver: Schema.optionalKey(UsageSaverSettingsPatch),
+});
+export type AdaptiveExecutionSettingsPatch = typeof AdaptiveExecutionSettingsPatch.Type;
 
 export const DEFAULT_ADAPTIVE_EXECUTION_SETTINGS: AdaptiveExecutionSettings = {
   executionMode: "auto",

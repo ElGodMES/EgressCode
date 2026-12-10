@@ -57,6 +57,14 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
   const m = useMessages();
   const hash = useLocation({ select: (location) => location.hash });
   if (isMemorySettingsPath(pathname)) return children;
+  const isMixedPage =
+    pathname === "/settings/general" ||
+    pathname === "/settings/maintenance" ||
+    pathname === "/settings/source-control";
+  const selectedEnvironmentOffline =
+    scope.kind === "environment" && connectedEnvironments.length === 0;
+  if (isMixedPage && (scope.kind === "unavailable" || selectedEnvironmentOffline)) return children;
+
   const searchTarget = getSettingsSearchTargetScope(hash);
   const autoSettlementAvailability = searchTarget?.requiresThreadAutoSettlement
     ? getThreadAutoSettlementSearchAvailability(environments, scope)
@@ -104,7 +112,11 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
       </SettingsScopeNotice>
     );
   }
-  if (SETTINGS_DEVICE_ONLY_PATHS.has(pathname) || pathname === "/settings/projects") {
+  if (
+    SETTINGS_DEVICE_ONLY_PATHS.has(pathname) ||
+    isMixedPage ||
+    pathname === "/settings/projects"
+  ) {
     return children;
   }
   if (scope.kind === "unavailable")
@@ -113,7 +125,7 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
         <p className="text-sm text-muted-foreground">{scope.message}</p>
       </SettingsPageContainer>
     );
-  if (scope.kind === "environment" && connectedEnvironments.length === 0) {
+  if (selectedEnvironmentOffline) {
     return (
       <SettingsPageContainer>
         <p className="text-sm text-muted-foreground">
@@ -173,7 +185,7 @@ function SettingsRouteLayout() {
   return (
     <SettingsScopeProvider
       search={rawSearch}
-      singleEnvironment={pathname === "/settings/providers" || pathname === "/settings/secrets"}
+      singleEnvironment={pathname === "/settings/providers"}
       deviceOnly={SETTINGS_DEVICE_ONLY_PATHS.has(pathname)}
       onChange={(next) => {
         // Send every axis so retain middleware recognizes "all" as an explicit target.
@@ -197,12 +209,9 @@ function SettingsRouteLayout() {
 export const Route = createFileRoute("/_chat/settings")({
   validateSearch: validateSettingsRouteSearch,
   search: { middlewares: [retainSettingsScope] },
-  beforeLoad: async ({ location }) => {
-    if (location.pathname === "/settings") {
-      throw redirect({ to: "/settings/general", replace: true });
-    }
-    const moved = movedSettingsPath(location.pathname, location.hash);
-    if (moved) throw redirect({ to: moved, search: true, hash: true, replace: true });
+  beforeLoad: async ({ location, search }) => {
+    const moved = movedSettingsPath(location.pathname, location.hash, search);
+    if (moved) throw redirect({ ...moved, search: location.search, replace: true });
   },
   component: SettingsRouteLayout,
 });

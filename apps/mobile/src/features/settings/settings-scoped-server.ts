@@ -67,13 +67,32 @@ export function resolveMobileSettingsTargets(
   });
 }
 
+// Older decoders default omitted Usage Saver policy fields. Use each destination's policy.
+function withDestinationUsageSaver(
+  target: ScopedMobileSettingsTarget,
+  patch: ServerSettingsPatch,
+): ServerSettingsPatch {
+  if (patch.usageSaver === undefined) return patch;
+  return {
+    ...patch,
+    usageSaver: {
+      mode: target.settings.usageSaver.mode,
+      preserveVerificationQuality: target.settings.usageSaver.preserveVerificationQuality,
+      ...patch.usageSaver,
+    },
+  };
+}
+
 export function planMobileScopedSettingsPatch(
   targets: readonly ScopedMobileSettingsTarget[],
   projectSelected: boolean,
   patch: ServerSettingsPatch,
 ) {
   if (!projectSelected) {
-    return targets.map((target) => ({ environmentId: target.environment.environmentId, patch }));
+    return targets.map((target) => ({
+      environmentId: target.environment.environmentId,
+      patch: withDestinationUsageSaver(target, patch),
+    }));
   }
   const keys = Object.keys(patch);
   if (
@@ -88,7 +107,7 @@ export function planMobileScopedSettingsPatch(
     const current =
       target.environment.serverConfig.settings.projectSettingsOverrides[target.projectId] ?? {};
     const next: Record<string, unknown> = { ...current };
-    for (const [key, value] of Object.entries(patch)) {
+    for (const [key, value] of Object.entries(withDestinationUsageSaver(target, patch))) {
       if (
         value === null &&
         !isNullableProjectSettingsOverride(key as ProjectScopedServerSettingKey)

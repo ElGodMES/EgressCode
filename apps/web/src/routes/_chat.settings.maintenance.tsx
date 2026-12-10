@@ -1,6 +1,11 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { MaintenanceSettingsPanel } from "../components/settings/SettingsPanels";
+
+import { validateScheduledTasksSearch } from "../components/settings/scheduledTasksSettings.logic";
+import { SystemSettingsPanel } from "../components/settings/SystemSettingsPanel";
 
 export const Route = createFileRoute("/_chat/settings/maintenance")({
-  component: MaintenanceSettingsPanel,
+  validateSearch: validateScheduledTasksSearch,
+  component: function SystemSettingsRoute() {
+    return <SystemSettingsPanel {...Route.useSearch()} />;
+  },
 });
