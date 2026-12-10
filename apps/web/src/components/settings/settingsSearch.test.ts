@@ -385,7 +385,7 @@ describe("MCP server search items", () => {
   });
 
   it("routes MCP server searches to Providers & tools", () => {
-    for (const query of ["mcp", "marketplace", "postgres", "playwright", "deepwiki"]) {
+    for (const query of ["mcp", "marketplace", "postgres", "deepwiki", "blender"]) {
       const results = searchSettings(query);
       expect(results).toContainEqual(
         expect.objectContaining({

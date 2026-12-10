@@ -34,21 +34,22 @@ describe("marketplaceStdioServers", () => {
       enabledIds: [
         "filesystem",
         "playwright",
+        "blender",
         "memory",
         "deepwiki",
         "ponytail",
         "superpowers",
-        "playwright",
+        "blender",
         "missing",
       ],
       cwd: "/workspace",
       platform: "linux",
     });
-    expect(servers.map((server) => server.id)).toEqual(["playwright", "deepwiki"]);
-    expect(servers[0]?.args).toEqual(["-y", "@playwright/mcp@0.0.86"]);
-    expect(claudeMarketplaceMcpServers(servers).playwright).toMatchObject({
+    expect(servers.map((server) => server.id)).toEqual(["blender", "deepwiki"]);
+    expect(servers[0]?.args).toEqual(["mcp-for-blender"]);
+    expect(claudeMarketplaceMcpServers(servers).blender).toMatchObject({
       type: "stdio",
-      command: "npx",
+      command: "uvx",
     });
     expect(cursorMarketplaceMcpServers(servers).deepwiki?.command).toBe("npx");
     expect(codexMarketplaceConfig(servers)["mcp_servers.deepwiki"]?.args).toEqual([
@@ -65,10 +66,10 @@ describe("marketplaceStdioServers", () => {
     });
     expect(openCodeMarketplaceMcpServers(servers)).toEqual([
       {
-        name: "playwright",
+        name: "blender",
         config: {
           type: "local",
-          command: ["npx", "-y", "@playwright/mcp@0.0.86"],
+          command: ["uvx", "mcp-for-blender"],
           enabled: true,
         },
       },
@@ -81,6 +82,19 @@ describe("marketplaceStdioServers", () => {
         },
       },
     ]);
+  });
+
+  it("preserves a resolved Windows uvx executable in Claude's configuration", () => {
+    const uvxCommand = "C:\\Users\\alice\\.local\\bin\\uvx.exe";
+    const servers = marketplaceStdioServers({
+      enabledIds: ["blender"],
+      cwd: null,
+      platform: "win32",
+      uvxCommand,
+    });
+    expect(claudeMarketplaceMcpServers(servers, { platform: "win32" }).blender?.command).toBe(
+      uvxCommand,
+    );
   });
 
   it("emits npx.cmd on win32 and npx on POSIX across all provider helpers", () => {
@@ -129,7 +143,7 @@ describe("marketplaceStdioServers", () => {
 
   it("returns no npx-backed servers and empty provider configs when npxAvailable is false", () => {
     const servers = marketplaceStdioServers({
-      enabledIds: ["playwright", "deepwiki", "postgres"],
+      enabledIds: ["deepwiki", "postgres"],
       cwd: "/repo",
       platform: "linux",
       npxAvailable: false,
@@ -154,7 +168,6 @@ describe("marketplaceStdioServers", () => {
 
     expect(marketplaceStdioServers({ ...input, npxAvailable: false })).toEqual([]);
     expect(marketplaceStdioServers(input).map((server) => [server.id, server.args])).toEqual([
-      ["playwright", ["-y", "@playwright/mcp@0.0.86"]],
       ["deepwiki", ["-y", "mcp-remote@0.17.2", "https://mcp.deepwiki.com/mcp"]],
     ]);
   });
@@ -207,9 +220,36 @@ describe("marketplaceStdioServers", () => {
     expect(servers[0]?.args.join(" ")).not.toContain(url);
     expect(MCP_MARKETPLACE_SERVERS.map((server) => server.id)).toEqual([
       "postgres",
-      "playwright",
       "deepwiki",
+      "blender",
     ]);
+  });
+
+  it("gates uvx-backed servers on uvxAvailable independently of npxAvailable", () => {
+    const withUvxOnly = marketplaceStdioServers({
+      enabledIds: ["deepwiki", "blender"],
+      cwd: null,
+      platform: "linux",
+      npxAvailable: false,
+      uvxAvailable: true,
+    });
+    expect(withUvxOnly).toEqual([
+      {
+        id: "blender",
+        command: "uvx",
+        args: ["mcp-for-blender"],
+        runtime: "uvx",
+      },
+    ]);
+
+    const withoutUvx = marketplaceStdioServers({
+      enabledIds: ["deepwiki", "blender"],
+      cwd: null,
+      platform: "linux",
+      npxAvailable: true,
+      uvxAvailable: false,
+    });
+    expect(withoutUvx.map((server) => server.id)).toEqual(["deepwiki"]);
   });
 
   it("prefers explicit credentials over environment variables and falls back when blank", () => {
@@ -359,18 +399,25 @@ describe("marketplaceStdioServers", () => {
   });
 
   it("normalizes and toggles enabled MCP marketplace IDs", () => {
-    const retired = ["filesystem", "memory", "ponytail", "superpowers"];
+    const retired = ["filesystem", "memory", "playwright", "ponytail", "superpowers"];
     expect(normalizeEnabledMcpMarketplaceIds(undefined)).toEqual([]);
     expect(normalizeEnabledMcpMarketplaceIds([...retired, "github"])).toEqual([]);
     expect(normalizeEnabledMcpMarketplaceIds(["postgres", ...retired, "postgres"])).toEqual([
       "postgres",
     ]);
     for (const id of [...retired, "github", "not-a-server"]) {
-      expect(toggleMcpMarketplaceServer([...retired, "postgres"], id, true)).toEqual(["postgres"]);
+      expect(toggleMcpMarketplaceServer([...retired, "postgres"], id, true)).toEqual([
+        ...retired,
+        "postgres",
+      ]);
     }
+    expect(toggleMcpMarketplaceServer(["playwright"], "deepwiki", true)).toEqual([
+      "playwright",
+      "deepwiki",
+    ]);
     expect(
-      toggleMcpMarketplaceServer([...retired, "postgres", "deepwiki"], "deepwiki", false),
-    ).toEqual(["postgres"]);
+      toggleMcpMarketplaceServer(["blender", "deepwiki", "custom", "deepwiki"], "blender", false),
+    ).toEqual(["deepwiki", "custom"]);
   });
 });
 
@@ -437,13 +484,11 @@ describe("scopeEnabledMcpMarketplaceIds", () => {
     expect(servers.map((server) => server.id)).toEqual(allIds);
   });
 
-  it("keeps all enabled servers on root threads unless browserToolsAvailable is false", () => {
+  it("keeps all enabled servers on root threads", () => {
     expect(scopeEnabledMcpMarketplaceIds(allIds, {})).toEqual(allIds);
     expect(scopeEnabledMcpMarketplaceIds(allIds, { role: "orchestrator" })).toEqual(allIds);
     expect(scopeEnabledMcpMarketplaceIds(allIds, { role: "root" })).toEqual(allIds);
-    expect(scopeEnabledMcpMarketplaceIds(allIds, { browserToolsAvailable: false })).toEqual(
-      allIds.filter((id) => id !== "playwright"),
-    );
+    expect(scopeEnabledMcpMarketplaceIds(allIds, { browserToolsAvailable: false })).toEqual(allIds);
     expect(
       scopeEnabledMcpMarketplaceIds(["filesystem", "memory", ...allIds], {
         allowedMarketplaceIds: ["filesystem", "memory", "postgres"],
@@ -485,14 +530,10 @@ describe("scopeEnabledMcpMarketplaceIds", () => {
     ).toEqual(CORE_DEV_MCP_MARKETPLACE_IDS);
   });
 
-  it("allows playwright for designer/design unless browserToolsAvailable is false and deepwiki for researcher", () => {
-    expect(scopeEnabledMcpMarketplaceIds(allIds, { role: "designer" })).toEqual(["playwright"]);
-    expect(
-      scopeEnabledMcpMarketplaceIds(allIds, { role: "design", browserToolsAvailable: true }),
-    ).toEqual(["playwright"]);
-    expect(
-      scopeEnabledMcpMarketplaceIds(allIds, { role: "designer", browserToolsAvailable: false }),
-    ).toEqual(CORE_DEV_MCP_MARKETPLACE_IDS);
+  it("allows deepwiki for researcher roles", () => {
+    expect(scopeEnabledMcpMarketplaceIds(allIds, { role: "designer" })).toEqual(
+      CORE_DEV_MCP_MARKETPLACE_IDS,
+    );
     expect(scopeEnabledMcpMarketplaceIds(allIds, { role: "researcher" })).toEqual(["deepwiki"]);
     expect(scopeEnabledMcpMarketplaceIds(allIds, { role: "research" })).toEqual(["deepwiki"]);
   });

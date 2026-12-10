@@ -32,8 +32,8 @@ const KNOWN_CATALOG_DESCRIPTIONS = [
   msg(
     "Read-only Postgres query access via @bytebase/dbhub. Uses DATABASE_URL as the connection string.",
   ),
-  msg("Browser automation through accessibility snapshots with Playwright MCP."),
   msg("Ask questions and read documentation for public repositories indexed on DeepWiki."),
+  msg("3D modeling, scene inspection, and rendering in Blender via mcp-for-blender."),
 ] as const;
 
 function translateCatalogDescription(description: string, resolve: MFunctionType): string {
@@ -56,7 +56,7 @@ export function mcpServerDescription(
  * Returns `null` when there is no status beyond the catalog description.
  */
 export function mcpServerStatus(
-  server: Pick<McpMarketplaceServer, "id">,
+  server: Pick<McpMarketplaceServer, "id" | "runtime">,
   discoveryItem: McpServerDiscoveryItem | undefined,
   isEnabled: boolean,
   resolve: MFunctionType = mFallback,
@@ -65,9 +65,16 @@ export function mcpServerStatus(
     return null;
   }
   if (!discoveryItem.runtimeAvailable || discoveryItem.configStatus === "unavailable") {
-    return (
-      discoveryItem.detail ??
-      resolve(msg("npx is not available on the server host. Install Node.js to run this server."))
+    if (discoveryItem.detail) {
+      return discoveryItem.detail;
+    }
+    if (server.runtime === "uvx") {
+      return resolve(
+        msg("uvx is not available on the server host. Install uv to run this server."),
+      );
+    }
+    return resolve(
+      msg("npx is not available on the server host. Install Node.js to run this server."),
     );
   }
   if (discoveryItem.configStatus === "not_configured") {

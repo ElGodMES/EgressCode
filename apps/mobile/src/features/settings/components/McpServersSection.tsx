@@ -57,8 +57,8 @@ const ICON_SIZE = Platform.OS === "android" ? 20 : 18;
 
 const SERVER_SYMBOLS: Readonly<Record<McpMarketplaceServerId, AppSymbolName>> = {
   postgres: "internaldrive",
-  playwright: "play",
   deepwiki: "globe",
+  blender: "cube",
 };
 
 const saveFailure = (result: Parameters<typeof squashAtomCommandFailure>[0]) => {
@@ -163,9 +163,8 @@ function EnvironmentMcpServers(props: {
   const navigation = useNavigation();
   const disabled = props.disabled || !canUpdate;
 
-  const serverEnabledIds = normalizeEnabledMcpMarketplaceIds(
-    environment.serverConfig.settings.enabledMcpMarketplaceIds,
-  );
+  const rawServerEnabledIds = environment.serverConfig.settings.enabledMcpMarketplaceIds ?? [];
+  const serverEnabledIds = normalizeEnabledMcpMarketplaceIds(rawServerEnabledIds);
   const [pendingState, setPendingState] = useState<PendingToggleState>(() => ({
     environmentId,
     mutationSeq: 0,
@@ -209,17 +208,21 @@ function EnvironmentMcpServers(props: {
     }
   }
 
-  const enabledIds = MCP_MARKETPLACE_SERVERS.map((server) => server.id).filter(
-    (id) => activeOverrides[id]?.enabled ?? serverEnabledIds.includes(id),
-  );
+  const effectiveEnabledIds = MCP_MARKETPLACE_SERVERS.reduce<readonly string[]>((ids, server) => {
+    const override = activeOverrides[server.id];
+    return override === undefined
+      ? ids
+      : toggleMcpMarketplaceServer(ids, server.id, override.enabled);
+  }, rawServerEnabledIds);
+  const enabledIds = normalizeEnabledMcpMarketplaceIds(effectiveEnabledIds);
   const toggleRef = useRef<{
     environmentId: EnvironmentId;
-    effectiveIds: ReadonlyArray<McpMarketplaceServerId>;
+    effectiveIds: ReadonlyArray<string>;
     seqByServer: Partial<Record<McpMarketplaceServerId, number>>;
     mutationSeq: number;
   }>({
     environmentId,
-    effectiveIds: enabledIds,
+    effectiveIds: effectiveEnabledIds,
     seqByServer: {},
     mutationSeq: 0,
   });
@@ -230,13 +233,13 @@ function EnvironmentMcpServers(props: {
         ? toggleRef.current
         : {
             environmentId,
-            effectiveIds: serverEnabledIds,
+            effectiveIds: rawServerEnabledIds,
             seqByServer: {},
             mutationSeq: pendingState.mutationSeq,
           };
 
     const baseIds =
-      tracker.mutationSeq > pendingState.mutationSeq ? tracker.effectiveIds : enabledIds;
+      tracker.mutationSeq > pendingState.mutationSeq ? tracker.effectiveIds : effectiveEnabledIds;
     const seq = (tracker.seqByServer[serverId] ?? 0) + 1;
     const nextIds = toggleMcpMarketplaceServer(baseIds, serverId, nextEnabled);
     const mutationSeq = tracker.mutationSeq + 1;
@@ -259,6 +262,7 @@ function EnvironmentMcpServers(props: {
 
     void (async () => {
       let succeeded = false;
+      let persistedEnabledIds: ReadonlyArray<string> | undefined;
       try {
         const result = await updateSettings({
           environmentId,
@@ -268,7 +272,13 @@ function EnvironmentMcpServers(props: {
             },
           },
         });
-        succeeded = result._tag === "Success";
+        if (result._tag === "Success") {
+          succeeded = true;
+          const savedIds = result.value?.enabledMcpMarketplaceIds;
+          if (Array.isArray(savedIds)) {
+            persistedEnabledIds = savedIds;
+          }
+        }
       } catch {
         succeeded = false;
       }
@@ -280,26 +290,35 @@ function EnvironmentMcpServers(props: {
         return;
       }
 
-      if (!succeeded) {
-        const fallbackEnabled = serverEnabledIds.includes(serverId);
-        const rollbackMutationSeq = toggleRef.current.mutationSeq + 1;
+      const persistedEnabled =
+        succeeded && persistedEnabledIds !== undefined
+          ? persistedEnabledIds.includes(serverId)
+          : undefined;
+      if (!succeeded || (persistedEnabled !== undefined && persistedEnabled !== nextEnabled)) {
+        const serverEnabled = serverEnabledIds.includes(serverId);
+        const reconciledEnabled = persistedEnabled ?? serverEnabled;
+        const reconciledMutationSeq = toggleRef.current.mutationSeq + 1;
         toggleRef.current = {
           ...toggleRef.current,
           effectiveIds: toggleMcpMarketplaceServer(
             toggleRef.current.effectiveIds,
             serverId,
-            fallbackEnabled,
+            reconciledEnabled,
           ),
-          mutationSeq: rollbackMutationSeq,
+          mutationSeq: reconciledMutationSeq,
         };
         setPendingState((previous) => {
           if (previous.environmentId !== environmentId) return previous;
           if (previous.overrides[serverId]?.seq !== seq) return previous;
           const nextOverrides: PendingToggleOverrides = { ...previous.overrides };
-          delete nextOverrides[serverId];
+          if (reconciledEnabled === serverEnabled) {
+            delete nextOverrides[serverId];
+          } else {
+            nextOverrides[serverId] = { enabled: reconciledEnabled, seq, settled: true };
+          }
           return {
             environmentId,
-            mutationSeq: rollbackMutationSeq,
+            mutationSeq: reconciledMutationSeq,
             overrides: nextOverrides,
           };
         });
@@ -350,7 +369,7 @@ function EnvironmentMcpServers(props: {
             ready={mcpServerReady(
               discoveryItem,
               isEnabled,
-              server.runtime === "embedded" || npxAvailable,
+              server.runtime !== "npx" || npxAvailable,
             )}
             separated={index > 0}
             {...(configurableServerId !== null

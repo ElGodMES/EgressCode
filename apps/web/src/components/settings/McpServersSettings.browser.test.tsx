@@ -2,7 +2,6 @@ import {
   EnvironmentId,
   SecretProviderId,
   type McpMarketplaceCredentials,
-  type McpMarketplaceServerId,
   type McpServersDiscoveryResult,
   type SecretReference,
 } from "@egresscode/contracts";
@@ -26,7 +25,7 @@ const state = vi.hoisted(() => ({
     isPending: false,
     refresh: vi.fn(),
   },
-  enabledIds: [] as ReadonlyArray<McpMarketplaceServerId>,
+  enabledIds: [] as ReadonlyArray<string>,
   credentials: undefined as McpMarketplaceCredentials | undefined,
   canUpdateSettings: true,
   searchTargetId: null as string | null,
@@ -127,13 +126,13 @@ const READY_DISCOVERY: McpServersDiscoveryResult = {
       credentialSource: "none",
     },
     {
-      id: "playwright",
+      id: "deepwiki",
       runtimeAvailable: true,
       configStatus: "ready",
       credentialSource: "none",
     },
     {
-      id: "deepwiki",
+      id: "blender",
       runtimeAvailable: true,
       configStatus: "ready",
       credentialSource: "none",
@@ -167,23 +166,26 @@ function setup() {
 describe("McpServersSettings", () => {
   it("renders all catalog servers with truthful status dots, badges, and chevrons only on configurable rows", async () => {
     setup();
-    state.enabledIds = ["playwright", "postgres"];
+    state.enabledIds = ["deepwiki", "postgres"];
     await using screen = await renderSection();
 
     expect(screen.container.querySelector("section#mcp-servers")).not.toBeNull();
     expect(screen.getByText("Filesystem", { exact: true }).query()).toBeNull();
     expect(screen.getByText("Memory", { exact: true }).query()).toBeNull();
+    expect(screen.getByText("Playwright", { exact: true }).query()).toBeNull();
     await expect.element(screen.getByText("Postgres")).toBeVisible();
     expect(screen.getByText("Ponytail").query()).toBeNull();
     expect(screen.getByText("Superpowers").query()).toBeNull();
-    await expect.element(screen.getByText("Playwright")).toBeVisible();
     await expect.element(screen.getByText("DeepWiki")).toBeVisible();
+    await expect.element(screen.getByText("Blender")).toBeVisible();
     expect(screen.getByText("GitHub").query()).toBeNull();
 
     // Enabled rows still show what the server does alongside their runtime status.
     await expect
       .element(
-        screen.getByText("Browser automation through accessibility snapshots with Playwright MCP."),
+        screen.getByText(
+          "Ask questions and read documentation for public repositories indexed on DeepWiki.",
+        ),
       )
       .toBeVisible();
     await expect.element(screen.getByText("Enabled · starts with agent sessions")).toBeVisible();
@@ -206,21 +208,21 @@ describe("McpServersSettings", () => {
     await expect
       .element(
         screen.getByText(
-          "Ask questions and read documentation for public repositories indexed on DeepWiki.",
+          "3D modeling, scene inspection, and rendering in Blender via mcp-for-blender.",
         ),
       )
       .toBeVisible();
-    const deepWikiRowText =
-      screen.getByText("DeepWiki").element().closest("div.space-y-1")?.textContent ?? "";
-    expect(deepWikiRowText).toBe(
-      "DeepWikiAsk questions and read documentation for public repositories indexed on DeepWiki.",
+    const blenderRowText =
+      screen.getByText("Blender").element().closest("div.space-y-1")?.textContent ?? "";
+    expect(blenderRowText).toBe(
+      "Blender3D modeling, scene inspection, and rendering in Blender via mcp-for-blender.",
     );
 
     await expect.element(screen.getByText("Not configured")).toBeVisible();
 
     // Only Postgres renders a chevron disclosure button.
-    expect(screen.getByRole("button", { name: "Toggle Playwright details" }).query()).toBeNull();
     expect(screen.getByRole("button", { name: "Toggle DeepWiki details" }).query()).toBeNull();
+    expect(screen.getByRole("button", { name: "Toggle Blender details" }).query()).toBeNull();
     await expect
       .element(screen.getByRole("button", { name: "Toggle Postgres details" }))
       .toBeVisible();
@@ -241,10 +243,10 @@ describe("McpServersSettings", () => {
     setup();
     await using screen = await renderSection();
 
-    await userEvent.click(screen.getByRole("switch", { name: "Enable Playwright MCP server" }));
+    await userEvent.click(screen.getByRole("switch", { name: "Enable DeepWiki MCP server" }));
     expect(state.updateSettings).toHaveBeenCalledWith({
       environmentId: envId,
-      input: { patch: { enabledMcpMarketplaceIds: ["playwright"] } },
+      input: { patch: { enabledMcpMarketplaceIds: ["deepwiki"] } },
     });
 
     const postgresToggle = screen.getByRole("button", { name: "Toggle Postgres details" });
@@ -253,10 +255,50 @@ describe("McpServersSettings", () => {
     await userEvent.click(screen.getByRole("switch", { name: "Enable Postgres MCP server" }));
     expect(state.updateSettings).toHaveBeenLastCalledWith({
       environmentId: envId,
-      input: { patch: { enabledMcpMarketplaceIds: ["playwright", "postgres"] } },
+      input: { patch: { enabledMcpMarketplaceIds: ["deepwiki", "postgres"] } },
     });
     await expect.element(postgresToggle).toHaveAttribute("aria-expanded", "true");
     await expect.element(screen.getByLabelText("Postgres MCP connection string")).toBeVisible();
+  });
+
+  it("preserves a legacy host's Playwright setting when enabling DeepWiki", async () => {
+    setup();
+    state.enabledIds = ["playwright"];
+    await using screen = await renderSection();
+
+    await userEvent.click(screen.getByRole("switch", { name: "Enable DeepWiki MCP server" }));
+    expect(state.updateSettings).toHaveBeenCalledWith({
+      environmentId: envId,
+      input: { patch: { enabledMcpMarketplaceIds: ["playwright", "deepwiki"] } },
+    });
+  });
+
+  it("reconciles Blender when a 0.1.37 host saves only supported IDs", async () => {
+    setup();
+    state.enabledIds = ["playwright"];
+    state.discovery.data = {
+      ...READY_DISCOVERY,
+      servers: READY_DISCOVERY.servers.filter((item) => item.id !== "blender"),
+    };
+    state.updateSettings.mockResolvedValueOnce({
+      _tag: "Success",
+      value: { enabledMcpMarketplaceIds: ["playwright"] },
+    });
+    await using screen = await renderSection();
+
+    const blenderSwitch = screen.getByRole("switch", { name: "Enable Blender MCP server" });
+    await userEvent.click(blenderSwitch);
+    expect(state.updateSettings).toHaveBeenNthCalledWith(1, {
+      environmentId: envId,
+      input: { patch: { enabledMcpMarketplaceIds: ["playwright", "blender"] } },
+    });
+    await expect.element(blenderSwitch).toHaveAttribute("aria-checked", "false");
+
+    await userEvent.click(screen.getByRole("switch", { name: "Enable DeepWiki MCP server" }));
+    expect(state.updateSettings).toHaveBeenNthCalledWith(2, {
+      environmentId: envId,
+      input: { patch: { enabledMcpMarketplaceIds: ["playwright", "deepwiki"] } },
+    });
   });
 
   it("auto-expands a configurable server drawer when targeted by Settings search", async () => {
@@ -388,7 +430,7 @@ describe("McpServersSettings", () => {
 
   it("shows Unavailable badges and install hints while keeping toggles enabled when npx is unavailable", async () => {
     setup();
-    state.enabledIds = ["playwright"];
+    state.enabledIds = ["deepwiki"];
     state.discovery.data = {
       npxAvailable: false,
       installHint: "Install Node.js 20+ on the server host to enable npx.",
@@ -412,7 +454,9 @@ describe("McpServersSettings", () => {
     );
     await expect
       .element(
-        screen.getByText("Browser automation through accessibility snapshots with Playwright MCP."),
+        screen.getByText(
+          "Ask questions and read documentation for public repositories indexed on DeepWiki.",
+        ),
       )
       .toBeVisible();
     const dots = [...screen.container.querySelectorAll("span.rounded-full.size-2")];
@@ -423,14 +467,14 @@ describe("McpServersSettings", () => {
 
     // Both already-enabled and disabled servers stay toggleable even when npx is unavailable.
     await expect
-      .element(screen.getByRole("switch", { name: "Enable Playwright MCP server" }))
+      .element(screen.getByRole("switch", { name: "Enable DeepWiki MCP server" }))
       .toBeEnabled();
-    const deepWikiSwitch = screen.getByRole("switch", { name: "Enable DeepWiki MCP server" });
-    await expect.element(deepWikiSwitch).toBeEnabled();
-    await userEvent.click(deepWikiSwitch);
+    const blenderSwitch = screen.getByRole("switch", { name: "Enable Blender MCP server" });
+    await expect.element(blenderSwitch).toBeEnabled();
+    await userEvent.click(blenderSwitch);
     expect(state.updateSettings).toHaveBeenCalledWith({
       environmentId: envId,
-      input: { patch: { enabledMcpMarketplaceIds: ["playwright", "deepwiki"] } },
+      input: { patch: { enabledMcpMarketplaceIds: ["deepwiki", "blender"] } },
     });
   });
 
@@ -454,29 +498,29 @@ describe("McpServersSettings", () => {
 
     await using screen = await renderSection();
 
-    const playwrightSwitch = screen.getByRole("switch", { name: "Enable Playwright MCP server" });
     const deepWikiSwitch = screen.getByRole("switch", { name: "Enable DeepWiki MCP server" });
-
-    await userEvent.click(playwrightSwitch);
-    await expect.element(playwrightSwitch).toHaveAttribute("aria-checked", "true");
+    const blenderSwitch = screen.getByRole("switch", { name: "Enable Blender MCP server" });
 
     await userEvent.click(deepWikiSwitch);
     await expect.element(deepWikiSwitch).toHaveAttribute("aria-checked", "true");
 
+    await userEvent.click(blenderSwitch);
+    await expect.element(blenderSwitch).toHaveAttribute("aria-checked", "true");
+
     expect(state.updateSettings).toHaveBeenNthCalledWith(1, {
       environmentId: envId,
-      input: { patch: { enabledMcpMarketplaceIds: ["playwright"] } },
+      input: { patch: { enabledMcpMarketplaceIds: ["deepwiki"] } },
     });
     expect(state.updateSettings).toHaveBeenNthCalledWith(2, {
       environmentId: envId,
-      input: { patch: { enabledMcpMarketplaceIds: ["playwright", "deepwiki"] } },
+      input: { patch: { enabledMcpMarketplaceIds: ["deepwiki", "blender"] } },
     });
 
     resolveFirst({ _tag: "Success", value: {} });
     resolveSecond({ _tag: "Failure" });
 
-    await expect.element(playwrightSwitch).toHaveAttribute("aria-checked", "true");
-    await expect.element(deepWikiSwitch).toHaveAttribute("aria-checked", "false");
+    await expect.element(deepWikiSwitch).toHaveAttribute("aria-checked", "true");
+    await expect.element(blenderSwitch).toHaveAttribute("aria-checked", "false");
   });
 
   it("keeps rendering server rows and working switches when discovery fails", async () => {
@@ -488,16 +532,16 @@ describe("McpServersSettings", () => {
 
     await expect.element(screen.getByText("Could not inspect MCP servers")).toBeVisible();
     await expect.element(screen.getByText("MCP discovery RPC timed out")).toBeVisible();
-    await expect.element(screen.getByText("Playwright")).toBeVisible();
     await expect.element(screen.getByText("DeepWiki")).toBeVisible();
+    await expect.element(screen.getByText("Blender")).toBeVisible();
     await expect.element(screen.getByText("Postgres")).toBeVisible();
 
-    const playwrightSwitch = screen.getByRole("switch", { name: "Enable Playwright MCP server" });
-    await expect.element(playwrightSwitch).toBeEnabled();
-    await userEvent.click(playwrightSwitch);
+    const deepWikiSwitch = screen.getByRole("switch", { name: "Enable DeepWiki MCP server" });
+    await expect.element(deepWikiSwitch).toBeEnabled();
+    await userEvent.click(deepWikiSwitch);
     expect(state.updateSettings).toHaveBeenCalledWith({
       environmentId: envId,
-      input: { patch: { enabledMcpMarketplaceIds: ["playwright"] } },
+      input: { patch: { enabledMcpMarketplaceIds: ["deepwiki"] } },
     });
 
     await userEvent.click(screen.getByRole("button", { name: "Retry" }));
@@ -512,7 +556,7 @@ describe("McpServersSettings", () => {
     await using screen = await renderSection();
 
     await expect
-      .element(screen.getByRole("switch", { name: "Enable Playwright MCP server" }))
+      .element(screen.getByRole("switch", { name: "Enable DeepWiki MCP server" }))
       .toBeDisabled();
     await userEvent.click(screen.getByRole("button", { name: "Toggle Postgres details" }));
     await expect.element(screen.getByLabelText("Postgres MCP connection string")).toBeDisabled();

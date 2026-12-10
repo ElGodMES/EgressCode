@@ -1,6 +1,6 @@
 import type { McpMarketplaceServerId } from "@egresscode/contracts";
 
-export type McpMarketplaceServerRuntime = "npx" | "embedded";
+export type McpMarketplaceServerRuntime = "npx" | "uvx" | "embedded";
 
 export interface McpMarketplaceServer {
   readonly id: McpMarketplaceServerId;
@@ -26,6 +26,7 @@ export interface McpMarketplaceResolvedCredentials {
 export interface MarketplaceHelperOptions {
   readonly platform?: NodeJS.Platform | undefined;
   readonly npxAvailable?: boolean | undefined;
+  readonly uvxAvailable?: boolean | undefined;
 }
 
 export interface OpenCodeMarketplaceMcpServer {
@@ -50,14 +51,6 @@ export const MCP_MARKETPLACE_SERVERS: readonly McpMarketplaceServer[] = [
     runtime: "npx",
   },
   {
-    id: "playwright",
-    name: "Playwright",
-    description: "Browser automation through accessibility snapshots with Playwright MCP.",
-    command: "npx",
-    args: ["-y", "@playwright/mcp@0.0.86"],
-    runtime: "npx",
-  },
-  {
     id: "deepwiki",
     name: "DeepWiki",
     description:
@@ -65,6 +58,14 @@ export const MCP_MARKETPLACE_SERVERS: readonly McpMarketplaceServer[] = [
     command: "npx",
     args: ["-y", "mcp-remote@0.17.2", "https://mcp.deepwiki.com/mcp"],
     runtime: "npx",
+  },
+  {
+    id: "blender",
+    name: "Blender",
+    description: "3D modeling, scene inspection, and rendering in Blender via mcp-for-blender.",
+    command: "uvx",
+    args: ["mcp-for-blender"],
+    runtime: "uvx",
   },
 ];
 
@@ -75,9 +76,9 @@ const MCP_MARKETPLACE_SERVER_BY_ID = new Map<string, McpMarketplaceServer>(
 export const CORE_DEV_MCP_MARKETPLACE_IDS: readonly McpMarketplaceServerId[] = [];
 
 export const HEAVY_SPECIALIZED_MCP_MARKETPLACE_IDS: readonly McpMarketplaceServerId[] = [
-  "playwright",
   "postgres",
   "deepwiki",
+  "blender",
 ];
 
 export interface McpMarketplaceScopeInput {
@@ -105,15 +106,10 @@ export function scopeEnabledMcpMarketplaceIds(
     scope.subagent === true ||
     (role !== undefined && role.length > 0 && role !== "orchestrator" && role !== "root");
   if (!isDelegated) {
-    return scope.browserToolsAvailable === false
-      ? normalized.filter((id) => id !== "playwright")
-      : normalized;
+    return normalized;
   }
 
   const allowed = new Set<McpMarketplaceServerId>(CORE_DEV_MCP_MARKETPLACE_IDS);
-  if ((role === "designer" || role === "design") && scope.browserToolsAvailable !== false) {
-    allowed.add("playwright");
-  }
   if (role === "research" || role === "researcher") {
     allowed.add("deepwiki");
   }
@@ -195,12 +191,14 @@ export function toggleMcpMarketplaceServer(
   enabled: readonly string[],
   id: string,
   on: boolean,
-): McpMarketplaceServerId[] {
-  const without = normalizeEnabledMcpMarketplaceIds(enabled).filter((existing) => existing !== id);
-  if (!on) return without;
+): string[] {
+  const deduped = [...new Set(enabled)];
   const server = MCP_MARKETPLACE_SERVER_BY_ID.get(id);
-  if (server === undefined) return without;
-  return [...without, server.id];
+  if (server === undefined) {
+    return on ? deduped : deduped.filter((existing) => existing !== id);
+  }
+  const without = deduped.filter((existing) => existing !== server.id);
+  return on ? [...without, server.id] : without;
 }
 
 function resolveMarketplaceCommand(command: string, platform: NodeJS.Platform): string {
@@ -271,6 +269,8 @@ export function marketplaceStdioServers(
     readonly env?: MarketplaceEnv | undefined;
     readonly platform?: NodeJS.Platform | undefined;
     readonly npxAvailable?: boolean | undefined;
+    readonly uvxAvailable?: boolean | undefined;
+    readonly uvxCommand?: string | undefined;
     readonly credentials?: McpMarketplaceResolvedCredentials | undefined;
     readonly postgresConfigPath?: string | undefined;
   } & McpMarketplaceScopeInput,
@@ -283,7 +283,11 @@ export function marketplaceStdioServers(
     const server = MCP_MARKETPLACE_SERVER_BY_ID.get(id);
     if (server === undefined) continue;
     if (server.runtime === "npx" && input.npxAvailable === false) continue;
-    const command = resolveMarketplaceCommand(server.command, platform);
+    if (server.runtime === "uvx" && input.uvxAvailable === false) continue;
+    const command =
+      server.runtime === "uvx" && input.uvxCommand?.trim()
+        ? input.uvxCommand.trim()
+        : resolveMarketplaceCommand(server.command, platform);
     if (id === "postgres") {
       const url = resolvePostgresUrl(env, platform, input.credentials);
       if (url === undefined || input.postgresConfigPath === undefined) continue;
@@ -314,9 +318,11 @@ function availableForHelper(
   servers: readonly MarketplaceStdioServer[],
   options: MarketplaceHelperOptions | undefined,
 ): readonly MarketplaceStdioServer[] {
-  return options?.npxAvailable === false
-    ? servers.filter((server) => server.runtime === "embedded")
-    : servers;
+  return servers.filter((server) => {
+    if (server.runtime === "npx" && options?.npxAvailable === false) return false;
+    if (server.runtime === "uvx" && options?.uvxAvailable === false) return false;
+    return true;
+  });
 }
 
 export function claudeMarketplaceMcpServers(

@@ -910,15 +910,15 @@ describe("ClaudeAdapterV2 native protocol logging", () => {
       },
       readOnlySandbox: false,
       extraMcpServers: {
-        playwright: {
+        deepwiki: {
           type: "stdio",
           command: "npx",
-          args: ["-y", "@playwright/mcp@0.0.86"],
+          args: ["-y", "mcp-remote@0.17.2", "https://mcp.deepwiki.com/mcp"],
         },
       },
     });
     assert.equal(overrides.mcpServers?.eccode?.type, "http");
-    assert.include(JSON.stringify(overrides.mcpServers), "@playwright/mcp");
+    assert.include(JSON.stringify(overrides.mcpServers), "https://mcp.deepwiki.com/mcp");
   });
 
   it("logs --settings key names without their values", () => {

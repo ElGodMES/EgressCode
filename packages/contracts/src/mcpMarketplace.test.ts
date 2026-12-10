@@ -22,8 +22,8 @@ const activeDiscovery = {
       credentialSource: "environment",
       detail: "Database URL configured",
     },
-    { ...available, id: "playwright", runtimeAvailable: false, configStatus: "unavailable" },
     { ...available, id: "deepwiki", configStatus: "not_configured" },
+    { ...available, id: "blender", runtimeAvailable: false, configStatus: "unavailable" },
   ],
 } satisfies McpServersDiscoveryResult;
 
@@ -36,6 +36,7 @@ describe("McpServersDiscoveryResult", () => {
         ...activeDiscovery.servers,
         { ...available, id: "memory" },
         { ...available, id: "ponytail" },
+        { ...available, id: "playwright" },
         { ...available, id: "superpowers" },
       ],
     };

@@ -15,7 +15,7 @@ import {
   type McpMarketplaceResolvedCredentials,
   type McpMarketplaceScopeInput,
 } from "@egresscode/shared/mcpMarketplace";
-import { isCommandAvailable, mergePathEntries, setWindowsPath } from "@egresscode/shared/shell";
+import { mergePathEntries, resolveCommandPath, setWindowsPath } from "@egresscode/shared/shell";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -82,56 +82,113 @@ function readEnvMatch(
   return undefined;
 }
 
+function augmentPathEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  entries: readonly string[],
+  platform: NodeJS.Platform,
+): NodeJS.ProcessEnv | undefined {
+  if (entries.length === 0) {
+    return undefined;
+  }
+
+  const existingPath = readEnvMatch(baseEnv, ["PATH"], platform)?.value;
+  const delimiter = platform === "win32" ? ";" : ":";
+  const mergedPath = mergePathEntries(existingPath, entries.join(delimiter), platform);
+  if (mergedPath === undefined || mergedPath === existingPath) {
+    return undefined;
+  }
+
+  const next = { ...baseEnv };
+  if (platform === "win32") {
+    setWindowsPath(next, mergedPath);
+  } else {
+    next.PATH = mergedPath;
+  }
+  return next;
+}
+
 const resolveMarketplaceEnv = Effect.fn("MarketplaceMcp.resolveMarketplaceEnv")(function* (
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
 ): Effect.fn.Return<
-  { readonly env: NodeJS.ProcessEnv; readonly npxAvailable: boolean },
+  {
+    readonly env: NodeJS.ProcessEnv;
+    readonly npxAvailable: boolean;
+    readonly uvxAvailable: boolean;
+    readonly uvxCommand: string | undefined;
+  },
   never,
   FileSystem.FileSystem | Path.Path
 > {
-  if (yield* isCommandAvailable("npx", { env })) {
-    return { env, npxAvailable: true };
-  }
-
+  let effectiveEnv = env;
+  let npxPath = yield* resolveCommandPath("npx", { env });
+  let uvxPath = yield* resolveCommandPath("uvx", { env });
   const path = yield* Path.Path;
-  const execPath = yield* HostProcess.ExecutablePath;
-  const extraEntries: string[] = [];
-  const execDir = execPath.trim().length > 0 ? path.dirname(execPath) : "";
-  if (execDir.length > 0) {
-    extraEntries.push(execDir);
-  }
-  if (platform === "win32") {
-    const programFiles = readEnvMatch(env, ["ProgramFiles", "PROGRAMFILES"], platform)?.value;
-    if (programFiles !== undefined) {
-      extraEntries.push(path.join(programFiles, "nodejs"));
+  const workingDirectory = yield* HostProcess.WorkingDirectory;
+
+  if (npxPath === null) {
+    const npxExtraEntries: string[] = [];
+    const execPath = yield* HostProcess.ExecutablePath;
+    const execDir = execPath.trim().length > 0 ? path.dirname(execPath) : "";
+    if (execDir.length > 0) {
+      npxExtraEntries.push(execDir);
     }
-    const appData = readEnvMatch(env, ["APPDATA"], platform)?.value;
-    if (appData !== undefined) {
-      extraEntries.push(path.join(appData, "npm"));
+    if (platform === "win32") {
+      const programFiles = readEnvMatch(env, ["ProgramFiles", "PROGRAMFILES"], platform)?.value;
+      if (programFiles !== undefined) {
+        npxExtraEntries.push(path.join(programFiles, "nodejs"));
+      }
+      const appData = readEnvMatch(env, ["APPDATA"], platform)?.value;
+      if (appData !== undefined) {
+        npxExtraEntries.push(path.join(appData, "npm"));
+      }
+    }
+
+    const npxEnv = augmentPathEnv(env, npxExtraEntries, platform);
+    if (npxEnv !== undefined) {
+      const augmentedNpxPath = yield* resolveCommandPath("npx", { env: npxEnv });
+      if (augmentedNpxPath !== null) {
+        effectiveEnv = npxEnv;
+        npxPath = augmentedNpxPath;
+      }
     }
   }
-  if (extraEntries.length === 0) {
-    return { env, npxAvailable: false };
+
+  if (uvxPath === null) {
+    const uvxExtraEntries: string[] = [];
+    if (platform === "win32") {
+      const userProfile = readEnvMatch(env, ["USERPROFILE"], platform)?.value;
+      if (userProfile !== undefined) {
+        uvxExtraEntries.push(path.join(userProfile, ".local", "bin"));
+        uvxExtraEntries.push(path.join(userProfile, ".cargo", "bin"));
+      }
+      const localAppData = readEnvMatch(env, ["LOCALAPPDATA"], platform)?.value;
+      if (localAppData !== undefined) {
+        uvxExtraEntries.push(path.join(localAppData, "Microsoft", "WinGet", "Links"));
+      }
+    } else {
+      const home = readEnvMatch(env, ["HOME"], platform)?.value;
+      if (home !== undefined) {
+        uvxExtraEntries.push(path.join(home, ".local", "bin"));
+        uvxExtraEntries.push(path.join(home, ".cargo", "bin"));
+      }
+      if (platform === "darwin") {
+        uvxExtraEntries.push("/opt/homebrew/bin");
+      }
+    }
+
+    const uvxEnv = augmentPathEnv(env, uvxExtraEntries, platform);
+    if (uvxEnv !== undefined) {
+      uvxPath = yield* resolveCommandPath("uvx", { env: uvxEnv });
+    }
   }
 
-  const delimiter = platform === "win32" ? ";" : ":";
-  const existingPath = readEnvMatch(env, ["PATH"], platform)?.value;
-  const mergedPath = mergePathEntries(existingPath, extraEntries.join(delimiter), platform);
-  if (mergedPath === undefined || mergedPath === existingPath) {
-    return { env, npxAvailable: false };
-  }
-
-  const augmentedEnv: NodeJS.ProcessEnv = { ...env };
-  if (platform === "win32") {
-    setWindowsPath(augmentedEnv, mergedPath);
-  } else {
-    augmentedEnv.PATH = mergedPath;
-  }
-
-  return (yield* isCommandAvailable("npx", { env: augmentedEnv }))
-    ? { env: augmentedEnv, npxAvailable: true }
-    : { env, npxAvailable: false };
+  return {
+    env: effectiveEnv,
+    npxAvailable: npxPath !== null,
+    uvxAvailable: uvxPath !== null,
+    uvxCommand: uvxPath !== null ? path.resolve(workingDirectory, uvxPath) : undefined,
+  };
 });
 
 const resolveSavedSecretValue = Effect.fn("MarketplaceMcp.resolveSavedSecretValue")(function* (
@@ -243,9 +300,12 @@ const makeMarketplaceMcp = Effect.gen(function* () {
       if (scopedIds.length === 0) return [];
 
       const platform = yield* HostProcess.Platform;
-      const { env: effectiveEnv, npxAvailable } = yield* provideFsPath(
-        resolveMarketplaceEnv(input.env, platform),
-      );
+      const {
+        env: effectiveEnv,
+        npxAvailable,
+        uvxAvailable,
+        uvxCommand,
+      } = yield* provideFsPath(resolveMarketplaceEnv(input.env, platform));
 
       const needsPostgres = scopedIds.includes("postgres");
       const postgres = needsPostgres
@@ -270,6 +330,8 @@ const makeMarketplaceMcp = Effect.gen(function* () {
         env: effectiveEnv,
         platform,
         npxAvailable,
+        uvxAvailable,
+        uvxCommand,
         credentials,
         postgresConfigPath:
           npxAvailable && postgres?.value !== undefined ? yield* postgresConfigPath : undefined,
@@ -296,9 +358,11 @@ const makeMcpServersDiscovery = Effect.gen(function* () {
       const settings = yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => null));
       const platform = yield* HostProcess.Platform;
       const env = yield* HostProcess.Environment;
-      const { env: effectiveEnv, npxAvailable } = yield* provideFsPath(
-        resolveMarketplaceEnv(env, platform),
-      );
+      const {
+        env: effectiveEnv,
+        npxAvailable,
+        uvxAvailable,
+      } = yield* provideFsPath(resolveMarketplaceEnv(env, platform));
 
       const postgres = yield* resolvePostgresCredential({
         settings,
@@ -324,6 +388,14 @@ const makeMcpServersDiscovery = Effect.gen(function* () {
                 : "not_configured",
             credentialSource: postgres.source,
             ...(detail !== undefined ? { detail } : {}),
+          };
+        }
+        if (server.runtime === "uvx") {
+          return {
+            id: server.id,
+            runtimeAvailable: uvxAvailable,
+            configStatus: uvxAvailable ? "ready" : "unavailable",
+            credentialSource: "none",
           };
         }
         const runtimeAvailable = server.runtime === "embedded" || npxAvailable;

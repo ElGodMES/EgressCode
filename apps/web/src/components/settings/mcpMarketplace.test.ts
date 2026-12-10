@@ -8,20 +8,16 @@ import {
 
 describe("toggleMcpMarketplaceServer", () => {
   it("enables a catalog server and leaves the others", () => {
-    expect(toggleMcpMarketplaceServer(["deepwiki"], "playwright", true)).toEqual([
-      "deepwiki",
+    expect(toggleMcpMarketplaceServer(["playwright"], "deepwiki", true)).toEqual([
       "playwright",
+      "deepwiki",
     ]);
   });
 
-  it("disables a server and drops unknown or duplicate ids", () => {
+  it("disables a server and deduplicates without dropping unrelated ids", () => {
     expect(
-      toggleMcpMarketplaceServer(
-        ["playwright", "deepwiki", "custom", "deepwiki"],
-        "playwright",
-        false,
-      ),
-    ).toEqual(["deepwiki"]);
+      toggleMcpMarketplaceServer(["blender", "deepwiki", "custom", "deepwiki"], "blender", false),
+    ).toEqual(["deepwiki", "custom"]);
   });
 
   it("ignores an id that is not in the catalog", () => {
@@ -30,6 +26,7 @@ describe("toggleMcpMarketplaceServer", () => {
       normalizeEnabledMcpMarketplaceIds([
         "github",
         "ponytail",
+        "playwright",
         "superpowers",
         "filesystem",
         "memory",
@@ -40,8 +37,8 @@ describe("toggleMcpMarketplaceServer", () => {
     ).toEqual(["postgres"]);
     expect(MCP_MARKETPLACE_SERVERS.map((server) => server.id)).toEqual([
       "postgres",
-      "playwright",
       "deepwiki",
+      "blender",
     ]);
   });
 });

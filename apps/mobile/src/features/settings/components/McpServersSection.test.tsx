@@ -240,13 +240,13 @@ beforeEach(() => {
         credentialSource: "none",
       },
       {
-        id: "playwright",
+        id: "deepwiki",
         runtimeAvailable: true,
         configStatus: "ready",
         credentialSource: "none",
       },
       {
-        id: "deepwiki",
+        id: "blender",
         runtimeAvailable: true,
         configStatus: "ready",
         credentialSource: "none",
@@ -262,7 +262,7 @@ afterEach(() => {
 describe("McpServersSection", () => {
   it("renders all catalog servers and only attaches navigation to configurable rows", () => {
     const target = makeTarget("env-1", "Local", {
-      enabledMcpMarketplaceIds: ["playwright", "postgres"],
+      enabledMcpMarketplaceIds: ["deepwiki", "postgres"],
     });
     act(() => root.render(<McpServersSection environments={[target]} canWrite={() => true} />));
 
@@ -273,11 +273,12 @@ describe("McpServersSection", () => {
     );
 
     const row = (name: string) => container.querySelector(`[data-row="${name}"]`)!;
-    expect(row("Playwright").getAttribute("data-has-press")).toBe("false");
-    expect(row("Playwright").getAttribute("data-ready")).toBe("true");
-    expect(row("Playwright").getAttribute("data-separated")).toBe("true");
+    expect(container.querySelector('[data-row="Playwright"]')).toBeNull();
     expect(row("DeepWiki").getAttribute("data-has-press")).toBe("false");
-    expect(row("DeepWiki").getAttribute("data-ready")).toBe("false");
+    expect(row("DeepWiki").getAttribute("data-ready")).toBe("true");
+    expect(row("DeepWiki").getAttribute("data-separated")).toBe("true");
+    expect(row("Blender").getAttribute("data-has-press")).toBe("false");
+    expect(row("Blender").getAttribute("data-ready")).toBe("false");
     expect(row("Postgres").getAttribute("data-separated")).toBe("false");
     expect(container.querySelector('[data-row="Filesystem"]')).toBeNull();
     expect(container.querySelector('[data-row="Memory"]')).toBeNull();
@@ -286,14 +287,14 @@ describe("McpServersSection", () => {
     expect(row("Postgres").getAttribute("data-ready")).toBe("false");
     expect(container.querySelector('[data-row="Ponytail"]')).toBeNull();
     expect(container.querySelector('[data-row="Superpowers"]')).toBeNull();
-    expect(row("Playwright").querySelector('[data-symbol="play"]')).not.toBeNull();
     expect(row("DeepWiki").querySelector('[data-symbol="globe"]')).not.toBeNull();
+    expect(row("Blender").querySelector('[data-symbol="cube"]')).not.toBeNull();
 
     // Enabled rows show both what the server does and its status.
-    expect(container.querySelector('[data-description="Playwright"]')?.textContent).toBe(
-      "Browser automation through accessibility snapshots with Playwright MCP.",
+    expect(container.querySelector('[data-description="DeepWiki"]')?.textContent).toBe(
+      "Ask questions and read documentation for public repositories indexed on DeepWiki.",
     );
-    expect(container.querySelector('[data-status="Playwright"]')?.textContent).toBe(
+    expect(container.querySelector('[data-status="DeepWiki"]')?.textContent).toBe(
       "Enabled · starts with agent sessions",
     );
     expect(container.querySelector('[data-description="Postgres"]')?.textContent).toBe(
@@ -304,10 +305,10 @@ describe("McpServersSection", () => {
     );
 
     // Disabled ready rows with no credentials show their catalog description and omit status.
-    expect(container.querySelector('[data-description="DeepWiki"]')?.textContent).toBe(
-      "Ask questions and read documentation for public repositories indexed on DeepWiki.",
+    expect(container.querySelector('[data-description="Blender"]')?.textContent).toBe(
+      "3D modeling, scene inspection, and rendering in Blender via mcp-for-blender.",
     );
-    expect(container.querySelector('[data-status="DeepWiki"]')).toBeNull();
+    expect(container.querySelector('[data-status="Blender"]')).toBeNull();
 
     act(() => container.querySelector<HTMLButtonElement>('[data-press="Postgres"]')?.click());
     expect(mocks.navigate).toHaveBeenCalledWith("SettingsMcpServer", {
@@ -318,22 +319,73 @@ describe("McpServersSection", () => {
 
   it("persists enabledMcpMarketplaceIds via serverEnvironment.updateSettings on toggle", () => {
     const target = makeTarget("env-1", "Local", {
-      enabledMcpMarketplaceIds: ["playwright"],
+      enabledMcpMarketplaceIds: ["deepwiki"],
     });
     act(() => root.render(<McpServersSection environments={[target]} canWrite={() => true} />));
 
-    const deepWikiSwitch = container.querySelector<HTMLButtonElement>(
-      '[aria-label="Enable DeepWiki MCP server"]',
+    const blenderSwitch = container.querySelector<HTMLButtonElement>(
+      '[aria-label="Enable Blender MCP server"]',
     )!;
-    act(() => deepWikiSwitch.click());
+    act(() => blenderSwitch.click());
 
     expect(mocks.updateSettings).toHaveBeenCalledWith({
       environmentId: "env-1",
       input: {
         patch: {
-          enabledMcpMarketplaceIds: ["playwright", "deepwiki"],
+          enabledMcpMarketplaceIds: ["deepwiki", "blender"],
         },
       },
+    });
+  });
+
+  it("preserves a legacy host's Playwright setting when enabling DeepWiki", async () => {
+    const target = makeTarget("env-1", "Local", {
+      enabledMcpMarketplaceIds: ["playwright"],
+    });
+    act(() => root.render(<McpServersSection environments={[target]} canWrite={() => true} />));
+
+    const deepwikiSwitch = container.querySelector<HTMLButtonElement>(
+      '[aria-label="Enable DeepWiki MCP server"]',
+    )!;
+    await act(async () => deepwikiSwitch.click());
+
+    expect(mocks.updateSettings).toHaveBeenCalledWith({
+      environmentId: "env-1",
+      input: { patch: { enabledMcpMarketplaceIds: ["playwright", "deepwiki"] } },
+    });
+  });
+
+  it("reconciles Blender when a 0.1.37 host saves only supported IDs", async () => {
+    const discovery = mocks.discovery.data!;
+    mocks.discovery.data = {
+      ...discovery,
+      servers: discovery.servers.filter((item) => item.id !== "blender"),
+    };
+    const target = makeTarget("env-1", "Local", {
+      enabledMcpMarketplaceIds: ["playwright"],
+    });
+    mocks.updateSettings.mockResolvedValueOnce(
+      AsyncResult.success({ enabledMcpMarketplaceIds: ["playwright"] }),
+    );
+    act(() => root.render(<McpServersSection environments={[target]} canWrite={() => true} />));
+
+    const blenderSwitch = container.querySelector<HTMLButtonElement>(
+      '[aria-label="Enable Blender MCP server"]',
+    )!;
+    await act(async () => blenderSwitch.click());
+    expect(mocks.updateSettings).toHaveBeenNthCalledWith(1, {
+      environmentId: "env-1",
+      input: { patch: { enabledMcpMarketplaceIds: ["playwright", "blender"] } },
+    });
+    expect(blenderSwitch.getAttribute("aria-checked")).toBe("false");
+
+    const deepWikiSwitch = container.querySelector<HTMLButtonElement>(
+      '[aria-label="Enable DeepWiki MCP server"]',
+    )!;
+    await act(async () => deepWikiSwitch.click());
+    expect(mocks.updateSettings).toHaveBeenNthCalledWith(2, {
+      environmentId: "env-1",
+      input: { patch: { enabledMcpMarketplaceIds: ["playwright", "deepwiki"] } },
     });
   });
 
@@ -343,13 +395,13 @@ describe("McpServersSection", () => {
       installHint: "Install Node.js to provide npx.",
       servers: [
         {
-          id: "playwright",
+          id: "deepwiki",
           runtimeAvailable: false,
           configStatus: "unavailable",
           credentialSource: "none",
         },
         {
-          id: "deepwiki",
+          id: "blender",
           runtimeAvailable: false,
           configStatus: "unavailable",
           credentialSource: "none",
@@ -357,18 +409,18 @@ describe("McpServersSection", () => {
       ],
     };
     const target = makeTarget("env-1", "Local", {
-      enabledMcpMarketplaceIds: ["playwright"],
+      enabledMcpMarketplaceIds: ["deepwiki"],
     });
     act(() => root.render(<McpServersSection environments={[target]} canWrite={() => true} />));
 
-    const playwrightSwitch = container.querySelector<HTMLButtonElement>(
-      '[aria-label="Enable Playwright MCP server"]',
-    )!;
     const deepWikiSwitch = container.querySelector<HTMLButtonElement>(
       '[aria-label="Enable DeepWiki MCP server"]',
     )!;
-    expect(playwrightSwitch.disabled).toBe(false);
+    const blenderSwitch = container.querySelector<HTMLButtonElement>(
+      '[aria-label="Enable Blender MCP server"]',
+    )!;
     expect(deepWikiSwitch.disabled).toBe(false);
+    expect(blenderSwitch.disabled).toBe(false);
     expect(container.querySelector('[data-description="Postgres"]')?.textContent).toBe(
       "Read-only Postgres query access via @bytebase/dbhub. Uses DATABASE_URL as the connection string.",
     );
@@ -376,12 +428,12 @@ describe("McpServersSection", () => {
       "Install Node.js to provide npx.",
     );
 
-    act(() => deepWikiSwitch.click());
+    act(() => blenderSwitch.click());
     expect(mocks.updateSettings).toHaveBeenCalledWith({
       environmentId: "env-1",
       input: {
         patch: {
-          enabledMcpMarketplaceIds: ["playwright", "deepwiki"],
+          enabledMcpMarketplaceIds: ["deepwiki", "blender"],
         },
       },
     });
@@ -407,26 +459,26 @@ describe("McpServersSection", () => {
     const target = makeTarget("env-1", "Local", { enabledMcpMarketplaceIds: [] });
     act(() => root.render(<McpServersSection environments={[target]} canWrite={() => true} />));
 
-    const playwrightSwitch = container.querySelector<HTMLButtonElement>(
-      '[aria-label="Enable Playwright MCP server"]',
-    )!;
     const deepWikiSwitch = container.querySelector<HTMLButtonElement>(
       '[aria-label="Enable DeepWiki MCP server"]',
     )!;
-
-    act(() => playwrightSwitch.click());
-    expect(playwrightSwitch.getAttribute("aria-checked")).toBe("true");
+    const blenderSwitch = container.querySelector<HTMLButtonElement>(
+      '[aria-label="Enable Blender MCP server"]',
+    )!;
 
     act(() => deepWikiSwitch.click());
     expect(deepWikiSwitch.getAttribute("aria-checked")).toBe("true");
 
+    act(() => blenderSwitch.click());
+    expect(blenderSwitch.getAttribute("aria-checked")).toBe("true");
+
     expect(mocks.updateSettings).toHaveBeenNthCalledWith(1, {
       environmentId: "env-1",
-      input: { patch: { enabledMcpMarketplaceIds: ["playwright"] } },
+      input: { patch: { enabledMcpMarketplaceIds: ["deepwiki"] } },
     });
     expect(mocks.updateSettings).toHaveBeenNthCalledWith(2, {
       environmentId: "env-1",
-      input: { patch: { enabledMcpMarketplaceIds: ["playwright", "deepwiki"] } },
+      input: { patch: { enabledMcpMarketplaceIds: ["deepwiki", "blender"] } },
     });
 
     await act(async () => {
@@ -434,8 +486,8 @@ describe("McpServersSection", () => {
       resolveSecond(AsyncResult.failure(Cause.fail(new Error("Save failed"))));
     });
 
-    expect(playwrightSwitch.getAttribute("aria-checked")).toBe("true");
-    expect(deepWikiSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(deepWikiSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(blenderSwitch.getAttribute("aria-checked")).toBe("false");
   });
 
   it("keeps rendering server rows with working switches when discovery fails", () => {
@@ -446,18 +498,18 @@ describe("McpServersSection", () => {
 
     const section = container.querySelector("section");
     expect(section?.getAttribute("data-section-footer")).toBe("Discovery RPC failed");
-    expect(container.querySelector('[data-row="Playwright"]')).not.toBeNull();
     expect(container.querySelector('[data-row="DeepWiki"]')).not.toBeNull();
+    expect(container.querySelector('[data-row="Blender"]')).not.toBeNull();
     expect(container.querySelector('[data-row="Postgres"]')).not.toBeNull();
 
-    const playwrightSwitch = container.querySelector<HTMLButtonElement>(
-      '[aria-label="Enable Playwright MCP server"]',
+    const deepWikiSwitch = container.querySelector<HTMLButtonElement>(
+      '[aria-label="Enable DeepWiki MCP server"]',
     )!;
-    expect(playwrightSwitch.disabled).toBe(false);
-    act(() => playwrightSwitch.click());
+    expect(deepWikiSwitch.disabled).toBe(false);
+    act(() => deepWikiSwitch.click());
     expect(mocks.updateSettings).toHaveBeenCalledWith({
       environmentId: "env-1",
-      input: { patch: { enabledMcpMarketplaceIds: ["playwright"] } },
+      input: { patch: { enabledMcpMarketplaceIds: ["deepwiki"] } },
     });
 
     const scanAgain = [...container.querySelectorAll<HTMLButtonElement>("button")].find(

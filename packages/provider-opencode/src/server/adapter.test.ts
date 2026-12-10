@@ -5433,9 +5433,9 @@ it.effect(
                 seenMarketplaceInputs.push(input);
                 return Effect.succeed([
                   {
-                    id: "playwright",
+                    id: "deepwiki",
                     command: "npx",
-                    args: ["-y", "@playwright/mcp@0.0.86"],
+                    args: ["-y", "mcp-remote@0.17.2", "https://mcp.deepwiki.com/mcp"],
                     runtime: "npx" as const,
                   },
                   {
@@ -5472,10 +5472,10 @@ it.effect(
       ]);
       assert.deepEqual(managed.added, [
         {
-          name: "playwright",
+          name: "deepwiki",
           config: {
             type: "local",
-            command: ["npx", "-y", "@playwright/mcp@0.0.86"],
+            command: ["npx", "-y", "mcp-remote@0.17.2", "https://mcp.deepwiki.com/mcp"],
             enabled: true,
           },
         },
@@ -5530,7 +5530,7 @@ it.effect(
               status: async () => ({ data: {} }),
               add: async (input: { readonly name: string; readonly config: unknown }) => {
                 attempted.push(input.name);
-                if (input.name === "playwright") {
+                if (input.name === "deepwiki") {
                   throw new Error("name collision with user MCP config");
                 }
                 succeeded.push(input.name);
@@ -5552,9 +5552,9 @@ it.effect(
           servers: () =>
             Effect.succeed([
               {
-                id: "playwright",
+                id: "deepwiki",
                 command: "npx",
-                args: ["-y", "@playwright/mcp@0.0.86"],
+                args: ["-y", "mcp-remote@0.17.2", "https://mcp.deepwiki.com/mcp"],
                 runtime: "npx" as const,
               },
               {
@@ -5576,7 +5576,7 @@ it.effect(
       });
 
       assert.equal(session.providerSession.status, "ready");
-      assert.deepEqual(attempted, ["playwright", "postgres"]);
+      assert.deepEqual(attempted, ["deepwiki", "postgres"]);
       assert.deepEqual(succeeded, ["postgres"]);
     }).pipe(
       Effect.scoped,
@@ -5604,7 +5604,7 @@ it.effect(
         capabilities: new Set(["device"]),
         subagent: true,
         delegatedRole: "coder",
-        allowedMarketplaceIds: ["playwright", "postgres"],
+        allowedMarketplaceIds: ["deepwiki", "postgres"],
       });
 
       const adapter = yield* makeOpenCodeAdapterV2({
@@ -5665,7 +5665,7 @@ it.effect(
           threadId,
           role: "coder",
           subagent: true,
-          allowedMarketplaceIds: ["playwright", "postgres"],
+          allowedMarketplaceIds: ["deepwiki", "postgres"],
           browserToolsAvailable: false,
           deviceToolsAvailable: true,
         },

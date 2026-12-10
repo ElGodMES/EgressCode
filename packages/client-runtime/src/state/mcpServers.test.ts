@@ -38,7 +38,7 @@ describe("createMcpServersEnvironmentAtoms", () => {
         installHint: "Install Node.js so npx is available on PATH.",
         servers: [
           {
-            id: "playwright",
+            id: "deepwiki",
             runtimeAvailable: false,
             configStatus: "unavailable",
             credentialSource: "none",
@@ -123,7 +123,7 @@ describe("createMcpServersEnvironmentAtoms", () => {
         installHint: "Install Node.js so npx is available on PATH.",
         servers: [
           {
-            id: "playwright",
+            id: "deepwiki",
             runtimeAvailable: true,
             configStatus: "ready",
             credentialSource: "none",
@@ -164,22 +164,48 @@ describe("mcpServerDescription", () => {
 });
 
 describe("mcpServerStatus", () => {
-  const playwright = MCP_MARKETPLACE_SERVERS.find((server) => server.id === "playwright")!;
+  const deepwiki = MCP_MARKETPLACE_SERVERS.find((server) => server.id === "deepwiki")!;
   const postgres = MCP_MARKETPLACE_SERVERS.find((server) => server.id === "postgres")!;
 
   it("returns null when discovery has not loaded", () => {
-    expect(mcpServerStatus(playwright, undefined, false)).toBeNull();
+    expect(mcpServerStatus(deepwiki, undefined, false)).toBeNull();
     expect(mcpServerStatus(postgres, undefined, true)).toBeNull();
   });
 
-  it("describes unavailable and not_configured states truthfully", () => {
+  it("uses the Blender runtime hint when discovery omits the unavailable detail", () => {
+    const blender = MCP_MARKETPLACE_SERVERS.find((server) => server.id === "blender")!;
     const unavailable: McpServerDiscoveryItem = {
-      id: "playwright",
+      id: "blender",
       runtimeAvailable: false,
       configStatus: "unavailable",
       credentialSource: "none",
     };
-    expect(mcpServerStatus(playwright, unavailable, true)).toBe(
+    expect(mcpServerStatus(blender, unavailable, true)).toBe(
+      "uvx is not available on the server host. Install uv to run this server.",
+    );
+    const customResolve = ((descriptor: Parameters<typeof mFallback>[0]) =>
+      `i18n:${mFallback(descriptor)}`) as unknown as MFunctionType;
+    expect(mcpServerStatus(blender, unavailable, false, customResolve)).toBe(
+      "i18n:uvx is not available on the server host. Install uv to run this server.",
+    );
+    expect(
+      mcpServerStatus(
+        blender,
+        { ...unavailable, detail: "Install uv on this host." },
+        false,
+        customResolve,
+      ),
+    ).toBe("Install uv on this host.");
+  });
+
+  it("describes unavailable and not_configured states truthfully", () => {
+    const unavailable: McpServerDiscoveryItem = {
+      id: "deepwiki",
+      runtimeAvailable: false,
+      configStatus: "unavailable",
+      credentialSource: "none",
+    };
+    expect(mcpServerStatus(deepwiki, unavailable, true)).toBe(
       "npx is not available on the server host. Install Node.js to run this server.",
     );
 
@@ -187,7 +213,7 @@ describe("mcpServerStatus", () => {
       ...unavailable,
       detail: "Node.js 20+ is required.",
     };
-    expect(mcpServerStatus(playwright, unavailableWithDetail, false)).toBe(
+    expect(mcpServerStatus(deepwiki, unavailableWithDetail, false)).toBe(
       "Node.js 20+ is required.",
     );
 
@@ -206,9 +232,9 @@ describe("mcpServerStatus", () => {
 
     expect(
       mcpServerStatus(
-        playwright,
+        deepwiki,
         {
-          id: "playwright",
+          id: "deepwiki",
           runtimeAvailable: true,
           configStatus: "not_configured",
           credentialSource: "none",
@@ -219,9 +245,9 @@ describe("mcpServerStatus", () => {
     ).toBe("Custom config required.");
     expect(
       mcpServerStatus(
-        playwright,
+        deepwiki,
         {
-          id: "playwright",
+          id: "deepwiki",
           runtimeAvailable: true,
           configStatus: "not_configured",
           credentialSource: "none",
@@ -234,9 +260,9 @@ describe("mcpServerStatus", () => {
   it("describes ready states by enabled flag and credential source, threading a custom resolver", () => {
     expect(
       mcpServerStatus(
-        playwright,
+        deepwiki,
         {
-          id: "playwright",
+          id: "deepwiki",
           runtimeAvailable: true,
           configStatus: "ready",
           credentialSource: "none",
@@ -247,9 +273,9 @@ describe("mcpServerStatus", () => {
 
     expect(
       mcpServerStatus(
-        playwright,
+        deepwiki,
         {
-          id: "playwright",
+          id: "deepwiki",
           runtimeAvailable: true,
           configStatus: "ready",
           credentialSource: "none",
