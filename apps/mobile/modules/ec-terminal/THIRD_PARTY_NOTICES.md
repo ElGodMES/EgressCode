@@ -17,19 +17,11 @@ Ghostty's MIT license applies to the vendored framework. Keep this notice in syn
 
 ## Ghostty / libghostty-vt
 
-The Android terminal renderer vendors upstream `libghostty-vt` shared libraries and C headers.
-The web terminal vendors a WebAssembly build from the same revision and uses the same C ABI.
+The web terminal vendors a WebAssembly build of upstream `libghostty-vt` and uses its C ABI.
 
 - Upstream project: https://github.com/ghostty-org/ghostty
 - Vendored revision: `3ff6d08fad56f2d6b81420a27bdc56ee707b453e`
 - License: MIT
 
-Ghostty's MIT license applies to the vendored Android and web libraries. Keep this notice and both
-artifacts in sync when updating the repository-root `native/libghostty-vt`.
-
-## MesloLGS NF (Android terminal font)
-
-- Files: `android/src/main/assets/fonts/MesloLGS-NF-{Regular,Bold}.ttf`
-- Source: https://github.com/romkatv/powerlevel10k-media (Meslo LG patched with Nerd Fonts glyphs)
-- Upstream: Meslo LG by André Berg (customization of Apple's Menlo), Nerd Fonts patcher
-- License: Apache License 2.0
+Ghostty's MIT license applies to the vendored web library. Keep this notice and the web artifact in
+sync when updating the repository-root `native/libghostty-vt`.

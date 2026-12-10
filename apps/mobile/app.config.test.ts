@@ -2,7 +2,6 @@ import { DEFAULT_HOSTED_APP_URL } from "@egresscode/shared/connectAuth";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 
 import appleAppSiteAssociation from "../web/public/.well-known/apple-app-site-association.json";
-import assetLinks from "../web/public/.well-known/assetlinks.json";
 
 // Keep config parsing independent of local env files and build credentials.
 vi.mock("../../scripts/lib/public-config.ts", () => ({
@@ -30,18 +29,21 @@ it.each([
   ["development", "com.egresscode.app.dev"],
   ["preview", "com.egresscode.app.preview"],
   ["production", "com.egresscode.app"],
-])("keeps the iOS and Android identifiers for APP_VARIANT=%j", async (value, identifier) => {
+])("keeps the iOS-only config and AASA entry for APP_VARIANT=%j", async (value, identifier) => {
   const config = await loadConfig(value);
   expect(config.ios?.bundleIdentifier).toBe(identifier);
-  expect(config.android?.package).toBe(identifier);
-  // Copied thread links open this app only while github.com/ElGodMES/EgressCode lists it.
-  const host = new URL(DEFAULT_HOSTED_APP_URL).host;
-  expect(config.ios?.associatedDomains).toContain(`applinks:${host}`);
+  expect(config.platforms).toEqual(["ios"]);
+  expect(config.android).toBeUndefined();
   expect(appleAppSiteAssociation.applinks.details[0]?.appIDs).toContain(
     `${config.ios?.appleTeamId}.${identifier}`,
   );
-  expect(config.android?.intentFilters?.[0]?.data).toEqual([
-    { scheme: "https", host, pathPrefix: "/threads/" },
-  ]);
-  expect(assetLinks.map((link) => link.target.package_name)).toContain(identifier);
 });
+
+it.each([undefined, "development", "preview", "production"])(
+  "keeps the universal-link host for APP_VARIANT=%j",
+  async (value) => {
+    const config = await loadConfig(value);
+    const host = new URL(DEFAULT_HOSTED_APP_URL).host;
+    expect(config.ios?.associatedDomains).toContain(`applinks:${host}`);
+  },
+);

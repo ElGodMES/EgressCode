@@ -1,10 +1,7 @@
 {
-  "platforms": ["apple", "android"],
+  "platforms": ["apple"],
   "apple": {
     "modules": ["EcTerminalModule"],
     "podspecPath": "EcTerminalNative.podspec"
-  },
-  "android": {
-    "modules": ["expo.modules.ecterminal.EcTerminalModule"]
   }
 }

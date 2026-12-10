@@ -7,11 +7,6 @@
       "modules": [
         "EcTerminalModule"
       ]
-    },
-    "android": {
-      "modules": [
-        "expo.modules.ecterminal.EcTerminalModule"
-      ]
     }
   }
 }

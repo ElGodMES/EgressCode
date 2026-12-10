@@ -9,7 +9,7 @@ export function resolveAgentAwarenessPlatformPresentation(
   readonly supported: boolean;
   readonly subtitle: string | undefined;
 } {
-  return platform === "ios" || platform === "android"
+  return platform === "ios"
     ? { supported: true, subtitle: undefined }
     : { supported: false, subtitle: resolve(msg("Unavailable on this platform")) };
 }

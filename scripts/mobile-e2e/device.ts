@@ -102,7 +102,6 @@ export class Device {
         "--device",
         pose.device,
         // A real keyboard, so the layout under it is what people see.
-        ...(pose.platform === "android" ? ["--no-test-ime"] : []),
       ],
       { timeoutMs: 420_000 },
     );
@@ -183,7 +182,6 @@ export class Device {
         BUNDLE_ID,
         `eccode-dev://expo-development-client/?url=${url}&disableOnboarding=1&disableFab=1&disableAutoLaunch=1`,
         // A real keyboard, so the layout under it is what people see.
-        ...(this.pose.platform === "android" ? ["--no-test-ime"] : []),
       ],
       { timeoutMs: 180_000 },
     );

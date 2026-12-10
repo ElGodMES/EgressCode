@@ -8,13 +8,11 @@ const run = "https://github.com/ElGodMES/EgressCode/actions/runs/1";
 
 test("the comment round-trips its state", () => {
   const state = {
-    android: { fingerprint, client: "", group: "8e413a0a" },
     ios: { fingerprint: "ios-fingerprint", client: "https://expo.dev/ios", group: "ios-group" },
   };
   const body = render(state, run);
   assert.deepEqual(readState(body), state);
-  assert.match(body, /Client unavailable/);
-  assert.match(body, /groupId=8e413a0a/);
+  assert.doesNotMatch(body, /Android/);
   assert.match(body, /groupId=ios-group/);
   assert.match(body, /\[Install\]\(https:\/\/expo.dev\/ios\)/);
   assert.equal(readState("🚀 Expo continuous deployment is ready!"), null);
@@ -25,7 +23,7 @@ test("the build job adds the install link without losing the update", () => {
   const built = mergeState(first, { fingerprint, client: "https://expo.dev/a/b", group: "" });
   assert.deepEqual(built, { fingerprint, client: "https://expo.dev/a/b", group: "8e413a0a" });
   assert.match(
-    render({ android: built }, run),
+    render({ ios: built }, run),
     /Dev client \| \[Install\]\(https:\/\/expo\.dev\/a\/b\)/,
   );
 });
@@ -58,10 +56,9 @@ test("a build that finishes after the PR moved to another fingerprint changes no
 });
 
 test("state from the comment is always three strings", () => {
-  assert.deepEqual(
-    readState('<!-- mobile-preview-android {"fingerprint":5,"client":null} -->\nx'),
-    { android: { fingerprint: "", client: "", group: "" } },
-  );
+  assert.deepEqual(readState('<!-- mobile-preview-ios {"fingerprint":5,"client":null} -->\nx'), {
+    ios: { fingerprint: "", client: "", group: "" },
+  });
 });
 
 test("publishing consolidates platform comments and preserves unrelated comments", async () => {
@@ -110,8 +107,8 @@ test("publishing consolidates platform comments and preserves unrelated comments
       GITHUB_REPOSITORY: "ElGodMES/EgressCode",
       PR: "1",
       GH_TOKEN: "test",
-      ANDROID_FINGERPRINT: fingerprint,
-      ANDROID_GROUP: "new-group",
+      IOS_FINGERPRINT: ios.fingerprint,
+      IOS_GROUP: "new-group",
     },
     request: async (path, init = {}) => {
       if (!init.method) return [...comments.values()];
@@ -123,9 +120,9 @@ test("publishing consolidates platform comments and preserves unrelated comments
   });
   assert.equal(comments.size, 2);
   assert.deepEqual(readState(comments.get(1).body), {
-    android: { ...android, group: "new-group" },
-    ios,
+    ios: { ...ios, group: "new-group" },
   });
+  assert.doesNotMatch(comments.get(1).body, /Android|android-group/);
   assert.equal(comments.has(2), false);
   assert.equal(comments.has(4), false);
   assert.equal(comments.get(3).user.login, "contributor");
@@ -134,7 +131,7 @@ test("publishing consolidates platform comments and preserves unrelated comments
       GITHUB_REPOSITORY: "ElGodMES/EgressCode",
       PR: "1",
       GH_TOKEN: "test",
-      ANDROID_FINGERPRINT: fingerprint,
+      IOS_FINGERPRINT: ios.fingerprint,
       PR_HEAD_SHA: "old-head",
     },
     request: async (path) => {

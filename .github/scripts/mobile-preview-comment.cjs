@@ -9,7 +9,7 @@ function readState(body) {
     const state = match[1] ? { [match[1]]: parsed } : parsed;
     const text = (value) => (typeof value === "string" ? value : "");
     return Object.fromEntries(
-      ["android", "ios"]
+      ["ios"]
         .filter((platform) => state?.[platform])
         .map((platform) => [
           platform,
@@ -51,22 +51,21 @@ function mergeState(previous, next) {
 }
 
 function render(state, runUrl) {
-  const platforms = ["android", "ios"];
-  const cells = (value) => platforms.map((platform) => value(state[platform]));
+  const entry = state.ios;
   const rows = [
     `<!-- mobile-preview ${JSON.stringify(state)} -->`,
     "🚀 Mobile preview",
     "",
-    "&nbsp; | 🤖 Android | 🍎 iOS",
-    "--- | --- | ---",
-    `Fingerprint | ${cells((entry) => entry?.fingerprint || "n/a").join(" | ")}`,
-    `Dev client | ${cells((entry) => (entry?.client ? `[Install](${entry.client})` : entry?.fingerprint ? `Client unavailable ([build run](${runUrl}))` : "n/a")).join(" | ")}`,
-    `Update Details | ${cells((entry) => (entry?.group ? `[Update Permalink](https://expo.dev/projects/${PROJECT_ID}/updates/${entry.group})` : "n/a")).join(" | ")}`,
-    `Update QR | ${cells((entry) => {
+    "&nbsp; | 🍎 iOS",
+    "--- | ---",
+    `Fingerprint | ${entry?.fingerprint || "n/a"}`,
+    `Dev client | ${entry?.client ? `[Install](${entry.client})` : entry?.fingerprint ? `Client unavailable ([build run](${runUrl}))` : "n/a"}`,
+    `Update Details | ${entry?.group ? `[Update Permalink](https://expo.dev/projects/${PROJECT_ID}/updates/${entry.group})` : "n/a"}`,
+    `Update QR | ${(() => {
       if (!entry?.group) return "n/a";
       const qr = `https://qr.expo.dev/eas-update?appScheme=${APP_SCHEME}&projectId=${PROJECT_ID}&groupId=${entry.group}`;
       return `<a href="${qr}"><img src="${qr}" width="250px" height="250px" /></a>`;
-    }).join(" | ")}`,
+    })()}`,
   ];
   return rows.join("\n");
 }
@@ -95,7 +94,7 @@ async function main({ env = process.env, request = github } = {}) {
   if (!repository || !pr || !env.GH_TOKEN) {
     throw new Error("GITHUB_REPOSITORY, PR and GH_TOKEN are required.");
   }
-  if (!env.ANDROID_FINGERPRINT && !env.IOS_FINGERPRINT) return;
+  if (!env.IOS_FINGERPRINT) return;
   if (env.PR_HEAD_SHA) {
     const pull = await request(`/repos/${repository}/pulls/${pr}`);
     if (pull.head.sha !== env.PR_HEAD_SHA) return;
@@ -125,15 +124,11 @@ async function main({ env = process.env, request = github } = {}) {
     ...previews.map((comment) => readState(comment.body)),
     readState(existing?.body),
   );
-  for (const platform of ["android", "ios"]) {
-    const prefix = platform.toUpperCase();
-    const next = {
-      fingerprint: env[`${prefix}_FINGERPRINT`] ?? "",
-      client: env[`${prefix}_CLIENT`] ?? "",
-      group: env[`${prefix}_GROUP`] ?? "",
-    };
-    if (next.fingerprint) state[platform] = mergeState(state[platform], next);
-  }
+  state.ios = mergeState(state.ios, {
+    fingerprint: env.IOS_FINGERPRINT,
+    client: env.IOS_CLIENT ?? "",
+    group: env.IOS_GROUP ?? "",
+  });
   const body = JSON.stringify({ body: render(state, runUrl) });
   if (existing) {
     await request(`/repos/${repository}/issues/comments/${existing.id}`, { method: "PATCH", body });
@@ -141,7 +136,7 @@ async function main({ env = process.env, request = github } = {}) {
     await request(`/repos/${repository}/issues/${pr}/comments`, { method: "POST", body });
   }
   for (const comment of previews) {
-    if (comment.id !== existing.id) {
+    if (comment.id !== existing?.id) {
       await request(`/repos/${repository}/issues/comments/${comment.id}`, { method: "DELETE" });
     }
   }

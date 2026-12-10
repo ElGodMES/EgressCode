@@ -7,11 +7,6 @@
       "modules": [
         "EcReviewDiffModule"
       ]
-    },
-    "android": {
-      "modules": [
-        "expo.modules.ecreviewdiff.EcReviewDiffModule"
-      ]
     }
   }
 }

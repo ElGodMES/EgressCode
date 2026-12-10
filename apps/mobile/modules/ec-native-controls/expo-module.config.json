@@ -1,20 +1,11 @@
 {
-  "platforms": ["apple", "android"],
+  "platforms": ["apple"],
   "apple": {
     "modules": ["EcNativeControlsModule", "EcKeyboardCommandsModule"],
     "appDelegateSubscribers": [
       "EcWorkspaceOrientationSubscriber",
       "EcMenuDismissTouchGateSubscriber",
       "EcBackgroundGraceSubscriber"
-    ]
-  },
-  "android": {
-    "modules": [
-      "expo.modules.ecnativecontrols.EcNativeControlsModule",
-      "expo.modules.ecnativecontrols.EcWorkspaceNavigationModule",
-      "expo.modules.ecnativecontrols.EcKeyboardCommandsModule",
-      "expo.modules.ecnativecontrols.EcFoldPostureModule",
-      "expo.modules.ecnativecontrols.EcSecretInputModule"
     ]
   }
 }

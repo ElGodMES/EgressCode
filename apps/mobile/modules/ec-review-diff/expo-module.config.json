@@ -1,10 +1,7 @@
 {
-  "platforms": ["apple", "android"],
+  "platforms": ["apple"],
   "apple": {
     "modules": ["EcReviewDiffModule"],
     "podspecPath": "EcReviewDiffNative.podspec"
-  },
-  "android": {
-    "modules": ["expo.modules.ecreviewdiff.EcReviewDiffModule"]
   }
 }

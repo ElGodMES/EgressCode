@@ -7,23 +7,12 @@ name: Mobile EAS Production
 # runner, with corepack pinning pnpm 10.24 in eas.json, local == build.
 #
 # Every merge reconciles native fingerprints and publishes matching OTAs.
-# Store builds run here with `eas build --local` on Blacksmith (the android and
-# ios jobs). Local builds never appear in `eas build:list`, so each finished build
-# pushes a mobile-android-build/<version>/<fingerprint> or
-# mobile-ios-build/<profile>/<version>/<fingerprint> tag that the reconcile reads.
-# iOS prereleases use the testflight profile (3.0.0); App Store binaries use
-# production and the committed app version, built manually. Both receive OTAs
-# for their own major version. Android continues using production automatically.
-# TestFlight beta review may still be required for subsequent builds.
-# Hold native-change PRs (the "📱 Native Change" label) and merge them as a
-# batch to avoid a store build per PR.
-# workflow_dispatch remains as a manual override for both modes (e.g. to
-# retry an errored build or force an OTA).
+# Store builds run locally on macOS and record iOS build tags by profile.
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "build (+ auto-submit to TestFlight / Google Play) or update (OTA)"
+        description: "build (+ auto-submit to TestFlight) or update (OTA)"
         required: true
         type: choice
         default: build
@@ -42,11 +31,9 @@ on:
         description: "Target platform"
         required: true
         type: choice
-        default: all
+        default: ios
         options:
           - ios
-          - android
-          - all
       version:
         description: "Optional build version override (blank uses profile default; store overrides are committed)"
         required: false
@@ -83,10 +70,6 @@ jobs:
     permissions:
       contents: read
     outputs:
-      android_build: ${{ steps.reconcile.outputs.android_build || steps.android_manual.outputs.android_build }}
-      android_fingerprint: ${{ steps.reconcile.outputs.android_fingerprint || steps.android_manual.outputs.android_fingerprint }}
-      android_version: ${{ steps.reconcile.outputs.android_version || steps.android_manual.outputs.android_version }}
-      android_sha: ${{ steps.reconcile.outputs.android_sha || steps.android_manual.outputs.android_sha }}
       ios_build: ${{ steps.reconcile.outputs.ios_build || steps.ios_manual.outputs.ios_build }}
       ios_profile: ${{ steps.reconcile.outputs.ios_profile || steps.ios_manual.outputs.ios_profile }}
       ios_fingerprint: ${{ steps.reconcile.outputs.ios_fingerprint || steps.ios_manual.outputs.ios_fingerprint }}
@@ -175,18 +158,6 @@ jobs:
           EXPO_TOKEN: ${{ secrets.EXPO_PRODUCTION_TOKEN }}
         run: |
           eas env:pull production --non-interactive
-          # EAS commands skip dotenv, and the Android fingerprint hashes this
-          # file. Without it every merge misses the build's hash and rebuilds.
-          node --input-type=module <<'NODE'
-          import { appendFileSync, readFileSync } from "node:fs";
-          import { parseEnv } from "node:util";
-          const env = parseEnv(readFileSync(".env.local", "utf8"));
-          const googleServicesFile = env.ECCODE_ANDROID_GOOGLE_SERVICES_FILE;
-          if (!googleServicesFile) {
-            throw new Error("ECCODE_ANDROID_GOOGLE_SERVICES_FILE is missing from the production environment");
-          }
-          appendFileSync(process.env.GITHUB_ENV, `ECCODE_ANDROID_GOOGLE_SERVICES_FILE=${googleServicesFile}\n`);
-          NODE
 
       - name: Apply manual version override
         if: steps.version_app_token.outcome == 'success'
@@ -253,7 +224,7 @@ jobs:
 
       - id: ios_manual
         name: Queue iOS build (manual)
-        if: steps.expo-token.outputs.present == 'true' && github.event_name == 'workflow_dispatch' && inputs.mode == 'build' && inputs.platform != 'android'
+        if: steps.expo-token.outputs.present == 'true' && github.event_name == 'workflow_dispatch' && inputs.mode == 'build'
         working-directory: apps/mobile
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_PRODUCTION_TOKEN }}
@@ -273,22 +244,6 @@ jobs:
             echo "ios_sha=$(git rev-parse HEAD)"
           } >> "$GITHUB_OUTPUT"
 
-      - id: android_manual
-        name: Queue Android build (manual)
-        if: steps.expo-token.outputs.present == 'true' && github.event_name == 'workflow_dispatch' && inputs.mode == 'build' && inputs.platform != 'ios'
-        working-directory: apps/mobile
-        env:
-          EXPO_TOKEN: ${{ secrets.EXPO_PRODUCTION_TOKEN }}
-        run: |
-          version="$(npx expo config --json --type public | jq -r '.version')"
-          hash="$(eas fingerprint:generate --platform android --environment production --json --non-interactive | sed -n '/^{/,$p' | jq -er '.hash | select(type == "string" and length > 0)')"
-          {
-            echo "android_build=true"
-            echo "android_fingerprint=$hash"
-            echo "android_version=$version"
-            echo "android_sha=$(git rev-parse HEAD)"
-          } >> "$GITHUB_OUTPUT"
-
       # @expo/fingerprint swallows autolinking errors and returns no Expo module
       # sources, so native changes stop moving the hash and OTAs reach binaries
       # that lack them. Refuse to publish any OTA from such a fingerprint.
@@ -297,11 +252,9 @@ jobs:
         working-directory: apps/mobile
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_PRODUCTION_TOKEN }}
-          PLATFORM: ${{ inputs.platform || 'all' }}
         run: |
-          if [ "$PLATFORM" = "all" ]; then platforms="ios android"; else platforms="$PLATFORM"; fi
           failed=0
-          for platform in $platforms; do
+          for platform in ios; do
             # eas-cli prints an environment-loaded notice to stdout before the
             # JSON even with --json, so discard everything before the document.
             expo_modules="$(eas fingerprint:generate --platform "$platform" --environment production --json --non-interactive | sed -n '/^{/,$p' | jq --arg reason "expoAutolinking${platform^}" '[.sources[] | select((.reasons // []) | index($reason))] | length')"
@@ -327,7 +280,7 @@ jobs:
           eas update \
             --channel production \
             --environment production \
-            --platform ${{ inputs.platform }} \
+            --platform ios \
             --message "$OTA_MESSAGE" \
             --emit-metadata \
             --non-interactive
@@ -344,7 +297,7 @@ jobs:
         run: |
           failed=0
           message="$(git log -1 --pretty=%s | head -c 120) ($(git rev-parse --short=9 HEAD))"
-          for target in ios:production ios:testflight android:production; do
+          for target in ios:production ios:testflight; do
             platform="${target%%:*}"
             profile="${target#*:}"
             unset ECCODE_MOBILE_VERSION
@@ -361,13 +314,8 @@ jobs:
             active="$(jq '[.[] | select(.status == "NEW" or .status == "IN_QUEUE" or .status == "IN_PROGRESS")] | length' <<<"$matches")"
             errored="$(jq '[.[] | select(.status == "ERRORED")] | length' <<<"$matches")"
             latest_version="$(eas build:list --platform "$platform" --build-profile "$profile" --limit 1 --json --non-interactive | jq -r '.[0].appVersion // "none"')"
-            # Local builds (the android and ios jobs) record each build as a tag;
-            # EAS records still count for builds made before that.
-            if [ "$platform" = "android" ]; then
-              tag_prefix="mobile-android-build"
-            else
-              tag_prefix="mobile-ios-build/$profile"
-            fi
+            # EAS records still count for builds made before local tags.
+            tag_prefix="mobile-ios-build/$profile"
             if [ -n "$(git tag -l "$tag_prefix/*/$hash")" ]; then
               finished=$((finished + 1))
             fi
@@ -417,16 +365,6 @@ jobs:
             fi
 
             echo "$platform: $reason — building"
-            if [ "$platform" = "android" ]; then
-              {
-                echo "android_build=true"
-                echo "android_fingerprint=$hash"
-                echo "android_version=$version"
-                echo "android_sha=$(git rev-parse HEAD)"
-              } >> "$GITHUB_OUTPUT"
-              echo ":building_construction: android: building and submitting $version in the Android store build job ($reason)" >> "$GITHUB_STEP_SUMMARY"
-              continue
-            fi
             {
               echo "ios_build=true"
               echo "ios_profile=$profile"
@@ -453,99 +391,8 @@ jobs:
             fi
           done
 
-  # ARM-only, without release lint (see the production profile in eas.json),
-  # with Gradle, ccache, and pnpm state on a sticky disk. Its own concurrency
-  # group keeps later OTAs from waiting on it.
-  android:
-    name: Android store build
-    needs: production
-    # Skipped when the production job failed: no store build after a failed OTA.
-    if: needs.production.outputs.android_build == 'true'
-    runs-on: blacksmith-32vcpu-ubuntu-2404
-    timeout-minutes: 60
-    concurrency:
-      group: mobile-android-store-build
-      cancel-in-progress: false
-    permissions:
-      contents: write # pushes the build record tag
-    env:
-      APP_VARIANT: production
-      NODE_OPTIONS: --max-old-space-size=8192
-      EXPO_TOKEN: ${{ secrets.EXPO_PRODUCTION_TOKEN }}
-      BUILD_TAG: mobile-android-build/${{ needs.production.outputs.android_version }}/${{ needs.production.outputs.android_fingerprint }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ needs.production.outputs.android_sha }}
-          fetch-depth: 0
-
-      # The steps below run dependency and build scripts; they get no token.
-      - name: Drop checkout credentials
-        uses: ./.github/actions/drop-checkout-credentials
-
-      # A queued run can follow a build of the same fingerprint; manual runs always build.
-      - id: record
-        name: Check build record
-        env:
-          FORCE: ${{ github.event_name == 'workflow_dispatch' }}
-        run: |
-          if [ "$FORCE" != "true" ] && [ -n "$(git tag -l "$BUILD_TAG")" ]; then
-            echo "built=true" >> "$GITHUB_OUTPUT"
-            echo ":white_check_mark: android: \`$BUILD_TAG\` was built by an earlier run" >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-      - name: Build
-        if: steps.record.outputs.built != 'true'
-        uses: ./.github/actions/eas-local-build
-        with:
-          platform: android
-          profile: production
-          environment: production
-          expo-token: ${{ secrets.EXPO_PRODUCTION_TOKEN }}
-          output: ${{ runner.temp }}/eccode.aab
-          sourcemaps-r2: ${{ secrets.MOBILE_SOURCEMAPS_R2 }}
-
-      - name: Check ABIs
-        if: steps.record.outputs.built != 'true'
-        run: |
-          abis="$(unzip -Z1 "$RUNNER_TEMP/eccode.aab" | sed -n 's|^base/lib/\([^/]*\)/.*|\1|p' | sort -u | paste -sd, -)"
-          echo "### Android $BUILD_TAG: \`$abis\`" >> "$GITHUB_STEP_SUMMARY"
-          if [ "$abis" != "arm64-v8a,armeabi-v7a" ]; then
-            echo "::error::Expected only ARM native libraries in the AAB, found $abis"
-            exit 1
-          fi
-
-      # A --path submission doesn't keep its archive on EAS; this is the only downloadable copy.
-      - name: Keep the AAB
-        if: steps.record.outputs.built != 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: android-store-aab-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/eccode.aab
-          retention-days: 14
-          if-no-files-found: error
-
-      - name: Submit to Google Play
-        if: steps.record.outputs.built != 'true'
-        working-directory: apps/mobile
-        run: eas submit --platform android --profile production --path "$RUNNER_TEMP/eccode.aab" --non-interactive
-
-      # The tag means "delivered", so it follows the submit. If it can't be
-      # pushed, the next merge rebuilds with a new build number; nothing is lost.
-      - name: Record build
-        if: steps.record.outputs.built != 'true'
-        uses: ./.github/actions/record-build-tag
-        with:
-          tag: ${{ env.BUILD_TAG }}
-          token: ${{ github.token }}
-
-      - name: Summarize
-        if: steps.record.outputs.built != 'true'
-        run: |
-          echo ":rocket: android: submitted and recorded \`$BUILD_TAG\`" >> "$GITHUB_STEP_SUMMARY"
-
-  # No sticky disk: it mounts ext4 and only works on Linux runners.
+  # The shared action runs the iOS build locally with EAS caching enabled.
+  # Its own concurrency group keeps later OTAs from waiting on the store build.
   ios:
     name: iOS store build
     needs: production
@@ -590,7 +437,6 @@ jobs:
         if: steps.record.outputs.built != 'true'
         uses: ./.github/actions/eas-local-build
         with:
-          platform: ios
           profile: ${{ env.PROFILE }}
           environment: production
           expo-token: ${{ secrets.EXPO_PRODUCTION_TOKEN }}

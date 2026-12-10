@@ -44,7 +44,9 @@
         "smoke-desktop-app.ts",
         "verify-windows-desktop-artifact.ts",
       ],
-      "ignoreDependencies": ["esbuild"],
+      // apps/mobile/scripts/sync-context-chip-icons.mjs and sync-link-icons.ts
+      // dynamically require sharp from scripts/package.json.
+      "ignoreDependencies": ["esbuild", "sharp"],
       // The `ec` npm package's files: copied into the package, never imported.
       // knip-schemas.test.ts writes a throwaway project to .knip-test-*, which a
       // knip run beside it in check:changed must not report.

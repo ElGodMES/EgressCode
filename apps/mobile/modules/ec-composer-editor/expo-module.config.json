@@ -1,9 +1,6 @@
 {
-  "platforms": ["apple", "android"],
+  "platforms": ["apple"],
   "apple": {
     "modules": ["EcComposerEditorModule"]
-  },
-  "android": {
-    "modules": ["expo.modules.eccomposereditor.EcComposerEditorModule"]
   }
 }

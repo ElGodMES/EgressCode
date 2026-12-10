@@ -116,9 +116,10 @@ Before declaring frontend work done, report which checks applied.
   `--threads-per-project` as needed.
 - Refresh `statev2.sqlite`. The server copies V1 `state.sqlite` only when V2 is missing.
   Copy `secrets` or `settings.json` only when the flow needs them.
-- Before Metro, run `vp run mobile:install <ios|android> [device-id]` for missing or stale clients.
-  It defaults to the only booted or connected device and reuses builds by native fingerprint.
-  Read the build log path from its JSON output. See [test-ec-mobile](.agents/skills/test-ec-mobile/SKILL.md).
+- Verify the iPhone companion on an iOS Simulator on a Mac, using a linked device host from Windows.
+  Before Metro, run `vp run mobile:install ios [device-id]` for a missing or stale simulator client.
+  It defaults to the only booted simulator and reuses builds by native fingerprint. Read the build
+  log path from its JSON output. See [test-ec-mobile](.agents/skills/test-ec-mobile/SKILL.md).
 
 ### Test conventions
 

@@ -85,7 +85,10 @@ const simlock = (device: string): DeviceProvider => {
   ) {
     const daemon = yield* connect(request.env);
     const client = createAgentDeviceClient(daemon);
-    const platform = request.platform === "android" ? "android" : "ios";
+    if (request.platform !== "ios") {
+      return yield* new ScenarioError({ message: "The Egress Code companion requires iOS." });
+    }
+    const platform = request.platform;
     // A cache miss builds the dev client, which outlasts a test and can outlast a lease.
     request.log(`preparing the ${platform} dev client`);
     yield* run(

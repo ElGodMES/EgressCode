@@ -1,101 +1,114 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it } from "@effect/vitest";
 import * as HostProcess from "@egresscode/shared/HostProcess";
+import { CommandAvailability } from "@egresscode/shared/shell";
+import { assert, it } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
+import { HttpClient, HttpClientResponse } from "effect/http";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import {
-  androidSdk,
-  buildRunTitle,
-  NativeClientError,
-  prebuildAndroid,
-  remoteBuildState,
-} from "./mobile-native-client.ts";
+import { buildRunTitle, remoteBuildState, resolveArtifact } from "./mobile-native-client.ts";
 
-const caches = [".gradle/history", "app/.cxx/object"];
-
-const fixture = Effect.gen(function* () {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const mobile = yield* fs.makeTempDirectoryScoped({ prefix: "mobile-native-client-" });
-  const android = path.join(mobile, "android");
-  for (const cache of caches) {
-    yield* fs.makeDirectory(path.dirname(path.join(android, cache)), { recursive: true });
-    yield* fs.writeFileString(path.join(android, cache), cache);
-  }
-  const cleanPrebuild = Effect.gen(function* () {
-    yield* fs.remove(android, { recursive: true });
-    yield* fs.makeDirectory(path.join(android, "app"), { recursive: true });
-    yield* fs.writeFileString(path.join(android, "app/build.gradle"), "regenerated");
-  });
-  const assertCachesRestored = Effect.gen(function* () {
-    for (const cache of caches) {
-      assert.strictEqual(yield* fs.readFileString(path.join(android, cache)), cache);
-    }
-    assert.deepStrictEqual(yield* fs.readDirectory(mobile), ["android"]);
-  });
-  return { fs, path, mobile, android, cleanPrebuild, assertCachesRestored };
-});
-
-it.layer(NodeServices.layer)("prebuildAndroid", (it) => {
-  it.effect("keeps Gradle and native caches through a clean prebuild", () =>
-    Effect.gen(function* () {
-      const { fs, path, mobile, android, cleanPrebuild, assertCachesRestored } = yield* fixture;
-
-      yield* prebuildAndroid(mobile, cleanPrebuild);
-
-      assert.strictEqual(
-        yield* fs.readFileString(path.join(android, "app/build.gradle")),
-        "regenerated",
-      );
-      yield* assertCachesRestored;
-    }),
-  );
-
-  it.effect("restores the caches and returns the error when prebuild fails", () =>
-    Effect.gen(function* () {
-      const { mobile, cleanPrebuild, assertCachesRestored } = yield* fixture;
-      const failure = new NativeClientError({ message: "prebuild failed" });
-
-      const error = yield* prebuildAndroid(
-        mobile,
-        cleanPrebuild.pipe(Effect.andThen(Effect.fail(failure))),
-      ).pipe(Effect.flip);
-
-      assert.strictEqual(error, failure);
-      yield* assertCachesRestored;
-    }),
-  );
-});
-
-it.layer(NodeServices.layer)("androidSdk", (it) => {
-  it.effect("skips a configured SDK path that holds no SDK", () =>
+it.layer(NodeServices.layer)("iOS native client cache", (it) => {
+  it.effect("dispatches Blacksmith with the exact inputs on a cache miss", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const home = yield* fs.makeTempDirectoryScoped({ prefix: "android-sdk-home-" });
-      const sdk = path.join(home, "sdk");
-      yield* fs.makeDirectory(path.join(sdk, "platform-tools"), { recursive: true });
-
-      const resolved = yield* androidSdk.pipe(
-        Effect.provideService(HostProcess.Environment, {
-          HOME: home,
-          ANDROID_HOME: path.join(home, "stale"),
-          ANDROID_SDK_ROOT: sdk,
-        }),
+      const home = yield* fs.makeTempDirectoryScoped();
+      const cacheConfig = yield* path.fromFileUrl(new URL("../.task-cache.json", import.meta.url));
+      const { endpoint } = JSON.parse(yield* fs.readFileString(cacheConfig));
+      const loginDir = path.join(home, ".config/ec-task-cache");
+      yield* fs.makeDirectory(loginDir, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(loginDir, "credentials.json"),
+        JSON.stringify({ [endpoint]: { name: "test", token: "test" } }),
       );
 
-      assert.strictEqual(resolved, sdk);
+      const repository = "test-owner/test-repo";
+      const sha = "a".repeat(40);
+      const fingerprint = "b".repeat(40);
+      const cacheRequests: string[] = [];
+      const commands: string[][] = [];
+      const dispatchCaptured = new Error("Stop before waiting for a build");
+      const spawner = ChildProcessSpawner.make((command) => {
+        if (!ChildProcess.isStandardCommand(command)) {
+          return Effect.die(new Error("Expected a standard subprocess command"));
+        }
+        const { command: program, args } = command;
+        commands.push([program, ...args.map(String)]);
+        if (program === "gh" && args[0] === "workflow") {
+          return Effect.die(dispatchCaptured);
+        }
+        const stdout = program === "git" || args[0] === "api" ? sha : "[]";
+        return Effect.succeed(
+          ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(1),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            unref: Effect.succeed(Effect.void),
+            stdin: Sink.drain,
+            stdout: Stream.make(new TextEncoder().encode(stdout)),
+            stderr: Stream.empty,
+            all: Stream.empty,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+          }),
+        );
+      });
+      const http = HttpClient.make((request) => {
+        cacheRequests.push(request.url);
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(request, new Response(null, { status: 404 })),
+        );
+      });
+      const result = yield* resolveArtifact(home, "ios", fingerprint).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provideService(HttpClient.HttpClient, http),
+        Effect.provideService(HostProcess.Environment, { EC_NATIVE_CLIENT_REPOSITORY: repository }),
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(CommandAvailability, (command) => Effect.succeed(command === "gh")),
+        Effect.provide(NodeCrypto.layer),
+        Effect.exit,
+      );
+
+      assert.deepEqual(cacheRequests, [
+        `${endpoint}/native-clients/ios/development/${fingerprint}`,
+      ]);
+      assert.deepEqual(commands.at(-1), [
+        "gh",
+        "workflow",
+        "run",
+        "mobile-dev-client.yml",
+        "--repo",
+        repository,
+        "--ref",
+        "main",
+        "-f",
+        `ref=${sha}`,
+        "-f",
+        "platform=ios",
+        "-f",
+        `fingerprint=${fingerprint}`,
+      ]);
+      assert.strictEqual(
+        Exit.isFailure(result) ? Cause.squash(result.cause) : undefined,
+        dispatchCaptured,
+      );
     }),
   );
 });
 
 it("finds a Blacksmith build by its run title and reads its state", () => {
   const fingerprint = "a".repeat(40);
-  const title = buildRunTitle("android", "x86_64", fingerprint);
-  assert.strictEqual(title, `Dev client android x86_64 ${fingerprint}`);
-  assert.strictEqual(buildRunTitle("ios", null, fingerprint), `Dev client ios ${fingerprint}`);
+  const title = buildRunTitle("ios", fingerprint);
+  assert.strictEqual(title, `Dev client ios ${fingerprint}`);
   const run = (
     createdAt: string,
     status: string,
@@ -113,12 +126,7 @@ it("finds a Blacksmith build by its run title and reads its state", () => {
   assert.strictEqual(
     remoteBuildState(
       [
-        run(
-          "2026-11-09T12:05:00Z",
-          "in_progress",
-          null,
-          buildRunTitle("android", "arm64-v8a", fingerprint),
-        ),
+        run("2026-11-09T12:05:00Z", "in_progress", null, buildRunTitle("ios", "b".repeat(40))),
         run("2026-11-09T11:00:00Z", "completed", "failure"),
       ],
       title,

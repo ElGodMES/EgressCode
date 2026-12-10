@@ -1,13 +1,14 @@
 ---
 name: test-ec-mobile
-description: Test Egress Code's native iOS and Android app through its Device panel and returned AgentDevice command. Use for mobile verification, native-client builds, Metro launch, and mobile pairing against isolated development state.
+description: Test Egress Code's native iOS companion through its Device panel and returned AgentDevice command. Use for mobile verification, native-client builds, Metro launch, and mobile pairing against isolated development state.
 ---
 
 # Test EC Mobile
 
 ## Open the device
 
-Call `device_list`, then `device_open` with the selected host and device IDs.
+From a Windows checkout, select an iOS Simulator on a linked Mac with `device_list`.
+Call `device_open` with the selected host and device IDs.
 Egress Code boots the device and shows its live stream in the Device panel. Follow its
 returned `quickStart`, using the exact `agentDevice.command` and all `targetArgs`
 on every operation. Use `device_screenshot` to inspect the screen.
@@ -31,27 +32,26 @@ when inspecting or seeding SQLite. Stop the test server before fixture writes.
 From the checkout being tested on the selected device host, run:
 
 ```bash
-vp run mobile:install <ios|android> <device-id>
+vp run mobile:install ios <device-id>
 ```
 
 This installs the dev client for the checkout's native fingerprint: from the
 device, the local cache, or the shared cache in seconds, building once only
 when no machine has that fingerprint yet: in the `Mobile Dev Client` workflow
 on Blacksmith when HEAD is pushed and `gh` may dispatch it (the command waits),
-otherwise here (5-15 minutes, logged to the file it names). The device id may be omitted when exactly one device is booted. It
+otherwise on the Apple silicon Mac (logged to the file it names). The device ID may be omitted
+when exactly one simulator is booted. It
 prints one JSON line; on failure it names the next command. Mobile verification
 includes that step unless the user prohibits it.
 
 For a device you opened in an agent-device session elsewhere (a device pool,
-cloud, or remote host), run `vp run mobile:install <ios|android> --session <s>
+cloud, or remote host), run `vp run mobile:install ios --session <s>
 --config <file>` from the directory you opened the session in, passing the
 `--config` file from `device_open`'s `targetArgs`. Without it, a device pool's
 gateway refuses the install, wrongly saying agent-device is too old. It installs
-the cached build into that session (`--abi arm64-v8a` for an ARM Android device;
-pool Android emulators are x86_64, the default; `--metro <url>` also opens it
-against Metro). Without a cached build for this checkout it builds first, which can
-outlast the lease, so run `vp run mobile:install <ios|android> --prepare` (with
-the same `--abi`) before you open the device.
+the cached simulator build into that session. Pass `--metro <url>` to also open
+it against Metro. If nothing has built the fingerprint yet, prepare it with
+`vp run mobile:install ios --prepare` on the Mac before opening a leased device.
 
 Start `vp run dev:client` from `apps/mobile`, or reuse a healthy Metro belonging
 to this checkout. Open its printed development-client URL with AgentDevice
@@ -75,10 +75,13 @@ arguments stored in `agent_device_command` and the Bash array
 
 It issues a fresh credential and opens Egress Code Dev's existing pairing route
 through AgentDevice. For a backend on the device host, use
-`http://127.0.0.1:<server-port>` on iOS or `http://10.0.2.2:<server-port>`
-on Android. For a remote backend, use its reachable origin.
+`http://127.0.0.1:<server-port>` in the simulator. For a backend on Windows or another
+machine, use an origin reachable from the simulator.
 
 Confirm the intended projects appear, exercise the affected flow, and capture
-evidence. Retain the app and environment while iterating. At teardown, remove
+evidence. Use the simulator for Live Activity layout and deep links. Verify end-to-end APNs
+registration and delivery separately on a signed physical iPhone.
+
+Retain the app and environment while iterating. At teardown, remove
 the disposable connection, close the AgentDevice session, call `device_close`,
 and stop only your backend and Metro processes.

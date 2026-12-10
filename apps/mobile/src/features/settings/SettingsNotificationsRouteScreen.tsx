@@ -27,10 +27,6 @@ import {
   squashAtomCommandFailure,
 } from "@egresscode/client-runtime/state/runtime";
 import { supportsAgentAwarenessPush } from "../agent-awareness/capabilities";
-import {
-  openAndroidLiveUpdateSettings,
-  supportsAndroidLiveUpdateSettings,
-} from "../agent-awareness/androidNotifications";
 import { setLiveActivityUpdatesEnabled } from "../agent-awareness/liveActivityPreferences";
 import { requestAgentNotificationPermission } from "../agent-awareness/notificationPermissions";
 import {
@@ -72,7 +68,7 @@ const notificationStatusAtom = makePermissionStatusAtom<NotificationStatus>({
   label: "mobile:notification-permission",
   initial: "checking",
   read: async () => {
-    if (Platform.OS !== "ios" && Platform.OS !== "android") return "unsupported";
+    if (Platform.OS !== "ios") return "unsupported";
     const result = await settlePromise(() => Notifications.getPermissionsAsync());
     if (result._tag === "Failure") {
       reportAtomCommandResult(result, { label: "notification permission refresh" });
@@ -144,10 +140,6 @@ function ConfiguredSettingsNotificationsRouteScreen() {
   const savePreferences = useAtomSet(updateMobilePreferencesAtom);
   const agentAwarenessPushAvailable = supportsAgentAwarenessPush();
   const agentAwarenessPlatform = resolveAgentAwarenessPlatformPresentation(Platform.OS, m);
-  const agentAwarenessSubtitle =
-    Platform.OS === "android" && !agentAwarenessPushAvailable
-      ? gt("Install a newer app build to enable notifications")
-      : agentAwarenessPlatform.subtitle;
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
   const { getToken, isLoaded, isSignedIn } = useAuth({ treatPendingAsSignedOut: false });
@@ -264,43 +256,12 @@ function ConfiguredSettingsNotificationsRouteScreen() {
     }
 
     setLiveActivityStatus("linking");
-    if (Platform.OS === "android") {
-      const permission = await settleAsyncResult(() =>
-        runtime.runPromiseExit(requestAgentNotificationPermission),
-      );
-      if (permission._tag === "Failure") {
-        setLiveActivityStatus("disabled");
-        const error = squashAtomCommandFailure(permission);
-        Dialog.alert(
-          gt("Ongoing activity unavailable"),
-          error instanceof Error
-            ? (errorDisplayMessage(error, resolveMessage) ?? error.message)
-            : gt("Could not enable agent notifications."),
-        );
-        return;
-      }
-      if (permission.value.type !== "granted") {
-        setLiveActivityStatus("disabled");
-        Dialog.alert(
-          gt("Notification permission needed"),
-          gt("Enable notifications in system Settings to show ongoing agent activity."),
-          [
-            { text: gt("Cancel"), style: "cancel" },
-            { text: gt("Open Settings"), onPress: () => void Linking.openSettings() },
-          ],
-        );
-        return;
-      }
-      setNotificationStatus("enabled");
-    }
     const tokenResult = await settlePromise(() => getToken(resolveRelayClerkTokenOptions()));
     if (tokenResult._tag === "Failure") {
       setLiveActivityStatus("disabled");
       const error = squashAtomCommandFailure(tokenResult);
       Dialog.alert(
-        Platform.OS === "android"
-          ? gt("Ongoing activity unavailable")
-          : gt("Live Activities unavailable"),
+        gt("Live Activities unavailable"),
         error instanceof Error
           ? (errorDisplayMessage(error, resolveMessage) ?? error.message)
           : gt("Could not enable agent activity updates."),
@@ -329,9 +290,7 @@ function ConfiguredSettingsNotificationsRouteScreen() {
       if (!isAtomCommandInterrupted(updateResult)) {
         const error = squashAtomCommandFailure(updateResult);
         Dialog.alert(
-          Platform.OS === "android"
-            ? gt("Ongoing activity unavailable")
-            : gt("Live Activities unavailable"),
+          gt("Live Activities unavailable"),
           error instanceof Error
             ? (errorDisplayMessage(error, resolveMessage) ?? error.message)
             : gt("Could not enable agent activity updates."),
@@ -346,7 +305,7 @@ function ConfiguredSettingsNotificationsRouteScreen() {
     // Environment linking can precede device registration; only registered devices can receive Live Activities.
     if (getAgentAwarenessRegistrationStatus() === "registered") {
       Dialog.alert(
-        Platform.OS === "android" ? gt("Ongoing activity enabled") : gt("Live Activities enabled"),
+        gt("Live Activities enabled"),
         environmentCount > 0
           ? gt("Agent activity updates are enabled for environments this connection can configure.")
           : gt(
@@ -465,7 +424,7 @@ function ConfiguredSettingsNotificationsRouteScreen() {
               notificationStatus === "checking" ||
               notificationStatus === "unsupported"
             }
-            subtitle={agentAwarenessSubtitle}
+            subtitle={agentAwarenessPlatform.subtitle}
             value={
               agentAwarenessPushAvailable && notificationStatus === "enabled" && notificationsReady
             }
@@ -480,14 +439,8 @@ function ConfiguredSettingsNotificationsRouteScreen() {
               liveActivityStatus === "linking"
             }
             icon="bolt.circle"
-            label={
-              Platform.OS === "android"
-                ? supportsAndroidLiveUpdateSettings()
-                  ? gt("Agent Live Updates")
-                  : gt("Ongoing Agent Activity")
-                : gt("Live Activity Updates")
-            }
-            subtitle={agentAwarenessSubtitle}
+            label={gt("Live Activity Updates")}
+            subtitle={agentAwarenessPlatform.subtitle}
             value={
               agentAwarenessPushAvailable &&
               (liveActivityStatus === "enabled" || liveActivityStatus === "linking") &&
@@ -500,23 +453,6 @@ function ConfiguredSettingsNotificationsRouteScreen() {
               icon="bolt.circle"
               label={gt("Turn off Live Activity preference")}
               onPress={() => void handleLiveActivitiesChange(false)}
-            />
-          ) : null}
-          {supportsAndroidLiveUpdateSettings() ? (
-            <SettingsRow
-              icon="bolt.circle"
-              label={gt("Live Update Settings")}
-              onPress={() => {
-                void openAndroidLiveUpdateSettings().catch(() => {
-                  Dialog.alert(
-                    gt("Couldn't open Settings"),
-                    gt(
-                      "Open Android Settings, select {product}, then enable Live Updates in Notifications.",
-                      { product: "Egress Code" },
-                    ),
-                  );
-                });
-              }}
             />
           ) : null}
         </SettingsSection>

@@ -1,7 +1,7 @@
 name: Mobile EAS Preview (Fork)
 
 # EAS previews for fork PRs. This runs the PR's code with an Expo token: the
-# app config and plugins run on this runner; both clients build on Blacksmith
+# app config and plugins run on this runner; the iOS client builds on Blacksmith
 # with preview signing credentials. The label is the maintainer's sign-off
 # that they reviewed that code, so it covers exactly the commit it was applied
 # to: this pins that commit and consumes the label before running anything. A
@@ -32,12 +32,8 @@ jobs:
     outputs:
       ios_group: ${{ steps.ios_update.outputs.group }}
       ios_client: ${{ steps.ios_client.outputs.link }}
-      group: ${{ steps.update.outputs.group }}
-      client: ${{ steps.client.outputs.link }}
       ios_build: ${{ steps.ios_client.outputs.build }}
       ios_fingerprint: ${{ steps.ios_client.outputs.fingerprint }}
-      build: ${{ steps.client.outputs.build }}
-      fingerprint: ${{ steps.client.outputs.fingerprint }}
     env:
       APP_VARIANT: preview
       NODE_OPTIONS: --max-old-space-size=8192
@@ -136,18 +132,7 @@ jobs:
         working-directory: apps/mobile
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_PREVIEW_TOKEN }}
-        run: |
-          eas env:pull preview --non-interactive
-          # See mobile-eas-preview.yml: keeps Android build and OTA fingerprints matching.
-          node --input-type=module <<'NODE'
-          import { appendFileSync, readFileSync } from "node:fs";
-          import { parseEnv } from "node:util";
-          const env = parseEnv(readFileSync(".env.local", "utf8"));
-          const googleServicesFile = env.ECCODE_ANDROID_GOOGLE_SERVICES_FILE;
-          if (googleServicesFile) {
-            appendFileSync(process.env.GITHUB_ENV, `ECCODE_ANDROID_GOOGLE_SERVICES_FILE=${googleServicesFile}\n`);
-          }
-          NODE
+        run: eas env:pull preview --non-interactive
 
       - id: ios_client
         name: Find the iOS client for this fingerprint
@@ -183,109 +168,6 @@ jobs:
         run: |
           group="$(eas update --auto --branch "pr-$PR" --platform ios --environment preview --non-interactive --json | sed -n '/^\[/,$p' | jq -er '.[0].group')"
           echo "group=$group" >> "$GITHUB_OUTPUT"
-
-      # Android, as in mobile-eas-preview.yml: the same fingerprint command the Expo
-      # action runs. A client built for a same-repo PR (its tag) or by EAS is reused.
-      - id: client
-        name: Find the Android client for this fingerprint
-        if: steps.expo-token.outputs.present == 'true'
-        working-directory: apps/mobile
-        shell: bash
-        env:
-          EXPO_TOKEN: ${{ secrets.EXPO_PREVIEW_TOKEN }}
-        run: |
-          hash="$(eas env:exec --non-interactive preview "npx expo-updates fingerprint:generate --platform android" | sed -n '/^{/,$p' | jq -er '.hash | select(type == "string" and length > 0)')"
-          echo "fingerprint=$hash" >> "$GITHUB_OUTPUT"
-          tag="mobile-android-preview-build/$hash"
-          link=""
-          if git fetch --quiet origin "refs/tags/$tag:refs/tags/$tag" 2>/dev/null; then
-            link="$(git tag -l --format='%(contents:subject)' "$tag")"
-          else
-            link="$(eas build:list --platform android --build-profile preview:dev --runtime-version "$hash" --status finished --limit 5 --json --non-interactive \
-              | sed -n '/^\[/,$p' \
-              | jq -r --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '[.[] | select((.expirationDate // "9999") > $now)][0] | select(. != null) | "https://expo.dev/accounts/egresscode/projects/eccode/builds/\(.id)"')"
-          fi
-          echo "link=$link" >> "$GITHUB_OUTPUT"
-          if [ -z "$link" ]; then echo "build=true" >> "$GITHUB_OUTPUT"; fi
-
-      - id: update
-        name: Publish the Android update
-        if: steps.expo-token.outputs.present == 'true'
-        working-directory: apps/mobile
-        shell: bash
-        env:
-          EXPO_TOKEN: ${{ secrets.EXPO_PREVIEW_TOKEN }}
-          PR: ${{ github.event.pull_request.number }}
-        run: |
-          group="$(eas update --auto --branch "pr-$PR" --platform android --environment preview --non-interactive --json | sed -n '/^\[/,$p' | jq -er '.[0].group')"
-          echo "group=$group" >> "$GITHUB_OUTPUT"
-
-  # The reviewed commit's Android client, built cold: no sticky disk, because PR
-  # code could leave Gradle or ccache state that trusted builds would restore, and
-  # no build record tag, so nobody else is served an APK a fork's code built.
-  android-build:
-    name: Android preview client
-    needs: preview
-    if: needs.preview.outputs.build == 'true'
-    runs-on: blacksmith-32vcpu-ubuntu-2404
-    timeout-minutes: 60
-    permissions:
-      contents: read
-      pull-requests: write
-    outputs:
-      client: ${{ steps.build.outputs.link }}
-    env:
-      APP_VARIANT: preview
-      NODE_OPTIONS: --max-old-space-size=8192
-      MOBILE_VERSION_POLICY: fingerprint
-      FINGERPRINT: ${{ needs.preview.outputs.fingerprint }}
-      # Phones only: emulators use the development client from the native-client cache.
-      ORG_GRADLE_PROJECT_reactNativeArchitectures: armeabi-v7a,arm64-v8a
-    steps:
-      - name: Checkout reviewed commit
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-
-      # Scripts and actions come from main, not from the PR.
-      - name: Checkout trusted scripts
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          path: .trusted
-          sparse-checkout: |
-            .github/scripts
-            .github/actions
-
-      # The steps below run dependency and build scripts; they get no token.
-      - name: Drop checkout credentials
-        uses: ./.trusted/.github/actions/drop-checkout-credentials
-
-      # Cold: no sticky disk or EAS cache that trusted builds would restore.
-      - name: Build
-        uses: ./.trusted/.github/actions/eas-local-build
-        with:
-          platform: android
-          profile: preview:dev
-          environment: preview
-          expo-token: ${{ secrets.EXPO_PREVIEW_TOKEN }}
-          output: ${{ runner.temp }}/eccode-preview.apk
-          cache: "false"
-
-      - id: build
-        name: Upload
-        working-directory: apps/mobile
-        shell: bash
-        env:
-          EXPO_TOKEN: ${{ secrets.EXPO_PREVIEW_TOKEN }}
-        run: |
-          eas upload --platform android --build-path "$RUNNER_TEMP/eccode-preview.apk" --fingerprint "$FINGERPRINT" --non-interactive --json | tee "$RUNNER_TEMP/upload.json"
-          link="$(sed -n '/^{/,$p' "$RUNNER_TEMP/upload.json" | jq -r '.url // empty')"
-          if [ -z "$link" ]; then
-            echo "::error::eas upload returned no install link"
-            exit 1
-          fi
-          echo "link=$link" >> "$GITHUB_OUTPUT"
 
   ios-build:
     name: iOS preview client
@@ -327,7 +209,6 @@ jobs:
       - name: Build
         uses: ./.trusted/.github/actions/eas-local-build
         with:
-          platform: ios
           profile: preview:dev
           environment: preview
           expo-token: ${{ secrets.EXPO_PREVIEW_TOKEN }}
@@ -351,7 +232,7 @@ jobs:
 
   comment:
     name: Mobile preview comment
-    needs: [preview, android-build, ios-build]
+    needs: [preview, ios-build]
     if: always() && !cancelled() && needs.preview.result == 'success'
     runs-on: blacksmith-2vcpu-ubuntu-2404
     concurrency:
@@ -371,9 +252,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          ANDROID_FINGERPRINT: ${{ needs.preview.outputs.fingerprint }}
-          ANDROID_GROUP: ${{ needs.preview.outputs.group }}
-          ANDROID_CLIENT: ${{ needs.android-build.outputs.client || needs.preview.outputs.client }}
           IOS_FINGERPRINT: ${{ needs.preview.outputs.ios_fingerprint }}
           IOS_GROUP: ${{ needs.preview.outputs.ios_group }}
           IOS_CLIENT: ${{ needs.ios-build.outputs.client || needs.preview.outputs.ios_client }}

@@ -42,3 +42,15 @@ Rules for writing tests, and for asking for them in review. AGENTS.md carries th
     expect(onSave).toHaveBeenCalledWith("Title");
   });
   ```
+
+## iOS companion verification
+
+After integration, verify user-visible mobile changes against isolated state using
+[test-ec-mobile](../../.agents/skills/test-ec-mobile/SKILL.md). From Windows, open an iOS Simulator
+on a linked Mac in the Device panel. Install the fingerprint-matched client with
+`vp run mobile:install ios [device-id]` before starting Metro, then use the returned AgentDevice
+command to exercise the affected routes and capture evidence.
+
+Check ActivityKit presentation and notification deep links on the simulator. Use a signed physical
+iPhone for end-to-end APNs registration and delivery. A simulated notification does not prove APNs
+delivery.

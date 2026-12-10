@@ -1,7 +1,7 @@
 # Egress Code Mobile
 
 > [!NOTE]
-> To install the released app from the App Store or Google Play, see [Mobile app](../../docs/user/install.md#mobile-app). This guide covers building it from source.
+> To install the released app from the App Store, see [Mobile app](../../docs/user/install.md#mobile-app). This guide covers building it from source.
 
 ## Quickstart
 
@@ -22,35 +22,38 @@ repository-root `.env` or `.env.local`, not an `apps/mobile/.env` file. See
 
 ## Development
 
-For simulator, emulator, or Android phone development, boot or connect a device, then install the
-native client that matches this checkout before starting Metro:
+The iPhone companion connects to your Egress Code server, including a server running on Windows.
+Use a Mac with Xcode for the iOS Simulator and native builds. From Windows, use a linked Mac or
+device session and an isolated backend origin reachable from the simulator. See
+[test-ec-mobile](../../.agents/skills/test-ec-mobile/SKILL.md) for Device panel verification.
+
+Boot an iOS Simulator, then install the native client that matches this checkout before starting Metro:
 
 ```bash
 vp run mobile:install ios [simulator-udid]
-# Or: vp run mobile:install android [emulator-or-phone-serial]
 vp run dev:client
 ```
 
-The device argument can be omitted when exactly one device is booted or connected. The helper
+The device argument can be omitted when exactly one simulator is booted. The helper
 compares this checkout's Expo fingerprint and the installed binary with its last install record,
 and reuses a matching client. Otherwise it installs the build for that fingerprint from
 `~/.cache/eccode/native-clients/artifacts`, then the shared task cache, and builds only when
-neither has it. A build runs in the `Mobile Dev Client` workflow (Blacksmith runners with warm
-Gradle and ccache state, and a macOS runner for iOS) when `gh` may dispatch workflows on
+neither has it. A build runs in the `Mobile Dev Client` workflow on Blacksmith macOS when `gh` may dispatch workflows on
 `ElGodMES/EgressCode` and HEAD is pushed; the helper waits for the client in the shared cache.
 Otherwise, or when HEAD lacks your native edits or `EC_NATIVE_CLIENT_BUILD=local` is set, it builds
-on this machine. Main's client is built there on every native change, so most checkouts hit. One iOS simulator build serves every iPhone and iPad simulator, and one APK per
-ABI (x86_64 or arm64-v8a) serves every emulator and phone of that ABI. Build output goes to the
+on the Apple silicon Mac. The workflow builds the simulator client on native changes to main.
+One iOS simulator build serves the supported iPhone and iPad simulators. Build output goes to the
 log file it prints (`EC_NATIVE_CLIENT_VERBOSE=1` streams it instead). Builds are shared back when
 your task-cache login (`bash infra/task-cache/install.sh`) can write. `EC_NATIVE_CLIENT_CACHE=read`
 skips the upload and `off` skips the shared cache. Physical iPhones still use `vp run ios:dev`.
 
 `--session <name>` installs into an agent-device session opened elsewhere, such as a device pool
-or a cloud simulator, instead of a local device: `vp run mobile:install android --session pool-1
---metro http://<this-machine>:8081`. It uses only the cached build (x86_64 by default; `--abi`
-for ARM) and fails with the next step when no machine has built this fingerprint yet.
+or a cloud simulator. Run `vp run mobile:install ios --session <name> --config <file>
+--metro http://<metro-host>:8081` with the config from `device_open`. If the fingerprint is not
+cached, prepare it with `vp run mobile:install ios --prepare` on the Mac before opening a leased
+simulator.
 
-For a read-only decision, run `node ../../scripts/mobile-native-client.ts check <ios|android>
+For a read-only decision, run `node ../../scripts/mobile-native-client.ts check ios
 [device]`: exit 0 means compatible, 2 means an install is needed, and 1 means an operational error.
 An externally installed client is unverified until the helper installs it once.
 
@@ -126,7 +129,11 @@ Run static checks for mobile native code:
 node ../../scripts/mobile-native-static-check.ts
 ```
 
-The native lint task runs SwiftLint for Swift plus ktlint and detekt for Kotlin. Missing native tools are reported as warnings and skipped locally. CI installs the default toolset from `apps/mobile/Brewfile` before running the native checks.
+The native lint task runs SwiftLint. If it is missing, the task warns and skips it locally.
+CI installs it from `apps/mobile/Brewfile` before running the native checks.
+
+Verify ActivityKit presentation and notification deep links on a simulator. Use a signed build with
+push entitlements on a physical iPhone to verify APNs registration and relay delivery.
 
 ## EAS Builds
 
@@ -154,12 +161,4 @@ Create a persistent preview build:
 
 ```bash
 vp run eas:ios:preview
-```
-
-Android equivalents:
-
-```bash
-vp run eas:android:dev
-vp run eas:android:preview:dev
-vp run eas:android:preview
 ```

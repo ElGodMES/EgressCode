@@ -25,9 +25,8 @@ architecture lets people connect to that environment over a local network, throu
 through the tunnel built into Egress Code. Build features with those connection paths in mind.
 
 The web client supports a hosted entry point and a local instance served by the `ec` command. The
-Electron desktop app bundles a server and can host remote web or mobile connections. The React
-Native clients for iOS and Android connect to an Egress Code server and let users control work
-remotely.
+Windows desktop app bundles a server and can host remote web or mobile connections. The native
+iPhone companion connects to an Egress Code server and lets users control work remotely.
 
 ## A note from Theo on craft and product direction
 

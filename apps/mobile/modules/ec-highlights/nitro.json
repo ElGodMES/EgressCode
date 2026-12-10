@@ -10,7 +10,7 @@
   },
   "autolinking": {
     "EcHighlights": {
-      "all": {
+      "ios": {
         "language": "c++",
         "implementationClassName": "HybridEcHighlights"
       }

@@ -1,8 +1,4 @@
 import { type LiveActivity } from "expo-widgets";
-import {
-  configureAndroidAgentNotifications,
-  clearAndroidAgentNotifications,
-} from "./androidNotifications";
 import Constants from "expo-constants";
 import * as Notifications from "expo-notifications";
 import * as Clock from "effect/Clock";
@@ -99,7 +95,6 @@ const registeredActivityPushTokens = new Map<string, number>();
 // Refreshes can overlap (sign-in, foreground, retry); only the newest read may
 // repaint, so a slow older response never overwrites newer rows.
 let widgetSnapshotReads = 0;
-let androidDeviceReplayedAt: number | null = null;
 let lastNativePushToken: string | null = null;
 let registeredWithPushToken = false;
 let nativePushTokenRotations = 0;
@@ -181,10 +176,6 @@ function canRegisterRemoteLiveActivities(): boolean {
   return Platform.OS === "ios";
 }
 
-function canRegisterPushNotifications(): boolean {
-  return Platform.OS === "ios" || Platform.OS === "android";
-}
-
 function shouldRegisterAgentAwarenessDeviceForProvider(
   previousIdentity: string | null,
   identity: string | undefined,
@@ -200,14 +191,9 @@ export function setAgentAwarenessRelayTokenProvider(
     provider !== null &&
     !shouldRegisterAgentAwarenessDeviceForProvider(relayTokenProviderIdentity, identity);
   if (!isExistingIdentity) {
-    // An unset JS identity may mean remount; native configure checks the persisted account on cold start.
-    if (relayTokenProviderIdentity && identity !== relayTokenProviderIdentity) {
-      clearAndroidAgentNotifications();
-    }
     if (provider) {
       publishWidget({ kind: "loading" });
     }
-    androidDeviceReplayedAt = null;
     deviceRegistrationGeneration++;
     activeDeviceRegistration = null;
     pendingDeviceRegistration = null;
@@ -216,7 +202,6 @@ export function setAgentAwarenessRelayTokenProvider(
   relayTokenProvider = provider;
   relayTokenProviderIdentity = provider ? (identity ?? null) : null;
   if (!provider) {
-    clearAndroidAgentNotifications();
     pushTokenSubscription?.remove();
     pushTokenSubscription = null;
     appStateSubscription?.remove();
@@ -256,7 +241,6 @@ export function releaseAgentAwarenessRelayTokenProvider(): void {
   deviceRegistrationGeneration++;
   activeDeviceRegistration = null;
   pendingDeviceRegistration = null;
-  androidDeviceReplayedAt = null;
   pushTokenSubscription?.remove();
   pushTokenSubscription = null;
   appStateSubscription?.remove();
@@ -278,8 +262,8 @@ function iosMajorVersion(): number {
 
 const nativePushTokenRegistration = Effect.fn("remoteRegistration.nativePushTokenRegistration")(
   function* (observedPushToken?: string) {
-    if (!canRegisterPushNotifications() || !supportsAgentAwarenessPush()) {
-      return { notificationsEnabled: false, pushToken: null, notificationPermissionGranted: false };
+    if (!canRegisterRemoteLiveActivities() || !supportsAgentAwarenessPush()) {
+      return { notificationsEnabled: false, pushToken: null };
     }
     const permissions = yield* Effect.tryPromise({
       try: () => Notifications.getPermissionsAsync(),
@@ -289,32 +273,15 @@ const nativePushTokenRegistration = Effect.fn("remoteRegistration.nativePushToke
           cause,
         }),
     });
-    // Android FCM data delivery is independent of notification presentation permission.
-    if (!permissions.granted && Platform.OS !== "android") {
-      return { notificationsEnabled: false, pushToken: null, notificationPermissionGranted: false };
+    if (!permissions.granted) {
+      return { notificationsEnabled: false, pushToken: null };
     }
-    const alertsEnabled =
-      permissions.granted &&
-      (Platform.OS === "android" && Number(Platform.Version) >= 26
-        ? yield* Effect.tryPromise({
-            try: () => Notifications.getNotificationChannelAsync("agent-alerts"),
-            catch: (cause) =>
-              new AgentAwarenessOperationError({
-                operation: "read-notification-permissions",
-                cause,
-              }),
-          }).pipe(
-            Effect.map((channel) => channel?.importance !== Notifications.AndroidImportance.NONE),
-            Effect.orElseSucceed(() => false),
-          )
-        : true);
     if (observedPushToken) {
       lastNativePushToken = observedPushToken;
       nativePushTokenRotations++;
       return {
-        notificationsEnabled: alertsEnabled,
+        notificationsEnabled: true,
         pushToken: observedPushToken,
-        notificationPermissionGranted: permissions.granted,
       };
     }
     const rotationsBeforeLookup = nativePushTokenRotations;
@@ -344,9 +311,8 @@ const nativePushTokenRegistration = Effect.fn("remoteRegistration.nativePushToke
     const pushToken = lastNativePushToken;
     // A missing token must not disable notifications the relay accepted.
     return {
-      notificationsEnabled: alertsEnabled,
+      notificationsEnabled: true,
       pushToken,
-      notificationPermissionGranted: permissions.granted,
     };
   },
 );
@@ -374,7 +340,6 @@ function registrationSignature(body: RelayDeviceRegistrationRequest): string {
     body.label,
     body.platform,
     body.iosMajorVersion,
-    body.androidApiLevel,
     body.preferences.notificationsEnabled,
     body.preferences.liveActivitiesEnabled,
     body.preferences.notifyOnApproval,
@@ -418,20 +383,7 @@ const registerDeviceWithRelay = Effect.fn("remoteRegistration.registerDeviceWith
   }
   const payload = body;
   const signature = `${relayConfig.url}|${registrationSignature(payload)}`;
-  // Android registration also silently replays the current card. Collapse
-  // foreground bursts, but repair missed pushes on cold start or a return
-  // after time away, just like re-registering an iOS activity token.
-  const now = yield* Clock.currentTimeMillis;
-  const needsAndroidReplay =
-    body.platform === "android" &&
-    (androidDeviceReplayedAt === null ||
-      now - androidDeviceReplayedAt >= ACTIVITY_TOKEN_REREGISTER_INTERVAL_MS);
-  if (
-    persisted &&
-    persisted.identity === identity &&
-    persisted.signature === signature &&
-    !needsAndroidReplay
-  ) {
+  if (persisted && persisted.identity === identity && persisted.signature === signature) {
     setRegistrationStatus("registered", Boolean(payload.pushToken));
     return;
   }
@@ -447,7 +399,6 @@ const registerDeviceWithRelay = Effect.fn("remoteRegistration.registerDeviceWith
     // stale success must not overwrite either.
     return;
   }
-  if (body.platform === "android") androidDeviceReplayedAt = yield* Clock.currentTimeMillis;
   setRegistrationStatus("registered", Boolean(payload.pushToken));
   yield* Effect.promise(() =>
     saveAgentAwarenessRegistrationRecord({
@@ -693,7 +644,7 @@ const registerDevice = Effect.fn("remoteRegistration.registerDevice")(function* 
   input: RegisterDeviceInput = {},
   expectedGeneration = deviceRegistrationGeneration,
 ): Effect.fn.Return<void, AgentAwarenessRegistrationError, ManagedRelay.ManagedRelayClient> {
-  if (!canRegisterPushNotifications()) {
+  if (!canRegisterRemoteLiveActivities()) {
     return;
   }
 
@@ -720,36 +671,16 @@ const registerDevice = Effect.fn("remoteRegistration.registerDevice")(function* 
     input.preferencesOverride,
   );
   if (expectedGeneration !== deviceRegistrationGeneration) return;
-  if (relayTokenProvider && relayTokenProviderIdentity) {
-    configureAndroidAgentNotifications(
-      deviceId,
-      relayTokenProviderIdentity,
-      preferences.liveActivitiesEnabled !== false,
-    );
-  }
   const pushTokenRegistration = yield* nativePushTokenRegistration(input?.observedPushToken);
-  const bundleId =
-    Platform.OS === "android"
-      ? Constants.expoConfig?.android?.package?.trim()
-      : Constants.expoConfig?.ios?.bundleIdentifier?.trim();
+  const bundleId = Constants.expoConfig?.ios?.bundleIdentifier?.trim();
   yield* registerDeviceWithRelay(
     makeRelayDeviceRegistrationRequest({
       deviceId,
-      label:
-        Constants.deviceName?.trim() ||
-        (Platform.OS === "android" ? "Android device" : "iOS device"),
-      ...(Platform.OS === "android"
-        ? {
-            platform: "android" as const,
-            androidApiLevel: Number(Platform.Version),
-            notificationPermissionGranted: pushTokenRegistration.notificationPermissionGranted,
-          }
-        : { platform: "ios" as const, iosMajorVersion: iosMajorVersion() }),
+      label: Constants.deviceName?.trim() || "iOS device",
+      iosMajorVersion: iosMajorVersion(),
       appVersion: Constants.expoConfig?.version,
       ...(bundleId ? { bundleId } : {}),
-      ...(Platform.OS === "ios"
-        ? { apsEnvironment: resolveApsEnvironment(Constants.expoConfig?.extra?.appVariant) }
-        : {}),
+      apsEnvironment: resolveApsEnvironment(Constants.expoConfig?.extra?.appVariant),
       ...(pushTokenRegistration.pushToken ? { pushToken: pushTokenRegistration.pushToken } : {}),
       notificationsEnabled: pushTokenRegistration.notificationsEnabled,
       preferences,
@@ -767,7 +698,7 @@ function registerDeviceForCurrentUser(): Effect.Effect<
 }
 
 function ensurePushTokenListener(): void {
-  if (pushTokenSubscription || !canRegisterPushNotifications()) {
+  if (pushTokenSubscription || !canRegisterRemoteLiveActivities()) {
     return;
   }
 
@@ -786,7 +717,7 @@ function ensurePushTokenListener(): void {
 }
 
 function ensureAppStateListener(): void {
-  if (appStateSubscription || !canRegisterPushNotifications()) {
+  if (appStateSubscription || !canRegisterRemoteLiveActivities()) {
     return;
   }
 
@@ -884,7 +815,6 @@ export function __resetAgentAwarenessRemoteRegistrationForTest(): void {
   pendingDeviceRegistration = null;
   registrationStatus = "unknown";
   registeredWithPushToken = false;
-  androidDeviceReplayedAt = null;
   lastNativePushToken = null;
   nativePushTokenRotations = 0;
   registrationStatusListeners.clear();

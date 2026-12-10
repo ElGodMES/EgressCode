@@ -146,28 +146,62 @@ async function runPose(
   }
 }
 
+export function selectMobileE2ePoses(args: readonly string[], available = POSES) {
+  const selected: string[] = [];
+  let list = false;
+  let concurrency: number | undefined;
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!;
+    if (arg === "--list") {
+      list = true;
+      continue;
+    }
+    const equals = arg.indexOf("=");
+    const flag = equals === -1 ? arg : arg.slice(0, equals);
+    if (flag !== "--platform" && flag !== "--pose" && flag !== "--concurrency") continue;
+
+    const value = equals === -1 ? args[++index] : arg.slice(equals + 1);
+    if (flag === "--platform") {
+      if (value !== "ios") {
+        throw new Error(`Invalid --platform value (${value || "missing"}). Only iOS is supported.`);
+      }
+    } else if (flag === "--pose") {
+      if (!value || value.startsWith("-")) {
+        throw new Error("Missing value for --pose. Run with --list.");
+      }
+      selected.push(value);
+    } else {
+      const count = Number(value);
+      if (!Number.isSafeInteger(count) || count < 1) {
+        throw new Error("Invalid --concurrency value. Use a positive integer.");
+      }
+      concurrency ??= count;
+    }
+  }
+
+  const unknown = selected.filter((id) => !available.some((pose) => pose.id === id));
+  if (unknown.length) throw new Error(`Unknown pose ${unknown.join(", ")}. Run with --list.`);
+  const poses = list
+    ? [...available]
+    : available.filter((pose) =>
+        selected.length === 0 ? !pose.pending : selected.includes(pose.id),
+      );
+  if (!list && poses.length === 0) {
+    throw new Error("No mobile E2E poses selected. Run with --list.");
+  }
+  return { list, poses, concurrency };
+}
+
 async function main() {
   const args = NodeProcess.argv.slice(2);
-  if (args.includes("--list")) {
-    for (const pose of POSES)
+  const { list, poses, concurrency } = selectMobileE2ePoses(args);
+  if (list) {
+    for (const pose of poses)
       NodeProcess.stdout.write(
         `${pose.id}\t${pose.device}${pose.pending ? `\t(pending: ${pose.pending})` : ""}\n`,
       );
     return;
   }
-  const values = (flag: string) =>
-    args.flatMap((arg, index) => (args[index - 1] === flag ? [arg] : []));
-  const selected = values("--pose");
-  const unknown = selected.filter((id) => !POSES.some((pose) => pose.id === id));
-  if (unknown.length) throw new Error(`Unknown pose ${unknown.join(", ")}. Run with --list.`);
-  const platforms = values("--platform");
-  const poses = POSES.filter(
-    (pose) =>
-      (selected.length === 0 ? !pose.pending : selected.includes(pose.id)) &&
-      (platforms.length === 0 || platforms.includes(pose.platform)),
-  );
-  const concurrencyFlag = values("--concurrency")[0];
-  const concurrency = concurrencyFlag ? Number(concurrencyFlag) : undefined;
   const review = !args.includes("--no-review");
 
   const agentDeviceUrl = NodeProcess.env.SIMLOCK_AGENT_DEVICE_URL;
@@ -227,8 +261,6 @@ async function main() {
       ],
       {
         cwd: NodePath.join(REPO_ROOT, "apps/mobile"),
-        // Lazily fetched chunks (dynamic import()) sometimes arrive broken on the pool's Android
-        // emulators and throw SyntaxErrors; release builds have no lazy chunks either.
         env: { ...NodeProcess.env, APP_VARIANT: "development", CI: "1", EXPO_NO_METRO_LAZY: "1" },
         // The app's console output arrives through Metro; keep it with the run.
         stdio: [
@@ -276,18 +308,8 @@ async function main() {
       }
       return result;
     };
-    // Each platform has its own workers, so each gets its own limit; one Mac runs every
-    // iOS simulator, and recording several at once on a shared pool times it out.
-    const byPlatform = await Promise.all(
-      (["ios", "android"] as const).map((platform) =>
-        mapConcurrent(
-          poses.filter((pose) => pose.platform === platform),
-          concurrency ?? (platform === "ios" ? 2 : 3),
-          runOne,
-        ),
-      ),
-    );
-    const results = poses.map((pose) => byPlatform.flat().find((result) => result.pose === pose)!);
+    // All simulators share one Mac and concurrent recordings can time out.
+    const results = await mapConcurrent(poses, concurrency ?? 2, runOne);
 
     const reviewed = review
       ? await mapConcurrent(results, 4, async (result) => {
