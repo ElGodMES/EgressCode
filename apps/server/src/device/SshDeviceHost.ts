@@ -12,6 +12,8 @@ import { waitForHttpReady } from "@egresscode/shared/httpReadiness";
 import * as Digest from "effect/crypto/Digest";
 import * as Exit from "effect/Exit";
 import * as Effect from "effect/Effect";
+import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Scope from "effect/Scope";
@@ -288,6 +290,19 @@ export const make = Effect.fn("SshDeviceHost.make")(function* (
       })
     | null = null;
   let connectionScope: Scope.Closeable | null = null;
+  let monitor: Fiber.Fiber<void> | undefined;
+  let watchConnection: Effect.Effect<void> | undefined;
+  let probingSuspended = false;
+  const suspendProbing = Effect.gen(function* () {
+    probingSuspended = true;
+    const current = monitor;
+    monitor = undefined;
+    if (current) yield* Fiber.interrupt(current);
+  });
+  const resumeProbing = Effect.gen(function* () {
+    probingSuspended = false;
+    if (!monitor && watchConnection) monitor = yield* Effect.forkIn(watchConnection, parentScope);
+  });
   let summary: DeviceHostSummary = {
     id: config.id,
     label: config.label,
@@ -341,7 +356,7 @@ export const make = Effect.fn("SshDeviceHost.make")(function* (
   > {
     activated = true;
     const result = yield* provide(bootstrap(config, owner, wantsAgent ? "agent-start" : "start"));
-    yield* onStatus("starting");
+    if (!probingSuspended) yield* onStatus("starting");
     const remote = yield* decodeStarted(result.stdout.trim()).pipe(
       Effect.mapError(
         (cause) =>
@@ -488,7 +503,7 @@ export const make = Effect.fn("SshDeviceHost.make")(function* (
     ready = next.agentDevice
       ? { ...next, releaseAgentSession: releaseAgentDeviceSession(http, next.agentDevice) }
       : next;
-    yield* onStatus("ready");
+    if (!probingSuspended) yield* onStatus("ready");
     // Reconnect also repairs helpers that died while SSH itself stayed connected.
     // A loaded host can miss a probe or two while still working, and reconnecting
     // then drops the forward in use, so only consecutive misses count.
@@ -512,19 +527,39 @@ export const make = Effect.fn("SshDeviceHost.make")(function* (
         if (misses >= UNHEALTHY_PROBE_LIMIT) return;
       }
     });
+    const closed = yield* Deferred.make<void>();
+    yield* Scope.addFinalizer(scope, Deferred.succeed(closed, undefined).pipe(Effect.asVoid));
+    // Releasing the forward is independent of the active probes and reconnect loop.
     yield* Effect.gen(function* () {
-      yield* Effect.raceFirst(child.exitCode.pipe(Effect.ignore), unhealthy);
-      if (stopped || connectionScope !== scope) return;
+      const childExited = yield* Effect.raceFirst(
+        child.exitCode.pipe(Effect.ignore, Effect.as(true)),
+        Deferred.await(closed).pipe(Effect.as(false)),
+      );
+      if (!childExited || stopped || connectionScope !== scope) return;
+      ready = null;
+      if (probingSuspended) {
+        connectionScope = null;
+        watchConnection = undefined;
+      }
+      yield* Scope.close(scope, Exit.void);
+    }).pipe(Effect.forkIn(parentScope));
+    watchConnection = Effect.gen(function* () {
+      yield* Effect.raceFirst(Deferred.await(closed), unhealthy);
+      if (probingSuspended || stopped || connectionScope !== scope) return;
       ready = null;
       yield* onStatus("starting", "Reconnecting to device host…");
       yield* Scope.close(scope, Exit.void);
       let delay = 1000;
       while (true) {
-        if (stopped || connectionScope !== scope) return;
+        if (probingSuspended || stopped || connectionScope !== scope) return;
         yield* Effect.sleep(delay);
         const result = yield* lock
           .withPermit(
-            Effect.suspend(() => (stopped || ready ? Effect.void : connect().pipe(Effect.asVoid))),
+            Effect.suspend(() =>
+              probingSuspended || stopped || ready || connectionScope !== scope
+                ? Effect.void
+                : connect().pipe(Effect.asVoid),
+            ),
           )
           .pipe(Effect.result);
         if (result._tag === "Success") return;
@@ -534,13 +569,16 @@ export const make = Effect.fn("SshDeviceHost.make")(function* (
         connectionScope = scope;
         delay = Math.min(delay * 2, 30000);
       }
-    }).pipe(Effect.forkIn(parentScope));
-    return next;
+    });
+    if (!probingSuspended) monitor = yield* watchConnection.pipe(Effect.forkIn(parentScope));
+    return ready;
   });
 
   const closeConnection = Effect.suspend(() => {
     const failedScope = connectionScope;
     connectionScope = null;
+    watchConnection = undefined;
+    monitor = undefined;
     ready = null;
     return failedScope ? Scope.close(failedScope, Exit.void) : Effect.void;
   });
@@ -566,7 +604,11 @@ export const make = Effect.fn("SshDeviceHost.make")(function* (
     lock.withPermit(
       Effect.gen(function* () {
         stopped = false;
-        if (ready) return ready;
+        if (!ready) probingSuspended = false;
+        if (ready) {
+          yield* resumeProbing;
+          return ready;
+        }
         summary = yield* provide(probe(config, owner));
         yield* onPhase(
           summary.hubInstalled ? "starting" : "installing",
@@ -581,9 +623,28 @@ export const make = Effect.fn("SshDeviceHost.make")(function* (
         );
       }),
     );
+  const ensureReleaseReady: NonNullable<DeviceHost.DeviceHost["Service"]["ensureReleaseReady"]> = (
+    options,
+  ) =>
+    lock.withPermit(
+      Effect.gen(function* () {
+        if (stopped) return null;
+        const stale = options?.invalidateForRelease;
+        if (ready && ready !== stale) return ready;
+        if (!probingSuspended && !stale) return null;
+        yield* closeConnection;
+        return yield* connectOnce().pipe(
+          Effect.timeout("45 seconds"),
+          Effect.onExit((exit) => (Exit.isFailure(exit) ? closeConnection : Effect.void)),
+          Effect.orElseSucceed(() => null),
+        );
+      }),
+    );
   const stop = lock.withPermit(
     Effect.gen(function* () {
       stopped = true;
+      yield* suspendProbing;
+      watchConnection = undefined;
       ready = null;
       if (connectionScope) yield* Scope.close(connectionScope, Exit.void);
       connectionScope = null;
@@ -595,14 +656,22 @@ export const make = Effect.fn("SshDeviceHost.make")(function* (
   const changeAgent = (enabled: boolean) =>
     lock.withPermit(
       Effect.gen(function* () {
+        const wasSuspended = probingSuspended;
+        const hadAgent = wantsAgent || !!ready?.agentDevice;
         wantsAgent = enabled;
         if (enabled && ready?.agentDevice) return { ...ready, agentDevice: ready.agentDevice };
-        if (!enabled && !ready?.agentDevice) return null;
+        if (!enabled && !hadAgent) return null;
+        yield* suspendProbing;
+        watchConnection = undefined;
         ready = null;
         const previousScope = connectionScope;
         connectionScope = null;
         if (previousScope) yield* Scope.close(previousScope, Exit.void);
-        if (!enabled) yield* provide(bootstrap(config, owner, "stop-agent"));
+        if (!enabled) {
+          yield* provide(bootstrap(config, owner, "stop-agent"));
+          if (wasSuspended) return null;
+        }
+        probingSuspended = false;
         return yield* connect().pipe(
           Effect.onError(() =>
             Effect.gen(function* () {
@@ -653,6 +722,8 @@ export const make = Effect.fn("SshDeviceHost.make")(function* (
               ),
         ),
       ),
+    suspendProbing,
+    ensureReleaseReady,
     stopAgent: changeAgent(false).pipe(Effect.asVoid, Effect.ignore),
     stop,
     platformAvailability,

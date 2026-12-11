@@ -50,8 +50,6 @@ import { searchableSetting } from "./settingsSearch";
 import { ConnectDeviceApprovalSettings } from "./ConnectDeviceApprovalSettings";
 import { EnvironmentIconMenu } from "./EnvironmentIconPicker";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";
-import { LinkedEnvironmentsSettings } from "./LinkedEnvironmentsSettings";
-import { usePeerLinkHosts } from "~/state/peerLinks";
 import { LoadBalancingSettings } from "./LoadBalancingSettings";
 import { PullRequestRoutingSettings } from "./PullRequestRoutingSettings";
 import { Input } from "../ui/input";
@@ -292,7 +290,6 @@ function ConnectionsSettingsContent({
   const gt = useGT();
   const { environments } = useEnvironments();
   const primaryEnvironment = usePrimaryEnvironment();
-  const peerLinkHosts = usePeerLinkHosts();
   const removeEnvironment = useAtomCommand(environmentCatalog.remove, { reportFailure: false });
   const setEnvironmentEnabled = useAtomCommand(environmentCatalog.setEnabled, {
     reportFailure: false,
@@ -1730,9 +1727,10 @@ function ConnectionsSettingsContent({
             <SettingsDisclosure
               id="system-advanced"
               title={gt("Advanced")}
-              active={system.advancedActive || desktopWslState?.enabled === true}
+              active={system.advancedActive}
+              mountOnOpen
               matchesTarget={(id) =>
-                /^(wsl-backend|scheduled-tasks|archived-threads|remote-environments|guest-links|linked-environments-beta)$/.test(
+                /^(wsl-backend|scheduled-tasks|archived-threads|remote-environments|guest-links|linked-environments(?:-beta)?)$/.test(
                   id,
                 )
               }
@@ -1803,14 +1801,6 @@ function ConnectionsSettingsContent({
           }}
         />
       ) : null}
-      {peerLinkHosts.map((environment, index) => (
-        <LinkedEnvironmentsSettings
-          key={environment.environmentId}
-          environmentId={environment.environmentId}
-          environmentLabel={peerLinkHosts.length > 1 ? environment.label : null}
-          isSearchTarget={index === 0}
-        />
-      ))}
       <LoadBalancingSettings environments={loadBalancingEnvironments} />
       <PullRequestRoutingSettings environments={loadBalancingEnvironments} />
     </SettingsPageContainer>

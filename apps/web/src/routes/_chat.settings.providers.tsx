@@ -1,6 +1,5 @@
-import { createFileRoute, useLocation } from "@tanstack/react-router";
+import { createFileRoute } from "@tanstack/react-router";
 import { EnvironmentId, ProviderInstanceId } from "@egresscode/contracts";
-import { useState } from "react";
 import { useGT } from "gt-react";
 
 import { isSecretsFeatureEnabled } from "../env";
@@ -21,14 +20,10 @@ function SettingsProvidersRoute() {
   const target = Route.useSearch();
   const { environment, scope } = useSettingsScope();
   const gt = useGT();
-  const hash = useLocation({ select: (location) => location.hash });
   const targetsDeviceTesting = (id: string) =>
     /^(devices|device-testing|device-sources|device-hub|agent-device-access|simlock-hosts)$/.test(
       id,
     );
-  const deviceTarget = targetsDeviceTesting(hash);
-  const [deviceRequested, setDeviceRequested] = useState(deviceTarget);
-  if (deviceTarget && !deviceRequested) setDeviceRequested(true);
   if (!environment) {
     return (
       <p className="p-8 text-sm text-muted-foreground">
@@ -38,7 +33,6 @@ function SettingsProvidersRoute() {
       </p>
     );
   }
-  const settings = environment.serverConfig?.settings;
   return (
     <SettingsPageContainer>
       <ProviderSettingsPanel
@@ -71,23 +65,16 @@ function SettingsProvidersRoute() {
           <SecretsSettingsPanel />
         </SettingsDisclosure>
       ) : null}
-      {settings?.enableDeviceSupport ||
-      settings?.enableAgentDeviceAccess ||
-      settings?.simlockDeviceHostsEnabled ||
-      (settings?.deviceHosts.length ?? 0) > 0 ||
-      (settings?.simlockDeviceHosts.length ?? 0) > 0 ||
-      deviceRequested ? (
-        <SettingsDisclosure
-          id="device-testing"
-          title={gt("Device testing")}
-          matchesTarget={targetsDeviceTesting}
-        >
-          <DevicesSettingsPanel />
-          <SettingsSection title={gt("Device hosts")}>
-            <SimlockHostsRow />
-          </SettingsSection>
-        </SettingsDisclosure>
-      ) : null}
+      <SettingsDisclosure
+        id="device-testing"
+        title={gt("Device testing")}
+        matchesTarget={targetsDeviceTesting}
+      >
+        <DevicesSettingsPanel />
+        <SettingsSection title={gt("Device hosts")}>
+          <SimlockHostsRow />
+        </SettingsSection>
+      </SettingsDisclosure>
     </SettingsPageContainer>
   );
 }

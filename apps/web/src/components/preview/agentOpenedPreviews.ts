@@ -10,7 +10,8 @@ import type {
   ScopedThreadRef,
   ThreadId,
 } from "@egresscode/contracts";
-import { AsyncResult } from "effect/reactivity";
+import { AsyncResult, Atom } from "effect/reactivity";
+import { isDeviceWorkspaceEnabled } from "@egresscode/client-runtime/state/device";
 
 import { getClientSettings } from "../../hooks/useSettings";
 import {
@@ -28,7 +29,7 @@ import { RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY } from "../../rightPanelLayout";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { deviceEnvironment } from "../../state/device";
 import { readEnvironmentSupportsServerBrowser } from "../../state/entities";
-import { environmentSummaries } from "../../state/presentation";
+import { environmentPresentations, environmentSummaries } from "../../state/presentation";
 
 /**
  * Shows browsers an agent or another client revealed for a thread: floating
@@ -232,11 +233,14 @@ function watchEnvironmentDevices(environmentId: EnvironmentId): () => void {
   );
 }
 
-/**
- * Follows every thread's browser previews and every connected environment's
- * device sessions for the life of the page, not just the open thread's: an
- * agent in a background thread can open either.
- */
+const deviceEnabledEnvironmentsAtom = Atom.make((get) => {
+  const configs = get(environmentPresentations.serverConfigsAtom);
+  return get(environmentSummaries.connectedEnvironmentIdsAtom).filter((id) =>
+    isDeviceWorkspaceEnabled(configs.get(id)?.settings),
+  );
+});
+
+/** Follow browser previews and enabled Device sessions, including background threads. */
 export function startAgentOpenedPreviews(): () => void {
   const followed = new Map<string, () => void>();
   const followNewThreads = (refs: ReadonlyMap<string, ScopedThreadRef>) => {
@@ -253,6 +257,18 @@ export function startAgentOpenedPreviews(): () => void {
       if (environmentIds.includes(environmentId)) continue;
       stop();
       watchedEnvironments.delete(environmentId);
+      const config = appAtomRegistry
+        .get(environmentPresentations.serverConfigsAtom)
+        .get(environmentId);
+      if (isDeviceWorkspaceEnabled(config?.settings)) continue;
+      deviceSessionBaselines.delete(environmentId);
+      const miniPlayers = usePreviewMiniPlayerStore.getState();
+      for (const [key, entry] of Object.entries(miniPlayers.byThreadKey)) {
+        const ref = parseScopedThreadKey(key);
+        if (ref?.environmentId === environmentId && entry.source.kind === "device") {
+          miniPlayers.close(ref);
+        }
+      }
     }
     for (const environmentId of environmentIds) {
       if (!watchedEnvironments.has(environmentId)) {
@@ -261,7 +277,7 @@ export function startAgentOpenedPreviews(): () => void {
     }
   };
   const stopEnvironments = appAtomRegistry.subscribe(
-    environmentSummaries.connectedEnvironmentIdsAtom,
+    deviceEnabledEnvironmentsAtom,
     watchConnectedEnvironments,
     { immediate: true },
   );

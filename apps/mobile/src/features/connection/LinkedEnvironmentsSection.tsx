@@ -1,18 +1,24 @@
 import { useGT } from "gt-react-native";
-import { RegistryContext } from "@effect/atom-react";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { offersLinkedEnvironments } from "@egresscode/client-runtime/link-request";
 import { peerLinkHealth } from "@egresscode/client-runtime/state/peerLinks";
 import { useFocusEffect } from "@react-navigation/native";
-import { AuthAccessReadScope, type EnvironmentId } from "@egresscode/contracts";
+import {
+  AuthAccessReadScope,
+  type EnvironmentId,
+  type PeerLinkSummary,
+} from "@egresscode/contracts";
 import * as DateTime from "effect/DateTime";
 import { useCallback, useContext, useState } from "react";
-import { AppState, View } from "react-native";
+import { AppState, Pressable, View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
 import { useEnvironmentServerConfig } from "../../state/entities";
 import { peerLinkEnvironment } from "../../state/peerLinks";
 import { useEnvironmentQuery } from "../../state/query";
 import { useEnvironmentScope } from "../../state/session";
+import * as Dialog from "../../components/ui/Dialog";
+import { useAtomCommand } from "../../state/use-atom-command";
 import { SettingsSection } from "../settings/components/SettingsSection";
 
 export function LinkedEnvironmentsSection(props: {
@@ -22,7 +28,8 @@ export function LinkedEnvironmentsSection(props: {
   const gt = useGT();
   const config = useEnvironmentServerConfig(props.environmentId);
   const canRead = useEnvironmentScope(props.environmentId, AuthAccessReadScope);
-  const supported = canRead && offersLinkedEnvironments(config);
+  const enabled = offersLinkedEnvironments(config);
+  const supported = canRead && config?.environment.capabilities.peerLinks === true;
   const listAtom = supported
     ? peerLinkEnvironment.list({ environmentId: props.environmentId, input: {} })
     : null;
@@ -72,22 +79,24 @@ export function LinkedEnvironmentsSection(props: {
           const status =
             health.kind === "expired"
               ? gt("Expired. Link it again with a new pairing code.")
-              : health.kind === "unreachable"
-                ? (health.detail ?? gt("Not answering right now."))
-                : health.kind === "failing"
-                  ? health.detail
-                  : health.expiresInDays !== null
-                    ? gt(
-                        "{count, plural, one {Expires in {count} day} other {Expires in {count} days}}",
-                        { count: health.expiresInDays },
-                      )
-                    : gt("Reachable");
+              : !enabled
+                ? gt("Paused")
+                : health.kind === "unreachable"
+                  ? (health.detail ?? gt("Not answering right now."))
+                  : health.kind === "failing"
+                    ? health.detail
+                    : health.expiresInDays !== null
+                      ? gt(
+                          "{count, plural, one {Expires in {count} day} other {Expires in {count} days}}",
+                          { count: health.expiresInDays },
+                        )
+                      : gt("Reachable");
           return (
             <View key={link.environmentId} className="gap-0.5 p-4">
               <Text className="text-base font-ec-bold text-foreground">{link.label}</Text>
               <Text
                 className={
-                  health.kind === "reachable" && health.expiresInDays === null
+                  !enabled || (health.kind === "reachable" && health.expiresInDays === null)
                     ? "text-xs text-foreground-muted"
                     : "text-xs text-danger-foreground"
                 }
@@ -95,10 +104,49 @@ export function LinkedEnvironmentsSection(props: {
               >
                 {status}
               </Text>
+              <ForgetLink environmentId={props.environmentId} link={link} />
             </View>
           );
         })}
       </SettingsSection>
     </View>
+  );
+}
+
+function ForgetLink({
+  environmentId,
+  link,
+}: {
+  environmentId: EnvironmentId;
+  link: PeerLinkSummary;
+}) {
+  const gt = useGT();
+  const permitted = useAtomValue(peerLinkEnvironment.unlink.permissionAtom(environmentId));
+  const unlink = useAtomCommand(peerLinkEnvironment.unlink);
+  const [busy, setBusy] = useState(false);
+  if (!permitted) return null;
+  const label = gt("Forget {environment}", { environment: link.label });
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      disabled={busy}
+      onPress={() => {
+        Dialog.confirm({
+          title: gt("Forget {environment}?", { environment: link.label }),
+          message: gt("Agents here will no longer be able to work on this machine."),
+          confirmText: gt("Forget"),
+          destructive: true,
+          onConfirm: () => {
+            setBusy(true);
+            void unlink({ environmentId, input: { environmentId: link.environmentId } }).finally(
+              () => setBusy(false),
+            );
+          },
+        });
+      }}
+    >
+      <Text className="py-2 text-sm text-danger-foreground">{label}</Text>
+    </Pressable>
   );
 }

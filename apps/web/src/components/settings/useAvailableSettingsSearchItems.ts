@@ -1,5 +1,7 @@
+import { isDeviceWorkspaceEnabled } from "@egresscode/client-runtime/state/device";
+import { useOptionalSettingsScope } from "./SettingsScopeContext";
 import { useMessages } from "gt-react";
-import { AuthEnvironmentMaintainScope } from "@egresscode/contracts";
+import { AuthEnvironmentMaintainScope, type EnvironmentId } from "@egresscode/contracts";
 
 import { usePrimaryCloudLinkState } from "~/cloud/cloudLinkState";
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
@@ -18,7 +20,8 @@ import {
   getThreadAutoSettlementSearchAvailability,
 } from "./settingsSearch";
 
-export function useAvailableSettingsSearchItems() {
+export function useAvailableSettingsSearchItems(environmentId?: EnvironmentId) {
+  const settingsScope = useOptionalSettingsScope();
   const { environments } = useEnvironments();
   // Explicit booleans keep flags out of the filter cache so environment updates do not rebuild the list.
   const hasEnvironment =
@@ -47,7 +50,11 @@ export function useAvailableSettingsSearchItems() {
     getThreadAutoSettlementSearchAvailability(environments).eligibleEnvironmentIds.length > 0;
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const canMaintain = useEnvironmentScope(primaryEnvironmentId, AuthEnvironmentMaintainScope);
-  const hasPeerLinkHost = usePeerLinkHosts().length > 0;
+  const selectedId =
+    settingsScope?.environment?.environmentId ?? environmentId ?? primaryEnvironmentId;
+  const selected = environments.find((environment) => environment.environmentId === selectedId);
+  const hasDeviceSupport = isDeviceWorkspaceEnabled(selected?.serverConfig?.settings);
+  const hasPeerLinkHost = usePeerLinkHosts().some((host) => host.environmentId === selectedId);
   const cloudLinkState = usePrimaryCloudLinkState().data;
   // Same fallback as the Connections row: older servers imply a tunnel from `linked`.
   const managedTunnelActive =
@@ -80,6 +87,7 @@ export function useAvailableSettingsSearchItems() {
     managedTunnelActive,
     tailscaleActive,
     hasPeerLinkHost,
+    hasDeviceSupport,
     hasFastWorktreeCheckoutEnvironment,
     hasTextGeneratorsEnvironment,
     hasPrimaryEnvironment: primaryEnvironmentId !== null,

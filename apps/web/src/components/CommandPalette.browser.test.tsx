@@ -80,6 +80,15 @@ function makeProject(title: string): Project {
 }
 
 describe("CommandPalette open intents", () => {
+  it("does not offer guest-link creation for a thread whose environment has not opted in", async () => {
+    setup({ activeThread: makeThreadFixture({ title: "Private thread" }) });
+    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+    openCommandPalette({ query: "Share with guest" });
+    await expect.element(page.getByRole("combobox")).toBeVisible();
+    await expect
+      .element(page.getByRole("option", { name: "Share with guest" }))
+      .not.toBeInTheDocument();
+  });
   it("drags a searched thread into the current composer without navigating", async () => {
     const environmentId = EnvironmentId.make("remote");
     const threadId = ThreadId.make("dragged-thread");

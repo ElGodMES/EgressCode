@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { useAtomValue } from "@effect/atom-react";
 import {
   ANOTHER_ADDRESS,
@@ -57,10 +58,12 @@ export function LinkedEnvironmentsSettings({
   environmentId,
   environmentLabel,
   isSearchTarget,
+  enabled,
 }: {
   readonly environmentId: EnvironmentId;
   readonly environmentLabel: string | null;
   readonly isSearchTarget: boolean;
+  readonly enabled: boolean;
 }) {
   const links = useEnvironmentQuery(peerLinkEnvironment.list({ environmentId, input: {} }));
   // Links made outside this client bump nothing the shared list reads, so showing the panel
@@ -77,12 +80,15 @@ export function LinkedEnvironmentsSettings({
     },
   );
   const canLink = useAtomValue(peerLinkEnvironment.link.permissionAtom(environmentId));
+  if (!enabled && !links.data?.links.length) return null;
   const search = searchableSetting("linked-environments");
   return (
     <SettingsSection
       {...(isSearchTarget ? { id: search.id } : {})}
       title={environmentLabel === null ? search.title : `${search.title} · ${environmentLabel}`}
-      headerAction={canLink ? <LinkEnvironmentAction environmentId={environmentId} /> : null}
+      headerAction={
+        enabled && canLink ? <LinkEnvironmentAction environmentId={environmentId} /> : null
+      }
     >
       {links.error ? (
         <SettingsRow title="Could not load linked environments" description={links.error} />
@@ -99,6 +105,7 @@ export function LinkedEnvironmentsSettings({
             key={link.environmentId}
             environmentId={environmentId}
             link={link}
+            paused={!enabled}
           />
         ))
       )}
@@ -109,16 +116,20 @@ export function LinkedEnvironmentsSettings({
 function LinkedEnvironmentRow({
   environmentId,
   link,
+  paused,
 }: {
   readonly environmentId: EnvironmentId;
   readonly link: PeerLinkSummary;
+  readonly paused: boolean;
 }) {
+  const gt = useGT();
   const nowMinute = useNowMinute();
   const health = peerLinkHealth(link, DateTime.makeUnsafe(nowMinute));
   const unlink = useAtomCommand(peerLinkEnvironment.unlink, { label: "unlink environment" });
   const canUnlink = useAtomValue(peerLinkEnvironment.unlink.permissionAtom(environmentId));
   const [busy, setBusy] = useState(false);
   const forget = async () => {
+    if (!canUnlink) return;
     const confirmed = await (requestConfirmDialog(
       `Forget ${link.label}? Agents here stop working there. Revoke "Egress Code · …" in ${link.label}'s Sharing & access to end the session there too.`,
       { variant: "destructive" },
@@ -134,13 +145,15 @@ function LinkedEnvironmentRow({
   const status =
     health.kind === "expired"
       ? "Expired. Link it again with a new pairing code."
-      : health.kind === "unreachable"
-        ? (health.detail ?? "Not answering right now.")
-        : health.kind === "failing"
-          ? health.detail
-          : health.expiresInDays !== null
-            ? `Expires in ${health.expiresInDays} ${health.expiresInDays === 1 ? "day" : "days"}. Link it again to renew.`
-            : "Reachable";
+      : paused
+        ? gt("Paused")
+        : health.kind === "unreachable"
+          ? (health.detail ?? "Not answering right now.")
+          : health.kind === "failing"
+            ? health.detail
+            : health.expiresInDays !== null
+              ? `Expires in ${health.expiresInDays} ${health.expiresInDays === 1 ? "day" : "days"}. Link it again to renew.`
+              : "Reachable";
   return (
     <div className={ITEM_ROW_CLASSNAME}>
       <div className={ITEM_ROW_INNER_CLASSNAME}>
@@ -149,13 +162,15 @@ function LinkedEnvironmentRow({
             <ConnectionStatusDot
               tooltipText={status}
               dotClassName={
-                health.kind === "reachable"
-                  ? health.expiresInDays === null
-                    ? "bg-success"
-                    : "bg-warning"
-                  : health.kind === "expired" || health.kind === "failing"
-                    ? "bg-destructive"
-                    : "bg-muted-foreground/30"
+                paused && health.kind !== "expired"
+                  ? "bg-muted-foreground/30"
+                  : health.kind === "reachable"
+                    ? health.expiresInDays === null
+                      ? "bg-success"
+                      : "bg-warning"
+                    : health.kind === "expired" || health.kind === "failing"
+                      ? "bg-destructive"
+                      : "bg-muted-foreground/30"
               }
               pingClassName={null}
             />

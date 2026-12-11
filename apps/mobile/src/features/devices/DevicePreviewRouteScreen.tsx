@@ -2,6 +2,7 @@ import { SheetCloseButton } from "../../components/ui/SheetHeader";
 import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
 import {
+  isDeviceWorkspaceEnabled,
   deviceToolVersionLabels,
   deviceToolUpdateOwnership,
   deviceToolUpdatePolicy,
@@ -36,6 +37,7 @@ import { deriveBottomControlInsets } from "../../lib/reserved-regions";
 import { useNativeColumnLayoutMetrics } from "../../native/native-layout-metrics";
 import { uuidv4 } from "../../lib/uuid";
 import { deviceEnvironment, useDeviceHubAccess } from "../../state/device";
+import { useEnvironmentServerConfig } from "../../state/entities";
 import { useEnvironmentQuery } from "../../state/query";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
@@ -76,19 +78,29 @@ export function DevicePreviewRouteScreen({ route }: DevicePreviewRouteScreenProp
   );
 }
 
-export function DevicePreviewScreen({
-  environmentId,
-  threadId,
-  onClose,
-  onMaximize,
-  initialDeviceKey,
-}: {
+type DevicePreviewProps = {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly onClose: () => void;
   readonly onMaximize?: (deviceKey: string | null) => void;
   readonly initialDeviceKey?: string;
-}) {
+};
+
+export function DevicePreviewScreen(props: DevicePreviewProps) {
+  const config = useEnvironmentServerConfig(props.environmentId);
+  const gt = useGT();
+  if (isDeviceWorkspaceEnabled(config?.settings)) return <EnabledDevicePreviewScreen {...props} />;
+  if (props.onMaximize) return null;
+  return <AppBar title={gt("Device testing is off")} onBack={props.onClose} />;
+}
+
+function EnabledDevicePreviewScreen({
+  environmentId,
+  threadId,
+  onClose,
+  onMaximize,
+  initialDeviceKey,
+}: DevicePreviewProps) {
   const embedded = onMaximize !== undefined;
   const insets = useSafeAreaInsets();
   // In a pane the stream sits below the pane's bar, which content otherwise slides under.

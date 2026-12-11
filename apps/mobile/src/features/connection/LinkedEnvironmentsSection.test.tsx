@@ -4,7 +4,8 @@ import {
   type NavigationProp,
   type ParamListBase,
 } from "@react-navigation/native";
-import { EnvironmentId } from "@egresscode/contracts";
+import { EnvironmentId, type PeerLinkSummary } from "@egresscode/contracts";
+import * as DateTime from "effect/DateTime";
 import { AtomRegistry } from "effect/reactivity";
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
@@ -12,6 +13,8 @@ import { expect, it, vi } from "vite-plus/test";
 
 // Each listing probes every linked machine, so the test counts the fetches it starts and cuts.
 const fetches = vi.hoisted(() => ({
+  enabled: true,
+  rows: [] as PeerLinkSummary[],
   started: 0,
   interrupted: 0,
   gate: Promise.resolve(),
@@ -30,6 +33,11 @@ vi.mock("@react-navigation/native", async () => {
     nativeRequire("@react-navigation/core");
   return { NavigationContext, useFocusEffect };
 });
+const actions = vi.hoisted(() => ({
+  permit: false,
+  confirm: vi.fn<(options: { onConfirm: () => void }) => void>(),
+  unlink: vi.fn(async (_target: unknown) => undefined),
+}));
 const appState = vi.hoisted(() => ({ listeners: new Set<(state: string) => void>() }));
 
 vi.mock("react-native", () => ({
@@ -40,6 +48,19 @@ vi.mock("react-native", () => ({
     },
   },
   View: ({ children }: { children?: ReactNode }) => children,
+  Pressable: ({
+    children,
+    accessibilityLabel,
+    onPress,
+  }: {
+    children: ReactNode;
+    accessibilityLabel: string;
+    onPress: () => void;
+  }) => (
+    <button type="button" aria-label={accessibilityLabel} onClick={onPress}>
+      {children}
+    </button>
+  ),
 }));
 vi.mock("../../components/ui/AppText", () => ({
   AppText: ({ children }: { children?: ReactNode }) => children,
@@ -50,10 +71,12 @@ vi.mock("../settings/components/SettingsSection", () => ({
 vi.mock("../../state/entities", () => ({
   useEnvironmentServerConfig: () => ({
     environment: { capabilities: { peerLinks: true } },
-    settings: { linkedEnvironmentsEnabled: true },
+    settings: { linkedEnvironmentsEnabled: fetches.enabled },
   }),
 }));
 vi.mock("../../state/session", () => ({ useEnvironmentScope: () => true }));
+vi.mock("../../components/ui/Dialog", () => ({ confirm: actions.confirm }));
+vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => actions.unlink }));
 vi.mock("../../state/peerLinks", async () => {
   const { Atom } = await import("effect/reactivity");
   const EffectModule = await import("effect/Effect");
@@ -62,7 +85,7 @@ vi.mock("../../state/peerLinks", async () => {
     EffectModule.gen(function* () {
       fetches.started += 1;
       yield* EffectModule.promise(() => fetches.gate);
-      return { links: [] };
+      return { links: fetches.rows };
     }).pipe(
       EffectModule.onInterrupt(() =>
         EffectModule.sync(() => {
@@ -71,7 +94,14 @@ vi.mock("../../state/peerLinks", async () => {
       ),
     ),
   );
-  return { peerLinkEnvironment: { list: () => list } };
+  const granted = Atom.make(true);
+  const denied = Atom.make(false);
+  return {
+    peerLinkEnvironment: {
+      list: () => list,
+      unlink: { permissionAtom: () => (actions.permit ? granted : denied) },
+    },
+  };
 });
 
 import { LinkedEnvironmentsSection } from "./LinkedEnvironmentsSection";
@@ -96,7 +126,12 @@ function createNavigation() {
   };
 }
 
-function setup() {
+function setup(options: { enabled?: boolean; rows?: PeerLinkSummary[]; canUnlink?: boolean } = {}) {
+  actions.permit = options.canUnlink ?? false;
+  actions.confirm.mockReset();
+  actions.unlink.mockClear();
+  fetches.enabled = options.enabled ?? true;
+  fetches.rows = options.rows ?? [];
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   fetches.started = 0;
   fetches.interrupted = 0;
@@ -104,7 +139,8 @@ function setup() {
     fetches.open = resolve;
   });
   const registry = AtomRegistry.make();
-  const root = createRoot(document.createElement("div"));
+  const container = document.createElement("div");
+  const root = createRoot(container);
   const navigation = createNavigation();
   act(() =>
     root.render(
@@ -119,6 +155,7 @@ function setup() {
     ),
   );
   return {
+    container,
     focus: navigation.focus,
     moveApp: (state: "active" | "background") =>
       act(() => {
@@ -135,6 +172,35 @@ function setup() {
     },
   };
 }
+
+it("shows paused links and requires confirmation to forget only the selected peer", async () => {
+  const remote: PeerLinkSummary = {
+    environmentId: EnvironmentId.make("remote"),
+    label: "Remote peer",
+    urls: ["https://example.test"],
+    access: "full-access",
+    linkedAt: DateTime.makeUnsafe("2026-01-01T00:00:00Z"),
+    expiresAt: DateTime.makeUnsafe("2099-01-01T00:00:00Z"),
+    lastReachedAt: null,
+    lastError: null,
+    status: "unreachable",
+  };
+  const sibling = { ...remote, environmentId: EnvironmentId.make("other"), label: "Other peer" };
+  using screen = setup({ enabled: false, rows: [remote, sibling], canUnlink: true });
+  await screen.settle();
+  expect(screen.container.textContent).toContain("Paused");
+  const forget = screen.container.querySelector<HTMLButtonElement>(
+    'button[aria-label="Forget Remote peer"]',
+  );
+  expect(forget).not.toBeNull();
+  act(() => forget?.click());
+  expect(actions.unlink).not.toHaveBeenCalled();
+  await act(async () => actions.confirm.mock.calls[0]?.[0].onConfirm());
+  expect(actions.unlink.mock.calls).toEqual([
+    [{ environmentId: EnvironmentId.make("mac"), input: { environmentId: remote.environmentId } }],
+  ]);
+  expect(screen.container.textContent).toContain("Other peer");
+});
 
 it("asks again on focus only once the list it is waiting for has answered", async () => {
   using screen = setup();

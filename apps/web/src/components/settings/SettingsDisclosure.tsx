@@ -6,12 +6,14 @@ export function SettingsDisclosure({
   id,
   title,
   active = false,
+  mountOnOpen = false,
   matchesTarget,
   children,
 }: {
   readonly id: string;
   readonly title: string;
   readonly active?: boolean;
+  readonly mountOnOpen?: boolean;
   readonly matchesTarget?: (id: string) => boolean;
   readonly children: ReactNode;
 }) {
@@ -35,7 +37,9 @@ export function SettingsDisclosure({
       className="rounded-lg border border-border/60"
     >
       <summary className="cursor-pointer px-4 py-3 text-sm font-medium">{title}</summary>
-      <div className="flex min-w-0 flex-col gap-8 border-t border-border/60 py-4">{children}</div>
+      {!mountOnOpen || open ? (
+        <div className="flex min-w-0 flex-col gap-8 border-t border-border/60 py-4">{children}</div>
+      ) : null}
     </details>
   );
 }

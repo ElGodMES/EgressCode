@@ -74,6 +74,40 @@ function ComposerReader() {
 }
 
 describe("LinkedEnvironmentsSettings", () => {
+  it("hides the empty linked-environments promo when linking is off", async () => {
+    setup();
+    const environmentId = EnvironmentId.make("off-empty");
+    await using screen = await render(
+      <>
+        <ComposerReader />
+        <LinkedEnvironmentsSettings
+          environmentId={environmentId}
+          environmentLabel={null}
+          isSearchTarget={false}
+          enabled={false}
+        />
+      </>,
+    );
+    await expect.element(screen.getByText("Composer loaded")).toBeVisible();
+    await expect
+      .element(screen.getByRole("heading", { name: "Linked environments" }))
+      .not.toBeInTheDocument();
+  });
+
+  it("shows a stored link as paused while linking is off", async () => {
+    setup();
+    server.links = [vmLink];
+    await using screen = await render(
+      <LinkedEnvironmentsSettings
+        environmentId={EnvironmentId.make("paused-host")}
+        environmentLabel={null}
+        isSearchTarget={false}
+        enabled={false}
+      />,
+    );
+    await expect.element(screen.getByRole("heading", { name: "boat-task" })).toBeVisible();
+    await expect.element(screen.getByText(/Paused/)).toBeVisible();
+  });
   it("shows a link made elsewhere while the composer keeps the list loaded", async () => {
     setup();
     const registry = AtomRegistry.make();
@@ -92,6 +126,7 @@ describe("LinkedEnvironmentsSettings", () => {
           environmentId={hostId}
           environmentLabel={null}
           isSearchTarget={false}
+          enabled
         />
       </RegistryContext.Provider>,
     );
@@ -116,6 +151,7 @@ describe("LinkedEnvironmentsSettings", () => {
           environmentId={loadingHostId}
           environmentLabel={null}
           isSearchTarget={false}
+          enabled
         />
       </RegistryContext.Provider>,
     );

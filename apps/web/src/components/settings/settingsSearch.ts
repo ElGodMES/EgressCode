@@ -56,6 +56,7 @@ export interface SettingsSearchItem {
   readonly tailscaleActiveOnly?: boolean;
   readonly managedTunnelOnly?: boolean;
   readonly peerLinksOnly?: boolean;
+  readonly deviceSupportOnly?: boolean;
   readonly fastWorktreeCheckoutOnly?: boolean;
   readonly textGeneratorsOnly?: boolean;
   readonly secondary?: boolean;
@@ -73,6 +74,7 @@ export interface SettingsSearchAvailability {
   readonly managedTunnelActive?: boolean;
   readonly tailscaleActive?: boolean;
   readonly hasPeerLinkHost?: boolean;
+  readonly hasDeviceSupport?: boolean;
   readonly hasFastWorktreeCheckoutEnvironment?: boolean;
   /** An environment without a provider allow-list, which hides text generators. */
   readonly hasTextGeneratorsEnvironment?: boolean;
@@ -1062,6 +1064,7 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "device-sources",
+    deviceSupportOnly: true,
     title: "Device sources",
     to: "/settings/providers",
     searchTerms: [
@@ -1070,6 +1073,7 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "agent-device-access",
+    deviceSupportOnly: true,
     title: "Agents can use devices",
     to: "/settings/providers",
     targetId: "devices",
@@ -1084,6 +1088,7 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "device-platform-support",
+    deviceSupportOnly: true,
     title: "Local simulators",
     to: "/settings/providers",
     targetId: "device-sources",
@@ -1659,6 +1664,7 @@ export function filterAvailableSettingsSearchItems(
       (!item.managedTunnelOnly || availability.managedTunnelActive === true) &&
       (!item.tailscaleActiveOnly || availability.tailscaleActive === true) &&
       (!item.peerLinksOnly || availability.hasPeerLinkHost === true) &&
+      (!item.deviceSupportOnly || availability.hasDeviceSupport === true) &&
       (!item.fastWorktreeCheckoutOnly ||
         availability.hasFastWorktreeCheckoutEnvironment === true) &&
       (!item.textGeneratorsOnly || availability.hasTextGeneratorsEnvironment === true),

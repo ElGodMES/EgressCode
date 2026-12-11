@@ -1,4 +1,4 @@
-import { type DeviceToolVersions, WS_METHODS } from "@egresscode/contracts";
+import { type DeviceToolVersions, type ServerSettings, WS_METHODS } from "@egresscode/contracts";
 import { Atom } from "effect/reactivity";
 
 import type { EnvironmentRegistry } from "../connection/registry.ts";
@@ -9,6 +9,10 @@ import {
 } from "./runtime.ts";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
+
+export const isDeviceWorkspaceEnabled = (
+  settings: Pick<ServerSettings, "enableDeviceSupport"> | null | undefined,
+): boolean => settings?.enableDeviceSupport === true;
 
 export function createDeviceEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
@@ -41,6 +45,7 @@ export function createDeviceEnvironmentAtoms<R, E>(
     state: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:device:state",
       tag: WS_METHODS.subscribeDeviceState,
+      idleTtlMs: 0,
     }),
     configure: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:device:configure",

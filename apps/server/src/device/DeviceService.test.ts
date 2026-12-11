@@ -6,7 +6,9 @@ import {
   DeviceId,
   DeviceOperationError,
   LOCAL_DEVICE_HOST_ID,
+  ProjectId,
   ThreadId,
+  type DeviceHostSummary,
   type DeviceSummary,
   type ServerSettings as Settings,
   type SshDeviceHostConfig,
@@ -14,6 +16,7 @@ import {
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NetService from "@egresscode/shared/Net";
+import { applyServerSettingsPatch } from "@egresscode/shared/serverSettings";
 import { SshCommandError } from "@egresscode/ssh/errors";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -175,9 +178,14 @@ const fixture = Effect.fn("fixture")(function* (
     readonly routesStreams?: boolean;
     readonly onClose?: Effect.Effect<"ok" | "missing" | "reject" | "http_error" | "malformed">;
     readonly onPlatformAvailability?: Effect.Effect<void>;
+    readonly onInspect?: Effect.Effect<void>;
+    readonly launchers?: DeviceService.AgentDeviceLaunchers;
+    readonly releaseReconnect?: Effect.Effect<boolean>;
   } = {},
 ) {
   const settings = yield* Ref.make(DEFAULT_SERVER_SETTINGS);
+  const settingsUpdates = yield* PubSub.unbounded<typeof DEFAULT_SERVER_SETTINGS>();
+  const suspended = yield* Deferred.make<void>();
   const starts: string[] = [];
   const agentStarts: string[] = [];
   const agentStops: string[] = [];
@@ -189,7 +197,11 @@ const fixture = Effect.fn("fixture")(function* (
   const iosAvailable = yield* Ref.make(true);
   const encoderResult = yield* Ref.make({ code: 0, stdout: " V....D libx264", stderr: "" });
   const screenshotBody = yield* Ref.make(minimalPng);
-  const listing = { hangs: false, requested: yield* Deferred.make<void>() };
+  const listing = {
+    hangs: false,
+    requested: yield* Deferred.make<void>(),
+    resume: yield* Deferred.make<void>(),
+  };
   let booted = false;
   let shutDown = false;
   const connection = { online: true, kind: "local" as "local" | "ssh", failShutdown: false };
@@ -255,9 +267,8 @@ const fixture = Effect.fn("fixture")(function* (
         return HttpClientResponse.fromWeb(request, Response.json({ ok: true }));
       }
       if (listing.hangs) {
-        return yield* Deferred.succeed(listing.requested, undefined).pipe(
-          Effect.andThen(Effect.never),
-        );
+        yield* Deferred.succeed(listing.requested, undefined);
+        yield* Deferred.await(listing.resume);
       }
       return HttpClientResponse.fromWeb(
         request,
@@ -305,6 +316,7 @@ const fixture = Effect.fn("fixture")(function* (
     run,
     ...(options.routesStreams ? { upstream: () => Effect.succeed(null) } : {}),
   };
+  const summaryReads: string[] = [];
   const host: DeviceHost.DeviceHost["Service"] = {
     ...(inspectError
       ? {
@@ -316,10 +328,12 @@ const fixture = Effect.fn("fixture")(function* (
             }),
           ),
         }
-      : {}),
+      : options.onInspect
+        ? { inspect: options.onInspect.pipe(Effect.andThen(Effect.suspend(() => host.summary))) }
+        : {}),
     id: LOCAL_DEVICE_HOST_ID,
     label: "This machine",
-    summary: Effect.sync(() => ({
+    summary: Effect.sync<DeviceHostSummary>(() => ({
       id: LOCAL_DEVICE_HOST_ID,
       kind: connection.kind,
       label: "Test server",
@@ -329,7 +343,7 @@ const fixture = Effect.fn("fixture")(function* (
       ],
       hubInstalled: true,
       agentDeviceInstalled: false,
-    })),
+    })).pipe(Effect.tap(() => Effect.sync(() => void summaryReads.push("summary")))),
     platformAvailability: (platform) =>
       (options.onPlatformAvailability ?? Effect.void).pipe(
         Effect.as({ platform, available: true }),
@@ -367,6 +381,20 @@ const fixture = Effect.fn("fixture")(function* (
           }
         : null,
     ),
+    suspendProbing: Deferred.succeed(suspended, undefined).pipe(Effect.asVoid),
+    ...(!options.releaseReconnect
+      ? {}
+      : {
+          ensureReleaseReady: () =>
+            options.releaseReconnect!.pipe(
+              Effect.tap((online) =>
+                Effect.sync(() => {
+                  connection.online = online;
+                }),
+              ),
+              Effect.andThen(Effect.suspend(() => host.current)),
+            ),
+        }),
     stopAgent: Effect.sync(() => {
       agentStops.push("stop");
     }),
@@ -374,11 +402,18 @@ const fixture = Effect.fn("fixture")(function* (
       starts.push("stop");
     }),
   };
+  const updateSettings = (
+    patch: Parameters<ServerSettings.ServerSettingsService["Service"]["updateSettings"]>[0],
+  ) =>
+    Ref.updateAndGet(settings, (current) => applyServerSettingsPatch(current, patch)).pipe(
+      Effect.tap((next) => PubSub.publish(settingsUpdates, next)),
+    );
   const service = yield* DeviceService.makeWithHosts(
     new Map([[host.id, host]]),
     undefined,
     () => Effect.succeed("/host.json"),
     installTool,
+    options.launchers,
   ).pipe(
     Effect.provide(NodeCrypto.layer),
     Effect.provideService(DeviceHost.DeviceHost, host),
@@ -390,17 +425,11 @@ const fixture = Effect.fn("fixture")(function* (
         start: Effect.void,
         ready: Effect.void,
         getSettings: Ref.get(settings),
-        updateSettings: (patch) =>
-          Ref.updateAndGet(settings, (current) => ({
-            ...current,
-            enableDeviceSupport: patch.enableDeviceSupport ?? current.enableDeviceSupport,
-            enableAgentDeviceAccess:
-              patch.enableAgentDeviceAccess ?? current.enableAgentDeviceAccess,
-            deviceOnboardingCompleted:
-              patch.deviceOnboardingCompleted ?? current.deviceOnboardingCompleted,
-          })),
-        streamChanges: Stream.empty,
-        subscribeChanges: Effect.succeed(Stream.empty),
+        updateSettings,
+        streamChanges: Stream.fromPubSub(settingsUpdates),
+        subscribeChanges: PubSub.subscribe(settingsUpdates).pipe(
+          Effect.map(Stream.fromSubscription),
+        ),
       }),
     ),
   );
@@ -411,11 +440,14 @@ const fixture = Effect.fn("fixture")(function* (
   return {
     service,
     host,
+    summaryReads,
     starts,
     agentStarts,
     agentStops,
     requests,
     settings,
+    updateSettings,
+    suspended,
     closedSessions,
     connection,
     devices,
@@ -556,8 +588,10 @@ describe("device setup consent", () => {
 
   it.effect("listing and provider startup do not start helpers before consent", () =>
     Effect.gen(function* () {
-      const { service, starts, requests } = yield* fixture();
+      const { service, starts, requests, summaryReads } = yield* fixture();
       expect((yield* service.list).hostStatus).toBe("disabled");
+      yield* service.inspect;
+      expect(summaryReads).toEqual([]);
       expect(yield* service.readinessIfSupported()).toBeNull();
       const readiness = yield* service.readiness().pipe(Effect.result);
       expect(readiness._tag).toBe("Failure");
@@ -1370,7 +1404,14 @@ it.effect.each(["shutdown", "close"] as const)(
       yield* Fiber.join(binding);
       yield* Fiber.await(retiring);
       expect(launchers).toEqual(new Set());
-    }).pipe(Effect.provide(ServerSettings.layerTest({ enableDeviceSupport: true }))),
+    }).pipe(
+      Effect.provide(
+        ServerSettings.layerTest({
+          enableDeviceSupport: true,
+          enableAgentDeviceAccess: true,
+        }),
+      ),
+    ),
 );
 
 it.effect("leaves a session its host leases to every thread open when one thread closes", () =>
@@ -1679,12 +1720,13 @@ it.effect("retry keeps device and agent consent unchanged", () =>
 it.effect("failed read-only discovery preserves lifecycle status and installed inventory", () =>
   Effect.gen(function* () {
     const { service, starts } = yield* fixture(Effect.void, undefined, false, undefined, true);
+    const before = yield* service.configure({ enabled: true });
     const state = yield* service.inspect;
     expect(state.supportsToolInspection).toBe(true);
-    expect(state.hostStatus).toBe("disabled");
+    expect(state.hostStatus).toBe(before.hostStatus);
     expect(state.hosts[0]?.hubInstalled).toBe(true);
     expect(state.hosts[0]?.toolInspectionError).toContain("Reconnect the host");
-    expect(starts).toEqual([]);
+    expect(starts).toEqual(["start"]);
   }),
 );
 
@@ -1757,9 +1799,12 @@ it.effect("reconciles SSH host settings without publishing no-op changes", () =>
     const fs = yield* FileSystem.FileSystem;
     const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-device-reconcile-" });
     const settings = yield* ServerSettings.ServerSettingsService;
+    yield* settings.updateSettings({ enableDeviceSupport: true });
     // Each change is acknowledged after reconciliation consumed it, so no-ops are observable.
     const changes = yield* Queue.unbounded<{ value: Settings; done: Deferred.Deferred<void> }>();
     const removedFiles: string[] = [];
+    const sshCalls: string[] = [];
+    let localInspections = 0;
     const localHost: DeviceHost.DeviceHost["Service"] = {
       id: LOCAL_DEVICE_HOST_ID,
       label: "This machine",
@@ -1770,6 +1815,10 @@ it.effect("reconciles SSH host settings without publishing no-op changes", () =>
         platforms: [],
         hubInstalled: false,
         agentDeviceInstalled: false,
+      }),
+      inspect: Effect.suspend(() => {
+        localInspections++;
+        return localHost.summary;
       }),
       platformAvailability: (platform) => Effect.succeed({ platform, available: false }),
       current: Effect.succeed(null),
@@ -1809,9 +1858,10 @@ it.effect("reconciles SSH host settings without publishing no-op changes", () =>
       ),
       Effect.provideService(
         ChildProcessSpawner.ChildProcessSpawner,
-        ChildProcessSpawner.make(() =>
-          Effect.succeed(
-            ChildProcessSpawner.makeHandle({
+        ChildProcessSpawner.make((command) =>
+          Effect.sync(() => {
+            if (command._tag === "StandardCommand") sshCalls.push(command.args.join(" "));
+            return ChildProcessSpawner.makeHandle({
               pid: ChildProcessSpawner.ProcessId(123),
               stdout: Stream.make(new TextEncoder().encode("hostname 192.0.2.1\nport 22\n")),
               stderr: Stream.empty,
@@ -1823,8 +1873,8 @@ it.effect("reconciles SSH host settings without publishing no-op changes", () =>
               getInputFd: () => Sink.drain,
               getOutputFd: () => Stream.empty,
               unref: Effect.succeed(Effect.void),
-            }),
-          ),
+            });
+          }),
         ),
       ),
       Effect.provide(Layer.mergeAll(ServerConfig.layerTest(baseDir, baseDir), NetService.layer)),
@@ -1855,6 +1905,44 @@ it.effect("reconciles SSH host settings without publishing no-op changes", () =>
     expect(removed.hosts.map((entry) => entry.id)).toEqual([LOCAL_DEVICE_HOST_ID]);
     expect(removed.hostStatuses[host.id]).toBeUndefined();
     expect(removedFiles).toHaveLength(1);
+
+    yield* update([host]);
+    yield* service.configure({ enabled: false });
+    yield* update([]);
+    expect(removedFiles).toHaveLength(2);
+    expect((yield* service.configure({ enabled: true })).hosts.map((entry) => entry.id)).toEqual([
+      LOCAL_DEVICE_HOST_ID,
+    ]);
+
+    yield* update([host]);
+    yield* service.configure({ enabled: false });
+    // The enable RPC must also reconcile when the settings watcher has not caught up.
+    yield* settings.updateSettings({ deviceHosts: [] });
+    sshCalls.length = 0;
+    expect((yield* service.configure({ enabled: true })).hosts.map((entry) => entry.id)).toEqual([
+      LOCAL_DEVICE_HOST_ID,
+    ]);
+    expect(sshCalls).toEqual([]);
+
+    yield* update([host]);
+    yield* service.configure({ enabled: false });
+    // The controlled watcher gets no notification until after the first enabled read.
+    yield* settings.updateSettings({
+      deviceHosts: [],
+      enableDeviceSupport: true,
+      enableAgentDeviceAccess: true,
+      deviceOnboardingCompleted: true,
+    });
+    sshCalls.length = 0;
+    const inspected = yield* service.inspect;
+    expect(inspected).toMatchObject({
+      hostStatus: "idle",
+      agentAccessEnabled: true,
+      onboardingCompleted: true,
+    });
+    expect(inspected.hosts.map((entry) => entry.id)).toEqual([LOCAL_DEVICE_HOST_ID]);
+    expect(localInspections).toBe(1);
+    expect(sshCalls).toEqual([]);
   }).pipe(
     Effect.scoped,
     Effect.provide(
@@ -1963,6 +2051,11 @@ describe("agent session release on close", () => {
       const other = ThreadId.make("other");
       const session = yield* openClaim(service, threadId);
       yield* openClaim(service, other, session.deviceId);
+      const shutdown = yield* service
+        .close({ threadId, deviceId: session.deviceId, shutdown: true }, { ownClaimsOnly: true })
+        .pipe(Effect.result);
+      expect(shutdown._tag).toBe("Failure");
+      expect(closedSessions).toEqual([]);
       yield* service.close({ threadId, deviceId: session.deviceId });
       yield* service.close({ threadId, deviceId: session.deviceId });
       const name = yield* agentDeviceSession(threadId, session.hostId, session.deviceId).pipe(
@@ -1980,6 +2073,416 @@ describe("agent session release on close", () => {
       expect(state.sessions.map((entry) => entry.threadId)).toEqual([other]);
       expect(state.devices.find((entry) => entry.id === session.deviceId)?.booted).toBe(true);
       expect(requests.some((url) => url.endsWith("/shutdown"))).toBe(false);
+    }),
+  );
+
+  it.effect.each([
+    [false, false],
+    [false, true],
+    [true, false],
+    [true, true],
+  ] as const)(
+    "revokes Device access while retaining release, direct=%s agentOnly=%s",
+    ([direct, agentOnly]) =>
+      Effect.gen(function* () {
+        const bound = new Set<string>();
+        const pruned = yield* Deferred.make<void>();
+        const { service, updateSettings, suspended, closedSessions, starts, agentStops } =
+          yield* fixture(undefined, undefined, undefined, undefined, undefined, undefined, {
+            launchers: {
+              bind: ({ session }) =>
+                Effect.sync(() => {
+                  bound.add(session);
+                  return session;
+                }),
+              prune: (live) =>
+                Effect.sync(() => {
+                  for (const name of bound) if (!live.has(name)) bound.delete(name);
+                }).pipe(
+                  Effect.andThen(
+                    bound.size > 0 && live.size === 0
+                      ? Deferred.succeed(pruned, undefined)
+                      : Effect.void,
+                  ),
+                ),
+            },
+          });
+        yield* service.configure({ enabled: true, agentAccessEnabled: true });
+        const threadId = ThreadId.make("revoked-device");
+        const opened = yield* openClaim(service, threadId);
+        const target = {
+          threadId,
+          hostId: opened.hostId,
+          deviceId: opened.deviceId,
+          targetArgs: [],
+        };
+        expect(Option.isSome(yield* service.agentLauncher(target))).toBe(true);
+        if (direct) {
+          yield* updateSettings(
+            agentOnly ? { enableAgentDeviceAccess: false } : { enableDeviceSupport: false },
+          );
+        } else {
+          yield* service.configure(agentOnly ? { agentAccessEnabled: false } : { enabled: false });
+        }
+        yield* Deferred.await(suspended);
+        expect(yield* service.currentReadiness()).toBeNull();
+        yield* Deferred.await(pruned);
+        expect(bound.size).toBe(0);
+        expect(yield* service.agentLauncher(target)).toEqual(Option.none());
+        yield* service.close({ threadId }, { ownClaimsOnly: true });
+        expect(closedSessions).toHaveLength(1);
+        expect(agentOnly ? agentStops : starts.filter((event) => event === "stop")).toHaveLength(1);
+      }),
+  );
+
+  it.effect.each([false, true])(
+    "recovers a retained interactive viewer claim when Device testing is re-enabled with agent access off (direct=%s)",
+    (direct) =>
+      Effect.gen(function* () {
+        const { service, host, starts, updateSettings } = yield* fixture();
+        yield* service.configure({ enabled: true, agentAccessEnabled: false });
+        const threadId = ThreadId.make("retained-viewer");
+        yield* openClaim(service, threadId);
+
+        const setEnabled = (enabled: boolean) =>
+          direct
+            ? updateSettings({ enableDeviceSupport: enabled }).pipe(Effect.andThen(service.list))
+            : service.configure({ enabled });
+        yield* setEnabled(false);
+        expect(yield* service.currentReadiness(host.id)).toBeNull();
+
+        const resumed = yield* setEnabled(true);
+        expect(resumed.devices.length).toBeGreaterThan(0);
+        expect(resumed.hostStatuses[host.id]).toEqual({ status: "ready" });
+        expect(yield* service.sessionsForThread(threadId)).toHaveLength(1);
+        expect(yield* service.currentReadiness(host.id)).not.toBeNull();
+        yield* service.close({ threadId }, { ownClaimsOnly: true });
+        expect(starts).not.toContain("stop");
+      }),
+  );
+
+  it.effect(
+    "keeps agent suspension after toggling Device testing until the last claim closes",
+    () =>
+      Effect.gen(function* () {
+        const { service, host, starts, agentStops } = yield* fixture();
+        yield* service.configure({ enabled: true, agentAccessEnabled: true });
+        const threadId = ThreadId.make("retained-agent");
+        yield* openClaim(service, threadId);
+
+        yield* service.configure({ agentAccessEnabled: false });
+        yield* service.configure({ enabled: false });
+        yield* service.configure({ enabled: true });
+
+        expect(yield* service.currentReadiness(host.id)).toBeNull();
+        expect(yield* Effect.flip(service.readiness(host.id))).toMatchObject({
+          _tag: "DeviceHostUnavailableError",
+          reason: "This device host is suspended while its remaining claims close.",
+        });
+        yield* service.close({ threadId }, { ownClaimsOnly: true });
+        expect(agentStops).toEqual(["stop"]);
+        expect(starts).not.toContain("stop");
+        expect(yield* service.currentReadiness(host.id)).not.toBeNull();
+      }),
+  );
+
+  it.effect.each(["failure", "interruption", "project revocation", "claim closure"] as const)(
+    "preserves a prior authorized launcher when a repeat bind fails on the same claim (%s)",
+    (event) =>
+      Effect.gen(function* () {
+        const entered = yield* Deferred.make<void>();
+        const resume = yield* Deferred.make<void>();
+        const bound = new Set<string>();
+        let repeat = false;
+        const { service, updateSettings } = yield* fixture(
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          {
+            launchers: {
+              bind: ({ session }) =>
+                Effect.gen(function* () {
+                  if (repeat) {
+                    yield* Deferred.succeed(entered, undefined);
+                    yield* Deferred.await(resume);
+                    if (event === "failure") {
+                      return yield* new DeviceOperationError({
+                        operation: "open",
+                        reason: "request_failed",
+                        cause: "Bind failed before writing",
+                      });
+                    }
+                  }
+                  bound.add(session);
+                  return session;
+                }),
+              prune: (live) =>
+                Effect.sync(() => {
+                  for (const session of bound) if (!live.has(session)) bound.delete(session);
+                }),
+            },
+          },
+        );
+        const projectId = ProjectId.make("repeat-bind");
+        const siblingId = ProjectId.make("repeat-bind-sibling");
+        const setAccess = (enableAgentDeviceAccess: boolean) =>
+          updateSettings({
+            projectSettingsOverrides: {
+              [projectId]: { enableAgentDeviceAccess },
+              [siblingId]: { enableAgentDeviceAccess: true },
+            },
+          });
+        yield* setAccess(true);
+        yield* service.configure({ enabled: true, agentAccessEnabled: false });
+        const first = yield* openClaim(service, ThreadId.make(projectId));
+        const sibling = yield* openClaim(service, ThreadId.make(siblingId), first.deviceId);
+        const target = { ...first, targetArgs: [], projectId };
+        const prior = yield* service.agentLauncher(target);
+        const retained = yield* service.agentLauncher({
+          ...sibling,
+          targetArgs: [],
+          projectId: siblingId,
+        });
+        expect([...bound]).toHaveLength(2);
+
+        repeat = true;
+        const binding = yield* service.agentLauncher(target).pipe(Effect.forkScoped);
+        yield* Deferred.await(entered);
+        const closing = yield* Effect.gen(function* () {
+          if (event === "project revocation") yield* setAccess(false);
+          if (event === "interruption") binding.interruptUnsafe();
+          if (event !== "claim closure") return undefined;
+          const updates = yield* service.subscribe;
+          const fiber = yield* service
+            .close({ threadId: first.threadId }, { ownClaimsOnly: true })
+            .pipe(Effect.forkScoped);
+          const updated = yield* PubSub.take(updates);
+          expect(updated.sessions.map((session) => session.threadId)).toEqual([sibling.threadId]);
+          yield* TestClock.adjust(0);
+          expect(yield* service.sessionsForThread(first.threadId)).toEqual([]);
+          return fiber;
+        }).pipe(Effect.ensuring(Deferred.succeed(resume, undefined)));
+
+        if (event === "interruption") {
+          expect(Exit.hasInterrupts(yield* Fiber.await(binding))).toBe(true);
+        } else if (event === "failure") {
+          expect(Exit.isFailure(yield* Fiber.await(binding))).toBe(true);
+        } else {
+          expect(yield* Fiber.join(binding)).toEqual(Option.none());
+        }
+        expect([...bound]).toEqual(
+          event === "failure" || event === "interruption"
+            ? [...Option.toArray(prior), ...Option.toArray(retained)]
+            : Option.toArray(retained),
+        );
+        if (closing) yield* Fiber.join(closing);
+      }),
+  );
+
+  it.effect("revokes only the affected project's launcher after an override changes", () =>
+    Effect.gen(function* () {
+      const bound = new Set<string>();
+      const { service, updateSettings } = yield* fixture(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          launchers: {
+            bind: ({ session }) =>
+              Effect.sync(() => {
+                bound.add(session);
+                return session;
+              }),
+            prune: (live) =>
+              Effect.sync(() => {
+                for (const name of bound) if (!live.has(name)) bound.delete(name);
+              }),
+          },
+        },
+      );
+      const a = ProjectId.make("project-a");
+      const b = ProjectId.make("project-b");
+      yield* updateSettings({
+        projectSettingsOverrides: {
+          [a]: { enableAgentDeviceAccess: true },
+          [b]: { enableAgentDeviceAccess: true },
+        },
+      });
+      yield* service.configure({ enabled: true, agentAccessEnabled: false });
+      const first = yield* openClaim(service, ThreadId.make(a));
+      const second = yield* openClaim(service, ThreadId.make(b), first.deviceId);
+      yield* service.agentLauncher({
+        ...first,
+        targetArgs: [],
+        projectId: a,
+      });
+      yield* service.agentLauncher({
+        ...second,
+        targetArgs: [],
+        projectId: b,
+      });
+      const [, retained] = [...bound];
+      expect(bound.size).toBe(2);
+      yield* updateSettings({
+        projectSettingsOverrides: {
+          [a]: { enableAgentDeviceAccess: false },
+          [b]: { enableAgentDeviceAccess: true },
+        },
+      });
+      yield* TestClock.adjust(0);
+      expect([...bound]).toEqual([retained]);
+    }),
+  );
+
+  it.effect.each(["project revocation", "interruption"] as const)(
+    "retires a launcher bound during %s without affecting a sibling",
+    (event) =>
+      Effect.gen(function* () {
+        const entered = yield* Deferred.make<void>();
+        const resume = yield* Deferred.make<void>();
+        const bound = new Set<string>();
+        let pending = false;
+        const { service, updateSettings } = yield* fixture(
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          {
+            launchers: {
+              bind: ({ session }) =>
+                Effect.gen(function* () {
+                  bound.add(session);
+                  if (pending) {
+                    yield* Deferred.succeed(entered, undefined);
+                    yield* Deferred.await(resume);
+                  }
+                  return session;
+                }),
+              prune: (live) =>
+                Effect.sync(() => {
+                  for (const session of bound) if (!live.has(session)) bound.delete(session);
+                }),
+            },
+          },
+        );
+        const a = ProjectId.make("pending-bind");
+        const b = ProjectId.make("sibling-bind");
+        const setAccess = (enableAgentDeviceAccess: boolean) =>
+          updateSettings({
+            projectSettingsOverrides: {
+              [a]: { enableAgentDeviceAccess },
+              [b]: { enableAgentDeviceAccess: true },
+            },
+          });
+        yield* setAccess(true);
+        yield* service.configure({ enabled: true, agentAccessEnabled: false });
+        const first = yield* openClaim(service, ThreadId.make(a));
+        const sibling = yield* openClaim(service, ThreadId.make(b), first.deviceId);
+        const retained = yield* service.agentLauncher({ ...sibling, targetArgs: [], projectId: b });
+        expect(Option.isSome(retained)).toBe(true);
+
+        pending = true;
+        const binding = yield* service
+          .agentLauncher({ ...first, targetArgs: [], projectId: a })
+          .pipe(Effect.forkScoped);
+        yield* Deferred.await(entered);
+        if (event === "project revocation") {
+          yield* setAccess(false);
+          yield* TestClock.adjust(0);
+        } else {
+          binding.interruptUnsafe();
+        }
+        yield* Deferred.succeed(resume, undefined);
+
+        if (event === "project revocation") {
+          expect(yield* Fiber.join(binding)).toEqual(Option.none());
+        } else {
+          expect(Exit.hasInterrupts(yield* Fiber.await(binding))).toBe(true);
+        }
+        expect([...bound]).toEqual(Option.toArray(retained));
+      }),
+  );
+
+  it.effect.each(["list", "inspect"] as const)(
+    "does not expose a retained claim when in-flight %s completes after Device is disabled",
+    (operation) =>
+      Effect.gen(function* () {
+        const inspectStarted = yield* Deferred.make<void>();
+        const finishInspect = yield* Deferred.make<void>();
+        const { service, listing } = yield* fixture(
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          {
+            onInspect: Deferred.succeed(inspectStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(finishInspect)),
+            ),
+          },
+        );
+        yield* service.configure({ enabled: true });
+        const owner = ThreadId.make("in-flight-device-read");
+        yield* openClaim(service, owner);
+        if (operation === "list") listing.hangs = true;
+        const inFlight = yield* Effect.forkScoped(service[operation]);
+        yield* Deferred.await(operation === "list" ? listing.requested : inspectStarted);
+        yield* service.configure({ enabled: false });
+        yield* Deferred.succeed(operation === "list" ? listing.resume : finishInspect, undefined);
+        expect(yield* Fiber.join(inFlight)).toMatchObject({
+          hostStatus: "disabled",
+          sessions: [],
+          devices: [],
+        });
+        expect(yield* service.sessionsForThread(owner)).toHaveLength(1);
+      }),
+  );
+
+  it.effect("retains retryable claims across hub disable without releasing a sibling", () =>
+    Effect.gen(function* () {
+      let fail = true;
+      const { service, closedSessions } = yield* fixture(
+        Effect.void,
+        undefined,
+        false,
+        undefined,
+        false,
+        undefined,
+        { onClose: Effect.sync(() => (fail ? "reject" : "ok")) },
+      );
+      yield* service.configure({ enabled: true, agentAccessEnabled: true });
+      const threadId = ThreadId.make("disabled-retry");
+      const other = ThreadId.make("disabled-other");
+      const opened = yield* openClaim(service, threadId);
+      yield* openClaim(service, other, opened.deviceId);
+      expect((yield* service.configure({ enabled: false })).sessions).toEqual([]);
+      expect(yield* service.currentReadiness()).toBeNull();
+      expect((yield* service.retryHost(opened.hostId)).sessions).toEqual([]);
+      expect(
+        Exit.isFailure(yield* Effect.exit(service.close({ threadId }, { ownClaimsOnly: true }))),
+      ).toBe(true);
+      expect(yield* service.sessionsForThread(threadId)).toEqual([opened]);
+      fail = false;
+      yield* service.close({ threadId });
+      yield* service.close({ threadId });
+      expect(yield* service.sessionsForThread(threadId)).toEqual([]);
+      expect(yield* service.sessionsForThread(other)).toHaveLength(1);
+      const own = yield* agentDeviceSession(threadId, opened.hostId, opened.deviceId).pipe(
+        Effect.provide(NodeCrypto.layer),
+      );
+      expect(closedSessions).toEqual([
+        expect.objectContaining({ id: own }),
+        expect.objectContaining({ id: own }),
+      ]);
     }),
   );
 
@@ -2085,6 +2588,298 @@ describe("agent session release on close", () => {
       expect(closedSessions).toEqual([
         expect.objectContaining({ params: expect.objectContaining({ session: after.args[3] }) }),
       ]);
+    }),
+  );
+
+  it.effect("reconnects privately on disabled SSH claim cleanup without releasing a sibling", () =>
+    Effect.gen(function* () {
+      const restore = yield* Deferred.make<void>();
+      const { service, connection, closedSessions, starts } = yield* fixture(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { releaseReconnect: Deferred.isDone(restore) },
+      );
+      connection.kind = "ssh";
+      yield* service.configure({ enabled: true, agentAccessEnabled: true });
+      const owner = ThreadId.make("disconnected-owner");
+      const sibling = ThreadId.make("disconnected-sibling");
+      const opened = yield* openClaim(service, owner);
+      yield* openClaim(service, sibling, opened.deviceId);
+      connection.online = false;
+      yield* service.configure({ enabled: false });
+      expect(
+        Exit.isFailure(
+          yield* Effect.exit(service.close({ threadId: owner }, { ownClaimsOnly: true })),
+        ),
+      ).toBe(true);
+      yield* Deferred.succeed(restore, undefined);
+      yield* service.close({ threadId: owner }, { ownClaimsOnly: true });
+      expect(closedSessions).toHaveLength(1);
+      expect(yield* service.sessionsForThread(sibling)).toHaveLength(1);
+      expect(yield* service.currentReadiness()).toBeNull();
+      expect(starts).not.toContain("stop");
+      yield* service.close({ threadId: sibling }, { ownClaimsOnly: true });
+      expect(closedSessions).toHaveLength(2);
+      expect(starts).toContain("stop");
+    }),
+  );
+
+  it.effect("denies stale target preparation after suspension with a sibling claim", () =>
+    Effect.gen(function* () {
+      const { service, agentStarts } = yield* fixture();
+      yield* service.configure({ enabled: true, agentAccessEnabled: true });
+      const owner = ThreadId.make("pending-target");
+      const sibling = ThreadId.make("sibling-target");
+      const claim = yield* openClaim(service, owner);
+      yield* openClaim(service, sibling, claim.deviceId);
+      yield* service.configure({ agentAccessEnabled: false });
+
+      const before = agentStarts.length;
+      const target = { ...claim, projectId: ProjectId.make("revoked") };
+      expect(Exit.isFailure(yield* Effect.exit(service.agentTarget(target)))).toBe(true);
+      yield* service.close(claim, { ownClaimsOnly: true });
+      expect(agentStarts).toHaveLength(before);
+      expect(yield* service.sessionsForThread(sibling)).toHaveLength(1);
+      expect(yield* service.currentReadiness()).toBeNull();
+    }),
+  );
+
+  it.effect.each(["precheck", "platform", "boot"] as const)(
+    "denies agent open after project revocation at %s",
+    (phase) =>
+      Effect.gen(function* () {
+        const projectId = ProjectId.make("revoked-open");
+        const threadId = ThreadId.make("revoked-open");
+        const entered = yield* Deferred.make<void>();
+        const resume = yield* Deferred.make<void>();
+        const pause = Deferred.succeed(entered, undefined).pipe(
+          Effect.andThen(Deferred.await(resume)),
+        );
+        const { service, updateSettings, requests, starts } = yield* fixture(
+          phase === "boot" ? pause : Effect.void,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          { onPlatformAvailability: phase === "platform" ? pause : Effect.void },
+        );
+        const setAccess = (enableAgentDeviceAccess: boolean) =>
+          updateSettings({
+            projectSettingsOverrides: { [projectId]: { enableAgentDeviceAccess } },
+          });
+        yield* setAccess(true);
+        yield* service.configure({ enabled: true, agentAccessEnabled: false });
+        expect(yield* service.agentReadinessIfSupported(undefined, { projectId })).not.toBeNull();
+        const before = starts.length;
+        if (phase === "precheck") yield* setAccess(false);
+
+        const context = { agentProjectId: projectId };
+        const opening = yield* service
+          .open({ threadId, deviceId: DeviceId.make("Pixel_API_35"), platform: "android" }, context)
+          .pipe(Effect.result, Effect.forkScoped);
+        if (phase !== "precheck") {
+          yield* Deferred.await(entered);
+          yield* setAccess(false);
+          yield* Deferred.succeed(resume, undefined);
+        }
+        const result = yield* Fiber.join(opening);
+        expect(requests.filter((url) => url.endsWith("/boot"))).toHaveLength(
+          phase === "boot" ? 1 : 0,
+        );
+        if (phase !== "boot") expect(starts).toHaveLength(before);
+        expect(yield* service.sessionsForThread(threadId)).toEqual([]);
+        expect(result).toMatchObject({
+          _tag: "Failure",
+          failure: { _tag: "DeviceHostUnavailableError" },
+        });
+      }),
+  );
+
+  it.effect("protects an interactively reused claim from agent rollback", () =>
+    Effect.gen(function* () {
+      const { service, closedSessions } = yield* fixture();
+      yield* service.configure({ enabled: true, agentAccessEnabled: true });
+      const threadId = ThreadId.make("interactive-reuse");
+      let token = -1;
+      const opened = yield* service.open(
+        { threadId, deviceId: DeviceId.make("Pixel_API_35"), platform: "android" },
+        {
+          agentProjectId: ProjectId.make("interactive-reuse"),
+          onClaimAcquired: (value) => {
+            token = value ?? -1;
+          },
+        },
+      );
+      expect(token).toBeGreaterThan(0);
+      expect(yield* service.open(opened)).toBe(opened);
+
+      const preparation = yield* service.agentLauncher({ ...opened, targetArgs: [] }).pipe(
+        Effect.onError(() =>
+          service.close(opened, { ownClaimsOnly: true, claimToken: token }).pipe(Effect.ignore),
+        ),
+        Effect.exit,
+      );
+      expect(Exit.isFailure(preparation)).toBe(true);
+      expect(yield* service.sessionsForThread(threadId)).toEqual([opened]);
+      expect(closedSessions).toEqual([]);
+    }),
+  );
+
+  it.effect("protects a reopened claim from its previous acquisition rollback", () =>
+    Effect.gen(function* () {
+      const { service, closedSessions } = yield* fixture();
+      yield* service.configure({ enabled: true, agentAccessEnabled: true });
+      const threadId = ThreadId.make("rollback-reopen");
+      const device = (yield* service.list).devices[0]!;
+      const input = {
+        threadId,
+        hostId: device.hostId,
+        deviceId: device.id,
+        platform: device.platform,
+      };
+      let token = -1;
+      const context = {
+        workspaceRoot: undefined,
+        agentProjectId: ProjectId.make("rollback-reopen"),
+        onClaimAcquired: (value: number | null) => {
+          token = value ?? -1;
+        },
+      };
+      const opened = yield* service.open(input, context);
+      yield* service.close(opened);
+      yield* service.open(opened);
+      const rollback = { ownClaimsOnly: true, claimToken: token };
+      yield* service.close(opened, rollback);
+      expect(yield* service.sessionsForThread(threadId)).toHaveLength(1);
+      expect(closedSessions).toHaveLength(1);
+      expect(token).toBeGreaterThan(0);
+    }),
+  );
+
+  it.effect("protects a reused claim once another open has prepared its launcher", () =>
+    Effect.gen(function* () {
+      const { service, closedSessions } = yield* fixture(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { launchers: { bind: () => Effect.succeed("launcher"), prune: () => Effect.void } },
+      );
+      yield* service.configure({ enabled: true, agentAccessEnabled: true });
+      const threadId = ThreadId.make("prepared-reuse");
+      const tokens: Array<number | null> = [];
+      const context = {
+        agentProjectId: ProjectId.make("prepared-reuse"),
+        onClaimAcquired: (token: number | null) => {
+          tokens.push(token);
+        },
+      };
+      const created = yield* service.open(
+        { threadId, deviceId: DeviceId.make("Pixel_API_35"), platform: "android" },
+        context,
+      );
+      const reused = yield* service.open(created, context);
+      expect(reused).toBe(created);
+      expect(tokens).toEqual([expect.any(Number), null]);
+      expect(yield* service.agentLauncher({ ...reused, targetArgs: [] })).toEqual(
+        Option.some("launcher"),
+      );
+      yield* service.close(created, { ownClaimsOnly: true, claimToken: tokens[0]! });
+      expect(yield* service.sessionsForThread(threadId)).toEqual([created]);
+      expect(closedSessions).toHaveLength(0);
+    }),
+  );
+
+  it.effect("retries a transient release failure after a recorded SSH tunnel exit", () =>
+    Effect.gen(function* () {
+      let attempts = 0;
+      let reconnects = 0;
+      const { service, connection, closedSessions, suspended } = yield* fixture(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          onClose: Effect.sync(() => (++attempts === 1 ? "http_error" : "ok")),
+          releaseReconnect: Effect.sync(() => {
+            reconnects++;
+            return true;
+          }),
+        },
+      );
+      connection.kind = "ssh";
+      yield* service.configure({ enabled: true, agentAccessEnabled: true });
+      const owner = ThreadId.make("recorded-exit");
+      const sibling = ThreadId.make("recorded-exit-sibling");
+      const opened = yield* openClaim(service, owner);
+      const retained = yield* openClaim(service, sibling, opened.deviceId);
+      yield* service.configure({ enabled: false });
+      yield* Deferred.await(suspended);
+      connection.online = false;
+
+      yield* service.close({ threadId: owner }, { ownClaimsOnly: true });
+      expect(reconnects).toBe(1);
+      expect(closedSessions).toHaveLength(2);
+      expect(closedSessions[0]).toEqual(closedSessions[1]);
+      expect(yield* service.sessionsForThread(owner)).toEqual([]);
+      expect(yield* service.sessionsForThread(sibling)).toEqual([retained]);
+    }),
+  );
+
+  it.effect("retries a silent SSH tunnel drop during suspended release", () =>
+    Effect.gen(function* () {
+      let tunnelDropped = false;
+      let reconnects = 0;
+      const { service, connection, starts, closedSessions } = yield* fixture(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          onClose: Effect.sync(() => (tunnelDropped ? "http_error" : "ok")),
+          releaseReconnect: Effect.sync(() => {
+            reconnects++;
+            tunnelDropped = false;
+            return true;
+          }),
+        },
+      );
+      connection.kind = "ssh";
+      yield* service.configure({ enabled: true, agentAccessEnabled: true });
+      const owner = ThreadId.make("silent-drop");
+      const sibling = ThreadId.make("silent-drop-sibling");
+      const opened = yield* openClaim(service, owner);
+      yield* openClaim(service, sibling, opened.deviceId);
+      yield* service.configure({ enabled: false });
+      tunnelDropped = true;
+      expect(reconnects).toBe(0);
+      yield* service.close({ threadId: owner }, { ownClaimsOnly: true });
+      expect(reconnects).toBe(1);
+      expect(yield* service.sessionsForThread(sibling)).toHaveLength(1);
+      expect(yield* service.currentReadiness()).toBeNull();
+      expect(starts).not.toContain("stop");
+      yield* service.close({ threadId: sibling }, { ownClaimsOnly: true });
+      const ownerName = yield* agentDeviceSession(owner, opened.hostId, opened.deviceId).pipe(
+        Effect.provide(NodeCrypto.layer),
+      );
+      const siblingName = yield* agentDeviceSession(sibling, opened.hostId, opened.deviceId).pipe(
+        Effect.provide(NodeCrypto.layer),
+      );
+      expect(
+        closedSessions.map((body) => (body as { params: { session: string } }).params.session),
+      ).toEqual([ownerName, ownerName, siblingName]);
+      expect(starts).toContain("stop");
     }),
   );
 

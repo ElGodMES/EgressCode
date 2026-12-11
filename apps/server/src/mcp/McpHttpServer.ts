@@ -40,6 +40,7 @@ import { parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { resolveProjectSettings } from "@egresscode/shared/projectSettings";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as HtmlRender from "../htmlRender/HtmlRender.ts";
 import * as MilestoneEvents from "../milestones/MilestoneEvents.ts";
@@ -324,7 +325,8 @@ const withSenderThread = (
 const linkedEnvironmentsOff = HttpServerResponse.jsonUnsafe(
   {
     error: "linked_environments_off",
-    message: "Linked environments is off on this machine. Turn it on in its Settings → Labs.",
+    message:
+      "Linked environments is off on this machine. Turn it on in its Settings → System & iPhone → Advanced → Sharing → Linked environments.",
   },
   { status: 403, headers: { "cache-control": "no-store" } },
 );
@@ -334,10 +336,8 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   const clients = yield* Effect.serviceOption(McpClientAuthenticator);
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimeModeCeiling = serverSettings.managedPolicy?.limits?.maxRuntimeMode;
-  const linksEnabled = serverSettings.getSettings.pipe(
-    Effect.map((settings) => settings.linkedEnvironmentsEnabled),
-    Effect.orElseSucceed(() => false),
-  );
+  const liveSettings = serverSettings.getSettings.pipe(Effect.option);
+  const projects = yield* Effect.serviceOption(ProjectService.ProjectService);
   const pullRequests = yield* Effect.serviceOption(PullRequestService.PullRequestService);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
@@ -380,6 +380,39 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
             Effect.orElseSucceed(() => undefined),
           ),
   });
+  const allowsDevice = Effect.fn("McpHttpServer.allowsDevice")(
+    function* (
+      scope: McpInvocationContext.McpInvocationScope,
+      settings: Option.Option<
+        Effect.Success<ServerSettings.ServerSettingsService["Service"]["getSettings"]>
+      >,
+    ) {
+      if (
+        scope.thread === undefined ||
+        Option.isNone(settings) ||
+        settings.value.enableDeviceSupport !== true ||
+        Option.isNone(projections)
+      )
+        return false;
+      const thread = yield* projections.value.getThread(scope.thread.threadId);
+      if (
+        Object.values(settings.value.projectSettingsOverrides).some(
+          (entry) => entry.enableAgentDeviceAccess !== undefined,
+        )
+      ) {
+        if (
+          Option.isNone(projects) ||
+          Option.isNone(yield* projects.value.getById(thread.projectId))
+        )
+          return false;
+      }
+      return (
+        resolveProjectSettings(settings.value, thread.projectId).settings
+          .enableAgentDeviceAccess === true
+      );
+    },
+    Effect.orElseSucceed(() => false),
+  );
   const authenticateRequest = Effect.fn("McpHttpServer.authenticateRequest")(function* (
     request: HttpServerRequest.HttpServerRequest,
   ) {
@@ -410,14 +443,26 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const asked = withModeLimit(withSenderThread(invocation, request), request);
     if (asked === undefined) return invalidModeLimit;
     const limited = McpInvocationContext.withRuntimeModeCeiling(asked, runtimeModeCeiling);
-    const linkedEnvironments = yield* linksEnabled;
+    const settings = yield* liveSettings;
+    const linkedEnvironments =
+      Option.isSome(settings) && settings.value.linkedEnvironmentsEnabled === true;
     if (limited.client?.linked === true && !linkedEnvironments) return linkedEnvironmentsOff;
+    const capabilities =
+      limited.capabilities.has("device") && !(yield* allowsDevice(limited, settings))
+        ? new Set([...limited.capabilities].filter((capability) => capability !== "device"))
+        : limited.capabilities;
     const origin = Option.getOrUndefined(Option.map(requestUrl(request), (url) => url.origin));
     const forge =
       limited.thread === undefined
         ? undefined
         : yield* Cache.get(forgeOfThread, limited.thread.threadId);
-    return { ...limited, linkedEnvironments, origin, ...(forge === undefined ? {} : { forge }) };
+    return {
+      ...limited,
+      capabilities,
+      linkedEnvironments,
+      origin,
+      ...(forge === undefined ? {} : { forge }),
+    };
   });
   // Untraced: a span here would wrap the tool call; the HTTP server span already covers it.
   return Effect.fnUntraced(function* (httpEffect) {
@@ -2257,9 +2302,30 @@ const layerDeviceScreenshotRegistration = imageToolRegistration(
   DeviceHandlers.layerScreenshot,
 );
 
+const deviceToolNames = new Set([
+  ...Object.keys(DeviceStandardToolkit.tools),
+  DeviceScreenshotTool.name,
+]);
+
+const isDeviceToolDiscoverable = (
+  scope: McpInvocationContext.McpInvocationScope | undefined,
+  name: string,
+) =>
+  !deviceToolNames.has(name) || (scope?.thread !== undefined && scope.capabilities.has("device"));
+
 export const layerDeviceToolkit = Layer.mergeAll(
   layerDeviceStandardToolkitRegistration,
   layerDeviceScreenshotRegistration,
+  McpServer.visibility(
+    Effect.succeed(({ method, target }: McpServer.MiddlewareOptions) =>
+      method !== "tools/list" || !deviceToolNames.has(target)
+        ? Effect.succeed(true)
+        : Effect.serviceOption(McpInvocationContext.McpInvocationContext).pipe(
+            Effect.map((scope) => isDeviceToolDiscoverable(Option.getOrUndefined(scope), target)),
+          ),
+    ),
+    { global: true },
+  ),
 );
 
 const layerComputerToolkit = Layer.mergeAll(
@@ -2604,8 +2670,10 @@ const layerToolExposure = Layer.effect(
         return yield* exposure
           .search(providerSessionId, query, toolExposureRoles(roles))
           .pipe(
-            Effect.provideService(ToolSearchCatalogFilter, (tool) =>
-              isToolListedForLineage(roles, tool),
+            Effect.provideService(
+              ToolSearchCatalogFilter,
+              (tool) =>
+                isDeviceToolDiscoverable(scope.value, tool) && isToolListedForLineage(roles, tool),
             ),
           );
       }),

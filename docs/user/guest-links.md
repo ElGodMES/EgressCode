@@ -6,11 +6,15 @@ until you send or dismiss it.
 
 ## Share a thread
 
-Guest links are a beta. Turn on **Settings → Labs → Guest links** for the machine that runs the
-thread. They also need [EC Connect](./remote-access.md): sign in and link that machine, because the
+Guest links are off by default. On web or desktop, go to **Settings → System & iPhone →
+Advanced → Sharing → Guest links** and turn them on for the machine that runs the thread.
+Once it’s on for that machine, you can also share threads from the iPhone companion.
+Guest links also need [EC Connect](./remote-access.md): sign in and link that machine, because the
 link points at its EC Connect address. The machine must stay online while the guest uses it.
-While the setting is off, every guest link on that machine stops working; links that have not
-expired work again when you turn it back on.
+While the setting is off, you can't create new links and guests can't use existing ones.
+You can still inspect an existing share from its thread and choose **Stop sharing** to revoke
+that link individually, even while sharing is off. Unrevoked links that have not expired
+work again when you turn the setting back on.
 
 1. Right-click the thread in the sidebar and choose **Share with guest**. It is also in the thread
    menu and the command palette. In the mobile app, long-press the thread in the list.

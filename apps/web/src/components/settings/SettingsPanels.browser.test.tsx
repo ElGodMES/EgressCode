@@ -347,7 +347,7 @@ it("offers pairing and authorized clients only for the project machine", async (
     .not.toBeInTheDocument();
 });
 
-it("opens System Advanced when archived threads are the only advanced activity", async () => {
+it("keeps System Advanced closed until opened even when archived threads exist", async () => {
   using stack = new DisposableStack();
   const desk = connectedEnvironment("Desk");
   setup(stack, false, [desk]);
@@ -420,8 +420,11 @@ it("opens System Advanced when archived threads are the only advanced activity",
     </SettingsScopeProvider>,
     { router: "/settings/maintenance" },
   );
+  const advanced = screen.container.querySelector<HTMLDetailsElement>("#system-advanced");
+  expect(advanced?.open).toBe(false);
+  await expect.element(screen.getByText("Archived only", { exact: true })).not.toBeInTheDocument();
+  await screen.getByText("Advanced", { exact: true }).click();
   await expect.element(screen.getByText("Archived only", { exact: true })).toBeVisible();
-  expect(screen.container.querySelector<HTMLDetailsElement>("#system-advanced")?.open).toBe(true);
 });
 
 function customBudgetEnvironment(

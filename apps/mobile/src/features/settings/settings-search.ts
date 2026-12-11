@@ -198,8 +198,6 @@ const SETTINGS_SEARCH_TERMS = {
   ],
   SettingsLabs: [
     msg("beta", { $context: "settings search keyword" }),
-    msg("linked environments", { $context: "settings search keyword" }),
-    msg("link machine", { $context: "settings search keyword" }),
     msg("fast worktree checkout", { $context: "settings search keyword" }),
     msg("clone cache", { $context: "settings search keyword" }),
   ],
@@ -242,7 +240,12 @@ export interface SettingsSearchSection<Row extends SettingsSearchRow> {
 export function filterSettingsSections<
   Row extends SettingsSearchRow,
   Section extends SettingsSearchSection<Row>,
->(sections: readonly Section[], query: string, resolve: MessageResolver = m): Section[] {
+>(
+  sections: readonly Section[],
+  query: string,
+  resolve: MessageResolver = m,
+  availability: { readonly linkedEnvironmentsEnabled?: boolean } = {},
+): Section[] {
   const normalizedQuery = foldSearchQuery(query);
   const rows = sections.flatMap((section) =>
     section.rows.map((row) => ({ row, section: section.title })),
@@ -256,6 +259,12 @@ export function filterSettingsSections<
               row.label,
               ...(section ? [section] : []),
               ...(termsById.get(row.id) ?? []).map((term) => resolve(term)),
+              ...(row.id === "SettingsLabs" && availability.linkedEnvironmentsEnabled === true
+                ? [
+                    resolve(msg("linked environments", { $context: "settings search keyword" })),
+                    resolve(msg("link machine", { $context: "settings search keyword" })),
+                  ]
+                : []),
             ],
             options,
           ),

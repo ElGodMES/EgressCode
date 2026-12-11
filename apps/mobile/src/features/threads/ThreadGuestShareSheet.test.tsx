@@ -16,7 +16,10 @@ const { Slot, sharing, created } = vi.hoisted(() => ({
     updatedAt: "1970-01-01T00:00:00.000Z",
     command: vi.fn(),
   },
-  sharing: { messages: [] as Array<{ status: "pending" | "dismissed" }> },
+  sharing: {
+    messages: [] as Array<{ status: "pending" | "dismissed" }>,
+    enabled: true,
+  },
 }));
 
 vi.mock("react-native", () => ({
@@ -30,17 +33,39 @@ vi.mock("@react-navigation/native", () => ({
   usePreventRemove: () => {},
 }));
 vi.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }));
-vi.mock("@effect/atom-react", () => ({
-  useAtomValue: (atom: { value: unknown }, select?: (value: unknown) => unknown) =>
-    select
-      ? select(atom.value)
-      : atom.value === "thread"
-        ? { projection: { thread: { updatedAt: DateTime.makeUnsafe(created.updatedAt) } } }
-        : atom.value,
-}));
+vi.mock("@effect/atom-react", () => {
+  type FixtureAtom = { value?: unknown; read?: (get: (atom: FixtureAtom) => unknown) => unknown };
+  const read = (atom: FixtureAtom): unknown => {
+    if (atom.value === "config") {
+      return new Map([["test", { settings: { guestSharingEnabled: sharing.enabled } }]]);
+    }
+    if (atom.value === "thread") {
+      return {
+        projection: {
+          thread: {
+            updatedAt: DateTime.makeUnsafe(created.updatedAt),
+            guestShare:
+              created.share !== undefined
+                ? created.share
+                : {
+                    guestName: null,
+                    expiresAt: "1970-01-01T00:00:01.000Z",
+                    messages: sharing.messages,
+                  },
+          },
+        },
+      };
+    }
+    return atom.read ? atom.read(read) : atom.value;
+  };
+  return {
+    useAtomValue: (atom: FixtureAtom, select?: (value: unknown) => unknown) =>
+      select ? select(read(atom)) : read(atom),
+  };
+});
 vi.mock("../../state/server", () => ({
   serverEnvironment: { createGuestShare: { permissionAtom: () => ({ value: true }) } },
-  environmentServerConfigsAtom: {},
+  environmentServerConfigsAtom: { value: "config" },
 }));
 vi.mock("../../state/threads", () => ({
   environmentThreadDetails: {
@@ -48,18 +73,10 @@ vi.mock("../../state/threads", () => ({
     statusAtom: () => ({ value: "ready" }),
     errorAtom: () => ({ value: null }),
   },
+  threadEnvironment: { closeGuestShare: {} },
 }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => created.command }));
-vi.mock("./ThreadGuestShareBar", () => ({
-  useThreadGuestShare: () =>
-    created.share !== undefined
-      ? created.share
-      : {
-          guestName: null,
-          expiresAt: "1970-01-01T00:00:01.000Z",
-          messages: sharing.messages,
-        },
-}));
+vi.mock("../../state/session", () => ({ useEnvironmentScope: () => true }));
 vi.mock("../../components/ui/AppText", () => ({ AppText: Slot }));
 vi.mock("../../components/ui/Button", () => ({
   Button: ({
@@ -80,11 +97,57 @@ vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
 vi.mock("../../components/ui/AppBar", () => ({ AppBar: () => null }));
 vi.mock("../../components/ui/SheetHeader", () => ({ SheetHeader: () => null }));
 vi.mock("../../components/ui/ScreenContent", () => ({ ScreenContent: Slot }));
-vi.mock("../../components/ui/Dialog", () => ({}));
+vi.mock("../../components/ui/Dialog", () => ({
+  confirm: ({ onConfirm }: { onConfirm: () => void }) => onConfirm(),
+}));
 vi.mock("../../native/StackHeader", () => ({ NativeStackScreenOptions: () => null }));
 vi.mock("../../lib/copyTextWithHaptic", () => ({ tryCopyTextWithHaptic: () => true }));
 
 import { ThreadGuestShareSheet } from "./ThreadGuestShareSheet";
+import { ThreadGuestShareBar } from "./ThreadGuestShareBar";
+
+it("shows a paused link while preserving the owner's ability to revoke it", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(0);
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  sharing.enabled = true;
+  created.share = {
+    id: GuestShareId.make("status"),
+    host: "env.ec.test",
+    createdAt: "1970-01-01T00:00:00.000Z",
+    expiresAt: "1970-01-01T00:00:01.000Z",
+    guestName: "Sam",
+    messages: [],
+  };
+  created.command.mockClear().mockResolvedValue({ _tag: "Success", value: undefined });
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const threadRef = {
+    environmentId: EnvironmentId.make("test"),
+    threadId: ThreadId.make("thread"),
+  };
+  const renderBar = () =>
+    root.render(<ThreadGuestShareBar threadRef={threadRef} canOperateThread />);
+  try {
+    await act(renderBar);
+    expect(container.textContent).toContain("Sam is a guest");
+    sharing.enabled = false;
+    await act(renderBar);
+    expect(container.textContent).toContain("Guest link paused");
+    await act(async () => container.querySelector("button")!.click());
+    expect(created.command).toHaveBeenCalledWith({
+      environmentId: threadRef.environmentId,
+      input: { threadId: threadRef.threadId },
+    });
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    expect(container.textContent).toContain("Guest link expired");
+  } finally {
+    act(() => root.unmount());
+    sharing.enabled = true;
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
 
 it("stops treating a retained guest link as active when it expires", async () => {
   sharing.messages = [];

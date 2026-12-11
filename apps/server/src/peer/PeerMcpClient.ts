@@ -124,7 +124,7 @@ const fromLinkError = (error: PeerLinkError) =>
 const linkedEnvironmentsOffThere = new OrchestratorMcpFailure({
   code: "orchestration_error",
   message:
-    "The linked environment has Linked environments turned off. Turn it on in its Settings → Labs.",
+    "The linked environment has Linked environments turned off. Turn it on in its Settings → System & iPhone → Advanced → Sharing → Linked environments.",
 });
 
 const stoppedAnswering = new OrchestratorMcpFailure({

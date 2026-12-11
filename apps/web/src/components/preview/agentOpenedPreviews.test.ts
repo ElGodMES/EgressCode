@@ -5,6 +5,9 @@ import {
   type PreviewSessionSnapshot,
   ThreadId,
 } from "@egresscode/contracts";
+import { Atom } from "effect/reactivity";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { environmentPresentations, environmentSummaries } from "../../state/presentation";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { browserMiniPlayerSource, usePreviewMiniPlayerStore } from "../../previewMiniPlayerStore";
@@ -30,6 +33,33 @@ import {
 vi.mock("../../state/entities", () => ({
   readEnvironmentSupportsServerBrowser: () => true,
 }));
+
+const deviceWatch = vi.hoisted(() => ({ subscribe: vi.fn() }));
+vi.mock("../../state/device", async () => {
+  const { Atom, AsyncResult } = await import("effect/reactivity");
+  const pending = Atom.make(AsyncResult.initial<DeviceServiceState>());
+  return {
+    deviceEnvironment: {
+      state: (target: unknown) => {
+        deviceWatch.subscribe(target);
+        return pending;
+      },
+    },
+  };
+});
+vi.mock("../../state/presentation", async () => {
+  const { Atom } = await import("effect/reactivity");
+  return {
+    environmentPresentations: {
+      serverConfigsAtom: Atom.make(
+        new Map<EnvironmentId, { settings: { enableDeviceSupport: boolean } }>(),
+      ),
+    },
+    environmentSummaries: {
+      connectedEnvironmentIdsAtom: Atom.make<ReadonlyArray<EnvironmentId>>([]),
+    },
+  };
+});
 
 const ref = scopeThreadRef("env-1" as EnvironmentId, ThreadId.make("thread-1"));
 const threadKey = scopedThreadKey(ref);
@@ -285,6 +315,48 @@ describe("followPreviewSessions", () => {
 });
 
 describe("startAgentOpenedPreviews", () => {
+  it("watches only the opted-in environment and closes only its Device mini-player when disabled", () => {
+    setup();
+    deviceWatch.subscribe.mockClear();
+    const connected = environmentSummaries.connectedEnvironmentIdsAtom as Atom.Writable<
+      ReadonlyArray<EnvironmentId>
+    >;
+    const configs = environmentPresentations.serverConfigsAtom as unknown as Atom.Writable<
+      ReadonlyMap<EnvironmentId, { settings: { enableDeviceSupport: boolean } }>
+    >;
+    const other = scopeThreadRef("env-off" as EnvironmentId, ref.threadId);
+    const configure = (enabled: boolean) =>
+      appAtomRegistry.set(
+        configs,
+        new Map([[ref.environmentId, { settings: { enableDeviceSupport: enabled } }]]),
+      );
+    appAtomRegistry.set(connected, [ref.environmentId, other.environmentId]);
+    configure(false);
+    using _watcher = { [Symbol.dispose]: startAgentOpenedPreviews() };
+    try {
+      expect(deviceWatch.subscribe).not.toHaveBeenCalled();
+      configure(true);
+      expect(deviceWatch.subscribe.mock.calls).toEqual([
+        [{ environmentId: ref.environmentId, input: {} }],
+      ]);
+      usePreviewMiniPlayerStore.getState().open(ref, {
+        kind: "device",
+        hostId: device.hostId,
+        deviceId: device.id,
+        platform: device.platform,
+        name: device.name,
+      });
+      usePreviewMiniPlayerStore.getState().open(other, browserMiniPlayerSource("tab-other"));
+      configure(false);
+      expect(miniPlayerSource()).toBeUndefined();
+      expect(
+        usePreviewMiniPlayerStore.getState().byThreadKey[scopedThreadKey(other)]?.source.kind,
+      ).toBe("browser");
+    } finally {
+      appAtomRegistry.set(connected, []);
+      appAtomRegistry.set(configs, new Map());
+    }
+  });
   const serverEpoch = "server-a";
   const serverTab = (overrides: Partial<PreviewSessionSnapshot> = {}): PreviewSessionSnapshot => ({
     threadId: "thread-1",

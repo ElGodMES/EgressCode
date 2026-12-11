@@ -23,6 +23,7 @@ import { SymbolView } from "../../components/ui/AppSymbol";
 import * as Dialog from "../../components/ui/Dialog";
 import { m } from "../../i18n/messages";
 import { useEnvironmentScope } from "../../state/session";
+import { environmentServerConfigsAtom } from "../../state/server";
 import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { GUEST_PENDING_BUBBLE_CLASS_NAME, GuestMessageName } from "./guestMessageStyle";
@@ -67,6 +68,10 @@ export function ThreadGuestShareBar(props: {
   const { threadRef } = props;
   const gt = useGT();
   const share = useThreadGuestShare(threadRef);
+  const configs = useAtomValue(environmentServerConfigsAtom);
+  const sharingEnabled =
+    threadRef !== null &&
+    configs.get(threadRef.environmentId)?.settings.guestSharingEnabled === true;
   const closeGuestShare = useAtomCommand(threadEnvironment.closeGuestShare, "stop guest sharing");
   const [busy, setBusy] = useState(false);
   // The server keeps an expired link so waiting messages stay resolvable; the label flips when
@@ -111,9 +116,11 @@ export function ThreadGuestShareBar(props: {
       <Text className="min-w-0 flex-1 text-xs text-foreground-muted" numberOfLines={1}>
         {expiredAt === share.expiresAt
           ? gt("Guest link expired")
-          : share.guestName === null
-            ? gt("Guest link active")
-            : gt("{guestName} is a guest", { guestName: share.guestName })}
+          : !sharingEnabled
+            ? gt("Guest link paused")
+            : share.guestName === null
+              ? gt("Guest link active")
+              : gt("{guestName} is a guest", { guestName: share.guestName })}
       </Text>
       <Button label={gt("Stop sharing")} tone="text" disabled={disabled} onPress={stopSharing} />
     </View>

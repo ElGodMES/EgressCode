@@ -18,6 +18,7 @@ import { useDiffPanelSessionStore, useDiffPanelStore } from "../../diffPanelStor
 import { type ThreadPanelPresentation } from "../../rightPanelLayout";
 import {
   selectThreadPanelOpen,
+  selectThreadRightPanelState,
   type RightPanelSurface,
   useRightPanelStore,
 } from "../../rightPanelStore";
@@ -40,9 +41,11 @@ interface RightPanelActionsInput {
   readonly activeThreadRef: ScopedThreadRef | null;
   readonly activeProject: EnvironmentProject | null;
   readonly activeRightPanelSurface: RightPanelSurface | null;
+  readonly visibleSurfaces: readonly RightPanelSurface[];
   readonly activePreviewState: ThreadPreviewState;
   readonly deviceState: ReturnType<typeof useDeviceState>["state"];
   readonly deviceStateLoaded: boolean;
+  readonly deviceAvailable: boolean;
   readonly pullRequestPanelTarget: ReturnType<typeof threadPullRequestPanelTarget> | null;
   readonly threadPanelPresentation: ThreadPanelPresentation;
   readonly isServerThread: boolean;
@@ -64,6 +67,20 @@ interface RightPanelActionsInput {
   readonly closeRightPanelSurface: (surface: RightPanelSurface) => void;
 }
 
+export function moveVisibleRightPanelSurface(
+  threadRef: ScopedThreadRef,
+  visibleSurfaces: readonly RightPanelSurface[],
+  surfaceId: string,
+  toIndex: number,
+) {
+  const target = visibleSurfaces[toIndex];
+  if (!target) return;
+  const store = useRightPanelStore.getState();
+  const surfaces = selectThreadRightPanelState(store.byThreadKey, threadRef).surfaces;
+  const persistedIndex = surfaces.findIndex((surface) => surface.id === target.id);
+  if (persistedIndex !== -1) store.moveSurface(threadRef, surfaceId, persistedIndex);
+}
+
 /**
  * Opening, closing, and arranging the right panel's surfaces: browser, diff, files, pull
  * requests, device, and terminal tabs.
@@ -74,9 +91,11 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     activeThreadRef,
     activeProject,
     activeRightPanelSurface,
+    visibleSurfaces,
     activePreviewState,
     deviceState,
     deviceStateLoaded,
+    deviceAvailable,
     pullRequestPanelTarget,
     threadPanelPresentation,
     isServerThread,
@@ -152,7 +171,7 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
   };
   const addPullRequestsSurfaceStable = useStableCallback(addPullRequestsSurface);
   const addDeviceSurface = () => {
-    if (!activeThreadRef) return;
+    if (!activeThreadRef || !deviceAvailable) return;
     if (!deviceState.onboardingCompleted || deviceState.hostStatus === "disabled") {
       openDeviceSetupDialog(scopedThreadKey(activeThreadRef));
       return;
@@ -171,7 +190,11 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
         usePreviewMiniPlayerStore
           .getState()
           .open(activeThreadRef, browserMiniPlayerSource(activeRightPanelSurface.resourceId));
-      } else if (activeRightPanelSurface?.kind === "device" && activeRightPanelSurface.target) {
+      } else if (
+        deviceAvailable &&
+        activeRightPanelSurface?.kind === "device" &&
+        activeRightPanelSurface.target
+      ) {
         floatDeviceSurface(
           activeThreadRef,
           { kind: "device", ...activeRightPanelSurface.target },
@@ -252,7 +275,7 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
   const toggleRightPanelMaximizedStable = useStableCallback(toggleRightPanelMaximized);
   const moveRightPanelSurface = (surfaceId: string, toIndex: number) => {
     if (activeThreadRef)
-      useRightPanelStore.getState().moveSurface(activeThreadRef, surfaceId, toIndex);
+      moveVisibleRightPanelSurface(activeThreadRef, visibleSurfaces, surfaceId, toIndex);
   };
   const moveRightPanelSurfaceStable = useStableCallback(moveRightPanelSurface);
   const copyRightPanelFilePath = (relativePath: string) => {

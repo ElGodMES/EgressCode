@@ -172,7 +172,12 @@ function SettingsList(props: { readonly connections: readonly SettingsListRow[] 
   const query = workspace?.state.tabs.settings.query ?? "";
   const overflowRows = useOverflowRows();
   const indexSections = useSettingsIndexSections(props.connections, overflowRows);
-  const sections = filterSettingsSections(indexSections, query, m);
+  const { selectedTargets } = useSettingsEnvironmentFilter();
+  const sections = filterSettingsSections(indexSections, query, m, {
+    linkedEnvironmentsEnabled: selectedTargets.some(
+      (target) => target.serverConfig.settings.linkedEnvironmentsEnabled === true,
+    ),
+  });
 
   return (
     <View collapsable={false} className="flex-1">

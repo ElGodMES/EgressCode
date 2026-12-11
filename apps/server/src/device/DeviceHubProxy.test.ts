@@ -4,10 +4,16 @@ import {
   AuthOrchestrationOperateScope,
   AuthSessionId,
   LOCAL_DEVICE_HOST_ID,
+  ThreadId,
   type AuthEnvironmentScope,
 } from "@egresscode/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as ServerSettings from "../serverSettings.ts";
 import * as Layer from "effect/Layer";
+import * as PubSub from "effect/PubSub";
+import * as Stream from "effect/Stream";
 import { HttpClient, HttpClientResponse, HttpRouter } from "effect/http";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
@@ -27,6 +33,7 @@ const fixture = (
   upstream?: DeviceHost.DeviceHostReady["upstream"],
   stream?: ReadableStream<Uint8Array>,
   invalidated?: Promise<void>,
+  disableClaimedHost?: { direct: boolean; agentOnly: boolean },
 ) => {
   let finalized = 0;
   const requests: string[] = [];
@@ -48,6 +55,89 @@ const fixture = (
       );
     }),
   );
+  const ready: DeviceHost.DeviceHostReady = {
+    nodePath: "node",
+    hub: { origin: "http://hub.test" },
+    devices: {
+      list: Effect.succeed({
+        devices: [
+          {
+            id: "phone",
+            platform: "ios",
+            name: "Phone",
+            version: "27.0",
+            booted: true,
+            physical: false,
+          },
+        ],
+        detail: undefined,
+      }),
+      boot: () => unexpectedOperation,
+      attach: () => Effect.void,
+      shutdown: () => unexpectedOperation,
+      screenshot: () => unexpectedOperation,
+    },
+    run: () => unexpectedOperation,
+    helpers: { serveSimAxSettings: null, serveSimCli: null },
+  };
+  const disabledDeviceLayer = Layer.effect(
+    DeviceService.DeviceService,
+    Effect.gen(function* () {
+      const suspended = yield* Deferred.make<void>();
+      const host: DeviceHost.DeviceHost["Service"] = {
+        id: LOCAL_DEVICE_HOST_ID,
+        label: "Local",
+        summary: Effect.succeed({
+          id: LOCAL_DEVICE_HOST_ID,
+          kind: "local",
+          label: "Local",
+          platforms: [{ platform: "ios", available: true }],
+          hubInstalled: true,
+          agentDeviceInstalled: false,
+        }),
+        current: Effect.succeed(ready),
+        ensureReady: () => Effect.succeed(ready),
+        ensureAgentReady: () => unexpectedOperation,
+        platformAvailability: (platform) => Effect.succeed({ platform, available: true }),
+        suspendProbing: Deferred.succeed(suspended, undefined).pipe(Effect.asVoid),
+        stop: unexpectedOperation,
+        stopAgent: unexpectedOperation,
+      };
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const updates = yield* PubSub.unbounded<Effect.Success<typeof settings.getSettings>>();
+      const service = yield* DeviceService.makeWithHosts(new Map([[host.id, host]])).pipe(
+        Effect.provideService(ServerSettings.ServerSettingsService, {
+          ...settings,
+          subscribeChanges: PubSub.subscribe(updates).pipe(Effect.map(Stream.fromSubscription)),
+        }),
+      );
+      yield* service.open({ threadId: ThreadId.make("owner"), deviceId: "phone", platform: "ios" });
+      if (disableClaimedHost?.direct) {
+        const next = yield* settings.updateSettings(
+          disableClaimedHost.agentOnly
+            ? { enableAgentDeviceAccess: false }
+            : { enableDeviceSupport: false },
+        );
+        yield* PubSub.publish(updates, next);
+      } else {
+        yield* service.configure(
+          disableClaimedHost?.agentOnly ? { agentAccessEnabled: false } : { enabled: false },
+        );
+      }
+      yield* Deferred.await(suspended);
+      return service;
+    }),
+  ).pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        NodeCrypto.layer,
+        ServerSettings.layerTest({
+          enableDeviceSupport: true,
+          enableAgentDeviceAccess: true,
+        }),
+      ),
+    ),
+  );
   const { handler, dispose } = HttpRouter.toWebHandler(
     DeviceHubProxy.layer.pipe(
       Layer.provideMerge(
@@ -64,40 +154,42 @@ const fixture = (
         }),
       ),
       Layer.provideMerge(
-        Layer.mock(DeviceService.DeviceService)({
-          currentReadiness: (hostId) =>
-            Effect.succeed({
-              hostId: hostId ?? LOCAL_DEVICE_HOST_ID,
-              nodePath: "node",
-              hub: { origin: "http://hub.test" },
-              devices: {
-                list: unexpectedOperation,
-                boot: () => unexpectedOperation,
-                attach: () => unexpectedOperation,
-                shutdown: () => unexpectedOperation,
-                screenshot: () => unexpectedOperation,
-              },
-              run: () => unexpectedOperation,
-              helpers: { serveSimAxSettings: null, serveSimCli: null },
-              ...(upstream ? { upstream } : {}),
+        disableClaimedHost
+          ? disabledDeviceLayer
+          : Layer.mock(DeviceService.DeviceService)({
+              currentReadiness: (hostId) =>
+                Effect.succeed({
+                  hostId: hostId ?? LOCAL_DEVICE_HOST_ID,
+                  nodePath: "node",
+                  hub: { origin: "http://hub.test" },
+                  devices: {
+                    list: unexpectedOperation,
+                    boot: () => unexpectedOperation,
+                    attach: () => unexpectedOperation,
+                    shutdown: () => unexpectedOperation,
+                    screenshot: () => unexpectedOperation,
+                  },
+                  run: () => unexpectedOperation,
+                  helpers: { serveSimAxSettings: null, serveSimCli: null },
+                  ...(upstream ? { upstream } : {}),
+                }),
+              screenshot: (input) =>
+                Effect.sync(() => {
+                  screenshots.push(input);
+                  return {
+                    device: {
+                      hostId: input.hostId ?? LOCAL_DEVICE_HOST_ID,
+                      id: input.deviceId,
+                      platform: "ios",
+                      name: "Phone",
+                      version: "27.0",
+                      booted: true,
+                      physical: false,
+                    },
+                    png: new Uint8Array([137, 80, 78, 71]),
+                  };
+                }),
             }),
-          screenshot: (input) =>
-            Effect.sync(() => {
-              screenshots.push(input);
-              return {
-                device: {
-                  hostId: input.hostId ?? LOCAL_DEVICE_HOST_ID,
-                  id: input.deviceId,
-                  platform: "ios",
-                  name: "Phone",
-                  version: "27.0",
-                  booted: true,
-                  physical: false,
-                },
-                png: new Uint8Array([137, 80, 78, 71]),
-              };
-            }),
-        }),
       ),
       Layer.provideMerge(Layer.succeed(HttpClient.HttpClient, client)),
       Layer.provideMerge(
@@ -115,6 +207,27 @@ const fixture = (
 };
 
 describe("device hub proxy", () => {
+  it.each([
+    { direct: false, agentOnly: false },
+    { direct: false, agentOnly: true },
+    { direct: true, agentOnly: false },
+    { direct: true, agentOnly: true },
+  ])("revokes media access while retaining a claim ($direct, $agentOnly)", async (disable) => {
+    const { handler, requests } = fixture(
+      [AuthOrchestrationReadScope],
+      false,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      disable,
+    );
+    const response = await handler(new Request("http://ec.test/api/device-hub/api/devices"));
+    expect(response.status).toBe(503);
+    expect(await response.text()).toBe("Device hub is not running");
+    expect(requests).toEqual([]);
+  });
+
   it("releases the upstream response after forwarding its body and strips tickets", async () => {
     const { handler, requests, finalized } = fixture([AuthOrchestrationReadScope]);
     const response = await handler(

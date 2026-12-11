@@ -58,6 +58,7 @@ const notLinked: EnvironmentCloudLinkStateResult = {
 const makeLayerRoutes = (
   capture: (auth: EnvironmentAuth.EnvironmentAuth["Service"]) => void,
   linkState: EnvironmentCloudLinkStateResult,
+  linkedEnvironmentsEnabled: boolean,
 ) =>
   Layer.mergeAll(
     Layer.effectDiscard(
@@ -68,7 +69,7 @@ const makeLayerRoutes = (
       Layer.provide(
         McpOAuthHttp.layer.pipe(
           Layer.provide(McpOAuth.layer),
-          Layer.provide(ServerSettings.layerTest({ linkedEnvironmentsEnabled: true })),
+          Layer.provide(ServerSettings.layerTest({ linkedEnvironmentsEnabled })),
           Layer.provide(
             Layer.mock(CloudLink.CloudLink)({ linkState: () => Effect.succeed(linkState) }),
           ),
@@ -110,14 +111,19 @@ type Handler = (request: Request) => Effect.Effect<Response>;
 const withRoutes = <A, E>(
   use: (handler: Handler, auth: EnvironmentAuth.EnvironmentAuth["Service"]) => Effect.Effect<A, E>,
   linkState = notLinked,
+  linkedEnvironmentsEnabled = true,
 ) =>
   Effect.gen(function* () {
     const random = yield* SecureRandom.SecureRandom;
     const context = Context.make(SecureRandom.SecureRandom, random);
     let routerAuth: EnvironmentAuth.EnvironmentAuth["Service"] | undefined;
-    const layerRoutes = makeLayerRoutes((auth) => {
-      routerAuth = auth;
-    }, linkState);
+    const layerRoutes = makeLayerRoutes(
+      (auth) => {
+        routerAuth = auth;
+      },
+      linkState,
+      linkedEnvironmentsEnabled,
+    );
     return yield* Effect.acquireUseRelease(
       Effect.sync(() => HttpRouter.toWebHandler(layerRoutes, { disableLogger: true })),
       (web) =>
@@ -176,6 +182,27 @@ const register = (handler: Handler, redirect = REDIRECT) =>
       }),
     }),
   );
+
+it.effect("points disabled peer registration to the Sharing settings", () =>
+  withRoutes(
+    (handler) =>
+      Effect.gen(function* () {
+        const response = yield* handler(
+          postJson("/oauth/mcp/register", {
+            client_name: "Studio",
+            software_id: MCP_PEER_LINK_SOFTWARE_ID,
+            redirect_uris: [REDIRECT],
+          }),
+        );
+        expect(response.status).toBe(400);
+        expect(yield* Effect.promise(() => response.text())).toContain(
+          "Settings → System & iPhone → Advanced → Sharing → Linked environments",
+        );
+      }),
+    notLinked,
+    false,
+  ),
+);
 
 const registeredClientId = (handler: Handler) =>
   register(handler).pipe(

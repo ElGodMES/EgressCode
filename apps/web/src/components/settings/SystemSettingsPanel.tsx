@@ -1,15 +1,12 @@
-import { useEnvironments } from "../../state/environments";
-import { usePeerLinkHosts } from "../../state/peerLinks";
 import { ArchivedThreadsPanel } from "./ArchivedThreadsPanel";
 import { ConnectionsSettings } from "./ConnectionsSettings";
 import { RemoteAccessSettings } from "./LabsSettingsPanel";
-import { ScheduledTasksSettings, useHasScheduledTasks } from "./ScheduledTasksSettings";
+import { ScheduledTasksSettings } from "./ScheduledTasksSettings";
 import { AboutSettingsPanel, MaintenanceSettingsPanel } from "./SettingsPanels";
 
 import { ServerSettingsSectionBoundary } from "./SettingsScopeNotice";
 import { SettingsPageContainer } from "./settingsLayout";
 import { useSettingsScope } from "./SettingsScopeContext";
-import { useArchivedThreadSnapshots } from "../../lib/archivedThreadsState";
 
 export function SystemSettingsPanel(target: Parameters<typeof ScheduledTasksSettings>[0]) {
   const { scope, connectedEnvironments } = useSettingsScope();
@@ -28,20 +25,6 @@ export function SystemSettingsPanel(target: Parameters<typeof ScheduledTasksSett
 }
 
 function AvailableSystemSettings(target: Parameters<typeof ScheduledTasksSettings>[0]) {
-  const { scope } = useSettingsScope();
-  const { snapshots } = useArchivedThreadSnapshots(scope.environmentIds);
-  const hasArchivedThreads = snapshots.some(({ environmentId, snapshot }) =>
-    snapshot.threads.some(
-      (thread) =>
-        (scope.kind !== "project" && scope.kind !== "checkout") ||
-        scope.members.some(
-          (member) => member.environmentId === environmentId && member.id === thread.projectId,
-        ),
-    ),
-  );
-  const { environments } = useEnvironments();
-  const peerHosts = usePeerLinkHosts();
-  const hasTasks = useHasScheduledTasks();
   return (
     <ConnectionsSettings
       view="access"
@@ -60,12 +43,7 @@ function AvailableSystemSettings(target: Parameters<typeof ScheduledTasksSetting
             <RemoteAccessSettings />
           </>
         ),
-        advancedActive:
-          hasTasks ||
-          hasArchivedThreads ||
-          target.taskId !== undefined ||
-          environments.length > 1 ||
-          peerHosts.length > 0,
+        advancedActive: target.taskId !== undefined,
       }}
     />
   );

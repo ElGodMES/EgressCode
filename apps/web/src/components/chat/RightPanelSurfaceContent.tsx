@@ -63,6 +63,7 @@ interface RightPanelFileProps {
 
 export function RightPanelSurfaceContent(props: {
   readonly surface: RightPanelSurface | null;
+  readonly deviceAvailable: boolean;
   readonly activeSurfaceId: string | null;
   readonly threadRef: ScopedThreadRef;
   readonly environmentId: EnvironmentId;
@@ -222,6 +223,7 @@ export function RightPanelSurfaceContent(props: {
         />
       );
     case "device":
+      if (!props.deviceAvailable) return null;
       return (
         <Suspense fallback={null}>
           <DevicePanel

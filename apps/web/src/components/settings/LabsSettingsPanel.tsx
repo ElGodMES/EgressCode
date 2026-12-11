@@ -13,6 +13,8 @@ import { ScopedSwitch } from "./ScopedSwitch";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 import { searchableSetting } from "./settingsSearch";
 import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings";
+import { usePeerLinkHosts } from "~/state/peerLinks";
+import { LinkedEnvironmentsSettings } from "./LinkedEnvironmentsSettings";
 import { useOptionalSettingsScope, useSettingsScope } from "./SettingsScopeContext";
 import { firstManagedDenial, usePrimaryManagedPolicy } from "~/state/managedPolicy";
 
@@ -77,11 +79,29 @@ function BoringSidebarMultilineRow() {
 
 export function RemoteAccessSettings() {
   const gt = useGT();
+  const { scope } = useSettingsScope();
+  const peerHosts = usePeerLinkHosts("manage").filter((host) =>
+    scope.environmentIds.includes(host.environmentId),
+  );
+  const searchHost = peerHosts.find(
+    (host) => host.serverConfig?.settings.linkedEnvironmentsEnabled === true,
+  );
   return (
-    <SettingsSection title={gt("Sharing")}>
-      {hasCloudPublicConfig() ? <GuestLinksRowWithSignIn /> : <GuestLinksRow />}
-      <LinkedEnvironmentsRow />
-    </SettingsSection>
+    <>
+      <SettingsSection title={gt("Sharing")}>
+        {hasCloudPublicConfig() ? <GuestLinksRowWithSignIn /> : <GuestLinksRow />}
+        <LinkedEnvironmentsRow />
+      </SettingsSection>
+      {peerHosts.map((host) => (
+        <LinkedEnvironmentsSettings
+          key={host.environmentId}
+          environmentId={host.environmentId}
+          environmentLabel={peerHosts.length > 1 ? host.label : null}
+          isSearchTarget={host.environmentId === searchHost?.environmentId}
+          enabled={host.serverConfig?.settings.linkedEnvironmentsEnabled === true}
+        />
+      ))}
+    </>
   );
 }
 
@@ -159,16 +179,11 @@ function LinkedEnvironmentsRow() {
       settingKeys={["linkedEnvironmentsEnabled"]}
       description={
         <>
-          Let agents here work on your other machines, and theirs here. Turn it on for each machine,
-          then link them in{" "}
-          <Link
-            to="/settings/maintenance"
-            hash="remote-environments"
-            className="underline underline-offset-2"
-          >
-            Connections
-          </Link>
-          . While off, nothing new starts over a link; running tasks finish.
+          <T>
+            Let agents here work on your other machines, and theirs here. Turn it on for each
+            machine, then link them below. While off, nothing new starts over a link and running
+            tasks finish.
+          </T>
         </>
       }
       control={

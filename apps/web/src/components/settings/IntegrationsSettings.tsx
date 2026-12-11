@@ -49,6 +49,7 @@ import { resolveEnvironmentOptionLabel } from "~/components/BranchToolbar.logic"
 import { previewBridge } from "~/components/preview/previewBridge";
 import { cn, randomUUID } from "~/lib/utils";
 import { useEnvironments, usePrimaryEnvironment } from "~/state/environments";
+import { isDeviceWorkspaceEnabled } from "@egresscode/client-runtime/state/device";
 import { deviceEnvironment, useDeviceState } from "~/state/device";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -824,7 +825,9 @@ function DeviceIntegrationSettings() {
   const connected = selected?.connection.phase === "connected" && selected.serverConfig !== null;
   const environmentId = connected ? selected.environmentId : null;
 
-  const { state } = useDeviceState(environmentId);
+  const { state } = useDeviceState(
+    isDeviceWorkspaceEnabled(selected?.serverConfig?.settings) ? environmentId : null,
+  );
 
   return (
     <>
@@ -854,8 +857,9 @@ function DeviceIntegrationControls({
   agentAccessEnabled: boolean;
 }) {
   const canConfigure = useEnvironmentScope(environmentId, AuthSettingsWriteScope);
-  const { state, loaded } = useDeviceState(environmentId);
-  const { scope, environments, connectedEnvironments } = useSettingsScope();
+  const { scope, environments, connectedEnvironments, environment } = useSettingsScope();
+  const deviceEnabled = isDeviceWorkspaceEnabled(environment?.serverConfig?.settings);
+  const { state, loaded } = useDeviceState(deviceEnabled ? environmentId : null);
   const updateSettings = useUpdateScopedSettings();
   const projectScope = scope.kind === "project" || scope.kind === "checkout";
   const anyHubEnabled = connectedEnvironments.some(
@@ -979,14 +983,7 @@ function DeviceIntegrationControls({
             <ScopedSwitch
               settingKeys={["enableDeviceSupport"]}
               checked={enabled}
-              disabled={
-                !canConfigure ||
-                projectScope ||
-                !loaded ||
-                !environmentId ||
-                busy ||
-                pending !== null
-              }
+              disabled={!canConfigure || projectScope || !environmentId || busy || pending !== null}
               aria-label="Device hub"
               onCheckedChange={(checked) =>
                 void update("hub", {
@@ -1034,7 +1031,7 @@ function DeviceIntegrationControls({
           </>
         }
       />
-      {environmentId ? (
+      {deviceEnabled && environmentId ? (
         <DeviceHostUpdates
           state={{ ...state, hosts: state.hosts.filter((host) => host.kind === "local") }}
           environmentId={environmentId}

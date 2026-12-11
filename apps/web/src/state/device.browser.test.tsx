@@ -6,6 +6,9 @@ import {
   type DeviceServiceState,
 } from "@egresscode/contracts";
 import { scopedThreadKey } from "@egresscode/client-runtime/environment";
+import { EnvironmentRegistry } from "@egresscode/client-runtime/connection";
+import { createDeviceEnvironmentAtoms } from "@egresscode/client-runtime/state/device";
+import { Effect, Layer, Stream } from "effect";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
@@ -21,13 +24,27 @@ import { usePreviewMiniPlayerStore } from "../previewMiniPlayerStore";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { deviceEnvironment, useDeviceState } from "./device";
 
-vi.mock(import("./presentation"), async (original) => ({
-  ...(await original()),
-  environmentSummaries: {
-    ...(await original()).environmentSummaries,
-    connectedEnvironmentIdsAtom: Atom.make([EnvironmentId.make("device-loading")]),
-  },
-}));
+vi.mock(import("./presentation"), async (original) => {
+  const presentation = await original();
+  const enabled = EnvironmentId.make("device-loading");
+  const disabled = EnvironmentId.make("device-disabled");
+  return {
+    ...presentation,
+    environmentPresentations: {
+      ...presentation.environmentPresentations,
+      serverConfigsAtom: Atom.make(
+        new Map([
+          [enabled, { settings: { enableDeviceSupport: true } }],
+          [disabled, { settings: { enableDeviceSupport: false } }],
+        ]),
+      ) as unknown as typeof presentation.environmentPresentations.serverConfigsAtom,
+    },
+    environmentSummaries: {
+      ...presentation.environmentSummaries,
+      connectedEnvironmentIdsAtom: Atom.make([enabled, disabled]),
+    },
+  };
+});
 vi.mock(import("../hooks/useSettings"), () => ({
   getClientSettings: (() => ({ browserAutoShowFloatingPreview: true })) as never,
   useClientSettings: ((
@@ -86,7 +103,7 @@ it("baselines the first device snapshot without reopening dismissed devices", as
   resetDeviceSessionBaselinesForTests();
   using _baselines = { [Symbol.dispose]: resetDeviceSessionBaselinesForTests };
   const stateAtom = Atom.make<AsyncResult.AsyncResult<DeviceServiceState>>(AsyncResult.initial());
-  using _subscription = vi.spyOn(deviceEnvironment, "state").mockReturnValue(stateAtom);
+  using subscription = vi.spyOn(deviceEnvironment, "state").mockReturnValue(stateAtom);
   using _store = {
     [Symbol.dispose]: () => usePreviewMiniPlayerStore.getState().removeThread(threadRef),
   };
@@ -109,6 +126,7 @@ it("baselines the first device snapshot without reopening dismissed devices", as
   expect(usePreviewMiniPlayerStore.getState().byThreadKey[threadKey]).toBeUndefined();
   expect(initiallyLoaded).toBe(false);
   expect(loaded).toBe(true);
+  expect(subscription).not.toHaveBeenCalledWith(EnvironmentId.make("device-disabled"));
 
   await act(() => registry.set(stateAtom, AsyncResult.waiting(AsyncResult.success(snapshot))));
   expect(loaded).toBe(true);
@@ -132,6 +150,46 @@ it("baselines the first device snapshot without reopening dismissed devices", as
     platform: "ios",
     name: "Tablet",
   });
+});
+
+it("interrupts the live RPC subscription when Device is disabled", async () => {
+  let opened = false;
+  let interrupted = false;
+  const followStream = () =>
+    Stream.fromEffect(
+      Effect.sync(() => {
+        opened = true;
+      }).pipe(
+        Effect.andThen(Effect.never),
+        Effect.onInterrupt(() =>
+          Effect.sync(() => {
+            interrupted = true;
+          }),
+        ),
+      ),
+    );
+  const runtime = Atom.runtime(
+    Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
+      followStream,
+    } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]),
+  );
+  const live = createDeviceEnvironmentAtoms(runtime);
+  using _subscription = vi.spyOn(deviceEnvironment, "state").mockImplementation(live.state);
+  const registry = AtomRegistry.make();
+  using _registry = { [Symbol.dispose]: () => registry.dispose() };
+  function Probe({ enabled }: { enabled: boolean }) {
+    useDeviceState(enabled ? EnvironmentId.make("device-loading") : null);
+    return null;
+  }
+  const renderProbe = (enabled: boolean) => (
+    <RegistryContext.Provider value={registry}>
+      <Probe enabled={enabled} />
+    </RegistryContext.Provider>
+  );
+  await using screen = await render(renderProbe(true));
+  await vi.waitFor(() => expect(opened).toBe(true));
+  await screen.rerender(renderProbe(false));
+  await vi.waitFor(() => expect(interrupted).toBe(true));
 });
 
 it("reports a failed first device load and retries it", async () => {

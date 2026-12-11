@@ -391,15 +391,19 @@ function RightPanelEmptyState(props: {
       disabledReason: SURFACE_UNAVAILABLE_HINTS.pullRequests,
       onClick: props.onAddPullRequests,
     },
-    {
-      label: "Device",
-      description: "Watch an iOS Simulator or Android Emulator.",
-      icon: Smartphone,
-      shortcut: "M",
-      available: props.deviceAvailable,
-      disabledReason: SURFACE_UNAVAILABLE_HINTS.device,
-      onClick: props.onAddDevice,
-    },
+    ...(props.deviceAvailable
+      ? [
+          {
+            label: "Device",
+            description: "Watch an iOS Simulator or Android Emulator.",
+            icon: Smartphone,
+            shortcut: "M",
+            available: true,
+            disabledReason: SURFACE_UNAVAILABLE_HINTS.device,
+            onClick: props.onAddDevice,
+          },
+        ]
+      : []),
     ...(props.onAddSideChat
       ? [
           {
@@ -1047,6 +1051,7 @@ function RightPanelTab(
   return (
     <div
       data-active-tab={props.active}
+      data-surface-kind={surface.kind}
       onMouseDown={preventTabMiddleButtonDefault}
       onMouseUp={preventTabMiddleButtonDefault}
       onAuxClick={(event) => onAuxClick(event, surface)}
@@ -1075,6 +1080,15 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
   const { resolvedTheme } = useTheme();
   const tabListRef = useRef<HTMLDivElement>(null);
   const addSurfaceTriggerRef = useRef<HTMLButtonElement>(null);
+  const focusedDeviceTab = useRef(false);
+  const attachAddSurfaceTrigger = (element: HTMLButtonElement | null) => {
+    addSurfaceTriggerRef.current = element;
+    if (element === null || props.deviceAvailable || !focusedDeviceTab.current) return;
+    focusedDeviceTab.current = false;
+    queueMicrotask(() => {
+      if (element.isConnected && document.activeElement === document.body) element.focus();
+    });
+  };
   const [renamingDevice, setRenamingDevice] = useState<string | null>(null);
   const [addSurfaceMenuOpen, setAddSurfaceMenuOpen] = useState(false);
   const [tabScrollState, setTabScrollState] = useState({
@@ -1185,14 +1199,18 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
       disabledReason: SURFACE_DISABLED_REASONS.pullRequests,
       onClick: props.onAddPullRequests,
     },
-    {
-      label: "Device",
-      icon: Smartphone,
-      shortcut: "M",
-      available: props.deviceAvailable,
-      disabledReason: SURFACE_DISABLED_REASONS.device,
-      onClick: props.onAddDevice,
-    },
+    ...(props.deviceAvailable
+      ? [
+          {
+            label: "Device",
+            icon: Smartphone,
+            shortcut: "M",
+            available: true,
+            disabledReason: SURFACE_DISABLED_REASONS.device,
+            onClick: props.onAddDevice,
+          },
+        ]
+      : []),
     ...(props.onAddSideChat
       ? [
           {
@@ -1394,6 +1412,12 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
           props.mode === "inline" && props.maximized && COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
         )}
         data-right-panel-tabbar
+        onFocusCapture={(event) => {
+          focusedDeviceTab.current = Boolean(event.target.closest('[data-surface-kind="device"]'));
+        }}
+        onBlurCapture={(event) => {
+          if (event.relatedTarget) focusedDeviceTab.current = false;
+        }}
       >
         <ScrollArea
           radius="none"
@@ -1450,7 +1474,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
             {props.open !== false ? (
               <Menu open={addSurfaceMenuOpen} onOpenChange={setAddSurfaceMenuOpen}>
                 <MenuTrigger
-                  ref={addSurfaceTriggerRef}
+                  ref={attachAddSurfaceTrigger}
                   render={
                     <Button
                       aria-label="Add panel surface"

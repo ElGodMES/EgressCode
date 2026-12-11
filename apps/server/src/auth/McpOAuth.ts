@@ -351,7 +351,7 @@ const make = Effect.gen(function* () {
         return yield* new AuthMcpRegistrationError({
           error: "invalid_client_metadata",
           error_description:
-            "Linked environments is off on that machine. Turn it on in its Settings → Labs.",
+            "Linked environments is off on that machine. Turn it on in its Settings → System & iPhone → Advanced → Sharing → Linked environments.",
         });
       }
       const clientId = yield* signClientId(name, redirectUris, peerLink);

@@ -78,7 +78,6 @@ describe("filterSettingsSections", () => {
   it.each([
     ["labs", "SettingsLabs"],
     ["beta", "SettingsLabs"],
-    ["linked environments", "SettingsLabs"],
     ["scheduled", "SettingsScheduledTasks"],
     ["cron", "SettingsScheduledTasks"],
     ["webhook", "SettingsScheduledTasks"],
@@ -96,6 +95,16 @@ describe("filterSettingsSections", () => {
       (section) => section.rows,
     );
     expect(matches[0]).toMatchObject({ id, target: id });
+  });
+
+  it("only indexes linked environments for an enabled selection, while Labs stays findable", () => {
+    const ids = (query: string, linkedEnvironmentsEnabled: boolean) =>
+      filterSettingsSections(indexSections(), query, undefined, {
+        linkedEnvironmentsEnabled,
+      }).flatMap((section) => section.rows.map((row) => row.id));
+    expect(ids("linked environments", false)).not.toContain("SettingsLabs");
+    expect(ids("linked environments", true)).toContain("SettingsLabs");
+    expect(ids("labs", false)).toContain("SettingsLabs");
   });
 
   it("keeps the project selection and leaves server-backed pages unavailable without a target", () => {

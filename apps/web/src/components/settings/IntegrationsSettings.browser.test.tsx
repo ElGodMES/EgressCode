@@ -102,7 +102,7 @@ vi.mock(import("../../state/entities"), async (original) => ({
   useServerConfigs: () => new Map([[environmentId, config]]),
 }));
 
-import { BrowserSettingsPanel } from "./IntegrationsSettings";
+import { BrowserSettingsPanel, DevicesSettingsPanel } from "./IntegrationsSettings";
 import { SettingsScopeProvider } from "./SettingsScopeContext";
 
 const [group] = buildSidebarProjectSnapshots({
@@ -111,6 +111,15 @@ const [group] = buildSidebarProjectSnapshots({
   primaryEnvironmentId: environmentId,
   resolveEnvironmentLabel: () => "Desk",
 });
+it("allows opting in before any Device state is available", async () => {
+  await using screen = await render(
+    <SettingsScopeProvider search={{ machine: environmentId }} onChange={() => {}}>
+      <DevicesSettingsPanel />
+    </SettingsScopeProvider>,
+  );
+  await expect.element(screen.getByRole("switch", { name: "Device hub" })).toBeEnabled();
+});
+
 const isInert = (element: Element) => element.closest("[inert]") !== null;
 
 it.each([

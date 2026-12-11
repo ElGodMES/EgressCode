@@ -1423,7 +1423,7 @@ it.effect("admits provider and OAuth client credentials and points only clients 
           providerInstanceId: ProviderInstanceId.make("codex"),
         },
         client: undefined,
-        capabilities: new Set(["orchestration"]),
+        capabilities: new Set(["orchestration", "device", "preview"]),
         issuedAt: 1,
       };
       const clientScope: McpInvocationContext.McpInvocationScope = {
@@ -1539,6 +1539,7 @@ it.effect("admits provider and OAuth client credentials and points only clients 
         "client:session-1",
       ]);
 
+      expect(seen[0]?.capabilities).toEqual(new Set(["orchestration", "preview"]));
       const missing = yield* call(undefined);
       expect(missing.status).toBe(401);
       expect(missing.headers["www-authenticate"]).toMatch(
@@ -2036,6 +2037,127 @@ it.effect(
         ).toEqual([]);
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("revokes Device discovery and calls for an existing provider credential", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const token = "stale-device-credential";
+      const threadId = ThreadId.make("thread-live-device");
+      const projectId = ProjectId.make("project-live-device");
+      const scope: McpInvocationContext.McpThreadInvocationScope = {
+        environmentId,
+        requestNamespace: "session-live-device",
+        thread: {
+          threadId,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerSessionId: "session-live-device",
+        },
+        client: undefined,
+        capabilities: new Set(["device", "orchestration", "preview"]),
+        issuedAt: 1,
+      };
+      const settingsContext = yield* Layer.build(
+        ServerSettings.layerTest({
+          enableDeviceSupport: true,
+          enableAgentDeviceAccess: true,
+        }),
+      );
+      const settings = Context.get(settingsContext, ServerSettings.ServerSettingsService);
+      const routes = McpHttpServer.layerMcpTransport(
+        Layer.mergeAll(McpHttpServer.layerDeviceToolkit, McpHttpServer.layerToolSearch),
+      ).pipe(
+        Layer.provide(
+          ServerConfig.layerTest(process.cwd(), { prefix: "ec-mcp-device-revocation-" }).pipe(
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+        Layer.provide(Layer.succeedContext(settingsContext)),
+        Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+        Layer.provide(
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getThread: () => Effect.succeed({ projectId } as never),
+          }),
+        ),
+        Layer.provide(
+          Layer.mock(ProjectService.ProjectService)({
+            getById: () => Effect.succeedSome({ id: projectId } as never),
+          }),
+        ),
+        Layer.provide(
+          Layer.mock(DeviceService.DeviceService)({
+            sessionsForThread: () => Effect.succeed([]),
+          }),
+        ),
+        Layer.provide(
+          Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+            resolve: (presented) => Effect.succeed(presented === token ? scope : undefined),
+          }),
+        ),
+      );
+      yield* HttpRouter.serve(routes, { disableListenLog: true, disableLogger: true }).pipe(
+        Layer.build,
+      );
+      const httpClient = yield* HttpClient.HttpClient;
+      const headers = {
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${token}`,
+        [MCP_TOOL_EXPOSURE_HEADER]: "deferred",
+      };
+      const initialize = yield* httpClient.post("/mcp", {
+        headers,
+        body: HttpBody.text(
+          '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"device-test","version":"1.0.0"}}}',
+          "application/json",
+        ),
+      });
+      const rpc = (method: string, params: object) =>
+        httpClient
+          .post("/mcp", {
+            headers: {
+              ...headers,
+              "mcp-session-id": initialize.headers["mcp-session-id"]!,
+              "mcp-protocol-version": "2025-06-18",
+            },
+            body: HttpBody.text(
+              JSON.stringify({ jsonrpc: "2.0", id: 2, method, params }),
+              "application/json",
+            ),
+          })
+          .pipe(Effect.flatMap((response) => response.text));
+      const call = (name: string, args = {}) => rpc("tools/call", { name, arguments: args });
+      expect(
+        yield* call("tool_search", { query: "device_list device_open device_screenshot" }),
+      ).toContain("device_list");
+      expect(yield* rpc("tools/list", {})).toContain("device_list");
+      expect(yield* call("device_screenshot")).toContain("No device is open in this thread");
+
+      const expectHidden = Effect.gen(function* () {
+        expect(yield* rpc("tools/list", {})).not.toContain('"name":"device_');
+        const search = yield* call("tool_search", {
+          query: "device_list device_open device_screenshot",
+        });
+        expect(search).not.toContain('"name":"device_');
+        expect(search).not.toContain("notifications/tools/list_changed");
+        for (const name of ["device_list", "device_open", "device_screenshot", "device_close"]) {
+          expect(yield* call(name)).toContain("Agent device access is turned off");
+        }
+      });
+      yield* settings.updateSettings({
+        projectSettingsOverrides: { [projectId]: { enableAgentDeviceAccess: false } },
+      });
+      yield* expectHidden;
+      yield* settings.updateSettings({
+        enableAgentDeviceAccess: false,
+        projectSettingsOverrides: { [projectId]: { enableAgentDeviceAccess: true } },
+      });
+      expect(yield* rpc("tools/list", {})).toContain("device_open");
+      expect(yield* call("device_screenshot")).toContain("No device is open in this thread");
+
+      yield* settings.updateSettings({ enableDeviceSupport: false });
+      yield* expectHidden;
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect("tool_search applies every EnabledWhen gate that tools/list applies", () =>

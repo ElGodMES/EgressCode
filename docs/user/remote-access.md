@@ -402,17 +402,19 @@ Link two machines, such as your laptop and a VPS, and agents on one can work on
 the other: launch, message, wait on and stop its threads, answer their
 questions, and manage its queues, projects and scheduled tasks.
 
-Linked environments is a beta. Turn it on for both machines in **Settings →
-Labs**; on mobile, **Settings → Labs** lists each connected machine. While it is
-off on either machine, agents start nothing over a link between them. A task
-already running on the other machine still finishes, and if that machine has it
-off, its result arrives once it is back on.
+Linked environments is off by default. On web or desktop, go to **Settings →
+System & iPhone → Advanced → Sharing → Linked environments** and turn it on
+for both machines. On iPhone, use **Settings → Labs**, which lists each
+connected machine. While it is off on either machine, agents start nothing over
+a link between them. A task already running on the other machine still
+finishes, and if that machine has it off, its result arrives once it is back on.
 
-On the machine you will work from, open **Settings → Environments → Linked environments**,
-choose **Link**, and pick the other machine or enter its address. The list
-holds the machines this app knows and those on your EC Connect account. If this
-app has an address for that machine and is connected to it with a session that
-manages access there, it makes the pairing code itself; otherwise paste one
+In **Linked environments** on the machine you will work from, choose **Link**
+and pick the other machine or enter its address. On iPhone, manage links under
+**Settings → Environments**. The picker lists the machines this app knows and
+those on your EC Connect account. If this app has an address for that machine
+and is connected to it with a session that manages access there, it makes the
+pairing code itself. Otherwise, paste one
 from that machine's **Settings → Sharing & access**. An address you type always
 needs a pasted code. From a terminal, use
 `ec environment link <address> --pairing-code <code> --access <mode>`.
@@ -434,6 +436,10 @@ an address you trust: the code is sent there.
   outside agent. Revoke it there to end it. **Forget** on this machine only
   removes it here.
 - Links last 30 days. Link again with a new pairing code to renew one.
+- With Linked environments off, you can still inspect saved links locally.
+  They show as **Paused** or **Expired** without contacting the other machine.
+  Use **Forget** to remove one link without affecting the others. On iPhone,
+  confirm the removal when prompted.
 
 An agent can also hand a task to a linked machine with `delegate_task`: it runs
 there as an ordinary thread, in the project with the same repository (or the

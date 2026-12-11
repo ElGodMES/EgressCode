@@ -7,11 +7,16 @@ yourself. Agents get the same device through `device_*` tools and the
 
 ## Open a device
 
-Open the right panel in a project thread and choose **Device**. On first use,
-the panel walks through three steps: starting the device hub, checking iOS and
-Android support, and choosing whether agents may control devices. Opening the
-panel alone does not download or start anything. If the hub is already
-installed, the setup screen says so and reuses it.
+Device testing is off by default. In **Settings → Providers & tools →
+Device testing**, select the environment that runs the project and turn on
+**Use devices**. Then open the right panel in a project thread and choose
+**Device** to open the panel directly. Egress Code checks the available device
+hosts and starts the device hub as needed. To let agents control devices, turn
+on **Agent device access** in **Device testing**.
+
+While Device testing is off for an environment, Egress Code does not check its
+device hosts. Device controls and agent tools are unavailable for that
+environment, including live previews in the iPhone companion.
 
 Choose a running device to watch it, or choose **Start** next to a stopped
 device to boot it. The panel shows when you or an agent starts a device.
@@ -22,9 +27,8 @@ Choose **Float device over chat** in the toolbar to keep watching and tapping th
 device in a small window while the right panel shows something else; drag the
 window by its handle, resize it from any edge, and use **Open in right panel**
 to bring it back.
-Turn off **Use devices** in **Settings → Devices** to stop the
-helper processes; simulators and emulators keep running until you power them
-off.
+Turn off **Use devices** in **Device testing** to stop the helper processes.
+Simulators and emulators keep running until you power them off.
 
 Simulators run on the machine that hosts the environment server. iOS needs
 macOS with Xcode. Android needs the SDK Platform-Tools, Android Emulator,
@@ -80,14 +84,14 @@ viewer stops streaming and leaves the device available to the agent. Device
 activity also appears in the thread timeline.
 
 Agents drive the device through the `agent-device` command line. Egress Code
-Code installs and starts it only after **Agents can use devices** is on. iOS
+installs and starts it only after **Agents can use devices** is on. iOS
 taps build a small test runner on first use, which takes a couple of minutes
 once per server. Restart an existing agent session after granting access so it
 receives the device CLI environment.
 
 To keep agents away from simulators, turn off **Agents can use devices** in
-**Settings → Devices**. This hides the device tools from agents
-started from then on; your own Device panel is unaffected.
+**Device testing**. This hides the device tools and blocks further device tool
+calls from existing agent sessions. Your own Device panel is unaffected.
 
 ## Remote connections
 
@@ -98,7 +102,7 @@ still-image stream and Android cannot show video, except on Expo Simulators.
 
 ## SSH device hosts
 
-In Settings → Devices, choose the environments that should use
+In **Device testing**, choose the environments that should use
 the host and choose **Add source → Machine over SSH**. Enter an SSH alias or `user@host`, with
 an optional identity file and port. These resolve on the environment server,
 so use the SSH configuration and keys available there. Password prompts are
@@ -138,8 +142,9 @@ gateway and workers built from Simlock's `main` at
 [6316e10](https://github.com/callstackincubator/simlock/commit/6316e10) or
 later, the first with a lease holder's screen and input.
 
-Turn on **Settings → Labs → Simlock device hosts (alpha)** and **Use devices**
-in Settings → Devices, then choose **Add source → Simlock pool** with an **agent token**
+In **Settings → Providers & tools → Device testing**, turn on **Use devices**
+and **Simlock device hosts (alpha)**. Choose **Add source → Simlock pool**
+and enter an **agent token**
 (`simlock --gateway token create --role agent`). Give each EC server its own
 token: Simlock counts every lease made with one token against the same
 requester, and allows one at a time unless the gateway's
@@ -166,6 +171,6 @@ localhost; use an address its worker can reach.
 
 ## Device tool updates
 
-The connected EC server manages the device hub and agent tools on its own machine and configured SSH hosts. Required versions install automatically the next time those tools are used. In Settings → Devices, select a version and choose **Check versions** to read installed versions without installing tools or starting devices.
+The connected EC server manages the device hub and agent tools on its own machine and configured SSH hosts. Required versions install automatically the next time those tools are used. In **Device testing**, select a version and choose **Check versions** to read installed versions without installing tools or starting devices.
 
 To receive newer tool versions on a remote environment, update that environment's EC server. Updating only the browser or mobile app does not update the remote server. An offline host keeps its installed files, but an update needs network access before device support can start; Egress Code does not fall back to an older version. Reconnect the host and use Retry if installation fails. Existing device and agent-access settings are preserved.

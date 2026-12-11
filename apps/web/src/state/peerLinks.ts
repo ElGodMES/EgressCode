@@ -51,12 +51,14 @@ export function useLinkedEnvironments(
   });
 }
 
-export function usePeerLinkHosts() {
+export function usePeerLinkHosts(mode: "offered" | "manage" = "offered") {
   const { environments } = useEnvironments();
   const supported = environments.filter(
     (environment) =>
       environment.connection.phase === "connected" &&
-      offersLinkedEnvironments(environment.serverConfig),
+      (mode === "manage"
+        ? environment.serverConfig?.environment.capabilities.peerLinks === true
+        : offersLinkedEnvironments(environment.serverConfig)),
   );
   const readable = useEnvironmentsWithScope(supported, AuthAccessReadScope);
   return supported.filter((environment) => readable.has(environment.environmentId));
@@ -68,7 +70,9 @@ export function usePeerLinkHosts() {
  * links only while `enabled`, since listing them asks every linked machine
  * whether it answers.
  */
-export function useLinkableMachines(environmentId: EnvironmentId, enabled: boolean) {
+export function useLinkableMachines(environmentId: EnvironmentId, open: boolean) {
+  const offered = useAtomValue(offersLinkedEnvironmentsAtom(environmentId));
+  const enabled = open && offered;
   const { environments } = useEnvironments();
   const discovery = useAtomValue(relayEnvironmentDiscovery.stateValueAtom);
   const refreshDiscovery = useAtomCommand(relayEnvironmentDiscovery.refresh, {

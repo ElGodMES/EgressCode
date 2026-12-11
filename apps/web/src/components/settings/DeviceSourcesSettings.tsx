@@ -20,6 +20,7 @@ import {
 import { ChevronDownIcon, MoreVertical, PlusIcon } from "lucide-react";
 
 import { cn, randomUUID } from "../../lib/utils";
+import { isDeviceWorkspaceEnabled } from "@egresscode/client-runtime/state/device";
 import { deviceEnvironment } from "../../state/device";
 import { environmentAtomList, environmentIdsKey } from "../../state/environmentAtomList";
 import { serverEnvironment } from "../../state/server";
@@ -172,16 +173,21 @@ export function DeviceSourcesSettings(props: {
   const [busy, setBusy] = useState(false);
   const label = (environment: (typeof environments)[number]) =>
     settingsScopeEnvironmentLabel(environment, environments);
-  const targets = environments.map((environment) => ({
-    environmentId: environment.environmentId,
-    label: label(environment),
-    connected: environment.connection.phase === "connected",
-  }));
+  const targets = environments
+    .filter((environment) => isDeviceWorkspaceEnabled(environment.serverConfig?.settings))
+    .map((environment) => ({
+      environmentId: environment.environmentId,
+      label: label(environment),
+      connected: environment.connection.phase === "connected",
+    }));
   const { testConnection } = useHostConnectionChecks(targets);
-  const ids = connectedEnvironments.map((environment) => environment.environmentId);
+  const ids = connectedEnvironments
+    .filter((environment) => isDeviceWorkspaceEnabled(environment.serverConfig?.settings))
+    .map((environment) => environment.environmentId);
   const results = useAtomValue(deviceHostStatesAtom(environmentIdsKey(ids)));
-  const members = connectedEnvironments.map((environment, index) => {
-    const result = results[index];
+  const resultById = new Map(ids.map((id, index) => [id, results[index]]));
+  const members = connectedEnvironments.map((environment) => {
+    const result = resultById.get(environment.environmentId);
     return {
       environmentId: environment.environmentId,
       label: label(environment),
@@ -391,37 +397,38 @@ export function DeviceSourcesSettings(props: {
 
   const rows: SourceRow[] = [];
 
-  rows.push({
-    key: "local",
-    shared: false,
-    title: gt("Local simulators"),
-    description:
-      members.length > 1
-        ? gt("Simulators and emulators installed on each environment's own machine.")
-        : gt("Simulators and emulators installed on this environment's machine."),
-    environments: active.map((member) => {
-      const local = member.state?.hosts.find((host) => host.kind === "local");
-      const status = local
-        ? hostStatus(member.state, local.id, m)
-        : hostStatus(member.state, "", m);
-      return {
-        environmentId: member.environmentId,
-        label: member.label,
-        added: true,
-        platforms: local?.platforms,
-        status:
-          status?.tone === "error"
-            ? {
-                ...status,
-                action: {
-                  label: gt("Refresh"),
-                  run: () => void list({ environmentId: member.environmentId, input: {} }),
-                },
-              }
-            : status,
-      };
-    }),
-  });
+  if (active.length > 0)
+    rows.push({
+      key: "local",
+      shared: false,
+      title: gt("Local simulators"),
+      description:
+        members.length > 1
+          ? gt("Simulators and emulators installed on each environment's own machine.")
+          : gt("Simulators and emulators installed on this environment's machine."),
+      environments: active.map((member) => {
+        const local = member.state?.hosts.find((host) => host.kind === "local");
+        const status = local
+          ? hostStatus(member.state, local.id, m)
+          : hostStatus(member.state, "", m);
+        return {
+          environmentId: member.environmentId,
+          label: member.label,
+          added: true,
+          platforms: local?.platforms,
+          status:
+            status?.tone === "error"
+              ? {
+                  ...status,
+                  action: {
+                    label: gt("Refresh"),
+                    run: () => void list({ environmentId: member.environmentId, input: {} }),
+                  },
+                }
+              : status,
+        };
+      }),
+    });
 
   const grouped = groupDeviceHosts(
     members.map((member) => ({
@@ -480,14 +487,19 @@ export function DeviceSourcesSettings(props: {
         () =>
           setEditing({ kind: "ssh", host, original: host, ...(grouped ? {} : { only: holders }) }),
         () => void saveSsh(host, true, host, holders),
-        <MenuItem onClick={() => void testSsh(group)}>
-          <T>Test connection</T>
-        </MenuItem>,
+        targets.length > 0 ? (
+          <MenuItem onClick={() => void testSsh(group)}>
+            <T>Test connection</T>
+          </MenuItem>
+        ) : null,
       ),
     });
   }
 
-  if (props.supportsEas) {
+  if (
+    props.supportsEas ||
+    members.some((member) => (member.settings?.easDeviceHosts.length ?? 0) > 0)
+  ) {
     const easHosts = new Map<string, EasDeviceHostConfig>();
     for (const member of members)
       for (const host of member.settings?.easDeviceHosts ?? [])
@@ -612,8 +624,13 @@ export function DeviceSourcesSettings(props: {
     </Menu>
   );
 
+  if (rows.length === 0 && active.length === 0) return null;
   return (
-    <SettingsSection id="device-sources" title={gt("Device sources")} headerAction={addMenu}>
+    <SettingsSection
+      id="device-sources"
+      title={gt("Device sources")}
+      headerAction={active.length > 0 ? addMenu : null}
+    >
       {rows.map((row) => (
         <DeviceSourceRow key={row.key} row={row} />
       ))}

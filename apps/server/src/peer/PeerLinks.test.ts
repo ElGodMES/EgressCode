@@ -215,7 +215,19 @@ it.effect(
     Effect.scoped(
       Effect.gen(function* () {
         const b = yield* serveB(box);
-        const a = yield* makeA(laptop);
+        let store: ServerSecretStore.ServerSecretStore["Service"] | undefined;
+        const capture = Layer.effect(
+          ServerSecretStore.ServerSecretStore,
+          ServerSecretStore.make.pipe(
+            Effect.tap((value) =>
+              Effect.sync(() => {
+                store = value;
+              }),
+            ),
+          ),
+        );
+        const a = yield* makeA(laptop, capture);
+        const secrets = store!;
         const pairing = yield* b.auth.issuePairingCredential();
         const link = a.links.link({ url: b.url, pairingCode: pairing.credential, access: "auto" });
 
@@ -242,6 +254,46 @@ it.effect(
         expect(waiting.message).toContain("has Linked environments turned off");
         yield* b.settings.updateSettings({ linkedEnvironmentsEnabled: true });
         expect(yield* probe(a)).toEqual({ caller: "Egress Code · Laptop", modes: "auto/default" });
+        yield* a.settings.updateSettings({ linkedEnvironmentsEnabled: false });
+        yield* a.sql`INSERT INTO peer_environment_links (
+          environment_id, secret_name, label, urls_json, access, linked_at, expires_at
+        ) VALUES (
+          'expired-box', 'expired-test-secret', 'Old Box', ${JSON.stringify([b.url])}, 'auto',
+          '1969-01-01T00:00:00.000Z', '1969-01-02T00:00:00.000Z'
+        )`;
+        yield* Ref.update(b.descriptor, (descriptor) => ({ ...descriptor, label: "Renamed Box" }));
+        const probes = yield* Ref.get(b.probes);
+        const before = yield* a.sql`SELECT * FROM peer_environment_links ORDER BY environment_id`;
+        expect(yield* a.links.list).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              environmentId: box.environmentId,
+              label: "Box",
+              status: "unreachable",
+            }),
+            expect.objectContaining({
+              environmentId: "expired-box",
+              label: "Old Box",
+              status: "expired",
+            }),
+          ]),
+        );
+        expect(yield* Ref.get(b.probes)).toBe(probes);
+        expect(yield* a.sql`SELECT * FROM peer_environment_links ORDER BY environment_id`).toEqual(
+          before,
+        );
+        const [selected] = yield* a.sql<{ secret_name: string }>`
+          SELECT secret_name FROM peer_environment_links WHERE environment_id = ${box.environmentId}
+        `;
+        expect(Option.isSome(yield* secrets.get(selected!.secret_name))).toBe(true);
+        yield* secrets.set("expired-test-secret", new Uint8Array([1]));
+        expect(yield* a.links.unlink(box.environmentId)).toBe(true);
+        expect(yield* a.links.unlink(box.environmentId)).toBe(false);
+        expect(Option.isNone(yield* secrets.get(selected!.secret_name))).toBe(true);
+        expect(yield* secrets.get("expired-test-secret")).toEqual(Option.some(new Uint8Array([1])));
+        expect((yield* a.links.list).map(({ environmentId }) => environmentId)).toEqual([
+          "expired-box",
+        ]);
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

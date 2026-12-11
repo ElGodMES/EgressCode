@@ -15,6 +15,7 @@ import {
   CheckpointRef,
   CommandId,
   ContextTransferId,
+  DeviceOperationError,
   EnvironmentId,
   EventId,
   IssueTrackerKind,
@@ -111,6 +112,8 @@ import { ProjectCloneTracker } from "../project/ProjectCloneTracker.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import { TextGeneration } from "../textGeneration/TextGeneration.ts";
 import * as DeviceHost from "../device/DeviceHost.ts";
+import { agentDeviceSession } from "../device/AgentDeviceTarget.ts";
+import * as Context from "effect/Context";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as PreviewManager from "../preview/Manager.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
@@ -685,57 +688,96 @@ const layerScheduledTasksTest = ScheduledTaskService.layer.pipe(
     ),
   ),
 );
-const bootedSimulatorReady: DeviceHost.DeviceHostAgentReady = {
-  nodePath: process.execPath,
-  hub: { origin: "http://device.test" },
-  agentDevice: null,
-  helpers: { serveSimAxSettings: null, serveSimCli: null },
-  run: () => Effect.die("Thread cleanup must not run host commands"),
-  releaseAgentSession: () => Effect.void,
-  devices: {
-    list: Effect.succeed({
-      devices: [
-        {
-          id: "phone",
-          name: "iPhone",
-          platform: "ios",
-          version: "26",
-          booted: true,
-          physical: false,
-        },
-      ],
-      detail: undefined,
-    }),
-    boot: () => Effect.die("The simulator is already booted"),
-    attach: () => Effect.void,
-    shutdown: () => Effect.die("Thread cleanup must keep the simulator booted"),
-    screenshot: () => Effect.die("unused screenshot"),
-  },
-};
-const bootedSimulatorHost = DeviceHost.DeviceHost.of({
-  id: "local",
-  label: "Local",
-  summary: Effect.succeed({
+interface DeviceReleaseState {
+  readonly failNext: boolean;
+  readonly attempts: ReadonlyArray<string>;
+}
+
+const DeviceReleases = Context.Service<Ref.Ref<DeviceReleaseState>>("test/DeviceReleases");
+
+const makeBootedSimulatorHost = (releases: Ref.Ref<DeviceReleaseState>) => {
+  const bootedSimulatorReady: DeviceHost.DeviceHostAgentReady = {
+    nodePath: process.execPath,
+    hub: { origin: "http://device.test" },
+    agentDevice: null,
+    helpers: { serveSimAxSettings: null, serveSimCli: null },
+    run: () => Effect.die("Thread cleanup must not run host commands"),
+    releaseAgentSession: (session) =>
+      Ref.modify(
+        releases,
+        ({ failNext, attempts }) =>
+          [failNext, { failNext: false, attempts: [...attempts, session] }] as const,
+      ).pipe(
+        Effect.flatMap((failed) =>
+          failed
+            ? Effect.fail(
+                new DeviceOperationError({
+                  operation: "close",
+                  reason: "request_failed",
+                  cause: "Fixture refused the first close",
+                }),
+              )
+            : Effect.void,
+        ),
+      ),
+    devices: {
+      list: Effect.succeed({
+        devices: [
+          {
+            id: "phone",
+            name: "iPhone",
+            platform: "ios",
+            version: "26",
+            booted: true,
+            physical: false,
+          },
+        ],
+        detail: undefined,
+      }),
+      boot: () => Effect.die("The simulator is already booted"),
+      attach: () => Effect.void,
+      shutdown: () => Effect.die("Thread cleanup must keep the simulator booted"),
+      screenshot: () => Effect.die("unused screenshot"),
+    },
+  };
+  return DeviceHost.DeviceHost.of({
     id: "local",
     label: "Local",
-    kind: "local",
-    hubInstalled: true,
-    agentDeviceInstalled: true,
-    platforms: [{ platform: "ios", available: true }],
-  }),
-  platformAvailability: (platform) => Effect.succeed({ platform, available: true }),
-  ensureReady: () => Effect.succeed(bootedSimulatorReady),
-  ensureAgentReady: () => Effect.succeed(bootedSimulatorReady),
-  current: Effect.succeed(bootedSimulatorReady),
-  stopAgent: Effect.void,
-  stop: Effect.void,
-});
+    summary: Effect.succeed({
+      id: "local",
+      label: "Local",
+      kind: "local",
+      hubInstalled: true,
+      agentDeviceInstalled: true,
+      platforms: [{ platform: "ios", available: true }],
+    }),
+    platformAvailability: (platform) => Effect.succeed({ platform, available: true }),
+    ensureReady: () => Effect.succeed(bootedSimulatorReady),
+    ensureAgentReady: () => Effect.succeed(bootedSimulatorReady),
+    current: Effect.succeed(bootedSimulatorReady),
+    stopAgent: Effect.void,
+    stop: Effect.void,
+  });
+};
+
 const layerResourceCleanupTest = ResourceCleanupService.layer.pipe(
   Layer.provideMerge(layerScheduledTasksTest),
   Layer.provideMerge(
     Layer.effect(
       DeviceService.DeviceService,
-      DeviceService.makeWithHosts(new Map([[bootedSimulatorHost.id, bootedSimulatorHost]])),
+      Effect.gen(function* () {
+        const host = makeBootedSimulatorHost(yield* DeviceReleases);
+        return yield* DeviceService.makeWithHosts(new Map([[host.id, host]]));
+      }),
+    ),
+  ),
+  Layer.provideMerge(
+    Layer.effect(
+      DeviceReleases,
+      Ref.make<DeviceReleaseState>({
+        failNext: false,
+        attempts: [],
+      }),
     ),
   ),
   Layer.provide(
@@ -752,6 +794,7 @@ const layerProjectDeletionTest = Layer.mergeAll(
   RuntimeLayer.layerEventSink,
   ProjectionStore.layer,
   ThreadCommandExecutor.layer,
+  EffectOutbox.layer,
 ).pipe(
   Layer.provide(
     Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({
@@ -782,7 +825,7 @@ const layerProjectDeletionTest = Layer.mergeAll(
   Layer.provide(layerCheckpointStoreTest),
   // Exposed so tests can reach the attachments directory that resource cleanup removes from.
   Layer.provideMerge(layerServerConfig),
-  Layer.provide(ServerSettings.layerTest()),
+  Layer.provideMerge(ServerSettings.layerTest()),
   Layer.provide(layerTestProviderInstanceRegistry),
   Layer.provide(layerGitWorkflowTest),
   Layer.provideMerge(layerPlatformTest),
@@ -923,6 +966,8 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
         const devices = yield* DeviceService.DeviceService;
+        const releases = yield* DeviceReleases;
+        yield* Ref.set(releases, { failNext: false, attempts: [] });
         yield* devices.configure({ enabled: true, agentAccessEnabled: true });
         const projectId = ProjectId.make(`device-cleanup-project:${lifecycle}`);
         const threadId = ThreadId.make(`device-cleanup-thread:${lifecycle}`);
@@ -951,6 +996,19 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
           yield* devices.open({ threadId: id, deviceId: "phone", platform: "ios" });
         }
         const otherSessions = yield* devices.sessionsForThread(otherThreadId);
+        const expectedClaim = yield* agentDeviceSession(threadId, "local", "phone").pipe(
+          Effect.provide(NodeCrypto.layer),
+        );
+        if (lifecycle === "archive") {
+          yield* devices.configure({ enabled: false });
+          yield* Ref.update(releases, (value) => ({ ...value, failNext: true }));
+        } else {
+          const settings = yield* ServerSettings.ServerSettingsService;
+          yield* settings.updateSettings({
+            enableDeviceSupport: false,
+            enableAgentDeviceAccess: false,
+          });
+        }
 
         const commandId = CommandId.make(`device-cleanup:${lifecycle}`);
         if (lifecycle === "project delete") {
@@ -964,9 +1022,23 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
         }
         yield* worker.drain();
 
+        assert.deepEqual((yield* Ref.get(releases)).attempts, [expectedClaim]);
+        if (lifecycle === "archive") {
+          assert.lengthOf(yield* devices.sessionsForThread(threadId), 1);
+          yield* TestClock.adjust("100 millis");
+          yield* worker.drain();
+          assert.deepEqual((yield* Ref.get(releases)).attempts, [expectedClaim, expectedClaim]);
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const cleanupEffects = (yield* outbox.listByCommandId(commandId)).filter(
+            (effect) => effect.request.type === "terminal.cleanup",
+          );
+          assert.deepEqual(
+            cleanupEffects.map((effect) => [effect.status, effect.attemptCount]),
+            [["succeeded", 2]],
+          );
+        }
         assert.deepEqual(yield* devices.sessionsForThread(threadId), []);
         assert.deepEqual(yield* devices.sessionsForThread(otherThreadId), otherSessions);
-        assert.isTrue((yield* devices.state).devices[0]?.booted);
       }),
   );
 

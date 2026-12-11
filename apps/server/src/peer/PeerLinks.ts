@@ -87,7 +87,7 @@ export const ExpectedGrant = Context.Reference<string | undefined>("ec/peer/Expe
 });
 
 export const LINKED_ENVIRONMENTS_OFF =
-  "Linked environments is off on this machine. Turn it on in Settings → Labs.";
+  "Linked environments is off on this machine. Turn it on in Settings → System & iPhone → Advanced → Sharing → Linked environments.";
 
 /**
  * Links from this environment to others. Linking signs this environment in to
@@ -612,6 +612,11 @@ const make = Effect.gen(function* () {
   const list: PeerLinks["Service"]["list"] = Effect.gen(function* () {
     const links = yield* Effect.forEach(yield* readRows, toLink);
     const now = yield* DateTime.now;
+    if (!(yield* enabled))
+      return links.map((link) => ({
+        ...link,
+        status: DateTime.isLessThanOrEqualTo(link.expiresAt, now) ? "expired" : "unreachable",
+      }));
     return yield* Effect.forEach(links, (link) => statusOf(link, now), {
       concurrency: "unbounded",
     });

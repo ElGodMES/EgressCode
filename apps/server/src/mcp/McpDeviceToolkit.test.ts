@@ -7,7 +7,9 @@ import {
   ProviderInstanceId,
   ThreadId,
 } from "@egresscode/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { McpSchema, McpServer } from "effect/ai";
@@ -230,12 +232,16 @@ it.effect("registers the device tools and returns the screenshot as image conten
         .callTool({ name: "device_list", arguments: {} })
         .pipe(callWith(["preview"]), Effect.provideService(McpSchema.McpServerClient, client));
       expect(denied.isError).toBe(true);
+      const deniedScreenshot = yield* server
+        .callTool({ name: "device_screenshot", arguments: { deviceId: "UDID-1" } })
+        .pipe(callWith(["preview"]), Effect.provideService(McpSchema.McpServerClient, client));
+      expect(deniedScreenshot).toMatchObject({ isError: true, content: denied.content });
       // The agent can't see Settings, and a running session keeps the capabilities it started with,
       // so the error says where the user turns access on and when it applies.
       expect(denied.content).toEqual([
         {
           type: "text",
-          text: "Agent device access is turned off for this environment. Ask the user to turn on the Device hub and Agent device access in Settings > Integrations > Devices; it applies when the agent session next starts, such as in a new thread.",
+          text: "Agent device access is turned off for this environment. Ask the user to turn on the Device hub and Agent device access in Settings → Providers & tools → Device testing; it applies when the agent session next starts, such as in a new thread.",
         },
       ]);
     }),
@@ -407,10 +413,18 @@ describe("device targeting across hosts", () => {
       state: Effect.succeed(multiHostState),
       list: Effect.succeed(multiHostState),
       agentReadinessIfSupported: () => Effect.succeed(readiness),
-      open: (input) =>
+      open: (input, context) =>
         Effect.sync(() => {
-          opened.push({ hostId: input.hostId ?? "local", deviceId: input.deviceId });
-          return session(input.hostId ?? "local", input.deviceId, input.platform);
+          const hostId = input.hostId ?? "local";
+          const claim = session(hostId, input.deviceId, input.platform);
+          context?.onClaimAcquired?.(
+            sessions.some((claim) => claim.hostId === hostId && claim.deviceId === input.deviceId)
+              ? null
+              : 1,
+            claim,
+          );
+          opened.push({ hostId, deviceId: input.deviceId });
+          return claim;
         }),
       sessionsForThread: () => Effect.succeed(sessions),
       locateDevice: (input) =>
@@ -521,6 +535,140 @@ describe("device targeting across hosts", () => {
       },
     );
   });
+
+  it.effect("propagates authorized project access to device opening and launcher issuance", () =>
+    run(
+      [],
+      ({ call }) =>
+        Effect.gen(function* () {
+          const result = yield* call("device_open", { deviceId: "MAC-UDID" });
+          expect(result.isError).toBe(false);
+        }),
+      {
+        open: (input, context) =>
+          Effect.sync(() => {
+            expect(context?.agentProjectId).toBeDefined();
+            return session(input.hostId ?? "local", input.deviceId, input.platform);
+          }),
+        agentLauncher: (input) =>
+          input.projectId
+            ? Effect.succeedSome("/state/device/targets/thread-device/agent-device")
+            : Effect.succeedNone,
+      },
+    ),
+  );
+
+  it.effect.each([false, true])(
+    "unwinds only a new claim on launcher failure (existing=%s)",
+    (existing) =>
+      run(
+        existing ? [session("mac-mini", "MAC-UDID", "ios")] : [],
+        ({ call, closed }) =>
+          Effect.gen(function* () {
+            expect((yield* call("device_open", { deviceId: "MAC-UDID" })).isError).toBe(true);
+            expect(closed).toEqual(existing ? [] : [{ hostId: "mac-mini", deviceId: "MAC-UDID" }]);
+          }),
+        { agentLauncher: () => Effect.succeedNone },
+      ),
+  );
+
+  it.effect("rolls back only the acquired claim when device_open is interrupted during state", () =>
+    Effect.gen(function* () {
+      const readingState = yield* Deferred.make<void>();
+      const acquired = session("mac-mini", "emulator-5554", "android");
+      const sibling = session("mac-mini", "MAC-UDID", "ios");
+      const claims = new Map([[2, sibling]]);
+      yield* run(
+        [sibling],
+        ({ call }) =>
+          Effect.gen(function* () {
+            const opening = yield* call("device_open", {
+              deviceId: "Pixel_10",
+              hostId: "mac-mini",
+            }).pipe(Effect.forkChild);
+            yield* Deferred.await(readingState);
+            expect([...claims.values()]).toEqual([sibling, acquired]);
+            yield* Fiber.interrupt(opening);
+            expect([...claims.values()]).toEqual([sibling]);
+          }),
+        {
+          open: (_input, context) =>
+            Effect.sync(() => {
+              claims.set(1, acquired);
+              context?.onClaimAcquired?.(1, acquired);
+              return acquired;
+            }),
+          state: Effect.suspend(() =>
+            claims.has(1)
+              ? Deferred.succeed(readingState, undefined).pipe(Effect.andThen(Effect.never))
+              : Effect.succeed(multiHostState),
+          ),
+          close: (input, options) =>
+            Effect.sync(() => {
+              const token = options?.claimToken;
+              const claim = token === undefined ? undefined : claims.get(token);
+              if (
+                token !== undefined &&
+                options?.ownClaimsOnly &&
+                claim?.hostId === input.hostId &&
+                claim?.deviceId === input.deviceId
+              ) {
+                claims.delete(token);
+              }
+            }),
+        },
+      );
+    }),
+  );
+
+  it.effect("keeps the successful claim when an overlapping device_open reuses it and fails", () =>
+    Effect.gen(function* () {
+      const firstOpen = yield* Deferred.make<void>();
+      const secondOpen = yield* Deferred.make<void>();
+      const installed = yield* Deferred.make<void>();
+      let openings = 0;
+      let bindings = 0;
+      const target = session("mac-mini", "MAC-UDID", "ios");
+      yield* run(
+        [],
+        ({ call, closed }) =>
+          Effect.gen(function* () {
+            const first = yield* call("device_open", { deviceId: "MAC-UDID" }).pipe(
+              Effect.forkChild,
+            );
+            yield* Deferred.await(firstOpen);
+            const second = yield* call("device_open", { deviceId: "MAC-UDID" }).pipe(
+              Effect.forkChild,
+            );
+            expect((yield* Fiber.join(first)).isError).toBe(false);
+            yield* Deferred.succeed(installed, undefined);
+            expect((yield* Fiber.join(second)).isError).toBe(true);
+            expect(closed).toEqual([]);
+          }),
+        {
+          open: (_input, context) =>
+            Effect.gen(function* () {
+              if (++openings === 1) {
+                yield* Deferred.succeed(firstOpen, undefined);
+                yield* Deferred.await(secondOpen);
+                context?.onClaimAcquired?.(1, target);
+              } else {
+                yield* Deferred.succeed(secondOpen, undefined);
+                yield* Deferred.await(installed);
+                context?.onClaimAcquired?.(null, target);
+              }
+              return target;
+            }),
+          agentLauncher: () =>
+            Effect.sync(() =>
+              ++bindings === 1
+                ? Option.some("/state/device/targets/thread-device/agent-device")
+                : Option.none(),
+            ),
+        },
+      );
+    }),
+  );
 
   it.effect("says a device closed during device_open was closed, not that its host is down", () =>
     run(

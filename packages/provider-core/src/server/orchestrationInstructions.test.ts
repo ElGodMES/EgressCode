@@ -101,6 +101,19 @@ describe("EC orchestration instructions", () => {
   const discoveryLine = "Call `orchestrator_capabilities` once per thread";
   const rosterLine = "Teammates are pre-resolved";
 
+  it("directs users to the Linked environments switch for their client", () => {
+    for (const prompt of [
+      EC_CODE_ORCHESTRATION_INSTRUCTIONS,
+      EC_CODE_ORCHESTRATION_INSTRUCTIONS_RESOLVED_ROSTER,
+    ]) {
+      assert.match(
+        prompt,
+        /web\/desktop: Settings (?:->|→) System & iPhone (?:->|→) Advanced (?:->|→) Sharing (?:->|→) Linked environments/,
+      );
+      assert.match(prompt, /iPhone: Settings (?:->|→) Labs (?:->|→) Linked environments/);
+    }
+  });
+
   it("tell non-team agents to discover capabilities once per thread", () => {
     assert.include(ecOrchestrationSystemPrompt(true, false), discoveryLine);
     assert.include(

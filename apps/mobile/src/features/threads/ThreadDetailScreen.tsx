@@ -139,6 +139,7 @@ import {
 } from "../../lib/layout";
 import { editPendingThreadMessage } from "../../state/edit-pending-thread-message";
 import { environmentCatalog } from "../../connection/catalog";
+import { isDeviceWorkspaceEnabled } from "@egresscode/client-runtime/state/device";
 import { deviceEnvironment } from "../../state/device";
 import { useEnvironmentQuery } from "../../state/query";
 import { threadDevicePreviews } from "../devices/threadDevicePreviews";
@@ -400,6 +401,19 @@ export function ThreadDetailScreen(props: ThreadDetailScreenProps) {
   );
 }
 
+async function runSendTrackingKeyboardDismiss<T>(
+  send: (onDispatch: () => void) => Promise<T>,
+  tryDismiss: () => boolean,
+): Promise<{ readonly messageId: T; readonly dismissingKeyboard: boolean }> {
+  let dismissingKeyboard = false;
+  const messageId = await send(() => {
+    if (tryDismiss()) {
+      dismissingKeyboard = true;
+    }
+  });
+  return { messageId, dismissingKeyboard };
+}
+
 function ThreadDetailBody(
   props: ThreadDetailScreenProps & {
     statusRequests: Record<string, BackgroundWorkStopRequest | undefined>;
@@ -425,11 +439,15 @@ function ThreadDetailBody(
   const openInspector = useOpenThreadInspector();
   const { session: voiceInputSession } = useGlobalVoiceInput();
   const reportedModelSelection = useThreadReportedModelSelection(props.selectedThreadDetailRef);
+  const deviceEnabled = isDeviceWorkspaceEnabled(props.serverConfig?.settings);
   const deviceState = useEnvironmentQuery(
-    deviceEnvironment.state({ environmentId: props.environmentId, input: {} }),
+    deviceEnabled
+      ? deviceEnvironment.state({ environmentId: props.environmentId, input: {} })
+      : null,
   );
   const devicePreviews = threadDevicePreviews(deviceState.data, props.selectedThread.id);
   const openDevicePreview = () => {
+    if (!deviceEnabled) return;
     Keyboard.dismiss();
     if (
       openInspector(
@@ -1323,18 +1341,20 @@ function ThreadDetailBody(
             );
           }
         : undefined;
-    let dismissingKeyboard = false;
-    const messageId = await props.onSendMessage(followUp, declineBeforeDispatch, () => {
-      if (
-        scope.aborted ||
-        Platform.OS !== "ios" ||
-        !hasUserMessage ||
-        !KeyboardController.isVisible()
-      )
-        return;
-      setSendingWithKeyboard(true);
-      dismissingKeyboard = true;
-    });
+    const { messageId, dismissingKeyboard } = await runSendTrackingKeyboardDismiss(
+      (onDispatch) => props.onSendMessage(followUp, declineBeforeDispatch, onDispatch),
+      () => {
+        if (
+          scope.aborted ||
+          Platform.OS !== "ios" ||
+          !hasUserMessage ||
+          !KeyboardController.isVisible()
+        )
+          return false;
+        setSendingWithKeyboard(true);
+        return true;
+      },
+    );
     if (messageId === null || scope.aborted) {
       return messageId;
     }

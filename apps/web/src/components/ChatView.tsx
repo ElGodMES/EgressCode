@@ -183,8 +183,6 @@ import { FileMetadataThreadProvider } from "../hooks/FileMetadataThreadProvider"
 import { RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY } from "../rightPanelLayout";
 import { PopoverCreateHandle } from "./ui/popover";
 import {
-  selectActiveRightPanel,
-  selectActiveRightPanelSurface,
   selectThreadPanelOpen,
   selectThreadRightPanelState,
   useRightPanelStore,
@@ -207,6 +205,7 @@ import {
 import { threadPullRequestPanelTarget } from "./pullRequest/pullRequestDetail.logic";
 import { LinkPullRequestDialogHost } from "./pullRequest/LinkPullRequestDialog";
 import { GuestPendingMessages } from "./chat/GuestShareControls";
+import { isDeviceWorkspaceEnabled } from "@egresscode/client-runtime/state/device";
 import { useDeviceState } from "~/state/device";
 import { BranchToolbar, type BranchToolbarHandle } from "./BranchToolbar";
 import { ComposerContextPermissions } from "./ComposerContextPermissions";
@@ -463,6 +462,31 @@ type ChatViewProps =
 const DismissedFallbackWindowSchema = Schema.NullOr(Schema.String);
 
 const ignoreComposerFocus = () => {};
+
+function useVisibleRightPanel(threadRef: ScopedThreadRef | null, deviceAvailable: boolean) {
+  const visibleSurfaces = useRightPanelStore(
+    useShallow(({ byThreadKey }) => {
+      const { surfaces } = selectThreadRightPanelState(byThreadKey, threadRef);
+      return deviceAvailable ? surfaces : surfaces.filter((surface) => surface.kind !== "device");
+    }),
+  );
+  // Panel presence compares the snapshot by identity while rendering.
+  return useRightPanelStore(
+    useShallow(({ byThreadKey }) => {
+      const { isOpen, activeSurfaceId, surfaces } = selectThreadRightPanelState(
+        byThreadKey,
+        threadRef,
+      );
+      const stored = surfaces.find((surface) => surface.id === activeSurfaceId);
+      const activeSurface = !isOpen
+        ? null
+        : stored?.kind === "device" && !deviceAvailable
+          ? (visibleSurfaces.at(-1) ?? null)
+          : (stored ?? null);
+      return { activeSurface, surfaces: visibleSurfaces };
+    }),
+  );
+}
 
 export default function ChatView(props: ChatViewProps) {
   const {
@@ -1104,17 +1128,20 @@ export default function ChatView(props: ChatViewProps) {
   if (anchorRunSettled) {
     setTimelineAnchor({ threadKey: activeThreadKey, messageId: null });
   }
-  const activeRightPanelKind = useRightPanelStore((state) =>
-    selectActiveRightPanel(state.byThreadKey, activeThreadRef),
-  );
-  const diffOpen = activeRightPanelKind === "diff";
   const rightPanelState = useRightPanelStore((state) =>
     selectThreadRightPanelState(state.byThreadKey, activeThreadRef),
   );
   const shouldUsePlanSidebarSheet = prefersPlanSidebarSheet && rightPanelState.maximized !== true;
-  const activeRightPanelSurface = useRightPanelStore((state) =>
-    selectActiveRightPanelSurface(state.byThreadKey, activeThreadRef),
-  );
+  const deviceAvailable =
+    activeThreadRef !== null &&
+    isDeviceWorkspaceEnabled(
+      environmentById.get(activeThreadRef.environmentId)?.serverConfig?.settings,
+    );
+  const rightPanelPresenceValue = useVisibleRightPanel(activeThreadRef, deviceAvailable);
+  const { activeSurface: activeRightPanelSurface, surfaces: visibleSurfaces } =
+    rightPanelPresenceValue;
+  const activeRightPanelKind = activeRightPanelSurface?.kind;
+  const diffOpen = activeRightPanelKind === "diff";
   const activePreviewState = useThreadPreviewState(activeThreadRef);
   const activePreviewServerEpoch = activePreviewState.serverEpoch;
   const resolvePreviewRuntimeTabId = activeThreadRef
@@ -1133,10 +1160,6 @@ export default function ChatView(props: ChatViewProps) {
   const rightPanelOpen = rightPanelState.isOpen;
   const { active: panelAnimationsActive, durationMs: panelAnimationDurationMs } =
     usePanelAnimationSettings();
-  const rightPanelPresenceValue = {
-    activeSurface: activeRightPanelSurface,
-    surfaces: rightPanelState.surfaces,
-  };
   const rightPanelPresence = usePanelPresence(
     rightPanelOpen && activeThreadRef !== null,
     rightPanelPresenceValue,
@@ -1148,8 +1171,13 @@ export default function ChatView(props: ChatViewProps) {
   const rightPanelControlsInPanel =
     shouldUsePlanSidebarSheet && rightPanelPresent && rightPanelOpen;
   const rightPanelControlsAtRoot = rightPanelPresent && !shouldUsePlanSidebarSheet;
-  const renderedRightPanelSurface = rightPanelPresence.value?.activeSurface ?? null;
-  const renderedRightPanelSurfaces = rightPanelPresence.value?.surfaces ?? [];
+  const presentSurface = rightPanelPresence.value?.activeSurface ?? null;
+  const renderedRightPanelSurface =
+    presentSurface?.kind === "device" && !deviceAvailable ? null : presentSurface;
+  const presentSurfaces = rightPanelPresence.value?.surfaces ?? [];
+  const renderedRightPanelSurfaces = deviceAvailable
+    ? presentSurfaces
+    : presentSurfaces.filter((surface) => surface.kind !== "device");
   const previewMiniPlayerVisible = shouldRenderPreviewMiniPlayer(
     activePreviewMiniPlayer?.source ?? null,
     renderedRightPanelSurface,
@@ -2040,7 +2068,7 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadRef &&
     activePreviewMiniPlayer &&
     previewMiniPlayerVisible &&
-    (activePreviewMiniPlayer.source.kind === "device" || canOperatePreview)
+    (activePreviewMiniPlayer.source.kind === "device" ? deviceAvailable : canOperatePreview)
       ? activePreviewMiniPlayer
       : null;
   const canvasPreview = useThreadPreviewCanvasSource(activeThreadRef, shownPreviewMiniPlayer);
@@ -2078,7 +2106,7 @@ export default function ChatView(props: ChatViewProps) {
     pullRequestsSurfaceAvailable ||
     (isServerThread && (activeThreadShell?.issues?.length ?? 0) > 0);
   const { state: deviceState, loaded: deviceStateLoaded } = useDeviceState(
-    activeThreadRef?.environmentId ?? null,
+    deviceAvailable ? activeThreadRef.environmentId : null,
   );
   // The thread's own change request, placed against the project it belongs to. Without a
   // project there is nothing to resolve it against, so the caller falls back to the browser.
@@ -2140,6 +2168,7 @@ export default function ChatView(props: ChatViewProps) {
   } = useRightPanelSurfaceClose({
     threadRef: activeThreadRef,
     terminalLabelsById: activeTerminalLabelsById,
+    visibleSurfaces,
   });
   const closeRightPanelSurfaceStable = closeRightPanelSurface;
   const persistThreadSettingsForNextTurn = async (input: {
@@ -2485,9 +2514,11 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadRef,
     activeProject,
     activeRightPanelSurface,
+    visibleSurfaces,
     activePreviewState,
     deviceState,
     deviceStateLoaded,
+    deviceAvailable,
     pullRequestPanelTarget,
     threadPanelPresentation,
     isServerThread,
@@ -3388,6 +3419,7 @@ export default function ChatView(props: ChatViewProps) {
   const rightPanelContent = activeThreadRef ? (
     <RightPanelSurfaceContent
       surface={renderedRightPanelSurface}
+      deviceAvailable={deviceAvailable}
       activeSurfaceId={activeRightPanelSurface?.id ?? null}
       threadRef={activeThreadRef}
       environmentId={activeThread.environmentId}
@@ -3482,7 +3514,7 @@ export default function ChatView(props: ChatViewProps) {
       ref={setWorkspaceLayoutElement}
       className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background"
     >
-      {embedded ? null : (
+      {embedded || !deviceAvailable ? null : (
         <DeviceSetupDialogHost
           threadKey={activeThreadKey}
           threadRef={activeThreadRef}
@@ -4232,7 +4264,7 @@ export default function ChatView(props: ChatViewProps) {
           filesAvailable={activeProject !== null}
           pullRequestAvailable={pullRequestSurfaceAvailable}
           pullRequestsAvailable={linkedItemsSurfaceAvailable}
-          deviceAvailable={activeThreadRef !== null}
+          deviceAvailable={deviceAvailable}
           sideChatAvailable={sideChat.available}
           sideChatDisabledReason={sideChatDisabledReason}
         >

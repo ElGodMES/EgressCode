@@ -411,6 +411,7 @@ it.effect(
       const fs = yield* FileSystem.FileSystem;
       const home = yield* fs.makeTempDirectoryScoped();
       let forwardSpawns = 0;
+      const tunnelExit = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
       let hubAnswers = true;
       const spawner = ChildProcessSpawner.make((command) =>
         Effect.gen(function* () {
@@ -429,7 +430,11 @@ it.effect(
             stdout: Stream.make(new TextEncoder().encode(output)),
             stderr: Stream.empty,
             all: Stream.empty,
-            exitCode: forwarding ? Effect.never : Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+            exitCode: forwarding
+              ? forwardSpawns === 3
+                ? Deferred.await(tunnelExit)
+                : Effect.never
+              : Effect.succeed(ChildProcessSpawner.ExitCode(0)),
             isRunning: Effect.succeed(forwarding),
             kill: () => Effect.void,
             stdin: Sink.drain,
@@ -466,6 +471,13 @@ it.effect(
       yield* TestClock.adjust("2 minutes");
       expect(forwardSpawns).toBe(1);
 
+      yield* host.suspendProbing ?? Effect.void;
+      hubAnswers = false;
+      yield* TestClock.adjust("2 minutes");
+      expect(forwardSpawns).toBe(1);
+      expect(yield* host.current).not.toBeNull();
+      yield* host.ensureReady(() => Effect.void);
+
       // A hub that keeps missing probes is still replaced.
       hubAnswers = false;
       // Recovery reset the miss count, so two new misses do not reconnect yet.
@@ -473,7 +485,26 @@ it.effect(
       expect(forwardSpawns).toBe(1);
       yield* TestClock.adjust("30 seconds");
       expect(forwardSpawns).toBe(2);
+
+      hubAnswers = false;
+      yield* TestClock.adjust("45 seconds");
+      expect(yield* host.current).toBeNull();
+      yield* host.suspendProbing ?? Effect.void;
+      yield* TestClock.adjust("2 minutes");
+      expect(forwardSpawns).toBe(2);
+      expect(yield* host.ensureReleaseReady?.() ?? Effect.succeed(null)).not.toBeNull();
+      expect(forwardSpawns).toBe(3);
+      hubAnswers = false;
+      yield* TestClock.adjust("2 minutes");
+      expect(forwardSpawns).toBe(3);
+      yield* Deferred.succeed(tunnelExit, ChildProcessSpawner.ExitCode(255));
+      yield* TestClock.adjust("2 minutes");
+      expect(forwardSpawns).toBe(3);
+      expect(yield* host.current).toBeNull();
+      expect(yield* host.ensureReleaseReady?.() ?? Effect.succeed(null)).not.toBeNull();
+      expect(forwardSpawns).toBe(4);
       yield* host.stop;
+      expect(yield* host.current).toBeNull();
     }).pipe(
       Effect.scoped,
       Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())),

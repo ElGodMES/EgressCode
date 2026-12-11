@@ -188,6 +188,24 @@ describe("searchSettings", () => {
     );
   });
 
+  it("keeps the Device opt-in searchable without indexing disabled Device controls", () => {
+    const availability = {
+      hasCloudPublicConfig: false,
+      hasEnvironment: true,
+      hasProviderSettingsEnvironment: true,
+      canManageLocalBackend: false,
+      isWslSettingsRowVisible: false,
+      hasThreadAutoSettlement: false,
+    };
+    const ids = (hasDeviceSupport: boolean) =>
+      filterAvailableSettingsSearchItems({ ...availability, hasDeviceSupport }).map(
+        (item) => item.id,
+      );
+    expect(ids(false)).toContain("device-hub");
+    expect(ids(false)).not.toContain("device-sources");
+    expect(ids(true)).toContain("device-sources");
+  });
+
   it("finds the Welcome page only where a primary computer can open it", () => {
     const availability = {
       hasCloudPublicConfig: true,

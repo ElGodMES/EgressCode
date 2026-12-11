@@ -2,6 +2,7 @@ import { createMemoryHistory } from "@tanstack/react-router";
 import { scopeProjectRef, scopeThreadRef } from "@egresscode/client-runtime/environment";
 import {
   EnvironmentId,
+  GuestShareId,
   IssueTrackerKind,
   ORCHESTRATION_V2_WS_METHODS,
   RunId,
@@ -11,7 +12,7 @@ import {
   type IssueRef,
   type ThreadIssueLink,
 } from "@egresscode/contracts";
-import { DEFAULT_CLIENT_SETTINGS } from "@egresscode/contracts/settings";
+import { DEFAULT_CLIENT_SETTINGS, DEFAULT_SERVER_SETTINGS } from "@egresscode/contracts/settings";
 import {
   compileResolvedKeybindingsConfig,
   mergeWithDefaultKeybindings,
@@ -35,6 +36,7 @@ import { usePromptStashStore } from "~/promptStashStore";
 import { useRightPanelStore } from "~/rightPanelStore";
 import { getRouter } from "~/router";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { serverEnvironment } from "~/state/server";
 import { environmentThreadDetails } from "~/state/threads";
 import {
   ENVIRONMENT_ID,
@@ -881,3 +883,68 @@ it("/side sends the draft's attachments and context, and keeps them when it does
     ]),
   );
 });
+
+it.each([
+  [false, false, "Guest link paused"],
+  [false, true, "Guest link expired"],
+  [true, false, "Sam is a guest"],
+] as const)(
+  "shows the guest link status with sharing=%s and expired=%s",
+  async (enabled, expired, label) => {
+    const thread = threadWithHistory(`guest-share-${enabled}-${expired}`, 1);
+    using _environment = installFakeEnvironment([thread], {
+      acceptCommands: true,
+      settings: { ...DEFAULT_SERVER_SETTINGS, guestSharingEnabled: enabled },
+    });
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const router = getRouter(
+      createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+    );
+    await router.load();
+    await using screen = await render(<AppRoot router={router} />, { router: false });
+    await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+    await act(() =>
+      appAtomRegistry.refresh(
+        serverEnvironment.configProjection({ environmentId: ENVIRONMENT_ID, input: {} }),
+      ),
+    );
+    await vi.waitFor(() =>
+      expect(
+        appAtomRegistry.get(serverEnvironment.configValueAtom(ENVIRONMENT_ID))?.settings
+          .guestSharingEnabled,
+      ).toBe(enabled),
+    );
+    const ref = scopeThreadRef(ENVIRONMENT_ID, thread.id);
+    const projection = appAtomRegistry.get(environmentThreadDetails.threadAtom(ref))!.projection;
+    await act(() =>
+      emitThreadEvent(thread.id, {
+        type: "thread.guest-share-updated",
+        payload: {
+          ...projection.thread,
+          guestShare: {
+            id: GuestShareId.make("test-share"),
+            host: "env.ec.test",
+            createdAt: "2000-01-01T00:00:00.000Z",
+            expiresAt: expired ? "2000-01-02T00:00:00.000Z" : "2099-01-01T00:00:00.000Z",
+            guestName: "Sam",
+            messages: [],
+          },
+        },
+      }),
+    );
+    await expect.element(screen.getByText(label, { exact: true })).toBeVisible();
+    if (!enabled && !expired) {
+      await screen.getByRole("button", { name: "Stop sharing" }).click();
+      await vi.waitFor(() =>
+        expect(dispatchedCommands()).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ type: "thread.guest-share.close", threadId: thread.id }),
+          ]),
+        ),
+      );
+    }
+  },
+);

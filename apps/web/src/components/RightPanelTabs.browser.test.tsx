@@ -1,11 +1,16 @@
 import "~/index.css";
 
-import { EnvironmentId } from "@egresscode/contracts";
+import { EnvironmentId, ThreadId } from "@egresscode/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { userEvent } from "vite-plus/test/browser";
+import { cdp, page, userEvent } from "vite-plus/test/browser";
 
 import { InputGroup, InputGroupAddon, InputGroupInput } from "~/components/ui/input-group";
-import type { RightPanelSurface } from "~/rightPanelStore";
+import {
+  selectThreadRightPanelState,
+  useRightPanelStore,
+  type RightPanelSurface,
+} from "~/rightPanelStore";
+import { moveVisibleRightPanelSurface } from "./chat/useRightPanelActions";
 import { render, stubGlobal } from "../../test/render";
 import { HistorySwipeNavigation } from "./HistorySwipeNavigation";
 import { RightPanelTabs, type RightPanelTabsProps } from "./RightPanelTabs";
@@ -146,7 +151,7 @@ const BROWSER_SURFACE: RightPanelSurface = {
 };
 const DIFF_SURFACE: RightPanelSurface = { id: "diff", kind: "diff" };
 
-function panel(activeSurface: RightPanelSurface) {
+function panel(activeSurface: RightPanelSurface, deviceAvailable = true) {
   const noop = () => {};
   const props: RightPanelTabsProps = {
     mode: "inline",
@@ -186,7 +191,7 @@ function panel(activeSurface: RightPanelSurface) {
     filesAvailable: true,
     pullRequestAvailable: true,
     pullRequestsAvailable: true,
-    deviceAvailable: true,
+    deviceAvailable,
     children: (
       <div data-testid="surface-content">
         {/* Stands in for ServerBrowserSurface, whose page canvas handles thumb buttons itself. */}
@@ -219,6 +224,72 @@ function releaseThumbButton(
 }
 
 const STAYS_PUT = { focusMoved: false, routerMoved: false };
+
+it("omits Device from the surface menu when Device support is off", async () => {
+  await using screen = await render(panel(DIFF_SURFACE, false));
+  await screen.getByRole("button", { name: "Add panel surface" }).click();
+  const menu = page.getByRole("menu", { name: "Add panel surface" });
+  await expect.element(menu).toBeVisible();
+  expect(menu.element().textContent).not.toContain("Device");
+});
+
+it("reorders visible tabs without losing a hidden Device tab on reload", async () => {
+  const threadRef = {
+    environmentId: EnvironmentId.make("tab-env"),
+    threadId: ThreadId.make("tab-thread"),
+  };
+  const store = useRightPanelStore.getState();
+  using _panel = { [Symbol.dispose]: () => store.removeThread(threadRef) };
+  store.open(threadRef, "device");
+  store.openBrowser(threadRef, null);
+  store.open(threadRef, "diff");
+  const read = () =>
+    selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, threadRef).surfaces;
+  const visible = read().filter((surface) => surface.kind !== "device");
+  const onMove = vi.fn((surfaceId: string, index: number) =>
+    moveVisibleRightPanelSurface(threadRef, visible, surfaceId, index),
+  );
+  const view = (enabled: boolean) => (
+    <RightPanelTabs
+      {...panel(DIFF_SURFACE, enabled).props}
+      surfaces={enabled ? read() : visible}
+      onMoveSurface={onMove}
+    />
+  );
+  await using screen = await render(view(false));
+  const center = (kind: string) => {
+    const bounds = screen.container
+      .querySelector(`[data-surface-kind="${kind}"]`)!
+      .getBoundingClientRect();
+    return { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
+  };
+  const start = center("preview");
+  const end = center("diff");
+  await cdp().send("Input.dispatchMouseEvent", {
+    type: "mousePressed",
+    ...start,
+    button: "left",
+    clickCount: 1,
+  });
+  await cdp().send("Input.dispatchMouseEvent", {
+    type: "mouseMoved",
+    ...start,
+    x: start.x + 8,
+    buttons: 1,
+  });
+  await cdp().send("Input.dispatchMouseEvent", { type: "mouseMoved", ...end, buttons: 1 });
+  await cdp().send("Input.dispatchMouseEvent", {
+    type: "mouseReleased",
+    ...end,
+    button: "left",
+    clickCount: 1,
+  });
+  expect(onMove).toHaveBeenCalledExactlyOnceWith(visible[0]!.id, 1);
+  await useRightPanelStore.persist.rehydrate();
+  await screen.rerender(view(true));
+  expect(read().map((surface) => surface.kind)).toEqual(["device", "diff", "preview"]);
+  expect(screen.container.querySelector('[data-surface-kind="device"]')).not.toBeNull();
+});
 
 describe("right panel thumb buttons", () => {
   it("keep the app router still over a surface that is not a browser", async () => {

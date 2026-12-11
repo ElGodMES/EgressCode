@@ -97,6 +97,9 @@ function setup(mode: "single" | "all") {
     const { closeSurface, closeAllSurfaces } = useRightPanelSurfaceClose({
       threadRef,
       terminalLabelsById: new Map(),
+      visibleSurfaces: useRightPanelStore(
+        (state) => selectThreadRightPanelState(state.byThreadKey, threadRef).surfaces,
+      ),
     });
     return (
       <button onClick={() => (mode === "all" ? closeAllSurfaces() : closeSurface(surface))}>
@@ -132,6 +135,41 @@ it.each([
     expect(selectThreadRightPanelState(panels, other).surfaces).toHaveLength(1);
   },
 );
+
+it.each([
+  ["others", ["file", "device"]],
+  ["right", ["file", "device"]],
+  ["all", ["device"]],
+] as const)("preserves a hidden Device tab on close %s and reload", async (mode, remaining) => {
+  const { original } = setup("all");
+  const store = useRightPanelStore.getState();
+  store.removeThread(original);
+  store.openFile(original, "");
+  store.open(original, "device");
+  store.open(original, "diff");
+  const read = () =>
+    selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, original).surfaces;
+  const visibleSurfaces = read().filter((surface) => surface.kind !== "device");
+  function Harness() {
+    const input = { threadRef: original, terminalLabelsById: new Map(), visibleSurfaces };
+    const close = useRightPanelSurfaceClose(input);
+    return (
+      <button
+        onClick={() => {
+          if (mode === "others") close.closeOtherSurfaces(visibleSurfaces[0]!);
+          else if (mode === "right") close.closeSurfacesToRight(visibleSurfaces[0]!);
+          else close.closeAllSurfaces();
+        }}
+      >
+        Close surfaces
+      </button>
+    );
+  }
+  await using screen = await render(<Harness />);
+  await screen.getByRole("button").click();
+  await useRightPanelStore.persist.rehydrate();
+  expect(read().map((surface) => surface.kind)).toEqual(remaining);
+});
 
 it.each([
   { mode: "single", outcome: "cancel" },
