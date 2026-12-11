@@ -1,5 +1,6 @@
 import {
   WS_METHODS,
+  type SubscribeSurfaceSharingInput,
   type SurfaceClearInput,
   type SurfaceClearResult,
   type SurfaceReportInput,
@@ -13,11 +14,17 @@ import * as Stream from "effect/Stream";
 import type { Atom } from "effect/reactivity";
 
 import type { EnvironmentRegistry } from "../connection/registry.ts";
+import { subscribeDynamicWithSession } from "../rpc/client.ts";
+import type { RpcSession } from "../rpc/session.ts";
 import {
   createAtomCommandScheduler,
   createEnvironmentRpcCommand,
-  createEnvironmentRpcSubscriptionAtomFamily,
+  createEnvironmentSubscriptionAtomFamily,
 } from "./runtime.ts";
+
+export type SurfaceOwnershipSnapshot =
+  | readonly [session: RpcSession, state: SurfaceSharingState]
+  | null;
 
 export function createSurfaceViewEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
@@ -41,14 +48,19 @@ export function createSurfaceViewEnvironmentAtoms<R, E>(
       scheduler,
       concurrency,
     }),
-    ownership: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+    ownership: createEnvironmentSubscriptionAtomFamily(runtime, {
       label: "environment-data:surface:ownership",
-      tag: WS_METHODS.subscribeSurfaceSharing,
       idleTtlMs: 0,
-      transform: (stream) =>
-        Stream.concat(Stream.make(null), Stream.concat(stream, Stream.make(null))).pipe(
-          Stream.rechunk(1),
-        ),
+      subscribe: (input: SubscribeSurfaceSharingInput) =>
+        Stream.concat(
+          Stream.make(null),
+          Stream.concat(
+            subscribeDynamicWithSession(WS_METHODS.subscribeSurfaceSharing, () =>
+              Effect.succeed(input),
+            ),
+            Stream.make(null),
+          ),
+        ).pipe(Stream.rechunk(1)),
     }),
   };
 }

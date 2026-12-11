@@ -1,4 +1,5 @@
 import { RegistryContext } from "@effect/atom-react";
+import type { SurfaceOwnershipSnapshot } from "@egresscode/client-runtime/state/surfaceView";
 import {
   EnvironmentId,
   ProjectId,
@@ -279,19 +280,33 @@ function Bridge({
   });
   return (
     <div ref={leaseRef}>
-      <div ref={reportRef}>{controls ? <SurfaceSharingControl {...controls} /> : null}</div>
+      <div ref={reportRef} data-testid="surface-sharing-controls">
+        {controls ? <SurfaceSharingControl {...controls} /> : null}
+      </div>
     </div>
   );
 }
 
+type OwnershipSession = NonNullable<SurfaceOwnershipSnapshot>[0];
+
 function setup({ allowed = true, allowOutput = true, taken = false } = {}) {
   const registry = AtomRegistry.make();
+  const session = {} as OwnershipSession;
+  const ownershipSnapshot = (
+    state: SurfaceSharingState | null,
+    source = session,
+  ): AsyncResult.AsyncResult<SurfaceOwnershipSnapshot, Error> =>
+    AsyncResult.waiting(
+      AsyncResult.success<SurfaceOwnershipSnapshot>(state === null ? null : [source, state]),
+    );
+  const transportSnapshot = (next: OwnershipSession | null) =>
+    AsyncResult.waiting(AsyncResult.success(Option.fromNullishOr(next)));
   const ownership = Atom.make(
-    AsyncResult.success<SurfaceSharingState | null>(
+    ownershipSnapshot(
       taken ? { owner: "other", generation: "other-window" } : { owner: "none", generation: null },
     ),
   );
-  const transport = Atom.make(AsyncResult.success(Option.some({})));
+  const transport = Atom.make(transportSnapshot(session));
   const enabled = Atom.make(allowed);
   const outputDenied = Atom.make(false);
   const claim = Promise.withResolvers<SurfaceReportResult>();
@@ -312,10 +327,16 @@ function setup({ allowed = true, allowOutput = true, taken = false } = {}) {
     );
   mocks.clear.mockReset().mockResolvedValue(AsyncResult.success({ cleared: true }));
   const replyToClaim = () => act(() => claim.resolve({ status: "accepted", generation: "active" }));
-  const observe = (next: SurfaceSharingState) =>
-    act(() => registry.set(ownership, AsyncResult.success(next)));
+  const observe = (next: SurfaceSharingState, source = session) =>
+    act(() => registry.set(ownership, ownershipSnapshot(next, source)));
+  const setTransport = (next: OwnershipSession | null) =>
+    act(() => registry.set(transport, transportSnapshot(next)));
   return {
     registry,
+    ownership,
+    transport,
+    ownershipSnapshot,
+    setTransport,
     replyToClaim,
     failClaim: () => act(() => claim.reject(new Error("lost claim reply"))),
     observe,
@@ -333,6 +354,64 @@ function setup({ allowed = true, allowOutput = true, taken = false } = {}) {
     ),
   };
 }
+
+it("hides sharing controls without an ownership snapshot or transport", async () => {
+  const { view, registry, ownership, ownershipSnapshot, observe, setTransport } = setup();
+  await using screen = await render(view());
+  const controls = screen.getByTestId("surface-sharing-controls");
+  const share = screen.getByRole("button", { name: "Share panel with this thread" });
+  const expectHidden = async () => {
+    await expect.element(controls).toBeEmptyDOMElement();
+    await expect.element(share).not.toBeInTheDocument();
+  };
+
+  await expect.element(share).toBeEnabled();
+  await act(() => registry.set(ownership, AsyncResult.initial()));
+  await expectHidden();
+  await act(() => registry.set(ownership, ownershipSnapshot(null)));
+  await expectHidden();
+  await act(() => registry.set(ownership, AsyncResult.failure(Cause.fail(new Error("offline")))));
+  await expectHidden();
+
+  await observe({ owner: "none", generation: null });
+  await expect.element(share).toBeEnabled();
+  await setTransport(null);
+  await expectHidden();
+});
+
+it("waits for fresh ownership after the transport reconnects", async () => {
+  const { view, setTransport, observe, replyToClaim } = setup({ taken: true });
+  await using screen = await render(view());
+  const controls = screen.getByTestId("surface-sharing-controls");
+  const takeover = screen.getByRole("button", { name: "Share from this window instead" });
+  const share = screen.getByRole("button", { name: "Share panel with this thread" });
+  const stop = screen.getByRole("button", { name: "Stop sharing panel" });
+
+  await expect.element(takeover).toBeEnabled();
+  await setTransport(null);
+  await expect.element(controls).toBeEmptyDOMElement();
+  const replacementSession = {} as OwnershipSession;
+  await setTransport(replacementSession);
+  await expect.element(controls).toBeEmptyDOMElement();
+  await expect.element(takeover).not.toBeInTheDocument();
+  await expect.element(share).not.toBeInTheDocument();
+  await expect.element(stop).not.toBeInTheDocument();
+
+  await observe({ owner: "none", generation: null }, replacementSession);
+  await share.click();
+  expect(mocks.report).toHaveBeenCalledExactlyOnceWith({
+    environmentId,
+    input: {
+      action: "claim",
+      threadId,
+      expectedGeneration: null,
+      view: { state: "open", active: { kind: "terminal", terminalId: "a", outputShared: false } },
+    },
+  });
+  await replyToClaim();
+  await observe({ owner: "self", generation: "active" }, replacementSession);
+  await expect.element(stop).toBeEnabled();
+});
 
 it("shares only on request, ignores hidden documents and stationary panes, and resets terminal consent on pane switch", async () => {
   const { view, acknowledge } = setup();
@@ -479,11 +558,10 @@ it("retries Stop after it interrupts a failed automatic pane revocation", async 
 it.each(["acknowledged", "lost", "lost after navigation", "lost before self"] as const)(
   "retries the old thread's release with a %s claim reply while the new thread shares",
   async (reply) => {
-    const { view, acknowledge, failClaim, observe, registry, withRegistry } = setup();
+    const { view, acknowledge, failClaim, observe, registry, ownershipSnapshot, withRegistry } =
+      setup();
     const nextThread = ThreadId.make("next");
-    const nextOwner = Atom.make(
-      AsyncResult.success<SurfaceSharingState>({ owner: "none", generation: null }),
-    );
+    const nextOwner = Atom.make(ownershipSnapshot({ owner: "none", generation: null }));
     const originalOwner = mocks.ownership();
     mocks.ownership.mockImplementation(({ input }: { input: { threadId: ThreadId } }) =>
       input.threadId === nextThread ? nextOwner : originalOwner,
@@ -531,7 +609,7 @@ it.each(["acknowledged", "lost", "lost after navigation", "lost before self"] as
     );
     await screen.getByRole("button", { name: "Share panel with this thread" }).click();
     await act(() =>
-      registry.set(nextOwner, AsyncResult.success({ owner: "self", generation: "next-lease" })),
+      registry.set(nextOwner, ownershipSnapshot({ owner: "self", generation: "next-lease" })),
     );
     await expect.element(screen.getByRole("button", { name: "Stop sharing panel" })).toBeEnabled();
     if (reply === "lost before self") {
@@ -559,12 +637,10 @@ it.each(["acknowledged", "lost", "lost after navigation", "lost before self"] as
 it.each(["return to A", "fail on A", "replacement before failure"] as const)(
   "resolves a detached claim when the sequence is %s",
   async (sequence) => {
-    const { view, failClaim, observe, registry, withRegistry } = setup();
+    const { view, failClaim, observe, registry, ownershipSnapshot, withRegistry } = setup();
     const nextThread = ThreadId.make("next");
     const originalOwner = mocks.ownership();
-    const nextOwner = Atom.make(
-      AsyncResult.success<SurfaceSharingState>({ owner: "none", generation: null }),
-    );
+    const nextOwner = Atom.make(ownershipSnapshot({ owner: "none", generation: null }));
     mocks.ownership.mockImplementation(({ input }: { input: { threadId: ThreadId } }) =>
       input.threadId === nextThread ? nextOwner : originalOwner,
     );
@@ -603,7 +679,7 @@ it.each(["return to A", "fail on A", "replacement before failure"] as const)(
       );
       await share.click();
       await act(() =>
-        registry.set(nextOwner, AsyncResult.success({ owner: "self", generation: "next-lease" })),
+        registry.set(nextOwner, ownershipSnapshot({ owner: "self", generation: "next-lease" })),
       );
       await observe({ owner: "self", generation: "late-lease" });
       expect(mocks.clear).toHaveBeenCalledExactlyOnceWith({
@@ -623,12 +699,12 @@ it.each(["return to A", "fail on A", "replacement before failure"] as const)(
 it.each(["self", "other"] as const)(
   "ignores a stale takeover replay after navigation until %s ownership arrives",
   async (owner) => {
-    const { view, failClaim, observe, registry, withRegistry } = setup({ taken: true });
+    const { view, failClaim, observe, registry, ownershipSnapshot, withRegistry } = setup({
+      taken: true,
+    });
     const nextThread = ThreadId.make("next");
     const originalOwner = mocks.ownership();
-    const nextOwner = Atom.make(
-      AsyncResult.success<SurfaceSharingState>({ owner: "none", generation: null }),
-    );
+    const nextOwner = Atom.make(ownershipSnapshot({ owner: "none", generation: null }));
     mocks.ownership.mockImplementation(({ input }: { input: { threadId: ThreadId } }) =>
       input.threadId === nextThread ? nextOwner : originalOwner,
     );
@@ -649,7 +725,7 @@ it.each(["self", "other"] as const)(
     );
     await screen.getByRole("button", { name: "Share panel with this thread" }).click();
     await act(() =>
-      registry.set(nextOwner, AsyncResult.success({ owner: "self", generation: "next-lease" })),
+      registry.set(nextOwner, ownershipSnapshot({ owner: "self", generation: "next-lease" })),
     );
 
     expect(originalNode.listeners.size).toBe(1);
@@ -671,12 +747,10 @@ it.each(["self", "other"] as const)(
 );
 
 it("removes the old ownership watcher when another window takes over after a lost reply", async () => {
-  const { view, failClaim, observe, registry, withRegistry } = setup();
+  const { view, failClaim, observe, registry, ownershipSnapshot, withRegistry } = setup();
   const nextThread = ThreadId.make("next");
   const originalOwner = mocks.ownership();
-  const nextOwner = Atom.make(
-    AsyncResult.success<SurfaceSharingState>({ owner: "none", generation: null }),
-  );
+  const nextOwner = Atom.make(ownershipSnapshot({ owner: "none", generation: null }));
   mocks.ownership.mockImplementation(({ input }: { input: { threadId: ThreadId } }) =>
     input.threadId === nextThread ? nextOwner : originalOwner,
   );
@@ -698,6 +772,33 @@ it("removes the old ownership watcher when another window takes over after a los
   expect(transportNode.listeners.size).toBe(transportSubscribers - 1);
   expect(mocks.clear).not.toHaveBeenCalled();
 });
+
+it.each(["disconnect", "replacement"] as const)(
+  "ignores ownership from a different session before detached release ends on transport %s",
+  async (change) => {
+    const { view, failClaim, observe, registry, ownership, transport, setTransport, withRegistry } =
+      setup();
+    await using screen = await render(view());
+    await screen.getByRole("button", { name: "Share panel with this thread" }).click();
+    await screen.rerender(withRegistry(null));
+    await failClaim();
+
+    const ownershipNode = registry.getNodes().get(ownership);
+    const transportNode = registry.getNodes().get(transport);
+    expect(ownershipNode?.listeners.size).toBe(1);
+    expect(transportNode?.listeners.size).toBe(1);
+    const replacementSession = {} as OwnershipSession;
+    await observe({ owner: "self", generation: "replacement" }, replacementSession);
+    expect(mocks.clear).not.toHaveBeenCalled();
+    expect(ownershipNode?.listeners.size).toBe(1);
+    expect(transportNode?.listeners.size).toBe(1);
+
+    await setTransport(change === "disconnect" ? null : replacementSession);
+    expect(ownershipNode?.listeners.size).toBe(0);
+    expect(transportNode?.listeners.size).toBe(0);
+    expect(mocks.clear).not.toHaveBeenCalled();
+  },
+);
 
 it.each([
   [false, true],

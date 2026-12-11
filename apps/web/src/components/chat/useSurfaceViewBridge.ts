@@ -2,6 +2,7 @@ import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import {
   acquireSurfaceViewController,
   idleSurfaceViewSnapshot,
+  type SurfaceOwnershipSnapshot,
 } from "@egresscode/client-runtime/state/surfaceView";
 import {
   type IssueTrackerKind,
@@ -151,7 +152,7 @@ export function toSurfaceView(options: SurfaceViewOptions): SurfaceView {
   return { state: "open", active: active() };
 }
 
-const NO_OWNERSHIP = Atom.make(AsyncResult.success(null));
+const NO_OWNERSHIP = Atom.make(AsyncResult.success<SurfaceOwnershipSnapshot>(null));
 const NO_TRANSPORT = Atom.make(AsyncResult.success(Option.none()));
 const noSubscription = () => () => {};
 const offSnapshot = () => idleSurfaceViewSnapshot;
@@ -182,10 +183,13 @@ export function useSurfaceViewBridge(
     : NO_TRANSPORT;
   const ownershipResult = useAtomValue(ownershipAtom);
   const transport = useAtomValue(transportAtom);
-  const connected = AsyncResult.isSuccess(transport) && Option.isSome(transport.value);
+  const session = AsyncResult.isSuccess(transport) ? Option.getOrNull(transport.value) : null;
   const ownership =
-    connected && AsyncResult.isSuccess(ownershipResult) && !ownershipResult.waiting
-      ? ownershipResult.value
+    session !== null &&
+    AsyncResult.isSuccess(ownershipResult) &&
+    ownershipResult.value !== null &&
+    ownershipResult.value[0] === session
+      ? ownershipResult.value[1]
       : null;
   const report = useStableCallback(useAtomCommand(surfaceViewEnvironment.report));
   const clear = useStableCallback(useAtomCommand(surfaceViewEnvironment.clear));
@@ -212,24 +216,29 @@ export function useSurfaceViewBridge(
           return result._tag === "Success" ? result.value : undefined;
         },
         watchRelease: (observe: (ownership: SurfaceSharingState | null) => void) => {
-          const session = Option.getOrNull(
+          const currentSession = Option.getOrNull(
             AsyncResult.getOrElse(registry.get(transportAtom), Option.none),
           );
           const unwatchTransport = registry.subscribe(transportAtom, (next) => {
-            if (Option.getOrNull(AsyncResult.getOrElse(next, Option.none)) !== session) {
+            if (Option.getOrNull(AsyncResult.getOrElse(next, Option.none)) !== currentSession) {
               observe(null);
             }
           });
           const unwatchOwnership = registry.subscribe(
             ownershipAtom,
             (next) => {
-              if (AsyncResult.isSuccess(next) && !next.waiting && next.value !== null) {
-                observe(next.value);
+              if (
+                currentSession !== null &&
+                AsyncResult.isSuccess(next) &&
+                next.value !== null &&
+                next.value[0] === currentSession
+              ) {
+                observe(next.value[1]);
               }
             },
             { immediate: true },
           );
-          if (session === null) observe(null);
+          if (currentSession === null) observe(null);
           return () => {
             unwatchOwnership();
             unwatchTransport();
