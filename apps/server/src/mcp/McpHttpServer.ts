@@ -96,6 +96,9 @@ import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 import * as OrchestratorHandlers from "./toolkits/orchestrator/handlers.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import * as PreviewHandlers from "./toolkits/preview/handlers.ts";
+import { SurfaceViewService } from "../surface/SurfaceViewService.ts";
+import * as SurfaceHandlers from "./toolkits/surface/handlers.ts";
+import { SurfaceToolkit } from "./toolkits/surface/tools.ts";
 import {
   PreviewSnapshotTool,
   PreviewSnapshotToolkit,
@@ -2250,6 +2253,34 @@ export const layerPreviewToolkit = Layer.mergeAll(
   layerPreviewSnapshotRegistration,
 );
 
+const surfaceToolNames = new Set(Object.keys(SurfaceToolkit.tools));
+
+const isSurfaceToolDiscoverable = (
+  scope: McpInvocationContext.McpInvocationScope | undefined,
+  surface: Context.Service.Shape<typeof SurfaceViewService> | undefined,
+) =>
+  surface !== undefined && SurfaceHandlers.canUseSurfaceTools(scope)
+    ? surface.isThreadEligible(scope.thread.threadId, scope.environmentId)
+    : Effect.succeed(false);
+
+export const layerSurfaceToolkit = Layer.mergeAll(
+  toolkitRegistration(SurfaceToolkit, SurfaceHandlers.layer),
+  McpServer.visibility(
+    Effect.gen(function* () {
+      const surface = yield* SurfaceViewService;
+      return ({ method, target }: McpServer.MiddlewareOptions) =>
+        method !== "tools/list" || !surfaceToolNames.has(target)
+          ? Effect.succeed(true)
+          : Effect.serviceOption(McpInvocationContext.McpInvocationContext).pipe(
+              Effect.flatMap((scope) =>
+                isSurfaceToolDiscoverable(Option.getOrUndefined(scope), surface),
+              ),
+            );
+    }),
+    { global: true },
+  ),
+);
+
 export const layerOrchestratorToolkit = toolkitRegistration(
   OrchestratorToolkit,
   OrchestratorHandlers.layer,
@@ -2543,6 +2574,7 @@ export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE,
 /** Every tool the EC MCP server advertises. AgentContextBudget.test.ts measures this set. */
 export const layerTools = Layer.mergeAll(
   layerPreviewToolkit,
+  layerSurfaceToolkit,
   layerOrchestratorToolkit,
   layerThreadToolkit,
   layerAttachmentToolkit,
@@ -2634,6 +2666,7 @@ const layerToolExposure = Layer.effect(
     const threadsAtRegistration = yield* Effect.serviceOption(
       ThreadManagementService.ThreadManagementService,
     );
+    const surface = yield* Effect.serviceOption(SurfaceViewService);
     const exposure = McpToolExposure.make(
       () => {
         // The synchronous catalog callback runs in the search fiber before ranking or loading.
@@ -2667,13 +2700,18 @@ const layerToolExposure = Layer.effect(
         const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
         if (Option.isNone(scope) || scope.value.thread === undefined) return [];
         const roles = yield* resolveToolDiscoveryRoles(scope.value, threadsAtRegistration);
+        const surfaceAllowed =
+          [...surfaceToolNames].some((tool) => isToolListedForLineage(roles, tool)) &&
+          (yield* isSurfaceToolDiscoverable(scope.value, Option.getOrUndefined(surface)));
         return yield* exposure
           .search(providerSessionId, query, toolExposureRoles(roles))
           .pipe(
             Effect.provideService(
               ToolSearchCatalogFilter,
               (tool) =>
-                isDeviceToolDiscoverable(scope.value, tool) && isToolListedForLineage(roles, tool),
+                isDeviceToolDiscoverable(scope.value, tool) &&
+                (!surfaceToolNames.has(tool) || surfaceAllowed) &&
+                isToolListedForLineage(roles, tool),
             ),
           );
       }),

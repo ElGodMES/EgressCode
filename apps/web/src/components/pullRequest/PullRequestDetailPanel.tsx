@@ -140,6 +140,8 @@ import {
   checkoutFailureDescription,
   readableFailure,
   resolvePullRequestReferenceHost,
+  readPullRequestDetailSnapshot,
+  resolveDisplayedPullRequestDetail,
   resolvePullRequestPrimaryControl,
   allowedPullRequestMergeMethods,
   allowsSinglePullRequestMerge,
@@ -334,6 +336,64 @@ function linkedTab(anchor: PullRequestAnchor | null): PullRequestDetailTab | nul
   }
 }
 
+function effectivePullRequestDetailTab(
+  requested: PullRequestDetailTab,
+  diffAvailable: boolean,
+  guidesEnabled: boolean,
+): PullRequestDetailTab {
+  if (requested === "code" && !diffAvailable) return "summary";
+  if (requested === "guide" && !guidesEnabled) return "summary";
+  return requested;
+}
+
+function requestedPullRequestPanelTab(
+  savedTab: PullRequestDetailTab | undefined,
+  anchor: PullRequestAnchor | null,
+) {
+  return savedTab ?? linkedTab(anchor) ?? "summary";
+}
+
+export function usePullRequestPanelSurfaceTab(
+  environmentId: EnvironmentId,
+  requestedReference: PullRequestRef | null,
+  savedTab: PullRequestDetailTab | undefined,
+  revealUrl: string | undefined,
+) {
+  const projects = useProjects();
+  const configs = useServerConfigs();
+  const identity = projects.find(
+    (project) =>
+      project.id === requestedReference?.projectId && project.environmentId === environmentId,
+  )?.repositoryIdentity;
+  const reference =
+    requestedReference &&
+    resolvePullRequestReference(requestedReference, identity, configs.has(environmentId));
+  const requested = requestedPullRequestPanelTab(savedTab, parsePullRequestAnchor(revealUrl));
+  const query = useEnvironmentQuery(
+    reference && requested === "code"
+      ? pullRequestEnvironment.detail({ environmentId, input: { ...reference, allowStale: false } })
+      : null,
+  );
+  const detail =
+    query.data ??
+    (reference && requested === "code"
+      ? resolveDisplayedPullRequestDetail({
+          reference,
+          live: null,
+          cached: readPullRequestDetailSnapshot(
+            typeof window === "undefined" ? undefined : window.localStorage,
+            environmentId,
+            reference,
+          ),
+        })
+      : null);
+  const guidesEnabled = useEnvironmentSettings(
+    environmentId,
+    (settings) => settings.reviewGuidesEnabled,
+  );
+  return effectivePullRequestDetailTab(requested, detail?.capabilities.diff ?? true, guidesEnabled);
+}
+
 export function PullRequestDetailPanel({
   environmentId,
   shortcutsEnabled,
@@ -352,7 +412,7 @@ export function PullRequestDetailPanel({
   onGuideShown,
   revealUrl,
   onRevealSettled,
-  initialTab = "summary",
+  initialTab,
   onTabChange,
 }: {
   environmentId: EnvironmentId;
@@ -382,7 +442,7 @@ export function PullRequestDetailPanel({
   revealUrl?: string | undefined;
   /** Reports the link it was given shown or missing, so a newer link stays pending. */
   onRevealSettled?: ((revealUrl: string) => void) | undefined;
-  initialTab?: PullRequestDetailTab;
+  initialTab?: PullRequestDetailTab | undefined;
   onTabChange?: ((tab: PullRequestDetailTab) => void) | undefined;
 }) {
   const gt = useGT();
@@ -444,7 +504,7 @@ export function PullRequestDetailPanel({
   } = usePullRequestDetail(environmentId, reference, matchingListEntry);
   const revealAnchor = parsePullRequestAnchor(revealUrl);
   const [selectedTab, setTab] = useState<PullRequestDetailTab>(
-    () => linkedTab(revealAnchor) ?? initialTab,
+    () => linkedTab(revealAnchor) ?? initialTab ?? "summary",
   );
   const reviewGuidesEnabled = useEnvironmentSettings(
     environmentId,
@@ -454,15 +514,18 @@ export function PullRequestDetailPanel({
   const pageTab = useGuideRunStore((state) =>
     tabOnPage && state.pageDetailTab?.key === guideKey ? state.pageDetailTab.tab : null,
   );
-  const requestedTab = tabOnPage ? (pageTab ?? initialTab) : selectedTab;
-  const isTabAvailable = (value: PullRequestDetailTab) =>
-    (value !== "code" || detail === null || detail.capabilities.diff) &&
-    (value !== "guide" || reviewGuidesEnabled);
-  // An unavailable tab falls back without overwriting the saved selection.
-  const tab = isTabAvailable(requestedTab) ? requestedTab : "summary";
+  const requestedTab = tabOnPage
+    ? (pageTab ?? initialTab ?? "summary")
+    : onTabChange
+      ? requestedPullRequestPanelTab(initialTab, revealAnchor)
+      : selectedTab;
+  const availableTab = (value: PullRequestDetailTab) =>
+    effectivePullRequestDetailTab(value, detail?.capabilities.diff ?? true, reviewGuidesEnabled);
+  const isTabAvailable = (value: PullRequestDetailTab) => availableTab(value) === value;
+  const tab = availableTab(requestedTab);
   const selectTab = (next: PullRequestDetailTab) => {
     if (tabOnPage) useGuideRunStore.getState().showPageDetailTab(guideKey, next);
-    else setTab(next);
+    else if (!onTabChange) setTab(next);
     onTabChange?.(next);
   };
   const [timelineOrder, setTimelineOrder] = useState<"newest" | "oldest">("newest");

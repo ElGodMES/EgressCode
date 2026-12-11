@@ -136,6 +136,7 @@ import * as DocumentText from "./provider/DocumentText.ts";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "./secrets/SecretRequests.ts";
 import * as GuestShareService from "./guest/GuestShareService.ts";
+import * as SurfaceView from "./surface/SurfaceViewService.ts";
 import {
   bufferShellLiveStream,
   coalesceShellApplicationEvents,
@@ -1516,6 +1517,12 @@ export const layerWsRpc = (
         yield* Effect.context<Effect.Services<ReturnType<typeof remoteSshDeviceHosts>>>();
       const orchestrationEngine = yield* Orchestrator.OrchestratorV2;
       const random = yield* SecureRandom.SecureRandom;
+      const surfaces = yield* SurfaceView.SurfaceViewService;
+      const surfaceConnection: SurfaceView.SurfaceConnection = {
+        connectionId: yield* random.uuidV4(),
+        scopes: currentSession.scopes,
+      };
+      yield* Effect.addFinalizer(() => surfaces.disconnect(surfaceConnection));
       // RPC client ids are only unique within one socket; terminals share viewers across sockets.
       const terminalViewerPrefix = yield* random.uuidV4();
       const terminalViewerId = (metadata: { readonly client: { readonly id: number } }) =>
@@ -3780,6 +3787,10 @@ export const layerWsRpc = (
               );
             }),
           ),
+        [WS_METHODS.surfaceReport]: (input) => surfaces.report(surfaceConnection, input),
+        [WS_METHODS.surfaceClear]: (input) => surfaces.clear(surfaceConnection, input),
+        [WS_METHODS.subscribeSurfaceSharing]: ({ threadId }) =>
+          Stream.unwrap(surfaces.observeOwnership(surfaceConnection, threadId)),
         [WS_METHODS.subscribeResourceTelemetry]: (_input) =>
           Stream.unwrap(
             Effect.map(resourceTelemetry.subscribe, ({ latest, changes }) =>
@@ -3819,6 +3830,7 @@ export const layer = Layer.unwrap(
     const sql = yield* SqlClient.SqlClient;
     const orchestratorMcp = yield* OrchestratorMcpService.OrchestratorMcpService;
     const projections = yield* ProjectionStoreV2;
+    const surfaces = yield* SurfaceView.SurfaceViewService;
     return HttpRouter.add(
       "GET",
       "/ws",
@@ -3891,51 +3903,59 @@ export const layer = Layer.unwrap(
           return httpEffect;
         }).pipe(
           Effect.provide(
-            layerWsRpc(
-              session,
-              clientAnalyticsProps,
-              serverBrowser,
-              reportProfiles,
-              readSettingsClient(url.value),
-            ).pipe(
-              Layer.provideMerge(RpcSerialization.layerJson),
-              // Handler-context reporters see only request defects, not server-wide defects.
-              Layer.provide(DefectReporter.layer),
-              Layer.provide(AcpRegistrySessions.layer),
-              Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
-              Layer.provide(
-                Layer.succeed(OrchestratorMcpService.OrchestratorMcpService, orchestratorMcp),
-              ),
-              Layer.provide(Layer.succeed(ProjectionStoreV2, projections)),
-              Layer.provide(ProviderMaintenanceRunner.layer),
-              Layer.provide(Layer.succeed(NpmRelease.NpmRelease, npmRelease)),
-              Layer.provide(Layer.succeed(ServerSelfUpdate.ServerSelfUpdate, serverSelfUpdate)),
-              // Share server-lifetime PR caches so WS mutations invalidate every client's HTTP diffs.
-              Layer.provide(Layer.succeed(PullRequestService.PullRequestService, pullRequests)),
-              Layer.provide(Layer.succeed(IssueService.IssueService, issues)),
-              Layer.provide(Layer.succeed(ThreadIssueService.ThreadIssueService, threadIssues)),
-              Layer.provide(
-                Layer.succeed(IssueTrackerConnections.IssueTrackerConnections, issueTrackers),
-              ),
-              Layer.provide(OtlpEndpointCheck.layer),
-              Layer.provide(
-                Layer.succeed(
-                  PullRequestReviewGuideService.PullRequestReviewGuideService,
-                  reviewGuides,
+            // The handler layer owns the lease until the upgrade request finishes.
+            yield* Layer.build(
+              layerWsRpc(
+                session,
+                clientAnalyticsProps,
+                serverBrowser,
+                reportProfiles,
+                readSettingsClient(url.value),
+              ).pipe(
+                Layer.provideMerge(RpcSerialization.layerJson),
+                // Handler-context reporters see only request defects, not server-wide defects.
+                Layer.provide(DefectReporter.layer),
+                Layer.provide(AcpRegistrySessions.layer),
+                Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
+                Layer.provide(
+                  Layer.succeed(OrchestratorMcpService.OrchestratorMcpService, orchestratorMcp),
                 ),
-              ),
-              Layer.provide(Layer.succeed(PeerLinks.PeerLinks, peerLinks)),
-              Layer.provide(Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests)),
-              Layer.provide(Layer.succeed(SimMemoryService.SimMemoryService, simMemory)),
-              Layer.provide(MarketplaceMcp.discoveryLayer),
-              Layer.provide(
-                SourceControlDiscovery.layer.pipe(
-                  Layer.provide(
-                    SourceControlProviderRegistry.layer.pipe(
-                      Layer.provide(SourceControlBuiltInDrivers.layer),
-                      Layer.provideMerge(GitVcsDriver.layer),
-                      Layer.provide(
-                        VcsDriverRegistry.layer.pipe(Layer.provide(VcsProjectConfig.layer)),
+                Layer.provide(
+                  Layer.merge(
+                    Layer.succeed(ProjectionStoreV2, projections),
+                    Layer.succeed(SurfaceView.SurfaceViewService, surfaces),
+                  ),
+                ),
+                Layer.provide(ProviderMaintenanceRunner.layer),
+                Layer.provide(Layer.succeed(NpmRelease.NpmRelease, npmRelease)),
+                Layer.provide(Layer.succeed(ServerSelfUpdate.ServerSelfUpdate, serverSelfUpdate)),
+                // Share server-lifetime PR caches so WS mutations invalidate every client's HTTP diffs.
+                Layer.provide(Layer.succeed(PullRequestService.PullRequestService, pullRequests)),
+                Layer.provide(Layer.succeed(IssueService.IssueService, issues)),
+                Layer.provide(Layer.succeed(ThreadIssueService.ThreadIssueService, threadIssues)),
+                Layer.provide(
+                  Layer.succeed(IssueTrackerConnections.IssueTrackerConnections, issueTrackers),
+                ),
+                Layer.provide(OtlpEndpointCheck.layer),
+                Layer.provide(
+                  Layer.succeed(
+                    PullRequestReviewGuideService.PullRequestReviewGuideService,
+                    reviewGuides,
+                  ),
+                ),
+                Layer.provide(Layer.succeed(PeerLinks.PeerLinks, peerLinks)),
+                Layer.provide(Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests)),
+                Layer.provide(Layer.succeed(SimMemoryService.SimMemoryService, simMemory)),
+                Layer.provide(MarketplaceMcp.discoveryLayer),
+                Layer.provide(
+                  SourceControlDiscovery.layer.pipe(
+                    Layer.provide(
+                      SourceControlProviderRegistry.layer.pipe(
+                        Layer.provide(SourceControlBuiltInDrivers.layer),
+                        Layer.provideMerge(GitVcsDriver.layer),
+                        Layer.provide(
+                          VcsDriverRegistry.layer.pipe(Layer.provide(VcsProjectConfig.layer)),
+                        ),
                       ),
                     ),
                   ),

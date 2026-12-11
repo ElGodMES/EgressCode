@@ -13,6 +13,8 @@ import { cn } from "~/lib/utils";
 import type { ThreadPanelPresentation } from "../../rightPanelLayout";
 import { PopoverCreateHandle, PopoverTrigger } from "../ui/popover";
 import { useMobileSidebarSheetMounted } from "../ui/sidebar";
+import { Button } from "../ui/button";
+import type { SurfaceSharingControls } from "./useSurfaceViewBridge";
 import { Toggle } from "../ui/toggle";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
@@ -32,6 +34,7 @@ export interface PanelLayoutControlsProps {
   threadPanelShortcutLabel: string | null;
   rightPanelAvailable: boolean;
   rightPanelOpen: boolean;
+  surfaceSharing?: SurfaceSharingControls | null;
   rightPanelShortcutLabel: string | null;
   rightPanelUnavailableLabel?: string;
   onToggleTerminal: () => void;
@@ -52,6 +55,7 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
   threadPanelShortcutLabel,
   rightPanelAvailable,
   rightPanelOpen,
+  surfaceSharing,
   rightPanelShortcutLabel,
   rightPanelUnavailableLabel,
   onToggleTerminal,
@@ -93,6 +97,7 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
       className="flex h-full shrink-0 items-center gap-1 [-webkit-app-region:no-drag]"
       data-panel-layout-controls
     >
+      {!rightPanelOpen && surfaceSharing ? <SurfaceSharingControl {...surfaceSharing} /> : null}
       {showThreadPanelControl ? threadPanelControl : null}
       {showTerminalControl ? (
         <Tooltip>
@@ -146,6 +151,54 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
     </div>
   );
 });
+
+export function SurfaceSharingControl({
+  owner,
+  pending,
+  share,
+  stop,
+  terminalOutput,
+  outputRevoking,
+}: SurfaceSharingControls) {
+  const gt = useGT();
+  return (
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+      {owner === "self" ? (
+        <span role="status" className="text-xs">
+          {gt("Sharing panel")}
+          {outputRevoking ? <> · {gt("Updating panel sharing")}</> : null}
+        </span>
+      ) : null}
+      <Button
+        variant="outline"
+        size="xs"
+        aria-disabled={pending}
+        onClick={() => {
+          if (!pending) (owner === "self" ? stop : share)();
+        }}
+      >
+        {pending
+          ? gt("Updating panel sharing")
+          : owner === "self"
+            ? gt("Stop sharing panel")
+            : owner === "other"
+              ? gt("Share from this window instead")
+              : gt("Share panel with this thread")}
+      </Button>
+      {terminalOutput ? (
+        <Toggle
+          variant="outline"
+          size="xs"
+          disabled={terminalOutput.pending}
+          pressed={terminalOutput.shared}
+          onPressedChange={terminalOutput.toggle}
+        >
+          {gt("Share this terminal's output")}
+        </Toggle>
+      ) : null}
+    </div>
+  );
+}
 
 export const RightPanelMaximizeControl = memo(function RightPanelMaximizeControl({
   maximized,

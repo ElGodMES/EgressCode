@@ -81,6 +81,7 @@ import { LessonToolkit } from "../../apps/server/src/mcp/toolkits/lesson/tools.t
 import { MessageToolkit } from "../../apps/server/src/mcp/toolkits/message/tools.ts";
 import { OrchestratorToolkit } from "../../apps/server/src/mcp/toolkits/orchestrator/tools.ts";
 import { PreviewToolkit } from "../../apps/server/src/mcp/toolkits/preview/tools.ts";
+import { SurfaceToolkit } from "../../apps/server/src/mcp/toolkits/surface/tools.ts";
 import { PreviewControlsToolkit } from "../../apps/server/src/mcp/toolkits/previewControls/tools.ts";
 import { ProjectToolkit } from "../../apps/server/src/mcp/toolkits/project/tools.ts";
 import {
@@ -661,6 +662,7 @@ const ecSourceTools: ReadonlyArray<Tool.Any> = [
   WorktreeToolkit,
   PullRequestsToolkit,
   PreviewToolkit,
+  SurfaceToolkit,
   IssuesToolkit,
   DeviceToolkit,
   HtmlToolkit,
@@ -4280,7 +4282,39 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
   ) {
     return failed("InputValidationError: Invalid ec_verify_diff candidate request.");
   }
+  if (name === "surface_status" || name === "terminal_read") {
+    const decoded = ecInputDecoders.get(name)?.(call.input);
+    if (decoded?._tag !== "Some" || !isRecord(decoded.value)) {
+      return failed(`InputValidationError: Invalid ${name} arguments.`);
+    }
+    input = decoded.value;
+  }
   const mocks = testCase.setup.mocks;
+  if (name === "surface_status") {
+    return toolResult(call.id, mocks?.surface_status ?? { state: "unavailable" });
+  }
+  if (name === "terminal_read") {
+    const panel = mocks?.surface_status;
+    const active = isRecord(panel) && panel.state === "open" ? panel.active : undefined;
+    if (
+      isRecord(active) &&
+      active.kind === "terminal" &&
+      active.outputShared === true &&
+      typeof active.terminalId === "string" &&
+      (input.terminalId === undefined || input.terminalId === active.terminalId)
+    ) {
+      const tail = mocks?.terminal_read;
+      if (isRecord(tail) && typeof tail.text === "string") {
+        return toolResult(call.id, {
+          state: "ok",
+          terminalId: active.terminalId,
+          text: tail.text,
+          truncated: tail.truncated === true,
+        });
+      }
+    }
+    return toolResult(call.id, { state: "unavailable" });
+  }
   const actionKey = typeof input.action === "string" ? `${name}.${input.action}` : name;
   const mockKey = mocks && Object.hasOwn(mocks, actionKey) ? actionKey : name;
   const mock = nextMock(sample, mockKey, mocks?.[mockKey]);

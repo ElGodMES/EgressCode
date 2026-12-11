@@ -2661,6 +2661,8 @@ export const CLAUDE_READ_ONLY_EC_MCP_ALLOWED_TOOLS: ReadonlyArray<string> = [
   "mcp__eccode__ec_project_read",
   "mcp__eccode__ec_thread_search",
   "mcp__eccode__ec_preview_list",
+  "mcp__eccode__surface_status",
+  "mcp__eccode__terminal_read",
   "mcp__eccode__ec_environment_read",
   "mcp__eccode__ec_environment_links",
   "mcp__eccode__ec_theme_read",
@@ -2684,6 +2686,8 @@ const CLAUDE_READ_ONLY_SANDBOX_EXTRA_EC_MCP_ALLOWED_TOOLS: ReadonlyArray<string>
 ];
 
 const CLAUDE_READ_ONLY_ECCODE_MCP_TOOLS: ReadonlySet<string> = new Set([
+  "surface_status",
+  "terminal_read",
   "ec_ws_map",
   "ec_ws_read",
   "ec_ws_search",

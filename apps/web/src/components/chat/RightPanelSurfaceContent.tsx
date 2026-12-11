@@ -63,6 +63,7 @@ interface RightPanelFileProps {
 
 export function RightPanelSurfaceContent(props: {
   readonly surface: RightPanelSurface | null;
+  readonly onSurfaceLines?: ((lines: { start: number; end: number } | null) => void) | undefined;
   readonly deviceAvailable: boolean;
   readonly activeSurfaceId: string | null;
   readonly threadRef: ScopedThreadRef;
@@ -86,6 +87,8 @@ export function RightPanelSurfaceContent(props: {
 }) {
   const { surface, threadRef, visible, onCloseSurface } = props;
   if (surface === null) return null;
+  const onSurfaceLines =
+    visible && surface.id === props.activeSurfaceId ? props.onSurfaceLines : undefined;
   switch (surface.kind) {
     case "preview":
       return (
@@ -153,7 +156,7 @@ export function RightPanelSurfaceContent(props: {
             repository: surface.repository,
             number: surface.number,
           }}
-          initialTab={surface.detailTab ?? "summary"}
+          initialTab={surface.detailTab}
           revealUrl={surface.revealUrl}
           onRevealSettled={(revealUrl) => {
             useRightPanelStore.getState().settlePullRequestReveal(threadRef, surface.id, revealUrl);
@@ -270,6 +273,7 @@ export function RightPanelSurfaceContent(props: {
                 .navigateFolder(threadRef, surface.id, relativePath, folderTrail, keepSource)
             }
             folderTrail={surface.folderTrail}
+            onSurfaceLines={onSurfaceLines}
             onPendingChange={files.onPendingChange}
             selectedFilePending={surface.kind === "file" && files.pendingSurfaceIds.has(surface.id)}
             workspaceMutationId={props.workspaceMutationId}

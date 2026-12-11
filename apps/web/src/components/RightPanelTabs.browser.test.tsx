@@ -10,6 +10,7 @@ import {
   useRightPanelStore,
   type RightPanelSurface,
 } from "~/rightPanelStore";
+import { PanelLayoutControls } from "./chat/PanelLayoutControls";
 import { moveVisibleRightPanelSurface } from "./chat/useRightPanelActions";
 import { render, stubGlobal } from "../../test/render";
 import { HistorySwipeNavigation } from "./HistorySwipeNavigation";
@@ -327,6 +328,117 @@ const DEVICE_SURFACE: RightPanelSurface = {
   kind: "device",
   target: { hostId: "host", deviceId: "phone", platform: "ios", name: "Phone" },
 };
+
+it.each(["inline", "sheet"] as const)(
+  "shows sharing, takeover and terminal output controls in %s chrome",
+  async (mode) => {
+    const share = vi.fn();
+    const stop = vi.fn();
+    const toggle = vi.fn();
+    const props = panel(DIFF_SURFACE).props as RightPanelTabsProps;
+    const view = (owner: "none" | "other" | "self", pending = false, shared = false) => (
+      <RightPanelTabs
+        {...props}
+        mode={mode}
+        open
+        surfaceSharing={{
+          owner,
+          pending,
+          share,
+          stop,
+          terminalOutput: owner === "self" ? { toggle, shared, pending } : null,
+        }}
+      />
+    );
+    await using screen = await render(view("none"));
+    const consent = screen.getByRole("button", { name: "Share panel with this thread" });
+    (consent.element() as HTMLElement).focus();
+    await userEvent.keyboard("{Enter}");
+    expect(share).toHaveBeenCalledTimes(1);
+    await screen.rerender(view("none", true));
+    await expect
+      .element(screen.getByRole("button", { name: "Updating panel sharing" }))
+      .toBeDisabled();
+    await expect
+      .element(screen.getByText("Sharing panel", { exact: true }))
+      .not.toBeInTheDocument();
+    await screen.rerender(view("other"));
+    await screen.getByRole("button", { name: "Share from this window instead" }).click();
+    expect(share).toHaveBeenCalledTimes(2);
+    await screen.rerender(view("self"));
+    await expect.element(screen.getByText("Sharing panel", { exact: true })).toBeVisible();
+    const output = screen.getByRole("button", { name: "Share this terminal's output" });
+    await expect.element(output).toHaveAttribute("aria-pressed", "false");
+    await output.click();
+    expect(toggle).toHaveBeenCalledTimes(1);
+    await screen.rerender(view("self", false, true));
+    await expect.element(output).toHaveAttribute("aria-pressed", "true");
+    await screen.getByRole("button", { name: "Stop sharing panel" }).click();
+    expect(stop).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("keeps Stop available in the thread header while the panel is closed", async () => {
+  const stop = vi.fn();
+  const noop = () => {};
+  await using screen = await render(
+    <PanelLayoutControls
+      showThreadPanelControl={false}
+      showTerminalControl={false}
+      showRightPanelControl={false}
+      terminalAvailable
+      terminalOpen={false}
+      terminalShortcutLabel={null}
+      threadPanelOpen={false}
+      threadPanelPresentation="popover"
+      threadPanelShortcutLabel={null}
+      rightPanelAvailable
+      rightPanelOpen={false}
+      rightPanelShortcutLabel={null}
+      onToggleTerminal={noop}
+      onToggleThreadPanel={noop}
+      onToggleRightPanel={noop}
+      surfaceSharing={{ owner: "self", pending: false, stop, share: noop, terminalOutput: null }}
+    />,
+  );
+  await screen.getByRole("button", { name: "Stop sharing panel" }).click();
+  expect(stop).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ["b", "onAddBrowser"],
+  ["t", "onAddTerminal"],
+  ["f", "onAddFiles"],
+  ["d", "onAddDiff"],
+  ["p", "onAddPullRequest"],
+  ["l", "onAddPullRequests"],
+  ["m", "onAddDevice"],
+  ["s", "onAddSideChat"],
+] as const)("keeps the %s launcher shortcut while sharing", async (key, action) => {
+  const props = panel(DIFF_SURFACE).props as RightPanelTabsProps;
+  const launch = vi.fn();
+  await using screen = await render(
+    <RightPanelTabs
+      {...props}
+      onAddSideChat={() => {}}
+      sideChatAvailable
+      {...{ [action]: launch }}
+      surfaceSharing={{
+        owner: "self",
+        pending: false,
+        share: () => {},
+        stop: () => {},
+        terminalOutput: null,
+      }}
+    />,
+  );
+  await screen.getByRole("button", { name: "Add panel surface" }).click();
+  const menu = page.getByRole("menu");
+  await expect.element(menu).toBeVisible();
+  (menu.element() as HTMLElement).focus();
+  await userEvent.keyboard(key);
+  expect(launch).toHaveBeenCalledTimes(1);
+});
 
 describe("device tab rename", () => {
   it("keeps the editor open on an Enter that confirms an IME candidate", async () => {

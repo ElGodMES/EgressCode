@@ -434,6 +434,204 @@ it("does not retain the tail of a control sequence whose introducer was trimmed"
   }
 });
 
+it("strips split control strings before masking a terminal tail", () => {
+  const history = new TerminalManager.BoundedTerminalHistory(5_000, "");
+  history.append("start\u001b]0;" + "payload".repeat(10_000) + "\npayload\u001b");
+  history.append("\\still clipped\r\nAuthorization: Bear");
+  history.append("er example-secret\u001b[31m\r\ntail\u001bPpayload\n");
+  history.append("hidden\u001b\\\u009dC1 payload\n\u009c\u009b31m!\u001b[");
+  expect(history.readTail()).toEqual({
+    text: "Authorization: Bearer [REDACTED]\ntail!",
+    truncated: true,
+  });
+});
+
+it("drops clipped lines before and after masking and keeps split code points whole", () => {
+  const history = new TerminalManager.BoundedTerminalHistory(5_000, "");
+  history.append("token=" + "s".repeat(65_536));
+  expect(history.readTail()).toEqual({ text: "", truncated: true });
+  history.append("\r" + "\u{1f680}".repeat(4_096) + "\r\nend \ud83d");
+  history.append("\ude80");
+  expect(history.readTail()).toEqual({ text: "end \u{1f680}", truncated: true });
+
+  history.clear();
+  history.append("  token=ghs_exampleToken\r\n\rsecret=xoxp-example-token\n");
+  expect(history.readTail(3)).toEqual({
+    text: "  token=[REDACTED]\n\nsecret=[REDACTED]\n",
+    truncated: false,
+  });
+  expect(history.readTail(0)).toEqual({ text: "secret=[REDACTED]\n", truncated: true });
+
+  history.clear();
+  history.append("line\n".repeat(249) + "last");
+  expect(history.readTail()).toEqual({ text: "line\n".repeat(39) + "last", truncated: true });
+  expect(history.readTail(1_000)).toEqual({ text: "line\n".repeat(199) + "last", truncated: true });
+
+  const trimmed = new TerminalManager.BoundedTerminalHistory(5_000, "", 16);
+  trimmed.append("token=" + "a".repeat(50) + "\nvisible\n");
+  expect(trimmed.readTail()).toEqual({ text: "visible\n", truncated: true });
+});
+
+it("hides multiline credential continuations past the raw tail window", () => {
+  const history = new TerminalManager.BoundedTerminalHistory(5_000, "");
+  history.append('{"access_to');
+  history.append('ken": \u001b[31m"');
+  history.append("s".repeat(70_000) + '\nprivate continuation\nclosing"}\nready\n');
+  expect(history.readTail()).toEqual({ text: "ready\n", truncated: true });
+});
+
+it("hides multiline credential continuations past the tail line cutoff", () => {
+  const history = new TerminalManager.BoundedTerminalHistory(5_000, "");
+  const opener = "token='first\n";
+  history.append(opener + "a".repeat(16_384 - opener.length - 1) + "\\");
+  history.append("'\nprivate continuation\nprivate second\nprivate third\nclosing'\nready\n");
+  expect(history.readTail(3)).toEqual({ text: "ready\n", truncated: true });
+});
+
+it.each([
+  { cutoff: "byte", openerBytes: 70_000, lines: 40 },
+  { cutoff: "line", openerBytes: 16_384, lines: 3 },
+])(
+  "drops clipped multiline credentials chained across the $cutoff cutoff",
+  ({ openerBytes, lines }) => {
+    const history = new TerminalManager.BoundedTerminalHistory(5_000, "");
+    const opener = 'password="';
+    history.append(opener + "x".repeat(openerBytes - opener.length - 1) + "\n");
+    history.append(
+      'first continuation\nclosing" token="second\nsecond continuation\nclosing"\nready\n',
+    );
+    expect(history.readTail(lines)).toEqual({ text: "ready\n", truncated: true });
+  },
+);
+
+it("masks escaped quotes after a URL inside a terminal credential", () => {
+  const history = new TerminalManager.BoundedTerminalHistory(5_000, "");
+  history.append(
+    String.raw`password="https://example.com/auth?token=abc\"suffix-secret" status=200`,
+  );
+  expect(history.readTail()).toEqual({
+    text: 'password="[REDACTED]" status=200',
+    truncated: false,
+  });
+});
+
+it("masks a full URL in a terminal credential while preserving prose separators", () => {
+  const history = new TerminalManager.BoundedTerminalHistory(5_000, "");
+  history.append(
+    "token=https://example.test/O'Brien?a=1;sig=private status=200\ntoken=abc; status=200\ntoken=abc, status=200\n",
+  );
+  expect(history.readTail().text).toBe(
+    "token=[REDACTED] status=200\ntoken=[REDACTED]; status=200\ntoken=[REDACTED], status=200\n",
+  );
+});
+
+it.each([
+  ["https://example.test/a?q=1;access_token=one;sig=private", "https://example.test/a"],
+  [
+    "token=https://example.test/a?q=1;access_token=one;sig=private status=200",
+    "token=[REDACTED] status=200",
+  ],
+  [
+    'token=https://example.test/a,password="first second"',
+    'token=[REDACTED],password="[REDACTED]"',
+  ],
+  [
+    "token=https://example.test/a;password='first second'",
+    "token=[REDACTED];password='[REDACTED]'",
+  ],
+  [
+    'token=https://example.test/a,"CLIENT_SECRET" : "first second"',
+    'token=[REDACTED],"CLIENT_SECRET" : "[REDACTED]"',
+  ],
+  ["https://example.test/O'Brien?a=1;sig=private", "https://example.test/O'Brien"],
+  ["'https://example.test/path?token=secret'", "'https://example.test/path'"],
+  [
+    'https://example.test/a?q=1,password="first second"',
+    'https://example.test/a,password="[REDACTED]"',
+  ],
+  ['"https://example.test/path?token=secret" status=200', '"https://example.test/path" status=200'],
+  ['token=https://example.test/a"suffix"', 'token=[REDACTED]"suffix"'],
+  ["token=https://example.test/a<ready>", "token=[REDACTED]<ready>"],
+  ["token=https://example.test/a>ready", "token=[REDACTED]>ready"],
+  ['token=https://"suffix"', 'token=[REDACTED]"suffix"'],
+])(
+  "masks standalone URL secrets and adjacent credential assignments in %s",
+  (message, expected) => {
+    const history = new TerminalManager.BoundedTerminalHistory(5_000, "");
+    history.append(message);
+    expect(history.readTail()).toEqual({ text: expected, truncated: false });
+  },
+);
+
+it.each([
+  { cutoff: "line-count", continuation: "private\nprivate\nsecond'\nready\n", lines: 2 },
+  {
+    cutoff: "64 KiB byte",
+    continuation: "x".repeat(64 * 1024 - "\nsecond'\nready\n".length) + "\nsecond'\nready\n",
+    lines: 40,
+  },
+])("drops a multiline credential after a URL at the $cutoff cutoff", ({ continuation, lines }) => {
+  const history = new TerminalManager.BoundedTerminalHistory(5_000, "");
+  const opener = "\nhttps://example.test/?token='abc\npassword='first\n";
+  history.append("x".repeat(16 * 1024 - opener.length) + opener);
+  history.append(continuation);
+
+  expect(history.readTail(lines)).toEqual({ text: "ready\n", truncated: true });
+});
+
+it("drops an oversized credential line before masking can shrink it", () => {
+  const history = new TerminalManager.BoundedTerminalHistory(5_000, "");
+  history.append(
+    'token="' +
+      "\u{1f680}".repeat(4_096) +
+      '\nprivate continuation"\nhttps://local.test/pair#pairing-key\n',
+  );
+  const tail = history.readTail();
+  expect(tail.text).not.toContain("token=");
+  expect(tail.text).not.toContain("private continuation");
+  expect(tail.text).toContain("https://local.test/pair\n");
+  expect(tail.truncated).toBe(true);
+});
+
+it("reports truncation when history was discarded to empty", () => {
+  const history = new TerminalManager.BoundedTerminalHistory(5_000, "token=secret", 0);
+  expect(history.readTail()).toEqual({ text: "", truncated: true });
+});
+
+it("does not report truncation for a fresh empty history", () => {
+  const history = new TerminalManager.BoundedTerminalHistory(5_000, "");
+  expect(history.readTail()).toEqual({ text: "", truncated: false });
+});
+
+it("reads a bounded suffix without joining a full 5,000-line history", () => {
+  const bytes = 8 * 1024 * 1024;
+  const line = "x".repeat(1_676) + "\n";
+  const history = new TerminalManager.BoundedTerminalHistory(
+    5_000,
+    "x".repeat(bytes - 5_000 * line.length) + line.repeat(5_000),
+  );
+  const chunks = history["chunks"];
+  const examined = new Set<number>();
+  history["chunks"] = new Proxy(chunks, {
+    get(target, key, receiver) {
+      if (typeof key === "string" && /^\d+$/u.test(key)) examined.add(Number(key));
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  const join = vi.spyOn(history, "value").mockImplementation(() => {
+    throw new Error("A tail read must not join all of history");
+  });
+  try {
+    for (let read = 0; read < 10; read += 1) {
+      expect(history.readTail(40)).toEqual({ text: line.repeat(9), truncated: true });
+    }
+    expect(examined.size).toBe(4);
+    expect([...examined].reduce((sum, index) => sum + chunks[index]!.byteLength, 0)).toBe(65_536);
+  } finally {
+    join.mockRestore();
+  }
+});
+
 it("bounds long partial lines and joins surrogate pairs across chunk boundaries", () => {
   const maxBytes = 65_539;
   let expected = "";
@@ -3046,6 +3244,230 @@ it.layer(
 
       yield* Deferred.await(restored);
       expect(process.resizeCalls.at(-1)).toEqual({ cols: 130, rows: 15 });
+    }),
+  );
+
+  it.effect("excludes inherited credential fragments from the tail after eviction and reopen", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter } = yield* createManager(5, {
+        historyByteLimit: 32,
+        maxRetainedInactiveSessions: 1,
+      });
+      const input = { threadId: ThreadId.make("thread-1"), terminalId: DEFAULT_TERMINAL_ID };
+      const exited = yield* Deferred.make<void>();
+      const delivered = yield* Deferred.make<void>();
+      const stop = yield* manager.subscribe((event) => {
+        if (event.type === "exited") return Deferred.succeed(exited, undefined).pipe(Effect.asVoid);
+        if (event.type === "output" && event.data === "fresh\n") {
+          return Deferred.succeed(delivered, undefined).pipe(Effect.asVoid);
+        }
+        return Effect.void;
+      });
+      yield* Effect.addFinalizer(() => Effect.sync(stop));
+      yield* manager.open(openInput());
+      ptyAdapter.processes[0]!.emitData(
+        'token="' + "s".repeat(64) + '\nprivate continuation"\nold\n',
+      );
+      ptyAdapter.processes[0]!.emitExit({ exitCode: 0, signal: 0 });
+      yield* Deferred.await(exited);
+      yield* manager.open(openInput({ threadId: "thread-2" }));
+      expect(yield* manager.readTail(input)).toEqual(Option.none());
+
+      const reopened = yield* manager.open(openInput());
+      expect(reopened.history).toContain("private continuation");
+      expect(reopened.history).not.toContain("token=");
+      expect(yield* manager.readTail(input)).toEqual(Option.some({ text: "", truncated: true }));
+
+      ptyAdapter.processes[2]!.emitData("fresh\n");
+      yield* Deferred.await(delivered);
+      expect(yield* manager.readTail(input)).toEqual(
+        Option.some({ text: "fresh\n", truncated: true }),
+      );
+    }),
+  );
+
+  it.effect("reads only resident terminal history without changing PTY or events", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter } = yield* createManager();
+      const input = { threadId: ThreadId.make("thread-1"), terminalId: DEFAULT_TERMINAL_ID };
+      const emitted: TerminalEvent[] = [];
+      const exited = yield* Deferred.make<void>();
+      const delivered = yield* Deferred.make<void>();
+      const stop = yield* manager.subscribe((event) =>
+        Effect.gen(function* () {
+          emitted.push(event);
+          if (event.type === "output") yield* Deferred.succeed(delivered, undefined);
+          if (event.type === "exited") yield* Deferred.succeed(exited, undefined);
+        }),
+      );
+
+      expect(yield* manager.readTail(input)).toEqual(Option.none());
+      expect(ptyAdapter.processes).toHaveLength(0);
+      const detach = yield* manager.attachStream(
+        openInput(),
+        () => Effect.void,
+        undefined,
+        "viewer",
+      );
+      expect(yield* manager.readTail(input)).toEqual(Option.some({ text: "", truncated: false }));
+      const process = ptyAdapter.processes[0]!;
+      process.emitData("  message\r\n");
+      yield* Deferred.await(delivered);
+      const before = emitted.slice();
+      const sizes = process.resizeCalls.slice();
+      expect(yield* manager.readTail(input)).toEqual(
+        Option.some({ text: "  message\n", truncated: false }),
+      );
+      expect(emitted).toEqual(before);
+      expect(process.resizeCalls).toEqual(sizes);
+      expect(process.writes).toEqual([]);
+      expect(ptyAdapter.processes).toEqual([process]);
+
+      yield* manager.resize({ ...input, cols: 90, rows: 20 }, "viewer");
+      expect(process.resizeCalls.at(-1)).toEqual({ cols: 90, rows: 20 });
+      process.emitExit({ exitCode: 0, signal: 0 });
+      yield* Deferred.await(exited);
+      expect(yield* manager.readTail(input)).toEqual(
+        Option.some({ text: "  message\n", truncated: false }),
+      );
+      stop();
+      detach();
+      expect(ptyAdapter.processes).toEqual([process]);
+    }),
+  );
+
+  it.effect.each([
+    {
+      boundary: "delivered multiline credential",
+      opener: 'password="first\n',
+      continuation: 'private continuation"\nready\n',
+      queued: false,
+    },
+    {
+      boundary: "URL query apostrophe followed by a multiline credential",
+      opener: "https://example.test/?token='abc\npassword='first\n",
+      continuation: "second'\nready\n",
+      queued: false,
+    },
+    {
+      boundary: "split URL query apostrophe followed by a multiline credential",
+      opener: "https://example.test/?",
+      followup: "token='abc\npassword='first\n",
+      continuation: "second'\nready\n",
+      queued: false,
+    },
+    {
+      boundary: "URL query apostrophe after SGR followed by a multiline credential",
+      opener: "https://example.test/?\u001b[31mtoken='abc\npassword='first\n",
+      continuation: "second'\nready\n",
+      queued: false,
+    },
+    {
+      boundary: "queued multiline credential",
+      opener: 'password="first\n',
+      continuation: 'private continuation"\nready\n',
+      queued: true,
+    },
+    {
+      boundary: "unquoted credential on a partial line",
+      opener: "password=first",
+      continuation: "private continuation\nready\n",
+      queued: false,
+    },
+    {
+      boundary: "queued OSC string",
+      opener: "prefix\n\u001b]0;first",
+      interim: "private continuation",
+      continuation: "\u0007ready\n",
+      queued: true,
+      replayHistory: "ready\n",
+    },
+    {
+      boundary: "OSC string with ST split across clear",
+      opener: "prefix\n\u001b]0;first\u001b",
+      continuation: "\\ready\n",
+      queued: false,
+      replayHistory: "ready\n",
+    },
+    {
+      boundary: "unfinished CSI",
+      opener: "prefix\n\u001b[31",
+      continuation: "mready\n",
+      queued: false,
+      replayHistory: "ready\n",
+    },
+    {
+      boundary: "bare ESC before a CSI",
+      opener: "prefix\n\u001b",
+      continuation: "[31mready\n",
+      queued: false,
+      replayHistory: "ready\n",
+    },
+    {
+      boundary: "bare ESC starting a split CSI",
+      opener: "prefix\n\u001b",
+      interim: "[31",
+      continuation: "mready\n",
+      queued: false,
+      replayHistory: "ready\n",
+    },
+    {
+      boundary: "unfinished CSI restarted by a new ESC",
+      opener: "prefix\n\u001b[31",
+      continuation: "\u001b[32mready\n",
+      queued: false,
+      replayHistory: "\u001b[32mready\n",
+    },
+    {
+      boundary: "unfinished ESC with intermediates",
+      opener: "prefix\n\u001b(",
+      continuation: "Bready\n",
+      queued: false,
+      replayHistory: "ready\n",
+    },
+    {
+      boundary: "unfinished SOS string",
+      opener: "prefix\n\u001bXfirst",
+      continuation: "private\u001b\\ready\n",
+      queued: false,
+      replayHistory: "ready\n",
+    },
+  ])("handles a $boundary across a live clear", (testCase) =>
+    Effect.gen(function* () {
+      const { opener, followup, interim, continuation, queued, replayHistory } = testCase;
+      const { manager, ptyAdapter } = yield* createManager();
+      const input = { threadId: ThreadId.make("thread-1"), terminalId: DEFAULT_TERMINAL_ID };
+      yield* manager.open(openInput());
+      const process = ptyAdapter.processes[0]!;
+      const cleared = yield* Deferred.make<void, Effect.Error<ReturnType<typeof manager.clear>>>();
+      const delivered = yield* Deferred.make<void>();
+      const beforeClear = queued ? "before clear\n" : opener;
+      const unsubscribe = yield* manager.subscribe((event) =>
+        Effect.gen(function* () {
+          if (event.type !== "output") return;
+          if (followup !== undefined && event.data === opener) {
+            process.emitData(followup);
+          } else if (event.data === (followup ?? beforeClear)) {
+            // The drain cannot process a second output until this subscriber returns.
+            if (queued) process.emitData(opener);
+            yield* Deferred.complete(cleared, manager.clear(input));
+          } else if (event.data === continuation) {
+            yield* Deferred.succeed(delivered, undefined);
+          }
+        }),
+      );
+
+      process.emitData(beforeClear);
+      yield* Deferred.await(cleared);
+      if (interim !== undefined) process.emitData(interim);
+      process.emitData(continuation);
+      yield* Deferred.await(delivered);
+      const tail = yield* manager.readTail(input);
+      if (replayHistory !== undefined) {
+        expect((yield* manager.open(openInput())).history).toBe(replayHistory);
+      }
+      expect(tail).toEqual(Option.some({ text: "ready\n", truncated: true }));
+      unsubscribe();
     }),
   );
 

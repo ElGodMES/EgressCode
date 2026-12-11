@@ -20,6 +20,8 @@ const BOT_FORBIDDEN_RPC_METHODS = [
   ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
   ORCHESTRATION_V2_WS_METHODS.releaseReservation,
   ORCHESTRATION_V2_WS_METHODS.decideChecklistCapExtension,
+  WS_METHODS.surfaceReport,
+  WS_METHODS.surfaceClear,
   WS_METHODS.reviewVerifyDiff,
   WS_METHODS.reviewCancelVerifyDiff,
 ] as const;
@@ -37,6 +39,7 @@ export function botDeniedRpcScope(
   payload: unknown,
 ): AuthEnvironmentScope | undefined {
   if (!isBotCredentialSubject(subject)) return undefined;
+  if (method === WS_METHODS.subscribeSurfaceSharing) return AuthOrchestrationReadScope;
   if ((BOT_FORBIDDEN_RPC_METHODS as ReadonlyArray<string>).includes(method)) {
     return AuthOrchestrationOperateScope;
   }

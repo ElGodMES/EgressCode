@@ -10,6 +10,10 @@ import {
   RunId,
   ThreadId,
 } from "@egresscode/contracts";
+import {
+  advanceCredentialBoundary,
+  INITIAL_CREDENTIAL_BOUNDARY,
+} from "@egresscode/shared/redactCredentialText";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -24,6 +28,23 @@ import {
 } from "./failure.ts";
 import * as IdAllocator from "./IdAllocator.ts";
 import * as ProviderAdapter from "@egresscode/provider-core/server/ProviderAdapter";
+
+it.each([
+  ["https://example.test/?token='abc\npassword='first\n", "'"],
+  ['https://example.test/a,password="first\n', '"'],
+  ["https://example.test/a;password = Bearer 'first\n", "'"],
+  ['token=https://example.test/a;"CLIENT_SECRET" : "first\n', '"'],
+  ["https://example.test/O'Brien?a=1;sig=private\n", ""],
+  ["https://example.test/a;" + "x".repeat(256) + "password='first\n", "'"],
+  ["Bearer https://example.test/?token='abc\npassword='first\n", "'"],
+])("keeps the credential boundary when streaming %j", (text, quote) => {
+  const expected = { ...INITIAL_CREDENTIAL_BOUNDARY, quote };
+  assert.deepStrictEqual(advanceCredentialBoundary(INITIAL_CREDENTIAL_BOUNDARY, text), expected);
+  assert.deepStrictEqual(
+    [...text].reduce(advanceCredentialBoundary, INITIAL_CREDENTIAL_BOUNDARY),
+    expected,
+  );
+});
 
 it("redacts credentials and URL secrets from provider failures", () => {
   const failure = makeProviderFailure({
@@ -43,6 +64,108 @@ it("redacts credentials and URL secrets from provider failures", () => {
   assert.notInclude(failure.message, "json-secret");
   assert.notInclude(failure.message, "key-secret");
   assert.notInclude(failure.message, "sk-abcdefghijklmnop");
+});
+
+it("redacts GitHub, Slack and pairing tokens in provider failures", () => {
+  const failure = makeProviderFailure({
+    message:
+      "  \u0001retry ghp_exampleToken github_pat_exampleToken xoxb-example-token https://local.test/pair#pairing-key  ",
+  });
+
+  assert.equal(failure.message, "retry [REDACTED] [REDACTED] [REDACTED] https://local.test/pair");
+});
+
+it("masks escaped quotes in credential values without consuming adjacent fields", () => {
+  const failure = makeProviderFailure({
+    message: String.raw`{"authorization":"Basic sample-secret","password":"fake\"suffix","status":"rejected"}`,
+  });
+
+  assert.equal(
+    failure.message,
+    '{"authorization":"[REDACTED]","password":"[REDACTED]","status":"rejected"}',
+  );
+});
+
+it("masks a full URL in a provider credential while preserving prose separators", () => {
+  const failure = makeProviderFailure({
+    message:
+      "token=https://example.test/O'Brien?a=1;sig=private status=200 token=abc; status=200 token=abc, status=200",
+  });
+
+  assert.equal(
+    failure.message,
+    "token=[REDACTED] status=200 token=[REDACTED]; status=200 token=[REDACTED], status=200",
+  );
+});
+
+it.each([
+  ["https://example.test/a?q=1;access_token=one;sig=private", "https://example.test/a"],
+  [
+    "token=https://example.test/a?q=1;access_token=one;sig=private status=200",
+    "token=[REDACTED] status=200",
+  ],
+  [
+    'token=https://example.test/a,password="first second"',
+    'token=[REDACTED],password="[REDACTED]"',
+  ],
+  [
+    "token=https://example.test/a;password='first second'",
+    "token=[REDACTED];password='[REDACTED]'",
+  ],
+  [
+    'token=https://example.test/a,"CLIENT_SECRET" : "first second"',
+    'token=[REDACTED],"CLIENT_SECRET" : "[REDACTED]"',
+  ],
+  ["https://example.test/O'Brien?a=1;sig=private", "https://example.test/O'Brien"],
+  ["'https://example.test/path?token=secret'", "'https://example.test/path'"],
+  [
+    'https://example.test/a?q=1,password="first second"',
+    'https://example.test/a,password="[REDACTED]"',
+  ],
+  ['"https://example.test/path?token=secret" status=200', '"https://example.test/path" status=200'],
+  ['token=https://example.test/a"suffix"', 'token=[REDACTED]"suffix"'],
+  ["token=https://example.test/a<ready>", "token=[REDACTED]<ready>"],
+  ["token=https://example.test/a>ready", "token=[REDACTED]>ready"],
+  ['token=https://"suffix"', 'token=[REDACTED]"suffix"'],
+])(
+  "masks standalone URL secrets and adjacent credential assignments in %s",
+  (message, expected) => {
+    assert.equal(makeProviderFailure({ message }).message, expected);
+  },
+);
+
+it("masks escaped quotes after a URL inside a provider credential", () => {
+  const failure = makeProviderFailure({
+    message: String.raw`password="https://example.com/auth?token=abc\"suffix-secret" status=200`,
+  });
+
+  assert.equal(failure.message, 'password="[REDACTED]" status=200');
+});
+
+it("masks quoted bearer and basic credentials and preserves adjacent fields", () => {
+  const failure = makeProviderFailure({
+    message: String.raw`Bearer "bearer secret" status=401 Basic 'basic secret' result=denied`,
+  });
+
+  assert.equal(failure.message, "Bearer [REDACTED] status=401 Basic [REDACTED] result=denied");
+});
+
+it("masks apostrophes inside an unquoted credential and preserves adjacent fields", () => {
+  const failure = makeProviderFailure({ message: "token=abc'def status=401, request=retry" });
+  assert.equal(failure.message, "token=[REDACTED] status=401, request=retry");
+});
+
+it("cleans URLs with long punctuation runs inside and after the URL", () => {
+  const punctuation = "!?);,.".repeat(10_000);
+  const failure = makeProviderFailure({
+    message:
+      "retry https://user:secret@example.test/path?query=" + punctuation + "value#secret); next",
+  });
+  assert.equal(failure.message, "retry https://example.test/path); next");
+
+  const trailing = makeProviderFailure({ message: "https://example.test/path" + punctuation });
+  const expected = "https://example.test/path" + punctuation;
+  assert.equal(trailing.message, expected.slice(0, MAX_PROVIDER_FAILURE_MESSAGE_LENGTH - 1) + "…");
 });
 
 it("redacts credentials whose key names end in a credential word", () => {

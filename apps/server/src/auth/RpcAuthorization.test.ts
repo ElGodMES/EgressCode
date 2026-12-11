@@ -21,6 +21,7 @@ import {
   AuthTerminalOperateScope,
   BOT_CREDENTIAL_SUBJECT_PREFIX,
   BOT_FORBIDDEN_DISPATCH_COMMAND_TYPES,
+  clientRpcRequiredScopes,
   CommandId,
   MessageId,
   ORCHESTRATION_V2_WS_METHODS,
@@ -111,6 +112,36 @@ it("requires operate permission for tool updates even alongside a read-only chec
     AuthOrchestrationOperateScope,
   );
   expect(requiredScopeForDeviceList({ updateTool: "hub" })).toBe(AuthOrchestrationOperateScope);
+});
+
+it("requires terminal read as well as orchestration operate only when sharing output", () => {
+  const threadId = ThreadId.make("surface");
+  const report = (outputShared: boolean) => ({
+    threadId,
+    action: "claim",
+    expectedGeneration: null,
+    view: { state: "open", active: { kind: "terminal", terminalId: "terminal", outputShared } },
+  });
+  expect(clientRpcRequiredScopes(WS_METHODS.surfaceReport, report(false))).toEqual([
+    AuthOrchestrationOperateScope,
+  ]);
+  expect(clientRpcRequiredScopes(WS_METHODS.surfaceReport, report(true))).toEqual([
+    AuthOrchestrationOperateScope,
+    AuthTerminalReadScope,
+  ]);
+});
+
+it("denies surface sharing to bot credentials", () => {
+  const subject = `${BOT_CREDENTIAL_SUBJECT_PREFIX}test`;
+  expect(botDeniedRpcScope(subject, WS_METHODS.surfaceReport, undefined)).toBe(
+    AuthOrchestrationOperateScope,
+  );
+  expect(botDeniedRpcScope(subject, WS_METHODS.surfaceClear, undefined)).toBe(
+    AuthOrchestrationOperateScope,
+  );
+  expect(botDeniedRpcScope(subject, WS_METHODS.subscribeSurfaceSharing, undefined)).toBe(
+    AuthOrchestrationReadScope,
+  );
 });
 
 describe("RPC scope middleware", () => {

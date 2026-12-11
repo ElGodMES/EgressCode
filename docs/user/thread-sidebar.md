@@ -297,6 +297,29 @@ To choose what the thread details card shows, right-click the card or open
 shortcuts, such as Open in editor and project scripts. **Reset to default** brings
 back the standard rows.
 
+## Share the right panel with an agent
+
+In web or desktop, choose **Share panel with this thread** to let the agent identify
+the visible panel and its current target. Sharing is off by default and applies
+only to the current thread. Once the server confirms, the panel shows **Sharing
+panel** and a **Stop sharing panel** button. Closing the panel reports it as
+closed and moves the stop button to the thread header.
+
+When a terminal pane is active, select **Share this terminal's output** to let
+the agent read a recent excerpt from that pane. Select it again to turn off
+output access. Switching panes or surfaces, or closing the panel, also turns off
+output access. Egress Code masks recognizable credentials on a best-effort basis.
+Arbitrary unlabeled output can still contain secrets.
+
+Only one window can share a thread's panel at a time. In a second window, choose
+**Share from this window instead** to transfer sharing. Terminal output access
+starts off after the transfer. Switching threads, leaving the thread, or
+disconnecting stops sharing. Switching browser tabs or apps keeps it active.
+
+The native mobile app shows localized tool activity labels. Panel sharing starts
+from web or desktop. If you share while viewing a Side chat, the agent can see
+that Side chat is open. Use **Bring back** to send its content to the parent thread.
+
 ## Side chats
 
 A side chat lets you ask a question about a thread without adding to it. It starts

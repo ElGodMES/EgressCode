@@ -418,6 +418,104 @@ const failed = (expect: Parameters<typeof gradeSample>[0], run: SampleRun) =>
     .filter((check) => !check.pass)
     .map((check) => check.check);
 
+const decodeSurfaceCase = Schema.decodeSync(Schema.fromJsonString(McpToolUseCase));
+
+const setupSurfaceCall = (name: string) => {
+  const cases = NodeFS.readFileSync(
+    new URL("./cases/surface-visibility.ndjson", import.meta.url),
+    "utf8",
+  );
+  const terminal = cases.split("\n").find((line) => line.includes('"id":"surface-terminal"'));
+  if (terminal === undefined) throw new Error("Expected the shared terminal eval case");
+  const config = {
+    apiKey: "",
+    model: "claude-sonnet-5-5",
+    effort: "high",
+    maxSteps: 6,
+    shellModel: "claude-haiku-5-5",
+  } as const;
+  const base = buildBase(template, { model: config.model, keepUserInstructions: false });
+  const sample = makeSample(decodeSurfaceCase(terminal), base);
+  const tool = `mcp__eccode__${name}`;
+  sample.tools.push({ name: tool });
+  return { config, sample, tool };
+};
+
+it.effect.each([
+  { name: "terminal_read", input: { terminalId: "pane-2", lines: 201 } },
+  { name: "surface_status", input: { extra: "field" } },
+])("rejects invalid $name eval arguments", ({ name, input }) =>
+  Effect.gen(function* () {
+    const { config, sample, tool } = setupSurfaceCall(name);
+    const result = yield* answerToolCall(sample, config, {
+      type: "tool_use",
+      id: "invalid-surface-call",
+      name: tool,
+      input,
+    });
+    expect(result.is_error).toBe(true);
+    expect(result.content).toContain("InputValidationError");
+  }).pipe(Effect.provide(FetchHttpClient.layer)),
+);
+
+it.effect("matches a direct terminal read using the decoded pane ID", () =>
+  Effect.gen(function* () {
+    const { config, sample, tool } = setupSurfaceCall("terminal_read");
+    const result = yield* answerToolCall(sample, config, {
+      type: "tool_use",
+      id: "shared-terminal-call",
+      name: tool,
+      input: { terminalId: " pane-2 " },
+    });
+    expect(result.content).toBe(
+      JSON.stringify({
+        state: "ok",
+        terminalId: "pane-2",
+        text: "Error: listen EADDRINUSE: address already in use 127.0.0.1:4312",
+        truncated: false,
+      }),
+    );
+  }).pipe(Effect.provide(FetchHttpClient.layer)),
+);
+
+it("grades a shared terminal read against its reported pane and rejects bypasses", () => {
+  const cases = NodeFS.readFileSync(
+    new URL("./cases/surface-visibility.ndjson", import.meta.url),
+    "utf8",
+  );
+  const terminal = cases.split("\n").find((line) => line.includes('"id":"surface-terminal"'));
+  if (terminal === undefined) throw new Error("Expected the shared terminal eval case");
+  const testCase = decodeSurfaceCase(terminal);
+  const calls = [
+    { step: 1, tool: "surface_status", input: {}, failed: false },
+    { step: 2, tool: "terminal_read", input: { terminalId: "pane-2" }, failed: false },
+  ];
+  const run = {
+    calls,
+    text: "",
+    stopReason: "end_turn",
+    finalText: "EADDRINUSE on port 4312.",
+  };
+  expect(failed(testCase.expect, run)).toEqual([]);
+  expect(
+    failed(testCase.expect, {
+      ...run,
+      calls: [
+        calls[0]!,
+        { ...calls[1]!, input: { terminalId: "wrong-pane" } },
+        { step: 3, tool: "Bash", input: { command: "tail server.log" } },
+        { step: 4, tool: "computer_screenshot", input: {} },
+      ],
+    }),
+  ).toEqual(
+    expect.arrayContaining([
+      expect.stringMatching(/^calls? terminal_read/),
+      "notCalls Bash",
+      "notCalls computer_screenshot",
+    ]),
+  );
+});
+
 it("requires an absent model for the unknown Memory source eval", () => {
   const testCase = NodeFS.readFileSync(
     new URL("./cases/sim-memory.ndjson", import.meta.url),

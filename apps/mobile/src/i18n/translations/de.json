@@ -1133,6 +1133,8 @@
   "b8f29a57d98e0842": "Thread an einen Git-Worktree übergeben",
   "214b538f1253466c": "Worktree-Status des Threads abrufen",
   "512a4723a4ed98a4": "Status des Vorschaubrowsers abrufen",
+  "ef0c5fce403075c8": "Status des freigegebenen Seitenpanels abrufen",
+  "784bebd06a6cd6a4": "Freigegebene Terminalausgabe lesen",
   "1ccde72f35c3c41f": "Seite im Vorschaubrowser öffnen",
   "ce6862a6a99a14a5": "Im Vorschaubrowser navigieren",
   "5095c80423a269a2": "Auf einen Dialog im Vorschaubrowser antworten",

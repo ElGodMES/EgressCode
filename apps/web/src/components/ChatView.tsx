@@ -48,6 +48,10 @@ import { recallCheckoutIsRepo, rememberCheckoutIsRepo } from "./ChatView.logic";
 import { useLogicalProjectEnvironments } from "../hooks/useLogicalProjectEnvironments";
 import { useStableCallback } from "../hooks/useStableCallback";
 import { useProjectScriptEditing } from "./chat/useProjectScriptEditing";
+import { useSurfaceViewBridge } from "./chat/useSurfaceViewBridge";
+import { selectDevicePanelContent } from "./device/DevicePanel";
+import { useFilePanelSurfaceDetail } from "./files/FilePreviewPanel";
+import { usePullRequestPanelSurfaceTab } from "./pullRequest/PullRequestDetailPanel";
 import { RightPanelSurfaceContent } from "./chat/RightPanelSurfaceContent";
 import { usePendingThreadRequests } from "./chat/usePendingThreadRequests";
 import { isScratchProject } from "@egresscode/client-runtime/state/projects";
@@ -1339,6 +1343,7 @@ export default function ChatView(props: ChatViewProps) {
   const serverConfig = activeThread
     ? (activeEnvironment?.serverConfig ?? null)
     : (primaryEnvironment?.serverConfig ?? null);
+
   const providerEnvironmentId = (activeThread ? activeEnvironment : primaryEnvironment)
     ?.environmentId;
   const gitCwd = activeProject
@@ -2108,6 +2113,59 @@ export default function ChatView(props: ChatViewProps) {
   const { state: deviceState, loaded: deviceStateLoaded } = useDeviceState(
     deviceAvailable ? activeThreadRef.environmentId : null,
   );
+  const sharingSupported =
+    !embedded && isServerThread && serverConfig?.environment.capabilities?.surfaceSharing === true;
+  const sharingSurface = sharingSupported && rightPanelOpen ? activeRightPanelSurface : null;
+  const sharingFileDetail = useFilePanelSurfaceDetail(
+    environmentId,
+    activeWorkspaceRoot ?? "",
+    activeProject?.id,
+    sharingSurface?.kind === "file" || sharingSurface?.kind === "files" ? sharingSurface : null,
+  );
+  const sharingPr = sharingSurface?.kind === "pull-request" ? sharingSurface : null;
+  const sharingPrTab = usePullRequestPanelSurfaceTab(
+    environmentId,
+    sharingPr &&
+      activeThread?.projectId === sharingPr.projectId &&
+      (!sharingPr.environmentId || sharingPr.environmentId === environmentId)
+      ? {
+          projectId: activeThread.projectId,
+          repository: sharingPr.repository,
+          number: sharingPr.number,
+          ...(sharingPr.host ? { host: sharingPr.host } : {}),
+        }
+      : null,
+    sharingPr?.detailTab,
+    sharingPr?.revealUrl,
+  );
+  const sharingDevice =
+    sharingSurface?.kind === "device" && activeThreadRef
+      ? selectDevicePanelContent(
+          deviceState,
+          deviceStateLoaded,
+          activeThreadRef.threadId,
+          sharingSurface.target,
+        )
+      : undefined;
+  const deviceSession = sharingDevice?.activeDevice ? sharingDevice.activeSession : undefined;
+  const surfaceSharing = useSurfaceViewBridge({
+    supported: sharingSupported,
+    threadRef: activeThreadRef,
+    projectId: activeThread?.projectId,
+    isOpen: rightPanelOpen,
+    surface: activeRightPanelSurface,
+    previewRuntimeTabId: resolvePreviewRuntimeTabId,
+    workspaceRoot: activeWorkspaceRoot,
+    detail: sharingPr
+      ? { kind: "pull-request", tab: sharingPrTab }
+      : deviceSession
+        ? {
+            kind: "device",
+            target: { hostId: deviceSession.hostId, deviceId: deviceSession.deviceId },
+          }
+        : sharingFileDetail,
+  });
+  const { leaseRef, reportRef } = surfaceSharing;
   // The thread's own change request, placed against the project it belongs to. Without a
   // project there is nothing to resolve it against, so the caller falls back to the browser.
   const activeProjectRepository = sourceControlClients.repositorySelector(
@@ -3419,6 +3477,7 @@ export default function ChatView(props: ChatViewProps) {
   const rightPanelContent = activeThreadRef ? (
     <RightPanelSurfaceContent
       surface={renderedRightPanelSurface}
+      onSurfaceLines={surfaceSharing.onLines}
       deviceAvailable={deviceAvailable}
       activeSurfaceId={activeRightPanelSurface?.id ?? null}
       threadRef={activeThreadRef}
@@ -3480,6 +3539,7 @@ export default function ChatView(props: ChatViewProps) {
     threadPanelShortcutLabel: shortcutLabelForCommand(keybindings, "threadPanel.toggle"),
     rightPanelAvailable: activeProject !== null,
     rightPanelOpen,
+    surfaceSharing: surfaceSharing.controls,
     rightPanelShortcutLabel: shortcutLabelForCommand(keybindings, "rightPanel.toggle"),
     onToggleTerminal: toggleTerminalVisibilityStable,
     onToggleThreadPanel: toggleThreadPanelStable,
@@ -3527,6 +3587,7 @@ export default function ChatView(props: ChatViewProps) {
           "flex min-h-0 min-w-0 flex-col overflow-x-hidden",
           rightPanelMaximized ? "w-0 flex-none" : "flex-1",
         )}
+        ref={leaseRef}
         data-chat-column-maximized-away={rightPanelMaximized ? "true" : "false"}
         data-chat-column
         inert={rightPanelMaximized}
@@ -3576,7 +3637,7 @@ export default function ChatView(props: ChatViewProps) {
           </header>
         )}
 
-        <div className="relative flex min-h-0 min-w-0 flex-1">
+        <div ref={reportRef} className="relative flex min-h-0 min-w-0 flex-1">
           <ThreadFindCanvas
             findOptions={{
               skills: timelineSkills,
@@ -4230,6 +4291,7 @@ export default function ChatView(props: ChatViewProps) {
               </div>
             ) : null
           }
+          surfaceSharing={rightPanelOpen ? surfaceSharing.controls : null}
           surfaces={renderedRightPanelSurfaces}
           environmentId={activeThreadRef.environmentId}
           activeSurfaceId={renderedRightPanelSurface?.id ?? null}

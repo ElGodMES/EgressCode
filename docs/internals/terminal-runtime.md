@@ -27,6 +27,22 @@ skip any incomplete UTF-8 prefix, and apply the line limit. Close the read handl
 before rewriting the capped file. Reading whole old logs would defeat the memory
 bound during startup.
 
+## Agent terminal excerpts
+
+[`TerminalManager.readTail`](../../apps/server/src/terminal/Manager.ts) reads from
+a resident terminal's in-memory history. It scans at most a 64 KiB raw window,
+returns at most 16 KiB of UTF-8 text, and accepts 1–200 lines with a default of 40.
+A read leaves the PTY and its lifecycle untouched and does not restore history
+from disk. The thread's panel lease and a grant for the active pane authorize
+agent reads.
+
+The tail sanitizer shares URL-aware credential boundary tracking with provider
+failure redaction and carries boundary state across retained chunks. A narrow
+split-write edge remains when EOF follows `github_pat_token` before the
+`='…` continuation arrives and a live clear falls between the writes. At that
+boundary the retained suffix can lack the context needed to identify the
+credential.
+
 ## Renderer ownership
 
 Android and web use the same `libghostty-vt` C ABI for terminal behavior. Platform

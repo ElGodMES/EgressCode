@@ -448,6 +448,14 @@ import {
 } from "./sourceControl.ts";
 import { McpServersDiscoveryResult } from "./mcpMarketplace.ts";
 import { VcsError } from "./vcs.ts";
+import {
+  SubscribeSurfaceSharingInput,
+  SurfaceClearInput,
+  SurfaceClearResult,
+  SurfaceReportInput,
+  SurfaceReportResult,
+  SurfaceSharingState,
+} from "./surfaceView.ts";
 import { Project, ProjectMutation, ProjectMutationError } from "./project.ts";
 import {
   SimMemoryCreateInput,
@@ -702,6 +710,9 @@ export const WS_METHODS = {
   subscribeServerLifecycle: "subscribeServerLifecycle",
   subscribeAuthAccess: "subscribeAuthAccess",
   subscribeResourceTelemetry: "subscribeResourceTelemetry",
+  surfaceReport: "surface.report",
+  surfaceClear: "surface.clear",
+  subscribeSurfaceSharing: "surface.subscribeSharing",
 } as const;
 
 const WsServerUpsertKeybindingRpc = Rpc.make(WS_METHODS.serverUpsertKeybinding, {
@@ -2374,6 +2385,25 @@ const WsSubscribeAuthAccessRpc = Rpc.make(WS_METHODS.subscribeAuthAccess, {
   stream: true,
 });
 
+const WsSurfaceReportRpc = Rpc.make(WS_METHODS.surfaceReport, {
+  payload: SurfaceReportInput,
+  success: SurfaceReportResult,
+  error: EnvironmentAuthorizationError,
+});
+
+const WsSurfaceClearRpc = Rpc.make(WS_METHODS.surfaceClear, {
+  payload: SurfaceClearInput,
+  success: SurfaceClearResult,
+  error: EnvironmentAuthorizationError,
+});
+
+const WsSubscribeSurfaceSharingRpc = Rpc.make(WS_METHODS.subscribeSurfaceSharing, {
+  payload: SubscribeSurfaceSharingInput,
+  success: SurfaceSharingState,
+  error: EnvironmentAuthorizationError,
+  stream: true,
+});
+
 const WsSubscribeResourceTelemetryRpc = Rpc.make(WS_METHODS.subscribeResourceTelemetry, {
   payload: Schema.Struct({}),
   success: ResourceTelemetrySnapshot,
@@ -2609,6 +2639,9 @@ export const WsRpcGroup = RpcGroup.make(
   WsSubscribeServerLifecycleRpc,
   WsSubscribeAuthAccessRpc,
   WsSubscribeResourceTelemetryRpc,
+  WsSurfaceReportRpc,
+  WsSurfaceClearRpc,
+  WsSubscribeSurfaceSharingRpc,
   WsOrchestrationV2DispatchCommandRpc,
   WsOrchestrationV2GetWorkflowScriptRpc,
   WsOrchestrationV2GetNativeChildWorkRpc,

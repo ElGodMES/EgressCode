@@ -45,6 +45,30 @@ import { PreviewPanelShell, type PreviewPanelMode } from "../preview/PreviewPane
 const deviceKey = (device: Pick<DeviceSummary, "hostId" | "id">) =>
   `${device.hostId}\u0000${device.id}`;
 
+export function selectDevicePanelContent(
+  state: DeviceServiceState,
+  loaded: boolean,
+  threadId: ScopedThreadRef["threadId"],
+  target: Extract<RightPanelSurface, { kind: "device" }>["target"],
+) {
+  const showSetup = loaded && (!state.onboardingCompleted || state.hostStatus === "disabled");
+  if (showSetup) return { showSetup, activeSession: undefined, activeDevice: undefined };
+  const activeSession = target
+    ? state.sessions.find(
+        (session) =>
+          session.threadId === threadId &&
+          session.deviceId === target.deviceId &&
+          session.hostId === target.hostId,
+      )
+    : undefined;
+  const activeDevice = activeSession
+    ? state.devices.find(
+        (device) => device.hostId === activeSession.hostId && device.id === activeSession.deviceId,
+      )
+    : undefined;
+  return { showSetup, activeSession, activeDevice };
+}
+
 export function DevicePanel(props: {
   readonly mode: PreviewPanelMode;
   readonly threadRef: ScopedThreadRef;
@@ -78,19 +102,12 @@ export function DevicePanel(props: {
       : NO_DEVICE_PROBE_ATOM,
   );
 
-  const sessions = state.sessions.filter((session) => session.threadId === threadId);
-  const activeSession = props.surface.target
-    ? sessions.find(
-        (session) =>
-          session.deviceId === props.surface.target?.deviceId &&
-          session.hostId === props.surface.target.hostId,
-      )
-    : undefined;
-  const activeDevice = activeSession
-    ? state.devices.find(
-        (device) => device.hostId === activeSession.hostId && device.id === activeSession.deviceId,
-      )
-    : undefined;
+  const { activeDevice, activeSession, showSetup } = selectDevicePanelContent(
+    state,
+    loaded,
+    threadId,
+    props.surface.target,
+  );
   const activeHost = activeDevice
     ? state.hosts.find((host) => host.id === activeDevice.hostId)
     : undefined;
@@ -199,7 +216,7 @@ export function DevicePanel(props: {
       .map((platform) => ({ ...platform, hostId: host.id, hostLabel: host.label })),
   );
 
-  if (loaded && (!state.onboardingCompleted || hostDisabled)) {
+  if (showSetup) {
     return (
       <Dialog
         open={props.visible}

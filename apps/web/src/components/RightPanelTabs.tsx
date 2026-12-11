@@ -1,3 +1,5 @@
+import { SurfaceSharingControl } from "./chat/PanelLayoutControls";
+import type { SurfaceSharingControls } from "./chat/useSurfaceViewBridge";
 import { sourceControlClients } from "@egresscode/client-runtime/source-control-clients";
 import { scopeThreadRef } from "@egresscode/client-runtime/environment";
 import {
@@ -112,6 +114,7 @@ import { observeResize } from "~/lib/observeResize";
 import { surfaceShortcutKey } from "~/lib/surfaceShortcutKey";
 
 export interface RightPanelTabsProps {
+  surfaceSharing?: SurfaceSharingControls | null;
   mode: PreviewPanelMode;
   maximized?: boolean;
   open?: boolean;
@@ -1602,6 +1605,11 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
           />
         ) : null}
       </div>
+      {props.surfaceSharing && props.open !== false ? (
+        <div className="shrink-0 border-b px-2 py-1">
+          <SurfaceSharingControl {...props.surfaceSharing} />
+        </div>
+      ) : null}
       <div className="flex min-h-0 flex-1 flex-col" data-right-panel-surface-content>
         {props.activeSurfaceId === null ? (
           <RightPanelEmptyState

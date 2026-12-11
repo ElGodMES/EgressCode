@@ -1133,6 +1133,8 @@
   "b8f29a57d98e0842": "Traspasar el hilo a un worktree de git",
   "214b538f1253466c": "Obtener el estado del worktree del hilo",
   "512a4723a4ed98a4": "Obtener el estado del navegador de vista previa",
+  "ef0c5fce403075c8": "Consultar el estado del panel lateral compartido",
+  "784bebd06a6cd6a4": "Leer la salida compartida del terminal",
   "1ccde72f35c3c41f": "Abrir una página en el navegador de vista previa",
   "ce6862a6a99a14a5": "Navegar en el navegador de vista previa",
   "5095c80423a269a2": "Responder a un diálogo del navegador de vista previa",

@@ -73,6 +73,8 @@ import {
 
 import { isBrowserPreviewFile, openFileInPreview } from "~/browser/openFileInPreview";
 import { useAssetUrlRefresh, useAssetUrlState } from "~/assets/assetUrls";
+import type { RightPanelSurface } from "../../rightPanelStore";
+import { surfaceRelativePath, type SurfaceDetail } from "../chat/useSurfaceViewBridge";
 import { OpenInPicker } from "~/components/chat/OpenInPicker";
 import { writeHandoffToComposer } from "~/components/pullRequest/usePullRequestActions";
 import { Button } from "~/components/ui/button";
@@ -183,6 +185,7 @@ interface FilePreviewPanelProps {
   onNavigateFolder: (relativePath: string, folderTrail: string, keepSource: boolean) => void;
   /** Retained descendant breadcrumb path after navigating up; see navigateFolder. */
   folderTrail: string | undefined;
+  onSurfaceLines?: ((lines: { start: number; end: number } | null) => void) | undefined;
   onPendingChange: (relativePath: string, pending: boolean) => void;
   selectedFilePending: boolean;
   workspaceMutationId: string | null;
@@ -1245,6 +1248,63 @@ function initialExplorerOpen(): boolean {
   }
 }
 
+export function useFilePanelSurfaceDetail(
+  environmentId: FilePreviewPanelProps["environmentId"],
+  cwd: string,
+  projectId: FilePreviewPanelProps["projectId"],
+  surface: Extract<RightPanelSurface, { kind: "file" | "files" }> | null,
+): SurfaceDetail | undefined {
+  const requestedPath =
+    surface?.kind === "file" && !surface.attachment ? surface.relativePath : null;
+  const path = resolveFilePreviewPath(requestedPath, cwd);
+  const additionalRoots = useEnvironmentSettings(
+    environmentId,
+    (settings) =>
+      resolveProjectSettings(settings, projectId ?? null).settings.additionalWorkspaceRoots,
+  );
+  const roots = resolveFileExplorerRoots({ workspaceRoot: cwd, additionalRoots });
+  const { root, filePath } = resolveFilePanelReadPath(roots, path);
+  const external = path !== null && isHostPath(path) && root?.host !== false;
+  const sharedPath = external ? undefined : surfaceRelativePath(filePath);
+  const file = useProjectFileQuery(
+    environmentId,
+    root?.cwd ?? cwd,
+    filePath,
+    sharedPath !== undefined && cwd !== "",
+  );
+  if (surface?.kind === "files") return { kind: "files" };
+  if (surface?.kind !== "file") return undefined;
+  if (external || surface.attachment || !cwd) return { kind: "file" };
+  if (path === null) return { kind: "files" };
+  const isFolder = isFilePanelFolder(file, surface.folderTrail);
+  return { kind: isFolder ? "files" : "file", ...(sharedPath ? { path: sharedPath } : {}) };
+}
+
+// Absolute paths in explorer roots use the matching root for reads.
+function resolveFilePanelReadPath(
+  roots: ReturnType<typeof resolveFileExplorerRoots>,
+  relativePath: string | null,
+) {
+  const root = roots.find(
+    (candidate) =>
+      relativePath !== null &&
+      explorerSelectedPathForRoot({ relativePath, root: candidate }) !== null,
+  );
+  return {
+    root,
+    filePath: root
+      ? (explorerSelectedPathForRoot({ relativePath, root }) ?? relativePath)
+      : relativePath,
+  };
+}
+
+function isFilePanelFolder(
+  file: ReturnType<typeof useProjectFileQuery>,
+  folderTrail: string | undefined,
+) {
+  return file.isNotFile || (folderTrail !== undefined && file.data === null && file.error === null);
+}
+
 export default function FilePreviewPanel({
   environmentId,
   cwd,
@@ -1262,6 +1322,7 @@ export default function FilePreviewPanel({
   onOpenFile,
   onNavigateFolder,
   folderTrail,
+  onSurfaceLines,
   onPendingChange,
   selectedFilePending,
   workspaceMutationId,
@@ -1353,16 +1414,11 @@ export default function FilePreviewPanel({
       });
     }
   };
-  // A file opened from an additional-root tree arrives as an absolute path. Reads go through the
-  // root containing it with a root-relative path; foreign host paths keep their (denied) request.
-  const fileExplorerRoot = explorerRoots.find(
-    (root) => relativePath !== null && explorerSelectedPathForRoot({ relativePath, root }) !== null,
+  const { root: fileExplorerRoot, filePath: fileRelativePath } = resolveFilePanelReadPath(
+    explorerRoots,
+    relativePath,
   );
   const fileCwd = fileExplorerRoot?.cwd ?? cwd;
-  const fileRelativePath =
-    relativePath === null || fileExplorerRoot === undefined
-      ? relativePath
-      : (explorerSelectedPathForRoot({ relativePath, root: fileExplorerRoot }) ?? relativePath);
   const file = useProjectFileQuery(
     environmentId,
     fileCwd,
@@ -1379,9 +1435,7 @@ export default function FilePreviewPanel({
   const breadcrumbTrail =
     breadcrumbPath === null ? null : retainedBreadcrumbTrail(folderTrail, breadcrumbPath);
   // A trail implies a folder before reads settle, preventing file-preview flashes while navigating up.
-  const isFolder =
-    attachment === undefined &&
-    (file.isNotFile || (folderTrail !== undefined && file.data === null && file.error === null));
+  const isFolder = attachment === undefined && isFilePanelFolder(file, folderTrail);
   const hostFolderPath = isFolder && isHostFile ? relativePath : null;
   // A chat-linked folder reads as a file until its read settles, and revealing a
   // folder selects it in its parent instead of opening it, so reveal waits.
@@ -1499,12 +1553,13 @@ export default function FilePreviewPanel({
   // Editable/shadow surfaces report their selection directly; it feeds the menu and pill paths.
   // Retained selections are keyed by path and intentionally kept after a collapse so a
   // right-click can still act on the last selection in this file.
-  const handlePanelSelectionChange = useStableCallback(
-    (selection: { startLine: number; endLine: number; text: string } | null) => {
-      if (relativePath === null || selection === null) return;
-      lastPanelSelectionRef.current = { path: relativePath, ...selection };
-    },
-  );
+  const handlePanelSelectionChange = (
+    selection: { startLine: number; endLine: number; text: string } | null,
+  ) => {
+    if (relativePath === null) return;
+    onSurfaceLines?.(selection ? { start: selection.startLine, end: selection.endLine } : null);
+    if (selection !== null) lastPanelSelectionRef.current = { path: relativePath, ...selection };
+  };
   const updateSelectionOffer = useStableCallback(() => {
     const root = panelRootRef.current;
     const clear = () => setSelectionOffer((current) => (current === null ? current : null));
@@ -1564,14 +1619,14 @@ export default function FilePreviewPanel({
     const lines = haystack.split("\n");
     const lineStartOffsets: number[] = [];
     let offset = 0;
-    const strippedHaystack = lines
-      .map((line) => {
-        lineStartOffsets.push(offset);
-        const stripped = strip(line);
-        offset += stripped.length;
-        return stripped;
-      })
-      .join("");
+    const strippedLines = [];
+    for (const line of lines) {
+      lineStartOffsets.push(offset);
+      const stripped = strip(line);
+      offset += stripped.length;
+      strippedLines.push(stripped);
+    }
+    const strippedHaystack = strippedLines.join("");
     const matchAt = strippedHaystack.indexOf(strippedNeedle);
     if (matchAt < 0) return null;
     const lineAt = (position: number) => {
@@ -1934,6 +1989,7 @@ export default function FilePreviewPanel({
               pressed={rendered}
               onPress={() => {
                 const pressed = !rendered;
+                if (pressed) onSurfaceLines?.(null);
                 setRenderedPreferred(pressed);
                 setHandledReveal(
                   pressed && relativePath !== null

@@ -35,6 +35,7 @@ import {
   type TerminalSessionStatus,
   type TerminalSummary,
   type TerminalWriteInput,
+  type ThreadId,
   ClaudeSettings,
   CodexSettings,
   ProviderInstanceId,
@@ -79,6 +80,15 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import * as NativeTelemetryClient from "../resourceTelemetry/NativeTelemetryClient.ts";
 import { terminalOutputStream } from "./OutputProtocol.ts";
+import {
+  finishTerminalTail,
+  INITIAL_TAIL_BOUNDARY,
+  scanTerminalTail,
+  TERMINAL_TAIL_RAW_BYTES,
+  terminalTailLineLimit,
+  type TailBoundary,
+  type TerminalTail,
+} from "./terminalTail.ts";
 import * as PtyAdapter from "@egresscode/shared/PtyAdapter";
 
 export {
@@ -210,6 +220,12 @@ export class TerminalManager extends Context.Service<
       registerCleanup?: (stop: () => void) => void,
     ) => Effect.Effect<() => void, TerminalError>;
 
+    readonly readTail: (input: {
+      threadId: ThreadId;
+      terminalId: TerminalObserveInput["terminalId"];
+      lines?: number;
+    }) => Effect.Effect<Option.Option<TerminalTail>>;
+
     readonly resyncStream: (
       input: TerminalObserveInput,
       listener: (event: TerminalAttachStreamEvent) => Effect.Effect<void>,
@@ -305,7 +321,7 @@ interface TerminalSessionState {
   status: TerminalSessionStatus;
   pid: number | null;
   history: BoundedTerminalHistory;
-  pendingHistoryControlSequence: string;
+  pendingHistoryControlSequence: PendingHistoryControlSequence;
   pendingProcessEvents: Array<PendingProcessEvent | undefined>;
   pendingProcessEventIndex: number;
   processEventDrainRunning: boolean;
@@ -953,6 +969,8 @@ interface TerminalHistoryChunk {
   data: string;
   byteLength: number;
   lineBreaks: number;
+  tailStart: TailBoundary | null;
+  tailLineBreaks: number;
 }
 
 interface TerminalHistoryPersistenceCursor {
@@ -980,23 +998,37 @@ export class BoundedTerminalHistory {
   private lastCodeUnit: number | undefined;
   // The terminal parser's state at the first retained code unit, which is where a replay starts.
   private sequenceState = TERMINAL_SEQUENCE_GROUND;
+  private tailEnd = INITIAL_TAIL_BOUNDARY;
+  private hasDiscardedHistory = false;
   private cachedValue: string | null = "";
   private generation = 0;
   private appendedLength = 0;
 
-  constructor(maxLines: number, initial: string, maxBytes = DEFAULT_HISTORY_BYTE_LIMIT) {
+  constructor(
+    maxLines: number,
+    initial: string,
+    maxBytes = DEFAULT_HISTORY_BYTE_LIMIT,
+    options?: { readonly excludeInheritedTail: boolean },
+  ) {
     this.maxLines = maxLines;
     this.maxBytes = maxBytes;
-    this.append(initial);
+    const share = !options?.excludeInheritedTail;
+    this.appendHistory(initial, share);
+    this.hasDiscardedHistory ||= !share;
   }
 
   append(text: string): void {
+    this.appendHistory(text, true);
+  }
+
+  private appendHistory(text: string, share: boolean): void {
     if (text.length === 0) return;
     this.appendedLength += text.length;
     this.cachedValue = null;
     if (this.maxBytes <= 0 || this.maxLines <= 0) {
       this.clear();
-      if (this.maxBytes > 0 && text.endsWith("\n")) this.appendChunk("\n");
+      this.hasDiscardedHistory = true;
+      if (this.maxBytes > 0 && text.endsWith("\n")) this.appendChunk("\n", share);
       return;
     }
 
@@ -1036,22 +1068,38 @@ export class BoundedTerminalHistory {
         text.length > MAX_HISTORY_CHUNK_LENGTH
           ? Buffer.from(data, "utf16le").toString("utf16le")
           : data,
+        share,
       );
       this.trim();
       offset = end;
     }
   }
 
-  private appendChunk(data: string): void {
+  private appendChunk(data: string, share: boolean): void {
     const byteLength = Buffer.byteLength(data);
     const lineBreaks = countLineBreaks(data);
+    const tailStart = share ? this.tailEnd : null;
+    const scanned = tailStart && scanTerminalTail(data, tailStart);
+    if (scanned) this.tailEnd = scanned.boundary;
+    const tailLineBreaks = scanned?.lineBreaks ?? 0;
     const previous = this.chunks.at(-1);
-    if (previous && previous.data.length + data.length <= MAX_HISTORY_CHUNK_LENGTH) {
+    if (
+      previous &&
+      (previous.tailStart !== null) === share &&
+      previous.data.length + data.length <= MAX_HISTORY_CHUNK_LENGTH
+    ) {
       previous.data += data;
       previous.byteLength += byteLength;
       previous.lineBreaks += lineBreaks;
+      previous.tailLineBreaks += tailLineBreaks;
     } else {
-      this.chunks.push({ data, byteLength, lineBreaks });
+      this.chunks.push({
+        data,
+        byteLength,
+        lineBreaks,
+        tailStart,
+        tailLineBreaks,
+      });
     }
     this.byteLength += byteLength;
     this.lineBreaks += lineBreaks;
@@ -1060,6 +1108,7 @@ export class BoundedTerminalHistory {
   }
 
   private discardChunk(): void {
+    this.hasDiscardedHistory = true;
     const first = this.chunks[this.start]!;
     this.sequenceState = terminalSequenceStateAfter(this.sequenceState, first.data);
     this.byteLength -= first.byteLength;
@@ -1074,6 +1123,12 @@ export class BoundedTerminalHistory {
       return;
     }
     this.sequenceState = terminalSequenceStateAfter(this.sequenceState, first.data, 0, offset);
+    this.hasDiscardedHistory = true;
+    if (first.tailStart) {
+      const dropped = scanTerminalTail(first.data.slice(0, offset), first.tailStart);
+      first.tailStart = dropped.boundary;
+      first.tailLineBreaks -= dropped.lineBreaks;
+    }
     first.data = first.data.slice(offset);
     first.byteLength -= byteLength;
     first.lineBreaks -= lineBreaks;
@@ -1137,7 +1192,15 @@ export class BoundedTerminalHistory {
     }
   }
 
-  clear(): void {
+  discardTailOutput(data: string): void {
+    if (data.length === 0) return;
+    this.tailEnd = scanTerminalTail(data, this.tailEnd).boundary;
+    this.hasDiscardedHistory = true;
+  }
+
+  clear(preserveTailBoundary = false): void {
+    this.hasDiscardedHistory =
+      preserveTailBoundary && (this.hasDiscardedHistory || this.chunks.length > 0);
     this.generation += 1;
     this.appendedLength = 0;
     this.chunks = [];
@@ -1146,7 +1209,40 @@ export class BoundedTerminalHistory {
     this.lineBreaks = 0;
     this.lastCodeUnit = undefined;
     this.sequenceState = TERMINAL_SEQUENCE_GROUND;
+    if (!preserveTailBoundary) this.tailEnd = INITIAL_TAIL_BOUNDARY;
     this.cachedValue = "";
+  }
+
+  readTail(requestedLines?: number): TerminalTail {
+    if (this.chunks.length === 0) return { text: "", truncated: this.hasDiscardedHistory };
+    const lines = terminalTailLineLimit(requestedLines);
+    let remaining = TERMINAL_TAIL_RAW_BYTES;
+    let breaks = 0;
+    let index = this.chunks.length - 1;
+    for (; index >= this.start; index -= 1) {
+      const chunk = this.chunks[index]!;
+      if (chunk.tailStart === null || chunk.byteLength > remaining) {
+        // Start at a checkpoint so its prefix never adds work beyond the byte budget.
+        index += 1;
+        break;
+      }
+      remaining -= chunk.byteLength;
+      breaks += chunk.tailLineBreaks;
+      if (breaks > lines + 1 || remaining === 0) break;
+    }
+
+    index = Math.max(index, this.start);
+    const startBoundary = this.chunks[index]?.tailStart;
+    const truncated = this.hasDiscardedHistory || index > this.start;
+    if (!startBoundary) return { text: "", truncated };
+    let boundary = startBoundary;
+    let visible = "";
+    for (; index < this.chunks.length; index += 1) {
+      const scanned = scanTerminalTail(this.chunks[index]!.data, boundary, true);
+      visible += scanned.text;
+      boundary = scanned.boundary;
+    }
+    return finishTerminalTail(visible, startBoundary, lines, truncated);
   }
 
   persistenceUpdate(previous?: TerminalHistoryPersistenceCursor) {
@@ -1360,7 +1456,7 @@ function isEscapeFinalByte(codePoint: number): boolean {
   return codePoint >= 0x30 && codePoint <= 0x7e;
 }
 
-function findEscapeSequenceEndIndex(input: string, start: number): number | null {
+function findEscapeSequenceEndIndex(input: string, start: number, discard = false): number | null {
   let cursor = start;
   while (cursor < input.length && isEscapeIntermediateByte(input.charCodeAt(cursor))) {
     cursor += 1;
@@ -1372,17 +1468,116 @@ function findEscapeSequenceEndIndex(input: string, start: number): number | null
   if (input.charCodeAt(cursor) === 0x1b) {
     return cursor;
   }
-  return isEscapeFinalByte(input.charCodeAt(cursor)) ? cursor + 1 : start + 1;
+  return isEscapeFinalByte(input.charCodeAt(cursor)) || discard ? cursor + 1 : start + 1;
 }
 
 // libghostty prints UTF-8 C1 code points (U+0080-U+009F) as text, so only ESC starts a sequence.
 const HISTORY_SEQUENCE_START = /\u001b/;
 const NEXT_HISTORY_SEQUENCE_START = new RegExp(HISTORY_SEQUENCE_START.source, "g");
 
+type DiscardedHistoryControlSequence =
+  | { readonly kind: "string"; readonly isOsc: boolean; readonly pendingEscape: boolean }
+  | { readonly kind: "csi" }
+  | { readonly kind: "esc"; readonly hasIntermediates: boolean };
+
+type PendingHistoryControlSequence = string | DiscardedHistoryControlSequence;
+
+function isControlStringIntroducer(codePoint: number): boolean {
+  return (
+    codePoint === 0x5d ||
+    codePoint === 0x50 ||
+    codePoint === 0x5e ||
+    codePoint === 0x5f ||
+    codePoint === 0x58
+  );
+}
+
+function discardPendingHistorySequence(
+  pending: PendingHistoryControlSequence,
+): PendingHistoryControlSequence {
+  if (typeof pending !== "string" || pending.length === 0) return pending;
+  const introducer = pending.charCodeAt(1);
+  if (isControlStringIntroducer(introducer)) {
+    return {
+      kind: "string",
+      isOsc: introducer === 0x5d,
+      pendingEscape: pending.endsWith("\u001b"),
+    };
+  }
+  if (introducer === 0x5b) return { kind: "csi" };
+  return { kind: "esc", hasIntermediates: pending.length > 1 };
+}
+
+function skipDiscardedHistorySequence(
+  pending: DiscardedHistoryControlSequence,
+  chunk: string,
+  start = 0,
+): { end: number; pending: PendingHistoryControlSequence } {
+  if (start === chunk.length) return { end: start, pending };
+
+  if (pending.kind === "string") {
+    if (pending.pendingEscape) {
+      return skipDiscardedHistorySequence({ kind: "esc", hasIntermediates: false }, chunk, start);
+    }
+    const closed = findStringEnd(chunk, start, pending.isOsc);
+    return closed
+      ? { end: closed.end, pending: closed.c1?.effect.next ?? "" }
+      : { end: chunk.length, pending: { ...pending, pendingEscape: chunk.endsWith("\u001b") } };
+  }
+
+  if (pending.kind === "esc") {
+    const introducer = chunk.charCodeAt(start);
+    if (!pending.hasIntermediates) {
+      if (introducer === 0x5b) {
+        return skipDiscardedHistorySequence({ kind: "csi" }, chunk, start + 1);
+      }
+      if (isControlStringIntroducer(introducer)) {
+        return skipDiscardedHistorySequence(
+          { kind: "string", isOsc: introducer === 0x5d, pendingEscape: false },
+          chunk,
+          start + 1,
+        );
+      }
+    }
+    const end = findEscapeSequenceEndIndex(chunk, start, true);
+    return end === null
+      ? { end: chunk.length, pending: { kind: "esc", hasIntermediates: true } }
+      : { end, pending: "" };
+  }
+
+  for (let cursor = start; cursor < chunk.length;) {
+    const codePoint = chunk.codePointAt(cursor)!;
+    const end = cursor + (codePoint > 0xffff ? 2 : 1);
+    if (codePoint === 0x1b) return { end: cursor, pending: "" };
+    if (isCsiFinalByte(codePoint) || isControlSequenceCancel(codePoint)) {
+      return { end, pending: "" };
+    }
+    if (codePoint >= 0x80) {
+      const c1 = c1Effect(codePoint);
+      if (c1) return { end, pending: c1.next };
+    }
+    cursor = end;
+  }
+  return { end: chunk.length, pending };
+}
+
 function sanitizeTerminalHistoryChunk(
-  pendingControlSequence: string,
-  data: string,
-): { visibleText: string; pendingControlSequence: string } {
+  pending: PendingHistoryControlSequence,
+  chunk: string,
+): { visibleText: string; pendingControlSequence: PendingHistoryControlSequence } {
+  let data = chunk;
+  let pendingControlSequence = "";
+  if (typeof pending === "string") {
+    pendingControlSequence = pending;
+  } else {
+    const skipped = skipDiscardedHistorySequence(pending, chunk);
+    if (typeof skipped.pending !== "string") {
+      return { visibleText: "", pendingControlSequence: skipped.pending };
+    }
+    pendingControlSequence = skipped.pending;
+    data = chunk.slice(skipped.end);
+  }
+
   if (pendingControlSequence.length === 0 && !HISTORY_SEQUENCE_START.test(data)) {
     return { visibleText: data, pendingControlSequence: "" };
   }
@@ -1468,12 +1663,7 @@ function sanitizeTerminalHistoryChunk(
         continue;
       }
 
-      if (
-        nextCodePoint === 0x5d ||
-        nextCodePoint === 0x50 ||
-        nextCodePoint === 0x5e ||
-        nextCodePoint === 0x5f
-      ) {
+      if (isControlStringIntroducer(nextCodePoint)) {
         const stringEnd = findStringEnd(
           input,
           Math.max(contentStart, pendingScanStart),
@@ -2441,9 +2631,9 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
           ),
         );
       }
-      return history;
+      return { history: capped, restored: true };
     }
-    return new BoundedTerminalHistory(historyLineLimit, "", historyByteLimit);
+    return { history: "", restored: false };
   });
 
   const deleteHistory = Effect.fn("terminal.deleteHistory")(function* (
@@ -2525,6 +2715,13 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     return yield* Effect.map(readManagerState, (state) =>
       Option.fromNullishOr(state.sessions.get(toSessionKey(threadId, terminalId))),
     );
+  });
+
+  const readTail = Effect.fn("TerminalManager.readTail")(function* (
+    input: Parameters<TerminalManager["Service"]["readTail"]>[0],
+  ) {
+    const session = yield* getSession(input.threadId, input.terminalId);
+    return Option.map(session, ({ history }) => history.readTail(input.lines));
   });
 
   const requireSession = Effect.fn("terminal.requireSession")(function* (
@@ -3270,11 +3467,13 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       const history = new BoundedTerminalHistory(
         historyLineLimit,
         neutralizeInheritedHistory(
-          inherited.value(),
+          inherited.history,
           historyLineLimit,
           Math.min(historyByteLimit, DEFAULT_MAX_TERMINAL_BUFFER_BYTES),
         ),
         historyByteLimit,
+        // Persisted replay can begin inside a control sequence or multiline credential.
+        { excludeInheritedTail: inherited.restored },
       );
       const cols = input.cols ?? DEFAULT_OPEN_COLS;
       const rows = input.rows ?? DEFAULT_OPEN_ROWS;
@@ -3836,8 +4035,29 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       Effect.gen(function* () {
         const terminalId = input.terminalId;
         const session = yield* requireSession(input.threadId, terminalId);
-        session.history.clear();
-        session.pendingHistoryControlSequence = "";
+        const live = session.process !== null && session.status === "running";
+        if (live) {
+          for (
+            let index = session.pendingProcessEventIndex;
+            index < session.pendingProcessEvents.length;
+            index += 1
+          ) {
+            const event = session.pendingProcessEvents[index];
+            if (event?.type !== "output") continue;
+            const sanitized = sanitizeTerminalHistoryChunk(
+              session.pendingHistoryControlSequence,
+              event.data,
+            );
+            session.pendingHistoryControlSequence = sanitized.pendingControlSequence;
+            session.history.discardTailOutput(sanitized.visibleText);
+          }
+          session.pendingHistoryControlSequence = discardPendingHistorySequence(
+            session.pendingHistoryControlSequence,
+          );
+        } else {
+          session.pendingHistoryControlSequence = "";
+        }
+        session.history.clear(live);
         session.pendingProcessEvents = [];
         session.pendingProcessEventIndex = 0;
         session.processEventDrainRunning = false;
@@ -3944,6 +4164,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     attachStream,
     attachOutputStream,
     observeStream,
+    readTail,
     resyncStream,
     write,
     resize,

@@ -3,6 +3,10 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./redactCredentialText": {
+      "types": "./src/redactCredentialText.ts",
+      "import": "./src/redactCredentialText.ts"
+    },
     "./ecMcpToolPresentationCopy": {
       "types": "./src/ecMcpToolPresentationCopy.ts",
       "import": "./src/ecMcpToolPresentationCopy.ts"

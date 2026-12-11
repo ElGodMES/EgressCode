@@ -150,7 +150,12 @@ it.each([
 );
 
 // Registration only stores tool definitions, so the handlers' services are never called.
+import { SurfaceViewService } from "../surface/SurfaceViewService.ts";
+import { TerminalManager } from "../terminal/Manager.ts";
+
 const toolHandlerServices = Layer.mergeAll(
+  Layer.mock(SurfaceViewService)({}),
+  Layer.mock(TerminalManager)({}),
   Layer.mock(AssetSigner)({}),
   Layer.mock(ComponentWorkbenchService)({}),
   Layer.mock(DeviceService)({}),
@@ -322,7 +327,7 @@ it.effect("agent context matches the committed budget", () =>
       mixedTeamLeadPromptBytes: utf8Bytes(leadPromptMeasurement(true)),
     };
 
-    expect(measured.mcpToolListJsonBytes).toBeLessThanOrEqual(75_100);
+    expect(measured.mcpToolListJsonBytes).toBeLessThanOrEqual(75_600);
     expect(
       measured,
       "Set agentContextBudget.json to the measured values. Before you cut text to fit, run the evals that cover it (evals/README.md).",

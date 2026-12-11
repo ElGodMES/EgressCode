@@ -1133,6 +1133,8 @@
   "b8f29a57d98e0842": "Lämna över tråden till en git-worktree",
   "214b538f1253466c": "Hämta trådens worktree-status",
   "512a4723a4ed98a4": "Hämta förhandsvisningswebbläsarens status",
+  "ef0c5fce403075c8": "Visa status för den delade sidopanelen",
+  "784bebd06a6cd6a4": "Läs delad terminalutdata",
   "1ccde72f35c3c41f": "Öppna en sida i förhandsvisningswebbläsaren",
   "ce6862a6a99a14a5": "Navigera i förhandsvisningswebbläsaren",
   "5095c80423a269a2": "Svara på en dialog i förhandsvisningswebbläsaren",

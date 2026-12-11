@@ -1,6 +1,6 @@
 import * as SecretResolver from "@egresscode/secret-provider-core/server/SecretResolver";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
-import { WebSocket } from "@effect/platform-node/NodeWS";
+import { layerWebSocketConstructor, WebSocket } from "@effect/platform-node/NodeWS";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Bind an isolated WebSocket negotiation fixture.
 import * as NodeHttp from "node:http";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -10,6 +10,7 @@ import {
   AuthAccessReadScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  AuthTerminalReadScope,
   AuthSessionId,
   AuthSourceControlWriteScope,
   BOT_CREDENTIAL_SUBJECT_PREFIX,
@@ -34,6 +35,7 @@ import {
   SourceControlRepositoryError,
   WS_METHODS,
   WsRpcGroup,
+  type SurfaceSharingState,
   WsServerRefreshProvidersRpc,
   WsSubscribeServerConfigRpc,
   type AuthAccessStreamEvent,
@@ -56,6 +58,7 @@ import * as Cause from "effect/Cause";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
@@ -67,7 +70,9 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as VcsProcess from "./vcs/VcsProcess.ts";
 import * as ProviderInstallationGate from "./provider/ProviderInstallationGate.ts";
 import * as Ws from "./ws.ts";
-import { RpcGroup, RpcMessage, RpcServer } from "effect/rpc";
+import { RpcClient, RpcGroup, RpcMessage, RpcSerialization, RpcServer } from "effect/rpc";
+import * as Scope from "effect/Scope";
+import * as Socket from "effect/socket/Socket";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
@@ -139,6 +144,7 @@ import { approveChecklistCap } from "./testUtils/checklistCap.ts";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "./secrets/SecretRequests.ts";
 import * as GuestShareService from "./guest/GuestShareService.ts";
+import * as SurfaceView from "./surface/SurfaceViewService.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
@@ -889,6 +895,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(SecretRequests.SecretRequests)({}),
   Layer.mock(SecretResolver.SecretResolver)({}),
   Layer.mock(GuestShareService.GuestShareService)({}),
+  Layer.mock(SurfaceView.SurfaceViewService)({ disconnect: () => Effect.void }),
   Layer.mock(ServerLifecycleEvents.ServerLifecycleEvents)({}),
   Layer.mock(ServerRuntimeStartup.ServerRuntimeStartup)({}),
   Layer.mock(ServerSelfUpdate.ServerSelfUpdate)({}),
@@ -929,96 +936,211 @@ const layerConfigSources = Layer.mergeAll(
 );
 
 it.live.each([
-  { subject: "desktop-bootstrap", extensions: "", framed: false },
-  { subject: "desktop-bootstrap", extensions: "", framed: true },
-  { subject: "one-time-token", extensions: "permessage-deflate", framed: false },
-  { subject: "cloud-connect", extensions: "permessage-deflate", framed: false },
-])(
-  "negotiates compression for $subject sessions (framed=$framed)",
-  ({ subject, extensions, framed }) =>
-    Effect.gen(function* () {
-      const services = Layer.mergeAll(
-        layerUnusedConfigRpcServices,
-        Layer.mock(ServerBrowser.ServerBrowser)({
-          profileReporter: Effect.succeed(() => Effect.void),
-        }),
-        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
-          authenticateWebSocketUpgrade: () =>
-            Effect.succeed({
-              sessionId: AuthSessionId.make("compression-test"),
-              subject,
-              method: "bearer-access-token",
-              scopes: [],
-            }),
-        }),
-        Layer.mock(SessionStore.SessionStore)({
-          cookieName: "compression-test",
-          legacyCookieName: undefined,
-          markConnected: () => Effect.void,
-          markDisconnected: () => Effect.void,
-          awaitInvalidation: () => Effect.never,
-        }),
-        Layer.mock(AnalyticsService.AnalyticsService)({ recordOwners: () => Effect.void }),
-        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
-          namedProjectsRoot: process.cwd(),
-        }),
-        Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
-        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
-        Layer.mock(UsageLimitSources.UsageLimitSources)({}),
-        Layer.mock(ExternalLauncher.ExternalLauncher)({}),
-        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
-        Layer.mock(DirectEndpoints.DirectEndpoints)({}),
-        Layer.mock(ServerEnvironment.ServerEnvironment)({}),
-        Layer.mock(VcsProcess.VcsProcess)({
-          run: (input) =>
-            Effect.fail(
-              new VcsProcessSpawnError({
-                operation: input.operation,
-                command: input.command,
-                cwd: input.cwd,
-                cause: "No VCS commands in the compression fixture",
-              }),
-            ),
-        }),
-        ProviderInstallationGate.layer,
-        FetchHttpClient.layer,
-      );
-      const context = yield* Layer.build(
-        HttpRouter.serve(Ws.layer, { disableListenLog: true }).pipe(
-          Layer.provideMerge(
-            NodeHttpServer.layer(NodeHttp.createServer, {
-              host: "127.0.0.1",
-              port: 0,
-              websocket: { perMessageDeflate: true },
+  {
+    name: "negotiates compression for desktop bootstrap",
+    subject: "desktop-bootstrap",
+    extensions: "",
+    framed: false,
+  },
+  {
+    name: "negotiates compression for framed desktop bootstrap",
+    subject: "desktop-bootstrap",
+    extensions: "",
+    framed: true,
+  },
+  {
+    name: "negotiates compression for one-time token",
+    subject: "one-time-token",
+    extensions: "permessage-deflate",
+    framed: false,
+  },
+  {
+    name: "negotiates compression for Cloud Connect",
+    subject: "cloud-connect",
+    extensions: "permessage-deflate",
+    framed: false,
+  },
+  {
+    name: "transfers a surface between sockets in the same session and clears it on invalidation",
+    subject: "one-time-token",
+    extensions: "permessage-deflate",
+    framed: false,
+    verifyLease: true,
+  },
+])("$name", ({ subject, extensions, framed, verifyLease }) =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("socket-surface");
+    const invalidated = yield* Deferred.make<void>();
+    const disconnected = yield* Queue.unbounded<void>();
+    const surface = yield* SurfaceView.make({
+      environmentId: EnvironmentId.make("socket-destination"),
+      findThread: (id) =>
+        Effect.succeed(
+          id === threadId
+            ? { projectId: ProjectId.make("socket-project"), archivedAt: null, deletedAt: null }
+            : null,
+        ),
+      isThreadDevice: () => Effect.succeed(false),
+    }).pipe(Effect.provide(NodeCrypto.layer));
+    const observer = { connectionId: "observer", scopes: [] };
+    const services = Layer.mergeAll(
+      layerUnusedConfigRpcServices,
+      Layer.succeed(SurfaceView.SurfaceViewService, {
+        ...surface,
+        disconnect: (connection) =>
+          surface
+            .disconnect(connection)
+            .pipe(Effect.andThen(Queue.offer(disconnected, undefined)), Effect.asVoid),
+      }),
+      Layer.mock(ServerBrowser.ServerBrowser)({
+        profileReporter: Effect.succeed(() => Effect.void),
+      }),
+      Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+        authenticateWebSocketUpgrade: () =>
+          Effect.succeed({
+            sessionId: AuthSessionId.make("compression-test"),
+            subject,
+            method: "bearer-access-token",
+            scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+          }),
+      }),
+      Layer.mock(SessionStore.SessionStore)({
+        cookieName: "compression-test",
+        legacyCookieName: undefined,
+        markConnected: () => Effect.void,
+        markDisconnected: () => Effect.void,
+        awaitInvalidation: () => Deferred.await(invalidated),
+      }),
+      Layer.mock(AnalyticsService.AnalyticsService)({ recordOwners: () => Effect.void }),
+      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+        namedProjectsRoot: process.cwd(),
+      }),
+      Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+      Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+      Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+      Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+      Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+      Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+      Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+      Layer.mock(VcsProcess.VcsProcess)({
+        run: (input) =>
+          Effect.fail(
+            new VcsProcessSpawnError({
+              operation: input.operation,
+              command: input.command,
+              cwd: input.cwd,
+              cause: "No VCS commands in the compression fixture",
             }),
           ),
-          Layer.provide(services),
-          Layer.provide(layerConfigSources),
-        ),
-      );
-      const server = Context.get(context, HttpServer.HttpServer);
-      const origin = HttpServer.formatAddress(server.address).replace(/^http/, "ws");
-      const socket = yield* Effect.acquireRelease(
-        Effect.sync(
-          () =>
-            new WebSocket(
-              `${origin}/ws?${ORCHESTRATION_PROTOCOL_QUERY_PARAM}=${ORCHESTRATION_PROTOCOL_VERSION}${framed ? `&${SOCKET_FRAME_PARTS_QUERY_PARAM}=1` : ""}`,
-              {
-                origin: "eccode://app",
-              },
-            ),
-        ),
-        (socket) => Effect.sync(() => socket.terminate()),
-      );
-      yield* Effect.promise(
-        () =>
-          new Promise<void>((resolve, reject) => {
-            socket.once("open", resolve);
-            socket.once("error", reject);
+      }),
+      ProviderInstallationGate.layer,
+      FetchHttpClient.layer,
+    );
+    const context = yield* Layer.build(
+      HttpRouter.serve(Ws.layer, { disableListenLog: true }).pipe(
+        Layer.provideMerge(
+          NodeHttpServer.layer(NodeHttp.createServer, {
+            host: "127.0.0.1",
+            port: 0,
+            websocket: { perMessageDeflate: true },
           }),
+        ),
+        Layer.provide(services),
+        Layer.provide(layerConfigSources),
+      ),
+    );
+    const server = Context.get(context, HttpServer.HttpServer);
+    const origin = HttpServer.formatAddress(server.address).replace(/^http/, "ws");
+    const url = `${origin}/ws?${ORCHESTRATION_PROTOCOL_QUERY_PARAM}=${ORCHESTRATION_PROTOCOL_VERSION}${framed ? `&${SOCKET_FRAME_PARTS_QUERY_PARAM}=1` : ""}`;
+    if (verifyLease) {
+      const parentScope = yield* Effect.scope;
+      const openClient = (scope: Scope.Closeable) =>
+        Effect.gen(function* () {
+          const context = yield* Layer.build(
+            RpcClient.layerProtocolSocket().pipe(
+              Layer.provide(RpcSerialization.layerJson),
+              Layer.provide(
+                Socket.layerWebSocket(url).pipe(Layer.provide(layerWebSocketConstructor)),
+              ),
+            ),
+          );
+          return yield* RpcClient.make(WsRpcGroup).pipe(Effect.provide(context));
+        }).pipe(Scope.provide(scope));
+      const oldScope = yield* Scope.fork(parentScope);
+      const oldClient = yield* openClient(oldScope);
+      const nextClient = yield* openClient(yield* Scope.fork(parentScope));
+      const states = yield* Queue.unbounded<SurfaceSharingState>();
+      yield* nextClient[WS_METHODS.subscribeSurfaceSharing]({ threadId }).pipe(
+        Stream.take(3),
+        Stream.runForEach((state) => Queue.offer(states, state)),
+        Effect.forkScoped,
       );
-      assert.equal(socket.extensions, extensions);
-    }).pipe(Effect.scoped),
+      assert.deepEqual(yield* Queue.take(states), { owner: "none", generation: null });
+      const view = { state: "closed" } as const;
+      const claim = { threadId, action: "claim", expectedGeneration: null, view } as const;
+      const first = yield* oldClient[WS_METHODS.surfaceReport](claim);
+      if (first.status !== "accepted")
+        return yield* Effect.die("Expected the initial surface claim");
+      assert.deepEqual(yield* Queue.take(states), { owner: "other", generation: first.generation });
+      const replacement = yield* nextClient[WS_METHODS.surfaceReport]({
+        ...claim,
+        expectedGeneration: first.generation,
+      });
+      if (replacement.status !== "accepted")
+        return yield* Effect.die("Expected the surface takeover");
+      assert.deepEqual(yield* Queue.take(states), {
+        owner: "self",
+        generation: replacement.generation,
+      });
+      assert.deepEqual(
+        yield* oldClient[WS_METHODS.surfaceClear]({ threadId, generation: first.generation }),
+        { cleared: false },
+      );
+      yield* Scope.close(oldScope, Exit.succeed(undefined));
+      yield* Queue.take(disconnected);
+      const owner = () =>
+        surface.observeOwnership(observer, threadId).pipe(Effect.flatMap(Stream.runHead));
+      assert.deepEqual(
+        yield* owner(),
+        Option.some({ owner: "other", generation: replacement.generation }),
+      );
+      const denied = yield* nextClient[WS_METHODS.surfaceReport]({
+        threadId,
+        action: "update",
+        sequence: 1,
+        generation: replacement.generation,
+        view: {
+          state: "open",
+          active: { kind: "terminal", terminalId: "private", outputShared: true },
+        },
+      }).pipe(Effect.flip);
+      assert.propertyVal(denied, "requiredPermission", AuthTerminalReadScope);
+      yield* Deferred.succeed(invalidated, undefined);
+      yield* Queue.take(disconnected);
+      assert.deepEqual(yield* owner(), Option.some({ owner: "none", generation: null }));
+      yield* Effect.logInfo(
+        "Surface ownership: none, other, self. Stale clear rejected. Old socket disconnect preserved owner. Terminal read denied. Session invalidation cleared owner.",
+      );
+      return;
+    }
+    const socket = yield* Effect.acquireRelease(
+      Effect.sync(
+        () =>
+          new WebSocket(url, {
+            origin: "eccode://app",
+          }),
+      ),
+      (socket) => Effect.sync(() => socket.terminate()),
+    );
+    yield* Effect.promise(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          socket.once("open", resolve);
+          socket.once("error", reject);
+        }),
+    );
+    assert.equal(socket.extensions, extensions);
+  }).pipe(Effect.scoped),
 );
 
 it.effect.each([

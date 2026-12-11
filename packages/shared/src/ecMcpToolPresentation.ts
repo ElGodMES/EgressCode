@@ -361,6 +361,8 @@ const EC_MCP_TOOLS: Readonly<Record<string, EcMcpToolDefinition>> = {
     "worktree-handoff",
   ),
   ec_worktree_status: tool(["Get", "Getting", "Got", "thread worktree status"], "worktree-status"),
+  surface_status: tool(["Get", "Getting", "Got", "shared side panel status"], "other"),
+  terminal_read: tool(["Read", "Reading", "Read", "shared terminal output"], "read", "read"),
   preview_status: tool(["Get", "Getting", "Got", "preview browser status"], "browser", "browser"),
   preview_open: tool(
     ["Open", "Opening", "Opened", "a page in the preview browser"],

@@ -55,7 +55,12 @@ import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
 
+import { SurfaceViewService } from "../surface/SurfaceViewService.ts";
+import { TerminalManager } from "../terminal/Manager.ts";
+
 const toolHandlerServices = Layer.mergeAll(
+  Layer.mock(SurfaceViewService)({}),
+  Layer.mock(TerminalManager)({}),
   Layer.mock(AssetSigner)({}),
   Layer.mock(ComponentWorkbenchService)({}),
   Layer.mock(DeviceService)({}),
@@ -122,6 +127,8 @@ it.effect("has a presentation for every registered MCP tool", () =>
 
 const DEFERRED_NON_CORE_PREFIXES = ["pull_request_", "preview_", "ec_theme_"] as const;
 const DEFERRED_NON_CORE_EXACT = new Set([
+  "surface_status",
+  "terminal_read",
   "list_issues",
   "read_issue",
   "list_thread_issues",

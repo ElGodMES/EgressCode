@@ -52,6 +52,8 @@ const DISPLAY_NAMES: ReadonlyMap<string, string> = new Map([
   ["Hand off thread to a git worktree", msg("Hand off thread to a git worktree")],
   ["Get thread worktree status", msg("Get thread worktree status")],
   ["Get preview browser status", msg("Get preview browser status")],
+  ["Get shared side panel status", msg("Get shared side panel status")],
+  ["Read shared terminal output", msg("Read shared terminal output")],
   ["Open a page in the preview browser", msg("Open a page in the preview browser")],
   ["Navigate the preview browser", msg("Navigate the preview browser")],
   ["Respond to a preview browser dialog", msg("Respond to a preview browser dialog")],

@@ -1133,6 +1133,8 @@
   "b8f29a57d98e0842": "Hand off thread to a git worktree",
   "214b538f1253466c": "Get thread worktree status",
   "512a4723a4ed98a4": "Get preview browser status",
+  "ef0c5fce403075c8": "Get shared side panel status",
+  "784bebd06a6cd6a4": "Read shared terminal output",
   "1ccde72f35c3c41f": "Open a page in the preview browser",
   "ce6862a6a99a14a5": "Navigate the preview browser",
   "5095c80423a269a2": "Respond to a preview browser dialog",

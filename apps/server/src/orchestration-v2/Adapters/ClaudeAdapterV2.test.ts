@@ -96,6 +96,7 @@ import {
 } from "../../mcp/lessonCreationReceipt.ts";
 import { makeEventNdjsonLogStore } from "../../provider/EventNdjsonLogger.ts";
 import { PreviewControlsToolkit } from "../../mcp/toolkits/previewControls/tools.ts";
+import { SurfaceToolkit } from "../../mcp/toolkits/surface/tools.ts";
 import { HtmlToolkit } from "../../mcp/toolkits/html/tools.ts";
 import { MessageToolkit } from "../../mcp/toolkits/message/tools.ts";
 import { EnvironmentToolkit } from "../../mcp/toolkits/environment/tools.ts";
@@ -786,6 +787,7 @@ describe("ClaudeAdapterV2 MCP query overrides", () => {
       ...Object.values(EnvironmentToolkit.tools),
       ...Object.values(ThemeToolkit.tools),
       ...Object.values(PreviewControlsToolkit.tools),
+      ...Object.values(SurfaceToolkit.tools),
       ...Object.values(HtmlToolkit.tools),
       ...Object.values(MessageToolkit.tools),
       ...Object.values(WorkspaceToolkit.tools),
@@ -5946,6 +5948,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             ["mcp__eccode__ec_checklist", { action: "read" }],
             ["mcp__eccode__ec_scratchpad", { action: "read" }],
             ["MCP__ECCODE__EC_DIFF", { statOnly: true }],
+            ["mcp__eccode__surface_status", {}],
+            ["mcp__eccode__terminal_read", { terminalId: "pane-2" }],
           ] as const) {
             const permission = yield* requestWrite(turn, toolName, toolInput);
             assert.equal(

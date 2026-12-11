@@ -7,11 +7,14 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  AuthTerminalReadScope,
   DeviceId,
   DeviceOperationError,
   EnvironmentId,
+  GuestShareId,
   MessageId,
   NodeId,
+  type OrchestrationV2AppThread,
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
@@ -38,6 +41,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -68,6 +72,8 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as PreviewManager from "../preview/Manager.ts";
+import * as SurfaceView from "../surface/SurfaceViewService.ts";
+import { TerminalManager } from "../terminal/Manager.ts";
 
 import * as DeviceService from "../device/DeviceService.ts";
 import * as GitManager from "../git/GitManager.ts";
@@ -176,6 +182,134 @@ const layerTest = McpHttpServer.layerPreviewToolkit.pipe(
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "ec-mcp-http-server-test-" })),
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
+it.effect.each(["clear", "switch", "guest share", "linked origin"] as const)(
+  "discards terminal output if sharing changes during readTail (%s)",
+  (change) =>
+    Effect.gen(function* () {
+      let guestShare: OrchestrationV2AppThread["guestShare"];
+      let linkOrigin: OrchestrationV2AppThread["linkOrigin"];
+      const surface = yield* SurfaceView.make({
+        environmentId,
+        findThread: () =>
+          Effect.succeed({
+            projectId: ProjectId.make("surface-project"),
+            archivedAt: null,
+            deletedAt: null,
+            guestShare,
+            linkOrigin,
+          }),
+        isThreadDevice: () => Effect.succeed(false),
+      });
+      const connection = { connectionId: "surface-owner", scopes: [AuthTerminalReadScope] };
+      const claim = yield* surface.report(connection, {
+        threadId,
+        action: "claim",
+        expectedGeneration: null,
+        view: { state: "open", active: { kind: "preview", tabId: alternateTabId } },
+      });
+      if (claim.status !== "accepted") throw new Error("Expected a sharing lease");
+      const { generation } = claim;
+      const terminal = { kind: "terminal", terminalId: "active-pane", outputShared: true } as const;
+      const report = (
+        sequence: number,
+        active: {
+          readonly kind: "terminal";
+          readonly terminalId: string;
+          readonly outputShared: boolean;
+        },
+      ) =>
+        surface.report(connection, {
+          threadId,
+          action: "update",
+          generation,
+          sequence,
+          view: { state: "open", active },
+        });
+
+      let duringRead = Effect.void;
+      const toolkit = McpHttpServer.layerSurfaceToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+        Layer.provide(Layer.succeed(SurfaceView.SurfaceViewService, surface)),
+        Layer.provide(
+          Layer.mock(TerminalManager)({
+            readTail: (input) =>
+              Effect.suspend(() => {
+                expect(input).toEqual({ threadId, terminalId: "active-pane", lines: 5 });
+                return duringRead.pipe(
+                  Effect.as(Option.some({ text: "pane output", truncated: false })),
+                );
+              }),
+          }),
+        ),
+      );
+      const services = yield* Layer.build(toolkit);
+      const caller = { ...invocation, capabilities: new Set(["orchestration"] as const) };
+      const call = (name: string, args: object = {}, scope: typeof caller = caller) =>
+        Context.get(services, McpServer.McpServer)
+          .callTool({ name, arguments: args })
+          .pipe(
+            Effect.provideService(McpSchema.McpServerClient, client),
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            Effect.map((result) => result.structuredContent),
+          );
+
+      expect(yield* call("surface_status")).toEqual({ state: "open", active: { kind: "preview" } });
+      yield* report(1, terminal);
+      expect(yield* call("surface_status")).toEqual({
+        state: "open",
+        active: { ...terminal, outputShared: false },
+      });
+      const readArgs = { terminalId: "active-pane", lines: 5 };
+      expect(yield* call("terminal_read", readArgs)).toEqual({ state: "unavailable" });
+      yield* report(2, terminal);
+      expect(yield* call("surface_status")).toEqual({ state: "open", active: terminal });
+      expect(yield* call("terminal_read", { terminalId: "other-pane" })).toEqual({
+        state: "unavailable",
+      });
+      expect(yield* call("terminal_read", readArgs)).toEqual({
+        state: "ok",
+        terminalId: "active-pane",
+        text: "pane output",
+        truncated: false,
+      });
+
+      const child = {
+        ...caller,
+        thread: { ...caller.thread, threadId: ThreadId.make("child-without-lease") },
+      };
+      expect(yield* call("surface_status", {}, child)).toEqual({ state: "unavailable" });
+      expect(yield* call("terminal_read", readArgs, child)).toEqual({ state: "unavailable" });
+
+      switch (change) {
+        case "clear":
+          duringRead = surface.clear(connection, { threadId, generation }).pipe(Effect.asVoid);
+          break;
+        case "switch":
+          duringRead = report(3, { ...terminal, terminalId: "other-pane" }).pipe(Effect.asVoid);
+          break;
+        case "guest share":
+          duringRead = Effect.sync(() => {
+            guestShare = {
+              id: GuestShareId.make("surface-guest"),
+              host: "guest.example",
+              createdAt: "2026-01-01T00:00:00.000Z",
+              expiresAt: "2099-01-01T00:00:00.000Z",
+              guestName: null,
+              messages: [],
+            };
+          });
+          break;
+        case "linked origin":
+          duringRead = Effect.sync(() => {
+            linkOrigin = { sessionId: "linked-session", label: "Linked environment" };
+          });
+          break;
+      }
+      expect(yield* call("terminal_read", readArgs)).toEqual({ state: "unavailable" });
+    }).pipe(Effect.provide(NodeCrypto.layer)),
+);
+
 const layerPullRequestsTest = McpHttpServer.layerPullRequestsToolkit.pipe(
   Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
   Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
@@ -2037,6 +2171,139 @@ it.effect(
         ).toEqual([]);
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each(["guest share", "linked origin"] as const)(
+  "hides previously discovered surface tools when a thread gains a %s",
+  (restriction) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        let restricted = false;
+        const scope = { ...invocation, capabilities: new Set(["orchestration"] as const) };
+        const surface = yield* SurfaceView.make({
+          environmentId,
+          findThread: () =>
+            Effect.sync(() => ({
+              projectId: ProjectId.make("surface-project"),
+              archivedAt: null,
+              deletedAt: null,
+              ...(restricted && restriction === "guest share"
+                ? {
+                    guestShare: {
+                      id: GuestShareId.make("surface-guest"),
+                      host: "guest.example",
+                      createdAt: "2026-01-01T00:00:00.000Z",
+                      expiresAt: "2099-01-01T00:00:00.000Z",
+                      guestName: null,
+                      messages: [],
+                    },
+                  }
+                : {}),
+              ...(restricted && restriction === "linked origin"
+                ? { linkOrigin: { sessionId: "linked-session", label: "Linked environment" } }
+                : {}),
+            })),
+          isThreadDevice: () => Effect.succeed(false),
+        });
+        const connection = { connectionId: "surface-owner", scopes: [AuthTerminalReadScope] };
+        const view = {
+          state: "open",
+          active: { kind: "terminal", terminalId: "pane", outputShared: true },
+        } as const;
+        const claim = yield* surface.report(connection, {
+          threadId,
+          action: "claim",
+          expectedGeneration: null,
+          view,
+        });
+        if (claim.status !== "accepted") throw new Error("Expected a sharing lease");
+        yield* surface.report(connection, {
+          threadId,
+          action: "update",
+          generation: claim.generation,
+          sequence: 1,
+          view,
+        });
+        const routes = McpHttpServer.layerMcpTransport(
+          Layer.mergeAll(McpHttpServer.layerSurfaceToolkit, McpHttpServer.layerToolSearch),
+        ).pipe(
+          Layer.provide(
+            ServerConfig.layerTest(process.cwd(), { prefix: "ec-mcp-surface-revocation-" }).pipe(
+              Layer.provide(NodeServices.layer),
+            ),
+          ),
+          Layer.provide(ServerSettings.layerTest()),
+          Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+          Layer.provide(Layer.succeed(SurfaceView.SurfaceViewService, surface)),
+          Layer.provide(
+            Layer.mock(TerminalManager)({
+              readTail: () => Effect.succeedSome({ text: "pane output", truncated: false }),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+              resolve: (token) => Effect.succeed(token === "surface-token" ? scope : undefined),
+            }),
+          ),
+        );
+        yield* HttpRouter.serve(routes, { disableListenLog: true, disableLogger: true }).pipe(
+          Layer.build,
+        );
+        const httpClient = yield* HttpClient.HttpClient;
+        const headers = {
+          accept: "application/json, text/event-stream",
+          authorization: "Bearer surface-token",
+          [MCP_TOOL_EXPOSURE_HEADER]: "deferred",
+        };
+        const initialize = yield* httpClient.post("/mcp", {
+          headers,
+          body: HttpBody.text(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: client.initializePayload,
+            }),
+            "application/json",
+          ),
+        });
+        const rpc = (method: string, params: object) =>
+          httpClient
+            .post("/mcp", {
+              headers: {
+                ...headers,
+                "mcp-session-id": initialize.headers["mcp-session-id"]!,
+                "mcp-protocol-version": client.protocolVersion,
+              },
+              body: HttpBody.text(
+                JSON.stringify({ jsonrpc: "2.0", id: 2, method, params }),
+                "application/json",
+              ),
+            })
+            .pipe(Effect.flatMap((response) => response.text));
+        const call = (name: string, args = {}) => rpc("tools/call", { name, arguments: args });
+        const search = call("tool_search", { query: "surface_status terminal_read" });
+        const list = rpc("tools/list", {});
+        const names = ["surface_status", "terminal_read"];
+        const initialSearch = yield* search;
+        const initialList = yield* list;
+        for (const name of names) {
+          expect(initialSearch).toContain(`"name":"${name}"`);
+          expect(initialList).toContain(`"name":"${name}"`);
+        }
+        expect(yield* call("surface_status")).toContain('"state":"open"');
+        expect(yield* call("terminal_read")).toContain("pane output");
+
+        restricted = true;
+        const restrictedSearch = yield* search;
+        const restrictedList = yield* list;
+        for (const name of names) {
+          expect(restrictedSearch).not.toContain(`"name":"${name}"`);
+          expect(restrictedList).not.toContain(`"name":"${name}"`);
+          expect(yield* call(name)).toContain('"state":"unavailable"');
+        }
+      }),
+    ).pipe(Effect.provide(Layer.mergeAll(NodeHttpServer.layerTest, NodeCrypto.layer))),
 );
 
 it.effect("revokes Device discovery and calls for an existing provider credential", () =>

@@ -295,6 +295,10 @@
       "types": "./src/state/peerPairingCode.ts",
       "default": "./src/state/peerPairingCode.ts"
     },
+    "./state/surfaceView": {
+      "types": "./src/state/surfaceView.ts",
+      "default": "./src/state/surfaceView.ts"
+    },
     "./state/preview": {
       "types": "./src/state/preview.ts",
       "default": "./src/state/preview.ts"

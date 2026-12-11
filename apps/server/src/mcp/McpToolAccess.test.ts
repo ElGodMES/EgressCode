@@ -41,6 +41,8 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ReviewVerificationService from "../review/ReviewVerificationService.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { SurfaceViewService } from "../surface/SurfaceViewService.ts";
+import { TerminalManager } from "../terminal/Manager.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
@@ -1286,18 +1288,49 @@ it.effect.each(previewReadCalls)(
     ),
 );
 
-it.live("discovers delegated Coder preview reads over MCP without listing them eagerly", () =>
+it.live("enforces delegated discovery and direct access to preview and shared surface reads", () =>
   Effect.gen(function* () {
+    const surfaceNames = ["surface_status", "terminal_read"];
+    const deniedSurfaceThreads = [
+      reviewerThreadId,
+      ...specialistProbeTasks
+        .filter(({ role }) => role === "security-reviewer" || role === "architect")
+        .map(({ local }) => local),
+      inspectorThreadId,
+      plannerThreadId,
+    ];
+    const outsideId = ThreadId.make("outside-mcp-client");
+    const linkedId = ThreadId.make("linked-mcp-client");
+    const noCapabilityId = ThreadId.make("thread-without-orchestration");
     const serverLayer = McpHttpServer.layerMcpTransport(
-      Layer.mergeAll(McpHttpServer.layerPreviewToolkit, McpHttpServer.layerToolSearch),
+      Layer.mergeAll(
+        McpHttpServer.layerPreviewToolkit,
+        McpHttpServer.layerSurfaceToolkit,
+        McpHttpServer.layerToolSearch,
+      ),
     ).pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(SurfaceViewService)({
+            isThreadEligible: () => Effect.succeed(true),
+            readStatus: () => Effect.succeed({ state: "closed" }),
+            resolveTerminalGrant: () => Effect.undefined,
+          }),
+          Layer.mock(TerminalManager)({}),
+        ),
+      ),
       Layer.provide(delegatedPreviewServices),
       Layer.provide(delegatedProbeThreads),
-      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(ServerSettings.layerTest({ linkedEnvironmentsEnabled: true })),
       Layer.provide(
         Layer.mock(McpSessionRegistry.McpSessionRegistry)({
           resolve: (token) => {
-            const threadId = [coderThreadId, reviewerThreadId].find((id) => id === token);
+            if (token === noCapabilityId) {
+              return Effect.succeed({ ...threadCaller(noCapabilityId), capabilities: new Set() });
+            }
+            const threadId = [fullAccessThreadId, coderThreadId, ...deniedSurfaceThreads].find(
+              (id) => id === token,
+            );
             return Effect.succeed(
               threadId === undefined
                 ? undefined
@@ -1311,7 +1344,15 @@ it.live("discovers delegated Coder preview reads over MCP without listing them e
       ),
       Layer.provide(
         Layer.succeed(McpHttpServer.McpClientAuthenticator, {
-          authenticate: () => Effect.undefined,
+          authenticate: (request) => {
+            const token = request.headers.authorization;
+            const outside = clientCaller("read-only");
+            if (token === `Bearer ${outsideId}`) return Effect.succeed(outside);
+            if (token === `Bearer ${linkedId}` && outside.client !== undefined) {
+              return Effect.succeed({ ...outside, client: { ...outside.client, linked: true } });
+            }
+            return Effect.undefined;
+          },
         }),
       ),
     );
@@ -1385,6 +1426,48 @@ it.live("discovers delegated Coder preview reads over MCP without listing them e
     });
     expect(yield* deferred.list).toEqual(expect.arrayContaining(reads));
     expect(yield* eager.list).toEqual([]);
+
+    for (const threadId of [fullAccessThreadId, coderThreadId]) {
+      const allowed = yield* session(threadId, true);
+      if (threadId === fullAccessThreadId) {
+        expect((yield* allowed.list).filter((name) => surfaceNames.includes(name))).toEqual([]);
+      }
+      expect(yield* allowed.call("tool_search", { query: surfaceNames.join(" ") })).toMatchObject({
+        result: {
+          structuredContent: {
+            tools: expect.arrayContaining(
+              surfaceNames.map((name) => expect.objectContaining({ name })),
+            ),
+          },
+        },
+      });
+      expect(yield* allowed.list).toEqual(expect.arrayContaining(surfaceNames));
+      expect(yield* allowed.call("surface_status", {})).toMatchObject({
+        result: { structuredContent: { state: "closed" } },
+      });
+      expect(yield* allowed.call("terminal_read", {})).toMatchObject({
+        result: { structuredContent: { state: "unavailable" } },
+      });
+    }
+
+    for (const threadId of [...deniedSurfaceThreads, outsideId, linkedId, noCapabilityId]) {
+      const denied = yield* session(threadId, true);
+      const deniedSearch = yield* denied.call("tool_search", { query: surfaceNames.join(" ") });
+      for (const name of surfaceNames) {
+        expect(JSON.stringify(deniedSearch), threadId).not.toContain(name);
+        expect(yield* denied.list, threadId).not.toContain(name);
+        const direct = yield* denied.call(name, {});
+        if (threadId === outsideId || threadId === linkedId) {
+          expect(direct, name).toHaveProperty("error");
+        } else if (threadId === noCapabilityId) {
+          expect(direct, name).toMatchObject({
+            result: { structuredContent: { state: "unavailable" } },
+          });
+        } else {
+          expect(direct, name).toMatchObject({ result: { isError: true } });
+        }
+      }
+    }
 
     for (const isDeferred of [false, true]) {
       const reviewer = yield* session(reviewerThreadId, isDeferred);

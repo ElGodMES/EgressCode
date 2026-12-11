@@ -1133,6 +1133,8 @@
   "b8f29a57d98e0842": "Transférer le fil vers un worktree git",
   "214b538f1253466c": "Récupérer le statut du worktree du fil",
   "512a4723a4ed98a4": "Récupérer le statut du navigateur d’aperçu",
+  "ef0c5fce403075c8": "Consulter l’état du panneau latéral partagé",
+  "784bebd06a6cd6a4": "Lire la sortie partagée du terminal",
   "1ccde72f35c3c41f": "Ouvrir une page dans le navigateur d’aperçu",
   "ce6862a6a99a14a5": "Naviguer dans le navigateur d’aperçu",
   "5095c80423a269a2": "Répondre à une boîte de dialogue du navigateur d’aperçu",
