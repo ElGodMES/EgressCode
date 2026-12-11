@@ -32,17 +32,11 @@ export const config: VercelConfig = {
       destination: "https://github.com/ElGodMES/EgressCode",
       permanent: true,
     },
-    // One QR code in the desktop app serves both stores. iPadOS reports a Mac, so it gets /download.
+    // Explicit iOS user agents go to the App Store. Other visitors get the download page.
     {
       source: "/mobile",
       has: [{ type: "header", key: "user-agent", value: ".*(iPhone|iPad|iPod).*" }],
       destination: "https://apps.apple.com/us/app/eccode-remote-claude-more/id6787819824",
-      permanent: false,
-    },
-    {
-      source: "/mobile",
-      has: [{ type: "header", key: "user-agent", value: ".*Android.*" }],
-      destination: "https://play.google.com/store/apps/details?id=com.egresscode.app",
       permanent: false,
     },
     {

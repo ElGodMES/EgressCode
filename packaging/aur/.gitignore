@@ -1,9 +1,0 @@
-src/
-pkg/
-*.AppImage
-*.pkg.tar.zst
-.SRCINFO
-eccode-bin-*.png
-eccode-bin-*-LICENSE
-eccode-nightly-bin-*.png
-eccode-nightly-bin-*-LICENSE

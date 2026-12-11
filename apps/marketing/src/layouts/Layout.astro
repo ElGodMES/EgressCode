@@ -4,7 +4,6 @@ import appIcon from "../assets/icon.webp";
 import socialCard from "../assets/social-card.webp";
 import "@fontsource-variable/inter";
 import {
-  ANDROID_PLAY_STORE_URL,
   GITHUB_REPOSITORY_URL,
   IOS_APP_STORE_URL,
 } from "../lib/site";
@@ -192,7 +191,6 @@ const canonicalUrl = new URL(Astro.url.pathname, Astro.site);
             <a href="https://discord.gg/jn4EGJjrvv" target="_blank" rel="noopener noreferrer">Discord</a>
             <a href={downloadHref}>{t.download}</a>
             <a href={IOS_APP_STORE_URL} target="_blank" rel="noopener noreferrer">{t.iosApp}</a>
-            <a href={ANDROID_PLAY_STORE_URL} target="_blank" rel="noopener noreferrer">{t.androidApp}</a>
             <a href="/terms-of-service">{t.terms}</a>
             <a href="/privacy-policy">{t.privacy}</a>
             <a href="/security-policy">{t.security}</a>

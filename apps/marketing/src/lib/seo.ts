@@ -1,4 +1,4 @@
-import { ANDROID_PLAY_STORE_URL, GITHUB_REPOSITORY_URL, IOS_APP_STORE_URL } from "./site";
+import { GITHUB_REPOSITORY_URL, IOS_APP_STORE_URL } from "./site";
 
 export const SITE_ORIGIN = "https://github.com/ElGodMES/EgressCode";
 export const SITE_NAME = "Egress Code";
@@ -9,7 +9,6 @@ export const SITE_TAGLINE = "The open-source control plane for coding agents";
 export const OFFICIAL_PROFILES = [
   GITHUB_REPOSITORY_URL,
   IOS_APP_STORE_URL,
-  ANDROID_PLAY_STORE_URL,
   "https://discord.gg/jn4EGJjrvv",
 ] as const;
 
@@ -46,7 +45,7 @@ export const softwareJsonLd = (description: string): JsonLd => ({
   url: SITE_ORIGIN,
   downloadUrl: absoluteUrl("/download"),
   applicationCategory: "DeveloperApplication",
-  operatingSystem: "macOS, Windows, Linux, iOS, Android",
+  operatingSystem: "Windows, iOS",
   license: "https://opensource.org/license/mit",
   isAccessibleForFree: true,
   offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },

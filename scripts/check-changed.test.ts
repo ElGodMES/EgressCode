@@ -38,6 +38,65 @@ describe("check:changed", () => {
     assert.strictEqual(defaultConcurrency(1, 64 * GiB), 1);
   });
 
+  it("checks marketing changes without scheduling product builds", () => {
+    const packages = [
+      { name: "@egresscode/contracts", dir: "packages/contracts", hasTest: true, deps: [] },
+      {
+        name: "@egresscode/shared",
+        dir: "packages/shared",
+        hasTest: true,
+        deps: ["@egresscode/contracts"],
+      },
+      {
+        name: "@egresscode/marketing",
+        dir: "apps/marketing",
+        hasTest: true,
+        deps: ["@egresscode/contracts", "@egresscode/shared"],
+      },
+      {
+        name: "@egresscode/web",
+        dir: "apps/web",
+        hasTest: true,
+        deps: ["@egresscode/contracts", "@egresscode/shared"],
+      },
+      {
+        name: "@egresscode/desktop",
+        dir: "apps/desktop",
+        hasTest: true,
+        deps: ["@egresscode/contracts", "@egresscode/shared"],
+      },
+      {
+        name: "ec",
+        dir: "apps/server",
+        hasTest: true,
+        deps: ["@egresscode/contracts", "@egresscode/shared"],
+      },
+      {
+        name: "@egresscode/scripts",
+        dir: "scripts",
+        hasTest: true,
+        deps: ["@egresscode/shared"],
+      },
+    ];
+    for (const file of [".github/workflows/marketing.yml", "apps/marketing/package.json"]) {
+      const changes = decide([file], packages, false);
+      assert.deepStrictEqual(changes.affected, ["@egresscode/marketing"], file);
+      expect(changes.outputs, file).toMatchObject({
+        typecheck: true,
+        test: true,
+        test_packages: "@egresscode/marketing",
+        build: false,
+        release_smoke: false,
+        test_web: false,
+        test_server: false,
+      });
+    }
+    expect(decide(["apps/web/package.json"], packages, false).outputs).toMatchObject({
+      build: true,
+      release_smoke: true,
+    });
+  });
+
   it("runs the server tests for the one guide they read and leaves other docs inert", () => {
     const packages = readWorkspace();
     assert.isTrue(

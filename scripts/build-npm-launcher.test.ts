@@ -112,6 +112,36 @@ exit 7
 });
 
 it.layer(NodeServices.layer)("build-npm-launcher", (it) => {
+  it.effect.each([
+    { platform: "darwin", guide: "docs/user/install.md#intel-macs" },
+    { platform: "freebsd", guide: "docs/user/install.md" },
+  ])("directs unsupported $platform-x64 to the source-install guide", ({ platform, guide }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "ec-npm-unsupported-test-" });
+      const output = yield* buildNpmLauncher({
+        version: VERSION,
+        outputDir: path.join(root, "out"),
+      });
+      const hook =
+        "data:text/javascript," +
+        encodeURIComponent(
+          `Object.defineProperty(process, "platform", { value: "${platform}" });\n` +
+            'Object.defineProperty(process, "arch", { value: "x64" });\n',
+        );
+      const result = yield* run(
+        process.execPath,
+        ["--import", hook, path.join(output.packageDir, "bin/ec.mjs")],
+        { cwd: root, env: { ECCODE_HOME: path.join(root, "home") } },
+      );
+      assert.equal(result.exitCode, 1, result.stderr);
+      assert.include(result.stderr, `no Egress Code CLI build is available for ${platform}-x64`);
+      assert.notMatch(result.stderr, /desktop app|\/releases/i);
+      assert.include(result.stderr, guide);
+    }),
+  );
+
   it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     "publishes a launcher that downloads, verifies, caches, and runs the release executable",
     () =>

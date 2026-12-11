@@ -1,0 +1,205 @@
+name: Marketing
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/marketing/**"
+      - "packages/shared/package.json"
+      - "packages/shared/src/ecProjectFile.ts"
+      - "packages/shared/src/schemaJson.ts"
+      - "packages/contracts/package.json"
+      - "packages/contracts/src/**"
+      - "scripts/install.sh"
+      - "scripts/install.ps1"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "package.json"
+      - ".github/actions/setup-ci-deps/**"
+      - ".github/workflows/marketing.yml"
+  workflow_dispatch:
+    inputs:
+      promote:
+        description: Promote the smoke-tested candidate to production
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: marketing-${{ (github.event_name == 'push' || inputs.promote) && 'promote' || format('smoke-{0}', github.run_id) }}
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  deploy:
+    name: Stage and smoke-test marketing
+    if: github.ref == 'refs/heads/main' && github.repository == 'ElGodMES/EgressCode'
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=@egresscode/marketing...
+
+      - id: deploy
+        name: Build staged deployment
+        shell: bash
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_TEAM_SLUG: ${{ vars.VERCEL_TEAM_SLUG }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${VERCEL_TOKEN:-}" || -z "${VERCEL_ORG_ID:-}" ]]; then
+            echo "Missing one or more required Vercel secrets: VERCEL_TOKEN, VERCEL_ORG_ID." >&2
+            exit 1
+          fi
+          if [[ -z "${GITHUB_SHA:-}" ]]; then
+            echo "Missing GITHUB_SHA." >&2
+            exit 1
+          fi
+
+          VERCEL_PROJECT_ID="$(
+            curl --fail --silent --show-error \
+              --header "Authorization: Bearer $VERCEL_TOKEN" \
+              "https://api.vercel.com/v9/projects/eccode-marketing?teamId=$VERCEL_ORG_ID" \
+              | jq --exit-status --raw-output '.id'
+          )"
+          export VERCEL_PROJECT_ID
+
+          deployment_output="$(
+            vp dlx vercel@53.1.1 deploy \
+              --archive=tgz \
+              --prod \
+              --skip-domain \
+              --meta "githubCommitSha=$GITHUB_SHA" \
+              --yes \
+              --token "$VERCEL_TOKEN" \
+              --scope "${VERCEL_TEAM_SLUG:-$VERCEL_ORG_ID}"
+          )"
+          printf '%s\n' "$deployment_output"
+          # Vercel can print lockfile warnings to stdout before the deployment URL.
+          deployment_url="$(printf '%s\n' "$deployment_output" | grep -E '^https://[[:alnum:].-]+\.vercel\.app$')"
+          if [[ "$deployment_url" == *$'\n'* ]]; then
+            echo "Vercel returned multiple deployment URLs." >&2
+            exit 1
+          fi
+          echo "Staged $deployment_url."
+          echo "deployment_url=$deployment_url" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke-test candidate downloads and legal pages
+        shell: bash
+        env:
+          DEPLOYMENT_URL: ${{ steps.deploy.outputs.deployment_url }}
+          VERCEL_BYPASS: ${{ secrets.VERCEL_MARKETING_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          set -euo pipefail
+          headers=()
+          if [[ -n "$VERCEL_BYPASS" ]]; then
+            headers=(-H "x-vercel-protection-bypass: $VERCEL_BYPASS")
+          fi
+          for installer in install.sh install.ps1; do
+            curl -fsS --retry 3 "${headers[@]}" "$DEPLOYMENT_URL/$installer" -o "$RUNNER_TEMP/$installer"
+            cmp "scripts/$installer" "$RUNNER_TEMP/$installer"
+          done
+          for page in legal privacy-policy terms-of-service security-policy; do
+            status="$(curl -fsS --retry 3 "${headers[@]}" -w '%{http_code}' -o /dev/null "$DEPLOYMENT_URL/$page")"
+            test "$status" = 200
+          done
+
+      - name: Promote marketing site
+        if: github.event_name == 'push' || inputs.promote
+        shell: bash
+        env:
+          DEPLOYMENT_URL: ${{ steps.deploy.outputs.deployment_url }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_TEAM_SLUG: ${{ vars.VERCEL_TEAM_SLUG }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${GITHUB_EVENT_NAME:-}" == "push" ]]; then
+            if [[ ! "${GITHUB_SHA:-}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              echo "Refusing automatic promotion: invalid GITHUB_SHA '${GITHUB_SHA:-}'. Use workflow_dispatch with promote=true to override." >&2
+              exit 1
+            fi
+            target_sha="$(printf '%s' "$GITHUB_SHA" | tr '[:upper:]' '[:lower:]')"
+            if ! project_json="$(
+              curl --fail --silent --show-error \
+                --header "Authorization: Bearer $VERCEL_TOKEN" \
+                "https://api.vercel.com/v9/projects/eccode-marketing?teamId=$VERCEL_ORG_ID"
+            )"; then
+              echo "Refusing automatic promotion of $GITHUB_SHA: failed to read Vercel project state. Use workflow_dispatch with promote=true to override." >&2
+              exit 1
+            fi
+            if ! production_state="$(
+              printf '%s\n' "$project_json" | jq --exit-status --raw-output '
+                if type != "object" or (.id | type) != "string" or (.id | length) == 0 then
+                  "invalid"
+                elif .targets == null then "none"
+                elif (.targets | type) != "object" then "invalid"
+                elif .targets.production == null then "none"
+                elif (.targets.production | type) != "object" then "invalid"
+                else
+                  (.targets.production.meta.githubCommitSha? // "") as $sha |
+                  if ($sha | type) == "string" and ($sha | length) == 40 and ($sha | test("^[0-9a-fA-F]{40}$")) then
+                    "sha:\($sha | ascii_downcase)"
+                  else "unknown"
+                  end
+                end
+              ' 2>/dev/null
+            )"; then
+              production_state="invalid"
+            fi
+            if [[ "$production_state" == "invalid" ]]; then
+              echo "Refusing automatic promotion of $GITHUB_SHA: invalid Vercel project response. Use workflow_dispatch with promote=true to override." >&2
+              exit 1
+            elif [[ "$production_state" == "unknown" ]]; then
+              echo "Refusing automatic promotion of $GITHUB_SHA: existing production deployment does not record a valid 40-character githubCommitSha. Use workflow_dispatch with promote=true to override." >&2
+              exit 1
+            elif [[ "$production_state" == sha:* ]]; then
+              current_sha="${production_state#sha:}"
+              if [[ "$current_sha" != "$target_sha" ]]; then
+                if ! compare_status="$(
+                  curl --fail --silent --show-error \
+                    --header "Accept: application/vnd.github+json" \
+                    --header "Authorization: Bearer $GITHUB_TOKEN" \
+                    "https://api.github.com/repos/$GITHUB_REPOSITORY/compare/$target_sha...$current_sha" \
+                    | jq --exit-status --raw-output '.status'
+                )"; then
+                  echo "Refusing automatic promotion of $GITHUB_SHA: failed to compare against production commit $current_sha. Use workflow_dispatch with promote=true to override." >&2
+                  exit 1
+                fi
+                if [[ "$compare_status" == "ahead" ]]; then
+                  echo "Skipping promotion of $GITHUB_SHA because newer commit $current_sha is already promoted."
+                  exit 0
+                fi
+                if [[ "$compare_status" != "behind" && "$compare_status" != "identical" ]]; then
+                  echo "Refusing automatic promotion of $GITHUB_SHA: production commit $current_sha has status '$compare_status'. Use workflow_dispatch with promote=true to override." >&2
+                  exit 1
+                fi
+              fi
+            elif [[ "$production_state" != "none" ]]; then
+              echo "Refusing automatic promotion of $GITHUB_SHA: unexpected Vercel production target state '$production_state'. Use workflow_dispatch with promote=true to override." >&2
+              exit 1
+            fi
+          fi
+
+          vp dlx vercel@53.1.1 promote "$DEPLOYMENT_URL" \
+            --yes \
+            --token "$VERCEL_TOKEN" \
+            --scope "${VERCEL_TEAM_SLUG:-$VERCEL_ORG_ID}"

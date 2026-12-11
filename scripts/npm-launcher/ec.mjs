@@ -178,9 +178,13 @@ function publish(staging, dir) {
 async function main() {
   const key = `${process.platform}-${process.arch}`;
   if (!SUPPORTED.includes(key)) {
+    const guide =
+      key === "darwin-x64"
+        ? "https://github.com/ElGodMES/EgressCode/blob/main/docs/user/install.md#intel-macs"
+        : "https://github.com/ElGodMES/EgressCode/blob/main/docs/user/install.md";
     throw new Error(
       `no Egress Code CLI build is available for ${key} (supported: ${SUPPORTED.join(", ")}).\n` +
-        "The desktop app is at https://github.com/ElGodMES/EgressCode/releases",
+        `Run a server from source instead: ${guide}`,
     );
   }
   const dir = path.join(ecHome(), "runtime", "versions", version);

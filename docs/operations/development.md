@@ -280,34 +280,28 @@ Runtime-discovered entrypoints and dependency exceptions belong in [knip.jsonc](
 
 ## Desktop artifacts
 
-Local artifact builds are unsigned by default and write to `release/`:
+The public desktop packager supports Windows NSIS installers only. Local builds
+are unsigned by default and write to `release/`:
 
-```sh
-vp run dist:desktop:dmg
-vp run dist:desktop:linux
+```powershell
 vp run dist:desktop:win
+vp run dist:desktop:win:x64
+vp run dist:desktop:win:arm64
 ```
 
-`dist:desktop:linux` targets x64. For a native Linux ARM64 build, run:
-
-```sh
-vp run dist:desktop:artifact --platform linux --target AppImage --arch arm64
-```
-
-DMGs default to the host architecture. Use `--arch` to choose another target and `--keep-stage`
-to retain packaging files for inspection. Run `vp run dist:desktop:artifact --help` for other
-options.
+Use `--keep-stage` to retain packaging files for inspection. Run
+`vp run dist:desktop:artifact --help` for the full option list. The release
+workflow still builds standalone Linux `x64` and `arm64` and macOS `arm64`
+CLI archives, plus both Windows CLI archives. The iPhone companion uses the
+separate iOS build and distribution workflow.
 
 ### Prepared server bytecode
 
-Native macOS and Windows desktop artifact builds, and native Linux x64 and ARM64 builds, generate server
-bytecode with the packaged Electron executable, after ASAR creation and before signing. Generation imports the CLI and server
-module declarations without launching server services; worker-only modules compile normally.
-AppImage backends use temporary links for each mount and remove them on normal exit. Later launches
-reclaim abandoned cache directories whose links point to gone mounts; AppImage main-process caching
-stays disabled. macOS x64 builds on ARM64 hosts run the packaged x64 Electron
-under Rosetta to generate the cache. Other cross-platform and cross-architecture builds skip
-generation explicitly. CLI, SEA and WSL runtimes keep their existing behavior.
+Native Windows desktop builds generate server bytecode with packaged Electron
+after ASAR creation and before signing. Generation imports the CLI and server
+module declarations without launching server services. Worker-only modules
+compile normally. Cross-platform and cross-architecture builds skip generation.
+CLI, SEA and WSL runtimes are unchanged.
 
 Electron's Node 24 cache has no read-only option and includes the producer UID in its directory
 name. The backend links individual prepared files into its writable cache with keys for the
@@ -323,46 +317,11 @@ Missing or rejected entries compile from the shipped JavaScript. Prepared backen
 explicit startup flush; Node can persist missing entries on normal exit. The writable fallback
 keeps the explicit flush needed when Windows force-kills the backend.
 
-### Linux AppImage prerequisites
+### Linux desktop development
 
-Build on Linux because the browser-secret helper links against the host's libsecret. Install
-C/C++ build tools, libsecret development headers, pkg-config, and ImageMagick.
-Bytecode preparation also runs packaged Electron and requires GTK, NSS, ALSA, and GBM runtime libraries.
-Install Rust 1.95 or newer through [rustup](https://rust-lang.org/install), using the stable
-toolchain as release CI does.
-The packaged ELF compatibility check uses binutils’ `readelf`, included by the C/C++ toolchain.
-
-Ubuntu 24.04 and Debian 13:
-
-```sh
-sudo apt-get update
-sudo apt-get install build-essential libsecret-1-dev pkg-config imagemagick libgtk-3-0t64 libnss3 libasound2t64 libgbm1
-```
-
-On Ubuntu 22.04 and Debian 12, use `libgtk-3-0` and `libasound2` instead of the `t64` packages.
-
-Fedora:
-
-```sh
-sudo dnf install gcc gcc-c++ make libsecret-devel pkgconf-pkg-config ImageMagick gtk3 nss alsa-lib mesa-libgbm
-```
-
-Arch Linux:
-
-```sh
-sudo pacman -S base-devel libsecret pkgconf imagemagick gtk3 nss alsa-lib mesa
-```
-
-The C toolchain, pkg-config, and libsecret headers are also needed for Linux desktop development.
-
-### macOS DMG prerequisites
-
-Install the Xcode Command Line Tools with `xcode-select --install` and install Rust.
-For a cross-architecture or universal build, add the requested Rust targets:
-
-```sh
-rustup target add aarch64-apple-darwin x86_64-apple-darwin
-```
+For Linux development and desktop tests, install a C/C++ toolchain, pkg-config
+and the libsecret development headers. For example, on Ubuntu or Debian, use
+`sudo apt-get install build-essential libsecret-1-dev pkg-config`.
 
 ### Windows installer prerequisites
 
@@ -382,6 +341,12 @@ passed as `--wsl-runtime`; see the
 
 ### Signing and passkeys
 
-Add `--signed` after configuring the platform credentials in the
-[release runbook](./release.md). macOS passkeys need a signed, provisioned app; follow the
-[Connect setup](./connect-setup.md#desktop-passkeys) for local signing and renderer HMR.
+Add `--signed` after configuring Azure Trusted Signing in the
+[release runbook](./release.md#3-azure-trusted-signing-setup-windows).
+
+## Marketing site
+
+Use `vp run dev:marketing` for local development and `vp run build:marketing`
+for a production build. Marketing is not part of the default product build or
+release smoke. It stages the shell and PowerShell installers and is deployed
+independently. See [marketing deployment](./release.md#marketing-site-deployment).

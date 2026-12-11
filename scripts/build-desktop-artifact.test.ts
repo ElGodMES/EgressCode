@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Tests use Node's glob matcher to verify electron-builder exclusions.
 import * as NodeCrypto from "node:crypto";
 import * as NodePath from "node:path";
+import * as NodeZlib from "node:zlib";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { createPackageWithOptions, extractFile } from "@electron/asar";
@@ -75,6 +76,7 @@ import {
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import { symlinksSupported } from "@egresscode/shared/testing/symlinks";
 
+const isWindowsPrimaryNativeProbeError = Schema.is(WindowsPrimaryNativeProbeError);
 const encodeModuleUrl = Schema.encodeEffect(Schema.fromJsonString(Schema.String));
 const decodePackageVersion = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Struct({ version: Schema.String })),
@@ -82,15 +84,120 @@ const decodePackageVersion = Schema.decodeUnknownEffect(
 
 // Keeps pnpm from auto-installing TypeScript, a types-only peer, into the app.
 
+function makeMinimalElfSharedObject(
+  arch: "x64" | "arm64",
+  overrides?: {
+    e_phoff?: bigint;
+    e_phentsize?: number;
+    e_phnum?: number;
+    byteLength?: number;
+    segments?: ReadonlyArray<{
+      type: number;
+      offset: bigint;
+      fileSize: bigint;
+      memSize: bigint;
+    }>;
+  },
+): Uint8Array {
+  const byteLength = overrides?.byteLength ?? 64 + 56 * (overrides?.segments?.length ?? 1);
+  const bytes = new Uint8Array(Math.max(64, byteLength));
+  bytes.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
+  const header = new DataView(bytes.buffer);
+  header.setUint16(16, 3, true);
+  header.setUint16(18, arch === "arm64" ? 183 : 62, true);
+  header.setUint32(20, 1, true);
+  header.setBigUint64(32, overrides?.e_phoff ?? 64n, true);
+  header.setUint16(52, 64, true);
+  header.setUint16(54, overrides?.e_phentsize ?? 56, true);
+  header.setUint16(56, overrides?.e_phnum ?? overrides?.segments?.length ?? 1, true);
+  for (const [index, segment] of (overrides?.segments ?? []).entries()) {
+    const offset = 64 + 56 * index;
+    header.setUint32(offset, segment.type, true);
+    header.setBigUint64(offset + 8, segment.offset, true);
+    header.setBigUint64(offset + 32, segment.fileSize, true);
+    header.setBigUint64(offset + 40, segment.memSize, true);
+  }
+  return bytes.subarray(0, byteLength);
+}
+
+const readRealLinuxPtyBinary = Effect.fn("test.readRealLinuxPtyBinary")(function* (
+  arch: "x64" | "arm64",
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const binaryPath = yield* path.fromFileUrl(
+    new URL(
+      `../apps/server/node_modules/node-pty/prebuilds/linux-${arch}/pty.node`,
+      import.meta.url,
+    ),
+  );
+  return yield* fs.readFile(binaryPath);
+});
+
+type WslArchivePathDefect = "leading-dot" | "internal-dot" | "duplicate-pty";
+
+type RawTarEntry = readonly [name: string, contents?: Uint8Array];
+
+function makeRawUstarArchive(entries: ReadonlyArray<RawTarEntry>): Uint8Array {
+  const blocks: Buffer[] = [];
+  for (const [name, contents] of entries) {
+    const size = contents?.byteLength ?? 0;
+    const header = Buffer.alloc(512);
+    assert.isAtMost(Buffer.byteLength(name), 100);
+    header.write(name);
+    header.write("0000755\0", 100);
+    header.write("0000000\0", 108);
+    header.write("0000000\0", 116);
+    header.write(size.toString(8).padStart(11, "0") + "\0", 124);
+    header.write("00000000000\0", 136);
+    header.fill(0x20, 148, 156);
+    header.write(contents === undefined ? "5" : "0", 156);
+    header.write("ustar\x0000", 257);
+    const checksum = header.reduce((sum, byte) => sum + byte, 0);
+    header.write(checksum.toString(8).padStart(6, "0") + "\0 ", 148);
+
+    const data = Buffer.alloc(Math.ceil(size / 512) * 512);
+    if (contents !== undefined) data.set(contents);
+    blocks.push(header, data);
+  }
+  return NodeZlib.gzipSync(Buffer.concat([...blocks, Buffer.alloc(1024)]));
+}
+
 const makeLinuxCliArchiveFixture = Effect.fn("test.makeLinuxCliArchiveFixture")(function* (input: {
   readonly root: string;
   readonly stem: string;
   readonly extraMembers?: ReadonlyArray<string>;
   readonly omitMembers?: ReadonlyArray<string>;
+  readonly ptyBinaryArch?: "x64" | "arm64";
+  readonly ptyBinaryBytes?: Uint8Array;
+  readonly pathDefect?: WslArchivePathDefect;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const archivePath = path.join(input.root, `${input.stem}.tar.gz`);
+  const readAddon = readRealLinuxPtyBinary(
+    input.ptyBinaryArch ?? (input.stem.endsWith("-arm64") ? "arm64" : "x64"),
+  );
+  if (input.pathDefect !== undefined) {
+    const stem = input.stem;
+    const suffix = "node_modules/node-pty/build/Release/pty.node";
+    const marker = Uint8Array.of(0);
+    const addon = input.ptyBinaryBytes ?? (yield* readAddon);
+    const entries: RawTarEntry[] = [
+      [input.pathDefect === "leading-dot" ? `./${stem}/ec` : `${stem}/ec`, marker],
+      [`${stem}/client/`],
+      [`${stem}/client/index.html`, marker],
+      [`${stem}/node_modules/`],
+      [`${stem}/node_modules/node-pty/package.json`, marker],
+      [input.pathDefect === "internal-dot" ? `${stem}/./${suffix}` : `${stem}/${suffix}`, addon],
+    ];
+    if (input.pathDefect === "duplicate-pty") entries.push([`${stem}/${suffix}`, addon]);
+    yield* fs.makeDirectory(input.root, { recursive: true });
+    yield* fs.writeFile(archivePath, makeRawUstarArchive(entries));
+    return archivePath;
+  }
+
   const contentRoot = path.join(input.root, "content");
   const members = [
     `${input.stem}/ec`,
@@ -102,11 +209,15 @@ const makeLinuxCliArchiveFixture = Effect.fn("test.makeLinuxCliArchiveFixture")(
   for (const member of members) {
     const memberPath = path.join(contentRoot, member);
     yield* fs.makeDirectory(path.dirname(memberPath), { recursive: true });
-    yield* fs.writeFileString(memberPath, member);
+    if (member.endsWith("/pty.node")) {
+      yield* fs.writeFile(memberPath, input.ptyBinaryBytes ?? (yield* readAddon));
+    } else {
+      yield* fs.writeFileString(memberPath, member);
+    }
   }
-  const archivePath = path.join(input.root, `${input.stem}.tar.gz`);
+  const topLevelMembers = [...(yield* fs.readDirectory(contentRoot))].sort();
   const tar = yield* spawner.spawn(
-    ChildProcess.make("tar", ["-czf", archivePath, "-C", contentRoot, "."], {
+    ChildProcess.make("tar", ["-czf", archivePath, "-C", contentRoot, ...topLevelMembers], {
       stdin: "ignore",
       stdout: "ignore",
       stderr: "pipe",
@@ -141,6 +252,9 @@ const makeWindowsPayloadFixture = Effect.fn("test.makeWindowsPayloadFixture")(fu
   readonly wslRuntime?: "valid" | "loose-server-tree" | "missing-pty" | "bad-digest";
   readonly targetArch?: "x64" | "arm64";
   readonly ptyPrebuildArch?: "x64" | "arm64";
+  readonly ptyBinaryArch?: "x64" | "arm64";
+  readonly ptyBinaryBytes?: Uint8Array;
+  readonly pathDefect?: WslArchivePathDefect;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -195,6 +309,9 @@ const makeWindowsPayloadFixture = Effect.fn("test.makeWindowsPayloadFixture")(fu
         : yield* makeLinuxCliArchiveFixture({
             root: path.join(tempDir, "wsl-runtime"),
             stem,
+            ...(input.ptyBinaryArch === undefined ? {} : { ptyBinaryArch: input.ptyBinaryArch }),
+            ...(input.ptyBinaryBytes === undefined ? {} : { ptyBinaryBytes: input.ptyBinaryBytes }),
+            ...(input.pathDefect === undefined ? {} : { pathDefect: input.pathDefect }),
             ...(input.wslRuntime === "missing-pty" || input.ptyPrebuildArch !== undefined
               ? { omitMembers: [`${stem}/node_modules/node-pty/build/Release/pty.node`] }
               : {}),
@@ -246,6 +363,51 @@ const makePackagedAppFixture = Effect.fn("test.makePackagedAppFixture")(function
   );
   return { stageDistDir } as const;
 });
+
+it.live("fails the standalone Windows verifier on the wrong Node architecture", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const hostArch = yield* HostProcess.Architecture;
+      const oppositeArch = hostArch === "arm64" ? "x64" : "arm64";
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const fixture = yield* makeWindowsPayloadFixture({
+        copyUnpackedNatives: true,
+        targetArch: oppositeArch,
+        wslRuntime: "valid",
+      });
+      yield* fs.copyFile(
+        path.join(fixture.packagedAppDir, fixture.appExecutableName),
+        path.join(fixture.packagedAppDir, "EgressCode.exe"),
+      );
+      const child = yield* spawner.spawn(
+        ChildProcess.make(process.execPath, [
+          path.join(import.meta.dirname, "verify-windows-desktop-artifact.ts"),
+          "--app-dir",
+          fixture.packagedAppDir,
+          "--arch",
+          oppositeArch,
+          "--build-version",
+          WINDOWS_PAYLOAD_FIXTURE_VERSION,
+          "--expect-wsl-runtime",
+        ]),
+      );
+      const [stdout, stderr, exitCode] = yield* Effect.all(
+        [
+          Stream.mkString(Stream.decodeText(child.stdout)),
+          Stream.mkString(Stream.decodeText(child.stderr)),
+          child.exitCode,
+        ],
+        { concurrency: "unbounded" },
+      );
+      const output = stdout + stderr;
+      assert.notEqual(Number(exitCode), 0, output);
+      assert.notInclude(output, "passed.");
+      assert.include(output, `Native-load probe requires a win32/${oppositeArch} Node host`);
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
 
 it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
   it.effect("rejects overlapping builds from another process until restoration finishes", () =>
@@ -1151,6 +1313,264 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     ),
   );
 
+  it.effect.each([
+    { wslRuntime: "valid", ptyPrebuildArch: "x64", expectedReason: null },
+    { wslRuntime: undefined, ptyPrebuildArch: "x64", expectedReason: "wsl-runtime-missing" },
+    { wslRuntime: "bad-digest", ptyPrebuildArch: "x64", expectedReason: "wsl-runtime-invalid" },
+    { wslRuntime: "valid", ptyPrebuildArch: "arm64", expectedReason: "wsl-runtime-invalid" },
+  ] as const)(
+    "validates an extracted app (archive: $wslRuntime, node-pty: $ptyPrebuildArch)",
+    ({ wslRuntime, ptyPrebuildArch, expectedReason }) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fixture = yield* makeWindowsPayloadFixture({
+            copyUnpackedNatives: true,
+            ...(wslRuntime === undefined ? {} : { wslRuntime }),
+            ptyPrebuildArch,
+          });
+          const validate = validateWindowsPackagedPayload({
+            packagedAppDir: fixture.packagedAppDir,
+            appExecutableName: fixture.appExecutableName,
+            targetArch: "x64",
+            appVersion: WINDOWS_PAYLOAD_FIXTURE_VERSION,
+            expectWslRuntime: true,
+          });
+          if (expectedReason === null) {
+            const payload = yield* validate;
+            assert.equal(payload.packagedAppDir, fixture.packagedAppDir);
+          } else {
+            const error = yield* validate.pipe(Effect.flip);
+            assert.instanceOf(error, WindowsPackagedPayloadValidationError);
+            assert.equal(error.reason, expectedReason);
+          }
+        }),
+      ).pipe(Effect.provideService(HostProcess.Platform, "linux")),
+  );
+
+  it.effect.each(["x64", "arm64"] as const)(
+    "accepts a matching %s Linux node-pty binary in an extracted app",
+    (targetArch) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fixture = yield* makeWindowsPayloadFixture({
+            copyUnpackedNatives: true,
+            wslRuntime: "valid",
+            targetArch,
+          });
+          const payload = yield* validateWindowsPackagedPayload({
+            packagedAppDir: fixture.packagedAppDir,
+            appExecutableName: fixture.appExecutableName,
+            targetArch,
+            appVersion: WINDOWS_PAYLOAD_FIXTURE_VERSION,
+            expectWslRuntime: true,
+          });
+          assert.equal(payload.packagedAppDir, fixture.packagedAppDir);
+        }),
+      ).pipe(Effect.provideService(HostProcess.Platform, "linux")),
+  );
+
+  const wslRuntimeDefects = [
+    {
+      defect: "x64 addon in arm64 archive",
+      targetArch: "arm64",
+      ptyBinaryArch: "x64",
+      diagnostic:
+        "expected a little-endian ELF64 shared object for arm64 (e_machine 183), found e_type 3 and e_machine 62",
+    },
+    {
+      defect: "arm64 addon in x64 archive",
+      targetArch: "x64",
+      ptyBinaryArch: "arm64",
+      diagnostic:
+        "expected a little-endian ELF64 shared object for x64 (e_machine 62), found e_type 3 and e_machine 183",
+    },
+    {
+      defect: "non-ELF addon",
+      ptyBinaryBytes: new Uint8Array(120),
+      diagnostic:
+        "expected a little-endian ELF64 shared object for x64 (e_machine 62), found invalid ELF magic",
+    },
+    {
+      defect: "20-byte ELF header",
+      ptyBinaryBytes: makeMinimalElfSharedObject("x64", { byteLength: 20 }),
+      diagnostic: "expected a 64-byte ELF64 header, found only 20 bytes",
+    },
+    {
+      defect: "63-byte ELF header",
+      ptyBinaryBytes: makeMinimalElfSharedObject("x64", { byteLength: 63 }),
+      diagnostic: "expected a 64-byte ELF64 header, found only 63 bytes",
+    },
+    {
+      defect: "e_phnum = 0",
+      ptyBinaryBytes: makeMinimalElfSharedObject("x64", { e_phnum: 0 }),
+      diagnostic: "expected at least one program header, found none",
+    },
+    {
+      defect: "e_phoff = 0",
+      ptyBinaryBytes: makeMinimalElfSharedObject("x64", { e_phoff: 0n }),
+      diagnostic: "expected program header offset at or after 64, found offset 0",
+    },
+    {
+      defect: "e_phoff = 32",
+      ptyBinaryBytes: makeMinimalElfSharedObject("x64", { e_phoff: 32n }),
+      diagnostic: "expected program header offset at or after 64, found offset 32",
+    },
+    {
+      defect: "short program header entry",
+      ptyBinaryBytes: makeMinimalElfSharedObject("x64", { e_phentsize: 55 }),
+      diagnostic: "expected program header entry size of at least 56, found entry size 55",
+    },
+    {
+      defect: "truncated program header table",
+      ptyBinaryBytes: makeMinimalElfSharedObject("x64", { byteLength: 119 }),
+      diagnostic: "expected program header table end at or before 119, found table end 120",
+    },
+    {
+      defect: "zeroed program-header table",
+      ptyBinaryBytes: makeMinimalElfSharedObject("x64"),
+      diagnostic: "expected at least one nonempty PT_LOAD segment",
+    },
+    {
+      defect: "empty PT_LOAD",
+      ptyBinaryBytes: makeMinimalElfSharedObject("x64", {
+        segments: [{ type: 1, offset: 0n, fileSize: 0n, memSize: 64n }],
+      }),
+      diagnostic: "expected at least one nonempty PT_LOAD segment",
+    },
+    {
+      defect: "oversized PT_LOAD",
+      ptyBinaryBytes: makeMinimalElfSharedObject("x64", {
+        segments: [{ type: 1, offset: 0n, fileSize: 64n, memSize: 32n }],
+      }),
+      diagnostic: "PT_LOAD p_filesz 64 exceeds p_memsz 32",
+    },
+    {
+      defect: "truncated real x64 addon",
+      ptyBinaryBytes: readRealLinuxPtyBinary("x64").pipe(
+        Effect.map((bytes) => bytes.subarray(0, 60_000)),
+      ),
+      diagnostic: "PT_LOAD extends past file end (60140 > 60000)",
+    },
+    {
+      defect: "missing PT_DYNAMIC",
+      ptyBinaryBytes: makeMinimalElfSharedObject("x64", {
+        segments: [{ type: 1, offset: 0n, fileSize: 64n, memSize: 64n }],
+      }),
+      diagnostic: "expected at least one nonempty PT_DYNAMIC segment",
+    },
+    {
+      defect: "truncated PT_DYNAMIC",
+      ptyBinaryBytes: makeMinimalElfSharedObject("x64", {
+        segments: [
+          { type: 1, offset: 0n, fileSize: 64n, memSize: 64n },
+          { type: 2, offset: 160n, fileSize: 32n, memSize: 32n },
+        ],
+      }),
+      diagnostic: "PT_DYNAMIC extends past file end (192 > 176)",
+    },
+    { defect: "leading-dot", pathDefect: "leading-dot" },
+    { defect: "internal-dot", pathDefect: "internal-dot" },
+    { defect: "duplicate-pty", pathDefect: "duplicate-pty" },
+  ] as const;
+
+  it.effect.each(
+    (["stageDistDir", "packagedAppDir"] as const).flatMap((location) =>
+      wslRuntimeDefects.map((defect) => ({ ...defect, location })),
+    ),
+  )("rejects $defect in a WSL archive via $location", (testCase) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { location } = testCase;
+        const targetArch = "targetArch" in testCase ? testCase.targetArch : "x64";
+        const ptyBinary = "ptyBinaryBytes" in testCase ? testCase.ptyBinaryBytes : undefined;
+        const ptyBinaryBytes = Effect.isEffect(ptyBinary) ? yield* ptyBinary : ptyBinary;
+        const fixture = yield* makeWindowsPayloadFixture({
+          copyUnpackedNatives: true,
+          wslRuntime: "valid",
+          targetArch,
+          ...("ptyBinaryArch" in testCase ? { ptyBinaryArch: testCase.ptyBinaryArch } : {}),
+          ...("pathDefect" in testCase ? { pathDefect: testCase.pathDefect } : {}),
+          ...(ptyBinaryBytes === undefined ? {} : { ptyBinaryBytes }),
+        });
+        const error = yield* validateWindowsPackagedPayload({
+          ...(location === "stageDistDir"
+            ? { stageDistDir: fixture.stageDistDir }
+            : { packagedAppDir: fixture.packagedAppDir }),
+          appExecutableName: fixture.appExecutableName,
+          targetArch,
+          appVersion: WINDOWS_PAYLOAD_FIXTURE_VERSION,
+          expectWslRuntime: true,
+        }).pipe(Effect.flip);
+
+        const stem = wslRuntimeArchiveStem(WINDOWS_PAYLOAD_FIXTURE_VERSION, targetArch);
+        const ptyMember = `${stem}/node_modules/node-pty/build/Release/pty.node`;
+        const expectedMessage =
+          "pathDefect" in testCase
+            ? {
+                "leading-dot": `WSL runtime archive contains an ambiguous or unsafe member path: ./${stem}/ec`,
+                "internal-dot": `WSL runtime archive contains an ambiguous or unsafe member path: ${stem}/./node_modules/node-pty/build/Release/pty.node`,
+                "duplicate-pty": `Duplicate WSL runtime member: ${ptyMember}`,
+              }[testCase.pathDefect]
+            : `${ptyMember}: ${testCase.diagnostic}`;
+
+        assert.instanceOf(error, WindowsPackagedPayloadValidationError);
+        assert.equal(error.reason, "wsl-runtime-invalid");
+        assert.instanceOf(error.cause, Error);
+        assert.equal(error.cause.message, expectedMessage);
+      }),
+    ).pipe(Effect.provideService(HostProcess.Platform, "linux")),
+  );
+
+  it.effect.each([
+    { platform: "win32", architecture: "x64" },
+    { platform: "linux", architecture: "arm64" },
+  ] as const)(
+    "requires the Windows native probe on $platform/$architecture",
+    ({ platform, architecture }) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fixture = yield* makeWindowsPayloadFixture({ copyUnpackedNatives: true });
+          const validation = {
+            appExecutableName: fixture.appExecutableName,
+            targetArch: "arm64",
+            appVersion: WINDOWS_PAYLOAD_FIXTURE_VERSION,
+          } as const;
+          const commands: string[] = [];
+          const host = Layer.mergeAll(
+            Layer.succeed(HostProcess.Platform, platform),
+            Layer.succeed(HostProcess.Architecture, architecture),
+            Layer.succeed(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make((command) => {
+                if (command._tag === "StandardCommand") commands.push(command.command);
+                return Effect.succeed(mockProcess(0));
+              }),
+            ),
+          );
+
+          yield* validateWindowsPackagedPayload({
+            ...validation,
+            stageDistDir: fixture.stageDistDir,
+          }).pipe(Effect.provide(host));
+          assert.isFalse(commands.some((command) => command.endsWith(fixture.appExecutableName)));
+
+          const result = yield* validateWindowsPackagedPayload({
+            ...validation,
+            packagedAppDir: fixture.packagedAppDir,
+            requireNativeProbe: true,
+          }).pipe(Effect.provide(host), Effect.result);
+          assert.equal(result._tag, "Failure");
+          if (result._tag !== "Failure") return;
+          if (!isWindowsPrimaryNativeProbeError(result.failure)) {
+            return assert.fail(`Expected WindowsPrimaryNativeProbeError, got ${result.failure}`);
+          }
+          assert.include(result.failure.output ?? "", "win32/arm64");
+          assert.include(result.failure.output ?? "", `${platform}/${architecture}`);
+          assert.isFalse(commands.some((command) => command.endsWith(fixture.appExecutableName)));
+        }),
+      ),
+  );
+
   it.effect("probes fff through the packaged Windows primary instead of helper executables", () => {
     const commands: Array<{
       readonly command: string;
@@ -1173,9 +1593,10 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         const path = yield* Path.Path;
         const fixture = yield* makeWindowsPayloadFixture({ copyUnpackedNatives: true });
         yield* validateWindowsPackagedPayload({
-          stageDistDir: fixture.stageDistDir,
+          packagedAppDir: fixture.packagedAppDir,
+          requireNativeProbe: true,
           appExecutableName: fixture.appExecutableName,
-          targetArch: "x64",
+          targetArch: "arm64",
           appVersion: WINDOWS_PAYLOAD_FIXTURE_VERSION,
         });
 
@@ -1209,7 +1630,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         Layer.mergeAll(
           spawnerLayer,
           Layer.succeed(HostProcess.Platform, "win32"),
-          Layer.succeed(HostProcess.Architecture, "x64"),
+          Layer.succeed(HostProcess.Architecture, "arm64"),
         ),
       ),
     );
@@ -1493,34 +1914,43 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     ),
   );
 
-  it.effect("packages the macOS preview's PR bundle as untrusted", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const workflow = yield* fs.readFileString(
-        yield* path.fromFileUrl(
-          new URL("../.github/workflows/desktop-macos-preview-publish.yml", import.meta.url),
-        ),
-      );
-      const { jobs } = yield* Schema.decodeEffect(
-        fromYaml(
-          Schema.Struct({
-            jobs: Schema.Record(
-              Schema.String,
-              Schema.Struct({
-                uses: Schema.optional(Schema.String),
-                with: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
-              }),
-            ),
-          }),
-        ),
-      )(workflow);
-      const packaging = Object.values(jobs).filter(
-        (job) => job.uses === "./.github/workflows/release-desktop.yml",
-      );
-      assert.isNotEmpty(packaging);
-      for (const job of packaging) assert.strictEqual(job.with?.untrusted_bundle, true);
-    }),
+  it.effect(
+    "Windows release jobs wait for the matching Linux CLI archive and run native checks",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workflow = yield* fs.readFileString(
+          yield* path.fromFileUrl(new URL("../.github/workflows/release.yml", import.meta.url)),
+        );
+        const { jobs } = yield* Schema.decodeEffect(
+          fromYaml(
+            Schema.Struct({
+              jobs: Schema.Record(
+                Schema.String,
+                Schema.Struct({
+                  uses: Schema.optional(Schema.String),
+                  needs: Schema.optional(Schema.Array(Schema.String)),
+                  with: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+                }),
+              ),
+            }),
+          ),
+        )(workflow);
+        for (const [arch, runner] of [
+          ["x64", "windows-2025"],
+          ["arm64", "windows-11-arm"],
+        ]) {
+          const desktop = jobs[`desktop_win_${arch}`];
+          const cli = jobs[`cli_linux_${arch}`];
+          assert.isTrue(desktop?.needs?.includes(`cli_linux_${arch}`));
+          assert.isTrue(desktop?.needs?.includes("relay_public_config"));
+          assert.strictEqual(desktop?.with?.verify_runner, runner);
+          assert.strictEqual(desktop?.with?.target, "nsis");
+          assert.strictEqual(cli?.with?.cli_only, true);
+          assert.strictEqual(cli?.with?.arch, arch);
+        }
+      }),
   );
 
   it.effect("rejects a macOS stage without a packaged app", () =>
@@ -1811,9 +2241,12 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
 
   it("parses Windows bsdtar member listings with CRLF line endings", () => {
     assert.deepStrictEqual(
-      parseWslRuntimeArchiveMembers("./ec-1.2.3-linux-x64/ec\r\nec-1.2.3-linux-x64/client/\r\n"),
+      parseWslRuntimeArchiveMembers("ec-1.2.3-linux-x64/ec\r\nec-1.2.3-linux-x64/client/\r\n"),
       ["ec-1.2.3-linux-x64/ec", "ec-1.2.3-linux-x64/client"],
     );
+    assert.deepStrictEqual(parseWslRuntimeArchiveMembers("./ec-1.2.3-linux-x64/ec"), [
+      "./ec-1.2.3-linux-x64/ec",
+    ]);
   });
 
   it.effect("stages the Linux CLI archive verbatim with its SHA-256 sidecar", () =>
@@ -1843,36 +2276,76 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     ),
   );
 
-  it.effect("rejects universal builds on Linux and Windows before staging binaries", () =>
+  it.effect.each([
+    { flags: { platform: "mac", target: "dmg" }, env: undefined },
+    { flags: { platform: "linux", target: "AppImage" }, env: undefined },
+    { flags: { platform: "linux", target: "deb" }, env: undefined },
+    { flags: { target: "aur" }, env: undefined },
+    { flags: { target: "gnome-extension" }, env: undefined },
+    { flags: {}, env: { ECCODE_DESKTOP_PLATFORM: "mac" } },
+    { flags: {}, env: { ECCODE_DESKTOP_PLATFORM: "linux" } },
+    { flags: {}, env: { ECCODE_DESKTOP_TARGET: "AppImage" } },
+    { flags: {}, env: { ECCODE_DESKTOP_ARCH: "universal" } },
+  ] as const)("rejects retired desktop build options: $flags $env", ({ flags, env }) =>
     Effect.gen(function* () {
-      for (const platform of ["linux", "win"] as const) {
-        const error = yield* Effect.flip(
-          resolveBuildOptions({
-            platform: Option.some(platform),
-            target: Option.none(),
-            arch: Option.some("universal"),
-            buildVersion: Option.none(),
-            outputDir: Option.none(),
-            skipBuild: Option.none(),
-            keepStage: Option.none(),
-            signed: Option.none(),
-            verbose: Option.none(),
-            mockUpdates: Option.none(),
-            mockUpdateServerPort: Option.none(),
-            wslRuntime: Option.none(),
-          }),
-        );
+      const result = yield* resolveBuildOptions({
+        platform: Option.fromNullishOr(
+          "platform" in flags ? flags.platform : env ? undefined : "win",
+        ),
+        target: Option.fromNullishOr("target" in flags ? flags.target : undefined),
+        arch: Option.none(),
+        buildVersion: Option.none(),
+        outputDir: Option.none(),
+        skipBuild: Option.none(),
+        keepStage: Option.none(),
+        signed: Option.none(),
+        verbose: Option.none(),
+        mockUpdates: Option.none(),
+        mockUpdateServerPort: Option.none(),
+        wslRuntime: Option.none(),
+      }).pipe(
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromEnv({
+              env: { ECCODE_DESKTOP_PLATFORM: "win", ...env },
+            }),
+          ),
+        ),
+        Effect.exit,
+      );
 
-        assert.instanceOf(error, UnsupportedDesktopBuildArchitectureError);
-        assert.deepStrictEqual(error.supportedArchitectures, ["x64", "arm64"]);
-      }
+      assert.equal(result._tag, "Failure");
+    }),
+  );
+
+  it.effect("rejects universal Windows builds before staging binaries", () =>
+    Effect.gen(function* () {
+      const error = yield* Effect.flip(
+        resolveBuildOptions({
+          platform: Option.some("win"),
+          target: Option.none(),
+          arch: Option.some("universal"),
+          buildVersion: Option.none(),
+          outputDir: Option.none(),
+          skipBuild: Option.none(),
+          keepStage: Option.none(),
+          signed: Option.none(),
+          verbose: Option.none(),
+          mockUpdates: Option.none(),
+          mockUpdateServerPort: Option.none(),
+          wslRuntime: Option.none(),
+        }),
+      );
+
+      assert.instanceOf(error, UnsupportedDesktopBuildArchitectureError);
+      assert.deepStrictEqual(error.supportedArchitectures, ["x64", "arm64"]);
     }),
   );
 
   it.effect("preserves explicit false boolean flags over true env defaults", () =>
     Effect.gen(function* () {
       const resolved = yield* resolveBuildOptions({
-        platform: Option.some("mac"),
+        platform: Option.some("win"),
         target: Option.none(),
         arch: Option.some("arm64"),
         buildVersion: Option.none(),

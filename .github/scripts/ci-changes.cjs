@@ -20,6 +20,8 @@ const RUNS_EVERYTHING = [
 
 // Includes cross-package reads absent from package.json dependencies.
 const EXTRA_OWNERS = [
+  [/^\.github\/workflows\/marketing\.yml$/, ["@egresscode/marketing"]],
+  [/^scripts\/install\.(sh|ps1)$/, ["@egresscode/marketing"]],
   // Vite configs and tsconfigs of these apps import scripts/lib directly.
   [/^scripts\/lib\//, ["@egresscode/desktop", "@egresscode/mobile", "@egresscode/web", "ec"]],
   // scripts/build-desktop-artifact.ts reads the GNOME extension manifest.
@@ -111,15 +113,17 @@ function readWorkspace() {
 function ownersOf(file, packages) {
   const extra = EXTRA_OWNERS.flatMap(([pattern, names]) => (pattern.test(file) ? names : []));
   if (INERT.some((pattern) => pattern.test(file))) return extra;
-  // A manifest can change dependencies or versions other packages read.
-  if (path.posix.basename(file) === "package.json") return null;
+  const owner = packages
+    .filter((pkg) => file.startsWith(`${pkg.dir}/`))
+    .sort((a, b) => b.dir.length - a.dir.length)[0];
+  // Product manifests can change dependencies or versions other packages read.
+  if (path.posix.basename(file) === "package.json") {
+    return file === "apps/marketing/package.json" && owner ? [owner.name, ...extra] : null;
+  }
   if (RUNS_EVERYTHING.some((pattern) => pattern.test(file))) return null;
   // scripts/build-desktop-artifact.test.ts reads the crates' sources.
   if (RUST.test(file)) return ["@egresscode/scripts", ...extra];
 
-  const owner = packages
-    .filter((pkg) => file.startsWith(`${pkg.dir}/`))
-    .sort((a, b) => b.dir.length - a.dir.length)[0];
   if (owner) return [owner.name, ...extra];
   return extra.length > 0 ? extra : null;
 }

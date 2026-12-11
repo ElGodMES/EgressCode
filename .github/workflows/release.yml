@@ -37,8 +37,6 @@ concurrency:
   queue: max
 
 permissions:
-  # The Windows desktop jobs read this run's artifact list to wait for the
-  # Linux CLI archive they embed (see release-desktop.yml).
   actions: read
   contents: read
   id-token: none
@@ -137,6 +135,7 @@ jobs:
       - name: Setup dependencies
         uses: ./.github/actions/setup-ci-deps
         with:
+          install-args: --filter=!@egresscode/marketing
           task-cache-read-token: ${{ secrets.EC_TASK_CACHE_READ_TOKEN }}
         env:
           pnpm_config_cache_dir: ${{ runner.temp }}/pnpm-metadata
@@ -215,6 +214,43 @@ jobs:
             fi
           fi
 
+      - name: Verify Windows-only desktop cutover
+        if: steps.release_meta.outputs.release_channel != 'preview'
+        shell: bash
+        env:
+          RELEASE_CHANNEL: ${{ steps.release_meta.outputs.release_channel }}
+          RELEASE_REF: ${{ needs.resolve_commit.outputs.ref }}
+        run: |
+          set -euo pipefail
+          probe_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/ec-cutover-probe-XXXXXX")"
+          trap 'rm -rf "$probe_dir"' EXIT
+          manifest_prefix="latest"
+          if [[ "$RELEASE_CHANNEL" == "nightly" ]]; then
+            manifest_prefix="nightly"
+          fi
+          for arch in x64 arm64; do
+            printf '%s\n' \
+              "version: 0.0.0-probe" \
+              "files:" \
+              "  - url: EgressCode-0.0.0-probe-${arch}.exe" \
+              "    sha512: probe-${arch}" \
+              "    size: 1" \
+              "releaseDate: '2026-01-01T00:00:00.000Z'" \
+              > "$probe_dir/${manifest_prefix}-win-${arch}.yml"
+          done
+          if ! probe_output="$(node scripts/merge-release-update-manifests.ts "$probe_dir" 2>&1)" \
+            || [[ ! -f "$probe_dir/${manifest_prefix}.yml" ]] \
+            || ! grep -q "EgressCode-0.0.0-probe-x64.exe" "$probe_dir/${manifest_prefix}.yml" \
+            || ! grep -q "EgressCode-0.0.0-probe-arm64.exe" "$probe_dir/${manifest_prefix}.yml"; then
+            printf '%s\n' "$probe_output" >&2
+            if [[ "$RELEASE_CHANNEL" == "stable" ]]; then
+              echo "Refusing stable release for commit ${RELEASE_REF}: this revision predates the Windows-only desktop cutover. Publish the first Windows-only nightly release first, then re-run the stable release." >&2
+            else
+              echo "Refusing ${RELEASE_CHANNEL} release for commit ${RELEASE_REF}: this revision predates the Windows-only desktop cutover (scripts/merge-release-update-manifests.ts rejected Windows-only updater manifests)." >&2
+            fi
+            exit 1
+          fi
+
       - id: previous_tag
         name: Resolve previous release tag
         run: |
@@ -250,19 +286,31 @@ jobs:
       - name: Setup dependencies
         uses: ./.github/actions/setup-ci-deps
         with:
+          install-args: --filter=!@egresscode/marketing
           task-cache-read-token: ${{ secrets.EC_TASK_CACHE_READ_TOKEN }}
 
       - name: Ensure Electron runtime is installed
         run: vp run --filter @egresscode/desktop ensure:electron
 
       - name: Check
-        run: vp check
+        shell: bash
+        run: |
+          check_paths=()
+          while IFS= read -r entry; do
+            [[ -e "$entry" ]] && check_paths+=("$entry")
+          done < <(
+            git ls-files -z -- . ':!apps/marketing/**' ':!.github/workflows/marketing.yml' \
+              | tr '\0' '\n' \
+              | awk -F/ '{ if ($1 == "apps" && NF >= 2) print $1 "/" $2; else if ($1 == ".github" && $2 == "workflows" && NF >= 3) print $1 "/" $2 "/" $3; else if ($1 == ".github" && NF >= 2) print $1 "/" $2; else print $1 }' \
+              | LC_ALL=C sort -u
+          )
+          vp check --no-error-on-unmatched-pattern "${check_paths[@]}"
 
       - name: Typecheck
-        run: vp run typecheck
+        run: vp run --cache --concurrency-limit 4 --filter '!@egresscode/monorepo' --filter '!@egresscode/marketing' typecheck
 
-  # Keep tests on their own runners, using the same package split and server
-  # shards as CI (test, test_web, test_server in ci.yml). Keep the two in sync.
+  # Match the package split and server shards in ci.yml. Marketing deploys
+  # independently via marketing.yml and remains tested in ci.yml.
   test:
     name: Release tests
     needs: [preflight]
@@ -282,6 +330,7 @@ jobs:
       - name: Setup dependencies
         uses: ./.github/actions/setup-ci-deps
         with:
+          install-args: --filter=!@egresscode/marketing
           task-cache-read-token: ${{ secrets.EC_TASK_CACHE_READ_TOKEN }}
 
       - name: Ensure Electron runtime is installed
@@ -295,7 +344,7 @@ jobs:
           sudo apt-get update && sudo apt-get install -y libsecret-1-dev pkg-config build-essential
 
       - name: Test
-        run: vp run --parallel --concurrency-limit 4 --filter '!ec' --filter '!@egresscode/monorepo' --filter '!@egresscode/web' test
+        run: vp run --parallel --concurrency-limit 4 --filter '!ec' --filter '!@egresscode/monorepo' --filter '!@egresscode/web' --filter '!@egresscode/marketing' test
 
   # Web browser tests time out when they share a runner with the other package
   # suites: Chromium gets too little CPU and diff workers miss their 10s start budget.
@@ -322,6 +371,7 @@ jobs:
       - name: Setup dependencies
         uses: ./.github/actions/setup-ci-deps
         with:
+          install-args: --filter=!@egresscode/marketing
           task-cache-read-token: ${{ secrets.EC_TASK_CACHE_READ_TOKEN }}
 
       - name: Resolve Playwright version
@@ -381,6 +431,7 @@ jobs:
       - name: Setup dependencies
         uses: ./.github/actions/setup-ci-deps
         with:
+          install-args: --filter=!@egresscode/marketing
           task-cache-read-token: ${{ secrets.EC_TASK_CACHE_READ_TOKEN }}
 
       # No Electron setup here: `ec` (apps/server) has no Electron dependency
@@ -434,7 +485,7 @@ jobs:
       - name: Setup dependencies
         uses: ./.github/actions/setup-ci-deps
         with:
-          install-args: --filter=eccode-relay...
+          install-args: --filter=eccode-relay... --filter=!@egresscode/marketing
 
       # The deployed stack's outputs, read from Alchemy's state store without
       # planning or applying. Select the backend explicitly to avoid loading
@@ -553,7 +604,7 @@ jobs:
       - name: Setup dependencies
         uses: ./.github/actions/setup-ci-deps
         with:
-          install-args: --filter=ec... --filter=@egresscode/web... --filter=@egresscode/desktop... --filter=@egresscode/scripts...
+          install-args: --filter=ec... --filter=@egresscode/web... --filter=@egresscode/desktop... --filter=@egresscode/scripts... --filter=!@egresscode/marketing
         env:
           pnpm_config_cache_dir: ${{ runner.temp }}/pnpm-metadata
 
@@ -629,16 +680,10 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # One job per platform and architecture (see release-desktop.yml), each
-  # gated only on the JS bundle. Windows targets build on Linux and run their
-  # native checks on a Windows runner of their own architecture.
-  # The Windows jobs also embed the same-arch Linux CLI archive as the WSL
-  # runtime; they wait for that artifact partway through instead of for the
-  # whole Linux job. Every job builds the desktop app; all but macOS x64 also
-  # build the CLI archive for their platform, so a target either ships fully or
-  # not at all.
-  desktop_mac_arm64:
-    name: Desktop macOS arm64
+  # Build CLI archives on native hardware. Windows installers depend on
+  # the same-architecture Linux archive they embed for WSL.
+  cli_mac_arm64:
+    name: CLI macOS arm64
     needs: [preflight, relay_public_config, build_bundle]
     if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.relay_public_config.result == 'success' && needs.build_bundle.result == 'success' }}
     uses: ./.github/workflows/release-desktop.yml
@@ -654,43 +699,14 @@ jobs:
       label: macOS arm64
       runner: blacksmith-12vcpu-macos-26
       platform: mac
-      target: dmg
+      cli_only: true
       arch: arm64
       rust_target: aarch64-apple-darwin
       resource_key: darwin-arm64
       cli_archive: true
-      launch_check: true
-      # desktop_mac_x64 saves the shared pnpm store; this job finishes last.
-      save_pnpm_store: false
 
-  desktop_mac_x64:
-    name: Desktop macOS x64
-    needs: [preflight, relay_public_config, build_bundle]
-    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.relay_public_config.result == 'success' && needs.build_bundle.result == 'success' }}
-    uses: ./.github/workflows/release-desktop.yml
-    secrets: inherit
-    with:
-      version: ${{ needs.preflight.outputs.version }}
-      ref: ${{ needs.preflight.outputs.ref }}
-      release_channel: ${{ needs.preflight.outputs.release_channel }}
-      clerk_publishable_key: ${{ needs.relay_public_config.outputs.clerk_publishable_key }}
-      clerk_jwt_template: ${{ needs.relay_public_config.outputs.clerk_jwt_template }}
-      clerk_cli_oauth_client_id: ${{ needs.relay_public_config.outputs.clerk_cli_oauth_client_id }}
-      relay_url: ${{ needs.relay_public_config.outputs.relay_url }}
-      label: macOS x64
-      runner: blacksmith-12vcpu-macos-26
-      platform: mac
-      target: dmg
-      arch: x64
-      rust_target: x86_64-apple-darwin
-      resource_key: darwin-x64
-      # No CLI archive: Node single-executables are unsupported on x64 macOS
-      # (the SEA docs list macOS as arm64 only) and the built binary segfaults
-      # on start. The x64 desktop app is Electron and unaffected.
-      cli_archive: false
-
-  desktop_linux_x64:
-    name: Desktop Linux x64
+  cli_linux_x64:
+    name: CLI Linux x64
     needs: [preflight, relay_public_config, build_bundle]
     if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.relay_public_config.result == 'success' && needs.build_bundle.result == 'success' }}
     uses: ./.github/workflows/release-desktop.yml
@@ -706,17 +722,14 @@ jobs:
       label: Linux x64
       runner: blacksmith-32vcpu-ubuntu-2404
       platform: linux
-      target: AppImage
+      cli_only: true
       arch: x64
       rust_target: x86_64-unknown-linux-gnu
       resource_key: linux-x64
       cli_archive: true
-      launch_check: true
 
-  # node-pty has no Linux prebuild and compiles from source, so the arm64 app
-  # and archive are built on arm64 hardware rather than cross-built.
-  desktop_linux_arm64:
-    name: Desktop Linux arm64
+  cli_linux_arm64:
+    name: CLI Linux arm64
     needs: [preflight, relay_public_config, build_bundle]
     if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.relay_public_config.result == 'success' && needs.build_bundle.result == 'success' }}
     uses: ./.github/workflows/release-desktop.yml
@@ -732,21 +745,18 @@ jobs:
       label: Linux arm64
       runner: blacksmith-16vcpu-ubuntu-2404-arm
       platform: linux
-      target: AppImage
+      cli_only: true
       arch: arm64
       rust_target: aarch64-unknown-linux-gnu
       resource_key: linux-arm64
       cli_archive: true
 
-  # The Windows jobs start with the other platforms and wait for the same-arch
-  # Linux CLI archive after their other setup. Packaging is mostly CPU and
-  # small-file work, which Linux runners do faster than Windows ones, so both
-  # Windows targets build and sign on Linux and only the native checks run on
-  # Windows.
+  # Both Windows targets build and sign on Linux, then run the native checks
+  # on Windows of the matching architecture.
   desktop_win_x64:
     name: Desktop Windows x64
-    needs: [preflight, relay_public_config, build_bundle]
-    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.relay_public_config.result == 'success' && needs.build_bundle.result == 'success' }}
+    needs: [preflight, relay_public_config, build_bundle, cli_linux_x64]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.relay_public_config.result == 'success' && needs.build_bundle.result == 'success' && needs.cli_linux_x64.result == 'success' }}
     uses: ./.github/workflows/release-desktop.yml
     secrets: inherit
     with:
@@ -769,8 +779,8 @@ jobs:
 
   desktop_win_arm64:
     name: Desktop Windows arm64
-    needs: [preflight, relay_public_config, build_bundle]
-    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.relay_public_config.result == 'success' && needs.build_bundle.result == 'success' }}
+    needs: [preflight, relay_public_config, build_bundle, cli_linux_arm64]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.relay_public_config.result == 'success' && needs.build_bundle.result == 'success' && needs.cli_linux_arm64.result == 'success' }}
     uses: ./.github/workflows/release-desktop.yml
     secrets: inherit
     with:
@@ -801,14 +811,13 @@ jobs:
         test,
         test_web,
         test_server,
-        desktop_mac_arm64,
-        desktop_mac_x64,
-        desktop_linux_x64,
-        desktop_linux_arm64,
+        cli_mac_arm64,
+        cli_linux_x64,
+        cli_linux_arm64,
         desktop_win_x64,
         desktop_win_arm64,
       ]
-    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && needs.relay_public_config.result == 'success' && needs.quality.result == 'success' && needs.test.result == 'success' && needs.test_web.result == 'success' && needs.test_server.result == 'success' && needs.desktop_mac_arm64.result == 'success' && needs.desktop_mac_x64.result == 'success' && needs.desktop_linux_x64.result == 'success' && needs.desktop_linux_arm64.result == 'success' && needs.desktop_win_x64.result == 'success' && needs.desktop_win_arm64.result == 'success' }}
+    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && needs.relay_public_config.result == 'success' && needs.quality.result == 'success' && needs.test.result == 'success' && needs.test_web.result == 'success' && needs.test_server.result == 'success' && needs.cli_mac_arm64.result == 'success' && needs.cli_linux_x64.result == 'success' && needs.cli_linux_arm64.result == 'success' && needs.desktop_win_x64.result == 'success' && needs.desktop_win_arm64.result == 'success' }}
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30
     permissions:
@@ -831,12 +840,12 @@ jobs:
       - name: Setup dependencies
         uses: ./.github/actions/setup-ci-deps
         with:
-          install-args: --filter=@egresscode/scripts...
+          install-args: --filter=@egresscode/scripts... --filter=!@egresscode/marketing
 
       - name: Download all desktop artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: desktop-*
+          pattern: desktop-win-*
           merge-multiple: true
           path: release-assets
 
@@ -880,10 +889,8 @@ jobs:
             exit 1
           fi
 
-      # electron-updater reads one manifest per platform and channel and picks
-      # the file entry whose name carries the running arch. Require every
-      # platform's two build jobs to have produced matching metadata before
-      # merging it, so a successful release can never strand one architecture.
+      # Electron Updater reads one Windows manifest per channel and selects
+      # the entry for its architecture. Require both per-arch manifests.
       - name: Merge desktop updater manifests
         if: needs.preflight.outputs.release_channel != 'preview'
         run: node scripts/merge-release-update-manifests.ts release-assets
@@ -893,20 +900,150 @@ jobs:
       - id: release_files
         name: Resolve release asset list
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          RELEASE_CHANNEL: ${{ needs.preflight.outputs.release_channel }}
         run: |
+          set -euo pipefail
+          files=('release-assets/ec-*.zip' 'release-assets/ec-*.tar.gz' 'release-assets/SHA256SUMS')
+          manifest_prefix=latest
+          if [[ "$RELEASE_CHANNEL" == "nightly" ]]; then
+            manifest_prefix=nightly
+          fi
+          manifest="release-assets/${manifest_prefix}.yml"
+
+          for arch in x64 arm64; do
+            installer="release-assets/EgressCode-${RELEASE_VERSION}-${arch}.exe"
+            if [[ ! -f "$installer" ]]; then
+              echo "Missing Windows installer: $installer" >&2
+              exit 1
+            fi
+            files+=("$installer")
+            if [[ "$RELEASE_CHANNEL" != "preview" ]]; then
+              if [[ ! -f "$installer.blockmap" ]]; then
+                echo "Missing Windows blockmap: $installer.blockmap" >&2
+                exit 1
+              fi
+              files+=("$installer.blockmap")
+            fi
+          done
+          if [[ "$RELEASE_CHANNEL" != "preview" ]]; then
+            if [[ ! -f "$manifest" ]]; then
+              echo "Missing Windows updater manifest: $manifest" >&2
+              exit 1
+            fi
+            # Read every files entry before comparing the expected installer names.
+            if ! actual_urls="$(awk -v expected_version="$RELEASE_VERSION" -v expected_path="" -v forbid_path=1 '
+               function fail() { failed = 1; exit 1 }
+               function valid_quoted(v, inner) {
+                 if (length(v) < 2 || substr(v, 1, 1) != "\047" || substr(v, length(v), 1) != "\047") return 0
+                 inner = substr(v, 2, length(v) - 2)
+                 gsub(/\047\047/, "", inner)
+                 return index(inner, "\047") == 0
+               }
+               function unquote(v) {
+                 if (substr(v, 1, 1) == "\047") {
+                   v = substr(v, 2, length(v) - 2)
+                   gsub(/\047\047/, "\047", v)
+                 }
+                 return v
+               }
+               function starts_flow_or_double_quote(v) {
+                 return v ~ /^["{}]/ || index(v, "[") == 1 || index(v, "]") == 1
+               }
+               function is_nonempty_string(raw, lower) {
+                 if (substr(raw, 1, 1) == "\047") return valid_quoted(raw) && unquote(raw) ~ /[^[:space:]]/
+                 lower = tolower(raw)
+                 return raw != "" && lower !~ /^(true|false|null|~)$/ && raw !~ /^-?[0-9]+(\.[0-9]+)?$/ && !starts_flow_or_double_quote(raw)
+               }
+               function is_valid_sha512(raw, v) {
+                 if (substr(raw, 1, 1) == "\047" && !valid_quoted(raw)) return 0
+                 v = unquote(raw)
+                 return length(v) == 88 && substr(v, 87) == "==" && substr(v, 1, 86) ~ /^[A-Za-z0-9+\/]+$/
+               }
+               function finish_file() {
+                 if (in_entry) {
+                   if (!has_sha || !has_size) fail()
+                   urls[url_count++] = entry_url
+                   in_entry = 0; entry_url = ""; has_sha = 0; has_size = 0
+                 }
+               }
+               {
+                 sub(/\r$/, "")
+                 sub(/[ \t]+$/, "")
+                 if ($0 == "") next
+                 if ($0 == "files:") {
+                   if (seen_files) fail()
+                   seen_files = 1; in_files = 1; next
+                 }
+                 if (in_files && $0 ~ /^[ \t]/) {
+                   if ($0 ~ /^  - url:[ \t]+[^ \t].*$/) {
+                     finish_file()
+                     raw = $0; sub(/^  - url:[ \t]+/, "", raw)
+                     if (!is_nonempty_string(raw)) fail()
+                     v = unquote(raw)
+                     if (v ~ /[[:space:]]/ || v ~ /[,"\047{}]/ || index(v, "[") > 0 || index(v, "]") > 0) fail()
+                     in_entry = 1; entry_url = v; next
+                   }
+                   if ($0 ~ /^    sha512:[ \t]+[^ \t].*$/) {
+                     raw = $0; sub(/^    sha512:[ \t]+/, "", raw)
+                     if (!in_entry || has_sha || !is_valid_sha512(raw)) fail()
+                     if (!url_count) first_sha = unquote(raw)
+                     has_sha = 1; next
+                   }
+                   if ($0 ~ /^    size:[ \t]+[1-9][0-9]*$/) {
+                     if (!in_entry || has_size) fail()
+                     has_size = 1; next
+                   }
+                   fail()
+                 }
+                 finish_file()
+                 in_files = 0
+                 if ($0 ~ /^[A-Za-z][A-Za-z0-9]*:[ \t]+[^ \t].*$/) {
+                   key = $0; sub(/:.*/, "", key)
+                   val = $0; sub(/^[A-Za-z][A-Za-z0-9]*:[ \t]+/, "", val)
+                   if (key == "files" || seen_key[key] || starts_flow_or_double_quote(val)) fail()
+                   if (substr(val, 1, 1) == "\047" && !valid_quoted(val)) fail()
+                   seen_key[key] = 1
+                   if (key == "version") {
+                     if (!is_nonempty_string(val) || unquote(val) != expected_version) fail()
+                     seen_version = 1
+                   } else if (key == "releaseDate") {
+                     if (!is_nonempty_string(val)) fail()
+                     seen_release_date = 1
+                   } else if (key == "path") {
+                     if (forbid_path || !is_nonempty_string(val) || (expected_path != "" && unquote(val) != expected_path)) fail()
+                   } else if (key == "sha512") {
+                     if (forbid_path || !is_valid_sha512(val)) fail()
+                     top_sha = unquote(val)
+                   }
+                   next
+                 }
+                 fail()
+               }
+               END {
+                 if (failed) exit 1
+                 finish_file()
+                 if (!seen_files || !seen_version || !seen_release_date || (top_sha != "" && top_sha != first_sha)) exit 1
+                 for (i = 0; i < url_count; i++) print urls[i]
+               }
+            ' "$manifest")"; then
+              echo "Invalid Windows updater manifest: $manifest" >&2
+              exit 1
+            fi
+            expected_urls="$(printf 'EgressCode-%s-arm64.exe\nEgressCode-%s-x64.exe\n' "$RELEASE_VERSION" "$RELEASE_VERSION")"
+            actual_urls="$(printf '%s\n' "$actual_urls" | LC_ALL=C sort)"
+            if [[ "$actual_urls" != "$expected_urls" ]]; then
+              echo "Unexpected Windows installer references in $manifest:" >&2
+              printf '%s\n' "$actual_urls" >&2
+              exit 1
+            fi
+            files+=("$manifest")
+          fi
+
           {
             echo 'files<<EOF'
-            echo 'release-assets/*.dmg'
-            echo 'release-assets/*.zip'
-            echo 'release-assets/*.AppImage'
-            echo 'release-assets/*.deb'
-            echo 'release-assets/*.exe'
-            if [[ "${{ needs.preflight.outputs.release_channel }}" != "preview" ]]; then
-              echo 'release-assets/*.blockmap'
-              echo 'release-assets/*.yml'
-            fi
-            echo 'release-assets/*.tar.gz'
-            echo 'release-assets/SHA256SUMS'
+            printf '%s\n' "${files[@]}"
             echo 'EOF'
           } >> "$GITHUB_OUTPUT"
 
@@ -1133,16 +1270,6 @@ jobs:
             exit 1
           fi
 
-  publish_aur:
-    name: Publish AUR package
-    needs: [preflight, release]
-    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && needs.release.result == 'success' && needs.preflight.outputs.release_channel != 'preview' }}
-    uses: ./.github/workflows/publish-aur.yml
-    with:
-      release_tag: ${{ needs.preflight.outputs.tag }}
-    secrets:
-      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-
   # Vercel builds the hosted web app while the desktop jobs run. `--skip-domain`
   # keeps the custom domains (the channel and router domains) on the previous
   # deployment until deploy_web aliases them, after the GitHub Release. It does
@@ -1180,7 +1307,7 @@ jobs:
       - name: Setup dependencies
         uses: ./.github/actions/setup-ci-deps
         with:
-          install-args: --filter=@egresscode/scripts... --filter=@egresscode/web...
+          install-args: --filter=@egresscode/scripts... --filter=@egresscode/web... --filter=!@egresscode/marketing
 
       - name: Download relay client tracing config
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1200,7 +1327,7 @@ jobs:
         run: node scripts/update-release-package-versions.ts "${{ needs.preflight.outputs.version }}"
 
       - name: Refresh release lockfile
-        run: vp install --lockfile-only --ignore-scripts
+        run: vp install --filter=!@egresscode/marketing --lockfile-only --ignore-scripts
 
       - id: deploy
         name: Build staged deployment
@@ -1249,6 +1376,25 @@ jobs:
           fi
           echo "Staged $deployment_url."
           echo "deployment_url=$deployment_url" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke-test candidate Apple universal links
+        shell: bash
+        env:
+          DEPLOYMENT_URL: ${{ steps.deploy.outputs.deployment_url }}
+          VERCEL_BYPASS: ${{ secrets.VERCEL_WEB_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          set -euo pipefail
+          headers=()
+          if [[ -n "$VERCEL_BYPASS" ]]; then
+            headers=(-H "x-vercel-protection-bypass: $VERCEL_BYPASS")
+          fi
+          candidate="$RUNNER_TEMP/apple-app-site-association.json"
+          status="$(curl -fsS --retry 3 "${headers[@]}" -w '%{http_code}' -o "$candidate" \
+            "$DEPLOYMENT_URL/.well-known/apple-app-site-association")"
+          test "$status" = 200
+          jq -eS . apps/web/public/.well-known/apple-app-site-association.json > "$candidate.expected"
+          jq -eS . "$candidate" > "$candidate.normalized"
+          diff -u "$candidate.expected" "$candidate.normalized"
 
   deploy_web:
     name: Deploy hosted web app
@@ -1325,116 +1471,6 @@ jobs:
   # Same split as the web app: build a production deployment early, then
   # promote it to github.com/ElGodMES/EgressCode once the release it links to exists. As above, the
   # project's own *.vercel.app hostname moves at build time.
-  build_marketing:
-    name: Build marketing site
-    needs: [preflight]
-    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.release_channel == 'nightly' }}
-    runs-on: blacksmith-8vcpu-ubuntu-2404
-    timeout-minutes: 10
-    outputs:
-      deployment_url: ${{ steps.deploy.outputs.deployment_url }}
-      project_id: ${{ steps.deploy.outputs.project_id }}
-    env:
-      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-      VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
-      VERCEL_TEAM_SLUG: ${{ vars.VERCEL_TEAM_SLUG }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ needs.preflight.outputs.ref }}
-          sparse-checkout: |
-            /*
-            !/.repos/
-          sparse-checkout-cone-mode: false
-
-      - name: Setup dependencies
-        uses: ./.github/actions/setup-ci-deps
-        with:
-          install-args: --filter=@egresscode/marketing...
-
-      - id: deploy
-        name: Build staged deployment
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          if [[ -z "${VERCEL_TOKEN:-}" || -z "${VERCEL_ORG_ID:-}" ]]; then
-            echo "Missing one or more required Vercel secrets: VERCEL_TOKEN, VERCEL_ORG_ID." >&2
-            exit 1
-          fi
-
-          VERCEL_PROJECT_ID="$(
-            curl --fail --silent --show-error \
-              --header "Authorization: Bearer $VERCEL_TOKEN" \
-              "https://api.vercel.com/v9/projects/eccode-marketing?teamId=$VERCEL_ORG_ID" \
-              | jq --exit-status --raw-output '.id'
-          )"
-          export VERCEL_PROJECT_ID
-
-          deployment_output="$(
-            vp dlx vercel@53.1.1 deploy \
-              --archive=tgz \
-              --prod \
-              --skip-domain \
-              --yes \
-              --token "$VERCEL_TOKEN" \
-              --scope "${VERCEL_TEAM_SLUG:-$VERCEL_ORG_ID}"
-          )"
-          printf '%s\n' "$deployment_output"
-          # Vercel can print lockfile warnings to stdout before the deployment URL.
-          deployment_url="$(printf '%s\n' "$deployment_output" | grep -E '^https://[[:alnum:].-]+\.vercel\.app$')"
-          if [[ "$deployment_url" == *$'\n'* ]]; then
-            echo "Vercel returned multiple deployment URLs." >&2
-            exit 1
-          fi
-          echo "Staged $deployment_url."
-          echo "deployment_url=$deployment_url" >> "$GITHUB_OUTPUT"
-          echo "project_id=$VERCEL_PROJECT_ID" >> "$GITHUB_OUTPUT"
-
-  deploy_marketing:
-    name: Deploy marketing site
-    needs: [preflight, build_marketing, release]
-    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && needs.build_marketing.result == 'success' && needs.release.result == 'success' && needs.preflight.outputs.release_channel == 'nightly' }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
-    timeout-minutes: 10
-    env:
-      DEPLOYMENT_URL: ${{ needs.build_marketing.outputs.deployment_url }}
-      VERCEL_PROJECT_ID: ${{ needs.build_marketing.outputs.project_id }}
-      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-      VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
-      VERCEL_TEAM_SLUG: ${{ vars.VERCEL_TEAM_SLUG }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ needs.preflight.outputs.ref }}
-          sparse-checkout: |
-            /*
-            !/.repos/
-          sparse-checkout-cone-mode: false
-
-      - name: Setup Vite+
-        uses: ./.github/actions/setup-ci-deps
-        with:
-          install: false
-
-      - name: Promote marketing site
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          if [[ -z "$DEPLOYMENT_URL" ]]; then
-            echo "Build marketing site did not report a deployment URL." >&2
-            exit 1
-          fi
-
-          echo "Promoting $DEPLOYMENT_URL."
-          vp dlx vercel@53.1.1 promote "$DEPLOYMENT_URL" \
-            --yes \
-            --token "$VERCEL_TOKEN" \
-            --scope "${VERCEL_TEAM_SLUG:-$VERCEL_ORG_ID}"
-
   finalize:
     name: Finalize release
     if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && needs.release.result == 'success' && needs.preflight.outputs.release_channel == 'stable' }}
@@ -1475,7 +1511,7 @@ jobs:
       - name: Setup dependencies
         uses: ./.github/actions/setup-ci-deps
         with:
-          install-args: --filter=@egresscode/scripts... --filter=@egresscode/oxlint-plugin-eccode...
+          install-args: --filter=@egresscode/scripts... --filter=@egresscode/oxlint-plugin-eccode... --filter=!@egresscode/marketing
 
       - id: update_versions
         name: Update version strings
@@ -1489,7 +1525,7 @@ jobs:
 
       - name: Refresh lockfile
         if: steps.update_versions.outputs.changed == 'true'
-        run: vp install --lockfile-only --ignore-scripts
+        run: vp install --filter=!@egresscode/marketing --lockfile-only --ignore-scripts
 
       - name: Commit and push version bump
         if: steps.update_versions.outputs.changed == 'true'
@@ -1546,7 +1582,7 @@ jobs:
       - name: Setup dependencies
         uses: ./.github/actions/setup-ci-deps
         with:
-          install-args: --filter=@egresscode/scripts...
+          install-args: --filter=@egresscode/scripts... --filter=!@egresscode/marketing
 
       - name: Read published release notes
         if: needs.preflight.outputs.is_prerelease == 'true'

@@ -10,6 +10,10 @@ launch Egress Code and configure providers afterwards.
 
 ## Command line
 
+Standalone `ec` archives are available for Windows (`x64` and `arm64`), Linux
+(`x64` and `arm64`), and Apple Silicon (`arm64`). Installers and `npx ec`
+resolve the archive for your platform and architecture.
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ElGodMES/EgressCode/main/scripts/install.sh | sh
 ```
@@ -49,7 +53,7 @@ independent server.
 
 ### Intel Macs
 
-There is no `ec` executable for Intel Macs (the desktop app is available). To
+There is no packaged `ec` executable for Intel Macs. To
 run a server there, build it from source with `vp`, which provides the Node version it needs
 ([Install vp](../operations/development.md#first-checkout)):
 
@@ -64,39 +68,22 @@ update it with `git pull` and a rebuild.
 
 ## Desktop app
 
-Download a release from [GitHub Releases](https://github.com/ElGodMES/EgressCode/releases):
+Download the Windows `x64` or `arm64` NSIS installer (`.exe`) from
+[GitHub Releases](https://github.com/ElGodMES/EgressCode/releases). It bundles the
+local server and the `ec` command and supports WSL environments. On macOS and
+Linux, use the standalone CLI and web app.
 
-| Platform    | Architectures                          | Package & Notes                                                                                   |
-| ----------- | -------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| **Windows** | `x64`, `arm64`                         | NSIS installer (`.exe`), bundles local server, installs `ec` CLI, supports WSL environments.      |
-| **macOS**   | `arm64` (Apple Silicon), `x64` (Intel) | Disk image (`.dmg`), bundles local server and `ec` CLI (`ec app` opens any folder from terminal). |
-| **Linux**   | `x86_64`, `arm64`                      | AppImage (`.AppImage`), bundles local server and `ec` CLI.                                        |
-
-To build desktop installers locally from source with Vite+, run `vp run dist:desktop:win`, `vp run dist:desktop:dmg`, or `vp run dist:desktop:linux` (see the [development runbook](../operations/development.md)).
-
-### Linux
-
-AppImage downloads are available for x86_64 and ARM64. Check your architecture with `uname -m`: for `x86_64`, choose a file ending in `x86_64.AppImage`; for `aarch64`, choose `arm64.AppImage`.
-
-To launch an AppImage, open a terminal in its download folder. Replace `EgressCode-*.AppImage` below with the exact filename you downloaded:
-
-```bash
-chmod +x ./EgressCode-*.AppImage
-./EgressCode-*.AppImage
-```
-
-To update an AppImage install, use the in-app updater or download the newer `.AppImage` from [GitHub Releases](https://github.com/ElGodMES/EgressCode/releases).
+To package a Windows installer from source, use `vp run dist:desktop:win`,
+`vp run dist:desktop:win:x64`, or `vp run dist:desktop:win:arm64`. See the
+[development runbook](../operations/development.md#desktop-artifacts).
 
 ### The `ec` command
 
 The desktop app includes the `ec` command-line tool. A new install sets it up
 on first launch; after an update, or any time, choose **Install** next to
-**ec command** in **Settings → About**. On macOS and Linux it adds an `ec` link
-in `~/.local/bin` (or `~/bin`); on Windows it adds the app's command folder to
-your `PATH`. Open a new terminal afterwards. If the folder is not on your
-`PATH`, **Add to PATH** on the Welcome page or in **Settings → About** adds one
-line to your shell's startup file. **Remove** takes it off, and the app does not
-add it again. If you already have another `ec`, it stays as it is.
+**ec command** in **Settings → About**. The desktop app adds its command folder
+to your `PATH`. Open a new terminal afterwards. Choose **Remove** in the same
+settings section to take it off. If you already have another `ec`, it stays as it is.
 
 ### Windows Subsystem for Linux
 
@@ -120,23 +107,21 @@ command cannot reach the app, start or update the desktop app and try again.
 
 ### Drop a folder on the sidebar
 
-Drag one or more folders from Finder, Explorer, or your file manager onto the
+Drag one or more folders from File Explorer onto the
 sidebar. Each one opens as a project on this computer, the same as `ec app`.
 Files dropped on a thread still attach to that thread. Browsers do not share
 folder paths, so in the web app use **Add project** instead.
 
 ## Mobile app
 
-The native React Native companion in [`apps/mobile`](../../apps/mobile) pairs
+The native iPhone companion in [`apps/mobile`](../../apps/mobile) pairs
 with any running Desktop or CLI server via `ec up` or `ec pair` over LAN,
 Tailscale, or the built-in tunnel ([remote access](./remote-access.md)).
 
-- **Android beta APKs:** Published on
-  [GitHub Releases](https://github.com/ElGodMES/EgressCode/releases?q=android-beta-)
-  when available.
-- **Build from source:** Install locally onto an iOS Simulator, Android
-  Emulator, or connected device with `vp run mobile:install <ios|android>` (see
-  the [development runbook](../operations/development.md)).
+- **App Store:** [Get Egress Code for iPhone](https://apps.apple.com/us/app/eccode-remote-claude-more/id6787819824).
+- **Build from source:** On a Mac, use `vp run mobile:install ios` for an iOS Simulator,
+  or run `vp run ios:dev` from `apps/mobile` for a physical iPhone. See
+  [`apps/mobile/README.md`](../../apps/mobile/README.md).
 
 If the app crashes during launch, open Settings → Diagnostics on the next launch
 that succeeds. It lists startup crashes from the last 7 days with the error and

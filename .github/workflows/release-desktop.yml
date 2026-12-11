@@ -1,10 +1,7 @@
-name: Release desktop build
+name: Release desktop and CLI build
 
-# One desktop platform/arch build, called once per target from release.yml so
-# each target is its own job with its own `needs`. The JS bundle (server, web
-# client, Electron main) comes from the `js-bundle` artifact that build_bundle
-# produced; this job only packages it, builds the native helpers, and, where
-# `cli_archive` is set, the self-contained CLI archive for its platform.
+# Package Windows NSIS and CLI archives from the shared JS bundle.
+# Linux and macOS calls stage only the standalone CLI and native monitor.
 
 on:
   workflow_call:
@@ -18,8 +15,6 @@ on:
       APPLE_API_KEY_ID:
         required: false
       APPLE_API_ISSUER:
-        required: false
-      MACOS_PROVISIONING_PROFILE:
         required: false
       AZURE_TENANT_ID:
         required: false
@@ -46,7 +41,8 @@ on:
         required: true
         type: string
       target:
-        required: true
+        required: false
+        default: ""
         type: string
       arch:
         required: true
@@ -64,9 +60,7 @@ on:
         required: false
         default: false
         type: boolean
-      # Whether the job opens the packaged app against a seeded database and
-      # opens a thread before uploading it. Linux AppImage or macOS DMG.
-      launch_check:
+      cli_only:
         required: false
         default: false
         type: boolean
@@ -83,12 +77,6 @@ on:
         required: false
         default: ""
         type: string
-      # Whether this job saves the workspace pnpm store. Release's two Macs
-      # install the same store on the same runner type, so only one saves it.
-      save_pnpm_store:
-        required: false
-        default: true
-        type: boolean
       version:
         required: true
         type: string
@@ -123,7 +111,6 @@ env:
   UNPACKED_DIR: ${{ inputs.platform }}-${{ inputs.arch != 'x64' && format('{0}-', inputs.arch) || '' }}unpacked
 
 permissions:
-  # Windows builds read this run's artifact list to wait for the Linux CLI archive.
   actions: read
   contents: read
 
@@ -131,22 +118,44 @@ jobs:
   build:
     name: Build ${{ inputs.label }}
     runs-on: ${{ inputs.runner }}
-    # Windows waits for the Linux CLI archive inside its own budget (see
-    # "Wait for Linux CLI archive"), so it gets that wait on top of the usual 30.
-    timeout-minutes: ${{ inputs.platform == 'win' && 70 || 30 }}
+    timeout-minutes: 30
+    outputs:
+      node-version: ${{ steps.verify_inputs.outputs.node-version }}
     env:
       ECCODE_CLERK_PUBLISHABLE_KEY: ${{ inputs.clerk_publishable_key }}
       ECCODE_CLERK_JWT_TEMPLATE: ${{ inputs.clerk_jwt_template }}
       ECCODE_CLERK_CLI_OAUTH_CLIENT_ID: ${{ inputs.clerk_cli_oauth_client_id }}
       ECCODE_RELAY_URL: ${{ inputs.relay_url }}
     steps:
-      # The launch check and the CLI archive smoke test both run the bundle.
-      - name: Reject running an untrusted bundle
-        if: inputs.untrusted_bundle && (inputs.launch_check || inputs.cli_archive)
+      - name: Validate build mode
         shell: bash
+        env:
+          CLI_ONLY: ${{ inputs.cli_only }}
+          CLI_ARCHIVE: ${{ inputs.cli_archive }}
+          PLATFORM: ${{ inputs.platform }}
+          ARCH: ${{ inputs.arch }}
+          TARGET: ${{ inputs.target }}
+          VERIFY_RUNNER: ${{ inputs.verify_runner }}
+          UNTRUSTED: ${{ inputs.untrusted_bundle }}
         run: |
-          echo "::error::untrusted_bundle cannot be combined with launch_check or cli_archive, which run the bundle."
-          exit 1
+          set -euo pipefail
+          if [[ "$CLI_ONLY" == "true" ]]; then
+            case "$PLATFORM/$ARCH" in
+              linux/x64|linux/arm64|mac/arm64) ;;
+              *) echo "::error::Unsupported standalone CLI target: $PLATFORM/$ARCH"; exit 1 ;;
+            esac
+            if [[ "$CLI_ARCHIVE" != "true" || -n "$TARGET" || -n "$VERIFY_RUNNER" ]]; then
+              echo "::error::CLI-only jobs require cli_archive, no desktop target and native verification on the build runner."
+              exit 1
+            fi
+          elif [[ "$PLATFORM" != "win" || "$TARGET" != "nsis" || ( "$ARCH" != "x64" && "$ARCH" != "arm64" ) ]]; then
+            echo "::error::Desktop packaging supports Windows NSIS (x64 and arm64) only."
+            exit 1
+          fi
+          if [[ "$UNTRUSTED" == "true" && ( "$CLI_ARCHIVE" == "true" || -n "$VERIFY_RUNNER" ) ]]; then
+            echo "::error::An untrusted bundle cannot be executed by release jobs."
+            exit 1
+          fi
 
       # This repository is public, so Git needs no credentials. checkout's
       # credential cleanup runs submodule foreach even with submodules disabled,
@@ -180,7 +189,6 @@ jobs:
         uses: ./.github/actions/setup-ci-deps
         with:
           install-args: --filter=@egresscode/desktop... --filter=ec... --filter=@egresscode/scripts...
-          save-pnpm-store: ${{ inputs.save_pnpm_store }}
         env:
           pnpm_config_cache_dir: ${{ runner.temp }}/pnpm-metadata
 
@@ -214,40 +222,8 @@ jobs:
           path: native/resource-monitor/target/${{ inputs.rust_target }}/release/ec-resource-monitor${{ inputs.platform == 'win' && '.exe' || '' }}
           key: resource-monitor-${{ inputs.rust_target }}-${{ hashFiles('native/resource-monitor/Cargo.lock', 'native/resource-monitor/Cargo.toml', 'native/resource-monitor/src/**') }}
 
-      - name: Cache Linux capture helpers
-        if: inputs.platform == 'linux'
-        id: capture_helper_cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            native/kde-snap-shot/target/${{ inputs.rust_target }}/release/ec-kde-snap-shot
-            native/hyprland-snap-shot/target/${{ inputs.rust_target }}/release/ec-hyprland-snap-shot
-          key: linux-capture-helpers-${{ inputs.rust_target }}-${{ hashFiles('native/kde-snap-shot/Cargo.lock', 'native/kde-snap-shot/Cargo.toml', 'native/kde-snap-shot/src/**', 'native/hyprland-snap-shot/Cargo.lock', 'native/hyprland-snap-shot/Cargo.toml', 'native/hyprland-snap-shot/src/**', 'native/hyprland-snap-shot/protocols/**') }}
-
-      # Every Linux build makes electron-builder fetch the AppImage runtime, FPM
-      # for the deb, and the 7-Zip that unpacks FPM from GitHub releases. It
-      # checks an archive found here against the SHA-256 pinned in those toolset
-      # files and downloads again on a mismatch, so only raw archives are cached.
-      - name: Cache Linux packaging tool archives
-        if: inputs.platform == 'linux'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cache/electron-builder/appimage@*/appimage-tools-runtime-*.tar.gz
-            ~/.cache/electron-builder/fpm@*/fpm-*.7z
-            ~/.cache/electron-builder/7zip@*/7zip-linux-*.tar.gz
-          key: electron-builder-linux-tools-${{ inputs.arch }}-${{ hashFiles('node_modules/.pnpm/app-builder-lib@*/node_modules/app-builder-lib/out/toolsets/linux.js', 'node_modules/.pnpm/app-builder-lib@*/node_modules/app-builder-lib/out/toolsets/7zip.js') }}
-
-      - name: Ensure Rosetta for macOS x64 bytecode generation
-        if: inputs.platform == 'mac' && inputs.arch == 'x64'
-        shell: bash
-        run: |
-          if [[ "$(uname -m)" == "arm64" ]] && ! /usr/bin/arch -x86_64 /usr/bin/true; then
-            sudo /usr/sbin/softwareupdate --install-rosetta --agree-to-license
-          fi
-
       - name: Setup Rust
-        if: inputs.platform == 'win' || steps.resource_monitor_cache.outputs.cache-hit != 'true' || (inputs.platform == 'linux' && steps.capture_helper_cache.outputs.cache-hit != 'true')
+        if: inputs.platform == 'win' || steps.resource_monitor_cache.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
@@ -506,84 +482,15 @@ jobs:
           # The archive is already gzip or zip; deflating it again saves under 2%.
           compression-level: 0
 
-      - name: Install Linux desktop build libraries
-        if: inputs.platform == 'linux'
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libsecret-1-dev pkg-config libgtk-3-0t64 libnss3 libasound2t64 libgbm1
-          if ! command -v magick >/dev/null 2>&1 && ! command -v convert >/dev/null 2>&1; then
-              sudo apt-get install -y imagemagick
-          fi
-
-          if command -v magick >/dev/null 2>&1; then
-              magick -version
-          else
-              convert -version
-          fi
-
-      # The WSL backend runs the Linux CLI archive inside the distro, so the
-      # Windows desktop embeds the same-arch archive the release attaches.
-      # This job starts alongside that Linux job instead of after it, and the
-      # Linux job uploads the archive partway through, so the wait is placed
-      # after all other setup. It stops early if the Linux job ended without
-      # uploading the archive.
-      - name: Wait for Linux CLI archive
-        if: inputs.platform == 'win'
-        shell: pwsh
-        timeout-minutes: 40
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          ARTIFACT: cli-linux-${{ inputs.arch }}
-          LINUX_JOB: Build Linux ${{ inputs.arch }}
-        run: |
-          $headers = @{ Authorization = "Bearer $env:GITHUB_TOKEN"; Accept = "application/vnd.github+json" }
-          $run = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
-          function Test-Archive {
-            (Invoke-RestMethod -Headers $headers -Uri "$run/artifacts?name=$env:ARTIFACT").total_count -gt 0
-          }
-          $missingSince = $null
-          while ($true) {
-            try {
-              if (Test-Archive) {
-                Write-Host "$env:ARTIFACT is ready."
-                exit 0
-              }
-              $jobs = Invoke-RestMethod -Headers $headers -Uri "$run/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100"
-              $linux = $jobs.jobs | Where-Object { $_.name.EndsWith($env:LINUX_JOB) } | Select-Object -First 1
-              if (-not $linux) {
-                # Both jobs start together, so a Linux job still missing after a
-                # few minutes means a renamed or skipped job, not a slow one.
-                if (-not $missingSince) {
-                  $missingSince = Get-Date
-                } elseif (((Get-Date) - $missingSince).TotalMinutes -ge 5) {
-                  Write-Host "::error::No job named '$env:LINUX_JOB' in this run, so $env:ARTIFACT will not arrive."
-                  exit 1
-                }
-              } elseif ($linux.conclusion) {
-                # The upload may have landed between the two requests above.
-                if (Test-Archive) {
-                  Write-Host "$env:ARTIFACT is ready."
-                  exit 0
-                }
-                Write-Host "::error::$env:LINUX_JOB ended ($($linux.conclusion)) without uploading $env:ARTIFACT."
-                exit 1
-              }
-            } catch {
-              Write-Warning "Could not read this run's artifacts or jobs: $($_.Exception.Message)"
-            }
-            Write-Host "Waiting for $env:ARTIFACT..."
-            Start-Sleep -Seconds 10
-          }
-
       - name: Download Linux CLI archive for WSL
-        if: inputs.platform == 'win'
+        if: ${{ !inputs.cli_only }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: cli-linux-${{ inputs.arch }}
           path: wsl-runtime
 
       - name: Build desktop artifact
+        if: ${{ !inputs.cli_only }}
         shell: bash
         env:
           # pnpm only goes to the registry for packages or versions the cache lacks.
@@ -591,16 +498,7 @@ jobs:
           pnpm_config_store_dir: ${{ steps.stage_pnpm.outputs.dir }}/store
           pnpm_config_prefer_offline: "true"
           ECCODE_DESKTOP_REUSE_RESOURCE_MONITOR: true
-          ECCODE_DESKTOP_REUSE_LINUX_CAPTURE_HELPERS: ${{ steps.capture_helper_cache.outputs.cache-hit == 'true' }}
           ECCODE_DESKTOP_UNTRUSTED_BUNDLE: ${{ inputs.untrusted_bundle }}
-          CSC_LINK: ${{ secrets.CSC_LINK }}
-          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
-          MACOS_PROVISIONING_PROFILE: ${{ secrets.MACOS_PROVISIONING_PROFILE }}
-          ECCODE_CLERK_PASSKEY_RP_DOMAINS: ${{ vars.CLERK_PASSKEY_RP_DOMAINS }}
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
@@ -617,10 +515,6 @@ jobs:
             --skip-build
             --verbose
           )
-          if [[ -n "${{ inputs.verify_runner }}" ]]; then
-            args+=(--keep-stage)
-          fi
-
           has_all() {
             for value in "$@"; do
               if [[ -z "$value" ]]; then
@@ -630,55 +524,26 @@ jobs:
             return 0
           }
 
-          if [[ "${{ inputs.platform }}" == "mac" ]]; then
-            if has_all "$CSC_LINK" "$CSC_KEY_PASSWORD" "$APPLE_API_KEY" "$APPLE_API_KEY_ID" "$APPLE_API_ISSUER"; then
-              if ! has_all "$APPLE_TEAM_ID" "$MACOS_PROVISIONING_PROFILE"; then
-                echo "macOS signing is configured, but APPLE_TEAM_ID or MACOS_PROVISIONING_PROFILE is missing." >&2
-                exit 1
-              fi
-
-              key_path="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
-              printf '%s' "$APPLE_API_KEY" > "$key_path"
-              export APPLE_API_KEY="$key_path"
-
-              profile_path="$RUNNER_TEMP/eccode.provisionprofile"
-              printf '%s' "$MACOS_PROVISIONING_PROFILE" | base64 -D > "$profile_path"
-              security cms -D -i "$profile_path" >/dev/null
-              export ECCODE_APPLE_TEAM_ID="$APPLE_TEAM_ID"
-              export ECCODE_MACOS_PROVISIONING_PROFILE="$profile_path"
-
-              echo "macOS signing enabled."
-              args+=(--signed)
-            else
-              echo "macOS signing disabled (missing one or more Apple signing secrets)."
-            fi
-          elif [[ "${{ inputs.platform }}" == "win" ]]; then
-            # Embed the Linux CLI archive built by the same-arch Linux job as
-            # the WSL runtime. Required for a working WSL backend on Windows.
-            args+=(--wsl-runtime "$GITHUB_WORKSPACE"/wsl-runtime/ec-*-linux-${{ inputs.arch }}.tar.gz)
-            if has_all \
-              "$AZURE_TENANT_ID" \
-              "$AZURE_CLIENT_ID" \
-              "$AZURE_CLIENT_SECRET" \
-              "$AZURE_TRUSTED_SIGNING_ENDPOINT" \
-              "$AZURE_TRUSTED_SIGNING_ACCOUNT_NAME" \
-              "$AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME" \
-              "$AZURE_TRUSTED_SIGNING_PUBLISHER_NAME"; then
-              echo "Windows signing enabled (Azure Trusted Signing)."
-              args+=(--signed)
-            else
-              echo "Windows signing disabled (missing one or more Azure Trusted Signing secrets)."
-            fi
+          # Embed the Linux CLI archive built by the same-arch Linux job as
+          # the WSL runtime. Required for a working WSL backend on Windows.
+          args+=(--wsl-runtime "$GITHUB_WORKSPACE"/wsl-runtime/ec-*-linux-${{ inputs.arch }}.tar.gz)
+          if has_all \
+            "$AZURE_TENANT_ID" \
+            "$AZURE_CLIENT_ID" \
+            "$AZURE_CLIENT_SECRET" \
+            "$AZURE_TRUSTED_SIGNING_ENDPOINT" \
+            "$AZURE_TRUSTED_SIGNING_ACCOUNT_NAME" \
+            "$AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME" \
+            "$AZURE_TRUSTED_SIGNING_PUBLISHER_NAME"; then
+            echo "Windows signing enabled (Azure Trusted Signing)."
+            args+=(--signed)
           else
-            echo "Signing disabled for ${{ inputs.platform }}."
+            echo "Windows signing disabled (missing one or more Azure Trusted Signing secrets)."
           fi
 
           vp run dist:desktop:artifact "${args[@]}"
 
-      # The CLI was submitted without waiting so Apple reviews it while the
-      # desktop builds. Notarization does not change the archive bytes, but
-      # nothing uploads them, so nothing publishes them, until Apple accepts.
-      # With signing configured, a missing submission id fails this step.
+      # Wait for Apple's decision before uploading the already signed archive.
       - name: Await CLI notarization
         if: inputs.cli_archive && inputs.platform == 'mac' && steps.build_cli.outputs.deferred_notarization == 'true'
         shell: bash
@@ -725,51 +590,32 @@ jobs:
           path: ${{ steps.stage_pnpm.outputs.dir }}
           key: ${{ steps.stage_pnpm_cache.outputs.cache-primary-key }}
 
-      # A build can package fine and still not open (a missing module in the
-      # backend or the bundle). This launches the app from the shipped
-      # AppImage or DMG.
-      - name: Launch check
-        if: inputs.launch_check
-        shell: bash
-        run: |
-          set -euo pipefail
-          check=(node scripts/smoke-desktop-app.ts --artifacts-dir "$RUNNER_TEMP/desktop-launch-check")
-          if [[ "${{ inputs.platform }}" == "mac" ]]; then
-            mount="$RUNNER_TEMP/desktop-launch-dmg"
-            hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$(ls "$GITHUB_WORKSPACE"/release/*.dmg)"
-            trap 'hdiutil detach "$mount" -force >/dev/null || true' EXIT
-            app=$(ls -d "$mount"/*.app)
-            executable=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$app/Contents/Info.plist")
-            "${check[@]}" --executable "$app/Contents/MacOS/$executable"
-          else
-            sudo apt-get install -y xvfb
-            appimage=$(ls "$GITHUB_WORKSPACE"/release/*.AppImage)
-            chmod +x "$appimage"
-            (cd "$RUNNER_TEMP" && "$appimage" --appimage-extract >/dev/null)
-            xvfb-run -a "${check[@]}" --executable "$RUNNER_TEMP/squashfs-root/eccode"
-          fi
-
-      - name: Upload launch check output
-        if: failure() && inputs.launch_check
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: desktop-launch-check-${{ inputs.platform }}-${{ inputs.arch }}
-          path: ${{ runner.temp }}/desktop-launch-check
-          if-no-files-found: ignore
-
       # The verify job runs what this host could not: the packaged natives and
       # the CLI. Its scripts are bundled so that job needs no install.
       - name: Stage verification inputs
-        if: inputs.verify_runner != ''
+        id: verify_inputs
+        if: ${{ !inputs.cli_only && inputs.verify_runner != '' }}
         shell: bash
         run: |
           set -euo pipefail
+          echo "node-version=$(node -p 'require("./package.json").engines.node')" >> "$GITHUB_OUTPUT"
           mkdir -p verify
           if [[ -f native/workspace-publisher/Cargo.toml ]]; then
             touch verify/check-workspace-publisher
           fi
-          unpacked=$(ls -d "${TMPDIR:-/tmp}"/eccode-desktop-${{ inputs.platform }}-stage-*/app/dist/"$UNPACKED_DIR")
-          tar -C "$(dirname "$unpacked")" -cf verify/unpacked.tar "$(basename "$unpacked")"
+          case "${{ inputs.arch }}" in
+            x64) checksum=be071f15bd6da2f78fe81c6ddef2009b0c4d8a51f36b780cb806c7e6df95e1b3 ;;
+            arm64) checksum=ac3f38f96ce7498096a123bb0862dd6db863a7353c9e9e1c15f73c183adf6620 ;;
+            *) echo "Unsupported Windows architecture" >&2; exit 1 ;;
+          esac
+          tool_dir="$(mktemp -d)"
+          trap 'rm -rf "$tool_dir"' EXIT
+          curl --fail --silent --show-error --location \
+            "https://github.com/electron-userland/electron-builder-binaries/releases/download/7zip@1.0.0/7zip-win-${{ inputs.arch }}.tar.gz" \
+            --output "$tool_dir/7zip.tar.gz"
+          printf '%s  %s\n' "$checksum" "$tool_dir/7zip.tar.gz" | sha256sum -c -
+          tar -xzf "$tool_dir/7zip.tar.gz" --strip-components=1 -C "$tool_dir"
+          cp "$tool_dir/bin/7za.exe" verify/7za.exe
           esbuild=scripts/node_modules/.bin/esbuild
           banner="import{createRequire as __cr}from'node:module';const require=__cr(import.meta.url);"
           # build-desktop-artifact.ts's own import.meta.main guard must not run
@@ -781,7 +627,7 @@ jobs:
             --target=node24 --banner:js="$banner" --outfile=verify/smoke-cli-archive.mjs
 
       - name: Upload verification inputs
-        if: inputs.verify_runner != ''
+        if: ${{ !inputs.cli_only && inputs.verify_runner != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: verify-${{ inputs.platform }}-${{ inputs.arch }}
@@ -791,48 +637,145 @@ jobs:
           compression-level: 1
 
       - name: Collect release assets
+        if: ${{ !inputs.cli_only }}
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_ARCH: ${{ inputs.arch }}
+          RELEASE_CHANNEL: ${{ inputs.release_channel }}
         run: |
           set -euo pipefail
+          installer="release/EgressCode-${RELEASE_VERSION}-${RELEASE_ARCH}.exe"
+          if [[ ! -f "$installer" ]]; then
+            echo "Missing Windows installer: $installer" >&2
+            exit 1
+          fi
+          if [[ "$RELEASE_CHANNEL" != "preview" ]]; then
+            manifest_prefix=latest
+            if [[ "$RELEASE_CHANNEL" == "nightly" ]]; then
+              manifest_prefix=nightly
+            fi
+            manifest="release/${manifest_prefix}.yml"
+            if [[ ! -f "$installer.blockmap" ]]; then
+              echo "Missing Windows blockmap: $installer.blockmap" >&2
+              exit 1
+            fi
+            if [[ ! -f "$manifest" ]]; then
+              echo "Missing Windows updater manifest: $manifest" >&2
+              exit 1
+            fi
+            # Read every files entry before comparing the expected installer names.
+            if ! actual_urls="$(awk -v expected_version="$RELEASE_VERSION" -v expected_path="${installer##*/}" -v forbid_path=0 '
+               function fail() { failed = 1; exit 1 }
+               function valid_quoted(v, inner) {
+                 if (length(v) < 2 || substr(v, 1, 1) != "\047" || substr(v, length(v), 1) != "\047") return 0
+                 inner = substr(v, 2, length(v) - 2)
+                 gsub(/\047\047/, "", inner)
+                 return index(inner, "\047") == 0
+               }
+               function unquote(v) {
+                 if (substr(v, 1, 1) == "\047") {
+                   v = substr(v, 2, length(v) - 2)
+                   gsub(/\047\047/, "\047", v)
+                 }
+                 return v
+               }
+               function starts_flow_or_double_quote(v) {
+                 return v ~ /^["{}]/ || index(v, "[") == 1 || index(v, "]") == 1
+               }
+               function is_nonempty_string(raw, lower) {
+                 if (substr(raw, 1, 1) == "\047") return valid_quoted(raw) && unquote(raw) ~ /[^[:space:]]/
+                 lower = tolower(raw)
+                 return raw != "" && lower !~ /^(true|false|null|~)$/ && raw !~ /^-?[0-9]+(\.[0-9]+)?$/ && !starts_flow_or_double_quote(raw)
+               }
+               function is_valid_sha512(raw, v) {
+                 if (substr(raw, 1, 1) == "\047" && !valid_quoted(raw)) return 0
+                 v = unquote(raw)
+                 return length(v) == 88 && substr(v, 87) == "==" && substr(v, 1, 86) ~ /^[A-Za-z0-9+\/]+$/
+               }
+               function finish_file() {
+                 if (in_entry) {
+                   if (!has_sha || !has_size) fail()
+                   urls[url_count++] = entry_url
+                   in_entry = 0; entry_url = ""; has_sha = 0; has_size = 0
+                 }
+               }
+               {
+                 sub(/\r$/, "")
+                 sub(/[ \t]+$/, "")
+                 if ($0 == "") next
+                 if ($0 == "files:") {
+                   if (seen_files) fail()
+                   seen_files = 1; in_files = 1; next
+                 }
+                 if (in_files && $0 ~ /^[ \t]/) {
+                   if ($0 ~ /^  - url:[ \t]+[^ \t].*$/) {
+                     finish_file()
+                     raw = $0; sub(/^  - url:[ \t]+/, "", raw)
+                     if (!is_nonempty_string(raw)) fail()
+                     v = unquote(raw)
+                     if (v ~ /[[:space:]]/ || v ~ /[,"\047{}]/ || index(v, "[") > 0 || index(v, "]") > 0) fail()
+                     in_entry = 1; entry_url = v; next
+                   }
+                   if ($0 ~ /^    sha512:[ \t]+[^ \t].*$/) {
+                     raw = $0; sub(/^    sha512:[ \t]+/, "", raw)
+                     if (!in_entry || has_sha || !is_valid_sha512(raw)) fail()
+                     if (!url_count) first_sha = unquote(raw)
+                     has_sha = 1; next
+                   }
+                   if ($0 ~ /^    size:[ \t]+[1-9][0-9]*$/) {
+                     if (!in_entry || has_size) fail()
+                     has_size = 1; next
+                   }
+                   fail()
+                 }
+                 finish_file()
+                 in_files = 0
+                 if ($0 ~ /^[A-Za-z][A-Za-z0-9]*:[ \t]+[^ \t].*$/) {
+                   key = $0; sub(/:.*/, "", key)
+                   val = $0; sub(/^[A-Za-z][A-Za-z0-9]*:[ \t]+/, "", val)
+                   if (key == "files" || seen_key[key] || starts_flow_or_double_quote(val)) fail()
+                   if (substr(val, 1, 1) == "\047" && !valid_quoted(val)) fail()
+                   seen_key[key] = 1
+                   if (key == "version") {
+                     if (!is_nonempty_string(val) || unquote(val) != expected_version) fail()
+                     seen_version = 1
+                   } else if (key == "releaseDate") {
+                     if (!is_nonempty_string(val)) fail()
+                     seen_release_date = 1
+                   } else if (key == "path") {
+                     if (forbid_path || !is_nonempty_string(val) || (expected_path != "" && unquote(val) != expected_path)) fail()
+                   } else if (key == "sha512") {
+                     if (forbid_path || !is_valid_sha512(val)) fail()
+                     top_sha = unquote(val)
+                   }
+                   next
+                 }
+                 fail()
+               }
+               END {
+                 if (failed) exit 1
+                 finish_file()
+                 if (!seen_files || !seen_version || !seen_release_date || (top_sha != "" && top_sha != first_sha)) exit 1
+                 for (i = 0; i < url_count; i++) print urls[i]
+               }
+            ' "$manifest")"; then
+              echo "Invalid Windows updater manifest: $manifest" >&2
+              exit 1
+            fi
+            if [[ "$actual_urls" != "${installer##*/}" ]]; then
+              echo "Unexpected Windows installer references in $manifest:" >&2
+              printf '%s\n' "$actual_urls" >&2
+              exit 1
+            fi
+          fi
+
           mkdir -p release-publish
-
-          shopt -s nullglob
-          patterns=(
-            "release/*.dmg"
-            "release/*.zip"
-            "release/*.AppImage"
-            "release/*.deb"
-            "release/*.exe"
-          )
-          # Preview builds have no publish config, so electron-builder writes
-          # no feed manifest for them, but it still emits blockmaps beside the
-          # installers. Neither belongs on a release no updater may follow.
-          if [[ "${{ inputs.release_channel }}" != "preview" ]]; then
-            patterns+=("release/*.blockmap" "release/*.yml")
-          fi
-          for pattern in "${patterns[@]}"; do
-            for file in $pattern; do
-              cp "$file" release-publish/
-            done
-          done
-
-          if [[ "${{ inputs.platform }}" == "mac" && "${{ inputs.arch }}" != "arm64" ]]; then
-            shopt -s nullglob
-            for manifest in release-publish/*-mac.yml; do
-              mv "$manifest" "${manifest%.yml}-${{ inputs.arch }}.yml"
-            done
-          fi
-
-          # Windows updater metadata is channel-specific (for example
-          # "latest.yml" or "nightly.yml") and carries no arch, so the x64 and
-          # arm64 jobs would upload the same name. Suffix each per-arch copy;
-          # the release job merges them back into one manifest per channel.
-          # builder-debug.yml is electron-builder's config dump, not a feed.
-          if [[ "${{ inputs.platform }}" == "win" ]]; then
-            for manifest in release-publish/*.yml; do
-              [[ "$manifest" == */builder-debug.yml ]] && continue
-              mv "$manifest" "${manifest%.yml}-win-${{ inputs.arch }}.yml"
-            done
+          cp "$installer" release-publish/
+          if [[ "$RELEASE_CHANNEL" != "preview" ]]; then
+            cp "$installer.blockmap" release-publish/
+            # The release job merges the architecture-specific copies.
+            cp "$manifest" "release-publish/${manifest_prefix}-win-${RELEASE_ARCH}.yml"
           fi
 
       - name: Collect resource monitor
@@ -849,12 +792,13 @@ jobs:
           cp "$source_path" "$target_dir/$binary_name"
 
       - name: Upload build artifacts
+        if: ${{ !inputs.cli_only }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-${{ inputs.platform }}-${{ inputs.arch }}
           path: release-publish/*
           if-no-files-found: error
-          # Installers, zips and blockmaps are already compressed; deflating them again saves under 0.3%.
+          # Installers and blockmaps are already compressed; deflating them again saves under 0.3%.
           compression-level: 0
 
       - name: Upload resource monitor
@@ -867,15 +811,29 @@ jobs:
   verify:
     name: Verify
     needs: [build]
-    if: inputs.verify_runner != ''
+    if: ${{ !inputs.cli_only && inputs.verify_runner != '' }}
     runs-on: ${{ inputs.verify_runner }}
     timeout-minutes: 15
     steps:
+      - name: Set up native ${{ inputs.arch }} Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: ${{ needs.build.outputs.node-version }}
+          token: ""
+          architecture: ${{ inputs.arch }}
+          package-manager-cache: false
+
       - name: Download verification inputs
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: verify-${{ inputs.platform }}-${{ inputs.arch }}
           path: verify
+
+      - name: Download candidate installer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-${{ inputs.platform }}-${{ inputs.arch }}
+          path: release-desktop
 
       - name: Download CLI archive
         if: inputs.cli_archive
@@ -884,14 +842,150 @@ jobs:
           name: cli-${{ inputs.platform }}-${{ inputs.arch }}
           path: release-cli
 
-      - name: Verify packaged natives
+      - name: Verify packaged installer
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_ARCH: ${{ inputs.arch }}
+          RELEASE_CHANNEL: ${{ inputs.release_channel }}
         run: |
           set -euo pipefail
-          tar -C verify -xf verify/unpacked.tar
+          installer="release-desktop/EgressCode-${RELEASE_VERSION}-${RELEASE_ARCH}.exe"
+          if [[ ! -f "$installer" ]]; then
+            echo "Missing Windows installer: $installer" >&2
+            exit 1
+          fi
+          if [[ "$RELEASE_CHANNEL" != "preview" ]]; then
+            manifest_prefix=latest
+            if [[ "$RELEASE_CHANNEL" == "nightly" ]]; then
+              manifest_prefix=nightly
+            fi
+            manifest="release-desktop/${manifest_prefix}-win-${RELEASE_ARCH}.yml"
+            if [[ ! -f "$installer.blockmap" ]]; then
+              echo "Missing Windows blockmap: $installer.blockmap" >&2
+              exit 1
+            fi
+            if [[ ! -f "$manifest" ]]; then
+              echo "Missing Windows updater manifest: $manifest" >&2
+              exit 1
+            fi
+            # Read every files entry before comparing the expected installer names.
+            if ! actual_urls="$(awk -v expected_version="$RELEASE_VERSION" -v expected_path="${installer##*/}" -v forbid_path=0 '
+               function fail() { failed = 1; exit 1 }
+               function valid_quoted(v, inner) {
+                 if (length(v) < 2 || substr(v, 1, 1) != "\047" || substr(v, length(v), 1) != "\047") return 0
+                 inner = substr(v, 2, length(v) - 2)
+                 gsub(/\047\047/, "", inner)
+                 return index(inner, "\047") == 0
+               }
+               function unquote(v) {
+                 if (substr(v, 1, 1) == "\047") {
+                   v = substr(v, 2, length(v) - 2)
+                   gsub(/\047\047/, "\047", v)
+                 }
+                 return v
+               }
+               function starts_flow_or_double_quote(v) {
+                 return v ~ /^["{}]/ || index(v, "[") == 1 || index(v, "]") == 1
+               }
+               function is_nonempty_string(raw, lower) {
+                 if (substr(raw, 1, 1) == "\047") return valid_quoted(raw) && unquote(raw) ~ /[^[:space:]]/
+                 lower = tolower(raw)
+                 return raw != "" && lower !~ /^(true|false|null|~)$/ && raw !~ /^-?[0-9]+(\.[0-9]+)?$/ && !starts_flow_or_double_quote(raw)
+               }
+               function is_valid_sha512(raw, v) {
+                 if (substr(raw, 1, 1) == "\047" && !valid_quoted(raw)) return 0
+                 v = unquote(raw)
+                 return length(v) == 88 && substr(v, 87) == "==" && substr(v, 1, 86) ~ /^[A-Za-z0-9+\/]+$/
+               }
+               function finish_file() {
+                 if (in_entry) {
+                   if (!has_sha || !has_size) fail()
+                   urls[url_count++] = entry_url
+                   in_entry = 0; entry_url = ""; has_sha = 0; has_size = 0
+                 }
+               }
+               {
+                 sub(/\r$/, "")
+                 sub(/[ \t]+$/, "")
+                 if ($0 == "") next
+                 if ($0 == "files:") {
+                   if (seen_files) fail()
+                   seen_files = 1; in_files = 1; next
+                 }
+                 if (in_files && $0 ~ /^[ \t]/) {
+                   if ($0 ~ /^  - url:[ \t]+[^ \t].*$/) {
+                     finish_file()
+                     raw = $0; sub(/^  - url:[ \t]+/, "", raw)
+                     if (!is_nonempty_string(raw)) fail()
+                     v = unquote(raw)
+                     if (v ~ /[[:space:]]/ || v ~ /[,"\047{}]/ || index(v, "[") > 0 || index(v, "]") > 0) fail()
+                     in_entry = 1; entry_url = v; next
+                   }
+                   if ($0 ~ /^    sha512:[ \t]+[^ \t].*$/) {
+                     raw = $0; sub(/^    sha512:[ \t]+/, "", raw)
+                     if (!in_entry || has_sha || !is_valid_sha512(raw)) fail()
+                     if (!url_count) first_sha = unquote(raw)
+                     has_sha = 1; next
+                   }
+                   if ($0 ~ /^    size:[ \t]+[1-9][0-9]*$/) {
+                     if (!in_entry || has_size) fail()
+                     has_size = 1; next
+                   }
+                   fail()
+                 }
+                 finish_file()
+                 in_files = 0
+                 if ($0 ~ /^[A-Za-z][A-Za-z0-9]*:[ \t]+[^ \t].*$/) {
+                   key = $0; sub(/:.*/, "", key)
+                   val = $0; sub(/^[A-Za-z][A-Za-z0-9]*:[ \t]+/, "", val)
+                   if (key == "files" || seen_key[key] || starts_flow_or_double_quote(val)) fail()
+                   if (substr(val, 1, 1) == "\047" && !valid_quoted(val)) fail()
+                   seen_key[key] = 1
+                   if (key == "version") {
+                     if (!is_nonempty_string(val) || unquote(val) != expected_version) fail()
+                     seen_version = 1
+                   } else if (key == "releaseDate") {
+                     if (!is_nonempty_string(val)) fail()
+                     seen_release_date = 1
+                   } else if (key == "path") {
+                     if (forbid_path || !is_nonempty_string(val) || (expected_path != "" && unquote(val) != expected_path)) fail()
+                   } else if (key == "sha512") {
+                     if (forbid_path || !is_valid_sha512(val)) fail()
+                     top_sha = unquote(val)
+                   }
+                   next
+                 }
+                 fail()
+               }
+               END {
+                 if (failed) exit 1
+                 finish_file()
+                 if (!seen_files || !seen_version || !seen_release_date || (top_sha != "" && top_sha != first_sha)) exit 1
+                 for (i = 0; i < url_count; i++) print urls[i]
+               }
+            ' "$manifest")"; then
+              echo "Invalid Windows updater manifest: $manifest" >&2
+              exit 1
+            fi
+            if [[ "$actual_urls" != "${installer##*/}" ]]; then
+              echo "Unexpected Windows installer references in $manifest:" >&2
+              printf '%s\n' "$actual_urls" >&2
+              exit 1
+            fi
+          fi
+
+          extract_dir="verify/$UNPACKED_DIR"
+          mkdir "$extract_dir"
+          # NSIS stores the app archive without recompressing it.
+          ./verify/7za.exe x -t7z -y "-o${extract_dir}" "$installer" >/dev/null
+          if [[ ! -f "$extract_dir/EgressCode.exe" ]]; then
+            echo "Missing EgressCode.exe in $installer" >&2
+            exit 1
+          fi
           node verify/verify-windows-desktop-artifact.mjs \
-            --app-dir "$(cygpath -w "$PWD/verify/$UNPACKED_DIR")" \
-            --arch "${{ inputs.arch }}" --build-version "${{ inputs.version }}" --verbose
+            --app-dir "$(cygpath -w "$PWD/$extract_dir")" \
+            --arch "$RELEASE_ARCH" --build-version "$RELEASE_VERSION" --expect-wsl-runtime --verbose
 
       - name: Exercise desktop workspace publication
         if: ${{ !inputs.untrusted_bundle }}

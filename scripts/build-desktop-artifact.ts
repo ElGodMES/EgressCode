@@ -283,6 +283,15 @@ export class UnsupportedDesktopBuildArchitectureError extends Schema.TaggedError
   }
 }
 
+class UnsupportedDesktopReleaseTargetError extends Schema.TaggedError<UnsupportedDesktopReleaseTargetError>()(
+  "UnsupportedDesktopReleaseTargetError",
+  { platform: BuildPlatform, target: Schema.String },
+) {
+  override get message(): string {
+    return `Unsupported desktop target '${this.platform}/${this.target}'. Use Windows NSIS (or dir for unpacked testing).`;
+  }
+}
+
 const InvalidMockUpdateServerPortReason = Schema.Literals([
   "not-numeric",
   "not-integer",
@@ -384,8 +393,8 @@ export class LinuxDesktopBuildPrerequisitesMissingError extends Schema.TaggedErr
         ? ["Add the requested Rust target with:", `  rustup target add ${this.rustTarget}`]
         : []),
       "",
-      "For other distributions, see docs/operations/development.md#linux-appimage-prerequisites.",
-      "Then rerun `vp run dist:desktop:linux`.",
+      "For other distributions, see docs/operations/development.md#linux-desktop-development.",
+      "These dependencies are only used by the internal Linux desktop packaging hooks.",
     ].join("\n");
   }
 }
@@ -867,6 +876,18 @@ const spawnAndCollectOutput = Effect.fn("spawnAndCollectOutput")(function* (
   );
 
   return { stdout, stderr, exitCode } as const;
+});
+
+const spawnAndCollectBytes = Effect.fn("spawnAndCollectBytes")(function* (
+  command: ChildProcess.Command,
+) {
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const child = yield* spawner.spawn(command);
+  const [chunks, stderr, exitCode] = yield* Effect.all(
+    [Stream.runCollect(child.stdout), collectStreamAsString(child.stderr), child.exitCode],
+    { concurrency: "unbounded" },
+  );
+  return { bytes: Buffer.concat(chunks), stderr, exitCode: Number(exitCode) };
 });
 
 const resolveGitCommitHash = Effect.fn("resolveGitCommitHash")(function* (repoRoot: string) {
@@ -1718,6 +1739,9 @@ export const resolveBuildOptions = Effect.fn("resolveBuildOptions")(function* (
   }
 
   const target = mergeOptions(input.target, env.target, PLATFORM_CONFIG[platform].defaultTarget);
+  if (platform !== "win" || (target !== "nsis" && target !== "dir")) {
+    return yield* new UnsupportedDesktopReleaseTargetError({ platform, target });
+  }
   const defaultArch = yield* getDefaultArch(platform);
   const arch = mergeOptions(input.arch, env.arch, defaultArch);
   const supportedArchitectures = PLATFORM_CONFIG[platform].archChoices;
@@ -3107,11 +3131,127 @@ export const stageWslRuntimeArchive = Effect.fn("stageWslRuntimeArchive")(functi
 export const wslRuntimeArchiveStem = (version: string, arch: typeof BuildArch.Type): string =>
   `ec-${version}-linux-${arch}`;
 
-export const parseWslRuntimeArchiveMembers = (listing: string): ReadonlyArray<string> =>
+const parseWslRuntimeArchiveEntries = (listing: string) =>
   listing
     .split(/\r?\n/)
-    .map((member) => member.replace(/^\.\//, "").replace(/\/$/, ""))
-    .filter((member) => member.length > 0);
+    .filter((rawName) => rawName !== "")
+    .map((rawName) => {
+      const trimmed = rawName.replace(/\/$/, "");
+      const segments = trimmed.split("/");
+      const ambiguous =
+        trimmed.includes("\\") ||
+        segments.some((segment) => segment === "" || segment === "." || segment === "..");
+      return { rawName, member: trimmed, ambiguous };
+    });
+
+export const parseWslRuntimeArchiveMembers = (listing: string): ReadonlyArray<string> =>
+  parseWslRuntimeArchiveEntries(listing).map(({ member }) => member);
+
+function validateLinuxElfAddonHeader(
+  bytes: Uint8Array,
+  targetArch: typeof BuildArch.Type,
+  memberPath: string,
+) {
+  const expectedMachine = targetArch === "x64" ? 62 : targetArch === "arm64" ? 183 : undefined;
+  if (expectedMachine === undefined) {
+    throw new Error(`${memberPath}: unsupported WSL runtime architecture ${targetArch}`);
+  }
+  const expected = `expected a little-endian ELF64 shared object for ${targetArch} (e_machine ${expectedMachine})`;
+  if (bytes.length < 64) {
+    throw new Error(
+      `${memberPath}: expected a 64-byte ELF64 header, found only ${bytes.length} bytes`,
+    );
+  }
+  if (bytes[0] !== 0x7f || bytes[1] !== 0x45 || bytes[2] !== 0x4c || bytes[3] !== 0x46) {
+    throw new Error(`${memberPath}: ${expected}, found invalid ELF magic`);
+  }
+
+  const elfClass = bytes[4];
+  const elfData = bytes[5];
+  const identificationVersion = bytes[6];
+  if (elfClass !== 2 || elfData !== 1 || identificationVersion !== 1) {
+    throw new Error(
+      `${memberPath}: ${expected} with EI_VERSION 1, found EI_CLASS ${elfClass}, EI_DATA ${elfData}, and EI_VERSION ${identificationVersion}`,
+    );
+  }
+
+  const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const type = header.getUint16(16, true);
+  const machine = header.getUint16(18, true);
+  if (type !== 3 || machine !== expectedMachine) {
+    throw new Error(`${memberPath}: ${expected}, found e_type ${type} and e_machine ${machine}`);
+  }
+
+  const version = header.getUint32(20, true);
+  const headerSize = header.getUint16(52, true);
+  if (version !== 1 || headerSize !== 64) {
+    throw new Error(
+      `${memberPath}: expected e_version 1 and e_ehsize 64, found ${version} and ${headerSize}`,
+    );
+  }
+
+  const programHeaderCount = header.getUint16(56, true);
+  if (programHeaderCount === 0) {
+    throw new Error(`${memberPath}: expected at least one program header, found none`);
+  }
+
+  const offset = header.getBigUint64(32, true);
+  if (offset < BigInt(headerSize)) {
+    throw new Error(
+      `${memberPath}: expected program header offset at or after ${headerSize}, found offset ${offset}`,
+    );
+  }
+
+  const entrySize = header.getUint16(54, true);
+  if (entrySize < 56) {
+    throw new Error(
+      `${memberPath}: expected program header entry size of at least 56, found entry size ${entrySize}`,
+    );
+  }
+
+  const fileLength = BigInt(bytes.length);
+  const end = offset + BigInt(programHeaderCount) * BigInt(entrySize);
+  if (end > fileLength) {
+    throw new Error(
+      `${memberPath}: expected program header table end at or before ${bytes.length}, found table end ${end}`,
+    );
+  }
+
+  let nonEmptyLoadCount = 0;
+  let nonEmptyDynamicCount = 0;
+  for (let index = 0; index < programHeaderCount; index++) {
+    const entryOffset = Number(offset + BigInt(index) * BigInt(entrySize));
+    const pType = header.getUint32(entryOffset, true);
+    if (pType !== 1 && pType !== 2) continue;
+
+    const segment = pType === 1 ? "PT_LOAD" : "PT_DYNAMIC";
+    const pOffset = header.getBigUint64(entryOffset + 8, true);
+    const pFileSize = header.getBigUint64(entryOffset + 32, true);
+    const pMemSize = header.getBigUint64(entryOffset + 40, true);
+    if (pFileSize > pMemSize) {
+      throw new Error(
+        `${memberPath}: ${segment} p_filesz ${pFileSize} exceeds p_memsz ${pMemSize}`,
+      );
+    }
+    if (pOffset + pFileSize > fileLength) {
+      throw new Error(
+        `${memberPath}: ${segment} extends past file end (${pOffset + pFileSize} > ${fileLength})`,
+      );
+    }
+
+    if (pFileSize > 0n) {
+      if (pType === 1) nonEmptyLoadCount++;
+      else nonEmptyDynamicCount++;
+    }
+  }
+
+  if (nonEmptyLoadCount === 0) {
+    throw new Error(`${memberPath}: expected at least one nonempty PT_LOAD segment`);
+  }
+  if (nonEmptyDynamicCount === 0) {
+    throw new Error(`${memberPath}: expected at least one nonempty PT_DYNAMIC segment`);
+  }
+}
 
 export const packWindowsServerAsar = Effect.fn("packWindowsServerAsar")(function* (input: {
   readonly sourceDir: string;
@@ -3292,6 +3432,7 @@ export const verifyWindowsPrimaryFffNativeLoad = Effect.fn(
   readonly appExecutableName: string;
   readonly targetArch: typeof BuildArch.Type;
   readonly verbose: boolean;
+  readonly requireNativeProbe?: boolean;
 }) {
   const hostPlatform = yield* HostProcess.Platform;
   const hostArchitecture = yield* HostProcess.Architecture;
@@ -3306,7 +3447,16 @@ export const verifyWindowsPrimaryFffNativeLoad = Effect.fn(
       output: "The unpacked application does not contain its expected primary executable.",
     });
   }
-  if (hostPlatform !== "win32" || hostArchitecture !== input.targetArch) return;
+  if (hostPlatform !== "win32" || hostArchitecture !== input.targetArch) {
+    if (input.requireNativeProbe === true) {
+      return yield* new WindowsPrimaryNativeProbeError({
+        executablePath,
+        exitCode: -1,
+        output: `Native-load probe requires a win32/${input.targetArch} Node host, found ${hostPlatform}/${hostArchitecture}.`,
+      });
+    }
+    return;
+  }
 
   const probeRoot = yield* fs.makeTempDirectoryScoped({
     prefix: "eccode-windows-primary-native-probe-",
@@ -3370,35 +3520,42 @@ export const verifyWindowsPrimaryFffNativeLoad = Effect.fn(
  * bundle self-check needs a Windows host. A cross build defers both to
  * scripts/verify-windows-desktop-artifact.ts.
  */
-export const verifyWindowsPackagedRuntime = Effect.fn(
-  "desktopArtifact.verifyWindowsPackagedRuntime",
-)(function* (input: {
-  readonly packagedAppDir: string;
-  readonly appExecutableName: string;
-  readonly targetArch: typeof BuildArch.Type;
-  readonly verbose: boolean;
-}) {
-  const path = yield* Path.Path;
-  const asarPath = path.join(input.packagedAppDir, "resources", WINDOWS_SERVER_ASAR_RESOURCE);
-  yield* verifyWindowsPrimaryFffNativeLoad({ ...input, asarPath });
-  const hostPlatform = yield* HostProcess.Platform;
-  if (hostPlatform !== "win32") {
-    yield* Effect.log(
-      `[desktop-artifact] Skipped the bundle self-check on a ${hostPlatform} host.`,
-    );
-    return;
-  }
-  yield* verifyPackagedBundleIsSelfContained({ asarPath, verbose: input.verbose });
-});
+const verifyWindowsPackagedRuntime = Effect.fn("desktopArtifact.verifyWindowsPackagedRuntime")(
+  function* (input: {
+    readonly packagedAppDir: string;
+    readonly appExecutableName: string;
+    readonly targetArch: typeof BuildArch.Type;
+    readonly verbose: boolean;
+    readonly requireNativeProbe?: boolean;
+  }) {
+    const path = yield* Path.Path;
+    const asarPath = path.join(input.packagedAppDir, "resources", WINDOWS_SERVER_ASAR_RESOURCE);
+    yield* verifyWindowsPrimaryFffNativeLoad({
+      ...input,
+      asarPath,
+      requireNativeProbe: input.requireNativeProbe ?? false,
+    });
+    const hostPlatform = yield* HostProcess.Platform;
+    if (hostPlatform !== "win32") {
+      yield* Effect.log(
+        `[desktop-artifact] Skipped the bundle self-check on a ${hostPlatform} host.`,
+      );
+      return;
+    }
+    yield* verifyPackagedBundleIsSelfContained({ asarPath, verbose: input.verbose });
+  },
+);
 
 export const validateWindowsPackagedPayload = Effect.fn(
   "desktopArtifact.validateWindowsPackagedPayload",
 )(function* (input: {
-  readonly stageDistDir: string;
+  readonly stageDistDir?: string;
+  readonly packagedAppDir?: string;
   readonly appExecutableName: string;
   readonly targetArch: typeof BuildArch.Type;
   readonly appVersion: string;
   readonly expectWslRuntime?: boolean;
+  readonly requireNativeProbe?: boolean;
   readonly fileLimit?: number;
   readonly verbose?: boolean;
 }) {
@@ -3410,24 +3567,38 @@ export const validateWindowsPackagedPayload = Effect.fn(
       Effect.map((stat) => stat.type === "File"),
       Effect.orElseSucceed(() => false),
     );
-  const stageEntries = yield* fs.readDirectory(input.stageDistDir);
-  let packagedAppDir: string | undefined;
-
-  for (const entry of stageEntries) {
-    if (!entry.endsWith("-unpacked")) continue;
-    const candidate = path.join(input.stageDistDir, entry);
-    const stat = yield* fs.stat(candidate).pipe(Effect.orElseSucceed(() => null));
-    if (stat?.type === "Directory") {
-      packagedAppDir = candidate;
-      break;
+  const isDirectory = (directory: string) =>
+    fs.stat(directory).pipe(
+      Effect.map((stat) => stat.type === "Directory"),
+      Effect.orElseSucceed(() => false),
+    );
+  let packagedAppDir = input.packagedAppDir;
+  if (packagedAppDir !== undefined) {
+    if (!(yield* isDirectory(packagedAppDir))) {
+      return yield* new WindowsPackagedPayloadValidationError({
+        reason: "packaged-app-missing",
+        packagedAppDir,
+      });
     }
-  }
-
-  if (packagedAppDir === undefined) {
-    return yield* new WindowsPackagedPayloadValidationError({
-      reason: "packaged-app-missing",
-      packagedAppDir: path.join(input.stageDistDir, "win-unpacked"),
-    });
+  } else {
+    const stageDistDir = input.stageDistDir;
+    if (stageDistDir !== undefined) {
+      const stageEntries = yield* fs.readDirectory(stageDistDir);
+      for (const entry of stageEntries) {
+        if (!entry.endsWith("-unpacked")) continue;
+        const candidate = path.join(stageDistDir, entry);
+        if (yield* isDirectory(candidate)) {
+          packagedAppDir = candidate;
+          break;
+        }
+      }
+    }
+    if (packagedAppDir === undefined) {
+      return yield* new WindowsPackagedPayloadValidationError({
+        reason: "packaged-app-missing",
+        packagedAppDir: path.join(stageDistDir ?? ".", "win-unpacked"),
+      });
+    }
   }
 
   const resourcesDir = path.join(packagedAppDir, "resources");
@@ -3562,7 +3733,16 @@ export const validateWindowsPackagedPayload = Effect.fn(
         new Error(`tar could not list WSL runtime archive: ${listing.stderr.trim()}`),
       );
     }
-    const members = parseWslRuntimeArchiveMembers(listing.stdout);
+    const entries = parseWslRuntimeArchiveEntries(listing.stdout);
+    const ambiguousEntry = entries.find(({ ambiguous }) => ambiguous);
+    if (ambiguousEntry !== undefined) {
+      return yield* invalidWslRuntime(
+        new Error(
+          `WSL runtime archive contains an ambiguous or unsafe member path: ${ambiguousEntry.rawName}`,
+        ),
+      );
+    }
+    const members = entries.map(({ member }) => member);
     // The WSL installer finds ec under the archive's single stem-named directory.
     const stem = wslRuntimeArchiveStem(input.appVersion, input.targetArch);
     const topLevel = new Set(members.map((member) => member.split("/")[0]));
@@ -3579,7 +3759,8 @@ export const validateWindowsPackagedPayload = Effect.fn(
       `${stem}/node_modules/node-pty/build/Release/pty.node`,
       `${stem}/node_modules/node-pty/prebuilds/linux-${input.targetArch}/pty.node`,
     ];
-    if (!ptyCandidates.some((member) => members.includes(member))) {
+    const presentPtyMembers = ptyCandidates.filter((member) => members.includes(member));
+    if (presentPtyMembers.length === 0) {
       missingMembers.push(...ptyCandidates);
     }
     if (missingMembers.length > 0) {
@@ -3590,6 +3771,33 @@ export const validateWindowsPackagedPayload = Effect.fn(
         cause: new Error("WSL runtime archive is not a Linux CLI release archive"),
       });
     }
+    for (const ptyMember of presentPtyMembers) {
+      const [entry, ...duplicates] = entries.filter(({ member }) => member === ptyMember);
+      if (entry === undefined || duplicates.length > 0) {
+        return yield* invalidWslRuntime(new Error(`Duplicate WSL runtime member: ${ptyMember}`));
+      }
+
+      const extracted = yield* spawnAndCollectBytes(
+        ChildProcess.make("tar", ["-xzOf", WSL_RUNTIME_ARCHIVE_NAME, entry.rawName], {
+          cwd: resourcesDir,
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+        }),
+      ).pipe(Effect.mapError(invalidWslRuntime));
+      if (extracted.exitCode !== 0) {
+        return yield* invalidWslRuntime(
+          new Error(
+            `tar could not extract WSL runtime member ${ptyMember}: ${extracted.stderr.trim()}`,
+          ),
+        );
+      }
+      yield* Effect.try({
+        try: () => validateLinuxElfAddonHeader(extracted.bytes, input.targetArch, ptyMember),
+        catch: invalidWslRuntime,
+      });
+    }
+
     const bundleEntry = members.find((member) => member.endsWith("/bin.mjs"));
     if (bundleEntry !== undefined) {
       return yield* invalidWslRuntime(
@@ -3612,6 +3820,7 @@ export const validateWindowsPackagedPayload = Effect.fn(
     packagedAppDir,
     appExecutableName: input.appExecutableName,
     targetArch: input.targetArch,
+    requireNativeProbe: input.requireNativeProbe ?? false,
     verbose: input.verbose ?? false,
   });
 
@@ -4266,18 +4475,16 @@ export const copyDesktopBuildArtifacts = Effect.fn("copyDesktopBuildArtifacts")(
 });
 
 const buildDesktopArtifactCli = Command.make("build-desktop-artifact", {
-  platform: Flag.Literals("platform", BuildPlatform.literals).pipe(
-    Flag.withDescription("Build platform (env: ECCODE_DESKTOP_PLATFORM)."),
+  platform: Flag.Literals("platform", ["win"]).pipe(
+    Flag.withDescription("Desktop platform: win (env: ECCODE_DESKTOP_PLATFORM)."),
     Flag.optional,
   ),
-  target: Flag.String("target").pipe(
-    Flag.withDescription(
-      "Artifact target, for example dmg/AppImage/nsis (env: ECCODE_DESKTOP_TARGET).",
-    ),
+  target: Flag.Literals("target", ["nsis", "dir"]).pipe(
+    Flag.withDescription("Windows artifact target (env: ECCODE_DESKTOP_TARGET)."),
     Flag.optional,
   ),
-  arch: Flag.Literals("arch", BuildArch.literals).pipe(
-    Flag.withDescription("Build arch, for example arm64/x64/universal (env: ECCODE_DESKTOP_ARCH)."),
+  arch: Flag.Literals("arch", ["arm64", "x64"]).pipe(
+    Flag.withDescription("Windows build architecture: arm64 or x64 (env: ECCODE_DESKTOP_ARCH)."),
     Flag.optional,
   ),
   buildVersion: Flag.String("build-version").pipe(
@@ -4301,9 +4508,7 @@ const buildDesktopArtifactCli = Command.make("build-desktop-artifact", {
     Flag.optional,
   ),
   signed: Flag.Boolean("signed").pipe(
-    Flag.withDescription(
-      "Enable signing/notarization discovery; Windows uses Azure Trusted Signing (env: ECCODE_DESKTOP_SIGNED).",
-    ),
+    Flag.withDescription("Enable Azure Trusted Signing discovery (env: ECCODE_DESKTOP_SIGNED)."),
     Flag.optional,
   ),
   verbose: Flag.Boolean("verbose").pipe(

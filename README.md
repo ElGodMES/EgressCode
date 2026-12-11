@@ -32,7 +32,7 @@
 
 ## What is Egress Code
 
-Egress Code is an open-source, local-first control plane for coding agents. A local WebSocket server drives the agents on your workstation, Linux host, or WSL environment while **Desktop** (Electron), **Web**, and **Mobile** (React Native iOS and Android) clients stay live-synced on the exact same threads.
+Egress Code is an open-source, local-first control plane for coding agents. A local WebSocket server drives the agents on your workstation, Linux host, or WSL environment while **Desktop** (Electron), **Web**, and **Mobile** (iPhone) clients stay live-synced on the exact same threads.
 
 ### Why Egress Code
 
@@ -47,18 +47,7 @@ Egress Code is an open-source, local-first control plane for coding agents. A lo
 
 Download the latest release from [GitHub Releases](https://github.com/ElGodMES/EgressCode/releases):
 
-| Platform    | Architectures                          | Package & Notes                                                                                   |
-| ----------- | -------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| **Windows** | `x64`, `arm64`                         | NSIS installer (`.exe`), bundles local server, installs `ec` CLI, supports WSL environments.      |
-| **macOS**   | `arm64` (Apple Silicon), `x64` (Intel) | Disk image (`.dmg`), bundles local server and `ec` CLI (`ec app` opens any folder from terminal). |
-| **Linux**   | `x86_64`, `arm64`                      | AppImage (`.AppImage`), bundles local server and `ec` CLI.                                        |
-
-On Linux, make the downloaded AppImage executable and run it:
-
-```bash
-chmod +x ./EgressCode-*.AppImage
-./EgressCode-*.AppImage
-```
+Choose the Windows `x64` or `arm64` NSIS installer (`.exe`) for your machine. It includes the local server and `ec` command, with support for WSL environments. On macOS and Linux, use the standalone CLI and web app.
 
 ### Standalone CLI (`ec`)
 
@@ -76,7 +65,7 @@ curl -fsSL https://raw.githubusercontent.com/ElGodMES/EgressCode/main/scripts/in
 irm https://raw.githubusercontent.com/ElGodMES/EgressCode/main/scripts/install.ps1 | iex
 ```
 
-Set `ECCODE_CHANNEL=nightly` to track nightly builds or `ECCODE_VERSION` to pin a release. Intel Macs use the macOS `x64` `.dmg` desktop app or build from source.
+Set `ECCODE_CHANNEL=nightly` to track nightly builds or `ECCODE_VERSION` to pin a release. Intel Macs can [run the server from source](./docs/user/install.md#intel-macs).
 
 | Command              | Action                                                                                     |
 | -------------------- | ------------------------------------------------------------------------------------------ |
@@ -115,14 +104,14 @@ vp i
 vp run dev
 ```
 
-On Windows, use `node_modules\.bin\vp.cmd` if `vp` is not on your `PATH`. To package local desktop installers from source, run `vp run dist:desktop:win`, `vp run dist:desktop:dmg`, or `vp run dist:desktop:linux`.
+On Windows, use `node_modules\.bin\vp.cmd` if `vp` is not on your `PATH`. To package local desktop installers from source, run `vp run dist:desktop:win` (or append `:x64` or `:arm64` to select the architecture).
 
-### Mobile Companion (iOS and Android)
+### iPhone companion
 
 The native React Native companion in [`./apps/mobile`](./apps/mobile) pairs with any running Desktop or CLI server via `ec up` or `ec pair` over LAN, Tailscale, or the built-in tunnel ([remote access](./docs/user/remote-access.md)).
 
-- **Android beta APKs:** Published on [GitHub Releases](https://github.com/ElGodMES/EgressCode/releases?q=android-beta-) when available.
-- **Build from source:** Install locally onto a simulator, emulator, or connected device with `vp run mobile:install <ios|android>` (see the [development runbook](./docs/operations/development.md)).
+- **App Store:** [Get Egress Code for iPhone](https://apps.apple.com/us/app/eccode-remote-claude-more/id6787819824).
+- **Build from source:** On a Mac, install onto an iOS Simulator with `vp run mobile:install ios`, or onto a physical iPhone by running `vp run ios:dev` from `apps/mobile` (see [`apps/mobile/README.md`](./apps/mobile/README.md)).
 
 ### Connect a Coding Agent
 

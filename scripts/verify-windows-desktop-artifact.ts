@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 
-// Runs the native-load probes a cross-built Windows desktop artifact skipped,
-// on a host of the target's architecture.
+// Validates the extracted installer on a Windows host of the target architecture.
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -10,25 +9,29 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import { Command, Flag } from "effect/cli";
 
-import { verifyWindowsPackagedRuntime } from "./build-desktop-artifact.ts";
+import { validateWindowsPackagedPayload } from "./build-desktop-artifact.ts";
 
 const verifyWindowsDesktopArtifactCli = Command.make("verify-windows-desktop-artifact", {
   appDir: Flag.String("app-dir").pipe(
-    Flag.withDescription("The electron-builder `win-<arch>-unpacked` directory."),
+    Flag.withDescription("The app directory extracted from the Windows installer."),
   ),
   arch: Flag.Literals("arch", ["arm64", "x64"] as const),
   buildVersion: Flag.String("build-version").pipe(
     Flag.withDescription("The artifact's build version."),
   ),
+  expectWslRuntime: Flag.Boolean("expect-wsl-runtime").pipe(Flag.withDefault(false)),
   verbose: Flag.Boolean("verbose").pipe(Flag.withDefault(false)),
 }).pipe(
-  Command.withDescription("Verify a Windows desktop artifact's packaged natives load."),
-  Command.withHandler(({ appDir, arch, buildVersion, verbose }) =>
+  Command.withDescription("Verify the Windows installer payload and native runtime."),
+  Command.withHandler(({ appDir, arch, buildVersion, expectWslRuntime, verbose }) =>
     Effect.gen(function* () {
-      yield* verifyWindowsPackagedRuntime({
+      yield* validateWindowsPackagedPayload({
         packagedAppDir: appDir,
         appExecutableName: "EgressCode.exe",
         targetArch: arch,
+        appVersion: buildVersion,
+        expectWslRuntime,
+        requireNativeProbe: true,
         verbose,
       });
       yield* Effect.log(`[verify-windows-desktop-artifact] ${buildVersion} ${appDir} passed.`);

@@ -19,24 +19,28 @@ the version.
   - push tag matching `v*.*.*` for a stable release of an explicit commit
   - scheduled nightly check every 30 minutes
   - manual `workflow_dispatch` with `channel=nightly`
-  - manual `workflow_dispatch` with `channel=preview`, the maintainers' test train. It exercises the release flow up to a draft release (build, sign, notarize, smoke) for a commit that end users must never receive, which is how an unmerged branch or a risky change gets a real release run before it lands. It builds the triggering commit with nightly's versioning under the `preview` prerelease identifier (`0.0.41-preview.<date>.<run>`) and leaves its GitHub prerelease as a draft. It publishes nothing to npm. It stays a draft because a draft has no git tag, and published preview tags hide nightlies from the updater (see [Update feed](#update-feed)). Do not publish a preview draft by hand. Preview is not on the schedule, its desktop builds carry no update feed, and no updater manifest (`latest*.yml`, `nightly*.yml`, blockmaps) is attached, so a stable or nightly install cannot be offered one. The only ways onto a new preview are by hand: the draft release, which maintainers can open, and the run's Actions artifacts. A draft's files are not public, so `ECCODE_CHANNEL=preview` and `ec update --channel preview` see only previews published before this rule, and a fresh `npx ec@preview` fails while npm's `preview` dist-tag names a draft. Rebase a branch onto `main` before dispatching a preview from it. The run uses the branch's own `release.yml`, and an older copy publishes the preview with a tag. The release itself is named as a maintainer test build and its body is a warning rather than generated notes: a changelog of unmerged branch history is not a changelog, and nightly and stable notes are unaffected because each series resolves its previous tag within its own channel. The hosted web app, AUR, and Discord announcements are skipped. Keep it; it costs nothing when idle.
+  - manual `workflow_dispatch` with `channel=preview`, the maintainers' test train. It exercises the release flow up to a draft release (build, sign, notarize, smoke) for a commit that end users must never receive, which is how an unmerged branch or a risky change gets a real release run before it lands. It builds the triggering commit with nightly's versioning under the `preview` prerelease identifier (`0.0.41-preview.<date>.<run>`) and leaves its GitHub prerelease as a draft. It publishes nothing to npm. It stays a draft because a draft has no git tag, and published preview tags hide nightlies from the updater (see [Update feed](#update-feed)). Do not publish a preview draft by hand. Preview is not on the schedule, its desktop builds carry no update feed, and no updater manifest (`latest*.yml`, `nightly*.yml`, blockmaps) is attached, so a stable or nightly install cannot be offered one. The only ways onto a new preview are by hand: the draft release, which maintainers can open, and the run's Actions artifacts. A draft's files are not public, so `ECCODE_CHANNEL=preview` and `ec update --channel preview` see only previews published before this rule, and a fresh `npx ec@preview` fails while npm's `preview` dist-tag names a draft. Rebase a branch onto `main` before dispatching a preview from it. The run uses the branch's own `release.yml`, and an older copy publishes the preview with a tag. The release itself is named as a maintainer test build and its body is a warning rather than generated notes: a changelog of unmerged branch history is not a changelog, and nightly and stable notes are unaffected because each series resolves its previous tag within its own channel. The hosted web app and Discord announcements are skipped. Keep it; it costs nothing when idle.
 - A manual stable release builds the commit of the latest published nightly, not `main` HEAD.
   Nightly is the release candidate: verify the nightly, then promote it. Merges to `main` keep
   landing while you verify and never leak into the stable build.
   - The version defaults to the one the nightly previewed (`0.0.39-nightly.*` ships as `0.0.39`).
     Pass the `version` input to override it, for example for a minor bump.
   - The stable tag is created on the nightly's commit when the GitHub Release is published.
+  - For the first stable promotion after the distribution switch, explicitly pin a nightly built
+    with the new Windows-only metadata layout. Confirm it has both NSIS installers and the merged
+    `nightly.yml`, then create the stable tag on that nightly's commit as described
+    below.
   - Pushing a `vX.Y.Z` tag by hand still works and builds exactly the tagged commit. Use it when
     the commit to ship is not the latest nightly, such as a cherry-picked fix on a release branch.
 - Runs lint, typecheck, and tests alongside artifact builds. Publishing waits for every check.
 - Reads the shared production EC Connect relay URL and Clerk client configuration before packaging clients.
 - Builds the platform-independent JS (server bundle, web client, Electron main) once in the `build_bundle` job and hands it to every platform job as the `js-bundle` artifact; the platform jobs only package it, so no runner rebuilds it.
-- Builds six desktop artifacts in parallel for both channels, each as its own job (`desktop_<platform>_<arch>`, one call of `release-desktop.yml`), gated only on the bundle. macOS and Linux targets build on hardware of their own architecture. Both Windows targets build and sign (with jsign) on a Linux runner, which packages faster than Windows runners, and a Windows job of the target's architecture (`windows-2025` or `windows-11-arm`, the `verify_runner`) runs the packaged natives and the CLI archive. The Windows jobs embed the same-arch Linux CLI archive as the WSL runtime and wait for that artifact partway through, not for the whole Linux job:
-  - macOS `arm64` DMG
-  - macOS `x64` DMG
-  - Linux `x64` and `arm64` AppImage and `.deb`, from one electron-builder run. The `.deb` updates in the app through electron-updater, which installs it with `dpkg`.
-  - Windows `x64` and `arm64` NSIS installer
-- Opens the packaged Linux x64 AppImage (under Xvfb) and macOS arm64 DMG against a seeded database and opens a thread (`scripts/smoke-desktop-app.ts`). A build whose backend or bundle cannot start fails here, so nothing is published. The database in `scripts/fixtures/desktop-launch` is an old snapshot on purpose: the packaged server must migrate it forward, as it does for upgrading users. Do not regenerate it on schema changes.
+- Packages Windows `x64` and `arm64` NSIS installers in `desktop_win_x64` and
+  `desktop_win_arm64`. Each job depends on the shared relay config and the
+  matching Linux CLI archive, which it embeds for WSL. Both package and sign with
+  jsign on Linux. Native verification runs on `windows-2025` and
+  `windows-11-arm` respectively. It checks the packaged payload and runs the
+  CLI archive and resource monitor.
 - Publishes one GitHub Release with all produced files.
   - Stable tags with a suffix after `X.Y.Z` (for example `1.2.3-alpha.1`) are published as GitHub prereleases.
   - Only plain stable `X.Y.Z` releases are marked as the repository's latest release.
@@ -44,7 +48,11 @@ the version.
   - Automatically generated release notes are pinned to the previous tag in the same channel, so stable compares to the previous stable tag and nightly compares to the previous nightly tag.
   - The release job's **Write release notes** step (`scripts/generate-release-notes.ts`) builds the body: a computed header line, a short summary from `gpt-6.1-terra`, and GitHub's generated list folded under `<details>`. It needs the `OPENAI_API_KEY` secret. The desktop update popover shows up to seven highlights and the number of other fixes and performance improvements. Mobile-only commits count toward release totals but cannot be highlights. The offered release's age comes from the update feed's `releaseDate`. The nightly Discord post shows the part above `<details>`. If summary generation fails, the release uses GitHub's generated notes.
 - Includes Electron auto-update metadata (for example `latest*.yml`, `nightly*.yml`, and `*.blockmap`) in release assets.
-- Builds a self-contained CLI archive per platform (`ec-<version>-<platform>-<arch>.tar.gz`, `.zip` on Windows) in the same job as that target's desktop artifact and attaches them to the GitHub Release with a `SHA256SUMS` file, on every channel, for five targets: macOS arm64, Linux x64 and arm64, Windows x64 and arm64. Every archive is smoke-tested on hardware of its own architecture, and every one but the Windows archives is also built and signed there. There is no macOS x64 archive: Node single-executables are unsupported on x64 macOS (the SEA docs list macOS as arm64 only) and the binary segfaults on start; the x64 desktop app is Electron and unaffected.
+- Builds five standalone CLI archives (`ec-<version>-<platform>-<arch>.tar.gz`,
+  `.zip` on Windows) and publishes `SHA256SUMS` from the final bytes.
+  `cli_linux_x64`, `cli_linux_arm64`, and `cli_mac_arm64` run in CLI-only mode.
+  The Windows desktop jobs also produce the matching Windows CLI archives.
+  All five are smoke-tested on target hardware. There is no Intel Mac archive.
   - The archive holds the server as a Node single-executable (`scripts/build-cli-archive.ts`), so unpacking it needs neither Node, npm, nor a compiler. It is the only form in which Egress Code manages a runtime: the desktop's SSH environments, the boot service, `ec update`, and the install scripts all download and verify this archive against `SHA256SUMS`. The `ec` npm package exists for people who run `npx ec` or `npm install -g ec` themselves, and it downloads this same archive too; nothing in the product installs from npm. The `curl | sh` installers are `scripts/install.sh` and `scripts/install.ps1`; the marketing site copies them into its `public/` at build time (`apps/marketing/scripts/stage-install-scripts.mjs`) and serves them at `/install.sh` and `/install.ps1` on the marketing domain.
   - The root `package.json` pins `engines.node` to the exact Node version used by development, CI and standalone executables. Keep it exact: cross-target builds download that version, and native executable builds reject a different host Node version. TEMPORARY: Linux arm64 executables build only on a Linux arm64 host and are injected with postject, because Node's `--build-sea` output cannot load on 16 or 64 KiB page kernels. Revert when [nodejs/node#67048](https://github.com/nodejs/node/issues/67048) is fixed. Runtime changes need a new Egress Code release version because installed runtimes are cached by that version.
   - macOS archives are signed with the Developer ID certificate and notarized when the Apple secrets are present (ad hoc otherwise, which still runs from `curl`/`tar` installs). Windows executables use the same Azure Trusted Signing setup as the installer. Every native addon in the macOS archive is signed too, since the hardened runtime refuses unsigned libraries.
@@ -58,35 +66,6 @@ the version.
   - stable releases are aliased to the `latest` hosted app channel
   - nightly releases are aliased to the `nightly` hosted app channel
 - Signing is optional and auto-detected per platform from secrets.
-
-## Pull request macOS previews
-
-Labeling a PR `preview:mac` publishes a signed, notarized Apple Silicon DMG with EC Connect enabled
-to the rolling `desktop-preview` prerelease, and works for fork PRs. The label is a one-shot request
-for the commit it is applied to: the trusted workflow removes it once the build is in hand, and later
-pushes do not build until a maintainer applies it again. Every signed preview is therefore a
-per-commit maintainer decision, which matters because the result carries the Developer ID signature.
-Vouching a contributor lets their labeled commits be signed; it is not a standing grant. The build is
-split so the Developer ID certificate never shares a job with PR code:
-
-- `.github/workflows/desktop-macos-preview.yml` runs on `pull_request` with no secrets and builds
-  only the JS bundle from the PR (the same `js-bundle` artifact `release.yml` produces).
-- `.github/workflows/desktop-macos-preview-publish.yml` runs on `workflow_run` from `main`. It
-  refuses unless the PR is open, still labeled, its head is the built commit, and the author is a
-  bot, a collaborator, or listed in `.github/VOUCHED.td` (read from the default branch, so a PR cannot vouch
-  for itself). It then packages and signs the bundle through `release-desktop.yml` checked out at
-  `main`, so packaging, native helpers, and the Electron/desktop dependencies come from `main`, not
-  the PR. Only the version and the public EC Connect identifiers in `.env.example` are read from the
-  PR commit, as data, so the signed app's passkey entitlement matches the bundle. A PR that changes
-  packaging must use the `channel=preview` release train above instead.
-
-Before handing the bundle to the signing runner, the trusted workflow validates its ZIP entries
-and accepts only regular files under `server/dist` and `desktop/dist-electron`, plus the directory
-entries that lead to those roots. The artifact cannot
-overwrite packaging code or installed dependencies. The bundle is copied into the app, never executed,
-on the signing runner. The
-`pull_request_target` cleanup job in the publish workflow removes the download when the PR closes, or
-when the label is removed by hand before a build consumed it, and never checks out PR code.
 
 ## Required release credentials
 
@@ -300,22 +279,26 @@ Legacy cleanup, on the same disposable stage:
 
 ## Marketing site deployment
 
-On nightly releases, the release workflow builds the same commit as a staged
-production deployment of the marketing site's Vercel project while the desktop
-jobs run, and promotes it with `vercel promote` after the release is published.
-Stable releases do not deploy the marketing site because they can promote an
-older nightly commit.
+[Marketing](../../.github/workflows/marketing.yml) deploys independently of
+product releases. It runs on trusted `main` pushes that affect marketing or
+its installer scripts and can also be dispatched manually from `main`.
+A manual run stages and smoke-tests a candidate by default. Enable `promote`
+to make that candidate live. The smoke test compares both served install scripts
+byte-for-byte with the source scripts and requests all four legal pages.
 
-The job looks up the `eccode-marketing` project using the existing `VERCEL_TOKEN`
-and `VERCEL_ORG_ID` secrets. It also respects the optional `VERCEL_TEAM_SLUG`
-variable. The Vercel project's root directory must be `apps/marketing`.
-Git deployments remain disabled in `apps/marketing/vercel.ts`.
+The workflow uses `VERCEL_TOKEN`, `VERCEL_ORG_ID` and optionally
+`VERCEL_TEAM_SLUG`. If Vercel Deployment Protection is enabled for candidates,
+set `VERCEL_MARKETING_AUTOMATION_BYPASS_SECRET` to the project's bypass secret.
+Set the `eccode-marketing` project root to `apps/marketing` and keep Git
+deployments disabled in `apps/marketing/vercel.ts`. If the build cannot read
+the GitHub repository anonymously, configure a read-only `GITHUB_TOKEN` in
+the marketing project's Vercel build environment.
 
 ## Mobile TestFlight and store releases
 
 Merges to main publish compatible OTAs and build iOS prereleases with the `testflight`
 profile at version `3.0.0`. Build numbers increment automatically. The committed app
-version remains the App Store release version; Android keeps using that version.
+version remains the App Store release version.
 
 To release iOS, dispatch **Mobile EAS Production** with `mode=build`,
 `profile=production`, `platform=ios`, and the intended version, such as `2.0.1`.
@@ -333,26 +316,6 @@ selected profile's version. Before releasing `3.0.0` to the App Store, advance
 `build.testflight.env.ECCODE_MOBILE_VERSION` in `apps/mobile/eas.json` to the next
 unreleased major and get its first beta build approved.
 
-## Android APK mirror
-
-`.github/workflows/mobile-android-apk.yml` checks the Google Play Alpha closed-testing
-track hourly. Each new beta gets one `android-beta-<build-number>` prerelease
-containing its APK. Unchanged checks publish nothing, and interrupted draft
-uploads resume on the next check.
-
-Normal Nightly releases include the newest processed internal-testing APK available
-when the release publishes. Internal builds do not create separate Android releases.
-If Play credentials or a processed APK are unavailable, or the download takes more
-than five minutes, the Nightly can still publish without an APK. Android submissions
-continue to go to internal testing; promote a build to Alpha to publish it as a beta.
-
-The APK is the universal APK Play generates and signs from the
-uploaded bundle, so no signing key lives in GitHub. The job skips itself until
-`GOOGLE_PLAY_SERVICE_ACCOUNT_JSON` holds a Play service account key with the "Release to
-production, exclude devices, and use Play App Signing" permission, which downloading generated
-APKs requires. The job reads tracks without opening a Play edit, so it can share the service
-account EAS Submit uses.
-
 ## Hosted web app release deployment
 
 The hosted app is intentionally not deployed by Vercel's Git integration. The
@@ -360,7 +323,10 @@ web project disables automatic Git deployments in `apps/web/vercel.ts` via
 `git.deploymentEnabled: false`. `.github/workflows/release.yml` builds the web
 app with Vercel CLI as a staged production deployment (`--skip-domain`) while
 the desktop jobs run, and aliases the channel domains to it after the GitHub
-Release succeeds.
+Release succeeds. Before aliasing, CI requests the extensionless Apple universal
+link file and checks it against the checked-in JSON, including every iOS app
+identifier. For a protected candidate, configure
+`VERCEL_WEB_AUTOMATION_BYPASS_SECRET` for the web project.
 
 Required GitHub Actions secrets:
 
@@ -493,7 +459,7 @@ pointer miss it too, because their API scan runs only when the feed has no night
 log lists the tags in the feed. The usual cause is a preview dispatched from a branch that was not
 rebased onto `main`. Delete the tags nothing needs with `git push origin :refs/tags/<tag>`.
 Converting a release to a draft keeps its tag, so it does not help. To keep this from happening,
-anything users should not be offered stays a draft or uses one rolling tag, like `desktop-preview`.
+anything users should not be offered as an update stays a draft.
 
 To pull a bad nightly, delete its release and tag, then run
 `gh release delete-asset update-feed nightly.json`. Installs fall back to the feed until the next
@@ -516,12 +482,9 @@ switch in Settings reads that tag and refuses an older desktop build.
   - `ECCODE_DESKTOP_UPDATE_REPOSITORY` (format `owner/repo`), if set.
   - otherwise `GITHUB_REPOSITORY` from GitHub Actions.
 - Required release assets for updater:
-  - platform installers (`.exe`, `.dmg`, `.AppImage`, `.deb`, plus macOS `.zip` for Squirrel.Mac update payloads)
-  - channel metadata: `latest*.yml` for stable releases, `nightly*.yml` for nightly releases
-  - `*.blockmap` files (used for differential downloads)
-- macOS metadata note:
-  - `electron-updater` reads `latest-mac.yml` on stable and `nightly-mac.yml` on nightly, for both Intel and Apple Silicon.
-  - The workflow merges the per-arch mac manifests into one channel-specific mac manifest before publishing the GitHub Release.
+  - Windows `x64` and `arm64` NSIS installers (`.exe`)
+  - `latest.yml` for stable or `nightly.yml` for nightly, merged from the two Windows architectures
+  - Windows `*.blockmap` files for differential downloads
 
 ### Windows payload topology and update validation
 
@@ -532,7 +495,7 @@ paths below `resources/server.asar.unpacked`. The Windows-native backend reads
 the archive in place through Electron. Packaged Windows builds also ship
 `resources/wsl-runtime.tar.gz` plus its SHA-256 sidecar: the Linux CLI archive
 (`ec-<version>-linux-<arch>.tar.gz`, the same arch as the Windows host) built
-by the Linux desktop job and handed to the Windows desktop build as
+by the matching Linux CLI job and handed to the Windows desktop build as
 `--wsl-runtime`, copied in verbatim so WSL runs the exact bytes a Linux user
 downloads. WSL verifies and extracts that archive
 into `~/.ec/wsl-runtime/sha256-<archive-digest>` inside the selected distro,
@@ -598,11 +561,10 @@ There is no dry-run tag path. Pushing any accepted non-nightly tag, including
 `github.com/ElGodMES/EgressCode`, and can commit a version bump to `main` in the finalize job. Do not push a test tag
 to validate the workflow.
 
-The workflow has no non-publishing `workflow_dispatch` mode. Use normal CI or local quality gates to
-validate checks and builds without shipping. To exercise the complete release graph at lower stable
-risk, manually dispatch `channel=nightly`; this still publishes a real nightly npm package, GitHub
-prerelease, desktop updater release, hosted nightly alias, and marketing site, but it does not update stable app aliases or
-commit a version bump to `main`. Only run it when a real nightly release is acceptable.
+Use `workflow_dispatch` with `channel=preview` to exercise packaging, signing,
+verification, and draft release assembly without publishing a release or npm
+package. Do not publish the draft. A manual nightly is a live release and does
+not deploy marketing.
 
 Manual `channel=stable` is also a real stable-channel release. Omitting signing secrets only makes
 platform artifacts unsigned; it does not prevent publication.
@@ -622,63 +584,17 @@ is workstation-specific, not a requirement for other maintainers.
 
 This handoff does not change GitHub publication or the desktop builder's behavior.
 
-## 2) Apple signing + notarization setup (macOS)
+## 2) Apple signing and notarization for the macOS CLI
 
-Required secrets used by the workflow:
+Export the Developer ID Application certificate and private key as a
+password-protected `.p12`. Store its base64 as `CSC_LINK` and the export password
+as `CSC_KEY_PASSWORD`. Set `APPLE_API_KEY` to the raw App Store Connect Team API
+key (the `.p8` contents), and set `APPLE_API_KEY_ID` and `APPLE_API_ISSUER`.
 
-- `CSC_LINK`
-- `CSC_KEY_PASSWORD`
-- `APPLE_API_KEY`
-- `APPLE_API_KEY_ID`
-- `APPLE_API_ISSUER`
-- `MACOS_PROVISIONING_PROFILE` (base64-encoded provisioning profile with Associated Domains)
-
-Required repository variables:
-
-- `APPLE_TEAM_ID`
-
-Optional repository variables:
-
-- `CLERK_PASSKEY_RP_DOMAINS`: comma-separated RP-domain override. By default, the build derives the
-  domain from the production Clerk publishable key.
-
-Checklist:
-
-1. Apple Developer account access:
-   - Team has rights to create Developer ID certificates.
-2. Create an explicit App ID for `com.egresscode.app` and enable Associated Domains.
-3. Create a `Developer ID Application` certificate and a compatible provisioning profile for that
-   App ID with Associated Domains enabled.
-4. Export the certificate + private key as `.p12` from Keychain.
-5. Base64-encode the `.p12` and store as `CSC_LINK`.
-6. Base64-encode the provisioning profile and store it as `MACOS_PROVISIONING_PROFILE`.
-7. Store the `.p12` export password as `CSC_KEY_PASSWORD`, and set `APPLE_TEAM_ID` to the
-   10-character Apple Developer Team ID.
-8. In App Store Connect, create an API key (Team key).
-9. Add API key values:
-   - `APPLE_API_KEY`: contents of the downloaded `.p8`
-   - `APPLE_API_KEY_ID`: Key ID
-   - `APPLE_API_ISSUER`: Issuer ID
-10. Complete the Clerk Native API and AASA setup in [EC Connect setup](./connect-setup.md#desktop-passkeys).
-11. Re-run a tag release and confirm macOS artifacts are signed/notarized and contain the expected
-    `com.apple.developer.associated-domains` entitlement.
-
-Notes:
-
-- `APPLE_API_KEY` is stored as raw key text in secrets.
-- The workflow writes it to a temporary `AuthKey_<id>.p8` file at runtime.
-- The workflow decodes `MACOS_PROVISIONING_PROFILE`, validates it with `security cms`, and passes it
-  to the desktop packager.
-- In-app browser passkeys depend on the same profile. The packager adds each entitlement only when
-  the profile grants it, because macOS will not launch an app that claims more than its profile
-  allows. The build log reports which ones it enabled.
-  - `keychain-access-groups` (`<TEAM_ID>.com.egresscode.app.webauthn`) enables Touch ID passkeys.
-    Profiles that grant the team's keychain groups (`<TEAM_ID>.*`) cover it.
-  - `com.apple.developer.web-browser.public-key-credential` lets the system passkey sheet (iCloud
-    Keychain, password managers, phones, security keys) serve any site. Apple grants it as a
-    managed capability: the Account Holder requests it through the
-    [macOS Browsers Passkeys form](https://developer.apple.com/contact/request/macos-browsers-passkeys/).
-    After approval, regenerate the profile and update `MACOS_PROVISIONING_PROFILE`.
+The CLI-only job imports the certificate, signs the ARM64 CLI and its native
+addons, and waits for Apple to accept notarization before uploading the
+archive. No Electron provisioning profile or desktop entitlements are needed
+for this archive. iPhone signing remains part of the separate EAS workflow.
 
 ## 3) Azure Trusted Signing setup (Windows)
 
@@ -724,10 +640,8 @@ Checklist:
 
 ## 5) Troubleshooting
 
-- macOS build unsigned when expected signed:
-  - Check all Apple secrets plus `APPLE_TEAM_ID` are populated and non-empty.
-  - Confirm the provisioning profile belongs to `APPLE_TEAM_ID.com.egresscode.app` and includes
-    Associated Domains.
+- macOS CLI archive unsigned when expected signed:
+  - Check the Developer ID certificate and export password, and the three Apple notarization secrets.
 - Windows build unsigned when expected signed:
   - Check all Azure ATS and auth secrets are populated and non-empty.
 - Build fails with signing error:

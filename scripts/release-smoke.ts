@@ -21,7 +21,6 @@ const workspaceFiles = [
   "apps/mobile/modules/ec-source-text/package.json",
   "apps/mobile/modules/ec-review-diff/package.json",
   "apps/mobile/modules/ec-terminal/package.json",
-  "apps/marketing/package.json",
   "infra/relay/package.json",
   "oxlint-plugin-eccode/package.json",
   "packages/client-runtime/package.json",
@@ -78,48 +77,6 @@ function copyWorkspaceManifestFixture(targetRoot: string): void {
   if (NodeFS.existsSync(patchesDirectory)) {
     NodeFS.cpSync(patchesDirectory, NodePath.resolve(targetRoot, "patches"), { recursive: true });
   }
-}
-
-function writeMacManifestFixtures(targetRoot: string): { arm64Path: string; x64Path: string } {
-  const assetDirectory = NodePath.resolve(targetRoot, "release-assets");
-  NodeFS.mkdirSync(assetDirectory, { recursive: true });
-
-  const arm64Path = NodePath.resolve(assetDirectory, "latest-mac.yml");
-  const x64Path = NodePath.resolve(assetDirectory, "latest-mac-x64.yml");
-
-  NodeFS.writeFileSync(
-    arm64Path,
-    `version: 9.9.9-smoke.0
-files:
-  - url: EgressCode-9.9.9-smoke.0-arm64.zip
-    sha512: arm64zip
-    size: 125621344
-  - url: EgressCode-9.9.9-smoke.0-arm64.dmg
-    sha512: arm64dmg
-    size: 131754935
-path: EgressCode-9.9.9-smoke.0-arm64.zip
-sha512: arm64zip
-releaseDate: '2026-03-08T10:32:14.587Z'
-`,
-  );
-
-  NodeFS.writeFileSync(
-    x64Path,
-    `version: 9.9.9-smoke.0
-files:
-  - url: EgressCode-9.9.9-smoke.0-x64.zip
-    sha512: x64zip
-    size: 132000112
-  - url: EgressCode-9.9.9-smoke.0-x64.dmg
-    sha512: x64dmg
-    size: 138148807
-path: EgressCode-9.9.9-smoke.0-x64.zip
-sha512: x64zip
-releaseDate: '2026-03-08T10:36:07.540Z'
-`,
-  );
-
-  return { arm64Path, x64Path };
 }
 
 function writeWindowsManifestFixtures(
@@ -242,10 +199,16 @@ try {
     },
   );
 
-  NodeChildProcess.execFileSync("vp", ["install", "--lockfile-only", "--ignore-scripts"], {
-    cwd: tempRoot,
-    stdio: "inherit",
-  });
+  NodeChildProcess.execFileSync(
+    process.execPath,
+    [
+      NodePath.resolve(repoRoot, "node_modules/vite-plus/bin/vp"),
+      "install",
+      "--lockfile-only",
+      "--ignore-scripts",
+    ],
+    { cwd: tempRoot, stdio: "inherit" },
+  );
 
   const lockfile = NodeFS.readFileSync(NodePath.resolve(tempRoot, "pnpm-lock.yaml"), "utf8");
   assertContains(lockfile, "lockfileVersion:", "Expected pnpm-lock.yaml to be regenerated.");
@@ -293,7 +256,6 @@ try {
     "Expected nightly metadata to include the short commit SHA in the release name.",
   );
 
-  const { arm64Path, x64Path } = writeMacManifestFixtures(tempRoot);
   const { arm64Path: winArm64Path, x64Path: winX64Path } = writeWindowsManifestFixtures(
     tempRoot,
     "latest",
@@ -318,19 +280,6 @@ try {
       stdio: "inherit",
     },
   );
-
-  const mergedManifest = NodeFS.readFileSync(arm64Path, "utf8");
-  assertContains(
-    mergedManifest,
-    "EgressCode-9.9.9-smoke.0-arm64.zip",
-    "Merged manifest is missing the arm64 asset.",
-  );
-  assertContains(
-    mergedManifest,
-    "EgressCode-9.9.9-smoke.0-x64.zip",
-    "Merged manifest is missing the x64 asset.",
-  );
-  assertMissing(x64Path, "Release smoke unexpectedly kept the x64 macOS updater manifest.");
 
   const mergedWindowsManifest = NodeFS.readFileSync(mergedWindowsManifestPath, "utf8");
   assertContains(
