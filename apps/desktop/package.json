@@ -1,6 +1,6 @@
 {
   "name": "@egresscode/desktop",
-  "version": "0.1.38",
+  "version": "0.1.39",
   "private": true,
   "type": "module",
   "main": "dist-electron/boot.cjs",
