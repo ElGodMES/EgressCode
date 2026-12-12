@@ -216,6 +216,17 @@ describe("MissionControlChecklistDag", () => {
         text: "Wire adaptive execution view models",
         status: "completed",
         owner: "Coder",
+        candidateReview: { status: "pending", targetReceiptId: "a".repeat(64) },
+        checkoutEvidence: {
+          runId: "checkout",
+          root: "/leader",
+          baseSha: "base",
+          headSha: "head",
+          digest: "b".repeat(64),
+          recordedAt: "2026-11-24T03:10:00.000Z",
+          outcome: "passed",
+          freshness: "stale",
+        },
         verificationEvidence: [
           {
             kind: "test",
@@ -287,16 +298,30 @@ describe("MissionControlChecklistDag", () => {
 
     // VerificationEvidence badges, counts, and kinds
     expect(html).toContain('data-verification-status="verified"');
-    expect(html).toContain("2 checks verified");
+    expect(html).toContain("Other checks · Passed");
+    expect(html).toContain(
+      'data-verification-scope="candidate" data-verification-status="pending"',
+    );
+    expect(html).toContain('data-verification-scope="checkout" data-verification-status="stale"');
     expect(html).toContain('data-verification-kind="test"');
     expect(html).toContain('data-verification-kind="typecheck"');
     expect(html).toContain('data-verification-status="failed"');
-    expect(html).toContain("1 check failed");
+    expect(html).toContain("Other checks · Failed");
     expect(html).toContain('data-verification-kind="lint"');
     expect(html).toContain('data-verification-status="unverified"');
     expect(html).toContain("Unverified");
-    expect(html).toContain("1 verified");
-    expect(html).toContain("3 unverified");
+    expect(html).not.toContain("1 verified");
+    expect(html).toContain("4 unverified");
+    const compact = renderToStaticMarkup(
+      <MissionControlChecklistDag
+        environmentId={environmentId}
+        threadId={threadId}
+        checklist={checklist}
+        receipts={[]}
+      />,
+    );
+    expect(compact).not.toContain("1 verified");
+    expect(compact).toContain("4 unverified");
   });
 
   it("renders compact single-line rows by default and hides list when defaultChecklistExpanded is false", () => {

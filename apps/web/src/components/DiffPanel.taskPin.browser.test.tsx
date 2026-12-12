@@ -176,7 +176,7 @@ import { useDiffPanelSessionStore, useDiffPanelStore } from "~/diffPanelStore";
 import { selectThreadRightPanelState, useRightPanelStore } from "~/rightPanelStore";
 
 const cwd = "/project-worktree";
-const BASE_SHA = "abcdef1234567890";
+const BASE_SHA = "abcdef1234567890".repeat(2) + "abcdef12";
 const UTF8_FILE = "apps/web/src/components/résumé.tsx";
 const SECOND_FILE = "apps/web/src/diffPanelStore.ts";
 
@@ -220,7 +220,7 @@ function makeReceipt(): CompletionReceiptSummary {
     taskId: NodeId.make("task-1"),
     childThreadId: ThreadId.make("child-thread-1"),
     checklistItemId: "p3-6",
-    ownerRole: "Designer",
+    ownerRole: "Coder",
     baseSha: BASE_SHA,
     headSha: "fedcba9876543210",
     root: cwd,
@@ -249,7 +249,7 @@ function makeReceipt(): CompletionReceiptSummary {
   };
 }
 
-function setup() {
+function setup(verifyCmd = "vp test run") {
   const reset = () => {
     useDiffPanelStore.setState({
       byThreadKey: {},
@@ -321,10 +321,19 @@ function setup() {
         status: "completed",
         baseSha: BASE_SHA,
         files: [UTF8_FILE, SECOND_FILE],
-        verifyCmd: "vp test run",
+        verifyCmd,
       },
     ],
-    receipts: [makeReceipt()],
+    receipts: [
+      {
+        ...makeReceipt(),
+        id: "review-receipt",
+        ownerRole: "Reviewer",
+        checks: [],
+        completedAt: "2026-10-31T12:00:00Z",
+      },
+      makeReceipt(),
+    ],
   };
   state.scratchpad = Atom.make(AsyncResult.success(scratchpadValue));
   state.config = Atom.make(null);
@@ -433,6 +442,105 @@ it("renders the task-pin banner, toggles scoped/all files, opens the receipt she
     kind: "branch",
     baseRef: "origin/main",
   });
+});
+
+it.each([true, false])(
+  "keeps empty pins scoped and uses stored full verification when matched: %s",
+  async (matchesStored) => {
+    const verifyCmd = "x".repeat(2_000);
+    using context = setup(matchesStored ? verifyCmd : "other command");
+    useDiffPanelStore.getState().selectTaskPin(context.threadRef, {
+      checklistItemId: "p3-6",
+      taskLabel: "Empty pin",
+      baseSha: BASE_SHA,
+      files: [],
+      verifyCmd,
+    });
+    state.verifyHandler = async (input) => ({
+      _tag: "Success",
+      value: {
+        runId: input.runId,
+        cwd,
+        status: "passed",
+        startedAt: "2026-10-30T12:00:00Z",
+        completedAt: "2026-10-30T12:00:01Z",
+        checks: [],
+        diagnostics: [],
+        truncated: false,
+        ...(input.scopedOnly || input.baseRef !== undefined || input.verifyCmd !== undefined
+          ? {}
+          : {
+              checkoutEvidence: {
+                runId: input.runId,
+                root: cwd,
+                baseSha: BASE_SHA,
+                headSha: "current-head",
+                digest: "a".repeat(64),
+                outcome: "passed" as const,
+                freshness: "current" as const,
+                recordedAt: "2026-10-30T12:00:01Z",
+              },
+            }),
+      },
+    });
+    const refresh = vi.spyOn(context.registry, "refresh");
+    await using screen = await render(
+      <RegistryContext.Provider value={context.registry}>
+        <DiffPanel composerDraftTarget={context.threadRef} workspaceMutationId="mut-1" visible />
+      </RegistryContext.Provider>,
+    );
+    const verify = screen.getByRole("button", { name: "Verify This Diff" });
+    await userEvent.click(verify);
+    await vi.waitFor(() => expect(state.verifyCalls).toHaveLength(1));
+    expect(state.verifyCalls[0]).toMatchObject({
+      cwd,
+      baseRef: BASE_SHA,
+      verifyCmd,
+      scopedOnly: true,
+    });
+    expect(state.verifyCalls[0]).not.toHaveProperty("paths");
+    await userEvent.click(screen.getByRole("button", { name: "Include all workspace files" }));
+    await userEvent.click(verify);
+    await vi.waitFor(() => expect(state.verifyCalls).toHaveLength(2));
+    expect(state.verifyCalls[1]).toEqual({
+      cwd,
+      runId: expect.any(String),
+      threadId: context.threadRef.threadId,
+      checklistItemId: "p3-6",
+      scopedOnly: false,
+      ...(matchesStored ? {} : { baseRef: BASE_SHA, verifyCmd }),
+    });
+    if (!matchesStored) {
+      await expect
+        .element(screen.getByText("Integrated checkout · Passed"))
+        .not.toBeInTheDocument();
+      return;
+    }
+    await expect.element(screen.getByText("Integrated checkout · Passed")).toBeVisible();
+    expect(refresh).toHaveBeenCalledWith(state.scratchpad);
+    await screen.rerender(
+      <RegistryContext.Provider value={context.registry}>
+        <DiffPanel composerDraftTarget={context.threadRef} workspaceMutationId="mut-2" visible />
+      </RegistryContext.Provider>,
+    );
+    await expect.element(screen.getByText("Integrated checkout · Stale")).toBeVisible();
+  },
+);
+
+it("blocks verification requested through the diff panel when the connection lacks the grant", async () => {
+  using context = setup();
+  state.verifyPermission = Atom.make(false);
+  state.verifyHandler = async () => {
+    throw new Error("Denied verification was dispatched");
+  };
+  useDiffPanelSessionStore.getState().requestVerifyDiff(context.threadRef);
+  await using screen = await render(
+    <RegistryContext.Provider value={context.registry}>
+      <DiffPanel composerDraftTarget={context.threadRef} workspaceMutationId="mut-1" visible />
+    </RegistryContext.Provider>,
+  );
+  await expect.element(screen.getByRole("button", { name: "Verify This Diff" })).toBeDisabled();
+  expect(state.verifyCalls).toEqual([]);
 });
 
 it("runs Verify This Diff, cancels an in-flight run, renders deterministic exit-code badges, and marks stale on workspace mutation", async () => {

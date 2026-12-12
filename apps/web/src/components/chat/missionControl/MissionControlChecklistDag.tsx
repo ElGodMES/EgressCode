@@ -3,11 +3,13 @@ import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { useAtomCommand } from "~/state/use-atom-command";
 import {
   buildChecklistHierarchyTree,
+  checkoutVerificationStatus,
   deriveAdaptiveDecisionViewModel,
   deriveChecklistDagState,
   deriveExecutionModeTransitionViewModels,
   deriveExecutionTelemetryViewModel,
   flattenVisibleChecklistTree,
+  summarizeVerificationEvidence,
   type AdaptiveDecisionViewModel,
   type ChecklistDagExecutionStatus,
   type DerivedChecklistDagItem,
@@ -655,6 +657,7 @@ function ChecklistDagItemRow({
     lessonDistillationStatus,
     distilledLessonId,
     verificationSummary,
+    verificationScopes,
   } = dagItem;
   const blockingSet = new Set(blockingIds);
   const files = item.files ?? [];
@@ -682,15 +685,32 @@ function ChecklistDagItemRow({
         ? breakerSummaryLines.slice(0, 3).join("\n")
         : normalizedBreakerSummary
       : null;
+  const { child, candidate, checkout, other } = verificationScopes;
+  const otherSummary = summarizeVerificationEvidence(other);
   const showVerificationBadge =
-    verificationSummary.totalCount > 0 ||
-    executionStatus === "completed" ||
-    executionStatus === "failed";
+    otherSummary.totalCount > 0 ||
+    (child.summary.totalCount === 0 &&
+      candidate === null &&
+      checkout === null &&
+      (executionStatus === "completed" || executionStatus === "failed"));
+  const childStatus = child.summary.status;
+  const checkoutStatus = checkout === null ? null : checkoutVerificationStatus(checkout);
+  const scopeVariant = (status: string) =>
+    status === "passed" || status === "verified"
+      ? "success"
+      : status === "failed"
+        ? "error"
+        : "outline";
   const showLessonBadge =
     lessonDistillationStatus === "required" || lessonDistillationStatus === "distilled";
   const shortLessonId = distilledLessonId ? distilledLessonId.trim().slice(0, 8) || null : null;
   const showVerificationRow =
-    showVerificationBadge || verificationRetryCount > 0 || showLessonBadge;
+    showVerificationBadge ||
+    child.summary.totalCount > 0 ||
+    candidate !== null ||
+    checkout !== null ||
+    verificationRetryCount > 0 ||
+    showLessonBadge;
 
   const statusLabel = (value: ChecklistDagExecutionStatus): string => {
     switch (value) {
@@ -1048,34 +1068,93 @@ function ChecklistDagItemRow({
             {showVerificationRow ? (
               <div
                 data-slot="checklist-verification-row"
-                className="flex min-w-0 max-w-full flex-wrap items-center gap-1"
+                className="flex min-w-0 max-w-full flex-wrap items-center gap-1 [&>*]:h-auto [&>*]:min-h-5 [&>*]:max-w-full [&>*]:py-1 [&>*]:whitespace-normal [&>*]:[overflow-wrap:anywhere] sm:[&>*]:min-h-4"
               >
+                {child.summary.totalCount > 0 ? (
+                  <Badge
+                    size="sm"
+                    variant={scopeVariant(childStatus)}
+                    data-verification-scope="child"
+                    data-verification-status={childStatus}
+                  >
+                    {gt("Child receipt · {status}", {
+                      status:
+                        childStatus === "verified"
+                          ? gt("Passed")
+                          : childStatus === "failed"
+                            ? gt("Failed")
+                            : gt("Partial, unverified"),
+                    })}
+                  </Badge>
+                ) : null}
+                {candidate !== null ? (
+                  <Badge
+                    size="sm"
+                    variant={scopeVariant(candidate.status)}
+                    data-verification-scope="candidate"
+                    data-verification-status={candidate.status}
+                  >
+                    {gt("Candidate review · {status}", {
+                      status:
+                        candidate.status === "passed"
+                          ? gt("Passed")
+                          : candidate.status === "failed"
+                            ? gt("Failed")
+                            : candidate.status === "pending"
+                              ? gt("Pending")
+                              : gt("Stale"),
+                    })}
+                  </Badge>
+                ) : null}
+                {checkoutStatus !== null ? (
+                  <Badge
+                    size="sm"
+                    variant={scopeVariant(checkoutStatus)}
+                    data-verification-scope="checkout"
+                    data-verification-status={checkoutStatus}
+                  >
+                    {gt("Integrated checkout · {status}", {
+                      status:
+                        checkoutStatus === "passed"
+                          ? gt("Passed")
+                          : checkoutStatus === "failed"
+                            ? gt("Failed")
+                            : checkoutStatus === "stale"
+                              ? gt("Stale")
+                              : gt("Freshness unknown"),
+                    })}
+                  </Badge>
+                ) : null}
                 {showVerificationBadge ? (
                   <>
                     <Badge
                       size="sm"
                       variant={
-                        verificationSummary.status === "verified"
+                        otherSummary.status === "verified"
                           ? "success"
-                          : verificationSummary.status === "failed"
+                          : otherSummary.status === "failed"
                             ? "error"
                             : "outline"
                       }
+                      data-verification-scope={other.length > 0 ? "other" : undefined}
                       data-slot="checklist-verification-badge"
-                      data-verification-status={verificationSummary.status}
+                      data-verification-status={otherSummary.status}
                     >
-                      {verificationSummary.status === "verified" ? (
+                      {otherSummary.status === "verified" ? (
                         <ShieldCheckIcon aria-hidden="true" />
-                      ) : verificationSummary.status === "failed" ? (
+                      ) : otherSummary.status === "failed" ? (
                         <ShieldAlertIcon aria-hidden="true" />
                       ) : null}
                       <span>
-                        {verificationSummary.status === "unverified"
+                        {otherSummary.status === "unverified"
                           ? gt("Unverified")
-                          : verificationSummary.label}
+                          : gt("Other checks · {status}", {
+                              status:
+                                otherSummary.status === "verified" ? gt("Passed") : gt("Failed"),
+                            })}
                       </span>
                     </Badge>
-                    {verificationSummary.kinds.map((kind) => (
+                    {otherSummary.kinds.map((kind) => (
                       <Badge key={kind} size="sm" variant="outline" data-verification-kind={kind}>
                         {evidenceKindLabel(kind)}
                       </Badge>
@@ -1445,7 +1524,9 @@ export function MissionControlChecklistDag({
     else if (dagItem.verificationSummary.status === "failed") failedVerificationCount += 1;
     else unverifiedCount += 1;
   }
-  const hasVerificationSignals = verifiedCount > 0 || failedVerificationCount > 0;
+  const hasVerificationSignals = dagItems.some(
+    ({ verificationSummary }) => verificationSummary.totalCount > 0,
+  );
 
   const toggleParentCollapse = (parentId: string) => {
     updateScopedUiState((current) => {

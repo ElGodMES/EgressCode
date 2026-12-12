@@ -1,10 +1,13 @@
 import { useAtomValue } from "@effect/atom-react";
+import { buildTaskPinVerificationInput } from "@egresscode/client-runtime/mission-control";
 import type {
   CompletionReceiptSummary,
   EnvironmentId,
   ReviewDiagnosticItem,
   ReviewDiagnosticSeverity,
   ReviewDiffPreviewInput,
+  ReviewVerifyDiffInput,
+  OrchestrationV2ThreadScratchpadItem,
   ReviewVerifyDiffResult,
   ThreadId,
 } from "@egresscode/contracts";
@@ -290,6 +293,44 @@ export function clearReviewTaskPin(threadKey: string): void {
   appAtomRegistry.set(reviewSelectedSectionIdByThreadKeyAtom(threadKey), CHANGES_SECTION_ID);
 }
 
+export function buildReviewVerificationInput(
+  cwd: string,
+  taskPin: Pick<
+    ReviewTaskPin,
+    "baseSha" | "checklistItemId" | "verifyCmd" | "files" | "includeAllWorkspaceFiles"
+  > | null,
+  storedItem?: Pick<OrchestrationV2ThreadScratchpadItem, "id" | "baseSha" | "verifyCmd">,
+): Omit<ReviewVerifyDiffInput, "runId" | "threadId"> {
+  return taskPin === null ? { cwd } : buildTaskPinVerificationInput(cwd, taskPin, storedItem);
+}
+
+export function resolveReviewVerificationCwd(
+  taskPin: Pick<ReviewTaskPin, "includeAllWorkspaceFiles"> | null,
+  selectedThreadCwd: string | null,
+  effectiveCwd: string | null,
+): string | null {
+  return taskPin?.includeAllWorkspaceFiles ? selectedThreadCwd : effectiveCwd;
+}
+
+export function reviewVerificationAction(
+  canVerifyDiff: boolean,
+  verifyCwd: string | null,
+): "denied" | "unavailable" | "available" {
+  return !canVerifyDiff ? "denied" : verifyCwd === null ? "unavailable" : "available";
+}
+
+export function buildTaskVerificationAccessibilityLabel(
+  rowParts: ReadonlyArray<string | null>,
+  scopeLabels: ReadonlyArray<string | null>,
+): string {
+  return [...rowParts, ...scopeLabels].filter((part) => part !== null).join(" · ");
+}
+
+export const taskVerificationBadgeTextProps = {
+  allowFontScaling: true,
+  className: "max-w-full shrink rounded-full bg-subtle px-2 py-0.5 text-2xs",
+} as const;
+
 export function buildReviewVerificationScopeKey(
   cwd: string | null,
   taskPin: ReviewTaskPin | null,
@@ -298,6 +339,7 @@ export function buildReviewVerificationScopeKey(
     cwd,
     taskPin?.checklistItemId ?? null,
     taskPin?.baseSha ?? null,
+    taskPin?.verifyCmd ?? null,
     taskPin?.includeAllWorkspaceFiles ?? true,
     taskPin?.includeAllWorkspaceFiles ? [] : (taskPin?.files ?? []),
   ]);

@@ -12,6 +12,8 @@ import { NodeId, ThreadId } from "@egresscode/contracts";
 
 import {
   buildChecklistHierarchyTree,
+  checkoutVerificationStatus,
+  deriveVerificationScopes,
   deriveAdaptiveDecisionViewModel,
   deriveChecklistDagState,
   deriveExecutionModeTransitionViewModels,
@@ -55,7 +57,185 @@ const receipt = (checklistItemId: string): CompletionReceiptSummary => ({
   completedAt: "2026-12-01T00:00:00.000Z",
 });
 
+describe("deriveVerificationScopes", () => {
+  const checkout = {
+    runId: "verify-1",
+    root: "/leader",
+    baseSha: "abc",
+    headSha: "def",
+    digest: "a".repeat(64),
+    recordedAt: "2026-12-01T00:00:00.000Z",
+    outcome: "passed",
+    freshness: "current",
+  } as const;
+
+  it.each(["pending", "passed", "failed", "stale"] as const)(
+    "keeps a %s candidate distinct from revision checks",
+    (status) => {
+      const implementation = receipt("task");
+      const historical = implementation.checks[0]!;
+      const current = { ...historical, source: "lint" as const, editEpoch: 2 };
+      const candidateReview = { status, targetReceiptId: "b".repeat(64) };
+      const other = {
+        kind: "test",
+        passed: true,
+        summary: "Focused tests",
+        recordedAt: implementation.completedAt,
+      } as const;
+      const scopes = deriveVerificationScopes(
+        {
+          ...checklistItem("task", "completed"),
+          candidateReview,
+          checkoutEvidence: checkout,
+          verificationEvidence: [
+            other,
+            { ...other, kind: "completion_receipt", receiptId: "older" },
+            { ...other, kind: "diff_verified", candidateReceiptId: "c".repeat(64) },
+          ],
+        },
+        { ...implementation, finalEditEpoch: 2, checks: [historical, current] },
+      );
+      const [entry] = deriveChecklistDagState(
+        [{ ...checklistItem("task", "completed"), candidateReview, checkoutEvidence: checkout }],
+        [implementation],
+      );
+      expect(entry?.verificationSummary.status).toBe(
+        status === "passed" ? "verified" : status === "failed" ? "failed" : "unverified",
+      );
+      expect(scopes).toMatchObject({
+        child: { checks: [current], historicalChecks: [historical], summary: { totalCount: 1 } },
+        candidate: candidateReview,
+        checkout,
+        other: [other],
+      });
+    },
+  );
+
+  it("rolls up failing and stale checkout evidence independently of child receipts", () => {
+    const [parent, failed, stale] = deriveChecklistDagState(
+      [
+        checklistItem("parent", "in_progress"),
+        {
+          ...checklistItem("failed", "completed"),
+          parentId: "parent",
+          checkoutEvidence: { ...checkout, outcome: "failed", freshness: "stale" },
+        },
+        {
+          ...checklistItem("stale", "completed"),
+          parentId: "parent",
+          checkoutEvidence: { ...checkout, freshness: "stale" },
+        },
+      ],
+      [receipt("stale")],
+    );
+    expect(failed?.verificationSummary.status).toBe("failed");
+    expect(stale?.verificationSummary.status).toBe("unverified");
+    expect(parent?.childRollup).toMatchObject({
+      verified: 0,
+      failedVerification: 1,
+      unverified: 1,
+    });
+  });
+
+  it.each([
+    ["passed", "current", "passed"],
+    ["passed", "stale", "stale"],
+    ["passed", "unknown", "unknown"],
+    ["failed", "current", "failed"],
+    ["failed", "stale", "failed"],
+    ["failed", "unknown", "failed"],
+  ] as const)("maps checkout %s with %s freshness to %s", (outcome, freshness, expected) => {
+    expect(checkoutVerificationStatus({ ...checkout, outcome, freshness })).toBe(expected);
+  });
+
+  it.each(["failed", "partial"] as const)(
+    "prefers legacy implementation %s evidence over later reviews",
+    (status) => {
+      const item = checklistItem("task", "completed");
+      const coder = {
+        kind: "completion_receipt",
+        receiptId: "coder-1",
+        verifierRole: "Coder",
+        passed: false,
+        summary: `Completion receipt coder-1 (${status}): lint:exit=1`,
+        recordedAt: "2026-12-01T00:00:00.000Z",
+      } as const;
+      const roleless = {
+        kind: "completion_receipt",
+        passed: true,
+        summary: "Legacy pass",
+        recordedAt: "2026-12-02T00:00:00.000Z",
+      } as const;
+      const review = { ...roleless, verifierRole: "security-reviewer" };
+      expect(
+        deriveVerificationScopes({ ...item, verificationEvidence: [coder, review, roleless] }).child
+          .summary.status,
+      ).toBe(status === "partial" ? "unverified" : "failed");
+      expect(
+        deriveVerificationScopes({ ...item, verificationEvidence: [review] }).child.summary
+          .totalCount,
+      ).toBe(0);
+    },
+  );
+
+  it("uses legacy receipt evidence when available and leaves missing evidence unverified", () => {
+    const item = checklistItem("task", "completed");
+    expect(deriveVerificationScopes(item)).toMatchObject({
+      child: { summary: { status: "unverified", totalCount: 0 }, checks: [], historicalChecks: [] },
+      candidate: null,
+      checkout: null,
+      other: [],
+    });
+    expect(
+      deriveVerificationScopes({
+        ...item,
+        verificationEvidence: [
+          {
+            kind: "completion_receipt",
+            passed: true,
+            summary: "Child checks passed",
+            recordedAt: "2026-12-01T00:00:00.000Z",
+          },
+        ],
+      }).child.summary.status,
+    ).toBe("verified");
+  });
+});
+
 describe("deriveChecklistDagState", () => {
+  it("keeps the latest implementation receipt ahead of older passes and later reviews", () => {
+    const earlier = { ...receipt("task"), ownerRole: "coder" };
+    const latest = {
+      ...earlier,
+      id: "latest",
+      status: "partial" as const,
+      finalEditEpoch: 2,
+      completedAt: "2026-12-02T00:00:00.000Z",
+    };
+    const review = {
+      ...earlier,
+      id: "review",
+      ownerRole: "reviewer",
+      completedAt: "2026-12-03T00:00:00.000Z",
+    };
+    const [entry] = deriveChecklistDagState(
+      [checklistItem("task", "completed")],
+      [
+        { ...review, id: "legacy", ownerRole: "" },
+        review,
+        { ...earlier, completedAt: "invalid" },
+        earlier,
+        latest,
+      ],
+    );
+    expect(entry?.receipt?.id).toBe("latest");
+    expect(entry?.verificationSummary.status).toBe("unverified");
+    expect(summarizeVerificationEvidence(undefined, latest)).toMatchObject({
+      status: "unverified",
+      label: "Receipt partial",
+      failedCount: 0,
+    });
+  });
   it("marks ready, blocked with blockingIds, in_progress, and completed items", () => {
     const items = [
       checklistItem("p3-1", "completed"),

@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { latestImplementationReceipts } from "@egresscode/client-runtime/mission-control";
 import { settlePromise, squashAtomCommandFailure } from "@egresscode/client-runtime/state/runtime";
 import { AsyncResult } from "effect/reactivity";
 import type { EnvironmentId, ReviewDiagnosticItem, ThreadId } from "@egresscode/contracts";
@@ -29,6 +30,8 @@ import { PaneListItem } from "../../components/ui/PaneListItem";
 import { ScreenContent } from "../../components/ui/ScreenContent";
 import { SheetPane } from "../../components/ui/SheetPane";
 import { useEnvironmentPresentation } from "../../state/presentation";
+import { useEnvironmentQuery } from "../../state/query";
+import { orchestrationEnvironment } from "../../state/orchestration";
 import { reviewEnvironment } from "../../state/review";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useThreadDraftForThread } from "../../state/use-thread-composer-state";
@@ -44,7 +47,10 @@ import { useSelectedThreadWorktree } from "../../state/use-selected-thread-workt
 import { ReviewTaskPinBanner } from "./ReviewTaskPinBanner";
 import {
   buildReviewDiagnosticRouteParams,
+  buildReviewVerificationInput,
   buildReviewVerificationScopeKey,
+  resolveReviewVerificationCwd,
+  reviewVerificationAction,
   resolveActiveReviewDiagnostics,
   setReviewVerificationResult,
   useReviewCacheForThread,
@@ -363,6 +369,10 @@ type ReviewSheetProps = StaticScreenProps<{
   readonly threadId: ThreadId;
 }>;
 
+function createReviewVerifyRunId(): string {
+  return `verify-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export function ReviewSheet(props: ReviewSheetProps) {
   const gt = useGT();
   const messages = useMessages();
@@ -386,7 +396,6 @@ export function ReviewSheet(props: ReviewSheetProps) {
   const {
     effectiveCwd,
     taskPin,
-    activeReceipt,
     totalUnscopedFiles,
     error,
     reviewSections,
@@ -423,38 +432,67 @@ export function ReviewSheet(props: ReviewSheetProps) {
     draftContext,
   });
   const canVerifyDiff = useAtomValue(reviewEnvironment.verifyDiff.permissionAtom(environmentId));
+  const scratchpad = useEnvironmentQuery(
+    isEnvironmentReady && taskPin !== null
+      ? orchestrationEnvironment.threadScratchpad({ environmentId, input: { threadId } })
+      : null,
+  );
+  const storedItem = scratchpad.data?.checklist.find(
+    (item) => item.id === taskPin?.checklistItemId,
+  );
+  const pinnedReceipt = taskPin?.receipt;
+  const storedReceipts = scratchpad.data?.receipts ?? [];
+  const activeReceipt =
+    taskPin === null
+      ? null
+      : (latestImplementationReceipts(
+          pinnedReceipt ? [...storedReceipts, pinnedReceipt] : storedReceipts,
+        ).get(taskPin.checklistItemId) ?? null);
+  const verifyCwd = resolveReviewVerificationCwd(taskPin, selectedThreadCwd, effectiveCwd);
+  const verificationAction = reviewVerificationAction(canVerifyDiff, verifyCwd);
+  const scopeKey = buildReviewVerificationScopeKey(verifyCwd, taskPin);
+  const cachedCheckoutEvidence =
+    reviewCache.verificationResult?.scopeKey === scopeKey
+      ? reviewCache.verificationResult.result.checkoutEvidence
+      : undefined;
+  const checkoutEvidence =
+    taskPin?.includeAllWorkspaceFiles && verifyCwd !== null
+      ? scratchpad.isPending
+        ? (cachedCheckoutEvidence ?? storedItem?.checkoutEvidence)
+        : scratchpad.isSuccess
+          ? storedItem?.checkoutEvidence
+          : undefined
+      : undefined;
+  const checkoutEvidenceBaseSha = checkoutEvidence?.baseSha;
+  const taskPinBaseSha = taskPin?.baseSha;
+  const matchingCheckoutEvidence =
+    checkoutEvidenceBaseSha === taskPinBaseSha ? (checkoutEvidence ?? null) : null;
   const runVerifyDiff = useAtomCommand(reviewEnvironment.verifyDiff);
   const runCancelVerifyDiff = useAtomCommand(reviewEnvironment.cancelVerifyDiff);
   const [activeVerifyRunId, setActiveVerifyRunId] = useState<string | null>(null);
   const isVerifying = activeVerifyRunId !== null;
   const handleVerifyDiff = async () => {
-    if (!effectiveCwd || activeVerifyRunId !== null || !reviewCache.threadKey) {
+    if (
+      !canVerifyDiff ||
+      verifyCwd === null ||
+      activeVerifyRunId !== null ||
+      !reviewCache.threadKey
+    ) {
       return;
     }
     const threadKey = reviewCache.threadKey;
-    const scopeKey = buildReviewVerificationScopeKey(effectiveCwd, taskPin);
-    const runId = `verify-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-    const scopedPaths =
-      taskPin !== null && !taskPin.includeAllWorkspaceFiles && taskPin.files.length > 0
-        ? taskPin.files.slice(0, 200)
-        : undefined;
-    const trimmedVerifyCmd = taskPin?.verifyCmd?.slice(0, 1_000);
-    const checklistItemId =
-      taskPin && taskPin.checklistItemId.length > 0 ? taskPin.checklistItemId : undefined;
+    const runId = createReviewVerifyRunId();
     setActiveVerifyRunId(runId);
     const result = await runVerifyDiff({
       environmentId,
       input: {
         runId,
-        cwd: effectiveCwd,
-        ...(taskPin ? { baseRef: taskPin.baseSha } : {}),
-        ...(scopedPaths !== undefined ? { paths: scopedPaths, scopedOnly: true } : {}),
-        ...(trimmedVerifyCmd ? { verifyCmd: trimmedVerifyCmd } : {}),
+        ...buildReviewVerificationInput(verifyCwd, taskPin, storedItem),
         threadId,
-        ...(checklistItemId !== undefined ? { checklistItemId } : {}),
       },
     });
     setActiveVerifyRunId((current) => (current === runId ? null : current));
+    if (taskPin !== null) scratchpad.refresh();
     if (result._tag === "Success") {
       setReviewVerificationResult(threadKey, scopeKey, result.value);
     }
@@ -470,7 +508,7 @@ export function ReviewSheet(props: ReviewSheetProps) {
     });
   };
   const activeDiagnostics = resolveActiveReviewDiagnostics({
-    cwd: effectiveCwd,
+    cwd: verifyCwd,
     taskPin,
     verificationResult: reviewCache.verificationResult,
     liveReceipt: activeReceipt,
@@ -669,8 +707,9 @@ export function ReviewSheet(props: ReviewSheetProps) {
           diagnostics={activeDiagnostics.diagnostics}
           diagnosticsTruncated={activeDiagnostics.truncated}
           verificationStatus={activeDiagnostics.verificationStatus}
+          checkoutEvidence={matchingCheckoutEvidence}
           isVerifying={isVerifying}
-          canVerifyDiff={Boolean(canVerifyDiff && effectiveCwd !== null)}
+          verificationAction={verificationAction}
           onToggleIncludeAllFiles={toggleTaskPinIncludeAllFiles}
           onClearTaskPin={unpinTaskDiff}
           onVerifyDiff={() => void handleVerifyDiff()}

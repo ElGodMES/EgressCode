@@ -16,7 +16,12 @@ import { beforeEach, describe, expect, it } from "vite-plus/test";
 import {
   buildReviewDiagnosticRouteParams,
   buildReviewDiffPreviewInput,
+  buildReviewVerificationInput,
   buildReviewVerificationScopeKey,
+  buildTaskVerificationAccessibilityLabel,
+  resolveReviewVerificationCwd,
+  reviewVerificationAction,
+  taskVerificationBadgeTextProps,
   clearReviewTaskPin,
   deriveTaskReceiptDiagnostics,
   getReviewTaskPin,
@@ -67,6 +72,97 @@ function makeReceipt(overrides: Partial<CompletionReceiptSummary> = {}): Complet
 }
 
 describe("reviewTaskPin", () => {
+  it("preserves the full command and requires an explicit all-files selection", () => {
+    const verifyCmd = "x".repeat(2_000);
+    const pin = {
+      checklistItemId: "item",
+      baseSha: "abc123",
+      verifyCmd,
+      files: [],
+      includeAllWorkspaceFiles: false,
+    };
+    expect(buildReviewVerificationInput("/leader", pin)).toEqual({
+      cwd: "/leader",
+      baseRef: "abc123",
+      verifyCmd,
+      checklistItemId: "item",
+      scopedOnly: true,
+    });
+    expect(buildReviewVerificationInput("/leader", { ...pin, files: ["a.ts"] })).toMatchObject({
+      scopedOnly: true,
+      paths: ["a.ts"],
+    });
+    expect(
+      buildReviewVerificationInput("/leader", {
+        ...pin,
+        files: ["a.ts"],
+        includeAllWorkspaceFiles: true,
+      }),
+    ).toEqual({
+      cwd: "/leader",
+      baseRef: "abc123",
+      verifyCmd,
+      checklistItemId: "item",
+      scopedOnly: false,
+    });
+  });
+  it("lets the server resolve matched full pins and preserves unmatched overrides", () => {
+    const verifyCmd = "x".repeat(2_000);
+    const baseSha = "a".repeat(40);
+    const pin = {
+      checklistItemId: "item",
+      baseSha,
+      verifyCmd,
+      files: ["a.ts"],
+      includeAllWorkspaceFiles: true,
+    };
+    const storedItem = { id: "item", baseSha, verifyCmd };
+    expect(buildReviewVerificationInput("/leader", pin, storedItem)).toEqual({
+      cwd: "/leader",
+      checklistItemId: "item",
+      scopedOnly: false,
+    });
+    expect(
+      buildReviewVerificationInput("/leader", pin, { ...storedItem, verifyCmd: "other" }),
+    ).toEqual({
+      cwd: "/leader",
+      baseRef: baseSha,
+      verifyCmd,
+      checklistItemId: "item",
+      scopedOnly: false,
+    });
+  });
+
+  it("distinguishes permission denial from a missing leader checkout", () => {
+    const allFiles = { includeAllWorkspaceFiles: true };
+    const missing = resolveReviewVerificationCwd(allFiles, null, "/child");
+    expect(missing).toBeNull();
+    expect(reviewVerificationAction(true, missing)).toBe("unavailable");
+    expect(reviewVerificationAction(false, "/leader")).toBe("denied");
+    expect(reviewVerificationAction(false, missing)).toBe("denied");
+    expect(
+      reviewVerificationAction(true, resolveReviewVerificationCwd(allFiles, "/leader", "/child")),
+    ).toBe("available");
+    expect(resolveReviewVerificationCwd({ includeAllWorkspaceFiles: false }, null, "/child")).toBe(
+      "/child",
+    );
+  });
+
+  it("announces all four scope labels and allows their text to scale and wrap", () => {
+    const labels = [
+      "Child receipt · Partial, unverified",
+      "Candidate review · Pending",
+      "Integrated checkout · Failed",
+      "Other checks · Passed",
+    ];
+    const label = buildTaskVerificationAccessibilityLabel(["Open task diff", null], labels);
+    for (const scope of labels) expect(label).toContain(scope);
+    expect(taskVerificationBadgeTextProps.allowFontScaling).toBe(true);
+    expect(taskVerificationBadgeTextProps.className.split(" ")).toEqual(
+      expect.arrayContaining(["max-w-full", "shrink"]),
+    );
+  });
+
   beforeEach(() => {
     clearReviewTaskPin(THREAD_KEY);
     setReviewVerificationResult(THREAD_KEY, "", null);

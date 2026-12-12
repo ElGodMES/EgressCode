@@ -4,6 +4,7 @@ import { formatDiffCount } from "@egresscode/client-runtime/diff-count";
 import { scopeProjectRef, scopeThreadRef } from "@egresscode/client-runtime/environment";
 import {
   buildChecklistHierarchyTree,
+  checkoutVerificationStatus,
   deriveAdaptiveDecisionViewModel,
   deriveChecklistDagState,
   deriveExecutionModeTransitionViewModels,
@@ -55,7 +56,12 @@ import { useEnvironmentPresentation } from "../../state/presentation";
 import { useEnvironmentQuery } from "../../state/query";
 import { useThreadWorktreePath } from "../../state/use-thread-detail";
 import { useWorkspaceFileAssetUrlState } from "../files/workspaceFileAssetUrl";
-import { isSafeSingleOriginSnapshotUri, type ReviewTaskPinInput } from "../review/reviewState";
+import {
+  buildTaskVerificationAccessibilityLabel,
+  isSafeSingleOriginSnapshotUri,
+  taskVerificationBadgeTextProps,
+  type ReviewTaskPinInput,
+} from "../review/reviewState";
 
 const DEFAULT_VISIBLE_NOTES = 4;
 
@@ -84,6 +90,10 @@ function ChecklistCapDecision({
   async function submit(decision: "approve" | "decline") {
     setBusy(true);
     setDecisionFailed(false);
+    const finish = () => {
+      if (request.threadId !== threadId) refresh();
+      setBusy(false);
+    };
     try {
       const result = await decide({
         environmentId,
@@ -95,10 +105,11 @@ function ChecklistCapDecision({
         },
       });
       setDecisionFailed(result._tag === "Failure");
-    } finally {
-      if (request.threadId !== threadId) refresh();
-      setBusy(false);
+    } catch (error) {
+      finish();
+      throw error;
     }
+    finish();
   }
   const amounts = gt("Additional reviews: {reviews}. Additional fixes: {fixes}.", {
     reviews: String(request.grant.reviewIncrement),
@@ -1033,12 +1044,10 @@ function ChecklistDagRow(props: {
   const scopedFiles = receipt && receipt.files.length > 0 ? receipt.files : (item.files ?? []);
   const canOpenPinnedDiff = baseSha !== null;
   const tone = executionStatusTone(executionStatus, gt);
-  const receiptTone = receipt ? receiptStatusTone(receipt.status, gt) : null;
-  const evidenceSummary = useMemo(
-    () => summarizeVerificationEvidence(item.verificationEvidence),
-    [item.verificationEvidence],
-  );
-  const evidenceTone = verificationEvidenceTone(evidenceSummary, gt);
+  const { child, candidate, checkout, other } = dagItem.verificationScopes;
+  const childStatus = child.summary.status;
+  const checkoutStatus = checkout === null ? null : checkoutVerificationStatus(checkout);
+  const evidenceTone = verificationEvidenceTone(summarizeVerificationEvidence(other), gt);
   const normalizedBreakerSummary = circuitBreakerSummary?.trim() || null;
   const distinctBlockedReason =
     blockedReason !== null &&
@@ -1076,22 +1085,62 @@ function ChecklistDagRow(props: {
             ? "accent-warning-foreground"
             : "accent-icon-muted";
 
+  const childLabel =
+    child.summary.totalCount > 0
+      ? gt("Child receipt · {status}", {
+          status:
+            childStatus === "verified"
+              ? gt("Passed")
+              : childStatus === "failed"
+                ? gt("Failed")
+                : gt("Partial, unverified"),
+        })
+      : null;
+  const candidateLabel =
+    candidate !== null
+      ? gt("Candidate review · {status}", {
+          status:
+            candidate.status === "passed"
+              ? gt("Passed")
+              : candidate.status === "failed"
+                ? gt("Failed")
+                : candidate.status === "pending"
+                  ? gt("Pending")
+                  : gt("Stale"),
+        })
+      : null;
+  const checkoutLabel =
+    checkoutStatus !== null
+      ? gt("Integrated checkout · {status}", {
+          status:
+            checkoutStatus === "passed"
+              ? gt("Passed")
+              : checkoutStatus === "failed"
+                ? gt("Failed")
+                : checkoutStatus === "stale"
+                  ? gt("Stale")
+                  : gt("Freshness unknown"),
+        })
+      : null;
+  const otherLabel =
+    evidenceTone !== null ? gt("Other checks · {status}", { status: evidenceTone.label }) : null;
   const indentPx = Math.min(depth, 3) * 14;
-  const rowAccessibilityLabel = [
-    gt("Open task diff for {task}", { task: item.text }),
-    tone.label,
-    circuitBreakerTripped ? gt("Stopped") : null,
-    verificationRetryCount > 0 ? `${gt("Retry")} ×${verificationRetryCount}` : null,
-    lessonDistillationStatus === "required"
-      ? "lesson:required"
-      : lessonDistillationStatus === "distilled"
-        ? shortLessonId
-          ? `lesson:${shortLessonId}`
-          : "lesson:distilled"
-        : null,
-  ]
-    .filter((part): part is string => part !== null)
-    .join(" · ");
+  const rowAccessibilityLabel = buildTaskVerificationAccessibilityLabel(
+    [
+      gt("Open task diff for {task}", { task: item.text }),
+      tone.label,
+      circuitBreakerTripped ? gt("Stopped") : null,
+      verificationRetryCount > 0 ? `${gt("Retry")} ×${verificationRetryCount}` : null,
+      lessonDistillationStatus === "required"
+        ? "lesson:required"
+        : lessonDistillationStatus === "distilled"
+          ? shortLessonId
+            ? `lesson:${shortLessonId}`
+            : "lesson:distilled"
+          : null,
+    ],
+    [childLabel, candidateLabel, checkoutLabel, otherLabel],
+  );
 
   const handleOpenDiff = () => {
     if (baseSha === null) return;
@@ -1179,14 +1228,22 @@ function ChecklistDagRow(props: {
               </Text>
             </View>
           ) : null}
-          {evidenceTone !== null ? (
-            <StatusPill
-              size="compact"
-              label={evidenceTone.label}
-              pillClassName={evidenceTone.pillClassName}
-              textClassName={evidenceTone.textClassName}
-            />
-          ) : null}
+          {[
+            { scope: "child", label: childLabel },
+            { scope: "candidate", label: candidateLabel },
+            { scope: "checkout", label: checkoutLabel },
+            { scope: "other", label: otherLabel },
+          ].map(({ scope, label }) =>
+            label === null ? null : (
+              <Text
+                key={scope}
+                {...taskVerificationBadgeTextProps}
+                className={`${taskVerificationBadgeTextProps.className} ${scope === "other" ? (evidenceTone?.textClassName ?? "") : "text-foreground-secondary"}`}
+              >
+                {label}
+              </Text>
+            ),
+          )}
           {verificationRetryCount > 0 ? (
             <StatusPill
               size="compact"
@@ -1229,14 +1286,6 @@ function ChecklistDagRow(props: {
                 {item.owner}
               </Text>
             </View>
-          ) : null}
-          {receiptTone !== null ? (
-            <StatusPill
-              size="compact"
-              label={receiptTone.label}
-              pillClassName={receiptTone.pillClassName}
-              textClassName={receiptTone.textClassName}
-            />
           ) : null}
           {receipt !== null ? (
             <View className="flex-row items-center gap-1">

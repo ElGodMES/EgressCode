@@ -31,6 +31,7 @@ const state = vi.hoisted(() => ({
   threadRef: null as ScopedThreadRef | null,
   previews: new Map<string | null, ResultAtom<ReviewDiffPreviewResult>>(),
   patch: null as unknown as ResultAtom<ReviewDiffPreviewSource>,
+  verifyPermission: null as unknown as Atom.Atom<boolean>,
   diffFilesCollapsed: false,
   project: {
     workspaceRoot: "/project",
@@ -56,6 +57,8 @@ vi.mock("~/state/review", () => ({
     branchCommits: () => state.commits,
     diffFilePatch: () => state.patch,
     diffFileContents: {},
+    verifyDiff: { permissionAtom: () => state.verifyPermission },
+    cancelVerifyDiff: {},
   },
 }));
 vi.mock("~/state/vcs", () => ({
@@ -67,6 +70,7 @@ vi.mock("~/state/vcs", () => ({
 }));
 vi.mock("~/state/entities", () => ({
   useQuietThreadShell: () => state.thread,
+  useQuietThreadProjection: () => null,
   useProject: () => state.project,
   useThreadCheckpointSummaries: () => state.checkpoints,
   useQuietThreadVisibleTurnItems: () => [],
@@ -149,6 +153,7 @@ function setup(failedBaseRef: string | null) {
     AsyncResult.initial(),
   );
   state.patch = patch;
+  state.verifyPermission = Atom.make(false);
   state.threadRef = {
     environmentId: EnvironmentId.make("environment"),
     threadId: ThreadId.make("thread"),

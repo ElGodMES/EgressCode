@@ -5,6 +5,7 @@ import type {
   TimestampFormat,
 } from "@egresscode/contracts";
 import { useGT } from "gt-react";
+import { isHistoricalReceiptCheck } from "@egresscode/client-runtime/mission-control";
 import {
   AlertTriangleIcon,
   CheckIcon,
@@ -61,6 +62,9 @@ export function CompletionReceiptDrawer({
   onReverify,
 }: CompletionReceiptDrawerProps) {
   const gt = useGT();
+  const finalEditEpoch = receipt?.finalEditEpoch ?? 0;
+  const checkLabel = (source: string, historical: boolean) =>
+    historical ? gt("{check} · Historical", { check: source }) : source;
   const { copyToClipboard: copyBaseSha, isCopied: isBaseShaCopied } = useCopyToClipboard({
     target: namedClipboardTarget("base SHA"),
   });
@@ -253,6 +257,12 @@ export function CompletionReceiptDrawer({
                   ) : null}
                 </div>
 
+                {finalEditEpoch > 0 &&
+                receipt.checks.every((check) => isHistoricalReceiptCheck(check, finalEditEpoch)) ? (
+                  <p className="text-muted-foreground">
+                    {gt("No checks recorded after the final edit.")}
+                  </p>
+                ) : null}
                 {receipt.checks.length > 0 ? (
                   <div className="overflow-hidden rounded-md border border-border/70">
                     <Table>
@@ -265,33 +275,47 @@ export function CompletionReceiptDrawer({
                         </TableRow>
                       </TableHeader>
                       <TableBody>
-                        {receipt.checks.map((check) => (
-                          <TableRow
-                            key={`${check.source}:${check.exitCode}:${check.errorCount}:${check.warningCount}:${check.durationMs ?? ""}:${check.summary ?? ""}`}
-                          >
-                            <TableCell>{sourceLabel(check.source)}</TableCell>
-                            <TableCell>
-                              <Badge size="sm" variant={check.exitCode === 0 ? "success" : "error"}>
-                                <span className="font-mono">
-                                  {gt("exit {code}", { code: String(check.exitCode) })}
+                        {receipt.checks.map((check) => {
+                          const historical = isHistoricalReceiptCheck(check, finalEditEpoch);
+                          return (
+                            <TableRow
+                              key={`${check.source}:${check.editEpoch ?? ""}:${check.exitCode}:${check.errorCount}:${check.warningCount}:${check.durationMs ?? ""}:${check.summary ?? ""}`}
+                            >
+                              <TableCell className="whitespace-normal">
+                                {checkLabel(sourceLabel(check.source), historical)}
+                              </TableCell>
+                              <TableCell>
+                                <Badge
+                                  size="sm"
+                                  variant={
+                                    historical
+                                      ? "outline"
+                                      : check.exitCode === 0
+                                        ? "success"
+                                        : "error"
+                                  }
+                                >
+                                  <span className="font-mono">
+                                    {gt("exit {code}", { code: String(check.exitCode) })}
+                                  </span>
+                                </Badge>
+                              </TableCell>
+                              <TableCell>
+                                <span className="tabular-nums text-muted-foreground">
+                                  {gt("{errors} errors, {warnings} warnings", {
+                                    errors: String(check.errorCount),
+                                    warnings: String(check.warningCount),
+                                  })}
                                 </span>
-                              </Badge>
-                            </TableCell>
-                            <TableCell>
-                              <span className="tabular-nums text-muted-foreground">
-                                {gt("{errors} errors, {warnings} warnings", {
-                                  errors: String(check.errorCount),
-                                  warnings: String(check.warningCount),
-                                })}
-                              </span>
-                            </TableCell>
-                            <TableCell>
-                              <span className="font-mono tabular-nums text-muted-foreground">
-                                {formatCheckDuration(check.durationMs)}
-                              </span>
-                            </TableCell>
-                          </TableRow>
-                        ))}
+                              </TableCell>
+                              <TableCell>
+                                <span className="font-mono tabular-nums text-muted-foreground">
+                                  {formatCheckDuration(check.durationMs)}
+                                </span>
+                              </TableCell>
+                            </TableRow>
+                          );
+                        })}
                       </TableBody>
                     </Table>
                   </div>
@@ -306,11 +330,14 @@ export function CompletionReceiptDrawer({
                     {receipt.checks.map((check) =>
                       check.summary ? (
                         <div
-                          key={`${check.source}:summary:${check.exitCode}:${check.summary}`}
+                          key={`${check.source}:summary:${check.editEpoch ?? ""}:${check.exitCode}:${check.summary}`}
                           className="rounded-md border border-border/60 bg-muted/20 p-2"
                         >
                           <div className="mb-1 text-2xs font-medium text-foreground">
-                            {sourceLabel(check.source)}
+                            {checkLabel(
+                              sourceLabel(check.source),
+                              isHistoricalReceiptCheck(check, finalEditEpoch),
+                            )}
                           </div>
                           <pre className="max-h-28 overflow-auto font-mono text-2xs whitespace-pre-wrap break-words text-muted-foreground">
                             {check.summary}

@@ -1,4 +1,5 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { GTProvider } from "gt-react";
 import {
   DEFAULT_CLIENT_SETTINGS,
   EnvironmentId,
@@ -597,100 +598,159 @@ it("supports child run Stop permission gating and reservation Release action", a
     .toBeDisabled();
 });
 
-it("computes Plan DAG readiness, jumps to dependencies, deep-links Verify This Diff, and opens Receipt drawer", async () => {
-  using mount = sizedContainer(280);
-  const receipt: CompletionReceiptSummary = {
-    id: "rcpt-dag",
-    taskId: NodeId.make("task-dag"),
-    childThreadId: childDoneId,
-    checklistItemId: "task-ready",
-    ownerRole: "Designer",
-    baseSha: "abcdef1234567890",
-    headSha: "1234567890abcdef",
-    root: "C:/Github/EgressCode",
-    files: ["apps/web/src/components/chat/ThreadDetailsScratchpadPanel.tsx"],
-    additions: 15,
-    deletions: 3,
-    status: "passed",
-    checks: [
-      {
-        source: "lint",
-        exitCode: 0,
-        durationMs: 420,
-        errorCount: 0,
-        warningCount: 0,
-      },
-    ],
-    completedAt: "2026-11-22T00:10:00.000Z",
-  };
+it.each([false, true])(
+  "computes Plan DAG readiness and opens receipts with long localized badge text enabled: %s",
+  async (localized) => {
+    using mount = sizedContainer(280);
+    const longStatus = "TeilweiseUnverifizierterAbschlussbelegOhneBestätigungDerPrüfung".repeat(3);
+    const translations = {
+      de: { "386f700c89126cd0": longStatus },
+    };
+    const receipt: CompletionReceiptSummary = {
+      id: "rcpt-dag",
+      taskId: NodeId.make("task-dag"),
+      childThreadId: childDoneId,
+      checklistItemId: "task-ready",
+      ownerRole: "Coder",
+      baseSha: "abcdef1234567890",
+      headSha: "1234567890abcdef",
+      root: "C:/Github/EgressCode",
+      files: ["apps/web/src/components/chat/ThreadDetailsScratchpadPanel.tsx"],
+      additions: 15,
+      deletions: 3,
+      status: "partial",
+      finalEditEpoch: 2,
+      checks: [
+        {
+          source: "lint",
+          exitCode: 0,
+          durationMs: 420,
+          errorCount: 0,
+          warningCount: 0,
+        },
+      ],
+      completedAt: "2026-11-22T00:10:00.000Z",
+    };
 
-  state.data = {
-    teamThreadId: threadA,
-    exists: true,
-    notes: "",
-    checklist: [
-      { id: "task-base", text: "Base prerequisite", status: "completed", owner: "Coder" },
-      {
-        id: "task-ready",
-        text: "Build Mission Control",
-        status: "pending",
-        owner: "Designer",
-        dependsOn: ["task-base"],
-        baseSha: "abcdef1234567890",
-        files: ["apps/web/src/components/chat/ThreadDetailsScratchpadPanel.tsx"],
-        verifyCmd: "vp.cmd run typecheck",
-      },
-      {
-        id: "task-blocked",
-        text: "Independent review",
-        status: "pending",
-        owner: "Reviewer",
-        dependsOn: ["task-ready"],
-      },
-    ],
-    receipts: [receipt],
-  };
+    state.data = {
+      teamThreadId: threadA,
+      exists: true,
+      notes: "",
+      checklist: [
+        { id: "task-base", text: "Base prerequisite", status: "completed", owner: "Coder" },
+        {
+          id: "task-ready",
+          text: "Build Mission Control",
+          status: "pending",
+          owner: "Designer",
+          dependsOn: ["task-base"],
+          candidateReview: { status: "stale", targetReceiptId: "a".repeat(64) },
+          checkoutEvidence: {
+            runId: "run-dag",
+            root: "C:/Github/EgressCode",
+            baseSha: "abcdef1234567890",
+            headSha: "1234567890abcdef",
+            digest: "b".repeat(64),
+            recordedAt: "2026-11-22T00:10:00.000Z",
+            outcome: "passed",
+            freshness: "current",
+          },
+          baseSha: "abcdef1234567890",
+          files: ["apps/web/src/components/chat/ThreadDetailsScratchpadPanel.tsx"],
+          verifyCmd: "vp.cmd run typecheck",
+        },
+        {
+          id: "task-blocked",
+          text: "Independent review",
+          status: "pending",
+          owner: "Reviewer",
+          dependsOn: ["task-ready"],
+        },
+      ],
+      receipts: [receipt],
+    };
 
-  await using screen = await render(
-    <ThreadDetailsScratchpadPanel
-      environmentId={environmentId}
-      threadId={threadA}
-      workspaceMutationId={null}
-      composerDraftTarget={{ environmentId, threadId: threadA }}
-    />,
-    { container: mount.container },
-  );
+    const panel = (
+      <ThreadDetailsScratchpadPanel
+        environmentId={environmentId}
+        threadId={threadA}
+        workspaceMutationId={null}
+        composerDraftTarget={{ environmentId, threadId: threadA }}
+      />
+    );
+    await using screen = await render(
+      localized ? (
+        <GTProvider locale="de" translations={translations}>
+          {panel}
+        </GTProvider>
+      ) : (
+        panel
+      ),
+      { container: mount.container },
+    );
 
-  await screen.getByRole("button", { name: "Details" }).click();
-  await expect.element(screen.getByText("Ready", { exact: true })).toBeVisible();
-  await expect.element(screen.getByText("Blocked", { exact: true })).toBeVisible();
+    await screen.getByRole("button", { name: "Details" }).click();
+    await expect.element(screen.getByText("Ready", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText("Blocked", { exact: true })).toBeVisible();
 
-  // Clicking dependency chip highlights target row.
-  await screen.getByRole("button", { name: "Jump to dependency task-ready" }).click();
-  const readyRow = mount.container.querySelector("[data-checklist-item-id='task-ready']");
-  expect(readyRow?.getAttribute("data-highlighted")).toBe("true");
+    if (localized) {
+      const badge = screen.getByText(`Child receipt · ${longStatus}`);
+      await expect.element(badge).toBeVisible();
+      const element = badge.element();
+      const bounds = element.getBoundingClientRect();
+      expect(bounds.height).toBeGreaterThan(30);
+      expect(bounds.right).toBeLessThanOrEqual(mount.container.getBoundingClientRect().right);
+      return;
+    }
 
-  // Clicking Verify This Diff pins diff panel store and opens Diff right panel.
-  await screen.getByRole("button", { name: "Verify This Diff" }).click();
-  const threadRef = { environmentId, threadId: threadA };
-  const diffSelection = selectThreadDiffPanelSelection(
-    useDiffPanelStore.getState().byThreadKey,
-    threadRef,
-  );
-  expect(diffSelection).toMatchObject({
-    kind: "task-pin",
-    checklistItemId: "task-ready",
-    baseSha: "abcdef1234567890",
-    files: ["apps/web/src/components/chat/ThreadDetailsScratchpadPanel.tsx"],
-    receiptId: "rcpt-dag",
-  });
-  expect(selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, threadRef)).toBe("diff");
+    // Clicking dependency chip highlights target row.
+    await screen.getByRole("button", { name: "Jump to dependency task-ready" }).click();
+    const readyRow = mount.container.querySelector("[data-checklist-item-id='task-ready']");
+    expect(readyRow?.getAttribute("data-highlighted")).toBe("true");
 
-  // Clicking Receipt opens CompletionReceiptDrawer.
-  await screen.getByRole("button", { name: "Receipt", exact: true }).click();
-  await expect.element(page.getByText("Verification checks")).toBeVisible();
-  await expect.element(page.getByText("exit 0")).toBeVisible();
-});
+    // Clicking Verify This Diff pins diff panel store and opens Diff right panel.
+    await screen.getByRole("button", { name: "Verify This Diff" }).click();
+    const threadRef = { environmentId, threadId: threadA };
+    const diffSelection = selectThreadDiffPanelSelection(
+      useDiffPanelStore.getState().byThreadKey,
+      threadRef,
+    );
+    expect(diffSelection).toMatchObject({
+      kind: "task-pin",
+      checklistItemId: "task-ready",
+      baseSha: "abcdef1234567890",
+      files: ["apps/web/src/components/chat/ThreadDetailsScratchpadPanel.tsx"],
+      receiptId: "rcpt-dag",
+    });
+    expect(selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, threadRef)).toBe(
+      "diff",
+    );
+
+    await expect.element(screen.getByText("Child receipt · Partial, unverified")).toBeVisible();
+    await expect.element(screen.getByText("Candidate review · Stale")).toBeVisible();
+    await expect.element(screen.getByText("Integrated checkout · Passed")).toBeVisible();
+    const verificationRow = readyRow?.querySelector("[data-slot='checklist-verification-row']");
+    const scopeBadges = Array.from(
+      verificationRow?.querySelectorAll("[data-verification-scope]") ?? [],
+    );
+    expect(scopeBadges).toHaveLength(3);
+    const bounds = verificationRow!.getBoundingClientRect();
+    for (const badge of scopeBadges) {
+      expect(badge.getBoundingClientRect().right).toBeLessThanOrEqual(bounds.right);
+    }
+
+    const receiptButton = screen.getByRole("button", { name: "Receipt", exact: true });
+    (receiptButton.element() as HTMLElement).focus();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(page.getByText("Verification checks")).toBeVisible();
+    await expect.element(page.getByText("Lint · Historical")).toBeVisible();
+    await expect.element(page.getByText("No checks recorded after the final edit.")).toBeVisible();
+    await expect.element(page.getByText("exit 0")).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(page.getByText("Verification checks")).not.toBeInTheDocument();
+    await expect.element(receiptButton).toHaveFocus();
+  },
+);
 
 it("filters scratchpad by author/search with Reset filters, opens snapshot in ExpandedImageDialog with Enter/Escape focus restore, and renders safe fallbacks", async () => {
   using mount = sizedContainer(280);

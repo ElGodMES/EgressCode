@@ -1,5 +1,9 @@
-import { formatDiagnosticLocation } from "@egresscode/client-runtime/mission-control";
+import {
+  checkoutVerificationStatus,
+  formatDiagnosticLocation,
+} from "@egresscode/client-runtime/mission-control";
 import type {
+  CheckoutEvidence,
   CompletionReceiptSummary,
   ReviewDiagnosticItem,
   ReviewDiagnosticSource,
@@ -13,7 +17,7 @@ import { StatusPill } from "../../components/StatusPill";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Chip } from "../../components/ui/Chip";
-import type { ReviewTaskPin } from "./reviewState";
+import type { ReviewTaskPin, reviewVerificationAction } from "./reviewState";
 
 export interface ReviewTaskPinBannerProps {
   readonly taskPin: ReviewTaskPin | null;
@@ -21,9 +25,10 @@ export interface ReviewTaskPinBannerProps {
   readonly totalUnscopedFiles: number | null;
   readonly diagnostics: ReadonlyArray<ReviewDiagnosticItem>;
   readonly diagnosticsTruncated: boolean;
+  readonly checkoutEvidence: CheckoutEvidence | null;
   readonly verificationStatus: ReviewVerifyDiffResult["status"] | null;
   readonly isVerifying: boolean;
-  readonly canVerifyDiff: boolean;
+  readonly verificationAction: ReturnType<typeof reviewVerificationAction>;
   readonly onToggleIncludeAllFiles: (includeAll: boolean) => void;
   readonly onClearTaskPin: () => void;
   readonly onVerifyDiff: () => void;
@@ -39,9 +44,10 @@ export function ReviewTaskPinBanner(props: ReviewTaskPinBannerProps) {
     totalUnscopedFiles,
     diagnostics,
     diagnosticsTruncated,
+    checkoutEvidence,
     verificationStatus,
     isVerifying,
-    canVerifyDiff,
+    verificationAction,
     onToggleIncludeAllFiles,
     onClearTaskPin,
     onVerifyDiff,
@@ -57,6 +63,9 @@ export function ReviewTaskPinBanner(props: ReviewTaskPinBannerProps) {
   if (taskPin === null && !hasDiagnosticsSection) {
     return null;
   }
+
+  const checkoutStatus =
+    checkoutEvidence !== null && !isVerifying ? checkoutVerificationStatus(checkoutEvidence) : null;
 
   const shortSha = taskPin ? taskPin.baseSha.slice(0, 7) : "";
   const hiddenUnscopedCount =
@@ -140,6 +149,34 @@ export function ReviewTaskPinBanner(props: ReviewTaskPinBannerProps) {
             <Text className="text-2xs text-foreground-muted">{scopeMetaParts.join(" · ")}</Text>
           ) : null}
 
+          <Text allowFontScaling className="text-2xs text-foreground-muted">
+            {taskPin.includeAllWorkspaceFiles
+              ? gt("Full destination verification")
+              : gt("Scoped verification")}
+          </Text>
+          {checkoutStatus !== null ? (
+            <Text
+              allowFontScaling
+              accessibilityLiveRegion="polite"
+              className="text-2xs text-foreground-secondary"
+            >
+              {gt("Integrated checkout · {status}", {
+                status:
+                  checkoutStatus === "passed"
+                    ? gt("Passed")
+                    : checkoutStatus === "failed"
+                      ? gt("Failed")
+                      : checkoutStatus === "stale"
+                        ? gt("Stale")
+                        : gt("Freshness unknown"),
+              })}
+            </Text>
+          ) : null}
+          {verificationAction === "denied" ? (
+            <Text allowFontScaling className="text-2xs text-foreground-muted">
+              {gt("Verification is not permitted on this connection.")}
+            </Text>
+          ) : null}
           <View className="flex-row flex-wrap items-center gap-1.5 pt-0.5">
             <Chip
               size="small"
@@ -153,7 +190,7 @@ export function ReviewTaskPinBanner(props: ReviewTaskPinBannerProps) {
               label={gt("All files")}
               onPress={() => onToggleIncludeAllFiles(true)}
             />
-            {canVerifyDiff ? (
+            {verificationAction !== "denied" ? (
               isVerifying ? (
                 <Chip
                   size="small"
@@ -166,6 +203,7 @@ export function ReviewTaskPinBanner(props: ReviewTaskPinBannerProps) {
                   size="small"
                   icon="checkmark.circle"
                   label={gt("Verify diff")}
+                  disabled={verificationAction === "unavailable"}
                   onPress={onVerifyDiff}
                 />
               )
@@ -202,7 +240,9 @@ export function ReviewTaskPinBanner(props: ReviewTaskPinBannerProps) {
                       })
                     : verificationStatus === "cancelled"
                       ? gt("Verification cancelled")
-                      : gt("All checks passed")}
+                      : verificationStatus === "failed"
+                        ? gt("Verification failed")
+                        : gt("All checks passed")}
               </Text>
               {diagnosticsTruncated ? (
                 <StatusPill

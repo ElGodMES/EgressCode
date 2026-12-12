@@ -9,7 +9,6 @@ import {
 import { errorDisplayMessage, safeErrorLogAttributes } from "@egresscode/client-runtime/errors";
 import {
   CHECKPOINT_DIFF_TRUNCATED_MARKER,
-  type CompletionReceiptSummary,
   type ReviewBranchCommitsResult,
   type ReviewDiagnosticSource,
   type ReviewVerifyDiffResult,
@@ -34,6 +33,10 @@ import {
 } from "lucide-react";
 import * as Schema from "effect/Schema";
 import { type MouseEvent, useEffect, useRef, useState } from "react";
+import {
+  buildTaskPinVerificationInput,
+  latestImplementationReceipts,
+} from "@egresscode/client-runtime/mission-control";
 import { diffWorkspaceCwd, launchBoundWorkspaceRoot } from "./chat/boundWorkspaceRoot";
 import { useCodeViewFileReveal } from "./diffs/useCodeViewFileReveal";
 import { useCodeViewScrollRestore } from "./diffs/useCodeViewScrollRestore";
@@ -89,7 +92,11 @@ import {
 } from "./diffs/DiffDiagnosticsDrawer";
 import { DiffFileTree } from "./diffs/DiffFileTree";
 import { TaskDiffPinBanner } from "./diffs/TaskDiffPinBanner";
-import { VerifyDiffActionBar, type VerifyDiffRunStatus } from "./diffs/VerifyDiffActionBar";
+import {
+  VerifyDiffActionBar,
+  useVerifyDiffPermission,
+  type VerifyDiffRunStatus,
+} from "./diffs/VerifyDiffActionBar";
 import { FileExplorerPane } from "./files/FileExplorerPane";
 import { diffFileTreeEntries } from "./diffs/diffFileTree.logic";
 import { getDiffHeaderClickAction } from "./diffs/diffHeaderClick";
@@ -321,6 +328,7 @@ export default function DiffPanel({
     serverConfig?.availableEditors ?? [],
   );
   const getDiffFileContents = useAtomCommand(reviewEnvironment.diffFileContents);
+  const canVerifyDiff = useVerifyDiffPermission(activeThread?.environmentId ?? null);
   const runVerifyDiff = useAtomCommand(reviewEnvironment.verifyDiff, {
     label: "review verify diff",
     reportFailure: false,
@@ -504,24 +512,13 @@ export default function DiffPanel({
     ? `${routeThreadRef.environmentId}:${routeThreadRef.threadId}`
     : null;
 
-  const receiptsById = new Map<string, CompletionReceiptSummary>();
-  const receiptsByChecklistItemId = new Map<string, CompletionReceiptSummary>();
-  for (const receipt of scratchpadQuery.data?.receipts ?? []) {
-    receiptsById.set(receipt.id, receipt);
-    if (receipt.checklistItemId && !receiptsByChecklistItemId.has(receipt.checklistItemId)) {
-      receiptsByChecklistItemId.set(receipt.checklistItemId, receipt);
-    }
-  }
+  const receiptsByChecklistItemId = latestImplementationReceipts(scratchpadQuery.data?.receipts);
   const pinnableTasks = (scratchpadQuery.data?.checklist ?? []).filter((item) => {
     const receipt = receiptsByChecklistItemId.get(item.id);
     return Boolean(item.baseSha || receipt?.baseSha);
   });
   const activeReceipt = taskPinSelection
-    ? taskPinSelection.receiptId
-      ? (receiptsById.get(taskPinSelection.receiptId) ??
-        receiptsByChecklistItemId.get(taskPinSelection.checklistItemId) ??
-        null)
-      : (receiptsByChecklistItemId.get(taskPinSelection.checklistItemId) ?? null)
+    ? (receiptsByChecklistItemId.get(taskPinSelection.checklistItemId) ?? null)
     : null;
 
   const selectedGitSource = branchDiffPreview.data?.sources.find(
@@ -933,8 +930,11 @@ export default function DiffPanel({
   const verifyInputBaseRef = selectedBaseRef ?? (selectedGitSource?.baseRef || undefined);
   const diffFilePaths = new Set(renderableFiles.map((file) => resolveFileDiffPath(file)));
 
+  const verifyCwd = taskPinSelection?.includeAllWorkspaceFiles
+    ? (activeThread?.worktreePath ?? activeProject?.workspaceRoot)
+    : activeCwd;
   const startVerification = () => {
-    if (!activeThread || !activeCwd || !isGitSelection || !canReadFiles) return;
+    if (!activeThread || !verifyCwd || !isGitSelection || !canReadFiles || !canVerifyDiff) return;
     if (activeVerification.status === "running") return;
     const runId = createVerifyRunId();
     const scopeKey = verifyScopeKey;
@@ -957,16 +957,23 @@ export default function DiffPanel({
         environmentId: activeThread.environmentId,
         input: {
           runId,
-          cwd: activeCwd,
-          ...(verifyInputBaseRef ? { baseRef: verifyInputBaseRef } : {}),
-          ...(selectedScopedPaths
-            ? { paths: selectedScopedPaths, scopedOnly: true }
-            : { scopedOnly: false }),
-          ...(taskPinSelection?.verifyCmd ? { verifyCmd: taskPinSelection.verifyCmd } : {}),
+          ...(taskPinSelection
+            ? buildTaskPinVerificationInput(
+                verifyCwd,
+                taskPinSelection,
+                scratchpadQuery.data?.checklist.find(
+                  (item) => item.id === taskPinSelection.checklistItemId,
+                ),
+              )
+            : {
+                cwd: verifyCwd,
+                scopedOnly: false,
+                ...(verifyInputBaseRef ? { baseRef: verifyInputBaseRef } : {}),
+              }),
           threadId: activeThread.id,
-          ...(taskPinSelection ? { checklistItemId: taskPinSelection.checklistItemId } : {}),
         },
       });
+      if (taskPinSelection !== null) scratchpadQuery.refresh();
       if (activeVerifyRunRef.current?.runId === runId) {
         activeVerifyRunRef.current = null;
       }
@@ -1491,13 +1498,18 @@ export default function DiffPanel({
                   size="icon-sm"
                   variant="ghost"
                   aria-label={gt("Verify this diff")}
+                  disabled={!canVerifyDiff}
                   onClick={startVerification}
                 />
               }
             >
               <ShieldCheckIcon className="size-3.5" />
             </TooltipTrigger>
-            <TooltipPopup side="top">{gt("Verify this diff")}</TooltipPopup>
+            <TooltipPopup side="top">
+              {canVerifyDiff
+                ? gt("Verify this diff")
+                : gt("Verification is not permitted on this connection.")}
+            </TooltipPopup>
           </Tooltip>
         )}
         {canRefreshGitDiff && (
@@ -1700,7 +1712,13 @@ export default function DiffPanel({
                 error={activeVerification.error}
                 isStale={isVerificationStale}
                 isCancelling={activeVerification.isCancelling}
-                hasScopedFiles={Boolean(selectedScopedPaths && selectedScopedPaths.length > 0)}
+                taskScope={
+                  taskPinSelection === null
+                    ? null
+                    : taskPinSelection.includeAllWorkspaceFiles
+                      ? "destination"
+                      : "scoped"
+                }
                 hasVerifyCmd={Boolean(taskPinSelection?.verifyCmd)}
                 disabled={!canRefreshGitDiff || !canReadFiles}
                 diagnosticsOpen={diagnosticsOpen}
@@ -1943,7 +1961,7 @@ export default function DiffPanel({
             currentHeadSha={selectedGitSource?.headRef ?? null}
             isWorkspaceChanged={isVerificationStale}
             timestampFormat={settings.timestampFormat}
-            canReverify={canRefreshGitDiff && canReadFiles}
+            canReverify={canRefreshGitDiff && canReadFiles && canVerifyDiff}
             isReverifying={activeVerification.status === "running"}
             onOpenFile={(filePath) => openDiagnosticFile(filePath)}
             onReverify={() => {

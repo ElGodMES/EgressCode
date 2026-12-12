@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { checkoutVerificationStatus } from "@egresscode/client-runtime/mission-control";
 import type {
   EnvironmentId,
   ReviewDiagnosticSource,
@@ -24,7 +25,7 @@ export interface VerifyDiffActionBarProps {
   readonly error: string | null;
   readonly isStale: boolean;
   readonly isCancelling: boolean;
-  readonly hasScopedFiles: boolean;
+  readonly taskScope: "scoped" | "destination" | null;
   readonly hasVerifyCmd: boolean;
   readonly disabled?: boolean;
   readonly diagnosticsOpen: boolean;
@@ -44,6 +45,14 @@ function formatGateDuration(durationMs: number): string {
   return `${(durationMs / 1000).toFixed(1)}s`;
 }
 
+export function useVerifyDiffPermission(environmentId: EnvironmentId | null) {
+  const atom =
+    environmentId !== null && typeof reviewEnvironment.verifyDiff?.permissionAtom === "function"
+      ? reviewEnvironment.verifyDiff.permissionAtom(environmentId)
+      : VERIFY_DISABLED_ATOM;
+  return useAtomValue(atom);
+}
+
 export function VerifyDiffActionBar({
   environmentId,
   status,
@@ -51,7 +60,7 @@ export function VerifyDiffActionBar({
   error,
   isStale,
   isCancelling,
-  hasScopedFiles,
+  taskScope,
   hasVerifyCmd,
   disabled = false,
   diagnosticsOpen,
@@ -62,12 +71,22 @@ export function VerifyDiffActionBar({
   onToggleDiagnostics,
 }: VerifyDiffActionBarProps) {
   const gt = useGT();
-  // Guard optional permissionAtom so partial test mocks of reviewEnvironment never throw.
-  const verifyPermissionAtom =
-    environmentId !== null && typeof reviewEnvironment.verifyDiff?.permissionAtom === "function"
-      ? reviewEnvironment.verifyDiff.permissionAtom(environmentId)
-      : VERIFY_DISABLED_ATOM;
-  const canVerify = useAtomValue(verifyPermissionAtom);
+  const canVerify = useVerifyDiffPermission(environmentId);
+  const checkout =
+    status === "passed" || status === "failed" ? result?.checkoutEvidence : undefined;
+  const checkoutStatus = checkout
+    ? isStale
+      ? "stale"
+      : checkoutVerificationStatus(checkout)
+    : null;
+  const checkoutLabel =
+    checkoutStatus === "passed"
+      ? gt("Passed")
+      : checkoutStatus === "failed"
+        ? gt("Failed")
+        : checkoutStatus === "stale"
+          ? gt("Stale")
+          : gt("Freshness unknown");
 
   const sourceLabel = (source: ReviewDiagnosticSource): string => {
     switch (source) {
@@ -132,12 +151,34 @@ export function VerifyDiffActionBar({
               <TooltipPopup side="top">
                 {!canVerify
                   ? gt("Verification is not permitted on this connection.")
-                  : hasScopedFiles
+                  : taskScope === "scoped"
                     ? gt("Run scoped typecheck, lint, and focused tests on pinned files.")
                     : gt("Run affected typecheck, lint, and focused tests on workspace changes.")}
               </TooltipPopup>
             </Tooltip>
           )}
+
+          {taskScope !== null ? (
+            <span className="text-muted-foreground">
+              {taskScope === "scoped"
+                ? gt("Scoped verification")
+                : gt("Full destination verification")}
+            </span>
+          ) : null}
+          {checkoutStatus !== null ? (
+            <Badge
+              size="sm"
+              variant={
+                checkoutStatus === "passed"
+                  ? "success"
+                  : checkoutStatus === "failed"
+                    ? "error"
+                    : "outline"
+              }
+            >
+              {gt("Integrated checkout · {status}", { status: checkoutLabel })}
+            </Badge>
+          ) : null}
 
           <div
             className="flex flex-wrap items-center gap-1"

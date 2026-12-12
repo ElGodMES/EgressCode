@@ -4,6 +4,7 @@ import {
   SPECIALIST_AGENT_ROLE_IDS,
   type AdaptiveCapability,
   type AdaptiveExecutionDecision,
+  type CheckoutEvidence,
   type CompletionReceiptSummary,
   type ExecutionMode,
   type ExecutionModeTransition,
@@ -17,6 +18,7 @@ import {
   type ReservationConflictMode,
   type ResolvedExecutionMode,
   type ReviewDiagnosticItem,
+  type ReviewVerifyDiffInput,
   type ScratchpadEntryKind,
   type ScratchpadEntryMetadata,
   type ScratchpadScope,
@@ -78,6 +80,7 @@ export interface DerivedChecklistDagItem {
   readonly blockedReason: string | null;
   readonly failureReason: string | null;
   readonly verificationSummary: VerificationEvidenceSummary;
+  readonly verificationScopes: ReturnType<typeof deriveVerificationScopes>;
   readonly verificationRetryCount: number;
   readonly consecutiveSameRootErrorCount: number;
   readonly lastRootErrorSignature: string | null;
@@ -162,11 +165,11 @@ export function summarizeVerificationEvidence(
       };
     }
     return {
-      status: "failed",
+      status: receipt.status === "partial" ? "unverified" : "failed",
       label: receipt.status === "partial" ? "Receipt partial" : "Receipt failed",
       totalCount,
       passedCount: passedChecks,
-      failedCount: Math.max(1, failedChecks),
+      failedCount: receipt.status === "partial" ? 0 : Math.max(1, failedChecks),
       kinds: ["completion_receipt"],
       latestRecordedAt: receipt.completedAt,
     };
@@ -180,6 +183,197 @@ export function summarizeVerificationEvidence(
     failedCount: 0,
     kinds: [],
     latestRecordedAt: null,
+  };
+}
+
+export function isHistoricalReceiptCheck(
+  check: CompletionReceiptSummary["checks"][number],
+  finalEditEpoch: number,
+): boolean {
+  return finalEditEpoch > 0 && (check.editEpoch === undefined || check.editEpoch < finalEditEpoch);
+}
+
+export function deriveVerificationScopes(
+  item: OrchestrationV2ThreadScratchpadItem,
+  receipt?: CompletionReceiptSummary | null,
+) {
+  const finalEditEpoch = receipt?.finalEditEpoch ?? 0;
+  const checks =
+    receipt?.checks.filter((check) => !isHistoricalReceiptCheck(check, finalEditEpoch)) ?? [];
+  const historicalChecks =
+    receipt?.checks.filter((check) => isHistoricalReceiptCheck(check, finalEditEpoch)) ?? [];
+  const evidence = item.verificationEvidence ?? [];
+  const legacyReceipt = evidence.reduce<VerificationEvidence | undefined>((latest, entry) => {
+    if (entry.kind !== "completion_receipt" || entry.candidateReceiptId !== undefined)
+      return latest;
+    return prefersImplementationEvidence(
+      entry.verifierRole,
+      entry.recordedAt,
+      latest && { role: latest.verifierRole, timestamp: latest.recordedAt },
+    )
+      ? entry
+      : latest;
+  }, undefined);
+  const legacySummary = summarizeVerificationEvidence(legacyReceipt ? [legacyReceipt] : undefined);
+  // The server's legacy entry encodes partial status in its generated summary.
+  const legacyPartial =
+    legacyReceipt?.passed === false &&
+    legacyReceipt.summary.startsWith(`Completion receipt ${legacyReceipt.receiptId} (partial):`);
+  return {
+    child: {
+      summary: receipt
+        ? summarizeVerificationEvidence(undefined, { ...receipt, checks })
+        : legacyPartial
+          ? {
+              ...legacySummary,
+              status: "unverified" as const,
+              label: "Receipt partial",
+              failedCount: 0,
+            }
+          : legacySummary,
+      checks,
+      historicalChecks,
+    },
+    candidate: item.candidateReview ?? null,
+    checkout: item.checkoutEvidence ?? null,
+    other: evidence.filter(
+      (entry) => entry.kind !== "completion_receipt" && entry.candidateReceiptId === undefined,
+    ),
+  };
+}
+
+export function checkoutVerificationStatus(evidence: CheckoutEvidence) {
+  return evidence.outcome === "failed" || evidence.freshness === "current"
+    ? evidence.outcome
+    : evidence.freshness;
+}
+
+const IMPLEMENTATION_RECEIPT_ROLES = new Set([
+  "implementation",
+  "coder",
+  "implementer",
+  "debugger",
+  "test-engineer",
+  "performance-specialist",
+  "integration-specialist",
+]);
+
+function receiptTimestamp(value: string): number {
+  const parsed = Date.parse(value);
+  return Number.isNaN(parsed) ? -Infinity : parsed;
+}
+
+function prefersImplementationEvidence(
+  role: string | undefined,
+  timestamp: string,
+  previous?: { role: string | undefined; timestamp: string },
+): boolean {
+  const normalizedRole = role?.trim().toLowerCase();
+  if (normalizedRole && !IMPLEMENTATION_RECEIPT_ROLES.has(normalizedRole)) return false;
+  if (!previous) return true;
+  const hasRole = Boolean(normalizedRole);
+  const previousHasRole = Boolean(previous.role?.trim());
+  return hasRole === previousHasRole
+    ? receiptTimestamp(timestamp) > receiptTimestamp(previous.timestamp)
+    : hasRole;
+}
+
+export function latestImplementationReceipts(
+  receipts: ReadonlyArray<CompletionReceiptSummary> = [],
+): ReadonlyMap<string, CompletionReceiptSummary> {
+  const byItemId = new Map<string, CompletionReceiptSummary>();
+  for (const receipt of receipts) {
+    if (receipt.checklistItemId === undefined) continue;
+    const previous = byItemId.get(receipt.checklistItemId);
+    if (
+      prefersImplementationEvidence(
+        receipt.ownerRole,
+        receipt.completedAt,
+        previous && { role: previous.ownerRole, timestamp: previous.completedAt },
+      )
+    ) {
+      byItemId.set(receipt.checklistItemId, receipt);
+    }
+  }
+  return byItemId;
+}
+
+export function buildTaskPinVerificationInput(
+  cwd: string,
+  pin: {
+    readonly checklistItemId: string;
+    readonly baseSha: string;
+    readonly verifyCmd?: string | null;
+    readonly files: ReadonlyArray<string>;
+    readonly includeAllWorkspaceFiles: boolean;
+  },
+  storedItem?: Pick<OrchestrationV2ThreadScratchpadItem, "id" | "baseSha" | "verifyCmd">,
+): Omit<ReviewVerifyDiffInput, "runId" | "threadId"> {
+  const scopedOnly = !pin.includeAllWorkspaceFiles;
+  const verifyCmd = pin.verifyCmd?.trim();
+  const useStoredPin =
+    !scopedOnly &&
+    storedItem?.id === pin.checklistItemId &&
+    storedItem.baseSha === pin.baseSha &&
+    /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(pin.baseSha) &&
+    Boolean(verifyCmd) &&
+    storedItem.verifyCmd?.trim() === verifyCmd;
+  return {
+    cwd,
+    scopedOnly,
+    ...(pin.checklistItemId ? { checklistItemId: pin.checklistItemId } : {}),
+    ...(useStoredPin ? {} : { baseRef: pin.baseSha, ...(verifyCmd ? { verifyCmd } : {}) }),
+    ...(scopedOnly && pin.files.length > 0 ? { paths: pin.files.slice(0, 200) } : {}),
+  };
+}
+
+function summarizeVerificationScopes(
+  scopes: ReturnType<typeof deriveVerificationScopes>,
+): VerificationEvidenceSummary {
+  const other = summarizeVerificationEvidence(scopes.other);
+  const summaries = [scopes.child.summary, other].filter((summary) => summary.totalCount > 0);
+  const revisionScopes = [
+    scopes.candidate && {
+      status: scopes.candidate.status,
+      recordedAt: null,
+    },
+    scopes.checkout && {
+      status: checkoutVerificationStatus(scopes.checkout),
+      recordedAt: scopes.checkout.recordedAt,
+    },
+  ];
+  for (const scope of revisionScopes) {
+    if (!scope) continue;
+    const status =
+      scope.status === "passed" ? "verified" : scope.status === "failed" ? "failed" : "unverified";
+    summaries.push({
+      status,
+      label: status === "verified" ? "Verified" : status === "failed" ? "Failed" : "Unverified",
+      totalCount: 1,
+      passedCount: Number(status === "verified"),
+      failedCount: Number(status === "failed"),
+      kinds: [],
+      latestRecordedAt: scope.recordedAt,
+    });
+  }
+  if (summaries.length <= 1) return summaries[0] ?? other;
+  const status = summaries.some((summary) => summary.status === "failed")
+    ? "failed"
+    : summaries.every((summary) => summary.status === "verified")
+      ? "verified"
+      : "unverified";
+  return {
+    status,
+    label: status === "verified" ? "Verified" : status === "failed" ? "Failed" : "Unverified",
+    totalCount: summaries.reduce((total, summary) => total + summary.totalCount, 0),
+    passedCount: summaries.reduce((total, summary) => total + summary.passedCount, 0),
+    failedCount: summaries.reduce((total, summary) => total + summary.failedCount, 0),
+    kinds: [...new Set(summaries.flatMap((summary) => summary.kinds))],
+    latestRecordedAt:
+      summaries
+        .flatMap((summary) => summary.latestRecordedAt ?? [])
+        .sort()
+        .at(-1) ?? null,
   };
 }
 
@@ -228,12 +422,7 @@ export function deriveChecklistDagState(
   for (const item of items) {
     itemsById.set(item.id, item);
   }
-  const receiptsByItemId = new Map<string, CompletionReceiptSummary>();
-  for (const receipt of receipts) {
-    if (receipt.checklistItemId !== undefined && !receiptsByItemId.has(receipt.checklistItemId)) {
-      receiptsByItemId.set(receipt.checklistItemId, receipt);
-    }
-  }
+  const receiptsByItemId = latestImplementationReceipts(receipts);
 
   const childrenByParentId = new Map<string, string[]>();
   for (const item of items) {
@@ -305,7 +494,8 @@ export function deriveChecklistDagState(
     const blockedReason =
       explicitBlockedReason ?? (circuitBreakerTripped ? circuitBreakerSummary : null);
     const receipt = receiptsByItemId.get(item.id) ?? null;
-    const verificationSummary = summarizeVerificationEvidence(item.verificationEvidence, receipt);
+    const verificationScopes = deriveVerificationScopes(item, receipt);
+    const verificationSummary = summarizeVerificationScopes(verificationScopes);
     const validParentId =
       item.parentId !== undefined && item.parentId !== item.id && itemsById.has(item.parentId)
         ? item.parentId
@@ -324,6 +514,7 @@ export function deriveChecklistDagState(
       blockedReason,
       failureReason: item.failureReason ?? null,
       verificationSummary,
+      verificationScopes,
       verificationRetryCount,
       consecutiveSameRootErrorCount,
       lastRootErrorSignature,
