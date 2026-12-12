@@ -317,6 +317,11 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   let nextClaimToken = 0;
   const hubSuspended = new Set<DeviceHostId>();
   const agentSuspended = new Set<DeviceHostId>();
+  type CleanupMode = "stop" | "stopAgent";
+  const pendingCleanup = new Map<
+    DeviceHostId,
+    { readonly host: DeviceHost.DeviceHost["Service"]; readonly mode: CleanupMode }
+  >();
   const projectAccess = (
     value: Effect.Success<typeof settings.getSettings>,
     projectId?: ProjectId,
@@ -334,6 +339,8 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     ),
   );
   const initialSettings = yield* readDeviceSettings;
+  let appliedSettings = initialSettings;
+  let cleanupBeforeSettings = new WeakMap<DeviceHost.DeviceHost["Service"], CleanupMode>();
 
   const statePubSub = yield* PubSub.unbounded<DeviceServiceState>();
   const initialHosts = initialSettings.enabled
@@ -529,6 +536,47 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       reason: "Agent device access is off for this project.",
     });
 
+  const queueCleanupLocked = (host: DeviceHost.DeviceHost["Service"], mode: CleanupMode) => {
+    const previous = pendingCleanup.get(host.id);
+    if (previous?.host === host && previous.mode === "stop") return;
+    pendingCleanup.set(host.id, { host, mode });
+  };
+
+  const drainPendingCleanupLocked = Effect.fn("DeviceService.drainPendingCleanup")(function* (
+    hostId: DeviceHostId,
+    configuration: Effect.Success<typeof readDeviceSettings>,
+  ) {
+    const entry = pendingCleanup.get(hostId);
+    if (!entry) return;
+    if (entry.host !== hosts.get(hostId)) {
+      pendingCleanup.delete(hostId);
+      return;
+    }
+    const mode = !configuration.enabled
+      ? "stop"
+      : configuration.agentAccessEnabled
+        ? undefined
+        : "stopAgent";
+    if (mode && mode !== entry.mode) pendingCleanup.set(hostId, { ...entry, mode });
+    if (mode && (yield* snapshot).sessions.some((session) => session.hostId === hostId)) return;
+    yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        if (mode) {
+          yield* restore(entry.host[mode]);
+          if (
+            configuration.enabled !== appliedSettings.enabled ||
+            configuration.agentAccessEnabled !== appliedSettings.agentAccessEnabled
+          ) {
+            cleanupBeforeSettings.set(entry.host, mode);
+          }
+        }
+        pendingCleanup.delete(hostId);
+        hubSuspended.delete(hostId);
+        agentSuspended.delete(hostId);
+      }),
+    );
+  });
+
   const readinessLocked = Effect.fn("DeviceService.readiness")(function* (
     hostId: DeviceHostId | undefined,
     options?: { readonly agentProjectId?: ProjectId },
@@ -543,6 +591,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           "Device support is off. Enable it in the Device panel before installing or starting device tools.",
       });
     }
+    yield* drainPendingCleanupLocked(host.id, configuration);
     if (agentSuspended.has(host.id) && !configuration.agentAccessEnabled)
       return yield* new DeviceHostUnavailableError({
         hostId: host.id,
@@ -552,6 +601,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     const projectId = options?.agentProjectId;
     if (projectId !== undefined && !projectAgentAccessEnabled(configuration, projectId))
       return yield* agentAccessOff(host);
+    cleanupBeforeSettings.delete(host);
     const ready = yield* host
       .ensureReady((status, detail) =>
         setHostStatus(host.id, { status, detail }).pipe(Effect.asVoid),
@@ -640,8 +690,11 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     const summary = yield* host.summary;
     if (summary.kind === "local" && !summary.platforms.some((platform) => platform.available))
       return null;
-    if (!(yield* allowed)) return null;
-    if (agentSuspended.has(host.id) && !(yield* readDeviceSettings).agentAccessEnabled) return null;
+    const configuration = yield* readDeviceSettings;
+    if (!projectAgentAccessEnabled(configuration, options?.projectId)) return null;
+    yield* drainPendingCleanupLocked(host.id, configuration);
+    if (agentSuspended.has(host.id) && !configuration.agentAccessEnabled) return null;
+    cleanupBeforeSettings.delete(host);
     const ready = yield* host
       .ensureAgentReady((phase, detail) =>
         setHostStatus(host.id, { status: phase, detail }).pipe(Effect.asVoid),
@@ -862,7 +915,6 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     },
   );
 
-  let appliedSettings = initialSettings;
   const applySettings = Effect.gen(function* () {
     const next = yield* readDeviceSettings.pipe(Effect.orElseSucceed(() => appliedSettings));
     const enabledChanged = next.enabled !== appliedSettings.enabled;
@@ -880,9 +932,10 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
             if (agentAccessChanged && !next.agentAccessEnabled) agentSuspended.add(host.id);
             return host.suspendProbing ?? Effect.void;
           }
-          if (enabledChanged) hubSuspended.delete(host.id);
-          if (agentAccessChanged) agentSuspended.delete(host.id);
-          return host[stop];
+          // Close can finish teardown for these settings before the subscriber acquires the lock.
+          const completed = cleanupBeforeSettings.get(host);
+          if (completed !== "stop" && completed !== stop) queueCleanupLocked(host, stop);
+          return Effect.void;
         },
         { discard: true },
       );
@@ -896,22 +949,26 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       );
     if (accessChanged) yield* pruneLaunchers;
     const onboardingChanged = next.onboardingCompleted !== appliedSettings.onboardingCompleted;
+    if (enabledChanged || agentAccessChanged || onboardingChanged)
+      yield* publish((state) => ({
+        ...state,
+        ...(enabledChanged || agentAccessChanged
+          ? {
+              hostStatus: next.enabled ? ("idle" as const) : ("disabled" as const),
+              hostStatusDetail: undefined,
+              hostStatuses: {},
+            }
+          : {}),
+        devices: next.enabled ? state.devices : [],
+        bootingDevices: next.enabled ? state.bootingDevices : [],
+        agentAccessEnabled: next.agentAccessEnabled,
+        onboardingCompleted: next.onboardingCompleted,
+      }));
     appliedSettings = next;
-    if (!enabledChanged && !agentAccessChanged && !onboardingChanged) return;
-    yield* publish((state) => ({
-      ...state,
-      ...(enabledChanged || agentAccessChanged
-        ? {
-            hostStatus: next.enabled ? ("idle" as const) : ("disabled" as const),
-            hostStatusDetail: undefined,
-            hostStatuses: {},
-          }
-        : {}),
-      devices: next.enabled ? state.devices : [],
-      bootingDevices: next.enabled ? state.bootingDevices : [],
-      agentAccessEnabled: next.agentAccessEnabled,
-      onboardingCompleted: next.onboardingCompleted,
-    }));
+    cleanupBeforeSettings = new WeakMap();
+    for (const hostId of pendingCleanup.keys()) {
+      yield* drainPendingCleanupLocked(hostId, next);
+    }
   });
 
   const syncSettings = lifecycleLock.withPermit(applySettings);
@@ -1187,6 +1244,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
               reason: "request_failed",
               cause: "Another thread has this device open. Close without shutting down the device.",
             });
+          if (ending.length === 0 && pendingCleanup.size === 0) return closing;
           for (const session of ending) {
             const host = yield* resolveHost(session.hostId);
             const cached = yield* host.current;
@@ -1233,25 +1291,30 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
               yield* shutdownDevice(ready, session.deviceId, session.platform);
             }
           }
-          yield* publish((current) => ({
-            ...current,
-            sessions: current.sessions.filter((session) => !ending.includes(session)),
-          }));
+          const affected =
+            ending.length > 0
+              ? new Set(ending.map((session) => session.hostId))
+              : input.hostId === undefined
+                ? [...pendingCleanup.keys()]
+                : [input.hostId];
+          const configuration = yield* readDeviceSettings;
           if (ending.length > 0) {
-            const configuration = yield* readDeviceSettings;
-            const remaining = (yield* snapshot).sessions;
-            for (const hostId of new Set(ending.map((session) => session.hostId))) {
-              const host = hosts.get(hostId);
-              if (!host || remaining.some((session) => session.hostId === hostId)) continue;
-              const stop = !configuration.enabled
-                ? "stop"
-                : agentSuspended.has(hostId) || !configuration.agentAccessEnabled
-                  ? "stopAgent"
-                  : undefined;
-              if (stop) yield* host[stop];
-              hubSuspended.delete(hostId);
-              agentSuspended.delete(hostId);
-            }
+            yield* Effect.gen(function* () {
+              const { sessions } = yield* publish((current) => ({
+                ...current,
+                sessions: current.sessions.filter((session) => !ending.includes(session)),
+              }));
+              for (const hostId of affected) {
+                const host = hosts.get(hostId);
+                if (!host || sessions.some((session) => session.hostId === hostId)) continue;
+                if (!configuration.enabled) queueCleanupLocked(host, "stop");
+                else if (agentSuspended.has(hostId) || !configuration.agentAccessEnabled)
+                  queueCleanupLocked(host, "stopAgent");
+              }
+            }).pipe(Effect.uninterruptible);
+          }
+          for (const hostId of affected) {
+            yield* drainPendingCleanupLocked(hostId, configuration);
           }
           return closing;
         }),
@@ -1586,6 +1649,9 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       Effect.map((state) => new Set(state.sessions.map((session) => session.hostId))),
     ),
     refreshHosts: Effect.gen(function* () {
+      for (const [hostId, entry] of pendingCleanup) {
+        if (hosts.get(hostId) !== entry.host) pendingCleanup.delete(hostId);
+      }
       if (
         !(yield* readDeviceSettings.pipe(
           Effect.map((value) => value.enabled),

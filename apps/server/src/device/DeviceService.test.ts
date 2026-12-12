@@ -4,6 +4,7 @@ import {
   DeviceBootError,
   DeviceError,
   DeviceId,
+  DeviceHostId,
   DeviceOperationError,
   LOCAL_DEVICE_HOST_ID,
   ProjectId,
@@ -174,6 +175,7 @@ const fixture = Effect.fn("fixture")(function* (
   inspectError = false,
   installTool?: Parameters<typeof DeviceService.makeWithHosts>[3],
   options: {
+    readonly beforeStop?: (mode: "stop" | "stopAgent") => Effect.Effect<void>;
     readonly endsDevices?: boolean;
     readonly routesStreams?: boolean;
     readonly onClose?: Effect.Effect<"ok" | "missing" | "reject" | "http_error" | "malformed">;
@@ -395,12 +397,20 @@ const fixture = Effect.fn("fixture")(function* (
               Effect.andThen(Effect.suspend(() => host.current)),
             ),
         }),
-    stopAgent: Effect.sync(() => {
-      agentStops.push("stop");
-    }),
-    stop: Effect.sync(() => {
-      starts.push("stop");
-    }),
+    stopAgent: (options.beforeStop?.("stopAgent") ?? Effect.void).pipe(
+      Effect.andThen(
+        Effect.sync(() => {
+          agentStops.push("stop");
+        }),
+      ),
+    ),
+    stop: (options.beforeStop?.("stop") ?? Effect.void).pipe(
+      Effect.andThen(
+        Effect.sync(() => {
+          starts.push("stop");
+        }),
+      ),
+    ),
   };
   const updateSettings = (
     patch: Parameters<ServerSettings.ServerSettingsService["Service"]["updateSettings"]>[0],
@@ -408,8 +418,9 @@ const fixture = Effect.fn("fixture")(function* (
     Ref.updateAndGet(settings, (current) => applyServerSettingsPatch(current, patch)).pipe(
       Effect.tap((next) => PubSub.publish(settingsUpdates, next)),
     );
+  const hosts = new Map([[host.id, host]]);
   const service = yield* DeviceService.makeWithHosts(
-    new Map([[host.id, host]]),
+    hosts,
     undefined,
     () => Effect.succeed("/host.json"),
     installTool,
@@ -440,6 +451,7 @@ const fixture = Effect.fn("fixture")(function* (
   return {
     service,
     host,
+    hosts,
     summaryReads,
     starts,
     agentStarts,
@@ -2794,6 +2806,172 @@ describe("agent session release on close", () => {
       yield* service.close(created, { ownClaimsOnly: true, claimToken: tokens[0]! });
       expect(yield* service.sessionsForThread(threadId)).toEqual([created]);
       expect(closedSessions).toHaveLength(0);
+    }),
+  );
+
+  it.effect.each([
+    ["stop", "enable"],
+    ["stopAgent", "enable"],
+    ["stop", "disable"],
+    ["stopAgent", "disable"],
+    ["stop", "interrupt"],
+    ["stopAgent", "interrupt"],
+  ] as const)("uses current settings for %s after releasing a session (%s)", ([mode, change]) =>
+    Effect.gen(function* () {
+      const enabled = change === "enable";
+      const releasing = yield* Deferred.make<void>();
+      const finishRelease = yield* Deferred.make<void>();
+      const stopping = yield* Deferred.make<number>();
+      let attempts = 0;
+      const { service, starts, agentStops, closedSessions, updateSettings } = yield* fixture(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          onClose: Deferred.succeed(releasing, undefined).pipe(
+            Effect.andThen(Deferred.await(finishRelease)),
+            Effect.as("ok" as const),
+          ),
+          beforeStop: (operation) =>
+            Effect.gen(function* () {
+              if (operation !== mode || ++attempts !== 1) return;
+              yield* Deferred.succeed(stopping, yield* Effect.fiberId);
+              if (change === "interrupt") return yield* Effect.never;
+            }),
+        },
+      );
+      yield* service.configure({ enabled: true, agentAccessEnabled: true });
+      const opened = yield* openClaim(service, ThreadId.make("settings-during-release"));
+      if (enabled) {
+        yield* service.configure(
+          mode === "stop" ? { enabled: false } : { agentAccessEnabled: false },
+        );
+      }
+      const closing = yield* service.close(opened).pipe(Effect.forkChild);
+      yield* Deferred.await(releasing);
+      yield* updateSettings(
+        mode === "stop" ? { enableDeviceSupport: enabled } : { enableAgentDeviceAccess: enabled },
+      );
+      yield* Deferred.succeed(finishRelease, undefined);
+      if (change === "interrupt") {
+        expect(yield* Deferred.await(stopping)).toBe(closing.id);
+        expect(yield* service.sessionsForThread(opened.threadId)).toEqual([]);
+        yield* Fiber.interrupt(closing);
+      } else {
+        yield* Fiber.join(closing);
+      }
+      yield* service.configure(mode === "stop" ? { enabled } : { agentAccessEnabled: enabled });
+      yield* service.close(opened);
+      expect(attempts).toBe(enabled ? 0 : change === "interrupt" ? 2 : 1);
+      if (!enabled) expect(yield* Deferred.await(stopping)).toBe(closing.id);
+      expect(starts.filter((value) => value === "stop")).toHaveLength(
+        !enabled && mode === "stop" ? 1 : 0,
+      );
+      expect(agentStops).toHaveLength(!enabled && mode === "stopAgent" ? 1 : 0);
+      expect(closedSessions).toHaveLength(1);
+    }),
+  );
+
+  it.effect.each([
+    ["stop", "thread-close"],
+    ["stopAgent", "thread-close"],
+    ["stop", "close"],
+    ["stopAgent", "close"],
+    ["stop", "settings"],
+    ["stopAgent", "settings"],
+    ["stopAgent", "viewer"],
+    ["stopAgent", "agent"],
+    ["stopAgent", "project-agent"],
+    ["stop", "reenable"],
+    ["stopAgent", "replacement"],
+    ["stopAgent", "escalate"],
+    ["stop", "settings-only"],
+    ["stopAgent", "settings-only"],
+  ] as const)("recovers interrupted %s through %s", ([mode, retry]) =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      let attempts = 0;
+      const { service, host, hosts, starts, agentStops, closedSessions, updateSettings } =
+        yield* fixture(undefined, undefined, undefined, undefined, undefined, undefined, {
+          beforeStop: (operation) =>
+            Effect.suspend(() =>
+              operation === mode && ++attempts === 1
+                ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never))
+                : Effect.void,
+            ),
+        });
+      yield* service.configure({ enabled: true, agentAccessEnabled: true });
+      const projectId = ProjectId.make("cleanup-override");
+      if (retry === "project-agent")
+        yield* updateSettings({
+          projectSettingsOverrides: { [projectId]: { enableAgentDeviceAccess: true } },
+        });
+      const opened = yield* openClaim(service, ThreadId.make("interrupted-cleanup"));
+      const disable = mode === "stop" ? { enabled: false } : { agentAccessEnabled: false };
+      const settingsOnly = retry === "settings-only";
+      if (settingsOnly) {
+        yield* service.close(opened);
+      } else {
+        const sibling = yield* openClaim(
+          service,
+          ThreadId.make("cleanup-sibling"),
+          opened.deviceId,
+        );
+        yield* service.configure(disable);
+        yield* service.close(sibling);
+      }
+      expect(attempts).toBe(0);
+
+      const closing = yield* (
+        settingsOnly ? service.configure(disable) : service.close(opened)
+      ).pipe(Effect.forkChild);
+      yield* Deferred.await(entered);
+      yield* Fiber.interrupt(closing);
+      expect(yield* service.sessionsForThread(opened.threadId)).toEqual([]);
+      yield* service.currentReadiness(opened.hostId);
+      yield* service.state;
+      if (mode === "stop") expect(yield* service.readinessIfSupported(opened.hostId)).toBeNull();
+      expect(attempts).toBe(1);
+
+      if (retry === "settings" || settingsOnly) yield* service.configure(disable);
+      else if (retry === "viewer") expect(yield* service.readiness(opened.hostId)).toBeTruthy();
+      else if (retry === "project-agent")
+        expect(yield* service.agentReadinessIfSupported(opened.hostId, { projectId })).toBeTruthy();
+      else if (retry === "agent") {
+        yield* service.configure({ agentAccessEnabled: true });
+        expect(yield* service.agentReadinessIfSupported(opened.hostId)).toBeTruthy();
+      } else if (retry === "reenable") yield* service.configure({ enabled: true });
+      else if (retry === "escalate") yield* service.configure({ enabled: false });
+      else if (retry === "replacement") {
+        hosts.set(host.id, { ...host });
+        yield* service.close(opened);
+      } else if (retry === "thread-close") {
+        yield* service.close({
+          threadId: opened.threadId,
+          hostId: DeviceHostId.make("other-host"),
+        });
+        expect(attempts).toBe(1);
+        yield* service.close({ threadId: opened.threadId });
+      } else yield* service.close(opened);
+
+      const retried =
+        retry === "close" ||
+        retry === "thread-close" ||
+        retry === "viewer" ||
+        retry === "project-agent" ||
+        retry === "settings" ||
+        settingsOnly;
+      expect(attempts).toBe(retried ? 2 : 1);
+      yield* service.close(opened);
+      expect(attempts).toBe(retried ? 2 : 1);
+      expect(starts.filter((value) => value === "stop")).toHaveLength(
+        retry === "escalate" || (mode === "stop" && retried) ? 1 : 0,
+      );
+      expect(agentStops).toHaveLength(mode === "stopAgent" && retried ? 1 : 0);
+      expect(closedSessions).toHaveLength(settingsOnly ? 1 : 2);
     }),
   );
 

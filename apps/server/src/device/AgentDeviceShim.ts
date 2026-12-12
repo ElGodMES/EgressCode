@@ -4,6 +4,7 @@ import { resolveNodeExecutable } from "@egresscode/shared/nodeRuntime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 
 const SHIM_DIR = "device/bin";
 const TARGETS_DIR = "device/targets";
@@ -235,18 +236,73 @@ const writeLauncher = Effect.fn("AgentDeviceShim.writeLauncher")(function* (inpu
   const node = yield* resolveNodeExecutable("Device automation");
   yield* fs.makeDirectory(input.dir, { recursive: true });
   const launcherPath = path.join(input.dir, "agent-device-launcher.mjs");
-  yield* fs.writeFileString(launcherPath, launcherSource(node, input.entryPath, input.boundArgs));
-  if (platform === "win32") {
-    const script = `@echo off\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\nif not exist "${node}" (echo ${STALE_RUNTIME} 1>&2 & exit /b 1)\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n"${node}" "${launcherPath}" %*\r\n`;
-    const scriptPath = path.join(input.dir, "agent-device.cmd");
-    yield* fs.writeFileString(scriptPath, script);
-    return scriptPath;
-  }
-  const script = `#!/bin/sh\n[ -x ${quoteShell(node)} ] || { echo ${quoteShell(STALE_RUNTIME)} >&2; exit 1; }\nexport ELECTRON_RUN_AS_NODE=1\nexec ${quoteShell(node)} ${quoteShell(launcherPath)} "$@"\n`;
-  const scriptPath = path.join(input.dir, "agent-device");
-  yield* fs.writeFileString(scriptPath, script);
-  yield* fs.chmod(scriptPath, 0o755);
-  return scriptPath;
+  const windows = platform === "win32";
+  const scriptName = windows ? "agent-device.cmd" : "agent-device";
+  const scriptPath = path.join(input.dir, scriptName);
+  const script = windows
+    ? `@echo off\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\nif not exist "${node}" (echo ${STALE_RUNTIME} 1>&2 & exit /b 1)\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n"${node}" "${launcherPath}" %*\r\n`
+    : `#!/bin/sh\n[ -x ${quoteShell(node)} ] || { echo ${quoteShell(STALE_RUNTIME)} >&2; exit 1; }\nexport ELECTRON_RUN_AS_NODE=1\nexec ${quoteShell(node)} ${quoteShell(launcherPath)} "$@"\n`;
+  const verifyBytes = (file: string, expected: Uint8Array) =>
+    fs.readFile(file).pipe(
+      Effect.filterOrFail(
+        (actual) => Buffer.from(actual).equals(expected),
+        () =>
+          PlatformError.systemError({
+            _tag: "Unknown",
+            module: "FileSystem",
+            method: "writeLauncher",
+            pathOrDescriptor: file,
+            description: "Staged launcher bytes differ from the expected contents",
+          }),
+      ),
+    );
+
+  return yield* Effect.scoped(
+    Effect.gen(function* () {
+      const staging = yield* Effect.acquireRelease(
+        fs.makeTempDirectory({ directory: input.dir, prefix: ".launcher-" }),
+        (dir) => fs.remove(dir, { recursive: true, force: true }).pipe(Effect.ignore),
+      );
+      const stagedLauncher = path.join(staging, "agent-device-launcher.mjs");
+      const stagedScript = path.join(staging, scriptName);
+      const backup = path.join(staging, "previous-launcher.mjs");
+      const source = launcherSource(node, input.entryPath, input.boundArgs);
+
+      yield* fs.writeFileString(stagedLauncher, source);
+      yield* fs.writeFileString(stagedScript, script);
+      yield* verifyBytes(stagedLauncher, Buffer.from(source, "utf8"));
+      yield* verifyBytes(stagedScript, Buffer.from(script, "utf8"));
+      if (!windows) yield* fs.chmod(stagedScript, 0o755);
+
+      const previous = yield* fs.readFile(launcherPath).pipe(
+        Effect.catchIf(
+          (error) => error.reason._tag === "NotFound",
+          () => Effect.undefined,
+        ),
+      );
+      if (previous) {
+        yield* fs.writeFile(backup, previous);
+        yield* verifyBytes(backup, previous);
+      }
+
+      // The old wrapper stays usable if its replacement fails.
+      yield* fs
+        .rename(stagedLauncher, launcherPath)
+        .pipe(
+          Effect.andThen(
+            fs
+              .rename(stagedScript, scriptPath)
+              .pipe(
+                Effect.onError(() =>
+                  previous ? fs.rename(backup, launcherPath).pipe(Effect.ignore) : Effect.void,
+                ),
+              ),
+          ),
+          Effect.uninterruptible,
+        );
+      return scriptPath;
+    }),
+  );
 });
 
 /** The unbound launcher: every call needs the device's target flags. */
