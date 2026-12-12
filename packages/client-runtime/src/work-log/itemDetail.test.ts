@@ -366,6 +366,29 @@ describe("workspace card toolCallLines deduplication", () => {
     ]);
   });
 
+  it("keeps input cursors that match map and file-summary continuation cursors", () => {
+    expect(
+      toolCallLines({
+        toolName: "ec_ws_map",
+        status: "completed",
+        output: "src (2 files, 1 dirs, depth 2, parent=src/a, next_cursor=4)\n  b.ts",
+        args: { path: "src", depth: 2, cursor: "4" },
+      }).args,
+    ).toEqual([["cursor", "4"]]);
+    expect(
+      toolCallLines({
+        ...search,
+        output:
+          "1/8 files, 16 hits (count, first line, path), offset=3, next_cursor=4\n4 L7 src/api.ts",
+        args: { path: "src/api.ts", query: "api", cursor: "4", files_only: true },
+      }).args,
+    ).toEqual([
+      ["query", "api"],
+      ["cursor", "4"],
+      ["files_only", "true"],
+    ]);
+  });
+
   it("drops map path and depth that repeat the header but keeps other options", () => {
     expect(
       toolCallLines({

@@ -106,6 +106,7 @@ import {
   ToolActivitySource,
 } from "./providerRuntime.ts";
 import { ThreadTokenUsageSnapshot } from "./providerRuntime.ts";
+import { CandidateReviewEvidence, CheckoutEvidence } from "./review.ts";
 
 export const OrchestrationV2Actor = Schema.Literals(["user", "agent", "system"]);
 export type OrchestrationV2Actor = typeof OrchestrationV2Actor.Type;
@@ -4289,6 +4290,8 @@ export const OrchestrationV2ThreadScratchpadItem = Schema.Struct({
       Schema.isMaxLength(MAX_VERIFICATION_EVIDENCE_PER_ITEM),
     ),
   ),
+  candidateReview: Schema.optionalKey(CandidateReviewEvidence),
+  checkoutEvidence: Schema.optionalKey(CheckoutEvidence),
   capRequest: Schema.optionalKey(ChecklistCapRequest),
   capExtensions: Schema.optionalKey(Schema.Array(OrchestrationV2ChecklistCapExtension)),
   capExtensionLimit: Schema.optionalKey(NonNegativeInt),
@@ -4350,6 +4353,7 @@ export type CompletionReceiptCheckSource = typeof CompletionReceiptCheckSource.T
 
 export const CompletionReceiptCheck = Schema.Struct({
   source: CompletionReceiptCheckSource,
+  editEpoch: Schema.optionalKey(NonNegativeInt),
   exitCode: Schema.Int,
   durationMs: Schema.optionalKey(Schema.Number),
   errorCount: Schema.Int,
@@ -4376,6 +4380,7 @@ export const CompletionReceiptSummary = Schema.Struct({
   deletions: Schema.Int,
   status: Schema.Literals(["passed", "failed", "partial"]),
   checks: Schema.Array(CompletionReceiptCheck),
+  finalEditEpoch: Schema.optionalKey(NonNegativeInt),
   completedAt: Schema.String,
 });
 export type CompletionReceiptSummary = typeof CompletionReceiptSummary.Type;

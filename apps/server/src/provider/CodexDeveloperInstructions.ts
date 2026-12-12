@@ -21,9 +21,7 @@ export interface EcCodeToolAvailability {
   readonly device: boolean;
 }
 
-export interface CodexAdaptiveInstructionOptions extends AdaptiveInstructionOptions {
-  readonly delegatedRole?: string | undefined;
-}
+export type CodexAdaptiveInstructionOptions = AdaptiveInstructionOptions;
 
 const normalizeAvailability = (
   availability: boolean | EcCodeToolAvailability,

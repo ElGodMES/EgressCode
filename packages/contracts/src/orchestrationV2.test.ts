@@ -953,6 +953,24 @@ describe("mission control scratchpad contracts", () => {
     };
     const v2 = { ...v1, entries: [entry], reservations: [reservation], receipts: [receipt] };
     expect(encodeThreadScratchpad(decodeThreadScratchpad(v2))).toEqual(v2);
+    const bound = {
+      ...receipt,
+      finalEditEpoch: 2,
+      checks: [
+        { source: "test" as const, exitCode: 0, errorCount: 0, warningCount: 0, editEpoch: 2 },
+      ],
+    };
+    const withBoundReceipt = { ...v2, receipts: [bound] };
+    expect(encodeThreadScratchpad(decodeThreadScratchpad(withBoundReceipt))).toEqual(
+      withBoundReceipt,
+    );
+    expect(() => decodeUnknownCompletionReceiptSummary({ ...bound, finalEditEpoch: -1 })).toThrow();
+    expect(() =>
+      decodeUnknownCompletionReceiptSummary({
+        ...bound,
+        checks: [{ ...bound.checks[0], editEpoch: 0.5 }],
+      }),
+    ).toThrow();
   });
 
   it("decodes reservations and receipts with the expected shapes", () => {

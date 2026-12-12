@@ -29,15 +29,18 @@ import {
 } from "@egresscode/shared/shell";
 
 import { ACP_INLINE_CAP_BYTES } from "../mcp/acpCallers.ts";
+import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 
 import * as ServerConfig from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SimMemoryService from "../simMemory/SimMemoryService.ts";
 import {
   mutateTeamChecklist,
   readTeamChecklist,
+  recordTeamCompletionReceipt,
   recordTeamDelegatedTaskContext,
   teamScratchpadScope,
   type TeamScratchpadScope,
@@ -221,6 +224,7 @@ function makeTestLayer(input: {
   readonly worktreeRoot?: string | null;
   readonly hostEnv?: NodeJS.ProcessEnv;
   readonly gitExecute?: GitVcsDriver.GitVcsDriver["Service"]["execute"];
+  readonly fileSystem?: FileSystem.FileSystem;
   readonly reviewGit?: Pick<
     GitVcsDriver.GitVcsDriver["Service"],
     "execute" | "listReviewChangedPaths"
@@ -288,11 +292,407 @@ function makeTestLayer(input: {
       }),
     ),
     Layer.provide(ServerConfig.layerTest(input.workspaceRoot, input.baseDir)),
+    Layer.provide(
+      input.fileSystem === undefined
+        ? Layer.empty
+        : Layer.succeed(FileSystem.FileSystem, input.fileSystem),
+    ),
     Layer.provideMerge(NodeServices.layer),
   );
 }
 
 describe("ReviewVerificationService", () => {
+  it.live("records integrated checkout evidence only for the full pinned lead command", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const rootDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-integrated-checkout-" });
+      const workspaceRoot = yield* fs.realPath(rootDir);
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-integrated-state-" });
+      const config = ServerConfig.layerTest(workspaceRoot, baseDir);
+      const git = yield* GitVcsDriver.GitVcsDriver.pipe(
+        Effect.provide(
+          GitVcsDriver.layer.pipe(
+            Layer.provide(config),
+            Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          ),
+        ),
+      );
+      const runGit = (args: ReadonlyArray<string>) =>
+        git.execute({ operation: "integrated checkout fixture", cwd: workspaceRoot, args });
+      yield* runGit(["init"]);
+      const source = path.join(workspaceRoot, "source.txt");
+      yield* fs.writeFileString(source, "old\n");
+      yield* runGit(["add", "--", "source.txt"]);
+      yield* runGit([
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "initial",
+      ]);
+      const baseSha = (yield* runGit(["rev-parse", "HEAD"])).stdout.trim();
+      yield* fs.writeFileString(source, "new\n");
+      const lead = ThreadId.make("thread:checkout-lead");
+      const itemId = "integrated-checkout";
+      const command = 'node -e "process.exit(0)"';
+      const teamScope = yield* teamScratchpadScope(lead).pipe(Effect.provide(config));
+      yield* mutateTeamChecklist(teamScope, {
+        action: "set",
+        items: [
+          {
+            id: itemId,
+            text: "Check integration",
+            files: ["source.txt"],
+            baseSha,
+            verifyCmd: command,
+          },
+        ],
+      });
+
+      const originalReceipt = {
+        id: "rcpt-checkout-coder",
+        taskId: NodeId.make("node:checkout-coder"),
+        childThreadId: ThreadId.make("thread:checkout-coder"),
+        checklistItemId: itemId,
+        ownerRole: "coder",
+        baseSha,
+        headSha: baseSha,
+        root: workspaceRoot,
+        files: ["source.txt"],
+        additions: 1,
+        deletions: 1,
+        status: "partial" as const,
+        checks: [],
+        finalEditEpoch: 1,
+        completedAt: "2026-12-11T00:00:00.000Z",
+      };
+      yield* recordTeamCompletionReceipt(teamScope, originalReceipt, { patch: "-old\n+new\n" });
+
+      let duringCheck = Effect.void;
+      let duringSim = Effect.void;
+      let leaderDestination: string | undefined = workspaceRoot;
+      let inventoryCount = 0;
+      let readLeaderDestination = () => leaderDestination;
+      let onInventory = (_count: number) => Effect.void;
+      const reviewGit = {
+        ...git,
+        execute: (request: Parameters<typeof git.execute>[0]) =>
+          Effect.suspend(() =>
+            request.operation === "ReviewVerification.captureCheckoutRevision" &&
+            request.args.includes("--show-toplevel")
+              ? onInventory(++inventoryCount).pipe(Effect.andThen(git.execute(request)))
+              : git.execute(request),
+          ),
+      };
+      let afterEvidenceWrite = Effect.void;
+      const evidencePath = path.join(teamScope.dir, "checklist-meta.json");
+      const fileSystem = {
+        ...fs,
+        rename: (oldPath: string, newPath: string) =>
+          fs
+            .rename(oldPath, newPath)
+            .pipe(
+              Effect.andThen(
+                Effect.suspend(() => (newPath === evidencePath ? afterEvidenceWrite : Effect.void)),
+              ),
+            ),
+      };
+      const simLayer = Layer.mock(SimMemoryService.SimMemoryService)({
+        recordRunOutcome: () => Effect.suspend(() => duringSim),
+      });
+      const spawner = ChildProcessSpawner.make(() =>
+        duringCheck.pipe(Effect.as(makeStaticHandle({ exitCode: 0 }))),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ReviewVerificationService.ReviewVerificationService;
+        const cwd = TrimmedNonEmptyString.make(workspaceRoot);
+        const run = (
+          id: string,
+          extras: { scopedOnly?: boolean; verifyCmd?: string; paths?: [] } = {},
+        ) =>
+          service.verifyDiff(
+            { cwd, runId: TrimmedNonEmptyString.make(id), ...extras },
+            {
+              teamScope,
+              checklistItemId: itemId,
+              callerThreadId: lead,
+              leaderCheckoutRoot: workspaceRoot,
+              readLeaderCheckoutRoot: Effect.sync(() => readLeaderDestination()),
+              verifiedRun: { threadId: lead, runId: RunId.make("run:checkout"), model: "test" },
+            },
+          );
+        const emptyPaths = yield* Effect.flip(run("empty", { paths: [] }));
+        assert.match(emptyPaths.detail, /must contain at least one path/);
+        const full = yield* run("full");
+        assert.strictEqual(full.checkoutEvidence?.freshness, "current");
+        assert.strictEqual(full.checkoutEvidence?.baseSha, baseSha);
+        assert.strictEqual(full.candidateReceipt, undefined);
+        for (const change of ["bytes", "reappeared", "destination", "disappeared"] as const) {
+          inventoryCount = 0;
+          onInventory = (count) =>
+            count !== 4
+              ? Effect.void
+              : change === "bytes" || change === "reappeared"
+                ? fs.writeFileString(source, "changed during inventory\n").pipe(Effect.orDie)
+                : Effect.sync(() => {
+                    leaderDestination = change === "destination" ? baseDir : undefined;
+                  });
+          if (change === "reappeared") yield* fs.remove(source);
+          const raced = yield* run(`capture-${change}`);
+          assert.strictEqual(inventoryCount, 4);
+          assert.strictEqual(
+            raced.checkoutEvidence?.freshness,
+            change === "bytes" || change === "reappeared" ? "unknown" : "stale",
+          );
+          leaderDestination = workspaceRoot;
+          yield* fs.writeFileString(source, "new\n");
+        }
+        onInventory = () => Effect.void;
+        let destinationReads = 0;
+        readLeaderDestination = () => (++destinationReads === 3 ? undefined : workspaceRoot);
+        assert.strictEqual(
+          (yield* run("destination-before-publication")).checkoutEvidence?.freshness,
+          "stale",
+        );
+        assert.strictEqual(destinationReads, 3);
+        readLeaderDestination = () => leaderDestination;
+        for (const destination of [baseDir, undefined]) {
+          afterEvidenceWrite = Effect.gen(function* () {
+            const raw = yield* fs.readFileString(evidencePath).pipe(Effect.orDie);
+            if (raw.includes('"freshness": "current"')) leaderDestination = destination;
+          });
+          const verified = yield* run(
+            destination === undefined ? "removed-at-write" : "moved-at-write",
+          );
+          assert.strictEqual(verified.checkoutEvidence?.freshness, "stale");
+          assert.match(yield* fs.readFileString(evidencePath), /"freshness": "stale"/);
+          leaderDestination = workspaceRoot;
+        }
+        afterEvidenceWrite = Effect.void;
+        const metaPath = path.join(teamScope.dir, "checklist-meta.json");
+        const validMeta = yield* fs.readFileString(metaPath);
+        yield* fs.writeFileString(metaPath, "{");
+        duringCheck = Effect.die("start failure must stop verification before spawning");
+        const invalidStart = yield* Effect.flip(run("invalid-start"));
+        assert.strictEqual(
+          invalidStart.operation,
+          "ReviewVerificationService.startCheckoutEvidence",
+        );
+        yield* fs.writeFileString(metaPath, validMeta);
+        duringCheck = Effect.void;
+
+        const simEntered = yield* Deferred.make<void>();
+        duringSim = Deferred.succeed(simEntered, undefined).pipe(Effect.andThen(Effect.never));
+        const postCheck = yield* Effect.forkChild(run("cancel-during-sim"));
+        yield* Deferred.await(simEntered);
+        assert.strictEqual(
+          (yield* service.cancelVerifyDiff({ runId: "cancel-during-sim" })).cancelled,
+          true,
+        );
+        const cancelledDuringSim = yield* Fiber.join(postCheck);
+        assert.strictEqual(cancelledDuringSim.status, "cancelled");
+        assert.ok(cancelledDuringSim.checks.every(({ status }) => status !== "cancelled"));
+        assert.strictEqual(
+          (yield* readTeamChecklist(teamScope)).items[0]?.checkoutEvidence,
+          undefined,
+        );
+        const cancelFailureEntered = yield* Deferred.make<void>();
+        duringSim = Deferred.succeed(cancelFailureEntered, undefined).pipe(
+          Effect.andThen(Effect.never),
+        );
+        const cancelFailure = yield* Effect.forkChild(Effect.flip(run("cancel-cleanup-failure")));
+        yield* Deferred.await(cancelFailureEntered);
+        yield* fs.writeFileString(metaPath, "{");
+        assert.strictEqual(
+          (yield* service.cancelVerifyDiff({ runId: "cancel-cleanup-failure" })).cancelled,
+          true,
+        );
+        assert.strictEqual(
+          (yield* Fiber.join(cancelFailure)).operation,
+          "ReviewVerificationService.cancelCheckoutEvidence",
+        );
+        yield* fs.writeFileString(metaPath, validMeta);
+
+        for (const change of ["files", "destination"] as const) {
+          const enteredSim = yield* Deferred.make<void>();
+          const releaseSim = yield* Deferred.make<void>();
+          duringSim = Deferred.succeed(enteredSim, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseSim)),
+          );
+          const verifying = yield* Effect.forkChild(run(`change-${change}-during-sim`));
+          yield* Deferred.await(enteredSim);
+          if (change === "files") yield* fs.writeFileString(source, "sim edit\n");
+          else leaderDestination = baseDir;
+          yield* Deferred.succeed(releaseSim, undefined);
+          assert.strictEqual((yield* Fiber.join(verifying)).checkoutEvidence?.freshness, "stale");
+          leaderDestination = workspaceRoot;
+        }
+        duringSim = Effect.void;
+        assert.strictEqual(
+          (yield* run("scoped", { scopedOnly: true })).checkoutEvidence,
+          undefined,
+        );
+        assert.strictEqual(
+          (yield* run("override", { verifyCmd: command })).checkoutEvidence,
+          undefined,
+        );
+
+        duringCheck = fs.writeFileString(source, "alt\n").pipe(Effect.orDie);
+        const changed = yield* run("changed");
+        assert.strictEqual(changed.checkoutEvidence?.freshness, "stale");
+        const forged = yield* Effect.result(
+          mutateTeamChecklist(teamScope, {
+            action: "update_item",
+            id: itemId,
+            status: "completed",
+            verificationEvidence: [
+              {
+                kind: "diff_verified",
+                passed: true,
+                summary: "Claimed checkout verification",
+                recordedAt: "2026-12-11T00:00:01.000Z",
+              },
+            ],
+          }),
+        );
+        assert.strictEqual(forged._tag, "Failure");
+
+        yield* mutateTeamChecklist(teamScope, {
+          action: "update_item",
+          id: itemId,
+          acceptanceCriteria: "New verification policy",
+        });
+        const restored = (yield* readTeamChecklist(teamScope)).items[0];
+        assert.strictEqual(restored?.checkoutEvidence?.freshness, "stale");
+        assert.strictEqual(restored?.candidateReview, undefined);
+        const entered = yield* Deferred.make<void>();
+        duringCheck = Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never));
+        const aborted = yield* Effect.forkChild(run("aborted"));
+        yield* Deferred.await(entered);
+        assert.strictEqual((yield* service.cancelVerifyDiff({ runId: "aborted" })).cancelled, true);
+        const cancelled = yield* Fiber.join(aborted);
+        assert.strictEqual(cancelled.status, "cancelled");
+        assert.strictEqual(cancelled.checkoutEvidence, undefined);
+        assert.strictEqual(
+          (yield* readTeamChecklist(teamScope)).items[0]?.checkoutEvidence,
+          undefined,
+        );
+        duringCheck = Effect.void;
+        const evidenceWritten = yield* Deferred.make<void>();
+        const finishPublication = yield* Deferred.make<void>();
+        duringSim = Effect.sync(() => {
+          afterEvidenceWrite = Deferred.succeed(evidenceWritten, undefined).pipe(
+            Effect.andThen(Deferred.await(finishPublication)),
+          );
+        });
+        const publishing = yield* Effect.forkChild(run("publishing"));
+        yield* Deferred.await(evidenceWritten);
+        const cancelStarted = yield* Deferred.make<void>();
+        const cancelling = yield* Effect.forkChild(
+          Deferred.succeed(cancelStarted, undefined).pipe(
+            Effect.andThen(service.cancelVerifyDiff({ runId: "publishing" })),
+          ),
+        );
+        yield* Deferred.await(cancelStarted);
+        afterEvidenceWrite = Effect.void;
+        duringSim = Effect.void;
+        yield* Deferred.succeed(finishPublication, undefined);
+        assert.strictEqual((yield* Fiber.join(cancelling)).cancelled, false);
+        const published = yield* Fiber.join(publishing);
+        assert.strictEqual(published.status, "passed");
+        assert.strictEqual(published.checkoutEvidence?.freshness, "current");
+        const close = mutateTeamChecklist(teamScope, {
+          action: "update_item",
+          id: itemId,
+          status: "completed",
+          enforceEvidenceGate: true,
+        }).pipe(
+          Effect.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: () =>
+                Effect.succeed({ ...liveThreadShell(lead), worktreePath: workspaceRoot }),
+            }),
+          ),
+        );
+        yield* recordTeamCompletionReceipt(
+          teamScope,
+          {
+            ...originalReceipt,
+            id: "rcpt-checkout-newer-coder",
+            taskId: NodeId.make("node:checkout-newer-coder"),
+            childThreadId: ThreadId.make("thread:checkout-newer-coder"),
+            completedAt: "2026-12-11T00:00:01.000Z",
+          },
+          { patch: "-old\n+new\n" },
+        );
+        assert.strictEqual(
+          (yield* readTeamChecklist(teamScope)).items[0]?.checkoutEvidence?.freshness,
+          "stale",
+        );
+        const closeWithGit = close.pipe(Effect.provideService(GitVcsDriver.GitVcsDriver, git));
+        assert.match(
+          (yield* Effect.flip(closeWithGit)).message,
+          /without current integrated checkout/,
+        );
+        assert.strictEqual(
+          (yield* run("after-new-receipt")).checkoutEvidence?.freshness,
+          "current",
+        );
+        const siblingFile = path.join(workspaceRoot, "checklist.md");
+        yield* fs.writeFileString(siblingFile, "changed by sibling\n");
+        const siblingAdded = yield* mutateTeamChecklist(teamScope, {
+          action: "add_item",
+          text: "Checklist file",
+          files: ["checklist.md"],
+        });
+        const siblingId = siblingAdded.items[1]!.id;
+        const setSiblingStatus = (status: "completed" | "in_progress") =>
+          mutateTeamChecklist(teamScope, { action: "update_item", id: siblingId, status });
+        yield* setSiblingStatus("completed");
+        const exempted = yield* run("sibling-exemption");
+        assert.strictEqual(exempted.status, "passed");
+        assert.strictEqual(exempted.checkoutEvidence?.freshness, "current");
+        yield* setSiblingStatus("in_progress");
+        assert.strictEqual(
+          (yield* readTeamChecklist(teamScope)).items[0]?.checkoutEvidence?.freshness,
+          "stale",
+        );
+        assert.match(
+          (yield* Effect.flip(closeWithGit)).message,
+          /without current integrated checkout/,
+        );
+        const reopened = yield* run("sibling-reopened");
+        assert.strictEqual(reopened.status, "failed");
+        assert.match(JSON.stringify(reopened), /outside checklist item/);
+
+        yield* setSiblingStatus("completed");
+        duringCheck = setSiblingStatus("in_progress").pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, path),
+          Effect.orDie,
+          Effect.asVoid,
+        );
+        const superseded = yield* run("sibling-reopened-during-check");
+        assert.strictEqual(superseded.checkoutEvidence, undefined);
+        duringCheck = Effect.void;
+        yield* fs.remove(siblingFile);
+        yield* run("after-sibling-race");
+        const closed = yield* closeWithGit;
+        assert.strictEqual(closed.items[0]?.status, "completed");
+        assert.strictEqual(closed.items[0]?.checkoutEvidence?.freshness, "current");
+      }).pipe(
+        Effect.provide(
+          makeTestLayer({ workspaceRoot, baseDir, spawner, reviewGit, fileSystem }).pipe(
+            Layer.provide(simLayer),
+          ),
+        ),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("rejects verification outside workspace roots and rejects unsafe paths", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

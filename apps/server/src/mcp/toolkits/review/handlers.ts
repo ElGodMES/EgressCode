@@ -7,6 +7,7 @@ import {
 } from "@egresscode/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
@@ -22,6 +23,7 @@ import {
   findTeamDelegatedTaskContextByChildThread,
   readChecklistSourceDirectory,
   readTeamChecklist,
+  resolveTeamCheckoutDestination,
   resolveTeamThreadId,
   teamScratchpadScope,
 } from "../../../teamScratchpadStore.ts";
@@ -89,7 +91,7 @@ const resolveCallerVerificationProtocol = Effect.fn(
 
   const linkedChecklistItem =
     teamScope !== undefined && effectiveChecklistItemId !== undefined
-      ? yield* readTeamChecklist(teamScope).pipe(
+      ? yield* readTeamChecklist(teamScope, { projectEvidence: false }).pipe(
           Effect.map((result) =>
             result.items.find((entry) => entry.id === effectiveChecklistItemId),
           ),
@@ -104,7 +106,18 @@ const resolveCallerVerificationProtocol = Effect.fn(
         params.callerThreadId,
         params.caller.caller?.activeRunId,
       );
+  const fs = yield* FileSystem.FileSystem;
+  const readLeaderCheckoutRoot =
+    teamScope !== undefined && params.callerThreadId === teamThreadId
+      ? resolveTeamCheckoutDestination(teamScope).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+        )
+      : undefined;
+  const leaderCheckoutRoot =
+    readLeaderCheckoutRoot === undefined ? undefined : yield* readLeaderCheckoutRoot;
   const options: ReviewVerificationService.VerificationProtocolOptions = {
+    ...(leaderCheckoutRoot === undefined ? {} : { leaderCheckoutRoot }),
+    ...(readLeaderCheckoutRoot === undefined ? {} : { readLeaderCheckoutRoot }),
     ...(verifiedRun !== undefined ? { verifiedRun } : {}),
     ...(teamThreadId !== null ? { teamThreadId } : {}),
     ...(teamScope !== undefined ? { teamScope } : {}),

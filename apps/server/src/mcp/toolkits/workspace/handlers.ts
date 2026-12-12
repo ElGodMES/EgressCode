@@ -76,6 +76,8 @@ import {
   formatCappedDiffResult,
   formatCappedReadBlocks,
   formatCappedSearchResult,
+  formatSearchFiles,
+  formatMapPage,
   formatMapResult,
   formatRecentResult,
   formatReplaceResult,
@@ -87,6 +89,7 @@ import {
   type FormatRecentEntry,
   type FormatSearchHit,
   type FormatSearchInput,
+  type SearchFileResult,
   type FormatSymbolHit,
   type SymbolRelationKind,
 } from "./format.ts";
@@ -145,6 +148,48 @@ const invalidRequest = (message: string) =>
 
 const ioFailure = (message: string) =>
   new OrchestratorMcpFailure({ code: "orchestration_error", message });
+
+const replaceIoFailure = (error: WorkspaceFileSystem.WorkspaceFileSystemOperationError) => {
+  const cause = error.cause;
+  const code: unknown =
+    cause !== null && typeof cause === "object"
+      ? Object.getOwnPropertyDescriptor(cause, "code")?.value
+      : undefined;
+  const syscall: unknown =
+    cause !== null && typeof cause === "object"
+      ? Object.getOwnPropertyDescriptor(cause, "syscall")?.value
+      : undefined;
+  const diagnostics = [];
+  let hint = "Re-read the target and check the file before retrying.";
+  switch (code) {
+    case "EBUSY":
+    case "ETXTBSY":
+      hint = "Release the file lock and re-read the target before retrying.";
+      diagnostics.push(code);
+      break;
+    case "EACCES":
+    case "EPERM":
+    case "EROFS":
+      hint = "Check file permissions and re-read the target before retrying.";
+      diagnostics.push(code);
+      break;
+    case "ENOSPC":
+    case "EDQUOT":
+      hint = "Free disk space and re-read the target before retrying.";
+      diagnostics.push(code);
+      break;
+    case "EIO":
+    case "EFBIG":
+      diagnostics.push(code);
+      break;
+  }
+  if (syscall === "write" || syscall === "ftruncate") diagnostics.push(syscall);
+  const detail = diagnostics.length === 0 ? "" : ` (${diagnostics.join(", ")})`;
+  if (error.recoveryFailure !== undefined) {
+    hint = "File contents may be incomplete. Inspect the file before retrying.";
+  }
+  return ioFailure(`Workspace file operation '${error.operation}' failed${detail}. ${hint}`);
+};
 
 const publishFailure = (error: WorkspacePublisherError) =>
   error.reason === "denied"
@@ -1982,15 +2027,23 @@ const loadIndexedMatchIgnoreLayers = Effect.fn("WorkspaceHandlers.loadIndexedMat
   },
 );
 
+interface SearchFileCandidate {
+  readonly path: string;
+  readonly size?: number;
+  readonly symlink?: true;
+}
+
 const walkEligibleSearchFiles = Effect.fn("WorkspaceHandlers.walkEligibleSearchFiles")(function* (
   rootAbsolute: string,
   scopeRelative: string,
   glob: string | undefined,
+  pathsOnly = false,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const eligibleFiles: Array<{ readonly path: string; readonly size?: number }> = [];
+  const eligibleFiles: SearchFileCandidate[] = [];
   let walkTruncated = false;
+  let unreadableDirectory = false;
   const deferVendorTrees = walkDefersVendorTrees(scopeRelative);
   const startLayers = yield* loadAncestorIgnoreLayers(rootAbsolute, scopeRelative, false);
 
@@ -1999,10 +2052,11 @@ const walkEligibleSearchFiles = Effect.fn("WorkspaceHandlers.walkEligibleSearchF
     let prefix = "";
     for (let index = 0; index < scopeSegments.length; index += 1) {
       const segment = scopeSegments[index]!;
-      if (SKIP_DIRECTORIES.has(segment)) return { files: eligibleFiles, walkTruncated: false };
+      if (SKIP_DIRECTORIES.has(segment))
+        return { files: eligibleFiles, walkTruncated, unreadableDirectory };
       prefix = prefix.length === 0 ? segment : `${prefix}/${segment}`;
       if (decidePath(startLayers, prefix, true) === "ignored") {
-        return { files: eligibleFiles, walkTruncated: false };
+        return { files: eligibleFiles, walkTruncated, unreadableDirectory };
       }
     }
   }
@@ -2018,14 +2072,17 @@ const walkEligibleSearchFiles = Effect.fn("WorkspaceHandlers.walkEligibleSearchF
     const children = yield* Effect.promise(() =>
       NodeFS.promises.readdir(absoluteDirectory, { withFileTypes: true }).catch(() => null),
     );
-    if (children === null) return;
+    if (children === null) {
+      unreadableDirectory = true;
+      return;
+    }
     const layer =
       relativeDirectory === ""
         ? layers[0]!
         : { directory: relativeDirectory, ...(yield* readIgnoreLayers(absoluteDirectory)) };
     const nextLayers = relativeDirectory === "" ? layers : [...layers, layer];
     const dirs: Array<{ name: string; relative: string }> = [];
-    const files: Array<{ readonly path: string; readonly size?: number }> = [];
+    const files: SearchFileCandidate[] = [];
     for (const child of children) {
       const relative = relativeDirectory ? `${relativeDirectory}/${child.name}` : child.name;
       if (child.isDirectory()) {
@@ -2039,7 +2096,7 @@ const walkEligibleSearchFiles = Effect.fn("WorkspaceHandlers.walkEligibleSearchF
         const stats = yield* Effect.promise(() =>
           NodeFS.promises.stat(childAbsolute).catch(() => null),
         );
-        if (stats === null || stats.isDirectory()) continue;
+        if (stats === null || !stats.isFile()) continue;
         const realTarget = yield* fileSystem
           .realPath(childAbsolute)
           .pipe(Effect.orElseSucceed(() => null));
@@ -2054,11 +2111,15 @@ const walkEligibleSearchFiles = Effect.fn("WorkspaceHandlers.walkEligibleSearchF
         }
         if (decidePath(nextLayers, relative, false) === "ignored") continue;
         if (!fileMatchesGlob(relative, glob)) continue;
-        files.push({ path: relative, size: stats.size });
+        files.push({ path: relative, size: stats.size, symlink: true });
         continue;
       }
-      if (decidePath(nextLayers, relative, false) === "ignored") continue;
+      if (!child.isFile() || decidePath(nextLayers, relative, false) === "ignored") continue;
       if (!fileMatchesGlob(relative, glob)) continue;
+      if (pathsOnly) {
+        files.push({ path: relative });
+        continue;
+      }
       const size = yield* Effect.promise(() =>
         NodeFS.promises.stat(path.join(absoluteDirectory, child.name)).then(
           (stats) => stats.size,
@@ -2093,7 +2154,7 @@ const walkEligibleSearchFiles = Effect.fn("WorkspaceHandlers.walkEligibleSearchF
 
   yield* walk(path.join(rootAbsolute, scopeRelative), scopeRelative, startLayers);
   eligibleFiles.sort((left, right) => compareSearchFilePaths(left.path, right.path));
-  return { files: eligibleFiles, walkTruncated };
+  return { files: eligibleFiles, walkTruncated, unreadableDirectory };
 });
 
 const toEnclosingSymbol = (
@@ -2240,6 +2301,108 @@ const attachSearchContextAndSymbols = Effect.fn("WorkspaceHandlers.attachSearchC
   },
 );
 
+const searchIndexedContents = Effect.fn("WorkspaceHandlers.searchIndexedContents")(function* (
+  cwd: string,
+  input: Parameters<typeof smartCaseSensitive>[0] & { readonly literal?: boolean | undefined },
+) {
+  const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
+  const indexed = yield* workspaceEntries
+    .searchContents({
+      cwd,
+      query: input.query,
+      limit: INDEXED_CONTENT_SEARCH_LIMIT,
+      caseSensitive: smartCaseSensitive(input),
+      wholeWord: false,
+      useRegex: input.literal !== true,
+    })
+    .pipe(Effect.option);
+  return Option.isSome(indexed) &&
+    !indexed.value.truncated &&
+    indexed.value.regexFallbackError === undefined
+    ? indexed.value.matches
+    : undefined;
+});
+
+const searchFilesCompact = Effect.fn("WorkspaceHandlers.searchFilesCompact")(function* (
+  scope: { readonly root: string; readonly relative: string; readonly target: string },
+  scopeInfo: FileSystem.File.Info,
+  input: {
+    readonly glob?: string | undefined;
+    readonly literal?: boolean | undefined;
+    readonly case_sensitive?: boolean | undefined;
+    readonly caseSensitive?: boolean | undefined;
+  },
+  query: string,
+  matcher: RegExp | undefined,
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const singleFile = scopeInfo.type === "File";
+  const selectedFiles: SearchFileCandidate[] = [];
+  if (
+    singleFile &&
+    fileMatchesGlob(scope.relative, input.glob) &&
+    (yield* isSingleFileEligibleForSearch(scope.root, scope.relative))
+  ) {
+    selectedFiles.push({ path: scope.relative, size: Number(scopeInfo.size) });
+  }
+  const walked = singleFile
+    ? { files: selectedFiles, walkTruncated: false, unreadableDirectory: false }
+    : yield* walkEligibleSearchFiles(scope.root, scope.relative, input.glob, matcher === undefined);
+  let countComplete = !walked.walkTruncated && !walked.unreadableDirectory;
+  if (matcher === undefined) return { files: walked.files, countComplete, totalMatches: undefined };
+
+  const maxFileBytes = singleFile ? MAX_READ_FILE_BYTES : MAX_SEARCH_FILE_BYTES;
+  // The walk supplies eligibility and size even for files the index omits.
+  const indexed =
+    singleFile || walked.files.length === 0
+      ? undefined
+      : yield* searchIndexedContents(scope.target, { ...input, query });
+  const indexedByFile = new Map<string, Set<number>>();
+  for (const hit of indexed ?? []) {
+    const file = scope.relative === "" ? hit.path : `${scope.relative}/${hit.path}`;
+    const lines = indexedByFile.get(file);
+    if (lines === undefined) indexedByFile.set(file, new Set([hit.lineNumber]));
+    else lines.add(hit.lineNumber);
+  }
+
+  const files: SearchFileResult[] = [];
+  let totalMatches = 0;
+  for (const candidate of walked.files) {
+    if (candidate.size !== undefined && candidate.size > maxFileBytes) {
+      countComplete = false;
+      continue;
+    }
+
+    let count: number;
+    let firstLine: number;
+    if (indexed !== undefined && candidate.size !== undefined && candidate.symlink !== true) {
+      const lines = indexedByFile.get(candidate.path);
+      if (lines === undefined) continue;
+      count = lines.size;
+      firstLine = Math.min(...lines);
+    } else {
+      const bytes = yield* fileSystem
+        .readFile(path.join(scope.root, candidate.path))
+        .pipe(Effect.orElseSucceed(() => null));
+      if (bytes === null || bytes.byteLength > maxFileBytes) {
+        countComplete = false;
+        continue;
+      }
+      if (isBinaryBytes(bytes)) continue;
+      const lines = splitSourceLines(Buffer.from(bytes).toString("utf8"));
+      const found = searchFileLinesWindowed(lines, matcher, 0, 0, 1, 0);
+      const first = found.hits[0];
+      if (first === undefined) continue;
+      count = found.fileMatches;
+      firstLine = first.line;
+    }
+    totalMatches += count;
+    files.push({ path: candidate.path, match: { count, firstLine } });
+  }
+  return { files, countComplete, totalMatches };
+});
+
 const mapIndexedContentMatches = (
   matches: ReadonlyArray<{
     readonly path: string;
@@ -2294,7 +2457,7 @@ const mapIndexedContentMatches = (
   return { hits, scopedMatchCount: scoped.length };
 };
 
-const parseSearchOffset = (input: {
+const parseWorkspacePageOffset = (input: {
   readonly offset?: number | undefined;
   readonly cursor?: string | undefined;
 }):
@@ -2350,6 +2513,7 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
     readonly query?: string | undefined;
     readonly pattern?: string | undefined;
     readonly glob?: string | undefined;
+    readonly files_only?: boolean | undefined;
     readonly limit?: number | undefined;
     readonly offset?: number | undefined;
     readonly cursor?: string | undefined;
@@ -2363,17 +2527,19 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
   },
   { isInspector, recordInspectorUsage }: GuardedWorkspaceInvocation,
 ) {
-  const query = input.query ?? input.pattern;
-  if (query === undefined) {
-    return yield* invalidRequest("Pass `query` or `pattern`.");
+  const query = input.query ?? input.pattern ?? "";
+  if (query === "" && (input.files_only !== true || input.glob === undefined)) {
+    return yield* invalidRequest(
+      "Pass `query` or `pattern`, or use `files_only: true` with `glob`.",
+    );
   }
-  const parsedOffset = parseSearchOffset(input);
+  const parsedOffset = parseWorkspacePageOffset(input);
   if (!parsedOffset.ok) {
     return yield* parsedOffset.error;
   }
   const offset = parsedOffset.offset;
   const fileSystem = yield* FileSystem.FileSystem;
-  const matcher = compileQuery({ ...input, query });
+  const matcher = query === "" ? undefined : compileQuery({ ...input, query });
   if (matcher === null) {
     return yield* invalidRequest(`Invalid regular expression '${query}'.`);
   }
@@ -2395,11 +2561,27 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
     ? Math.max(256, baseSearchCapBytes - INSPECTOR_WARNING_RESERVE_BYTES)
     : baseSearchCapBytes;
 
+  const chargeOutput = (formatted: string, count: number): string => {
+    if (!isInspector) return formatted;
+    const usage = recordInspectorUsage(count, { duplicate: false });
+    return usage?.softWarning === undefined ? formatted : `${formatted}${usage.softWarning}`;
+  };
+
+  if (input.files_only === true || matcher === undefined) {
+    const result = yield* searchFilesCompact(scope, scopeInfo, input, query, matcher);
+    const page = formatSearchFiles(result.files, {
+      offset,
+      limit: hitCap,
+      maxBytes: searchCapBytes,
+      countComplete: result.countComplete,
+      totalMatches: result.totalMatches,
+    });
+    return chargeOutput(page.text, page.count);
+  }
+
   const finalizeSearchOutput = (searchInput: FormatSearchInput): string => {
     const formatted = formatCappedSearchResult(searchInput, searchCapBytes);
-    if (!isInspector) return formatted;
-    const usage = recordInspectorUsage(countSearchResultLines(formatted), { duplicate: false });
-    return usage?.softWarning === undefined ? formatted : `${formatted}${usage.softWarning}`;
+    return isInspector ? chargeOutput(formatted, countSearchResultLines(formatted)) : formatted;
   };
 
   if (scopeInfo.type === "File") {
@@ -2417,148 +2599,71 @@ const searchWorkspace = Effect.fn("WorkspaceHandlers.searchWorkspace")(function*
       });
     }
 
-    const language = languageOf(scope.relative);
-    let oversized = Number(scopeInfo.size) > MAX_SEARCH_FILE_BYTES;
-    if (!oversized) {
-      const bytes = yield* fileSystem.readFile(scope.target).pipe(Effect.orElseSucceed(() => null));
-      if (bytes === null) {
-        return finalizeSearchOutput({
-          totalHits: 0,
-          totalMatches: 0,
-          offset,
-          truncated: false,
-          countComplete: false,
-          hits: [],
-        });
-      }
-      if (bytes.byteLength > MAX_SEARCH_FILE_BYTES) {
-        oversized = true;
-      } else {
-        if (isBinaryBytes(bytes)) {
-          return finalizeSearchOutput({
-            totalHits: 0,
-            totalMatches: 0,
-            offset,
-            truncated: false,
-            countComplete: false,
-            hits: [],
-          });
-        }
-        const text = Buffer.from(bytes).toString("utf8");
-        const fileLines = splitSourceLines(text);
-        const found = searchFileLinesWindowed(
-          fileLines,
-          matcher,
-          contextLines,
-          offset,
-          offset + hitCap,
-          0,
-        );
-        const symbolLang = found.hits.length > 0 ? detectSymbolLanguage(scope.relative) : undefined;
-        const spans = symbolLang !== undefined ? scanSymbolSpans(symbolLang, fileLines) : undefined;
-        const shownHits: FormatSearchHit[] = found.hits.map((hit) => {
-          const enclosingSymbol = toEnclosingSymbol(spans, hit.line);
-          return {
-            file: scope.relative,
-            language,
-            ...hit,
-            ...(enclosingSymbol === undefined ? {} : { enclosingSymbol }),
-          };
-        });
-        const hasMore = offset + shownHits.length < found.fileMatches;
-        const nextCursor = hasMore ? String(offset + shownHits.length) : undefined;
-        return finalizeSearchOutput({
-          totalHits: found.fileMatches,
-          totalMatches: found.fileMatches,
-          offset,
-          nextCursor,
-          truncated: hasMore,
-          countComplete: true,
-          hits: shownHits,
-        });
-      }
+    const bytes =
+      Number(scopeInfo.size) <= MAX_READ_FILE_BYTES
+        ? yield* fileSystem.readFile(scope.target).pipe(Effect.orElseSucceed(() => null))
+        : null;
+    if (bytes === null || bytes.byteLength > MAX_READ_FILE_BYTES || isBinaryBytes(bytes)) {
+      return finalizeSearchOutput({
+        totalHits: 0,
+        totalMatches: 0,
+        offset,
+        truncated: false,
+        countComplete: false,
+        hits: [],
+      });
     }
 
-    if (offset + hitCap <= INDEXED_CONTENT_SEARCH_LIMIT) {
-      const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
-      const indexed = yield* workspaceEntries
-        .searchContents({
-          cwd: scope.root,
-          query,
-          limit: INDEXED_CONTENT_SEARCH_LIMIT,
-          caseSensitive: smartCaseSensitive({ ...input, query }),
-          wholeWord: false,
-          useRegex: input.literal !== true,
-        })
-        .pipe(Effect.option);
-      if (Option.isSome(indexed)) {
-        const mapped = mapIndexedContentMatches(
-          indexed.value.matches,
-          scope.relative,
-          "",
-          contextLines,
-          input.glob,
-          offset,
-          hitCap,
-        );
-        const hits = yield* attachSearchContextAndSymbols(mapped.hits, {
-          context_lines: contextLines,
-          root: scope.root,
-        });
-        const countComplete =
-          !indexed.value.truncated && indexed.value.regexFallbackError === undefined;
-        const totalMatches = mapped.scopedMatchCount;
-        const hasMore = offset + hits.length < totalMatches;
-        const nextCursor = hasMore ? String(offset + hits.length) : undefined;
-        return finalizeSearchOutput({
-          totalHits: totalMatches,
-          totalMatches,
-          offset,
-          nextCursor,
-          truncated: hasMore || !countComplete,
-          countComplete,
-          hits,
-        });
-      }
-    }
-    return finalizeSearchOutput({
-      totalHits: 0,
-      totalMatches: 0,
+    const language = languageOf(scope.relative);
+    const fileLines = splitSourceLines(Buffer.from(bytes).toString("utf8"));
+    const found = searchFileLinesWindowed(
+      fileLines,
+      matcher,
+      contextLines,
       offset,
-      truncated: false,
-      countComplete: false,
-      hits: [],
+      offset + hitCap,
+      0,
+    );
+    const symbolLang =
+      found.hits.length > 0 && bytes.byteLength <= MAX_SEARCH_FILE_BYTES
+        ? detectSymbolLanguage(scope.relative)
+        : undefined;
+    const spans = symbolLang !== undefined ? scanSymbolSpans(symbolLang, fileLines) : undefined;
+    const hits: FormatSearchHit[] = found.hits.map((hit) => {
+      const enclosingSymbol = toEnclosingSymbol(spans, hit.line);
+      return {
+        file: scope.relative,
+        language,
+        ...hit,
+        ...(enclosingSymbol === undefined ? {} : { enclosingSymbol }),
+      };
+    });
+    const hasMore = offset + hits.length < found.fileMatches;
+    return finalizeSearchOutput({
+      totalHits: found.fileMatches,
+      totalMatches: found.fileMatches,
+      offset,
+      nextCursor: hasMore ? String(offset + hits.length) : undefined,
+      truncated: hasMore,
+      countComplete: true,
+      hits,
     });
   }
 
   const indexedUnderRelative = scope.relative;
   const indexedSearchRoot = scope.relative === "" ? scope.root : scope.target;
   if (offset + hitCap <= INDEXED_CONTENT_SEARCH_LIMIT) {
-    const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
-    const indexed = yield* workspaceEntries
-      .searchContents({
-        cwd: indexedSearchRoot,
-        query,
-        limit: INDEXED_CONTENT_SEARCH_LIMIT,
-        caseSensitive: smartCaseSensitive({ ...input, query }),
-        wholeWord: false,
-        useRegex: input.literal !== true,
-      })
-      .pipe(Effect.option);
-    if (
-      Option.isSome(indexed) &&
-      !indexed.value.truncated &&
-      indexed.value.regexFallbackError === undefined
-    ) {
+    const indexed = yield* searchIndexedContents(indexedSearchRoot, { ...input, query });
+    if (indexed !== undefined) {
       const ignoreLayers = yield* loadIndexedMatchIgnoreLayers(
         scope.root,
         scope.relative,
         indexedUnderRelative,
-        indexed.value.matches,
+        indexed,
         input.glob,
       );
       const mapped = mapIndexedContentMatches(
-        indexed.value.matches,
+        indexed,
         scope.relative,
         indexedUnderRelative,
         contextLines,
@@ -2804,8 +2909,7 @@ const rankSymbolNameMatch = (query: string, candidate: string): number | null =>
   return null;
 };
 
-const symbolNameMatches = (query: string | undefined, candidate: string): boolean =>
-  query === undefined || rankSymbolNameMatch(query, candidate) !== null;
+type RankSymbolName = (candidate: string) => number | null;
 
 const RUST_DECLS: ReadonlyArray<RegExp> = [
   /\bfn\s+([A-Za-z_][A-Za-z0-9_]*)/,
@@ -2863,7 +2967,7 @@ const collectReferences = (
 const scanRustFile = (
   codeLines: ReadonlyArray<string>,
   sourceLines: ReadonlyArray<string>,
-  wantedName: string | undefined,
+  rankName: RankSymbolName,
   hits: SymbolScanHit[],
   definitions: Array<Set<string>>,
 ): SymbolScanHit[] => {
@@ -2874,14 +2978,14 @@ const scanRustFile = (
       const name = match?.[1];
       if (name === undefined) continue;
       definitions[index]!.add(name);
-      if (!symbolNameMatches(wantedName, name)) continue;
-      const rank = wantedName === undefined ? 0 : rankSymbolNameMatch(wantedName, name);
+      const rank = rankName(name);
+      if (rank === null) continue;
       hits.push({
         line: index + 1,
         column: match!.index + 1,
         kind: "definition",
         relationKind: "declaration",
-        ...(rank === null || rank === undefined ? {} : { matchRank: rank }),
+        matchRank: rank,
         name,
         context: cutLine(sourceLines[index]!),
       });
@@ -2893,7 +2997,7 @@ const scanRustFile = (
 const scanTypeScriptFile = (
   codeLines: ReadonlyArray<string>,
   sourceLines: ReadonlyArray<string>,
-  wantedName: string | undefined,
+  rankName: RankSymbolName,
   hits: SymbolScanHit[],
   definitions: Array<Set<string>>,
 ): SymbolScanHit[] => {
@@ -2909,14 +3013,14 @@ const scanTypeScriptFile = (
       const name = match?.[1];
       if (name === undefined) continue;
       definitions[index]!.add(name);
-      if (!symbolNameMatches(wantedName, name)) continue;
-      const rank = wantedName === undefined ? 0 : rankSymbolNameMatch(wantedName, name);
+      const rank = rankName(name);
+      if (rank === null) continue;
       hits.push({
         line: index + 1,
         column: match!.index + 1,
         kind: "definition",
         relationKind: isExport ? "export" : "declaration",
-        ...(rank === null || rank === undefined ? {} : { matchRank: rank }),
+        matchRank: rank,
         name,
         context: cutLine(sourceLine),
       });
@@ -2926,17 +3030,18 @@ const scanTypeScriptFile = (
       const name = member?.[1];
       if (name !== undefined && !KEYWORDS_TS.has(name)) {
         definitions[index]!.add(name);
-        if (!symbolNameMatches(wantedName, name)) continue;
-        const rank = wantedName === undefined ? 0 : rankSymbolNameMatch(wantedName, name);
-        hits.push({
-          line: index + 1,
-          column: member!.index + member![0].indexOf(name) + 1,
-          kind: "definition",
-          relationKind: isExport ? "export" : "declaration",
-          ...(rank === null || rank === undefined ? {} : { matchRank: rank }),
-          name,
-          context: cutLine(sourceLine),
-        });
+        const rank = rankName(name);
+        if (rank !== null) {
+          hits.push({
+            line: index + 1,
+            column: member!.index + member![0].indexOf(name) + 1,
+            kind: "definition",
+            relationKind: isExport ? "export" : "declaration",
+            matchRank: rank,
+            name,
+            context: cutLine(sourceLine),
+          });
+        }
       }
     }
     for (const char of code) {
@@ -2965,8 +3070,15 @@ const scanWorkspaceSymbols = Effect.fnUntraced(function* (
   language: "rust" | "typescript",
   text: string,
   wantedName: string | undefined,
+  exact: boolean,
   keepResolvedModule?: (module: string) => boolean,
 ) {
+  const rankName: RankSymbolName =
+    wantedName === undefined
+      ? () => 0
+      : exact
+        ? (candidate) => (candidate === wantedName ? 0 : null)
+        : (candidate) => rankSymbolNameMatch(wantedName, candidate);
   if (
     language === "typescript" &&
     keepResolvedModule !== undefined &&
@@ -3033,9 +3145,7 @@ const scanWorkspaceSymbols = Effect.fnUntraced(function* (
         ? 0
         : Math.min(
             ...[name, binding.imported, resolved?.name].map((candidate) =>
-              candidate === undefined
-                ? Infinity
-                : (rankSymbolNameMatch(wantedName, candidate) ?? Infinity),
+              candidate === undefined ? Infinity : (rankName(candidate) ?? Infinity),
             ),
           );
     if (!Number.isFinite(rank)) continue;
@@ -3061,17 +3171,28 @@ const scanWorkspaceSymbols = Effect.fnUntraced(function* (
     !hits.some((hit) => hit.resolvedModule !== undefined && keepResolvedModule(hit.resolvedModule))
   )
     return [];
-  if (language === "rust") scanRustFile(codeLines, sourceLines, wantedName, hits, definitions);
-  else scanTypeScriptFile(codeLines, sourceLines, wantedName, hits, definitions);
+  const bindingHitCount = hits.length;
+  if (language === "rust") scanRustFile(codeLines, sourceLines, rankName, hits, definitions);
+  else scanTypeScriptFile(codeLines, sourceLines, rankName, hits, definitions);
   if (wantedName !== undefined) {
-    const names = new Set(hits.filter((hit) => hit.name !== "*").map((hit) => hit.name));
-    if (names.size === 0) names.add(wantedName);
-    for (const name of names) {
+    const ranks = new Map([[wantedName, 0]]);
+    for (const [index, hit] of hits.entries()) {
+      if (hit.name === "*") continue;
+      // TypeScript export clauses expose aliases without introducing local bindings.
+      if (language === "typescript" && index < bindingHitCount && hit.relationKind !== "import")
+        continue;
+      ranks.set(hit.name, Math.min(hit.matchRank ?? 0, ranks.get(hit.name) ?? Infinity));
+    }
+    for (const [name, matchRank] of ranks) {
       const target = resolvedBindings.get(name);
+      if (keepResolvedModule !== undefined && (target === undefined || !keepResolvedModule(target)))
+        continue;
       for (const hit of collectReferences(codeLines, sourceLines, name, definitions)) {
-        hits.push(
-          target === undefined ? hit : { ...hit, sourceModule: target, resolvedModule: target },
-        );
+        hits.push({
+          ...hit,
+          matchRank,
+          ...(target === undefined ? {} : { sourceModule: target, resolvedModule: target }),
+        });
       }
     }
   }
@@ -3658,6 +3779,8 @@ const handlers = {
   ec_ws_map: McpToolAccess.readsAsCaller(
     (input: Tool.Parameters<typeof WorkspaceToolkit.tools.ec_ws_map>) =>
       Effect.gen(function* () {
+        const parsedOffset = parseWorkspacePageOffset(input);
+        if (!parsedOffset.ok) return yield* parsedOffset.error;
         const fileSystem = yield* FileSystem.FileSystem;
         const rootsContext = yield* resolveWorkspaceRootsContext();
         const root = yield* resolveSelectedWorkspaceRoot(input.root);
@@ -3677,18 +3800,15 @@ const handlers = {
             ? yield* cachedWalk(scope.root, input.refresh)
             : yield* walkWorkspace(scope.root, scope.relative);
         const depth = input.depth ?? 4;
-        const { tree, fileCount, dirCount } = buildTree(walked.entries, scope.relative, depth);
         const includeRoots =
           (input.path === undefined || input.path === "") &&
           input.root === undefined &&
           rootsContext.allowedRoots.length > 1;
-        return formatMapResult({
+        const map = {
           headerPath: scope.relative === "" ? scope.root : scope.relative,
-          fileCount,
-          dirCount,
           depth,
           truncated: walked.truncated,
-          tree,
+          ...buildTree(walked.entries, scope.relative, depth),
           ...(includeRoots
             ? {
                 roots: rootsContext.allowedRoots.map((allowedRoot) => ({
@@ -3700,7 +3820,23 @@ const handlers = {
                 })),
               }
             : {}),
-        });
+        };
+        const maxBytes = (yield* resolveCallerInlineCapBytes()) ?? UNIVERSAL_INLINE_CAP_BYTES;
+        const full = formatMapResult(map);
+        const fits = serializedStringBytes(full) <= maxBytes;
+        if (fits && parsedOffset.offset === 0) return full;
+
+        const overview = !fits && input.depth === undefined;
+        const pageMap = overview
+          ? { ...map, depth: 1, ...buildTree(walked.entries, scope.relative, 1) }
+          : map;
+        const page = formatMapPage(pageMap, parsedOffset.offset, maxBytes, overview);
+        return (
+          page ??
+          (yield* invalidRequest(
+            "Map cursor is out of range or the row exceeds the response budget. Use a narrower path.",
+          ))
+        );
       }),
   ),
   ec_ws_search: McpToolAccess.readsAsCaller(
@@ -3724,8 +3860,17 @@ const handlers = {
         const kind = input.kind ?? "all";
         const diagnosticsRequested =
           input.diagnostics ?? input.include_diagnostics ?? input.includeDiagnostics ?? false;
-        if (kind === "reference" && input.name === undefined) {
-          return yield* invalidRequest("Pass 'name' to find references.");
+        const symbolName = input.name?.trim();
+        if (!symbolName) {
+          if (input.exact === true) {
+            return yield* invalidRequest("Pass 'name' for exact symbol lookup.");
+          }
+          if (kind === "reference") {
+            return yield* invalidRequest("Pass 'name' to find references.");
+          }
+          if (symbolName === "") {
+            return yield* invalidRequest("Pass a non-blank 'name' to look up symbols.");
+          }
         }
         let corpusTruncated = false;
         const scopedCandidates =
@@ -3745,7 +3890,7 @@ const handlers = {
           stripNonCode,
         );
         const crossPackageScope =
-          input.name !== undefined && (yield* graph.isWorkspacePackagePath(scope.relative));
+          symbolName !== undefined && (yield* graph.isWorkspacePackagePath(scope.relative));
         const candidates = [...scopedCandidates];
         if (crossPackageScope) {
           const workspace = yield* walkWorkspace(scope.root, "");
@@ -3782,7 +3927,7 @@ const handlers = {
                 const inScope = fileInSearchScope(candidate.path, scope.relative);
                 const language = languageOf(candidate.path);
                 const isSymbolLanguage = SYMBOL_LANGUAGES.has(language);
-                if (!isSymbolLanguage && input.name === undefined) return undefined;
+                if (!isSymbolLanguage && symbolName === undefined) return undefined;
                 const size = candidate.size ?? 0;
                 if (size > MAX_SEARCH_FILE_BYTES) {
                   return { kind: "oversized" as const };
@@ -3796,14 +3941,15 @@ const handlers = {
                     candidate.path,
                     scanLanguage,
                     text,
-                    input.name,
+                    symbolName,
+                    input.exact === true,
                     inScope ? undefined : keepInScope,
                   );
                   if (!inScope && scanned.length === 0) return undefined;
                   return { kind: "symbol" as const, path: candidate.path, inScope, scanned };
                 }
                 const sourceLines = splitSourceLines(text);
-                const matcher = new RegExp(`\\b${escapeRegExp(input.name!)}\\b`, "g");
+                const matcher = new RegExp(`\\b${escapeRegExp(symbolName!)}\\b`, "g");
                 const found = searchFileLines(sourceLines, matcher, 0);
                 return { kind: "other" as const, path: candidate.path, found };
               }),
@@ -3825,7 +3971,7 @@ const handlers = {
                     !fileInSearchScope(hit.resolvedModule, scope.relative))
                 )
                   continue;
-                if (outcome.inScope && diagnosticsRequested && input.name !== undefined) {
+                if (outcome.inScope && diagnosticsRequested && symbolName !== undefined) {
                   const rank =
                     (hit.matchRank ?? 0) * 2 +
                     Number(hit.relationKind === "import" || hit.kind === "reference");
@@ -3836,7 +3982,7 @@ const handlers = {
                 }
                 if (kind !== "all" && hit.kind !== kind) continue;
                 fileCount += 1;
-                if (input.name !== undefined || collected.length < MAX_SYMBOL_HITS) {
+                if (symbolName !== undefined || collected.length < MAX_SYMBOL_HITS) {
                   collected.push({
                     file: outcome.path,
                     line: hit.line,
@@ -3857,14 +4003,14 @@ const handlers = {
             } else {
               searchedOther = true;
               for (const hit of outcome.found.hits) {
-                if (input.name !== undefined || collected.length < MAX_SYMBOL_HITS) {
+                if (symbolName !== undefined || collected.length < MAX_SYMBOL_HITS) {
                   collected.push({
                     file: outcome.path,
                     line: hit.line,
                     column: hit.column,
                     context: hit.context,
                     kind: "match",
-                    name: input.name,
+                    name: symbolName,
                   });
                 }
               }
@@ -3883,7 +4029,7 @@ const handlers = {
             "No Rust or TypeScript files in scope to analyze; pass 'name' to search other languages.",
           );
         }
-        if (input.name !== undefined) {
+        if (symbolName !== undefined) {
           collected.sort(
             (left, right) =>
               (left.matchRank ?? 99) - (right.matchRank ?? 99) ||
@@ -3907,7 +4053,7 @@ const handlers = {
                   role === "planner" ||
                   (yield* isModeRestrictedCaller(invocation, threads)),
                 matchedFiles:
-                  input.name === undefined
+                  symbolName === undefined
                     ? undefined
                     : [...diagnosticMatches]
                         .sort(
@@ -4572,7 +4718,7 @@ const handlers = {
                 .pipe(
                   Effect.mapError((error) => {
                     if (error._tag === "WorkspaceFileSystemOperationError") {
-                      return ioFailure(error.message);
+                      return replaceIoFailure(error);
                     }
                     if (error._tag === "UnknownWorkspaceError") {
                       return new OrchestratorMcpFailure({

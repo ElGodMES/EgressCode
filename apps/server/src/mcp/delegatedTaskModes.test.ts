@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   ALL_BUILT_IN_AGENT_ROLES,
   DEFAULT_AGENT_ROLES,
+  PREVIOUS_TEAM_ROLE_PROMPTS,
   NodeId,
   ProviderInstanceId,
   SPECIALIST_AGENT_ROLE_IDS,
@@ -784,7 +785,7 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
   for (const snippet of [
     "soft wrap-up warning at 18 calls / 2,000 lines; hard block past 25 calls / 3,000 lines",
     "`eccode.ec_ws_search` (limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend] spans)",
-    `\`eccode.ec_ws_read\` (<=${MAX_BATCH_READ_SLICES} slices/call, max_lines<=${MAX_READ_LINES} (default ${DEFAULT_READ_LINES}, ${MAX_BATCH_READ_LINES}-line batch cap), { path, symbol, context_lines? }, force: true bypasses dedup, omit \`<line>| \`)`,
+    `\`eccode.ec_ws_read\` (<=${MAX_BATCH_READ_SLICES} slices/call, max_lines<=${MAX_READ_LINES} (default ${DEFAULT_READ_LINES}, ${MAX_BATCH_READ_LINES}-line batch cap), { path, symbol, context_lines? }, force: true only to reread, omit \`<line>| \`)`,
     "`eccode.ec_ws_map`",
     "`eccode.ec_ws_symbols`",
     "`eccode.ec_ws_recent`",
@@ -809,8 +810,8 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
     "`ec_build_hint`",
     "`ec_ws_map`",
     "`ec_ws_symbols`",
-    "`ec_ws_search` (limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend])",
-    `\`ec_ws_read\` (<=${MAX_BATCH_READ_SLICES} slices/call, max_lines<=${MAX_READ_LINES} (${DEFAULT_READ_LINES} def, ${MAX_BATCH_READ_LINES} batch), { path, symbol, context_lines? }, force: true)`,
+    "`ec_ws_search`: limit=20, context_lines=1 (<=5), cursor:string, [kind name Lstart-Lend]",
+    `\`ec_ws_read\`: <=${MAX_BATCH_READ_SLICES} slices/call, max_lines<=${MAX_READ_LINES} (${DEFAULT_READ_LINES} def/${MAX_BATCH_READ_LINES} batch), {path,symbol,context_lines?}, force:true to reread`,
   ]) {
     expect(planner).toContain(snippet);
   }
@@ -833,13 +834,13 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
     expect(delegatedRoleFromPrompt(prompt)).toBe(role);
     expect(countOccurrences(prompt, "Native -> eccode tools")).toBe(1);
     for (const snippet of [
-      "`ec_ws_search`: limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend]",
-      `\`ec_ws_read\`: <=${MAX_BATCH_READ_SLICES} slices/call, max_lines<=${MAX_READ_LINES} (${DEFAULT_READ_LINES} def/${MAX_BATCH_READ_LINES} batch), {path,symbol,context_lines?}, force: true`,
+      "`ec_ws_search`: limit=20, context_lines=1 (<=5), cursor:string, [kind name Lstart-Lend]",
+      `\`ec_ws_read\`: <=${MAX_BATCH_READ_SLICES} slices/call, max_lines<=${MAX_READ_LINES} (${DEFAULT_READ_LINES} def/${MAX_BATCH_READ_LINES} batch), {path,symbol,context_lines?}, force:true to reread`,
       "`ec_ws_replace`: multi-line, omit `<line>| `",
-      "`ec_verify`, `ec_verify_diff`, `ec_diff` (paths, cursor: string)",
+      "`ec_verify(files) ec_verify_diff(paths) ec_diff(paths,cursor:string)`",
       '`ec_scratchpad` (`action: "append"`)',
       "`ec_checklist`",
-      "`ec_build_hint`",
+      "Find `ec_build_hint` via tool_search. Check with absolute path + relative files.",
     ]) {
       expect(prompt).toContain(snippet);
     }
@@ -855,10 +856,10 @@ it("injects compact role-scoped Native -> eccode tool maps once on Turn 1 withou
     expect(delegatedRoleFromPrompt(prompt)).toBe(role);
     expect(countOccurrences(prompt, "Native -> eccode tools")).toBe(1);
     for (const snippet of [
-      "`ec_diff` (paths, cursor: string), `ec_verify`, `ec_verify_diff`",
+      "`ec_verify(files) ec_verify_diff(paths) ec_diff(paths,cursor:string)`",
       '`ec_checklist` ("read" only)',
-      "`ec_ws_search`: limit=20, context_lines=1 (<=5), cursor: string, [kind name Lstart-Lend]",
-      `\`ec_ws_read\`: <=${MAX_BATCH_READ_SLICES} slices/call, max_lines<=${MAX_READ_LINES} (${DEFAULT_READ_LINES} def/${MAX_BATCH_READ_LINES} batch), {path,symbol,context_lines?}, force: true`,
+      "`ec_ws_search`: limit=20, context_lines=1 (<=5), cursor:string, [kind name Lstart-Lend]",
+      `\`ec_ws_read\`: <=${MAX_BATCH_READ_SLICES} slices/call, max_lines<=${MAX_READ_LINES} (${DEFAULT_READ_LINES} def/${MAX_BATCH_READ_LINES} batch), {path,symbol,context_lines?}, force:true to reread`,
       "zero chat/scratchpad context",
     ]) {
       expect(prompt).toContain(snippet);
@@ -1063,6 +1064,7 @@ it("preserves leading role-header inference safety across updated Planner, Coder
 
   expect(resolveSpecialistRoleId(undefined, reviewerBrief)).toBe("reviewer");
   expect(isIndependentReviewerRole(undefined, reviewerBrief)).toBe(true);
+  expect(isIndependentReviewerRole(undefined, PREVIOUS_TEAM_ROLE_PROMPTS.reviewer)).toBe(true);
   expect(isReadOnlyDelegatedRole(undefined, reviewerBrief)).toBe(true);
 
   const plannerPrompt = taskPrompt(
@@ -1088,7 +1090,7 @@ it("preserves leading role-header inference safety across updated Planner, Coder
   expect(reviewerPrompt).not.toContain("ec_scratchpad");
   expect(reviewerPrompt).not.toContain("ec_lesson_add");
   expect(reviewerPrompt).toContain(
-    "`ec_diff` (paths, cursor: string), `ec_verify`, `ec_verify_diff`",
+    "`ec_verify(files) ec_verify_diff(paths) ec_diff(paths,cursor:string)`",
   );
   expect(reviewerPrompt).toContain('`ec_checklist` ("read" only)');
   expect(reviewerPrompt).not.toContain('`ec_scratchpad` ("read" only)');

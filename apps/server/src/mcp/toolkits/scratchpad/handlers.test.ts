@@ -47,6 +47,9 @@ import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as SimMemoryService from "../../../simMemory/SimMemoryService.ts";
 import {
+  checkoutPolicy,
+  recordCheckoutEvidence,
+  startCheckoutEvidence,
   findOverlappingTeamReservations,
   listTeamCompletionReceipts,
   listTeamReservations,
@@ -67,6 +70,7 @@ import {
   releaseTeamReservationsByOwner,
   releaseTeamThreadReservation,
   reserveTeamFiles,
+  settleTeamDelegatedTask,
   TEAM_CHECKLIST_FILE_NAME,
   TEAM_RECEIPTS_FILE_NAME,
   TEAM_RESERVATIONS_FILE_NAME,
@@ -702,6 +706,65 @@ it.effect(
         expect(legacyAfter).toBe(legacyMarkdown);
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("ec_checklist read keeps candidate and checkout verification evidence distinct", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectoryScoped();
+    const config = Layer.succeedContext(yield* Layer.build(ServerConfig.layerTest(root, root)));
+    const threadId = ThreadId.make("checklist-evidence");
+    const scope = yield* teamScratchpadScope(threadId).pipe(Effect.provide(config));
+    const id = "evidence";
+    const baseSha = "a".repeat(40);
+    const targetReceiptId = "b".repeat(64);
+    const created = yield* mutateTeamChecklist(scope, {
+      action: "set",
+      items: [{ id, text: "Verify evidence", baseSha }],
+    });
+    const policy = checkoutPolicy(created.items[0]!, root);
+    const token = yield* startCheckoutEvidence(scope, id, { root, policy });
+    yield* recordCheckoutEvidence(scope, id, {
+      root,
+      policy,
+      token,
+      evidence: {
+        runId: "checkout-run",
+        root,
+        baseSha,
+        headSha: baseSha,
+        digest: "c".repeat(64),
+        outcome: "passed",
+        freshness: "current",
+        recordedAt: isoAtOffsetMs(0),
+      },
+    });
+    const metaPath = path.join(scope.dir, "checklist-meta.json");
+    const meta = JSON.parse(yield* fs.readFileString(metaPath));
+    meta.items[id].candidateIndex = {
+      selectedReceiptId: targetReceiptId,
+      attempts: [],
+      priorEvidence: [],
+      reviewOutcomes: [],
+    };
+    yield* fs.writeFileString(metaPath, JSON.stringify(meta));
+    const response = yield* Effect.gen(function* () {
+      const toolkit = yield* ScratchpadToolkit;
+      return yield* lastResult(toolkit.handle("ec_checklist", { action: "read", id, offset: 0 }));
+    }).pipe(
+      Effect.provide(
+        makeCallerLayer({ [threadId]: liveThreadShell(threadId) }, config)(threadId, false),
+      ),
+    );
+    expect(response?.items).toMatchObject([
+      {
+        id,
+        candidateReview: { targetReceiptId, status: "stale" },
+        checkoutEvidence: { runId: "checkout-run", outcome: "passed", freshness: "unknown" },
+      },
+    ]);
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("checklist telemetry requires a passing completion and ignores unchanged status", () =>
@@ -5504,6 +5567,7 @@ it.effect(
         for (const reviewerId of [reviewerByLineageId, reviewerByContextId] as const) {
           for (const params of [
             { action: "read" as const },
+            { action: "read" as const, checklistItemId: "slice-1" },
             { action: "append" as const, note: "should be blocked" },
             { action: "write" as const, note: "should be blocked" },
             { action: "clear" as const },
@@ -5622,6 +5686,233 @@ const checklistCapFixture = Effect.fn("ScratchpadTest.checklistCapFixture")(func
     configLayer,
   };
 });
+
+it.effect("connects scoped notes to the assignment, dependency threads and settled handoffs", () =>
+  Effect.gen(function* () {
+    const { asLead, makeLayer, configLayer, leadId, coderId, plannerId, nestedId, idleId } =
+      yield* checklistCapFixture();
+    const scope = yield* teamScratchpadScope(leadId).pipe(Effect.provide(configLayer));
+    const planTask = NodeId.make("task:plan");
+    yield* mutateTeamChecklist(scope, {
+      action: "add",
+      items: [
+        { id: "plan", text: "Plan parser", status: "completed" },
+        { id: "parse", text: "Parse identifiers", dependsOn: ["plan"] },
+      ],
+    });
+    for (const [taskId, childThreadId, checklistItemId, ownerRole] of [
+      [planTask, plannerId, "plan", "planner"],
+      [NodeId.make("task:code"), coderId, "parse", "coder"],
+      [NodeId.make("task:unrelated"), nestedId, "other", "coder"],
+      [NodeId.make("task:foreign"), idleId, "parse", "coder"],
+      [NodeId.make("task:removed"), ThreadId.make("gone"), "parse", "coder"],
+    ] as const) {
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId,
+        childThreadId,
+        checklistItemId,
+        ownerRole,
+        baseSha: null,
+        ...(taskId === planTask ? { recordToScratchpad: { heading: "Plan" } } : {}),
+      });
+    }
+    yield* settleTeamDelegatedTask(scope, {
+      taskId: planTask,
+      terminalStatus: "completed",
+      terminalRunId: null,
+      verbatimSummary: "Preserve trailing spaces.",
+    });
+    const note = "Identifiers may contain underscores.";
+    const checkpoint = yield* Effect.gen(function* () {
+      const toolkit = yield* ScratchpadToolkit;
+      return yield* lastResult(
+        toolkit.handle("ec_scratchpad", {
+          action: "append",
+          kind: "checkpoint",
+          note,
+          verified: false,
+        }),
+      );
+    }).pipe(Effect.provide(makeLayer(coderId, true)));
+    yield* Effect.gen(function* () {
+      const toolkit = yield* ScratchpadToolkit;
+      const read = (checklistItemId: string, query?: string) =>
+        lastResult(
+          toolkit.handle("ec_scratchpad", {
+            action: "read",
+            checklistItemId,
+            ...(query ? { query } : {}),
+          }),
+        );
+      const other = yield* lastResult(
+        toolkit.handle("ec_scratchpad", {
+          action: "append",
+          checklistItemId: "other",
+          note,
+        }),
+      );
+      expect(other?.entryId).not.toBe(checkpoint?.entryId);
+      const result = yield* read("parse");
+      expect(result?.entries?.map((entry) => entry.metadata?.id)).toEqual([checkpoint?.entryId]);
+      expect(result?.context?.item).toMatchObject({ id: "parse", status: "pending" });
+      expect(result?.context?.dependencies).toMatchObject([{ id: "plan", status: "completed" }]);
+      expect(result?.context?.threads).toHaveLength(2);
+      expect(result?.context?.threads).toContainEqual(
+        expect.objectContaining({
+          threadId: plannerId,
+          taskId: planTask,
+          checklistItemId: "plan",
+          link: expect.stringContaining(plannerId),
+        }),
+      );
+      expect(JSON.stringify(result)).not.toContain(nestedId);
+      expect(JSON.stringify(result).split(note)).toHaveLength(2);
+      expect(yield* read("parse")).toMatchObject({ unchanged: true });
+      const unrelated = yield* lastResult(
+        toolkit.handle("ec_scratchpad", {
+          action: "append",
+          checklistItemId: "other",
+          note: "A different assignment changed.",
+        }),
+      );
+      expect(yield* read("parse")).toMatchObject({
+        unchanged: true,
+        revision: unrelated?.revision,
+      });
+      const plan = yield* read("plan", "underscores");
+      const saved = yield* readTeamDelegatedTaskContext(scope, planTask);
+      expect(saved?.scratchpadEntryId).toEqual(plan?.entries?.[0]?.metadata?.id);
+      expect(saved?.scratchpadEntryId).toBeDefined();
+      for (const override of [
+        { id: saved!.scratchpadEntryId! },
+        { supersedesId: saved!.scratchpadEntryId! },
+      ]) {
+        const conflict = yield* expectMcpFailure(
+          toolkit
+            .handle("ec_scratchpad", {
+              action: "append",
+              checklistItemId: "other",
+              note: "A different decision",
+              ...override,
+            })
+            .pipe(Stream.unwrap, Stream.runCollect),
+        );
+        expect(conflict.code).toBe("invalid_request");
+      }
+      const exact = yield* lastResult(
+        toolkit.handle("ec_scratchpad", {
+          action: "read",
+          id: saved!.scratchpadEntryId!,
+        }),
+      );
+      expect(exact?.entries).toHaveLength(1);
+      expect(exact?.entries?.[0]?.text).toContain("Preserve trailing spaces.");
+      expect(
+        result?.context?.threads.find((thread) => thread.threadId === plannerId)?.entryId,
+      ).toEqual(saved?.scratchpadEntryId);
+      expect(plan?.entries).toMatchObject([
+        {
+          text: expect.stringContaining("Preserve trailing spaces."),
+          metadata: { checklistItemId: "plan", kind: "handoff", verified: false },
+        },
+      ]);
+      yield* mutateTeamChecklist(scope, {
+        action: "update",
+        id: "parse",
+        status: "blocked",
+        blockedReason: "Waiting",
+      });
+      expect((yield* read("parse"))?.context?.item.status).toBe("blocked");
+      const failure = yield* expectMcpFailure(
+        toolkit
+          .handle("ec_scratchpad", {
+            action: "append",
+            checklistItemId: "missing",
+            note: "Unlinked",
+          })
+          .pipe(Stream.unwrap, Stream.runCollect),
+      );
+      expect(failure.code).toBe("invalid_request");
+    }).pipe(Effect.provide(asLead));
+    for (const role of ["implementation", "inspector"] as const) {
+      const caller = makeLayer(coderId, true, {
+        subagentsByThread: {
+          [leadId]: [
+            {
+              origin: "app_owned",
+              childThreadId: coderId,
+              prompt: taskPrompt({ role, task: "Check parser" }),
+            },
+          ],
+        },
+      });
+      yield* Effect.gen(function* () {
+        const toolkit = yield* ScratchpadToolkit;
+        const result = yield* lastResult(
+          toolkit.handle("ec_scratchpad", {
+            action: "read",
+            checklistItemId: "parse",
+          }),
+        );
+        expect(result?.context?.threads.map((thread) => thread.threadId)).toEqual(
+          role === "inspector" ? [] : [plannerId],
+        );
+      }).pipe(Effect.provide(caller));
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("keeps prerequisite threads and bounds item reads after repeated review rounds", () =>
+  Effect.gen(function* () {
+    const { leadId, plannerId, configLayer } = yield* checklistCapFixture();
+    const scope = yield* teamScratchpadScope(leadId).pipe(Effect.provide(configLayer));
+    yield* mutateTeamChecklist(scope, {
+      action: "add",
+      items: [{ id: "parse", text: "Accept strings", dependsOn: ["other"] }],
+    });
+    const children = [
+      plannerId,
+      ...Array.from({ length: 6 }, (_, i) => ThreadId.make(`review-${i}`)),
+    ];
+    const shells = { [leadId]: liveThreadShell(leadId) };
+    for (const childThreadId of children) {
+      const planning = childThreadId === plannerId;
+      shells[childThreadId] = {
+        ...liveThreadShell(childThreadId),
+        lineage: { parentThreadId: leadId, rootThreadId: leadId, relationshipToParent: "subagent" },
+      };
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId: NodeId.make(`task:${childThreadId}`),
+        childThreadId,
+        baseSha: null,
+        ownerRole: planning ? "planner" : "reviewer",
+        checklistItemId: planning ? "other" : "parse",
+      });
+      if (!planning)
+        yield* mutateTeamScratchpad(scope, {
+          action: "append",
+          checklistItemId: "parse",
+          note: `Round ${childThreadId}`,
+        });
+    }
+    yield* Effect.gen(function* () {
+      const toolkit = yield* ScratchpadToolkit;
+      const input = { action: "read", checklistItemId: "parse" } as const;
+      const current = yield* lastResult(toolkit.handle("ec_scratchpad", input));
+      const links = current?.context?.threads.map((thread) => thread.threadId);
+      expect(links).toHaveLength(4);
+      expect(links).toContain(plannerId);
+      expect(links).toContain(children.at(-1));
+      expect(current?.context?.truncated).toBe(true);
+      expect(current?.entries).toHaveLength(5);
+      expect(current?.truncated).toBe(true);
+      const all = yield* lastResult(toolkit.handle("ec_scratchpad", { ...input, limit: 6 }));
+      expect(all?.entries).toHaveLength(6);
+      const latest = yield* lastResult(toolkit.handle("ec_scratchpad", { ...input, tail: 1 }));
+      expect(latest?.entries?.map((entry) => entry.text)).toEqual(["Round review-5"]);
+    }).pipe(Effect.provide(makeCallerLayer(shells, configLayer)(leadId, false)));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
 
 const extendCapInput = {
   action: "extend_cap",

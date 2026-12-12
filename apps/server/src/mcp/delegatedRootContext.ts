@@ -48,6 +48,7 @@ import {
   delegatedRoleFromPrompt,
   isIndependentReviewerRole,
   PREINJECTED_ROOT_CONTEXT_GUIDANCE,
+  PREINJECTED_TEAM_GUIDANCE,
 } from "./delegatedTaskModes.ts";
 import {
   isLessonRole,
@@ -1132,7 +1133,7 @@ function scoreSkillAgainstTask(
       matchedTerms += 1;
     }
   }
-  return matchedTerms >= 2 ? matchedTerms * 10 : 0;
+  return matchedTerms >= 2 ? Math.min(70, matchedTerms * 10) : 0;
 }
 
 function extractTaskWordStems(task: string): ReadonlySet<string> {
@@ -1894,27 +1895,29 @@ function buildSkillsSection(
   if (skills.length === 0) return null;
 
   const header = "### Skills (.agents/skills)";
-  const indexLines: Array<string> = [];
-  let currentBlock = header;
-  for (const skill of skills) {
-    const entry = `- ${skill.name} (${skill.relativePath}): ${skill.description}`;
-    const candidate = `${currentBlock}\n${entry}`;
-    if (utf8ByteLength(candidate) > maxBytes) break;
-    indexLines.push(entry);
-    currentBlock = candidate;
-  }
-  if (indexLines.length === 0) return null;
-
   const taskStems = extractTaskWordStems(task);
-  const matchedSkills = skills
+  const ranked = skills
     .map((skill) => ({
       skill,
       score: scoreSkillAgainstTask(skill, task, taskStems),
     }))
-    .filter((entry) => entry.score >= SKILL_EXCERPT_MIN_SCORE && entry.skill.body.length > 0)
     .toSorted((left, right) => right.score - left.score);
 
-  for (const { skill } of matchedSkills) {
+  // A long alphabetical catalog must not crowd out the requested skill or workspace rules.
+  const indexBudget = Math.min(maxBytes, 1_024);
+  let currentBlock = header;
+  let shown = 0;
+  for (const { skill } of ranked) {
+    const line = `\n- ${skill.name} (${skill.relativePath}): ${skill.description}`;
+    if (utf8ByteLength(currentBlock + line) > indexBudget) break;
+    currentBlock += line;
+    shown++;
+  }
+  if (shown < skills.length) currentBlock += `\n[+${skills.length - shown} skills omitted]`;
+
+  for (const { skill, score } of ranked) {
+    if (score < SKILL_EXCERPT_MIN_SCORE) break;
+    if (skill.body.length === 0) continue;
     const excerptHeading = `\n\n#### Skill Excerpt: ${skill.name} (${skill.relativePath})\n`;
     const remainingBudget =
       maxBytes - utf8ByteLength(currentBlock) - utf8ByteLength(excerptHeading);
@@ -2290,8 +2293,9 @@ export function buildOrchestratorToolSignaturesSection(): string {
 const ORCHESTRATOR_TOOL_MAP_SECTION = [
   "### Native -> eccode Tool Map",
   "- Delegate/track -> `eccode.delegate_task` (`title`), `eccode.task_status`, `eccode.task_cancel`.",
-  '- Team state -> `eccode.ec_scratchpad` (`action: "append"`), `eccode.ec_checklist`, `eccode.ec_build_hint`.',
-  "- Diff/verify -> `eccode.ec_diff`, `eccode.ec_verify`.",
+  '- Team state -> `eccode.ec_scratchpad` (`action: "append"`), `eccode.ec_checklist`.',
+  '- Find `eccode.ec_build_hint` via tool_search. Check with action:"check", absolute path, relative files.',
+  "- Diff/verify -> `eccode.ec_diff` (paths), `eccode.ec_verify` (files).",
 ].join("\n");
 
 function renderPreinjectedContext(
@@ -2629,63 +2633,62 @@ function formatAssignedChecklistSection(
   const acceptance = item.acceptanceCriteria?.trim() ?? "";
   const verifyCmd = item.verifyCmd?.trim() ?? "";
   const lines = [...headerLines];
-  let remaining = Math.max(0, maxBytes - utf8ByteLength(lines.join("\n")) - 1);
-
-  const reserveForLater = (hasAcceptance: boolean, hasVerify: boolean): number =>
-    (hasAcceptance ? 160 : 0) + (hasVerify ? 160 : 0);
-
-  if (files.length > 0 && remaining > 40) {
-    const label = "- Owned paths: ";
-    const pathBudget = Math.min(
-      remaining,
-      Math.max(128, remaining - reserveForLater(acceptance.length > 0, verifyCmd.length > 0)),
+  if (item.dependsOn?.length) {
+    const ids = item.dependsOn.slice(0, 5).join(", ");
+    lines.push(
+      `- Depends on: ${ids}${item.dependsOn.length > 5 ? " (+more via ec_checklist)" : ""}`,
     );
-    const fullLine = `${label}${files.join(", ")}`;
-    if (utf8ByteLength(fullLine) <= pathBudget) {
-      lines.push(fullLine);
-    } else {
-      const available = pathBudget - utf8ByteLength(label);
-      const omitted = (count: number) => `... (+${files.length - count} more)`;
-      const kept: Array<string> = [];
-      let used = 0;
-      for (const file of files) {
-        const count = kept.length + 1;
-        const nextUsed = used + utf8ByteLength(file) + (count > 1 ? 2 : 0);
-        const reserve = count < files.length ? 2 + utf8ByteLength(omitted(count)) : 0;
-        if (nextUsed + reserve > available) break;
-        kept.push(file);
-        used = nextUsed;
-      }
-      if (kept.length === 0) {
-        const firstSlice = sliceUtf8Cleanly(
-          files[0]!,
-          Math.max(0, available - 2 - utf8ByteLength(omitted(1))),
-        );
-        if (firstSlice.length > 0) kept.push(firstSlice);
-      }
-      if (kept.length < files.length) kept.push(omitted(kept.length));
-      lines.push(`${label}${kept.join(", ")}`);
-    }
-    remaining = Math.max(0, maxBytes - utf8ByteLength(lines.join("\n")) - 1);
   }
+  const pathsLabel = "- Owned paths: ";
+  const acceptanceLabel = "- Acceptance criteria: ";
+  const commandLabel = "- Expected check: ";
+  const all = [
+    ...lines,
+    ...(files.length ? [pathsLabel + files.join(", ")] : []),
+    ...(acceptance ? [acceptanceLabel + acceptance] : []),
+    ...(verifyCmd ? [commandLabel + verifyCmd] : []),
+  ].join("\n");
+  if (utf8ByteLength(all) <= maxBytes) return all;
 
-  const pushBoundedField = (label: string, value: string, reserveBytes: number) => {
-    if (value.length === 0 || remaining <= utf8ByteLength(label) + 8) return;
-    const budget = Math.min(remaining, Math.max(80, remaining - reserveBytes));
-    const full = `${label}${value}`;
-    if (utf8ByteLength(full) <= budget) {
-      lines.push(full);
-    } else {
-      const ellipsis = "...";
-      const contentBudget = Math.max(0, budget - utf8ByteLength(label) - ellipsis.length);
-      lines.push(`${label}${sliceUtf8Cleanly(value, contentBudget).trimEnd()}${ellipsis}`);
+  const available = () => maxBytes - utf8ByteLength(lines.join("\n")) - utf8ByteLength(marker) - 2;
+  const reserved = (files.length ? 128 : 0) + (acceptance ? 160 : 0);
+  // A partial command or path can redirect the worker to the wrong scope.
+  const command = !verifyCmd
+    ? ""
+    : commandLabel +
+      (utf8ByteLength(commandLabel + verifyCmd) + reserved <= available()
+        ? verifyCmd
+        : "read the full command via ec_checklist");
+  const commandBytes = command ? utf8ByteLength(command) + 1 : 0;
+  if (files.length) {
+    const budget = available() - commandBytes - (acceptance ? 160 : 0) - utf8ByteLength(pathsLabel);
+    const kept: string[] = [];
+    const omitted = (count: number) => `... (+${files.length - count} more)`;
+    let used = 0;
+    for (const file of files) {
+      const count = kept.length + 1;
+      const next = used + utf8ByteLength(file) + (count > 1 ? 2 : 0);
+      const reserve = count < files.length ? 2 + utf8ByteLength(omitted(count)) : 0;
+      if (next + reserve > budget) break;
+      kept.push(file);
+      used = next;
     }
-    remaining = Math.max(0, maxBytes - utf8ByteLength(lines.join("\n")) - 1);
-  };
-
-  pushBoundedField("- Acceptance criteria: ", acceptance, verifyCmd.length > 0 ? 160 : 0);
-  pushBoundedField("- Expected check: ", verifyCmd, 0);
-
+    if (kept.length < files.length) kept.push(omitted(kept.length));
+    lines.push(pathsLabel + kept.join(", "));
+  }
+  if (acceptance) {
+    const budget = available() - commandBytes - utf8ByteLength(acceptanceLabel);
+    if (budget > 3) {
+      lines.push(
+        acceptanceLabel +
+          (utf8ByteLength(acceptance) <= budget
+            ? acceptance
+            : sliceUtf8Cleanly(acceptance, budget - 3).trimEnd() + "..."),
+      );
+    }
+  }
+  if (command) lines.push(command);
+  lines.push(marker);
   return truncateUtf8OnLineBoundary(lines.join("\n"), maxBytes, marker).text;
 }
 
@@ -2791,65 +2794,12 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
 
   const canonicalRoot =
     input.root !== undefined ? normalizeProjectPathForDispatch(input.root) : undefined;
-  const taskFiles = extractTaskFilePaths(input.task, input.taskFiles);
-  const scratchpadQueryBudget = Math.max(1_024, adaptiveBudgetBytes);
-  const [checklist, scratchpad, receipts] = yield* Effect.all(
-    [
-      readTeamChecklist(teamScope).pipe(
-        Effect.catchCause(() => {
-          teamStateReadFailed = true;
-          return Effect.succeed({
-            items: [] as ReadonlyArray<OrchestrationV2ThreadScratchpadItem>,
-          });
-        }),
-      ),
-      omitPeerNotes
-        ? Effect.succeed({ exists: false, notes: "" })
-        : queryScratchpadRelevant(teamScope, {
-            root: canonicalRoot,
-            files: taskFiles.length > 0 ? taskFiles : undefined,
-            query: input.task.trim().slice(0, 500) || undefined,
-            limit: 10,
-            maxBytes: scratchpadQueryBudget,
-            includeStale: false,
-            excludeHypotheses: false,
-          }).pipe(
-            Effect.catchCause(() => {
-              teamStateReadFailed = true;
-              return Effect.succeed({ exists: false, notes: "" });
-            }),
-          ),
-      independentReviewer
-        ? listTeamCompletionReceipts(teamScope).pipe(
-            Effect.catchCause(() => {
-              teamStateReadFailed = true;
-              return Effect.succeed([] as ReadonlyArray<CompletionReceiptSummary>);
-            }),
-          )
-        : Effect.succeed([] as ReadonlyArray<CompletionReceiptSummary>),
-    ],
-    { concurrency: 3 },
+  const checklist = yield* readTeamChecklist(teamScope).pipe(
+    Effect.catchCause(() => {
+      teamStateReadFailed = true;
+      return Effect.succeed({ items: [] as ReadonlyArray<OrchestrationV2ThreadScratchpadItem> });
+    }),
   );
-
-  // Mode A (native with no activated coordination capabilities and empty state):
-  // omit <preinjected_team_state> bloat completely.
-  if (
-    !teamStateReadFailed &&
-    adaptiveDecision !== undefined &&
-    adaptiveDecision.resolvedMode === "native" &&
-    adaptiveDecision.activatedCapabilities.length === 0 &&
-    checklist.items.length === 0 &&
-    !scratchpad.exists
-  ) {
-    return yield* finalizeResult(selection);
-  }
-
-  const workspace =
-    workspaceContext ??
-    (input.root === undefined
-      ? undefined
-      : `<preinjected_workspace_context root="${escapeXmlAttribute(input.root)}" />`);
-
   const sectionBudget = Math.max(1_024, adaptiveBudgetBytes);
   const rawActiveId = input.activeChecklistItemId?.trim();
   const activeId = rawActiveId !== undefined && rawActiveId.length > 0 ? rawActiveId : undefined;
@@ -2873,24 +2823,79 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
     if (trimmed.length === 0) return false;
     return trustedItemRoots.has(normalizeProjectPathForComparison(trimmed));
   };
-  const isActive = (item: OrchestrationV2ThreadScratchpadItem) =>
-    independentReviewer
-      ? activeId !== undefined
-        ? item.id === activeId
-        : item.status === "in_progress"
-      : isExplicitCoderRole &&
-        activeId !== undefined &&
-        item.id === activeId &&
-        isItemInTrustedRoot(item);
   const assignedItem =
     isExplicitCoderRole && activeId !== undefined
       ? checklist.items.find((item) => item.id === activeId && isItemInTrustedRoot(item))
       : undefined;
+  const reviewItem =
+    independentReviewer && activeId !== undefined
+      ? checklist.items.find((item) => item.id === activeId)
+      : undefined;
+  const dependencies = new Set((assignedItem ?? reviewItem)?.dependsOn);
+  const taskFiles = extractTaskFilePaths(input.task, input.taskFiles ?? assignedItem?.files);
+  const scratchpad = omitPeerNotes
+    ? { exists: false, notes: "" }
+    : yield* queryScratchpadRelevant(teamScope, {
+        root: canonicalRoot,
+        focus: assignedItem,
+        files: taskFiles.length > 0 ? taskFiles : undefined,
+        query: input.task.trim().slice(0, 500) || undefined,
+        limit: assignedItem ? 5 : 10,
+        maxBytes: assignedItem ? Math.min(sectionBudget, 2_048) : sectionBudget,
+        includeStale: false,
+      }).pipe(
+        Effect.catchCause(() => {
+          teamStateReadFailed = true;
+          return Effect.succeed({ exists: false, notes: "" });
+        }),
+      );
+  const receipts = independentReviewer
+    ? yield* listTeamCompletionReceipts(teamScope).pipe(
+        Effect.catchCause(() => {
+          teamStateReadFailed = true;
+          return Effect.succeed([] as ReadonlyArray<CompletionReceiptSummary>);
+        }),
+      )
+    : [];
+
+  // Mode A (native with no activated coordination capabilities and empty state):
+  // omit <preinjected_team_state> bloat completely.
+  if (
+    !teamStateReadFailed &&
+    adaptiveDecision !== undefined &&
+    adaptiveDecision.resolvedMode === "native" &&
+    adaptiveDecision.activatedCapabilities.length === 0 &&
+    checklist.items.length === 0 &&
+    !scratchpad.exists
+  ) {
+    return yield* finalizeResult(selection);
+  }
+
+  const workspace =
+    workspaceContext ??
+    (input.root === undefined
+      ? undefined
+      : `<preinjected_workspace_context root="${escapeXmlAttribute(input.root)}" />`);
+
+  const isActive = (item: OrchestrationV2ThreadScratchpadItem) =>
+    independentReviewer &&
+    (activeId === undefined ? item.status === "in_progress" : item.id === activeId);
   const assignedSection =
-    assignedItem === undefined
-      ? ""
-      : formatAssignedChecklistSection(assignedItem, Math.min(2_048, sectionBudget));
-  const ordered = checklist.items.toSorted((a, b) => Number(isActive(b)) - Number(isActive(a)));
+    assignedItem === undefined ? "" : formatAssignedChecklistSection(assignedItem, sectionBudget);
+  // The assignment is already rendered in full. Only blockers and concurrent owners matter here.
+  const ordered = checklist.items
+    .filter((item) => {
+      if (reviewItem) return item.id === reviewItem.id || dependencies.has(item.id);
+      if (!assignedItem) return true;
+      return (
+        item.id !== assignedItem.id && (dependencies.has(item.id) || item.status === "in_progress")
+      );
+    })
+    .toSorted(
+      (a, b) =>
+        Number(isActive(b)) - Number(isActive(a)) ||
+        Number(dependencies.has(b.id)) - Number(dependencies.has(a.id)),
+    );
   const checklistMarker = "[...more checklist items via ec_checklist]";
   const fullItems = ordered.map((item) =>
     formatChecklistItemLine(item, independentReviewer, isActive(item)),
@@ -2924,7 +2929,12 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
   // independent reviewers or delegates whose role could not be established.
   const scratchpadNotes = omitPeerNotes ? "" : scratchpad.notes;
   const receiptsSection = independentReviewer
-    ? formatVerificationReceiptsSection(receipts, Math.min(2_048, sectionBudget))
+    ? formatVerificationReceiptsSection(
+        activeId === undefined
+          ? receipts
+          : receipts.filter((receipt) => receipt.checklistItemId === activeId),
+        Math.min(2_048, sectionBudget),
+      )
     : "";
 
   const sections = [
@@ -2941,10 +2951,10 @@ export const loadPreinjectedRootContextWithSelection = Effect.fn(
       ? '<preinjected_team_state checklist="empty" scratchpad="empty" />'
       : `<preinjected_team_state>\n${sections.join("\n\n")}\n</preinjected_team_state>`;
   const teamStateGuidance = independentReviewer
-    ? "Objective team evidence is included below (all scratchpad notes and peer prose omitted for independent review). Verify diffs and commands directly via ec_diff and ec_verify."
+    ? PREINJECTED_TEAM_GUIDANCE.reviewer
     : omitPeerNotes
-      ? "Team state is included below (scratchpad notes omitted because delegated role could not be verified). Read ec_checklist or ec_scratchpad again when you need updated or omitted entries."
-      : "Team state is included below. Read ec_checklist or ec_scratchpad again when you need updated or omitted entries.";
+      ? PREINJECTED_TEAM_GUIDANCE.unknown
+      : PREINJECTED_TEAM_GUIDANCE.standard;
   const rendered = [
     workspace === undefined ? "" : PREINJECTED_ROOT_CONTEXT_GUIDANCE,
     workspace,

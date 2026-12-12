@@ -26,6 +26,7 @@ import {
   PLANNER_PROMPT_MARKER,
   PREINJECTED_ROOT_CONTEXT_GUIDANCE,
   PREINJECTED_STANDING_CHILD_PREAMBLE,
+  PREINJECTED_TEAM_GUIDANCE,
   READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE,
   READ_ONLY_STANDING_CHILD_PREAMBLE,
   STANDING_CHILD_PREAMBLE,
@@ -183,6 +184,11 @@ export function guardDelegatedWorktreeBranchRef(refName: string): string {
   return guardWindowsReservedPathSegments(refName.trim());
 }
 
+const teamStateHeaders = [
+  ...Object.values(PREINJECTED_TEAM_GUIDANCE),
+  "Team state is included below. Read ec_checklist or ec_scratchpad again when you need updated or omitted entries.",
+];
+
 function recoverContextTask(text: string, trailingPreamble: boolean) {
   let body = text;
   const hostGuidance = HOST_ENVIRONMENT_GUIDANCE + "\n\n";
@@ -203,10 +209,15 @@ function recoverContextTask(text: string, trailingPreamble: boolean) {
       );
     if (workspace) {
       body = afterGuidance.slice(workspace[0].length);
-      body = body.replace(
-        /^(?:Team state is included below\. Read ec_checklist or ec_scratchpad again when you need updated or omitted entries\.|Objective team evidence is included below \(all scratchpad notes and peer prose omitted for independent review\)\. Verify diffs and commands directly via ec_diff and ec_verify\.)\n\n<preinjected_team_state(?:\s[^>\n]*)?(?:\/>|(?<!\/)>[\s\S]*?\n<\/preinjected_team_state>)\n\n/,
-        "",
-      );
+      const header = teamStateHeaders.find((line) => body.startsWith(line + "\n\n"));
+      if (header) {
+        const afterHeader = body.slice(header.length + 2);
+        const state =
+          /^<preinjected_team_state(?:\s[^>\n]*)?(?:\/>|(?<!\/)>[\s\S]*?\n<\/preinjected_team_state>)\n\n/.exec(
+            afterHeader,
+          );
+        if (state) body = afterHeader.slice(state[0].length);
+      }
       // A rootless workspace supplied through options selects this layout. A rooted
       // tag anywhere in the literal task would independently select the same layout.
       if (!hasPreinjectedWorkspaceContextTag(text)) return { task: body };

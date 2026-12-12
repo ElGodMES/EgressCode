@@ -64,6 +64,7 @@ import {
   HOST_ENVIRONMENT_GUIDANCE,
   PREINJECTED_ROOT_CONTEXT_GUIDANCE,
   PREINJECTED_STANDING_CHILD_PREAMBLE,
+  PREINJECTED_TEAM_GUIDANCE,
   READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE,
   READ_ONLY_STANDING_CHILD_PREAMBLE,
   STANDING_CHILD_PREAMBLE,
@@ -162,7 +163,7 @@ describe("delegatedWorktree slug sanitization and branch naming", () => {
   };
 
   for (const role of [undefined, "general", "planner", "review", "design"] as const) {
-    it.each(["ordinary", "pending", "completed"])(
+    it.each(["ordinary", "pending", "completed", "scoped", "unknown", "reviewer"])(
       `recovers the untitled ${role ?? "omitted-role"} task in the %s layout`,
       (state) => {
         const options =
@@ -173,7 +174,11 @@ describe("delegatedWorktree slug sanitization and branch naming", () => {
                 preinjectedRootContext: [
                   ordinaryOptions.preinjectedRootContext,
                   '<preinjected_workspace_context root="/repo">\nAGENTS.md\n</preinjected_workspace_context>',
-                  "Team state is included below. Read ec_checklist or ec_scratchpad again when you need updated or omitted entries.",
+                  state === "pending" || state === "completed"
+                    ? "Team state is included below. Read ec_checklist or ec_scratchpad again when you need updated or omitted entries."
+                    : PREINJECTED_TEAM_GUIDANCE[
+                        state === "unknown" || state === "reviewer" ? state : "standard"
+                      ],
                   `<preinjected_team_state>\nChecklist:\n- [${state}] Review\n</preinjected_team_state>`,
                 ].join("\n\n"),
               };

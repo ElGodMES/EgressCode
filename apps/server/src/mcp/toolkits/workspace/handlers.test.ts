@@ -472,6 +472,84 @@ it.effect("ec_ws_map emits compact indented tree with sizes and caches by worksp
   ).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect("ec_ws_map falls back only for oversized default depth", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-map-pages-" });
+      const nested = path.join(workspaceRoot, "src", "nested");
+      yield* fs.makeDirectory(nested, { recursive: true });
+      const names = Array.from(
+        { length: 200 },
+        (_, index) => `file-${String(index).padStart(3, "0")}-${"😀".repeat(24)}.ts`,
+      );
+      yield* Effect.forEach(names, (name) => fs.writeFileString(path.join(nested, name), ""));
+      const registry = ProviderInstanceId.make("map-acp");
+      for (const [providerInstanceId, cap] of [
+        [ProviderInstanceId.make("codex"), 16_384],
+        [ProviderInstanceId.make("antigravity"), ACP_INLINE_CAP_BYTES],
+        [registry, ACP_REGISTRY_INLINE_CAP_BYTES],
+      ] as const) {
+        yield* Effect.gen(function* () {
+          const overview = expectText(yield* call("ec_ws_map", { path: "src" }));
+          expect(overview).toContain("depth 1");
+          expect(overview).toContain("path");
+          expect(overview).toContain("\nnested/");
+          expect(overview).not.toContain("file-000");
+
+          const rows: string[] = [];
+          let cursor: string | undefined;
+          do {
+            const page = expectText(
+              yield* call("ec_ws_map", { path: "src", depth: 4, cursor: cursor ?? "0" }),
+            );
+            expect(Buffer.byteLength(JSON.stringify(page), "utf8")).toBeLessThanOrEqual(cap);
+            const [header, ...body] = page.split("\n");
+            expect(header).toContain("src (200 files, 1 dirs, depth 4");
+            if (cursor !== undefined) expect(header).toContain("parent=nested");
+            rows.push(...body);
+            const next = header?.match(/next_cursor=(\d+)/)?.[1];
+            if (next !== undefined) expect(Number(next)).toBeGreaterThan(Number(cursor ?? 0));
+            cursor = next;
+          } while (cursor !== undefined);
+          expect(rows).toEqual(["nested/", ...names.map((name) => `  ${name} (0B)`)]);
+          const terminal = expectText(
+            yield* call("ec_ws_map", { path: "src", depth: 4, cursor: "201" }),
+          );
+          expect(terminal).not.toContain("\n");
+          expect(terminal).not.toContain("next_cursor");
+          expect(yield* call("ec_ws_map", { path: "src", cursor: "1e2" })).toMatchObject({
+            code: "invalid_request",
+          });
+          const wide = expectText(yield* call("ec_ws_map", { path: "src/nested" }));
+          expect(wide).toContain("depth 1, overview");
+          const next = wide.match(/next_cursor=(\d+)/)?.[1];
+          expect(next).toBeDefined();
+          const wideContinuation = expectText(
+            yield* call("ec_ws_map", { path: "src/nested", cursor: next }),
+          );
+          expect(wideContinuation).toContain(names[Number(next)]);
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              providerInstanceId,
+              workspaceRoot,
+              serverSettings: {
+                ...DEFAULT_SERVER_SETTINGS,
+                providerInstances: {
+                  [registry]: { driver: ProviderDriverKind.make("acpRegistry") },
+                },
+              },
+            }),
+          ),
+        );
+      }
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("ec_ws_map keeps ancestor directories when search can reach nested files", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -557,6 +635,102 @@ it.effect("ec_ws_search returns indexed content hits when WorkspaceEntries succe
       );
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["indexed", "walked", "truncated"] as const)(
+  "ec_ws_search summarizes 175 matching lines across 16 files via %s search",
+  (backend) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspaceRoot = yield* fs.makeTempDirectoryScoped();
+        const files = Array.from({ length: 16 }, (_, i) => ({
+          path: i === 15 ? "src/src/source-15.ts" : `src/source-${String(i).padStart(2, "0")}.ts`,
+          count: i === 15 ? 10 : 11,
+        }));
+        yield* fs.makeDirectory(path.join(workspaceRoot, "src", "src"), { recursive: true });
+        for (const file of files) {
+          yield* fs.writeFileString(
+            path.join(workspaceRoot, file.path),
+            `// héllo\n${"ec_build_hint ec_build_hint\n".repeat(file.count)}`,
+          );
+        }
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "src", "oversized.ts"),
+          "ec_build_hint\n" + "x".repeat(512 * 1024),
+        );
+
+        yield* fs.writeFileString(path.join(workspaceRoot, ".ignore"), "ignored.ts\n");
+        yield* fs.writeFileString(path.join(workspaceRoot, "src", "ignored.ts"), "ec_build_hint\n");
+
+        let indexCalls = 0;
+        const matches = [...files, { path: "src/ignored.ts", count: 1 }].flatMap((file) =>
+          Array.from({ length: file.count }, (_, i) => ({
+            path: file.path.slice("src/".length),
+            lineNumber: i + 2,
+            lineContent: "ec_build_hint ec_build_hint",
+            matchRanges: [
+              { start: 0, end: 13 },
+              { start: 14, end: 27 },
+            ],
+          })),
+        );
+        yield* Effect.gen(function* () {
+          const args = { query: "ec_build_hint", literal: true, files_only: true, path: "src" };
+          const rows = files.map((file) => `${file.count} L2 ${file.path}`);
+          const all = expectText(yield* call("ec_ws_search", args));
+          expect(Buffer.byteLength(all)).toBeLessThan(1_200);
+          expect(all.split("\n")).toEqual([
+            "16/16 files, 175 hits (count, first line, path), truncated, count incomplete",
+            ...rows,
+          ]);
+          const page = expectText(yield* call("ec_ws_search", { ...args, limit: 2 }));
+          expect(page.split("\n")).toEqual([
+            "2/16 files, 175 hits (count, first line, path), truncated, count incomplete, next_cursor=2",
+            ...rows.slice(0, 2),
+          ]);
+          const last = expectText(yield* call("ec_ws_search", { ...args, cursor: "2" }));
+          expect(last.split("\n").slice(1)).toEqual(rows.slice(2));
+          const glob = expectText(
+            yield* call("ec_ws_search", { glob: "**/*.ts", files_only: true }),
+          );
+          expect(glob.split("\n")).toEqual([
+            "17/17 files",
+            "src/oversized.ts",
+            ...files.map((file) => file.path),
+          ]);
+          const explicit = expectText(
+            yield* call("ec_ws_search", { ...args, path: "src/oversized.ts" }),
+          );
+          expect(explicit).toBe(
+            "1/1 files, 1 hits (count, first line, path)\n1 L1 src/oversized.ts",
+          );
+          expect(indexCalls).toBe(backend === "walked" ? 0 : 3);
+          const missing = yield* call("ec_ws_search", { files_only: true });
+          expect(missing).toMatchObject({ code: "invalid_request" });
+        }).pipe(
+          Effect.provide(
+            makeLayer({
+              callerId: parentThreadId,
+              workspaceRoot,
+              ...(backend === "walked"
+                ? {}
+                : {
+                    workspaceSearchContents: () =>
+                      Effect.sync(() => {
+                        indexCalls += 1;
+                        return {
+                          matches: backend === "truncated" ? matches.slice(0, 1) : matches,
+                          truncated: backend === "truncated",
+                        };
+                      }),
+                  }),
+            }),
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect(
@@ -768,7 +942,7 @@ it.effect(
 );
 
 it.effect(
-  "ec_ws_search single-file fast path enforces ignore rules, VCS skips, binary detection, and >512 KiB index fallback",
+  "ec_ws_search single-file fast path enforces ignore rules, VCS skips, binary detection, and the 8 MiB ceiling",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -802,10 +976,20 @@ it.effect(
           new Uint8Array([0x6e, 0x65, 0x00, 0x64, 0x6c, 0x65]),
         );
 
-        // Oversized (>512 KiB) files: one eligible, one ignored.
-        const bigPayload = `${"x".repeat(520 * 1024)}\nneedle here\n`;
-        yield* fs.writeFileString(path.join(workspaceRoot, "large.txt"), bigPayload);
-        yield* fs.writeFileString(path.join(workspaceRoot, "ignored", "large.txt"), bigPayload);
+        yield* fs.writeFileString(path.join(workspaceRoot, "decoys.ts"), "needle\n".repeat(501));
+        const bigPayload = `// ${"x".repeat(520 * 1024)}\n${"const needle = 1;\n".repeat(520)}`;
+        yield* fs.writeFileString(path.join(workspaceRoot, "large.ts"), bigPayload);
+        yield* fs.writeFileString(path.join(workspaceRoot, "ignored", "large.ts"), bigPayload);
+        yield* fs.writeFileString(
+          path.join(workspaceRoot, "over-limit.txt"),
+          `${"x".repeat(8 * 1024 * 1024)}\nneedle\n`,
+        );
+
+        const outsideRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-single-outside-" });
+        yield* fs.writeFileString(path.join(outsideRoot, "large.ts"), bigPayload);
+        yield* Effect.promise(() =>
+          NodeFS.promises.symlink(outsideRoot, path.join(workspaceRoot, "outside"), "junction"),
+        );
 
         let indexCalls = 0;
         yield* Effect.gen(function* () {
@@ -826,9 +1010,8 @@ it.effect(
           expect(
             expectText(yield* call("ec_ws_search", { query: "needle", path: "ignored.log" })),
           ).toBe("0/0 hits");
-          // Ignored oversized file must be rejected BEFORE calling the index.
           expect(
-            expectText(yield* call("ec_ws_search", { query: "needle", path: "ignored/large.txt" })),
+            expectText(yield* call("ec_ws_search", { query: "needle", path: "ignored/large.ts" })),
           ).toBe("0/0 hits");
           expect(indexCalls).toBe(0);
 
@@ -844,16 +1027,50 @@ it.effect(
           ).toBe("0/0 hits, count incomplete");
           expect(indexCalls).toBe(0);
 
-          // Eligible oversized file (>512 KiB) delegates to WorkspaceEntries index.
-          const oversizedHit = expectText(
-            yield* call("ec_ws_search", {
-              query: "needle",
-              path: "large.txt",
-              context_lines: 0,
-            }),
+          expect(
+            yield* call("ec_ws_search", { query: "needle", path: "outside/large.ts" }),
+          ).toMatchObject({ code: "invalid_request" });
+
+          const search = {
+            query: "needle",
+            path: "large.ts",
+            literal: true,
+            limit: 1,
+            context_lines: 0,
+          };
+          const first = expectText(yield* call("ec_ws_search", { ...search, offset: 100 }));
+          expect(first).toBe(
+            [
+              "1/520 hits, offset=100, truncated, next_cursor=101",
+              "large.ts",
+              "  102:7| const needle = 1;",
+            ].join("\n"),
           );
-          expect(indexCalls).toBe(1);
-          expect(oversizedHit).toBe(["1/1 hits", "large.txt", "  2:1| needle here"].join("\n"));
+          const late = expectText(yield* call("ec_ws_search", { ...search, offset: 500 }));
+          expect(late).toBe(
+            [
+              "1/520 hits, offset=500, truncated, next_cursor=501",
+              "large.ts",
+              "  502:7| const needle = 1;",
+            ].join("\n"),
+          );
+          const next = expectText(yield* call("ec_ws_search", { ...search, cursor: "501" }));
+          expect(next).toBe(
+            [
+              "1/520 hits, offset=501, truncated, next_cursor=502",
+              "large.ts",
+              "  503:7| const needle = 1;",
+            ].join("\n"),
+          );
+          const last = expectText(yield* call("ec_ws_search", { ...search, cursor: "519" }));
+          expect(last).toBe(
+            ["1/520 hits, offset=519", "large.ts", "  521:7| const needle = 1;"].join("\n"),
+          );
+
+          expect(
+            expectText(yield* call("ec_ws_search", { query: "needle", path: "over-limit.txt" })),
+          ).toBe("0/0 hits, count incomplete");
+          expect(indexCalls).toBe(0);
         }).pipe(
           Effect.provide(
             makeLayer({
@@ -862,27 +1079,18 @@ it.effect(
               workspaceSearchContents: () => {
                 indexCalls += 1;
                 return Effect.succeed({
-                  matches: [
-                    {
-                      path: "large.txt",
-                      lineNumber: 2,
-                      lineContent: "needle here",
-                      matchRanges: [{ start: 0, end: 6 }],
-                    },
-                  ],
-                  truncated: false,
+                  matches: Array.from({ length: 500 }, (_, index) => ({
+                    path: "decoys.ts",
+                    lineNumber: index + 1,
+                    lineContent: "needle",
+                    matchRanges: [{ start: 0, end: 6 }],
+                  })),
+                  truncated: true,
                 });
               },
             }),
           ),
         );
-
-        // Oversized file when index is unavailable reports count incomplete instead of scanning unboundedly.
-        yield* Effect.gen(function* () {
-          expect(
-            expectText(yield* call("ec_ws_search", { query: "needle", path: "large.txt" })),
-          ).toBe("0/0 hits, count incomplete");
-        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
@@ -910,10 +1118,20 @@ it.effect("ec_ws_map keeps late top-level siblings reachable beside vendor trees
       }
 
       yield* Effect.gen(function* () {
-        const mapped = expectText(yield* call("ec_ws_map", { depth: 8 }));
+        let mapped = "";
+        let cursor = "0";
+        while (true) {
+          const page = expectText(yield* call("ec_ws_map", { depth: 8, cursor }));
+          const [header, ...rows] = page.split("\n");
+          expect(header).not.toContain("truncated");
+          mapped += `\n${rows.join("\n")}`;
+          const next = header?.match(/next_cursor=(\d+)/)?.[1];
+          if (next === undefined) break;
+          expect(Number(next)).toBeGreaterThan(Number(cursor));
+          cursor = next;
+        }
         expect(mapped).toContain("\napps/\n  server/\n    marker.ts (");
         expect(mapped).toContain("dir-1499/");
-        expect(mapped).not.toContain("truncated");
       }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
@@ -980,8 +1198,17 @@ it.effect("ec_ws_map walks a requested directory the root budget skipped", () =>
       }) as never);
 
       yield* Effect.gen(function* () {
-        const rootMap = expectText(yield* call("ec_ws_map", { depth: 8 }));
-        expect(rootMap.split("\n")[0]).toContain("truncated)");
+        let rootMap = "";
+        let cursor: string | undefined;
+        do {
+          const page = expectText(yield* call("ec_ws_map", { depth: 8, cursor: cursor ?? "0" }));
+          const [header, ...rows] = page.split("\n");
+          expect(header).toContain("walk truncated");
+          rootMap += `\n${rows.join("\n")}`;
+          const next = header?.match(/next_cursor=(\d+)/)?.[1];
+          if (next !== undefined) expect(Number(next)).toBeGreaterThan(Number(cursor ?? 0));
+          cursor = next;
+        } while (cursor !== undefined);
         expect(rootMap).toContain("\na/\n");
         expect(rootMap).toContain("\nroot.txt");
         // z's depth-2 marker emitted before a/deep's depth-3 flood.
@@ -1651,6 +1878,50 @@ it.effect(
 
           const noName = yield* call("ec_ws_symbols", { path: "src/notes.py" });
           expect(noName).toMatchObject({ code: "invalid_request" });
+          const noExactName = yield* call("ec_ws_symbols", { path: "src/app.ts", exact: true });
+          expect(noExactName).toMatchObject({
+            code: "invalid_request",
+            message: "Pass 'name' for exact symbol lookup.",
+          });
+
+          const paddedService = expectText(
+            yield* call("ec_ws_symbols", {
+              name: " \tService ",
+              path: "src/app.ts",
+              exact: true,
+            }),
+          );
+          expect.soft(paddedService).toBe(service);
+
+          const paddedFallback = expectText(
+            yield* call("ec_ws_symbols", { name: " alpha ", path: "src/notes.py" }),
+          );
+          expect.soft(paddedFallback).toBe(fallback);
+
+          for (const name of ["", " \t "]) {
+            for (const scope of [
+              { path: "src/app.ts" },
+              { path: "src/app.ts", kind: "definition" },
+              { path: "src/notes.py" },
+            ] as const) {
+              expect.soft(yield* call("ec_ws_symbols", { ...scope, name })).toMatchObject({
+                code: "invalid_request",
+                message: "Pass a non-blank 'name' to look up symbols.",
+              });
+            }
+            expect
+              .soft(yield* call("ec_ws_symbols", { path: "src/app.ts", exact: true, name }))
+              .toMatchObject({
+                code: "invalid_request",
+                message: "Pass 'name' for exact symbol lookup.",
+              });
+            expect
+              .soft(yield* call("ec_ws_symbols", { path: "src/app.ts", kind: "reference", name }))
+              .toMatchObject({
+                code: "invalid_request",
+                message: "Pass 'name' to find references.",
+              });
+          }
 
           const exportOnly = expectText(
             yield* call("ec_ws_symbols", {
@@ -1694,6 +1965,43 @@ it.effect(
           expect(cappedLines[0]).toBe("src/many_fallback.py (50/1005 symbols, truncated)");
           expect(cappedLines.at(-1)).toBe("50/1005 symbols, truncated");
         }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
+
+        const refsRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-symbols-refs-" });
+        yield* fs.writeFileString(
+          path.join(refsRoot, "a_decoys.ts"),
+          Array.from(
+            { length: 55 },
+            (_, index) => `export const targetPrefix${index} = 1;\nuse(targetPrefix${index});`,
+          ).join("\n") + "\n",
+        );
+        yield* fs.writeFileString(
+          path.join(refsRoot, "y_member.ts"),
+          "const targetPrefix = 1;\nuse(targetPrefix);\nuse(obj.target);\n",
+        );
+        yield* fs.writeFileString(
+          path.join(refsRoot, "z_target.ts"),
+          "export const target = 1;\nuse(target);\n",
+        );
+        yield* fs.writeFileString(
+          path.join(refsRoot, "z_uses.ts"),
+          'import { target as local } from "./z_target.js";\nuse(local);\n',
+        );
+        yield* Effect.gen(function* () {
+          const query = { name: "target", kind: "reference" };
+          const fuzzy = expectText(yield* call("ec_ws_symbols", query));
+          expect(fuzzy).toContain("3 ref target: use(obj.target);");
+          expect(fuzzy).toContain("2 ref target: use(target);");
+          expect(fuzzy).toContain("2 ref local: use(local); from z_target.ts");
+          expect(fuzzy).toContain("a_decoys.ts (47/55 symbols, truncated)");
+          expect(fuzzy).toContain("50/59 symbols, truncated");
+
+          const exact = expectText(yield* call("ec_ws_symbols", { ...query, exact: true }));
+          expect(exact).toContain("3 ref target: use(obj.target);");
+          expect(exact).toContain("2 ref target: use(target);");
+          expect(exact).toContain("2 ref local: use(local); from z_target.ts");
+          expect(exact).not.toContain("targetPrefix");
+          expect(exact.match(/\bref /g)).toHaveLength(3);
+        }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot: refsRoot })));
 
         // Per-file totals derive before global top-50 slicing and never use the global total.
         const multiRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-symbols-rank-" });
@@ -1741,7 +2049,7 @@ it.effect("ec_ws_symbols traces multiline workspace imports through barrels and 
         }),
         "packages/contracts/src/index.ts": 'export * from "./barrel.js";\n',
         "packages/contracts/src/barrel.ts":
-          'export {\n  Contract as PublicContract,\n} from "./foo.js";\n',
+          'export {\n  Contract as PublicContract,\n} from "./foo.js";\nuse(obj.PublicContract);\n',
         "packages/contracts/src/foo.ts": "export interface Contract {}\n",
         "apps/server/src/consumer.ts":
           'import {\n  type PublicContract as LocalContract,\n} from "@egresscode/contracts";\nlet x: LocalContract;\n',
@@ -1784,6 +2092,27 @@ it.effect("ec_ws_symbols traces multiline workspace imports through barrels and 
         expect(scoped).toContain("2 import Shared:");
         expect(scoped).toContain("4 ref Shared: let b: Shared;");
         expect(scoped).not.toContain("ref ContractDraft");
+        const exactContract = expectText(
+          yield* call("ec_ws_symbols", { name: "Contract", kind: "reference", exact: true }),
+        );
+        expect(exactContract).toContain("4 ref LocalContract: let x: LocalContract;");
+        expect(exactContract).not.toContain("ContractDraft");
+        expect(exactContract).not.toContain("obj.PublicContract");
+
+        const exactScoped = expectText(
+          yield* call("ec_ws_symbols", {
+            name: "Contract",
+            path: "packages/contracts",
+            kind: "reference",
+            exact: true,
+          }),
+        );
+        expect(exactScoped).toContain("4 ref LocalContract: let x: LocalContract;");
+        expect(exactScoped).toContain("4 ref Shared: let b: Shared;");
+        expect(exactScoped).not.toContain("ContractDraft");
+        expect(exactScoped).not.toContain("unrelated.ts");
+        expect(exactScoped.match(/\bref /g)).toHaveLength(3);
+
         const rust = expectText(
           yield* call("ec_ws_symbols", { name: "Bar", path: "native/demo/src/lib.rs" }),
         );
@@ -1797,6 +2126,12 @@ it.effect("ec_ws_symbols traces multiline workspace imports through barrels and 
         expect(dependent).toContain(
           "2 import DemoBar: foo::Bar as DemoBar, from native/demo/src/foo.rs",
         );
+        const exactRust = expectText(
+          yield* call("ec_ws_symbols", { name: "Bar", kind: "reference", exact: true }),
+        );
+        expect(exactRust).toContain("4 ref DemoBar: fn f(_: DemoBar) {}");
+        expect(exactRust).toContain("5 ref LocalBar: fn f(_: LocalBar) {}");
+        expect(exactRust.match(/\bref /g)).toHaveLength(2);
       }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
@@ -1821,7 +2156,7 @@ it.effect(
           "packages/contracts/src/index.ts": 'export * from "./rebound.js";\n',
           "packages/contracts/src/cycle_a.ts": 'export * from "./cycle_b.js";\n',
           "packages/contracts/src/cycle_b.ts":
-            'export * from "./cycle_a.js";\nexport { SecretTarget as CycledAlias } from "./foo.js";\n',
+            'export * from "./cycle_a.js";\nexport { SecretTarget as CycledAlias } from "./foo.js";\nuse(obj.CycledAlias);\n',
           "apps/server/src/opaque_consumer.ts":
             'import { OpaqueAlias } from "@egresscode/contracts";\nconst value = OpaqueAlias;\n',
           "apps/server/src/cycle_consumer.ts":
@@ -1851,6 +2186,15 @@ it.effect(
           expect(scoped).toContain("1 import CycledAlias:");
           expect(scoped).toContain("2 ref CycledAlias: const cycled = CycledAlias;");
           expect(scoped).not.toContain("apps/web/src/external_only.ts");
+
+          const alias = expectText(
+            yield* call("ec_ws_symbols", {
+              name: "SecretTarget",
+              path: "packages/contracts/src/cycle_b.ts",
+            }),
+          );
+          expect(alias).toContain("2 reexport CycledAlias:");
+          expect(alias).not.toContain("3 ref CycledAlias:");
         }).pipe(Effect.provide(makeLayer({ callerId: parentThreadId, workspaceRoot })));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
@@ -3659,6 +4003,61 @@ it.effect("ec_ws_replace accepts at-limit 64,000-char old and 128,000-char new e
   ).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect.each([
+  {
+    cause: Object.assign(new Error("native details"), {
+      code: "EBUSY",
+      syscall: "write",
+      path: "private/native/path",
+    }),
+    expected:
+      "Workspace file operation 'write-file' failed (EBUSY, write). Release the file lock and re-read the target before retrying.",
+  },
+  {
+    cause: Object.assign(new Error("native details"), {
+      code: "ENOSPC",
+      syscall: "ftruncate",
+    }),
+    expected:
+      "Workspace file operation 'write-file' failed (ENOSPC, ftruncate). Free disk space and re-read the target before retrying.",
+  },
+  {
+    cause: { code: "E_PRIVATE", syscall: "private/native/path" },
+    recoveryFailure: { cause: new Error("private rollback details") },
+    expected:
+      "Workspace file operation 'write-file' failed. File contents may be incomplete. Inspect the file before retrying.",
+  },
+])("ec_ws_replace reports bounded file operation diagnostics ($expected)", (scenario) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-ws-write-error-" });
+      const layer = makeLayer({
+        callerId: parentThreadId,
+        workspaceRoot,
+        workspaceFileSystem: {
+          replaceText: (input) =>
+            Effect.fail(
+              new WorkspaceFileSystem.WorkspaceFileSystemOperationError({
+                workspaceRoot,
+                relativePath: input.relativePath,
+                resolvedPath: "private/resolved/path",
+                operationPath: "private/operation/path",
+                operation: "write-file",
+                cause: scenario.cause,
+                recoveryFailure: scenario.recoveryFailure,
+              }),
+            ),
+        },
+      });
+      const result = yield* call("ec_ws_replace", { path: "edit.txt", old: "a", new: "b" }).pipe(
+        Effect.provide(layer),
+      );
+      expect(result).toMatchObject({ code: "orchestration_error", message: scenario.expected });
+    }).pipe(Effect.provide(NodeServices.layer)),
+  ),
+);
+
 it.effect("ec_ws_replace and WorkspaceFileSystem.replaceText reject over-limit edits cleanly", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -4864,7 +5263,7 @@ windowsIntegration(
             message: expect.stringContaining("Parent directory"),
           });
           expect(yield* create("../escape", "x")).toMatchObject({ code: "invalid_request" });
-          expect(yield* create(".git/config", "x")).toMatchObject({ code: "invalid_request" });
+          expect(yield* create(".git/config", "x")).toMatchObject({ code: "capability_denied" });
           const responses = yield* Effect.all([create("winner", "one"), create("winner", "two")], {
             concurrency: 2,
           });
@@ -8237,9 +8636,13 @@ it.effect(
 
           for (let i = 19; i <= 25; i += 1) {
             const out = expectText(
-              yield* call("ec_ws_search", { query: "budgetNeedle", literal: true }),
+              yield* call("ec_ws_search", {
+                query: "budgetNeedle",
+                literal: true,
+                files_only: true,
+              }),
             );
-            expect(out).toContain(`[inspector_budget: ${i}/25 calls,`);
+            expect(out).toContain(`[inspector_budget: ${i}/25 calls, ${i}/3000 lines`);
           }
 
           const blockedRead = yield* call("ec_ws_read", { path: "small.ts", force: true });
@@ -8252,6 +8655,9 @@ it.effect(
             literal: true,
           });
           expect(blockedSearch).toMatchObject({ code: "capability_denied" });
+          const map = expectText(yield* call("ec_ws_map", {}));
+          expect(map).toContain("small.ts");
+          expect(map).not.toContain("[inspector_budget:");
         }).pipe(
           Effect.provide(
             makeLayer({

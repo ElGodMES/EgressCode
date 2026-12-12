@@ -548,25 +548,27 @@ export function clearDeliveredCompactionMarker(
 }
 
 /**
- * Turn 1 of a delegated child leads with a role marker (after any `inlineContextLength` prefix);
- * later turns keep the delivered session role. Only anchored leading markers count.
+ * Prefer dispatch metadata. Older sessions carry an anchored role marker on the first turn.
  */
 export function acpInstructionStateForTurn(input: {
-  readonly base: Omit<EcAcpInstructionState, "delegatedRole">;
+  readonly base: EcAcpInstructionState;
   readonly messageText: string;
   readonly inlineContextLength?: number | undefined;
   readonly previousState?: EcAcpInstructionState | undefined;
 }): EcAcpInstructionState {
+  if (input.base.delegatedRole !== undefined || input.base.resolvedExecutionMode !== undefined) {
+    return input.base;
+  }
+  if (input.previousState?.delegatedRole !== undefined) {
+    return { ...input.base, delegatedRole: input.previousState.delegatedRole };
+  }
   const rawMessageText =
     input.inlineContextLength !== undefined && input.inlineContextLength > 0
       ? input.messageText.slice(input.inlineContextLength)
       : input.messageText;
   const delegatedRole =
     delegatedRoleFromPrompt(rawMessageText) ??
-    (rawMessageText !== input.messageText
-      ? delegatedRoleFromPrompt(input.messageText)
-      : undefined) ??
-    input.previousState?.delegatedRole;
+    (rawMessageText !== input.messageText ? delegatedRoleFromPrompt(input.messageText) : undefined);
   return delegatedRole === undefined ? input.base : { ...input.base, delegatedRole };
 }
 
@@ -9858,6 +9860,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             hasEcMcp: mcpSession !== undefined,
             hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
             rosterResolved: mcpSession?.capabilities?.has("resolved-roster") === true,
+            ...(adaptive?.delegatedRole === undefined
+              ? {}
+              : { delegatedRole: adaptive.delegatedRole }),
             ...(adaptive?.resolvedExecutionMode === undefined
               ? {}
               : { resolvedExecutionMode: adaptive.resolvedExecutionMode }),
@@ -9870,7 +9875,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             ...(adaptive?.isIndependentReviewer === undefined
               ? {}
               : { isIndependentReviewer: adaptive.isIndependentReviewer }),
-          } satisfies Omit<EcAcpInstructionState, "delegatedRole">;
+          } satisfies EcAcpInstructionState;
           const userText =
             flavor.rewriteUserText === undefined
               ? turnInput.message.text

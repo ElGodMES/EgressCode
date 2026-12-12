@@ -2654,6 +2654,7 @@ export const CLAUDE_READ_ONLY_EC_MCP_ALLOWED_TOOLS: ReadonlyArray<string> = [
   "mcp__eccode__list_scheduled_tasks",
   "mcp__eccode__ec_background_wait",
   "mcp__eccode__ec_thread_list",
+  "mcp__eccode__ec_thread_launch_lookup",
   "mcp__eccode__ec_thread_wait",
   "mcp__eccode__ec_worktree_status",
   "mcp__eccode__ec_worktree_list",

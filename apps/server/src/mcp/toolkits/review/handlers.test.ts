@@ -137,8 +137,17 @@ const delegatedSubagentRecords = delegatedRoles.map(
     }) as OrchestrationV2Subagent,
 );
 
-const threadManagementFor = (providerInstanceId = ProviderInstanceId.make("codex")) => {
-  const shell = (threadId: ThreadId) => ({ ...shellFor(threadId), providerInstanceId });
+const threadManagementFor = (
+  providerInstanceId = ProviderInstanceId.make("codex"),
+  leaderRoot?: string,
+) => {
+  const shell = (threadId: ThreadId) => ({
+    ...shellFor(threadId),
+    providerInstanceId,
+    ...(threadId === orchestratorThreadId && leaderRoot !== undefined
+      ? { worktreePath: leaderRoot }
+      : {}),
+  });
   return Layer.mock(ThreadManagementService.ThreadManagementService)({
     getThreadShell: (threadId) => Effect.succeed(shell(threadId)),
     getThreadRecords: (threadId, _fields, filter) =>
@@ -1921,13 +1930,16 @@ it.effect(
 );
 
 it.effect(
-  "ec_verify_diff forwards pinned checklist verifyCmd when omitted and integrates with ReviewVerificationService on zero-dep Windows repos",
+  "ec_verify_diff surfaces checkout evidence only for the pinned full lead run on zero-dep Windows repos",
   () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-int-base-" });
-      const workspaceRoot = yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-int-ws-" });
+      const workspaceRoot = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "ec-review-int-ws-" }),
+      );
+      const baseTree = "1".repeat(40);
       const logoPath = path.join(workspaceRoot, "logo.svg");
       yield* fs.writeFileString(logoPath, "<svg></svg>\n");
 
@@ -1946,6 +1958,13 @@ it.effect(
               status: "in_progress",
               owner: "Coder",
               files: [logoPath],
+              verifyCmd: chainedVerifyCmd,
+            },
+            {
+              id: "item-checkout-lead",
+              text: "Verify lead checkout",
+              files: ["logo.svg"],
+              baseSha: baseTree,
               verifyCmd: chainedVerifyCmd,
             },
             {
@@ -2025,7 +2044,6 @@ it.effect(
         );
       });
 
-      const baseTree = "1".repeat(40);
       const rawDiff = `:100644 100644 ${"2".repeat(40)} ${"0".repeat(40)} M\0logo.svg\0`;
       const diffText = [
         "diff --git a/logo.svg b/logo.svg",
@@ -2066,10 +2084,19 @@ it.effect(
               }),
             execute: ({ args }) => {
               let stdout: string | undefined;
-              if (args[0] === "rev-parse" && args.at(-1) === "HEAD^{tree}") {
+              if (args.includes("--show-toplevel")) {
+                stdout = workspaceRoot + "\n";
+              } else if (
+                args[0] === "rev-parse" &&
+                (args.at(-1) === "HEAD^{tree}" ||
+                  args.at(-1) === "HEAD" ||
+                  args.at(-1) === `${baseTree}^{tree}`)
+              ) {
                 stdout = `${baseTree}\n`;
               } else if (args.includes("--raw") && args.includes(baseTree)) {
                 stdout = args.includes("--patch") ? `${rawDiff}\0${diffText}\n` : rawDiff;
+              } else if (args[0] === "ls-files" && args.includes("--stage")) {
+                stdout = `100644 ${baseTree} 0\tlogo.svg\0`;
               } else if (args[0] === "ls-files" && args.includes("--others")) {
                 stdout = "";
               }
@@ -2090,7 +2117,7 @@ it.effect(
       );
 
       const depsLayer = Layer.mergeAll(
-        mockThreadManagement,
+        threadManagementFor(undefined, workspaceRoot),
         Layer.mock(ProjectService.ProjectService)({
           getById: (id) =>
             id === projectId
@@ -2189,6 +2216,44 @@ it.effect(
       expect(Result.isSuccess(explicitVerifyDiff)).toBe(true);
       expect(spawns.some((s) => s.command === "vp")).toBe(false);
       expect(spawns.filter((s) => s.command.includes(chainedVerifyCmd))).toHaveLength(2);
+
+      for (const scenario of [
+        { caller: orchestratorThreadId, input: {}, eligible: true },
+        { caller: orchestratorThreadId, input: { scopedOnly: true }, eligible: false },
+        {
+          caller: orchestratorThreadId,
+          input: { verifyCmd: TrimmedNonEmptyString.make(chainedVerifyCmd) },
+          eligible: false,
+        },
+        { caller: reviewerThreadId, input: {}, eligible: false },
+      ]) {
+        const value = yield* Effect.gen(function* () {
+          const toolkit = yield* ReviewToolkit;
+          const response = yield* toolkit
+            .handle("ec_verify_diff", {
+              checklistItemId: TrimmedNonEmptyString.make("item-checkout-lead"),
+              ...scenario.input,
+            })
+            .pipe(Stream.unwrap, Stream.run(Sink.last()), Effect.flatMap(Effect.fromOption));
+          return yield* decodeReviewVerifyDiffResult(response.result);
+        }).pipe(
+          Effect.provide(layer),
+          Effect.provideService(HostProcess.Platform, "win32"),
+          Effect.provideService(
+            McpInvocationContext.McpInvocationContext,
+            scopeFor(scenario.caller),
+          ),
+        );
+        if (scenario.eligible) {
+          expect(value.checkoutEvidence).toMatchObject({
+            baseSha: baseTree,
+            freshness: "current",
+            outcome: "passed",
+          });
+        } else {
+          expect(value.checkoutEvidence).toBeUndefined();
+        }
+      }
 
       const lintOutcome = yield* Effect.gen(function* () {
         const built = yield* ReviewToolkit;

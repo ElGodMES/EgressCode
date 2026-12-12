@@ -1222,7 +1222,52 @@ it.effect.each([
       ).toMatchObject([
         { outcome, targetReceiptId: selected.receipt.id, replayReceiptId: replay.receipt.id },
       ]);
+      expect(item.checkoutEvidence).toBeUndefined();
       if (outcome === "pass") {
+        expect(item.candidateReview).toMatchObject({
+          targetReceiptId: selected.receipt.id,
+          replayReceiptId: replay.receipt.id,
+          status: "passed",
+        });
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const metaPath = path.join(scope.dir, "checklist-meta.json");
+        const metaRaw = yield* fs.readFileString(metaPath);
+        for (const change of ["historical", "unsupported", "revoked"] as const) {
+          const meta = JSON.parse(metaRaw) as {
+            items: Record<
+              string,
+              {
+                candidateIndex: {
+                  reviewBindings: Array<{
+                    verdict: string;
+                    formatVersion?: number;
+                    approvalRevoked?: boolean;
+                  }>;
+                };
+              }
+            >;
+          };
+          const approval = meta.items[binding.checklistItemId]!.candidateIndex.reviewBindings.find(
+            ({ verdict }) => verdict === "pass",
+          )!;
+          if (change === "historical") delete approval.formatVersion;
+          else if (change === "unsupported") approval.formatVersion = 0;
+          else approval.approvalRevoked = true;
+          yield* fs.writeFileString(metaPath, JSON.stringify(meta));
+          expect((yield* readTeamChecklist(scope)).items[0]?.candidateReview?.status).toBe("stale");
+        }
+        yield* fs.writeFileString(metaPath, metaRaw);
+        const historyPath = path.join(scope.dir, "delegated-tasks.json");
+        const historyRaw = yield* fs.readFileString(historyPath);
+        yield* fs.writeFileString(
+          historyPath,
+          historyRaw.replace(
+            /("baseSha"\s*:\s*)(?:null|"[a-f0-9]{40}")/gu,
+            '$1"' + "f".repeat(40) + '"',
+          ),
+        );
+        expect((yield* readTeamChecklist(scope)).items[0]?.candidateReview?.status).toBe("stale");
         expect(item.verificationEvidence).toContainEqual(
           expect.objectContaining({
             kind: "independent_review",

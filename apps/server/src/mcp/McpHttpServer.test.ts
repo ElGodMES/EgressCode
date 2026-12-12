@@ -3212,7 +3212,9 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
           expect(yield* planner.listed).toEqual(
             [...plannerDeferred, "component_workbench", "ec_diff"].sort(),
           );
-          yield* planner.call("tool_search", { query: "browser ec_verify" });
+          yield* planner.call("tool_search", {
+            query: "eccode.preview_open mcp__eccode__ec_verify",
+          });
           expect(yield* planner.listed).toEqual(
             [...plannerDeferred, "component_workbench", "ec_diff"].sort(),
           );
@@ -3438,6 +3440,29 @@ it.effect("lists tools by delegated role and deferred exposure", () =>
       expect(yield* deferring.listed).toEqual(
         [...directDeferred, "component_workbench", "preview_open"].sort(),
       );
+
+      const deferredWorkspaceTools = ["ec_build_hint", "ec_ws_symbols"];
+      const qualifiedSearch = yield* deferring.call("tool_search", {
+        query: "mcp__eccode__ec_build_hint eccode.ec_ws_symbols",
+      });
+      expect(
+        (qualifiedSearch.structuredContent as { tools: ReadonlyArray<{ name: string }> }).tools
+          .map(({ name }) => name)
+          .sort(),
+      ).toEqual(deferredWorkspaceTools);
+      expect(yield* deferring.listed).toEqual(
+        [
+          ...directDeferred,
+          "component_workbench",
+          "preview_open",
+          ...deferredWorkspaceTools,
+        ].sort(),
+      );
+      expect(yield* eagerRoot.listed).not.toContain("ec_ws_symbols");
+      expect(
+        (yield* deferring.call("ec_build_hint", { action: "check" })).structuredContent,
+      ).toEqual({});
+      expect((yield* deferring.call("ec_ws_symbols", {})).structuredContent).toEqual({});
 
       for (const deferred of [false, true]) {
         const activeRoot = yield* session("activeRootToken", deferred);
@@ -6709,8 +6734,8 @@ it.effect(
         expect(checklistTool?.inputSchema.properties).toHaveProperty("text");
         expect(checklistTool?.inputSchema.properties).toHaveProperty("items");
         expect(checklistTool?.inputSchema.properties).not.toHaveProperty("title");
-        expect(checklistTool?.description).toContain("text");
-        expect(checklistTool?.description).toContain("items[].text");
+        expect(checklistTool?.description).toContain("add_item(text)");
+        expect(checklistTool?.description).toContain("add(text/items[].text)");
 
         for (let i = 0; i < 41; i += 1) {
           const added = yield* rpc("tools/call", {

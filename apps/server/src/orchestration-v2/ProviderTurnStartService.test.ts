@@ -2439,6 +2439,7 @@ effectIt.effect(
             id: "assigned",
             text: "Assigned task",
             status: "pending",
+            dependsOn: ["other"],
             verifyCmd: "check-assigned",
             acceptanceCriteria: "Verify the output",
             files: ["src/a.ts"],
@@ -5692,7 +5693,50 @@ effectIt.effect(
       expect(sent?.text).toContain(`<preinjected_workspace_context root="${worktree}">`);
       expect(sent?.text).toContain("Coder-only build rule for worktree edits.");
       expect(sent?.text).not.toContain("Reviewer-only audit checklist rule.");
+      expect(harness.startTurn.mock.calls[0]?.[0].adaptiveInstructions?.delegatedRole).toBe(
+        "coder",
+      );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect("routes preinjected review instructions only for real delegated threads", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const root = yield* fileSystem.makeTempDirectoryScoped();
+    const text = taskPrompt(
+      { role: "review", task: "Review the parser." },
+      {
+        preinjectedRootContext: `<preinjected_workspace_context root="${root}" />`,
+      },
+    );
+    for (const child of [false, true]) {
+      const harness = makeLocalCommandHarness({
+        text,
+        fileSystem,
+        worktreePath: root,
+        stateDir: root,
+      });
+      const projection = harness.projection();
+      if (child) {
+        const parentThreadId = ThreadId.make("thread-lead");
+        harness.setProjection({
+          ...projection,
+          thread: {
+            ...projection.thread,
+            lineage: {
+              parentThreadId,
+              rootThreadId: parentThreadId,
+              relationshipToParent: "subagent",
+            },
+          },
+        });
+      }
+      yield* harness.start;
+      const turn = harness.startTurn.mock.calls[0]![0];
+      expect(turn.adaptiveInstructions?.delegatedRole).toBe(child ? "reviewer" : undefined);
+      expect(turn.adaptiveInstructions?.isIndependentReviewer === true).toBe(child);
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 effectIt.effect(

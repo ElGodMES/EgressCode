@@ -116,6 +116,7 @@ export class WorkspaceFileSystemOperationError extends Schema.TaggedError<Worksp
       "write-file",
     ]),
     cause: Schema.Defect(),
+    recoveryFailure: Schema.optional(Schema.Struct({ cause: Schema.Defect() })),
   },
 ) {
   override get message(): string {
@@ -313,10 +314,16 @@ async function startsWithUtf8Bom(filePath: string): Promise<boolean> {
  * Opens like readFile: a non-blocking no-follow open so a FIFO or a swapped-in
  * symlink cannot hang or redirect the read, then fstat to reject non-files.
  */
-const readExistingFileBytes = Effect.fn("WorkspaceFileSystem.readExistingFileBytes")(function* (
+const withExistingFileBytes = Effect.fn("WorkspaceFileSystem.readExistingFileBytes")(function* <
+  A,
+  E,
+  R,
+>(
   input: { readonly cwd: string; readonly relativePath: string },
   realTargetPath: string,
-  maxBytes?: number,
+  maxBytes: number,
+  access: "read" | "write",
+  use: (handle: NodeFSP.FileHandle, bytes: Buffer) => Effect.Effect<A, E, R>,
 ) {
   const operationError =
     (operation: WorkspaceFileSystemOperationError["operation"]) => (cause: unknown) =>
@@ -357,7 +364,7 @@ const readExistingFileBytes = Effect.fn("WorkspaceFileSystem.readExistingFileByt
       resolvedPath: realTargetPath,
     });
   }
-  if (maxBytes !== undefined && initialStat.size > maxBytes) {
+  if (initialStat.size > maxBytes) {
     return yield* fileTooLarge(initialStat.size);
   }
   return yield* Effect.acquireUseRelease(
@@ -365,7 +372,7 @@ const readExistingFileBytes = Effect.fn("WorkspaceFileSystem.readExistingFileByt
       try: () =>
         NodeFSP.open(
           realTargetPath,
-          NodeFS.constants.O_RDONLY |
+          (access === "write" ? NodeFS.constants.O_RDWR : NodeFS.constants.O_RDONLY) |
             (NodeFS.constants.O_NONBLOCK ?? 0) |
             (NodeFS.constants.O_NOFOLLOW ?? 0),
         ),
@@ -394,13 +401,14 @@ const readExistingFileBytes = Effect.fn("WorkspaceFileSystem.readExistingFileByt
             resolvedPath: realTargetPath,
           });
         }
-        if (maxBytes !== undefined && stat.size > maxBytes) {
+        if (stat.size > maxBytes) {
           return yield* fileTooLarge(stat.size);
         }
-        return yield* Effect.tryPromise({
+        const bytes = yield* Effect.tryPromise({
           try: () => handle.readFile(),
           catch: operationError("read"),
         });
+        return yield* use(handle, bytes);
       }),
     (handle) =>
       Effect.tryPromise({
@@ -409,6 +417,82 @@ const readExistingFileBytes = Effect.fn("WorkspaceFileSystem.readExistingFileByt
       }),
   );
 });
+
+async function writeFileBytesAt(
+  handle: NodeFSP.FileHandle,
+  bytes: Buffer,
+  offset: number,
+): Promise<number> {
+  const { bytesWritten } = await handle.write(bytes, offset, bytes.length - offset, offset);
+  if (bytesWritten === 0) throw new Error("File write made no progress.");
+  return offset + bytesWritten;
+}
+
+async function restoreExistingFileBytes(
+  handle: NodeFSP.FileHandle,
+  original: Buffer,
+  replacement: Buffer,
+  written: number,
+): Promise<void> {
+  const expectedSize = Math.max(original.length, written);
+  const conflict = () => new Error("File contents changed during the replacement.");
+  if ((await handle.stat()).size !== expectedSize) throw conflict();
+
+  // Check the bytes we wrote and the untouched suffix before restoring either.
+  const scratch = Buffer.alloc(Math.min(expectedSize, 64 * 1024));
+  for (const [bytes, start, end] of [
+    [replacement, 0, written],
+    [original, written, original.length],
+  ] as const) {
+    let position = start;
+    while (position < end) {
+      const { bytesRead } = await handle.read(
+        scratch,
+        0,
+        Math.min(scratch.length, end - position),
+        position,
+      );
+      if (
+        bytesRead === 0 ||
+        !scratch.subarray(0, bytesRead).equals(bytes.subarray(position, position + bytesRead))
+      ) {
+        throw conflict();
+      }
+      position += bytesRead;
+    }
+  }
+  if ((await handle.stat()).size !== expectedSize) throw conflict();
+
+  const prefix = original.subarray(0, written);
+  let restored = 0;
+  while (restored < prefix.length) {
+    restored = await writeFileBytesAt(handle, prefix, restored);
+  }
+  if (written > original.length) await handle.truncate(original.length);
+}
+
+async function replaceExistingFileBytes(
+  handle: NodeFSP.FileHandle,
+  original: Buffer,
+  replacement: Buffer,
+): Promise<{ cause: unknown; recoveryFailure?: { cause: unknown } } | undefined> {
+  let written = 0;
+  try {
+    while (written < replacement.length) {
+      written = await writeFileBytesAt(handle, replacement, written);
+    }
+    if (replacement.length < original.length) await handle.truncate(replacement.length);
+  } catch (cause) {
+    if (written > 0) {
+      try {
+        await restoreExistingFileBytes(handle, original, replacement, written);
+      } catch (recoveryCause) {
+        return { cause, recoveryFailure: { cause: recoveryCause } };
+      }
+    }
+    return { cause };
+  }
+}
 
 /** @public */
 export const make = Effect.gen(function* () {
@@ -1029,10 +1113,12 @@ export const make = Effect.gen(function* () {
       return yield* reject("invalid-input", WORKSPACE_REPLACE_NEW_MAX_LENGTH_MESSAGE);
     }
 
-    const fileBytes = yield* readExistingFileBytes(
+    const fileBytes = yield* withExistingFileBytes(
       input,
       realTargetPath,
       WORKSPACE_REPLACE_MAX_FILE_BYTES,
+      "read",
+      (_, bytes) => Effect.succeed(bytes),
     );
     yield* mutationGate;
     const binaryError = () =>
@@ -1303,10 +1389,28 @@ export const make = Effect.gen(function* () {
     const nextBytes = hasBom ? Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), bodyOut]) : bodyOut;
     const fileChanged = () =>
       reject("file-changed", "The file changed while the edit was being prepared; retry.");
-    const recheck = yield* readExistingFileBytes(
+    yield* withExistingFileBytes(
       input,
       realTargetPath,
       WORKSPACE_REPLACE_MAX_FILE_BYTES,
+      "write",
+      (handle, recheck) =>
+        Effect.gen(function* () {
+          if (!recheck.equals(fileBytes)) return yield* fileChanged();
+          const failure = yield* Effect.promise(() =>
+            replaceExistingFileBytes(handle, fileBytes, nextBytes),
+          );
+          if (failure !== undefined) {
+            return yield* new WorkspaceFileSystemOperationError({
+              workspaceRoot: input.cwd,
+              relativePath: input.relativePath,
+              resolvedPath: realTargetPath,
+              operationPath: realTargetPath,
+              operation: "write-file",
+              ...failure,
+            });
+          }
+        }).pipe(Effect.uninterruptible),
     ).pipe(
       Effect.mapError((error) =>
         error._tag === "WorkspacePathNotFileError" ||
@@ -1315,59 +1419,6 @@ export const make = Effect.gen(function* () {
           ? fileChanged()
           : error,
       ),
-    );
-    if (!recheck.equals(fileBytes)) return yield* fileChanged();
-    // O_TRUNC requires O_CREAT on Windows, so open write-only without create (a removed
-    // file fails instead of being recreated) and truncate explicitly on the handle.
-    yield* Effect.acquireUseRelease(
-      Effect.tryPromise({
-        try: () =>
-          NodeFSP.open(
-            realTargetPath,
-            NodeFS.constants.O_WRONLY | (NodeFS.constants.O_NOFOLLOW ?? 0),
-          ),
-        catch: (cause) =>
-          (cause as NodeJS.ErrnoException).code === "ENOENT" ||
-          (cause as NodeJS.ErrnoException).code === "ENOTDIR"
-            ? fileChanged()
-            : new WorkspaceFileSystemOperationError({
-                workspaceRoot: input.cwd,
-                relativePath: input.relativePath,
-                resolvedPath: realTargetPath,
-                operationPath: realTargetPath,
-                operation: "open",
-                cause,
-              }),
-      }),
-      (handle) =>
-        Effect.tryPromise({
-          try: async () => {
-            await handle.truncate(0);
-            await handle.writeFile(nextBytes);
-          },
-          catch: (cause) =>
-            new WorkspaceFileSystemOperationError({
-              workspaceRoot: input.cwd,
-              relativePath: input.relativePath,
-              resolvedPath: realTargetPath,
-              operationPath: realTargetPath,
-              operation: "write-file",
-              cause,
-            }),
-        }),
-      (handle) =>
-        Effect.tryPromise({
-          try: () => handle.close(),
-          catch: (cause) =>
-            new WorkspaceFileSystemOperationError({
-              workspaceRoot: input.cwd,
-              relativePath: input.relativePath,
-              resolvedPath: realTargetPath,
-              operationPath: realTargetPath,
-              operation: "close",
-              cause,
-            }),
-        }),
     );
     return {
       relativePath: target.relativePath,

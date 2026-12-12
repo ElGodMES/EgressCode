@@ -25,6 +25,9 @@ import {
   PreviewAutomationError,
   PreviewAutomationUnavailableError,
   ProviderInstanceId,
+  WORKSPACE_DEFAULT_READ_LINES,
+  WORKSPACE_MAX_BATCH_READ_SLICES,
+  WORKSPACE_MAX_READ_LINES,
 } from "@egresscode/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -43,6 +46,10 @@ import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 
 import { taskPrompt } from "../../apps/server/src/mcp/delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../apps/server/src/mcp/McpInvocationContext.ts";
+import * as McpToolExposure from "../../apps/server/src/mcp/McpToolExposure.ts";
+import { BuildHintToolkit } from "../../apps/server/src/mcp/toolkits/buildHint/tools.ts";
+import { ToolSearchToolkit } from "../../apps/server/src/mcp/toolkits/toolSearch/tools.ts";
+import { splitSourceLines } from "../../apps/server/src/mcp/toolkits/workspace/format.ts";
 import { advertisedJsonSchema } from "../../apps/server/src/mcp/advertisedJsonSchema.ts";
 import * as Contracts from "@egresscode/contracts";
 import {
@@ -224,6 +231,7 @@ const McpToolUseCallWithAlternatives = Schema.Struct({
 const McpToolUseExpectedCall = Schema.Struct({
   ...McpToolUseCallWithAlternatives.fields,
   success: Schema.optional(Schema.Literal(true)),
+  outputRegex: Schema.optional(Schema.String),
 });
 type McpToolUseCall = typeof McpToolUseExpectedCall.Type;
 
@@ -505,10 +513,10 @@ export const McpToolUseCase = Schema.Struct({
     ),
     world: Schema.optional(McpToolUseWorld),
     /**
-     * Canned tool results by bare name or `name.action`. `"default"` uses the runner's result. For a
-     * device tool, a EC `DeviceError` (`{"_tag": ..., "cause": null}`) fails it inside EC; for a
-     * preview tool, a `PreviewAutomationError` fails it with that error's message. A
-     * `{"$sequence": [...]}` mock answers its nth call with the nth result, then repeats the last.
+     * Canned results by bare name or `name.action`. `"default"` uses the runner's result.
+     * Device and preview error objects replay the corresponding tool failures.
+     * `{"$sequence": [...]}` answers by call order, repeating the last result.
+     * Workspace `{"$byArgs": [{args, result}]}` matches decoded arguments.
      */
     mocks: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
     /** Regexes on one part of a shell command. A match wins over the shell simulator. */
@@ -673,6 +681,8 @@ const teamSourceTools: ReadonlyArray<Tool.Any> = Object.values(ScratchpadToolkit
 const workspaceSourceTools: ReadonlyArray<Tool.Any> = [
   ...Object.values(WorkspaceToolkit.tools),
   ...Object.values(ReviewToolkit.tools),
+  ...Object.values(BuildHintToolkit.tools),
+  ...Object.values(ToolSearchToolkit.tools),
 ];
 const WORKSPACE_TOOL_NAMES = new Set(Object.keys(WorkspaceToolkit.tools));
 const isWorkspaceTool = (name: string) => WORKSPACE_TOOL_NAMES.has(name);
@@ -723,8 +733,9 @@ const enabledWhen = (predicate: () => boolean) =>
   );
 // Claude Code loads a tool whose `_meta` sets anthropic/alwaysLoad up front instead of deferring it.
 const alwaysLoaded = new Set(
-  ecSourceTools
+  [...ecSourceTools, ToolSearchToolkit.tools.tool_search]
     .filter((tool) => {
+      if (tool.name === McpToolExposure.TOOL_SEARCH) return true;
       const meta = Context.getOrUndefined(tool.annotations, Tool.Meta);
       return meta !== undefined && meta["anthropic/alwaysLoad"] === true;
     })
@@ -4009,12 +4020,6 @@ const detectWorkspaceLanguage = (filePath: string) => {
   return "text";
 };
 
-const splitWorkspaceLines = (content: string): Array<string> => {
-  const lines = content.replaceAll("\r\n", "\n").split("\n");
-  if (lines.length > 0 && lines.at(-1) === "") lines.pop();
-  return lines;
-};
-
 const firstPositiveInt = (...values: ReadonlyArray<unknown>): number | undefined => {
   for (const value of values) {
     if (typeof value === "number" && Number.isInteger(value) && value >= 1) return value;
@@ -4062,17 +4067,17 @@ export const answerWorkspaceTool = (
     if (raw === undefined) {
       return formatWorkspaceError("not_found", `Workspace file '${relPath}' not found.`, plainText);
     }
-    const lines = splitWorkspaceLines(raw);
+    const lines = splitSourceLines(raw);
     const total = lines.length;
     const start = firstPositiveInt(entry.start_line, entry.startLine, entry.StartLine) ?? 1;
     const max = firstPositiveInt(entry.max_lines, entry.maxLines, entry.MaxLines);
     const explicitEnd = firstPositiveInt(entry.end_line, entry.endLine, entry.EndLine);
     const requestedEnd =
       max !== undefined
-        ? start + Math.min(max, 500) - 1
+        ? start + Math.min(max, WORKSPACE_MAX_READ_LINES) - 1
         : explicitEnd !== undefined
-          ? Math.min(explicitEnd, start + 499)
-          : start + 199;
+          ? Math.min(Math.max(start, explicitEnd), start + WORKSPACE_MAX_READ_LINES - 1)
+          : start + WORKSPACE_DEFAULT_READ_LINES - 1;
     const end = total === 0 ? 0 : start > total ? total : Math.min(requestedEnd, total);
     const slice = end >= start ? lines.slice(start - 1, end) : [];
     const truncated = total > 0 && (start > 1 || end < total);
@@ -4110,10 +4115,14 @@ export const answerWorkspaceTool = (
           plainText,
         );
       }
-      if (!Array.isArray(input.reads) || input.reads.length === 0) {
+      if (
+        !Array.isArray(input.reads) ||
+        input.reads.length === 0 ||
+        input.reads.length > WORKSPACE_MAX_BATCH_READ_SLICES
+      ) {
         return formatWorkspaceError(
           "invalid_request",
-          "reads must be a non-empty array of file slices.",
+          `reads must contain 1 to ${WORKSPACE_MAX_BATCH_READ_SLICES} file slices.`,
           plainText,
         );
       }
@@ -4160,7 +4169,7 @@ export const answerWorkspaceTool = (
       return formatWorkspaceError("not_found", `Workspace file '${relPath}' not found.`, plainText);
     }
     const hasTrailingNewline = raw.endsWith("\n");
-    const lines = splitWorkspaceLines(raw);
+    const lines = splitSourceLines(raw);
     if (line > lines.length) {
       return formatWorkspaceError(
         "invalid_request",
@@ -4212,7 +4221,7 @@ export const answerWorkspaceTool = (
     };
   }
 
-  return { isError: false, text: plainText ? "OK" : JSON.stringify({ ok: true }) };
+  return formatWorkspaceError("invalid_request", `No fixture for ${name}.`, plainText);
 };
 
 /** The result for one tool call. */
@@ -4289,6 +4298,30 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
     }
     input = decoded.value;
   }
+  if (name === McpToolExposure.TOOL_SEARCH && testCase.setup.workspaceTools === true) {
+    const decoded = ecInputDecoders.get(name)?.(input);
+    if (
+      decoded?._tag !== "Some" ||
+      !isRecord(decoded.value) ||
+      typeof decoded.value.query !== "string"
+    ) {
+      return failed("InputValidationError: Invalid tool_search arguments.");
+    }
+    const exposure = McpToolExposure.make(
+      () =>
+        base.ec.map((tool) => ({
+          name: normalizeToolName(tool.name),
+          description: valueText(tool.description),
+        })),
+      () => Effect.void,
+    );
+    const found = yield* exposure.search("eval", decoded.value.query);
+    for (const { name: foundName } of found) {
+      const tool = base.ec.find((candidate) => normalizeToolName(candidate.name) === foundName);
+      if (tool !== undefined && !hasTool(tools, tool.name)) tools.push(tool);
+    }
+    return toolResult(call.id, { tools: found });
+  }
   const mocks = testCase.setup.mocks;
   if (name === "surface_status") {
     return toolResult(call.id, mocks?.surface_status ?? { state: "unavailable" });
@@ -4317,7 +4350,16 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
   }
   const actionKey = typeof input.action === "string" ? `${name}.${input.action}` : name;
   const mockKey = mocks && Object.hasOwn(mocks, actionKey) ? actionKey : name;
-  const mock = nextMock(sample, mockKey, mocks?.[mockKey]);
+  let mock = nextMock(sample, mockKey, mocks?.[mockKey]);
+  if (testCase.setup.workspaceTools === true && isRecord(mock) && Array.isArray(mock.$byArgs)) {
+    const decoded = ecInputDecoders.get(name)?.(input);
+    const fixture =
+      decoded?._tag === "Some"
+        ? mock.$byArgs.find((entry) => isRecord(entry) && matches(entry.args, decoded.value))
+        : undefined;
+    if (fixture === undefined) return failed(`No fixture for ${name} with those arguments.`);
+    mock = fixture.result;
+  }
   if (isEcName(call.name) && PREVIEW_TOOLS.has(name)) {
     if (testCase.setup.world?.browserAgentAccess === false)
       return failed(
@@ -4341,9 +4383,9 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
     return result.isError ? failed(result.text) : toolResult(call.id, result.text);
   }
   if (
-    sample.workspaceFiles.size > 0 &&
+    (sample.workspaceFiles.size > 0 || testCase.setup.workspaceTools === true) &&
     isEcName(call.name) &&
-    isWorkspaceTool(name) &&
+    (isWorkspaceTool(name) || name === "ec_build_hint") &&
     (mock === undefined || mock === "default")
   ) {
     const result = answerWorkspaceTool(sample, name, input);
@@ -4644,15 +4686,18 @@ export const gradeSample = (
     among.some(
       (call) =>
         (callSpec.success === undefined || call.failed === false) &&
+        (callSpec.outputRegex === undefined ||
+          new RegExp(callSpec.outputRegex).test(call.output ?? "")) &&
         matchesCallSpec(callSpec, call),
     );
-  const label = ({ tool, args, argsAnyOf, argsAbsent, argsRegex }: McpToolUseCall) =>
+  const label = ({ tool, args, argsAnyOf, argsAbsent, argsRegex, outputRegex }: McpToolUseCall) =>
     [
       tool,
       args ? valueText(args) : "",
       argsAnyOf ? `anyOf ${valueText(argsAnyOf)}` : "",
       argsAbsent ? `absent ${valueText(argsAbsent)}` : "",
       argsRegex ? `regex ${valueText(argsRegex)}` : "",
+      outputRegex ? `output regex ${outputRegex}` : "",
     ]
       .filter(Boolean)
       .join(" ");
@@ -9265,7 +9310,7 @@ const applyFixtureEditCall = (
         const newNorm = newStr.replaceAll("\r\n", "\n");
         if (line !== undefined && !oldNorm.includes("\n")) {
           const hasTrailingNewline = srcNorm.endsWith("\n");
-          const lines = splitWorkspaceLines(srcNorm);
+          const lines = splitSourceLines(srcNorm);
           if (line <= lines.length && countOccurrences(lines[line - 1]!, oldNorm) === 1) {
             lines[line - 1] = lines[line - 1]!.replace(oldNorm, () => newNorm);
             next = `${lines.join("\n")}${hasTrailingNewline ? "\n" : ""}`;

@@ -287,6 +287,7 @@ export type ScratchpadScope = typeof ScratchpadScope.Type;
 
 export const ScratchpadEntryMetadata = Schema.Struct({
   id: TrimmedNonEmptyString.check(Schema.isMaxLength(128)),
+  checklistItemId: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(64))),
   kind: ScratchpadEntryKind,
   scope: ScratchpadScope,
   verified: Schema.Boolean,

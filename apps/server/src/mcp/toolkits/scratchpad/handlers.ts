@@ -27,8 +27,10 @@ import {
   mutateTeamChecklistWithTargets,
   mutateTeamScratchpad,
   normalizeChecklistExpectedRevision,
+  prioritizeChecklistHandoffs,
   readTeamChecklist,
   readTeamChecklistWithGeneration,
+  readTeamDelegatedTaskBudgetHistory,
   readTeamScratchpadNotes,
   sha256Hex,
   resolveTeamThreadId,
@@ -40,7 +42,7 @@ import {
   resolveWorkspaceCallerIdentity,
   resolveWorkspaceRunState,
 } from "../../WorkspaceRunState.ts";
-import { isIndependentReviewerInLineage } from "../../delegatedRoleLineage.ts";
+import { resolveDelegatedLineageAccess } from "../../delegatedRoleLineage.ts";
 import { isIndependentReviewerRole, isLeafInspectorTask } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -51,7 +53,7 @@ import {
   type WorkspaceRootsContext,
 } from "../workspace/handlers.ts";
 import { OrchestratorMcpService } from "../../OrchestratorMcpService.ts";
-import { ScratchpadToolkit } from "./tools.ts";
+import { type ScratchpadItemContext, ScratchpadToolkit } from "./tools.ts";
 
 const LEAF_INSPECTOR_SCRATCHPAD_MUTATION_DENIED =
   "Leaf Inspector threads have read-only access to ec_scratchpad (action: 'read' only).";
@@ -60,30 +62,35 @@ const LEAF_INSPECTOR_CHECKLIST_DENIED =
 const INDEPENDENT_REVIEWER_SCRATCHPAD_DENIED =
   "Independent Reviewer threads cannot access ec_scratchpad (zero-chat-context isolation policy). Use ec_checklist, ec_diff, and ec_verify instead.";
 
+const scratchpadAccess = Effect.fn("ScratchpadHandlers.scratchpadAccess")(function* (
+  scope: TeamScratchpadScope,
+) {
+  const invocation = yield* McpInvocationContext.McpInvocationContext;
+  const callerThreadId = invocation.thread?.threadId;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const delegatedTask =
+    callerThreadId === undefined
+      ? undefined
+      : yield* findTeamDelegatedTaskContextByChildThread(scope, callerThreadId);
+  const access = yield* resolveDelegatedLineageAccess(invocation, threads);
+  return {
+    independentReviewer:
+      access.isIndependentReviewer || isIndependentReviewerRole(delegatedTask?.ownerRole),
+    assignedId:
+      delegatedTask?.checklistSettledKey === undefined ? delegatedTask?.checklistItemId : undefined,
+    canSeeThreads:
+      callerThreadId === scope.teamThreadId ||
+      (access.roles.length > 0 &&
+        access.roles.every((role) =>
+          McpToolAccess.isToolListedForDelegatedRole(role, "ec_thread_search"),
+        )),
+  };
+});
+
 export const isCallerIndependentReviewer = Effect.fn(
   "ScratchpadHandlers.isCallerIndependentReviewer",
 )(function* (scope: TeamScratchpadScope) {
-  const invocation = yield* McpInvocationContext.McpInvocationContext;
-  const callerThreadId = invocation.thread?.threadId;
-  if (callerThreadId === undefined) return false;
-
-  const delegatedTask = yield* findTeamDelegatedTaskContextByChildThread(scope, callerThreadId);
-  if (delegatedTask !== undefined && isIndependentReviewerRole(delegatedTask.ownerRole)) {
-    return true;
-  }
-
-  // An unreadable caller or lineage fails closed with capability_denied.
-  const threads = yield* ThreadManagementService.ThreadManagementService;
-  const { thread: caller } = yield* threads.getThreadRecords(callerThreadId, []).pipe(
-    Effect.mapError(
-      () =>
-        new OrchestratorMcpFailure({
-          code: "capability_denied",
-          message: "Unable to verify the caller's delegated role.",
-        }),
-    ),
-  );
-  return yield* isIndependentReviewerInLineage(threads, caller);
+  return (yield* scratchpadAccess(scope)).independentReviewer;
 });
 
 /**
@@ -216,7 +223,10 @@ const utf8PrefixSlice = (value: string, maxBytes: number): string => {
   return value.slice(0, low);
 };
 
+type ItemContext = typeof ScratchpadItemContext.Type;
+
 interface ScratchpadReadInlineResponse<Entry extends { readonly text: string }> {
+  readonly context?: ItemContext;
   readonly byteLength: number;
   readonly revision: string;
   readonly exists: boolean;
@@ -344,14 +354,108 @@ function scratchpadFilterSignature(filters: Record<string, unknown>): string {
 const scratchpadReadDigest = (response: ScratchpadReadInlineResponse<{ readonly text: string }>) =>
   sha256Hex(JSON.stringify(response));
 
+const readItemContext = Effect.fn("ScratchpadHandlers.readItemContext")(function* (
+  scope: TeamScratchpadScope,
+  id: string,
+  canSeeThreads: boolean,
+) {
+  const invocation = yield* McpInvocationContext.McpInvocationContext;
+  const { items } = yield* readTeamChecklist(scope);
+  const item = items.find((candidate) => candidate.id === id);
+  if (item === undefined) return undefined;
+  const summarize = ({ id, text, status, owner }: OrchestrationV2ThreadScratchpadItem) => ({
+    id,
+    status,
+    text: utf8PrefixSlice(text, 240),
+    ...(owner === undefined ? {} : { owner }),
+  });
+  const dependencies: Array<ItemContext["item"]> = [];
+  const threads: Array<ItemContext["threads"][number]> = [];
+  const context = { item: summarize(item), dependencies, threads };
+  let truncated = context.item.text !== item.text;
+  const required = new Set(item.dependsOn);
+  for (const prerequisite of items) {
+    if (!required.has(prerequisite.id)) continue;
+    const summary = summarize(prerequisite);
+    dependencies.push(summary);
+    if (jsonUtf8Bytes(context) > 1_536) {
+      dependencies.pop();
+      truncated = true;
+      break;
+    }
+    if (summary.text !== prerequisite.text) truncated = true;
+  }
+  if (canSeeThreads) {
+    const history = yield* readTeamDelegatedTaskBudgetHistory(scope);
+    const seen = new Set([invocation.thread?.threadId]);
+    const candidates = prioritizeChecklistHandoffs(
+      history.filter(
+        (task) =>
+          task.childThreadId !== null &&
+          task.childThreadId !== invocation.thread?.threadId &&
+          task.checklistItemId !== undefined &&
+          (task.checklistItemId === id || required.has(task.checklistItemId)),
+      ),
+      id,
+      (task) => task.checklistItemId,
+    );
+    for (const {
+      childThreadId,
+      checklistItemId,
+      taskId,
+      ownerRole,
+      scratchpadEntryId,
+    } of candidates) {
+      if (childThreadId === null || checklistItemId === undefined || seen.has(childThreadId))
+        continue;
+      if (seen.size > 8 || threads.length >= 4) {
+        truncated = true;
+        break;
+      }
+      seen.add(childThreadId);
+      if (
+        (yield* resolveTeamThreadId(childThreadId).pipe(Effect.orElseSucceed(() => null))) !==
+        scope.teamThreadId
+      )
+        continue;
+      threads.push({
+        checklistItemId,
+        taskId,
+        threadId: childThreadId,
+        link: McpInvocationContext.threadLinkFor(invocation, childThreadId),
+        ...(scratchpadEntryId === undefined ? {} : { entryId: scratchpadEntryId }),
+        ...(ownerRole === undefined ? {} : { role: ownerRole }),
+      });
+      if (jsonUtf8Bytes({ ...context, truncated: true }) > 3_072) {
+        threads.pop();
+        truncated = true;
+        break;
+      }
+    }
+  }
+  return { ...context, ...(truncated ? { truncated } : {}) } satisfies ItemContext;
+});
+
 const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
   input: Tool.Parameters<typeof ScratchpadToolkit.tools.ec_scratchpad>,
 ) {
   const scope = yield* resolveCallerTeamScope();
-  if (yield* isCallerIndependentReviewer(scope)) {
+  const access = yield* scratchpadAccess(scope);
+  if (access.independentReviewer) {
     return yield* new OrchestratorMcpFailure({
       code: "capability_denied",
       message: INDEPENDENT_REVIEWER_SCRATCHPAD_DENIED,
+    });
+  }
+  const checklistItemId =
+    input.checklistItemId?.trim() ?? (input.action === "append" ? access.assignedId : undefined);
+  if (
+    checklistItemId !== undefined &&
+    (!checklistItemId || (input.action !== "read" && input.action !== "append"))
+  ) {
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: "A nonempty checklistItemId is only valid for read or append.",
     });
   }
   const rootsContext =
@@ -366,6 +470,7 @@ const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
       (input.query !== undefined && input.query.trim().length > 0) ||
       (input.files !== undefined && input.files.length > 0);
     const hasStructuredRead =
+      checklistItemId !== undefined ||
       input.id !== undefined ||
       input.query !== undefined ||
       (input.files !== undefined && input.files.length > 0) ||
@@ -376,16 +481,20 @@ const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
       input.includeStale !== undefined ||
       input.excludeHypotheses !== undefined;
     const inlineCapBytes = yield* resolveCallerInlineCapBytes();
+    const limit =
+      input.limit ?? (checklistItemId !== undefined && input.tail === undefined ? 5 : undefined);
     const effectiveMaxBytes =
       input.maxBytes !== undefined || hasStructuredRead
         ? Math.min(input.maxBytes ?? inlineCapBytes, inlineCapBytes)
         : undefined;
     const filters = {
+      checklistItemId,
       id: input.id?.trim(),
-      limit: input.limit ?? input.tail,
+      limit: limit ?? input.tail,
       since: input.since,
       author: input.author?.trim().toLowerCase(),
-      maxBytes: effectiveMaxBytes,
+      maxBytes:
+        checklistItemId !== undefined && input.maxBytes === undefined ? 2_048 : effectiveMaxBytes,
       query: input.query?.trim().toLowerCase(),
       files: input.files?.toSorted(),
       root: canonicalRoot,
@@ -397,11 +506,16 @@ const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
     };
     const result = yield* readTeamScratchpadNotes(scope, {
       ...filters,
-      limit: input.limit,
+      limit,
       tail: input.tail,
       author: input.author,
     });
+    const context =
+      checklistItemId === undefined
+        ? undefined
+        : yield* readItemContext(scope, checklistItemId, access.canSeeThreads);
     const response = {
+      ...(context === undefined ? {} : { context }),
       byteLength: result.byteLength,
       revision: result.revision,
       exists: result.exists,
@@ -414,7 +528,10 @@ const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
       inlineCapBytes,
       hasRelevanceQuery ? "head" : "tail",
     );
-    const digest = scratchpadReadDigest(candidate);
+    // A different item's append advances the file revision without changing this view.
+    const digest = scratchpadReadDigest(
+      checklistItemId === undefined ? candidate : { ...candidate, revision: "", byteLength: 0 },
+    );
     const runState = yield* resolveWorkspaceRunState();
     const caller = yield* resolveWorkspaceCallerIdentity(runState);
     const read = {
@@ -423,7 +540,7 @@ const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
       sessionKey: caller.sessionKey,
       teamThreadId: scope.teamThreadId,
       filterSignature: scratchpadFilterSignature({ ...filters, hasStructuredRead }),
-      revision: `${result.revision}:${digest}`,
+      revision: digest,
     };
     if (runState.checkScratchpadRead({ ...read, force: input.force === true }).deduplicated) {
       return { unchanged: true, revision: result.revision, byteLength: result.byteLength };
@@ -437,7 +554,17 @@ const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
   }
 
   yield* requireMutatingScratchpadCaller();
+  if (
+    checklistItemId !== undefined &&
+    !(yield* readTeamChecklist(scope)).items.some((item) => item.id === checklistItemId)
+  ) {
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: "Pass an existing checklistItemId from ec_checklist.",
+    });
+  }
   const hasStructuredWrite =
+    checklistItemId !== undefined ||
     input.id !== undefined ||
     input.kind !== undefined ||
     input.scope !== undefined ||
@@ -451,6 +578,7 @@ const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
     input.expiresAt !== undefined;
   const result = yield* mutateTeamScratchpad(scope, {
     action: input.action,
+    checklistItemId,
     note: input.note,
     author: input.author,
     heading: input.heading,
@@ -467,7 +595,9 @@ const scratchpad = Effect.fn("ScratchpadHandlers.ec_scratchpad")(function* (
     ttlMinutes: input.ttlMinutes,
     expiresAt: input.expiresAt,
   });
-  (yield* resolveWorkspaceRunState()).invalidateScratchpadReads(scope.teamThreadId);
+  if (input.action !== "append") {
+    (yield* resolveWorkspaceRunState()).invalidateScratchpadReads(scope.teamThreadId);
+  }
   return {
     byteLength: result.byteLength,
     revision: result.revision,
@@ -692,6 +822,8 @@ const SINGLE_DETAIL_FIELDS = [
   "capRequest",
   "verifyCmd",
   "acceptanceCriteria",
+  "candidateReview",
+  "checkoutEvidence",
 ] as const;
 type ChecklistSingleDetailField = (typeof SINGLE_DETAIL_FIELDS)[number];
 type ChecklistCapExtensionEntry = NonNullable<
@@ -1625,7 +1757,9 @@ const checklist = Effect.fn("ScratchpadHandlers.ec_checklist")(function* (input:
       const completed =
         before?.status !== "completed" &&
         after.status === "completed" &&
-        after.verificationEvidence?.some((entry) => entry.passed === true) === true;
+        ((after.checkoutEvidence?.freshness === "current" &&
+          after.checkoutEvidence.outcome === "passed") ||
+          after.verificationEvidence?.some((entry) => entry.passed === true) === true);
       const failed = before?.status !== "failed" && after.status === "failed";
       const reassigned = input.action === "reassign_item" && after.id === input.id?.trim();
       const retried =

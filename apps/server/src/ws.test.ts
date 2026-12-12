@@ -2868,6 +2868,7 @@ it.effect.each(["read-only", "bot", "operator"] as const)(
       const workspaceDir = yield* fileSystem.makeTempDirectoryScoped({
         prefix: "ec-ws-phase3-rpc-",
       });
+      const canonicalWorkspaceDir = yield* fileSystem.realPath(workspaceDir);
       const teamThreadId = yield* seedAcpThread(`phase3-team-${identity}`, {
         imported: false,
         ran: true,
@@ -2966,13 +2967,14 @@ it.effect.each(["read-only", "bot", "operator"] as const)(
                 };
               }),
             getThreadShell: (threadId) =>
-              projections
-                .getThreadShell(threadId)
-                .pipe(
-                  Effect.mapError(
-                    (cause) => new Orchestrator.OrchestratorProjectionError({ threadId, cause }),
-                  ),
+              projections.getThreadShell(threadId).pipe(
+                Effect.map((shell) =>
+                  shell?.id === teamThreadId ? { ...shell, worktreePath: workspaceDir } : shell,
                 ),
+                Effect.mapError(
+                  (cause) => new Orchestrator.OrchestratorProjectionError({ threadId, cause }),
+                ),
+              ),
             getThreadRecords: (threadId, fields, filter) =>
               projections
                 .getThreadRecords(threadId, fields, filter)
@@ -2986,9 +2988,13 @@ it.effect.each(["read-only", "bot", "operator"] as const)(
           Layer.mock(RemoteDelegation.RemoteDelegation)({}),
           Layer.mock(GitVcsDriver.GitVcsDriver)({}),
           Layer.mock(ReviewVerificationService.ReviewVerificationService)({
-            verifyDiff: (input) =>
+            verifyDiff: (input, options) =>
               Effect.sync(() => {
                 verifyCalls.push(`${input.runId}:${input.cwd}`);
+                assert.equal(options?.teamThreadId, teamThreadId);
+                assert.equal(options?.callerThreadId, teamThreadId);
+                assert.equal(options?.leaderCheckoutRoot, canonicalWorkspaceDir);
+                assert.equal(options?.verifiedRun, undefined);
                 return {
                   runId: input.runId,
                   cwd: input.cwd,
@@ -3014,7 +3020,9 @@ it.effect.each(["read-only", "bot", "operator"] as const)(
           Layer.provideMerge(Layer.succeedContext(servicesContext)),
         ),
       );
-      const services = Layer.succeedContext(context);
+      const services = Layer.succeedContext(
+        Context.omit(SimMemoryService.SimMemoryService)(context),
+      );
       const requestCap = Context.get(
         context,
         OrchestratorMcpService.OrchestratorMcpService,
@@ -3029,15 +3037,15 @@ it.effect.each(["read-only", "bot", "operator"] as const)(
             { id: "S3", text: "Review final patch", dependsOn: ["S2"] },
           ],
         });
-        for (const [index, fixIncrement] of [6, 2, 1, 1, 1, 1, 1, 1].entries()) {
+        for (const [index, fixIncrement] of [0, 0, 0, 0, 0, 1, 1, 1].entries()) {
           yield* approveChecklistCap(scope, {
             checklistItemId: proposal.checklistItemId,
             reason: `Earlier parser grant ${index + 1}`,
-            reviewIncrement: 0,
+            reviewIncrement: 1 - fixIncrement,
             fixIncrement,
           });
         }
-        yield* seedChecklistFixUsage(scope, proposal.checklistItemId, 26);
+        yield* seedChecklistFixUsage(scope, proposal.checklistItemId, 7);
         const baseline = yield* TeamScratchpadStore.readTeamChecklist(scope);
         const pending = yield* requestCap;
         assert.equal(pending.extension, "awaiting_user");
@@ -3134,8 +3142,8 @@ it.effect.each(["read-only", "bot", "operator"] as const)(
       assert.equal(beforeApproval.checklist[0]?.capRequest?.status, "pending");
       assert.deepEqual(beforeApproval.checklist[0]?.capRequest?.allowance, {
         extensions: { used: 8, limit: 8, proposedLimit: 9 },
-        reviews: { used: 1, limit: 100, proposedLimit: 100 },
-        fixes: { used: 26, limit: 26, proposedLimit: 27 },
+        reviews: { used: 1, limit: 11, proposedLimit: 11 },
+        fixes: { used: 7, limit: 7, proposedLimit: 8 },
       });
       assert.deepEqual(
         beforeApproval.checklist[0]?.capExtensions,
@@ -3157,6 +3165,8 @@ it.effect.each(["read-only", "bot", "operator"] as const)(
       const verified = yield* client[WS_METHODS.reviewVerifyDiff]({
         runId: TrimmedNonEmptyString.make("run-verify-1"),
         cwd: TrimmedNonEmptyString.make(workspaceDir),
+        threadId: teamThreadId,
+        checklistItemId: "S2",
       });
       assert.equal(verified.status, "passed");
       assert.deepEqual(verifyCalls, [`run-verify-1:${workspaceDir}`]);

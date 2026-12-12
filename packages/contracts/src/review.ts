@@ -253,6 +253,27 @@ export const VerificationScopeFindings = Schema.Struct({
 });
 export type VerificationScopeFindings = typeof VerificationScopeFindings.Type;
 
+export const CandidateReviewEvidence = Schema.Struct({
+  targetReceiptId: Sha256Digest,
+  replayReceiptId: Schema.optionalKey(Sha256Digest),
+  commit: Schema.optionalKey(TrimmedNonEmptyString),
+  tree: Schema.optionalKey(TrimmedNonEmptyString),
+  status: Schema.Literals(["pending", "passed", "failed", "stale"]),
+});
+export type CandidateReviewEvidence = typeof CandidateReviewEvidence.Type;
+
+export const CheckoutEvidence = Schema.Struct({
+  runId: TrimmedNonEmptyString,
+  root: TrimmedNonEmptyString,
+  baseSha: TrimmedNonEmptyString,
+  headSha: TrimmedNonEmptyString,
+  digest: Sha256Digest,
+  recordedAt: Schema.String,
+  outcome: Schema.Literals(["passed", "failed"]),
+  freshness: Schema.Literals(["current", "stale", "unknown"]),
+});
+export type CheckoutEvidence = typeof CheckoutEvidence.Type;
+
 export const ReviewVerifyDiffResult = Schema.Struct({
   runId: TrimmedNonEmptyString,
   cwd: TrimmedNonEmptyString,
@@ -263,6 +284,7 @@ export const ReviewVerifyDiffResult = Schema.Struct({
   diagnostics: Schema.Array(ReviewDiagnosticItem),
   truncated: Schema.Boolean,
   candidateReceipt: Schema.optionalKey(CandidateReceipt),
+  checkoutEvidence: Schema.optionalKey(CheckoutEvidence),
   scopedChecksStatus: Schema.optionalKey(Schema.Literals(["passed", "failed"])),
   scopeFindings: Schema.optionalKey(VerificationScopeFindings),
   partial: Schema.optionalKey(Schema.Boolean),

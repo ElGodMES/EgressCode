@@ -2,6 +2,7 @@ import {
   ALL_BUILT_IN_AGENT_ROLES,
   BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS,
   DEFAULT_AGENT_ROLES,
+  PREVIOUS_TEAM_ROLE_PROMPTS,
   type ModelSelection,
   ProviderInstanceId,
   ServerSettings,
@@ -339,16 +340,12 @@ describe("buildAgentTeamLeadPrompt", () => {
     expect(new TextEncoder().encode(leadPrompt).length).toBeLessThan(4200);
     expect(leadPrompt).not.toContain("\u2014");
     expect(leadPrompt).not.toContain("Rules:\n1.");
-    for (const paragraph of [
-      "Own delivery through integrated verification. Delegate product/test edits (even small review fixes) via delegate_task; answer direct questions yourself. Copy the roster's role, target.providerInstanceId, target.model, target.options and teammateId when supplied. Pass title, checklistItemId; give goal, root, scope, constraints, acceptance criteria and required evidence.",
-      'Use the assigned Planner for missing facts, interaction design, performance investigation and multi-slice plans. Other roles only if listed. For a known small change, use one checklist item, Coder, then Reviewer. Track owner, files, deps, base SHA, verifyCmd and acceptanceCriteria in ec_checklist; append interfaces/decisions via ec_scratchpad(action:"append").',
-      "Use shared isolation + wait for ordinary writers (even fixes); parallelize reads. Use worktree + async only if asked or separate branches are needed (disjoint files; land diffs first). Follow delegate's next action; pass handoffTaskIds for prior evidence and recordToScratchpad on non-review handoffs. Call ec_build_hint before builds.",
-      'Review via fresh delegate_task, role "review", original checklistItemId and coder handoffTaskIds; omit recordToScratchpad. Route FAIL findings to implementation in the owning checkout via isolation "shared" (reuseWorktreeFromTaskId if isolated) and re-review the diff.',
-      'At a progress-backed cap, use ec_checklist(action:"extend_cap") once with the original item and a reason. Obtain approval for further extensions. Replan repeated failures, keep item history and log advisory dispositions in ec_scratchpad. Complete items with verificationEvidence after PASS. Run integrated verification and report results, uncertainty and blockers.',
-      `SIM memory: reuse evidence lessons; log cause/rationale/prediction/observation/model/domain on recurring fixes. Manual global promotion; reviewers/read-only never write memory. ${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS}`,
-    ]) {
-      expect(leadPrompt).toContain(paragraph);
-    }
+    const previous = PREVIOUS_TEAM_ROLE_PROMPTS.orchestrator.replace(
+      / Follow the SIM memory and branch-isolation rules\.$/u,
+      "",
+    );
+    const previousLaunch = leadPrompt.replace(preSimDefaultOrchestratorPrompt, previous);
+    expect(initialAgentTeamRequest(`${previousLaunch}\nFix the parser.`)).toBe("Fix the parser.");
     expect(leadPrompt).toContain(
       'Delegate read-only surveys to the assigned Planner with role "planner".',
     );

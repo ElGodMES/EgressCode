@@ -2,11 +2,13 @@ import {
   ChecklistItemStatus,
   LessonDistillationStatus,
   MAX_VERIFICATION_EVIDENCE_PER_ITEM,
+  NodeId,
   OrchestrationV2ScratchpadEntry,
   OrchestrationV2ThreadScratchpadItem,
   OrchestratorMcpFailure,
   ScratchpadEntryKind,
   ScratchpadScope,
+  ThreadId,
   VerificationEvidence,
 } from "@egresscode/contracts";
 import {
@@ -53,7 +55,7 @@ const ChecklistMetadataParams = {
   verificationEvidence: Schema.optional(
     Schema.Array(VerificationEvidence.mapFields(Struct.omit(["candidateReceiptId"])))
       .check(Schema.isMaxLength(MAX_VERIFICATION_EVIDENCE_PER_ITEM))
-      .annotate({ identifier: "ChecklistVerificationEvidence" }),
+      .annotate({ identifier: "Evidence" }),
   ),
   lessonDistillationStatus: Schema.optional(LessonDistillationStatus),
   distilledLessonId: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
@@ -69,9 +71,32 @@ const ChecklistItemInputSchema = Schema.Struct({
 
 const ExpectedRevisionParam = Schema.optional(Schema.String.check(Schema.isMaxLength(64)));
 
+const ItemSummary = Schema.Struct({
+  id: Schema.String,
+  status: ChecklistItemStatus,
+  text: Schema.String,
+  owner: Schema.optionalKey(Schema.String),
+});
+
+export const ScratchpadItemContext = Schema.Struct({
+  item: ItemSummary,
+  dependencies: Schema.Array(ItemSummary),
+  threads: Schema.Array(
+    Schema.Struct({
+      checklistItemId: Schema.String,
+      taskId: NodeId,
+      threadId: ThreadId,
+      link: Schema.String,
+      entryId: Schema.optionalKey(Schema.String),
+      role: Schema.optionalKey(Schema.String),
+    }),
+  ),
+  truncated: Schema.optionalKey(Schema.Boolean),
+});
+
 export const ScratchpadToolkit = Toolkit.make(
   Tool.make("ec_scratchpad", {
-    description: "Team notes.",
+    description: "Notes + threads.",
     parameters: Schema.Struct({
       action: Schema.Literals(["read", "append", "write", "clear"]),
       note: Schema.optional(
@@ -100,6 +125,7 @@ export const ScratchpadToolkit = Toolkit.make(
         ),
       ),
       id: Schema.optional(Schema.String.check(Schema.isMaxLength(128))),
+      checklistItemId: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
       kind: Schema.optional(ScratchpadEntryKind),
       scope: Schema.optional(ScratchpadScope),
       verified: Schema.optional(Schema.Boolean),
@@ -134,6 +160,7 @@ export const ScratchpadToolkit = Toolkit.make(
       deduplicated: Schema.optional(Schema.Boolean),
       version: Schema.optional(Schema.Int),
       entries: Schema.optional(Schema.Array(OrchestrationV2ScratchpadEntry)),
+      context: Schema.optionalKey(ScratchpadItemContext),
     }),
     failure: OrchestratorMcpFailure,
     dependencies,
@@ -146,7 +173,7 @@ export const ScratchpadToolkit = Toolkit.make(
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("ec_checklist", {
     description:
-      "Add: text/items[].text. Lead extend_cap: item, reason, rounds (default 12 reviews/8 fixes); 1st restricted: exhaustion/progress; awaiting_user: wait.",
+      "add_item(text); add(text/items[].text). Lead extend_cap(item, reason, rounds; default 12 reviews/8 fixes); 1st: exhaustion/progress; awaiting_user: wait.",
     parameters: Schema.Struct({
       ...ChecklistMetadataParams,
       action: Schema.Literals([

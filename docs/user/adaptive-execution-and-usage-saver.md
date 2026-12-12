@@ -41,6 +41,14 @@ Fresh settings and **Reset agent team** use four roles in **Settings → Threads
 
 Saved teams and custom roles still work. Reset the team to restore the standard roles and clear assignments. **Use default role prompts** resets preset instructions without clearing assignments.
 
+### Following a checklist item across teammates
+
+Ask the team to continue an item by name or ID. For example, “Continue the parser item. Check the grammar decision first and tell me which test passed.” The Planner records the scope, dependencies and acceptance criteria on the Checklist. The Coder gets the assignment and relevant notes, including decisions on direct prerequisites. The Orchestrator keeps the item open until it has verification evidence.
+
+The Scratchpad keeps decisions and handoffs separate from verification. A delegated worker’s notes follow its active item automatically. A saved handoff is a report from a teammate. The Reviewer checks the original requirements, patch and test results independently, without team notes or chat.
+
+When the team needs more context, it can look up notes and related teammate threads by checklist item ID. The lookup returns links without copying conversations. The Planner and Coder can also search other active threads in the project for a missing decision and read just the relevant part. Existing custom role instructions stay in place.
+
 ## Orchestration limits and reservation conflict mode
 
 Guardrails under **Orchestration limits** and **Reservation conflict mode** prevent runaway subagent loops and conflicting concurrent edits:
@@ -91,7 +99,10 @@ At the extension ceiling (initially eight grants), a request can add exactly one
 2. Open the thread’s Mission Control checklist. Find **Awaiting approval**, match the item ID and reason, and check the counts captured when the lead requested the extension. The proposed fix and extension limits each increase by one. The review limit stays the same. Older requests may show only the increments.
 3. With operate permission on the thread’s environment, choose **Approve** or **Decline**. After approval, the lead receives a continuation and can retry the Coder task. Blockers and dependencies still apply. A decline leaves the existing limits in place. If Mission Control shows **Approved, waiting to resume**, choose **Retry continuation** to queue the lead without granting the rounds again. If the request shows **Expired**, have the lead reread the checklist before requesting a new decision.
 
-- **Checklist DAG:** Displays parent/child subtask rollups, `blocked` and `failed` reasons, owner assignments, and `VerificationEvidence` badges (passing, failed, or unverified counts by kind such as `test`, `typecheck`, `lint`, or `independent_review`).
+- **Checklist DAG** shows subtask progress, owners, blockers, and separate verification results. The **child receipt** covers the latest implementation run. Open the receipt to see historical checks from before the final edit. A partial receipt leaves the implementation unverified. **Candidate review** tracks independent review of the saved patch. **Integrated checkout** shows whether checks passed on the destination revision and whether that result is still current.
+
+To verify the destination checkout, open the pinned task diff, select **All files**, then run verification. This checks the leader’s checkout against the pinned base using the task’s saved command. **Scoped only** keeps the check scoped even when the pin has no files.
+
 - **Visual Scratchpad:** Filters notes by epistemic category (`All`, `Verified`, `Hypotheses`, `Decisions`, `Issues`), highlights workspace root scopes, and flags stale notes whose referenced files have changed on disk.
 - **Child runs strip:** Labels active and completed delegated workers with their specialist role names and status.
 - **File reservations bar:** Displays active file leases with an `Advisory` or `Enforce` conflict-mode badge and highlights overlapping conflicts.

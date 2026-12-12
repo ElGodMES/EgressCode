@@ -94,7 +94,7 @@ import {
   takePendingPreinjectedLessonSeed,
 } from "./delegatedRootContext.ts";
 import { buildAgentTeamLeadPrompt } from "@egresscode/shared/agentTeamSend";
-import { MAX_LINEAGE_DEPTH } from "@egresscode/shared/scratchpad";
+import { MAX_LINEAGE_DEPTH, parseScratchpad } from "@egresscode/shared/scratchpad";
 import * as LegacyV1ThreadImporter from "../orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
@@ -2904,6 +2904,13 @@ describe("OrchestratorMcpService provider resolution", () => {
       summary: emoji.repeat(2_000),
     };
     const worst = OrchestratorMcpService.formatHandoffPointer(worstInput);
+    const exact = OrchestratorMcpService.formatHandoffPointer({
+      ...worstInput,
+      entryId: "note_5beff49e1000",
+    });
+    assert.include(exact, 'ec_scratchpad(action: "read", id: "note_5beff49e1000")');
+    assert.notInclude(exact, "tail: 5");
+    assert.isAtMost(Buffer.byteLength(exact, "utf8"), 600);
     assert.isAtMost(Buffer.byteLength(worst, "utf8"), 600);
     assert.equal(Buffer.from(worst, "utf8").toString("utf8"), worst);
     assert.notMatch(worst, loneSurrogate);
@@ -26627,6 +26634,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             checklistItemId,
           });
           if (scenario === "post-claim pre-intent interruption") {
+            const claimedChecklist = yield* Deferred.make<string>();
             const pausedFs: FileSystem.FileSystem = {
               ...fs,
               readFileString: (path, encoding) =>
@@ -26635,7 +26643,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                   .pipe(
                     Effect.tap((raw) =>
                       path === scratchpad.checklistPath && raw.includes(" claim=")
-                        ? Deferred.succeed(started, undefined).pipe(
+                        ? Deferred.succeed(claimedChecklist, raw).pipe(
                             Effect.flatMap((first) =>
                               first ? Deferred.await(releaseDispatch) : Effect.void,
                             ),
@@ -26648,8 +26656,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
               Effect.provideService(FileSystem.FileSystem, pausedFs),
               Effect.forkChild,
             );
-            yield* Deferred.await(started);
-            const [claimed] = (yield* readTeamChecklist(scratchpad)).items;
+            const [claimed] = parseScratchpad(yield* Deferred.await(claimedChecklist)).checklist;
             assert.equal(claimed?.status, "in_progress");
             assert.equal(claimed?.claim, remoteCommandId);
             assert.isUndefined(yield* readTeamDelegatedTaskContext(scratchpad, taskId));
@@ -31201,6 +31208,8 @@ describe("OrchestratorMcpService review attachment, receipt ordering, and TDD re
             assert.equal(s1.receipt?.status, "passed");
             assert.equal(s1.receipt?.checks.length, 1);
             assert.equal(s1.receipt?.checks[0]?.exitCode, 0);
+            assert.equal(s1.receipt?.checks[0]?.editEpoch, 1);
+            assert.equal(s1.receipt?.finalEditEpoch, 1);
 
             const t2 = yield* service.delegateTask(scope, {
               role: "implementation",

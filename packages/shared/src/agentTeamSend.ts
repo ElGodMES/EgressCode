@@ -4,6 +4,7 @@ import {
   DEFAULT_AGENT_ROLES,
   legacyTeam2Assignments,
   normalizeAgentRoles,
+  PREVIOUS_TEAM_ROLE_PROMPTS,
   type AgentRole,
   type AgentRoleAssignments,
   type AgentTeam,
@@ -121,9 +122,15 @@ const TEAM_LEAD_PROSE_INSTRUCTIONS = `${TEAM_LEAD_HEADER}\n\n${
 }`;
 const TEAM_LEAD_INSTRUCTIONS = `${TEAM_LEAD_PROSE_INSTRUCTIONS}\n\n${TEAM_LEAD_SIM_INSTRUCTIONS}`;
 
+const PREVIOUS_TEAM_LEAD_PROSE = `${TEAM_LEAD_HEADER}\n\n${PREVIOUS_TEAM_ROLE_PROMPTS.orchestrator.replace(
+  / Follow the SIM memory and branch-isolation rules\.$/u,
+  "",
+)}`;
 const RECOGNIZED_TEAM_LEAD_INSTRUCTIONS = [
   TEAM_LEAD_INSTRUCTIONS,
   TEAM_LEAD_PROSE_INSTRUCTIONS,
+  `${PREVIOUS_TEAM_LEAD_PROSE}\n\n${TEAM_LEAD_SIM_INSTRUCTIONS}`,
+  PREVIOUS_TEAM_LEAD_PROSE,
   PRIOR_SIM_PROSE_TEAM_LEAD_INSTRUCTIONS,
   PRIOR_PROSE_TEAM_LEAD_INSTRUCTIONS,
   PREVIOUS_SIM_PROSE_TEAM_LEAD_INSTRUCTIONS,
@@ -144,7 +151,7 @@ const TEAM_PLANNER_INSTRUCTIONS =
 const PREVIOUS_TEAM_PLANNER_INSTRUCTIONS = `Reuse Inspector \`handoffTaskIds\` for planning.`;
 const LEGACY_TEAM_PLANNER_INSTRUCTIONS = `Multi-step: Planner first (role: "planner"); reuse Inspector \`handoffTaskIds\`.`;
 
-const TEAM_LEAD_FOLLOWUP_INSTRUCTIONS = `You are leading this agent team. Read \`ec_checklist\` and \`ec_scratchpad\` if current state is missing. Turn 1 team instructions and teammate roster still apply.`;
+const TEAM_LEAD_FOLLOWUP_INSTRUCTIONS = `You are leading this agent team. Read \`ec_checklist\` and \`ec_scratchpad\` if current state is missing (filter by id and checklistItemId respectively). Turn 1 team instructions and teammate roster still apply.`;
 
 const BUILTIN_TEAMMATE_CAPABILITIES = new Map<string, readonly [OrchestratorMcpTaskRole, string]>([
   ["planner", ["planner", "read-only inspection, interaction design, performance and planning"]],

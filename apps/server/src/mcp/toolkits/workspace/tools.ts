@@ -89,7 +89,7 @@ const workspaceTool = <
 export const WorkspaceToolkit = Toolkit.make(
   workspaceTool("ec_ws_map", {
     title: "Workspace tree",
-    description: "Tree by path/depth",
+    description: "Tree by path/depth/cursor.",
     parameters: {
       root: WorkspaceRoot,
       path: WorkspacePath,
@@ -97,13 +97,15 @@ export const WorkspaceToolkit = Toolkit.make(
         Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(8)),
       ),
       refresh: Schema.optional(Schema.Boolean),
+      cursor: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(16))),
     },
     success: Schema.String,
   }),
   workspaceTool("ec_ws_search", {
     title: "Search workspace",
-    description: "Regex/literal:true.",
+    description: "Regex/literal:true. files_only: group/glob.",
     parameters: {
+      files_only: Schema.optional(Schema.Boolean),
       query: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500))),
       pattern: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500))),
       glob: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500))),
@@ -128,12 +130,13 @@ export const WorkspaceToolkit = Toolkit.make(
   }).annotate(UnadvertisedAliases, new Set(["pattern", "caseSensitive", "contextLines"])),
   workspaceTool("ec_ws_symbols", {
     title: "Workspace symbols",
-    description: "TS/Rust defs/refs.",
+    description: "TS/Rust defs/refs. exact: name + aliases.",
     parameters: {
       name: Schema.optional(Schema.String.check(Schema.isMaxLength(256))),
       root: WorkspaceRoot,
       path: WorkspacePath,
       kind: Schema.optional(Schema.Literals(["definition", "reference", "all"])),
+      exact: Schema.optional(Schema.Boolean),
       diagnostics: Schema.optional(Schema.Boolean),
       include_diagnostics: Schema.optional(Schema.Boolean),
       includeDiagnostics: Schema.optional(Schema.Boolean),

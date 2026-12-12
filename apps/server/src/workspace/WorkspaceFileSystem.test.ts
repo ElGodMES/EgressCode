@@ -29,6 +29,21 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   return { ...actual, realpath: vi.fn(actual.realpath), open: vi.fn(actual.open) };
 });
 
+const injectTargetHandle = Effect.fn("injectTargetHandle")(function* (
+  target: string,
+  configure: (handle: NodeFSP.FileHandle) => void,
+) {
+  const native = yield* Effect.promise(() => vi.importActual<typeof NodeFSP>("node:fs/promises"));
+  const open = vi.mocked(NodeFSP.open).mockImplementation(async (path, flags, mode) => {
+    const handle = await native.open(path, flags, mode);
+    if (path === target) configure(handle);
+    return handle;
+  });
+  yield* Effect.addFinalizer(() => Effect.sync(() => open.mockImplementation(native.open)));
+});
+
+const busyWrite = () => Object.assign(new Error("locked"), { code: "EBUSY", syscall: "write" });
+
 const injectShortReads = Effect.fn("injectShortReads")(function* (target: string) {
   const native = yield* Effect.promise(() => vi.importActual<typeof NodeFSP>("node:fs/promises"));
   const open = vi.mocked(NodeFSP.open).mockImplementation(async (path, flags, mode) => {
@@ -377,6 +392,180 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
           truncated: false,
         });
       }),
+    );
+
+    it.effect("preserves original bytes when the first replacement write is busy", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const files = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const fs = yield* FileSystem.FileSystem;
+          const cwd = yield* makeTempDir;
+          const original = "original replacement text\n";
+          yield* writeTextFile(cwd, "busy.txt", original);
+          const target = yield* fs.realPath(`${cwd}/busy.txt`);
+          const busy = busyWrite();
+          yield* injectTargetHandle(target, (handle) => {
+            const fail = () => Promise.reject(busy);
+            Object.defineProperties(handle, {
+              write: { value: fail },
+              writeFile: { value: fail },
+            });
+          });
+
+          const failure = yield* files
+            .replaceText({ cwd, relativePath: "busy.txt", oldText: "original", newText: "new" })
+            .pipe(Effect.flip);
+          expect(failure).toMatchObject({ operation: "write-file", cause: busy });
+          expect(yield* fs.readFileString(target)).toBe(original);
+        }),
+      ),
+    );
+
+    it.effect.each(["caf\u00e9 \u{1f408}", "\u00e9\u00e9", "\u00e9", ""])(
+      "applies short byte writes to the existing file identity (%j)",
+      (newText) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const files = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+            const fs = yield* FileSystem.FileSystem;
+            const cwd = yield* makeTempDir;
+            yield* writeTextFile(cwd, "short.txt", "abcd");
+            const target = yield* fs.realPath(`${cwd}/short.txt`);
+            const alias = `${cwd}/alias.txt`;
+            yield* Effect.promise(() => NodeFSP.link(target, alias));
+            const originalStat = yield* Effect.promise(() => NodeFSP.stat(target));
+            const offsets: number[] = [];
+            yield* injectTargetHandle(target, (handle) => {
+              const write = handle.write.bind(handle);
+              Object.defineProperty(handle, "write", {
+                value: (buffer: Buffer, offset: number, length: number, position: number) => {
+                  offsets.push(position);
+                  return write(buffer, offset, Math.min(length, 1), position);
+                },
+              });
+            });
+
+            yield* files.replaceText({ cwd, relativePath: "short.txt", oldText: "abcd", newText });
+            expect(offsets).toHaveLength(Buffer.byteLength(newText));
+            expect(yield* fs.readFileString(alias)).toBe(newText);
+            expect(yield* Effect.promise(() => NodeFSP.stat(target))).toMatchObject({
+              ino: originalStat.ino,
+              mode: originalStat.mode,
+            });
+          }),
+        ),
+    );
+
+    it.effect.each(["partial", "zero", "shrink", "recovery failure", "conflict"] as const)(
+      "handles a %s failure after replacement bytes were written",
+      (scenario) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const files = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+            const fs = yield* FileSystem.FileSystem;
+            const cwd = yield* makeTempDir;
+            yield* writeTextFile(cwd, "partial.txt", "abcd");
+            const target = yield* fs.realPath(`${cwd}/partial.txt`);
+            const busy = busyWrite();
+            const shrink = Object.assign(new Error("truncate failed"), {
+              code: "EBUSY",
+              syscall: "ftruncate",
+            });
+            const restoreFailed = new Error("rollback blocked");
+            const external = "alien!";
+            const offsets: number[] = [];
+            yield* injectTargetHandle(target, (handle) => {
+              const write = handle.write.bind(handle);
+              Object.defineProperty(handle, "write", {
+                value: async (buffer: Buffer, offset: number, length: number, position: number) => {
+                  offsets.push(position);
+                  if (offsets.length === 2 && scenario !== "shrink") {
+                    if (scenario === "zero") return { bytesWritten: 0, buffer };
+                    if (scenario === "conflict") await NodeFSP.writeFile(target, external);
+                    throw busy;
+                  }
+                  if (offsets.length === 3 && scenario === "recovery failure") throw restoreFailed;
+                  return write(buffer, offset, Math.min(length, 6), position);
+                },
+              });
+              if (scenario === "shrink") {
+                Object.defineProperty(handle, "truncate", { value: () => Promise.reject(shrink) });
+              }
+            });
+
+            const failure = yield* files
+              .replaceText({
+                cwd,
+                relativePath: "partial.txt",
+                oldText: "abcd",
+                newText: scenario === "shrink" ? "\u00e9" : "123456789",
+              })
+              .pipe(Effect.flip);
+            expect(failure).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFileSystemOperationError);
+            if (failure._tag !== "WorkspaceFileSystemOperationError") return;
+            expect(failure.operation).toBe("write-file");
+            expect(failure.cause).toEqual(
+              scenario === "zero"
+                ? new Error("File write made no progress.")
+                : scenario === "shrink"
+                  ? shrink
+                  : busy,
+            );
+            if (scenario === "conflict") {
+              expect(failure.recoveryFailure?.cause).toEqual(
+                new Error("File contents changed during the replacement."),
+              );
+              expect(offsets).toEqual([0, 6]);
+              expect(yield* fs.readFileString(target)).toBe(external);
+            } else if (scenario === "recovery failure") {
+              expect(failure.recoveryFailure?.cause).toBe(restoreFailed);
+              expect(offsets).toEqual([0, 6, 0]);
+              expect(yield* fs.readFileString(target)).toBe("123456");
+            } else {
+              expect(failure.recoveryFailure).toBeUndefined();
+              expect(offsets).toEqual(scenario === "shrink" ? [0, 0] : [0, 6, 0]);
+              expect(yield* fs.readFileString(target)).toBe("abcd");
+            }
+          }),
+        ),
+    );
+
+    it.effect.each(["removed", "changed"] as const)(
+      "rejects a target %s just before the writable open",
+      (scenario) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const files = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+            const fs = yield* FileSystem.FileSystem;
+            const cwd = yield* makeTempDir;
+            yield* writeTextFile(cwd, "open.txt", "before");
+            const target = yield* fs.realPath(`${cwd}/open.txt`);
+            const native = yield* Effect.promise(() =>
+              vi.importActual<typeof NodeFSP>("node:fs/promises"),
+            );
+            const open = vi.mocked(NodeFSP.open).mockImplementation(async (path, flags, mode) => {
+              const writable = NodeFSP.constants.O_RDWR | NodeFSP.constants.O_WRONLY;
+              if (path === target && typeof flags === "number" && (flags & writable) !== 0) {
+                if (scenario === "removed") await native.unlink(target);
+                else await native.writeFile(target, "edited");
+              }
+              return native.open(path, flags, mode);
+            });
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() => open.mockImplementation(native.open)),
+            );
+
+            const error = yield* files
+              .replaceText({ cwd, relativePath: "open.txt", oldText: "before", newText: "after" })
+              .pipe(Effect.flip);
+            expect(error).toMatchObject({ failure: "file-changed" });
+            if (scenario === "removed") {
+              expect(yield* fs.exists(target)).toBe(false);
+            } else {
+              expect(yield* fs.readFileString(target)).toBe("edited");
+            }
+          }),
+        ),
     );
 
     it.effect("rejects binary bytes delivered after an initial short read", () =>

@@ -101,7 +101,7 @@ describe("deriveCompletionReceiptStatus", () => {
     ).toBe("partial");
   });
 
-  it("falls back to checks from before the final edit when none ran after it", () => {
+  it("retains pre-edit failures and leaves pre-edit greens partial without a final check", () => {
     expect(
       deriveCompletionReceiptStatus({
         terminalStatus: "completed",
@@ -117,7 +117,7 @@ describe("deriveCompletionReceiptStatus", () => {
         recorded: [run("test", 1, 1), run("test", 0, 1)],
         finalEditEpoch: 2,
       }),
-    ).toBe("passed");
+    ).toBe("partial");
   });
 
   it("fails a red cargo check even when a test is green in the final epoch", () => {

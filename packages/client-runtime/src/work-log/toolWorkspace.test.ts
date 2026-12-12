@@ -138,6 +138,88 @@ describe("parseToolWorkspaceOutput", () => {
     });
   });
 
+  it("parses grouped file matches with counts, locations, and continuation", () => {
+    const parsed = parseToolWorkspaceOutput(
+      [
+        "2/8 files, 16 hits (count, first line, path), offset=2, truncated, count incomplete, next_cursor=4",
+        "4 L7 src/api, v2.ts",
+        "1 L12 7 L9 api.ts",
+      ].join("\n"),
+      { toolName: "ec_ws_search" },
+    );
+    expect(parsed?.header).toEqual({
+      label: "2/8 files",
+      labelKind: "count",
+      flags: [
+        { key: null, value: "16 hits (count, first line, path)", kind: "muted" },
+        { key: "offset", value: "2", kind: "number" },
+        { key: null, value: "truncated", kind: "warning" },
+        { key: null, value: "count incomplete", kind: "muted" },
+        { key: "next_cursor", value: "4", kind: "number" },
+      ],
+    });
+    expect(rowsOf(parsed?.rows ?? [])).toEqual([
+      { kind: "file", path: "src/api, v2.ts", detail: "4 hits, L7" },
+      { kind: "file", path: "7 L9 api.ts", detail: "1 hit, L12" },
+    ]);
+  });
+
+  it("keeps glob-only paths literal and parses empty file summaries", () => {
+    const parsed = parseToolWorkspaceOutput("2/2 files\n7 L9 api.ts\n  another, file.ts", {
+      toolName: "ec_ws_search",
+    });
+    expect(rowsOf(parsed?.rows ?? [])).toEqual([
+      { kind: "file", path: "7 L9 api.ts" },
+      { kind: "file", path: "  another, file.ts" },
+    ]);
+    expect(
+      parseToolWorkspaceOutput("0/0 files, 0 hits (count, first line, path)", {
+        toolName: "ec_ws_search",
+      }),
+    ).toMatchObject({ header: { label: "0/0 files" }, rows: [] });
+  });
+
+  it("parses map overview and continuation flags without splitting the parent path", () => {
+    const parsed = parseToolWorkspaceOutput(
+      "src (9 files, 5 dirs, depth 2, walk truncated, overview: narrow with path or set depth, parent=src/a, b (old), next_cursor=18)\n  api.ts (10B)",
+      { toolName: "ec_ws_map" },
+    );
+    expect(parsed?.header?.flags).toEqual([
+      { key: null, value: "9 files", kind: "muted" },
+      { key: null, value: "5 dirs", kind: "muted" },
+      { key: null, value: "depth 2", kind: "muted" },
+      { key: null, value: "walk truncated", kind: "warning" },
+      { key: null, value: "overview: narrow with path or set depth", kind: "muted" },
+      { key: "parent", value: "src/a, b (old)", kind: "muted" },
+      { key: "next_cursor", value: "18", kind: "number" },
+    ]);
+    expect(rowsOf(parsed?.rows ?? [])).toEqual([
+      { kind: "tree", depth: 1, name: "api.ts", directory: false, size: "10B" },
+    ]);
+  });
+
+  it.each([
+    ["\n\nroots", ", next_cursor=18", [{ kind: "section", text: "roots" }]],
+    [
+      "\nroots\n* main  C:/Repo",
+      "",
+      [
+        { kind: "section", text: "roots" },
+        { kind: "root", selected: true, label: "main", path: "C:/Repo" },
+      ],
+    ],
+    [
+      "\n- docs site  C:/Docs, old",
+      "",
+      [{ kind: "root", selected: false, label: "docs site", path: "C:/Docs, old" }],
+    ],
+  ] as const)("parses a page split across the map roots section (%j)", (body, flag, rows) => {
+    const parsed = parseToolWorkspaceOutput(`src (9 files, 5 dirs, depth 2${flag})${body}`, {
+      toolName: "ec_ws_map",
+    });
+    expect(rowsOf(parsed?.rows ?? [])).toEqual(rows);
+  });
+
   it("parses a map tree with sizes and the roots section", () => {
     const parsed = parseToolWorkspaceOutput(
       [

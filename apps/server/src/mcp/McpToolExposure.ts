@@ -1,3 +1,9 @@
+import {
+  EC_MCP_TOOL_NAMES,
+  isEcMcpServerName,
+  parseMcpQualifiedToolName,
+  resolveEcMcpToolId,
+} from "@egresscode/shared/ecMcpToolPresentation";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 
@@ -189,6 +195,35 @@ export class McpToolExposure extends Context.Service<
   }
 >()("ec/mcp/McpToolExposure") {}
 
+const searchTerms = (query: string, toolNames: ReadonlySet<string>) => {
+  const isKnownTool = (name: string) => toolNames.has(name) || EC_MCP_TOOL_NAMES.has(name);
+  return (query.toLowerCase().match(/[a-z0-9_]+(?:(?:::|[./-])[a-z0-9_]+)*/gu) ?? []).flatMap(
+    (token) => {
+      const qualified = parseMcpQualifiedToolName(token);
+      if (qualified) return qualified.isEcServer ? [qualified.tool] : [];
+
+      const ecTool = resolveEcMcpToolId(token);
+      if (ecTool) return [ecTool];
+
+      const namespace =
+        /^(?<server>[a-z0-9_-]+(?:\.[a-z0-9_-]+)*)(?<separator>::|[./])(?<tool>[a-z0-9_]+)$/u.exec(
+          token,
+        )?.groups;
+      if (namespace?.server && namespace.tool) {
+        if (isEcMcpServerName(namespace.server)) return [namespace.tool];
+        // Preserve ordinary query punctuation unless it qualifies a known tool.
+        if (
+          isKnownTool(namespace.tool) &&
+          (namespace.separator === "::" || !namespace.server.split(".").every(isKnownTool))
+        )
+          return [];
+      }
+
+      return token.split(/[^a-z0-9_]+/u);
+    },
+  );
+};
+
 const score = (tool: ListedTool, terms: ReadonlyArray<string>) => {
   const name = tool.name.toLowerCase();
   const description = tool.description.toLowerCase();
@@ -218,11 +253,9 @@ export const make = (
   };
   return McpToolExposure.of({
     search: Effect.fn("McpToolExposure.search")(function* (providerSessionId, query, roles) {
-      const terms = query
-        .toLowerCase()
-        .split(/[^a-z0-9_]+/u)
-        .filter(Boolean);
-      const found = tools()
+      const available = tools();
+      const terms = searchTerms(query, new Set(available.map(({ name }) => name.toLowerCase())));
+      const found = available
         .filter(
           ({ name }) =>
             name !== TOOL_SEARCH &&

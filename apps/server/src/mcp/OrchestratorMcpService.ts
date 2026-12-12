@@ -717,6 +717,7 @@ const HANDOFF_POINTER_MAX_BYTES = 600;
 // clipped to the bytes left, so the joined pointer never exceeds maxBytes.
 export function formatHandoffPointer(input: {
   readonly taskId: string;
+  readonly entryId?: string | undefined;
   readonly status: string;
   readonly heading: string;
   readonly author: string;
@@ -754,10 +755,10 @@ export function formatHandoffPointer(input: {
     `Task ${singleLine(input.taskId)} (${singleLine(input.status)}) recorded its full summary in the team scratchpad.`,
     200,
   );
-  const hint = take(
-    `- read: ec_scratchpad(action: "read", author: ${JSON.stringify(author)}, tail: 5)`,
-    160,
-  );
+  const lookup = input.entryId
+    ? `id: ${JSON.stringify(input.entryId)}`
+    : `author: ${JSON.stringify(author)}, tail: 5`;
+  const hint = take(`- read: ec_scratchpad(action: "read", ${lookup})`, 160);
   const files =
     input.files.length === 0 ? undefined : take(formatFiles(Math.min(160, remaining - 1)), 160);
   const entry = take(`- entry: ### [${author}] ${singleLine(input.heading)}`, 160);
@@ -1278,7 +1279,7 @@ function extractChecksFromTurnItems(
     const exitCode =
       typeof item.exitCode === "number" && Number.isFinite(item.exitCode)
         ? Math.trunc(item.exitCode)
-        : item.status === "failed" || item.outputIndicatesFailure === true
+        : item.status !== "completed" || item.outputIndicatesFailure === true
           ? 1
           : 0;
     const durationMs =
@@ -1300,6 +1301,7 @@ function extractChecksFromTurnItems(
       check: {
         source,
         exitCode,
+        editEpoch,
         ...(durationMs !== undefined ? { durationMs } : {}),
         errorCount,
         warningCount,
@@ -4728,6 +4730,7 @@ const make = Effect.gen(function* () {
       deletions: Math.max(0, Math.trunc(deletions)),
       status: receiptStatus,
       checks: [...checks],
+      finalEditEpoch: extractedChecks.finalEditEpoch,
       completedAt,
     };
     const persisted = Option.isSome(store)
@@ -7711,6 +7714,7 @@ const make = Effect.gen(function* () {
         });
         const pointer = formatHandoffPointer({
           taskId: id,
+          entryId: taskContext.scratchpadEntryId,
           status: task?.status ?? "completed",
           heading: taskContext.recordToScratchpad.heading,
           // Mirrors the settlement author so the read hint's filter matches the entry.

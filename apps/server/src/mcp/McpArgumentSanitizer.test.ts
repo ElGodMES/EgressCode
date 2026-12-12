@@ -342,6 +342,13 @@ describe("sanitizeToolArguments", () => {
     });
   });
 
+  it("coerces a numeric ec_ws_map cursor to a string", () => {
+    expect(sanitizeToolArguments("ec_ws_map", { cursor: 220 }, winContext)).toEqual({
+      args: { cursor: "220" },
+      coercions: ["cursor_number_to_string"],
+    });
+  });
+
   it("coerces a saved ec_diff numeric cursor without changing literal paths", () => {
     const args = { receiptId: "rcpt_saved", cursor: 0, paths: [" "] };
     expect(sanitizeToolArguments("ec_diff", args, winContext)).toEqual({
@@ -1050,6 +1057,228 @@ describe("sanitizeToolArguments", () => {
     expect(releaseById.coercions).not.toContain("root_inferred_from_abs_path");
   });
 
+  it("anchors explicit workspace and verification paths to the selected checkout", () => {
+    const checkout = "C:\\Projects\\app-worktree";
+    const serverCwd = "C:\\Projects\\app";
+    const context: McpSanitizerRootContext = {
+      defaultRoot: checkout,
+      allowedRoots: [serverCwd, checkout],
+      platform: "win32",
+      resolveNativeIdentity: (candidate) => NodePath.win32.resolve(serverCwd, candidate),
+    };
+
+    for (const activeContext of [context, { ...context, worktreeConfinementRoot: checkout }]) {
+      for (const [tool, args] of [
+        ["ec_ws_read", { path: "README.md" }],
+        ["ec_ws_search", { path: "README.md", query: "Evals" }],
+        ["ec_ws_map", {}],
+        ["ec_ws_symbols", { name: "sanitizeToolArguments" }],
+        ["ec_ws_replace", { path: "README.md", old: "old", new: "new" }],
+        ["ec_ws_recent", {}],
+        ["ec_diff", { statOnly: true }],
+      ] as const) {
+        expect.soft(sanitizeToolArguments(tool, { ...args, root: "." }, activeContext)).toEqual({
+          args: sanitizeToolArguments(tool, { ...args, root: checkout }, activeContext).args,
+          coercions: ["path_normalized"],
+        });
+        expect.soft(sanitizeToolArguments(tool, args, activeContext).args).toEqual(args);
+      }
+      for (const tool of ["ec_verify", "ec_verify_diff"]) {
+        expect.soft(sanitizeToolArguments(tool, { cwd: "." }, activeContext)).toEqual({
+          args: { cwd: checkout },
+          coercions: ["path_normalized"],
+        });
+        expect.soft(sanitizeToolArguments(tool, {}, activeContext)).toEqual({
+          args: {},
+          coercions: [],
+        });
+        expect
+          .soft(sanitizeToolArguments(tool, { cwd: "apps/server" }, activeContext).args)
+          .toEqual({ cwd: NodePath.win32.join(checkout, "apps", "server") });
+      }
+    }
+
+    const savedPatch = { receiptId: "receipt", root: "." };
+    expect(sanitizeToolArguments("ec_diff", savedPatch, context).args).toEqual(savedPatch);
+  });
+
+  it.each([
+    ["linux", "/projects/app", "apps\\server", "/projects/app/apps/server"],
+    ["linux", "/projects/app", "/projects/app\\apps", "/projects/app/apps"],
+    ["linux", "/a/app", "apps\\server", "/a/app/apps/server"],
+    ["linux", "/a/app", "/a\\app/apps", "/a/app/apps"],
+    ["win32", "C:\\Repo", "apps\\server", "C:\\Repo\\apps\\server"],
+    ["win32", "C:\\Repo", "/c/Repo\\apps", "C:\\Repo\\apps"],
+    ["win32", "C:\\Repo", "/c:\\Repo/apps", "C:\\Repo\\apps"],
+    ["linux", "C:\\Repo", "/c\\Repo/apps", "C:\\Repo\\apps"],
+    ["win32", "\\\\host\\share\\repo", "//host\\share/repo\\apps", "\\\\host\\share\\repo\\apps"],
+  ] as const)(
+    "keeps mixed workspace separators on %s checkout %s for %s",
+    (platform, checkout, input, expected) => {
+      const context = { platform, defaultRoot: checkout, allowedRoots: [checkout] };
+      const subpath = expected.slice(checkout.length + 1).replaceAll("\\", "/");
+      expect.soft(sanitizeToolArguments("ec_ws_map", { root: input }, context).args).toEqual({
+        root: checkout,
+        path: subpath,
+      });
+      expect.soft(sanitizeToolArguments("ec_verify", { cwd: input }, context).args).toEqual({
+        cwd: expected,
+      });
+    },
+  );
+
+  it("preserves parent segments in workspace scope fields for downstream validation", () => {
+    for (const [platform, checkout, paths] of [
+      [
+        "win32",
+        "C:\\Projects\\app",
+        [
+          "\\Server\\..\\Projects\\app",
+          "/Server/../Projects/app",
+          "c:../app",
+          "C:sub/../apps/server",
+          "../app",
+          "sub/../apps/server",
+        ],
+      ],
+      [
+        "linux",
+        "/projects/app",
+        [
+          "../app",
+          "sub/../apps/server",
+          "sub\\..\\apps/server",
+          "/other/../projects/app",
+          "/projects/app\\..\\app/apps",
+          "/projects/app\\sub\\..\\apps",
+        ],
+      ],
+    ] as const) {
+      const context: McpSanitizerRootContext = {
+        defaultRoot: checkout,
+        allowedRoots: [checkout],
+        worktreeConfinementRoot: checkout,
+        platform,
+      };
+      for (const path of paths) {
+        for (const [tool, args] of [
+          ["ec_verify", { cwd: path }],
+          ["ec_verify_diff", { cwd: path }],
+          ["ec_checklist", { root: path, items: [{ root: path }] }],
+          ["ec_ws_read", { root: path, path: "README.md" }],
+          ["ec_ws_map", { root: path }],
+          ["ec_diff", { root: path }],
+        ] as const) {
+          expect.soft(sanitizeToolArguments(tool, args, context), tool + " " + path).toEqual({
+            args,
+            coercions: [],
+          });
+        }
+      }
+    }
+  });
+
+  it("anchors quoted POSIX paths and checklist scopes with blank confinement", () => {
+    const checkout = "/projects/app";
+    const worktree = "/projects/app-worktree";
+    const serverCwd = "/server";
+    const base: McpSanitizerRootContext = {
+      defaultRoot: checkout,
+      allowedRoots: [checkout, serverCwd],
+      platform: "linux",
+      resolveNativeIdentity: (candidate) => NodePath.posix.resolve(serverCwd, candidate),
+    };
+    for (const [worktreeConfinementRoot, selected] of [
+      ["   ", checkout],
+      [worktree, worktree],
+    ] as const) {
+      const context = { ...base, worktreeConfinementRoot };
+      expect
+        .soft(
+          sanitizeToolArguments(
+            "ec_checklist",
+            {
+              root: "'.'",
+              items: [{ root: ".", files: ["README.md"] }],
+            },
+            context,
+          ),
+        )
+        .toEqual({
+          args: { root: selected, items: [{ root: selected, files: ["README.md"] }] },
+          coercions: ["path_normalized"],
+        });
+      expect
+        .soft(sanitizeToolArguments("ec_verify_diff", { cwd: '" apps/server "' }, context))
+        .toEqual({ args: { cwd: selected + "/apps/server" }, coercions: ["path_normalized"] });
+      expect
+        .soft(sanitizeToolArguments("ec_ws_read", { root: '" . "', path: "README.md" }, context))
+        .toEqual({ args: { root: selected, path: "README.md" }, coercions: ["path_normalized"] });
+    }
+    expect(
+      sanitizeToolArguments(
+        "ec_ws_recent",
+        { root: "." },
+        {
+          ...base,
+          defaultRoot: " ",
+          worktreeConfinementRoot: "",
+        },
+      ),
+    ).toEqual({ args: { root: "." }, coercions: [] });
+  });
+
+  it("keeps invalid workspace roots and relative build paths from matching allowed roots", () => {
+    const checkout = "C:\\Projects\\app";
+    const serverCwd = "C:\\Server";
+    const context: McpSanitizerRootContext = {
+      defaultRoot: checkout,
+      allowedRoots: [checkout, serverCwd],
+      platform: "win32",
+      resolveNativeIdentity: (candidate) => NodePath.win32.resolve(serverCwd, candidate),
+    };
+    for (const [path, normalized] of [
+      [".", "."],
+      ["C:.", "C:."],
+      ["C:apps/server", "C:apps\\server"],
+      ["\\Server", "\\Server"],
+      ["/Server", "\\Server"],
+      ["\\c\\Server", "\\c\\Server"],
+    ]) {
+      expect.soft(sanitizeToolArguments("ec_build_hint", { path }, context), path).toEqual({
+        args: { path: normalized },
+        coercions: path === normalized ? [] : ["path_normalized"],
+      });
+    }
+    for (const root of [
+      "C:.",
+      "\\Server",
+      "/Server",
+      '""',
+      "'  '",
+      '".',
+      "' . \"",
+      checkout + '\\bad"',
+      "~",
+      "~/other",
+      '" ../app "',
+      '" ..\\app "',
+      '" C:\\Other\\secret "',
+    ]) {
+      const result = sanitizeToolArguments("ec_ws_recent", { root }, context);
+      expect.soft(result.args.root, root).not.toBe(checkout);
+      expect.soft(result.args.root, root).not.toBe(serverCwd);
+      expect.soft(result.coercions, root).not.toContain("root_alias_canonicalized");
+    }
+    const outside = { cwd: serverCwd };
+    expect(
+      sanitizeToolArguments("ec_verify", outside, {
+        ...context,
+        worktreeConfinementRoot: checkout,
+      }),
+    ).toEqual({ args: outside, coercions: [] });
+  });
+
   it("preserves nested git repositories inside a parent allowed root for ec_diff and ec_ws_recent", () => {
     const parentContext: McpSanitizerRootContext = {
       defaultRoot: "C:\\Github",
@@ -1122,8 +1351,8 @@ describe("sanitizeToolArguments", () => {
 
     const relativeNested = sanitizeToolArguments("ec_diff", { root: "." }, parentContext);
     expect(relativeNested).toEqual({
-      args: { root: "C:\\Github\\EgressCode" },
-      coercions: ["root_alias_canonicalized"],
+      args: { root: "C:\\Github" },
+      coercions: ["path_normalized"],
     });
 
     const confinedContext: McpSanitizerRootContext = {

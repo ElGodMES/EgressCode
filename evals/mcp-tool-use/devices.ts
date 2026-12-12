@@ -2,7 +2,7 @@
 /**
  * EC's device tools over a case's world. McpHttpServer's device toolkit runs EC's handlers on its
  * DeviceService, whose hosts are fakes holding the world's devices, so every result and error the
- * agent sees is EC's. Launcher files go to a file system that keeps nothing.
+ * agent sees is EC's. Launcher files stay in memory for the lifetime of the world.
  */
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
@@ -28,6 +28,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 // oxlint-disable-next-line eccode/no-raw-mcp-registration -- the eval calls the device tools McpHttpServer registered and registers none.
@@ -685,9 +686,81 @@ export const makeDeviceTools = Effect.fn("evaluateMcpToolUse.makeDeviceTools")(f
   const guestPath =
     environment.platform === "win32" ? EffectNodePath.layerWin32 : EffectNodePath.layerPosix;
   const config = ServerConfig.layerTest(environment.cwd, `${home}/.ec`);
+  const launcherPath = environment.platform === "win32" ? NodePath.win32 : NodePath.posix;
+  const entries = new Map<string, Uint8Array | null>();
+  let nextStagingId = 0;
+
+  const makeDirectory = (directory: string) => {
+    for (let current = launcherPath.normalize(directory); !entries.has(current);) {
+      entries.set(current, null);
+      const parent = launcherPath.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  };
+  const notFound = (method: string, file: string) =>
+    PlatformError.systemError({
+      _tag: "NotFound",
+      module: "FileSystem",
+      method,
+      pathOrDescriptor: file,
+    });
+  const writeFile = (file: string, bytes: Uint8Array) =>
+    Effect.sync(() => {
+      entries.set(launcherPath.normalize(file), new Uint8Array(bytes));
+    });
+
   const files = FileSystem.layerNoop({
-    makeDirectory: () => Effect.void,
-    writeFileString: () => Effect.void,
+    makeDirectory: (directory) => Effect.sync(() => makeDirectory(directory)),
+    makeTempDirectory: (options) =>
+      Effect.sync(() => {
+        const directory = launcherPath.join(
+          options?.directory ?? ".",
+          `${options?.prefix ?? ""}${nextStagingId++}`,
+        );
+        makeDirectory(directory);
+        return directory;
+      }),
+    writeFile,
+    writeFileString: (file, source) => writeFile(file, new TextEncoder().encode(source)),
+    readFile: (file) =>
+      Effect.suspend(() => {
+        const bytes = entries.get(launcherPath.normalize(file));
+        return bytes ? Effect.succeed(bytes.slice()) : Effect.fail(notFound("readFile", file));
+      }),
+    rename: (from, to) =>
+      Effect.suspend(() => {
+        const source = launcherPath.normalize(from);
+        const bytes = entries.get(source);
+        if (!bytes) return Effect.fail(notFound("rename", from));
+        entries.delete(source);
+        entries.set(launcherPath.normalize(to), bytes);
+        return Effect.void;
+      }),
+    readDirectory: (directory) =>
+      Effect.suspend(() => {
+        const parent = launcherPath.normalize(directory);
+        if (entries.get(parent) !== null) return Effect.fail(notFound("readDirectory", directory));
+        return Effect.succeed(
+          Array.from(entries.keys())
+            .filter((entry) => entry !== parent && launcherPath.dirname(entry) === parent)
+            .map((entry) => launcherPath.basename(entry)),
+        );
+      }),
+    remove: (file, options) =>
+      Effect.suspend(() => {
+        const target = launcherPath.normalize(file);
+        if (!entries.delete(target) && !options?.force) {
+          return Effect.fail(notFound("remove", file));
+        }
+        if (options?.recursive) {
+          const prefix = target.endsWith(launcherPath.sep) ? target : target + launcherPath.sep;
+          for (const entry of entries.keys()) {
+            if (entry.startsWith(prefix)) entries.delete(entry);
+          }
+        }
+        return Effect.void;
+      }),
     chmod: () => Effect.void,
   });
   const devices = Layer.effect(

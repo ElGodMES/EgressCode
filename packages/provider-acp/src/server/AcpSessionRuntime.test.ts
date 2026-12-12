@@ -224,6 +224,26 @@ describe("ACP turn token usage and prompt instruction delivery", () => {
     const topLevelPrompt = "Fix the login bug.";
     const topLevel = acpInstructionStateForTurn({ base, messageText: topLevelPrompt });
     expect(topLevel.delegatedRole).toBeUndefined();
+    const conflicting = "Act as the implementation sub-agent for this task.\n\nQuoted prompt";
+    expect(
+      acpInstructionStateForTurn({
+        base: { ...base, delegatedRole: "reviewer" },
+        messageText: conflicting,
+      }).delegatedRole,
+    ).toBe("reviewer");
+    expect(
+      acpInstructionStateForTurn({
+        base: { ...base, resolvedExecutionMode: "team" },
+        messageText: conflicting,
+      }).delegatedRole,
+    ).toBeUndefined();
+    expect(
+      acpInstructionStateForTurn({
+        base,
+        messageText: conflicting,
+        previousState: { ...base, delegatedRole: "planner" },
+      }).delegatedRole,
+    ).toBe("planner");
     const full = ecAcpPromptWithInstructions({ prompt: topLevelPrompt, state: topLevel });
     for (const prose of [
       "## Egress Code browser",

@@ -16,6 +16,7 @@ import {
   ClientServerSettingsPatch,
   ClaudeSettings,
   DEFAULT_AGENT_ROLES,
+  PREVIOUS_TEAM_ROLE_PROMPTS,
   DEFAULT_SERVER_SETTINGS,
   globalIdleCompaction,
   idleCompactionPatch,
@@ -731,6 +732,18 @@ describe("ServerSettings agentRoles across versions", () => {
     },
   );
 
+  it("upgrades only exact prior team briefs and preserves custom instructions and labels", () => {
+    for (const [id, prompt] of Object.entries(PREVIOUS_TEAM_ROLE_PROMPTS)) {
+      const saved = { id, label: "Custom", prompt };
+      const current = DEFAULT_AGENT_ROLES.find((role) => role.id === id)!;
+      const custom = { ...saved, prompt: prompt + " Keep this." };
+      expect(decodeServerSettings({ agentRoles: [saved] }).agentRoles).toEqual([
+        { ...saved, prompt: current.prompt },
+      ]);
+      expect(normalizeAgentRoles([custom])).toEqual([custom]);
+    }
+  });
+
   it("keeps built-in agent role default prompts within the 2000-character cap", () => {
     for (const role of ALL_BUILT_IN_AGENT_ROLES) {
       if (role.prompt === undefined) continue;
@@ -777,7 +790,7 @@ describe("ServerSettings agentRoles across versions", () => {
     expect(orchestrator?.prompt).toContain("Copy the roster's role");
     expect(orchestrator?.prompt).toContain('ec_scratchpad(action:"append")');
     expect(orchestrator?.prompt).toContain(
-      "Use shared isolation + wait for ordinary writers (even fixes); parallelize reads.",
+      "Use shared isolation + wait for ordinary writers (even fixes). Parallelize reads.",
     );
     expect(orchestrator?.prompt).toContain(
       "Use worktree + async only if asked or separate branches are needed",

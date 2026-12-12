@@ -66,6 +66,7 @@ const ROOT_ONLY_TOOLS = new Set(["ec_ws_recent"]);
 const ROOT_INFERRING_READ_TOOLS = new Set(["ec_ws_search", "ec_ws_map", "ec_ws_symbols"]);
 const VERIFY_CWD_TOOLS = new Set(["ec_verify", "ec_verify_diff"]);
 const STRING_CURSOR_TOOLS = new Set([
+  "ec_ws_map",
   "ec_ws_search",
   "ec_diff",
   "ec_verify",
@@ -82,8 +83,8 @@ const stripOuterQuotesAndTrim = (raw: string): string => {
     const first = trimmed[0];
     const last = trimmed[trimmed.length - 1];
     if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
-      const inner = trimmed.slice(1, -1);
-      if (inner.trim().length > 0) {
+      const inner = trimmed.slice(1, -1).trim();
+      if (inner.length > 0) {
         return inner;
       }
     }
@@ -92,16 +93,17 @@ const stripOuterQuotesAndTrim = (raw: string): string => {
 };
 
 const isExplicitWindowsShape = (value: string): boolean =>
-  value.includes("\\") ||
+  (value.includes("\\") && (!value.startsWith("/") || /^[/\\]{2}/.test(value))) ||
   /^[a-zA-Z]:/.test(value) ||
-  /^\/[a-zA-Z]:(\/|$)/.test(value) ||
+  /^\/[a-zA-Z]:([/\\]|$)/.test(value) ||
   /^\/\/\?\//.test(value) ||
   /^\/{2,}[^/]+\/[^/]+/.test(value);
 
 const shouldUseWinPath = (unquoted: string, mode: PathMode): boolean => {
   if (isExplicitWindowsShape(unquoted)) return true;
   if (
-    /^\/[a-zA-Z](\/|$)/.test(unquoted) &&
+    /^\/[a-zA-Z]([/\\]|$)/.test(unquoted) &&
+    !mode.hasOnlyPosixAllowedRoots &&
     (mode.platform === "win32" || mode.hasWindowsAllowedRoot)
   ) {
     return true;
@@ -145,6 +147,7 @@ const preprocessWinPathToSlashes = (raw: string): string => {
   let value = stripOuterQuotesAndTrim(raw);
   if (value.length === 0) return value;
 
+  const canUseMsysPrefix = value.startsWith("/");
   value = value.replaceAll("\\", "/");
   if (/^\/{2,}/.test(value)) {
     value = `//${value.replace(/^\/+/, "").replace(/\/+/g, "/")}`;
@@ -162,7 +165,7 @@ const preprocessWinPathToSlashes = (raw: string): string => {
     value = value.slice(1);
   }
 
-  const msysMatch = /^\/([a-zA-Z])(\/.*)?$/.exec(value);
+  const msysMatch = canUseMsysPrefix ? /^\/([a-zA-Z])(\/.*)?$/.exec(value) : null;
   if (msysMatch !== null) {
     value = `${msysMatch[1]!.toUpperCase()}:${msysMatch[2] ?? "/"}`;
   }
@@ -214,14 +217,49 @@ const preprocessHostPath = (raw: string, mode: PathMode): { pre: string; isWin: 
   if (isWin) {
     return { pre: preprocessWinPathToSlashes(raw), isWin: true };
   }
-  return { pre: unquoted.replace(/\/+/g, "/"), isWin: false };
+  return { pre: unquoted.replace(/[/\\]+/g, "/"), isWin: false };
+};
+
+const hasUnmatchedPathQuote = (path: string): boolean => /^['"]|['"]$/.test(path);
+
+const isAbsoluteHostPath = ({ pre, isWin }: ReturnType<typeof preprocessHostPath>): boolean =>
+  !hasUnmatchedPathQuote(pre) &&
+  (isWin ? /^(?:[A-Z]:\/|\/\/[^/?]+\/[^/]+)/.test(pre) : pre.startsWith("/"));
+
+const anchorRelativeWorkspacePath = (
+  raw: string,
+  context: McpSanitizerRootContext | undefined,
+  mode: PathMode,
+  coercions: Set<McpSanitizerCoercionKind>,
+): string => {
+  const checkout = context?.worktreeConfinementRoot?.trim() || context?.defaultRoot?.trim();
+  if (!checkout) return raw;
+
+  const relative = stripOuterQuotesAndTrim(raw);
+  if (
+    relative.length === 0 ||
+    hasUnmatchedPathQuote(relative) ||
+    relative.startsWith("~") ||
+    relative.includes("\0") ||
+    isAbsoluteLikePath(relative, mode) ||
+    /^[a-zA-Z]:|^\\/.test(relative) ||
+    hasDotDotSegment(relative.replaceAll("\\", "/"))
+  ) {
+    return raw;
+  }
+
+  const base = preprocessHostPath(checkout, mode);
+  if (!isAbsoluteHostPath(base)) return raw;
+  const path = base.isWin ? NodePath.win32 : NodePath.posix;
+  coercions.add("path_normalized");
+  return path.join(base.pre, relative.replaceAll("\\", "/"));
 };
 
 const sanitizeHostPath = (raw: string, mode: PathMode): { value: string; isWin: boolean } => {
   const unquoted = stripOuterQuotesAndTrim(raw);
   const isWin = shouldUseWinPath(unquoted, mode);
   return {
-    value: isWin ? sanitizeWinPath(raw) : sanitizePosixPath(raw),
+    value: isWin ? sanitizeWinPath(raw) : sanitizePosixPath(raw.replaceAll("\\", "/")),
     isWin,
   };
 };
@@ -356,8 +394,15 @@ const matchCandidateAgainstRoots = (
 ): RootMatchOutcome => {
   if (effectiveRoots.length === 0) return { match: undefined, escaped: false };
 
-  const { pre } = preprocessHostPath(rawCandidate, mode);
-  if (pre.length === 0) return { match: undefined, escaped: false };
+  const candidate = preprocessHostPath(rawCandidate, mode);
+  const { pre } = candidate;
+  if (!candidate.isWin && rawCandidate.includes("\\") && hasDotDotSegment(pre)) {
+    return { match: undefined, escaped: true };
+  }
+  if (!isAbsoluteHostPath(candidate)) {
+    const relative = candidate.isWin ? pre.replace(/^[A-Z]:/, "") : pre;
+    return { match: undefined, escaped: hasDotDotSegment(relative) };
+  }
 
   let best: MatchedAllowedRoot | undefined;
   let sawEscape = false;
@@ -871,12 +916,12 @@ const sanitizeChecklistScope = (
   let caseInsensitive = false;
 
   if (typeof record.root === "string" && record.root.trim().length > 0) {
-    const rawRoot = record.root;
+    const rawRoot = anchorRelativeWorkspacePath(record.root, context, mode, coercions);
     const outcome = matchCandidateAgainstRoots(rawRoot, effectiveRoots, context, mode);
     if (outcome.match !== undefined) {
       const m = outcome.match;
       recordRootMatchCoercions(rawRoot, m.canonicalRoot, m, coercions, mode);
-      if (m.canonicalRoot !== rawRoot) {
+      if (m.canonicalRoot !== record.root) {
         next = { ...next, root: m.canonicalRoot };
         changed = true;
       }
@@ -886,7 +931,7 @@ const sanitizeChecklistScope = (
       }
     } else {
       const sanitized = sanitizeHostPathField(rawRoot, mode, outcome.escaped, coercions);
-      if (sanitized !== rawRoot) {
+      if (sanitized !== record.root) {
         next = { ...next, root: sanitized };
         changed = true;
       }
@@ -1006,6 +1051,23 @@ export const sanitizeToolArguments = <T = unknown>(
           next.reads = updatedReads;
         }
       }
+    }
+  }
+
+  // Anchor explicit workspace fields before native identity lookup can use the process cwd.
+  const workspaceField = VERIFY_CWD_TOOLS.has(toolName)
+    ? "cwd"
+    : SINGLE_PATH_TOOLS.has(toolName) ||
+        ROOT_ONLY_TOOLS.has(toolName) ||
+        (toolName === "ec_diff" && next.receiptId === undefined)
+      ? "root"
+      : undefined;
+  if (workspaceField !== undefined && typeof next[workspaceField] === "string") {
+    const value = next[workspaceField];
+    const anchored = anchorRelativeWorkspacePath(value, context, mode, coercions);
+    if (anchored !== value) {
+      ensureCopy();
+      next[workspaceField] = anchored;
     }
   }
 

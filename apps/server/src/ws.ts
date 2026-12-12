@@ -3423,34 +3423,64 @@ export const layerWsRpc = (
         [WS_METHODS.reviewGetDiffPreview]: (input) => review.getDiffPreview(input),
         [WS_METHODS.reviewGetDiffFileContents]: (input) => review.getDiffFileContents(input),
         [WS_METHODS.reviewVerifyDiff]: Effect.fn("WebSocket.reviewVerifyDiff")(function* (input) {
-          const verifiedRun =
-            input.threadId === undefined || Option.isNone(simMemoryOption)
-              ? undefined
-              : yield* Effect.gen(function* () {
-                  const threadId = input.threadId;
-                  if (threadId === undefined) return undefined;
-                  const shell = yield* threadManagement.getThreadShell(threadId);
-                  if (shell == null || shell.deletedAt != null) return undefined;
-                  const root =
-                    shell.worktreePath ??
-                    Option.getOrUndefined(yield* projectStore.get(shell.projectId))?.workspaceRoot;
-                  if (root === undefined) return undefined;
-                  const fs = yield* FileSystem.FileSystem;
-                  const path = yield* Path.Path;
-                  const relative = path.relative(
-                    yield* fs.realPath(root),
-                    yield* fs.realPath(input.cwd),
-                  );
-                  if (
-                    path.isAbsolute(relative) ||
-                    relative === ".." ||
-                    relative.startsWith(`..${path.sep}`)
-                  ) {
-                    return undefined;
-                  }
-                  return yield* resolveThreadSimRun(threadManagement, threadId);
-                }).pipe(Effect.catchCause(() => Effect.undefined));
-          return yield* reviewVerification.verifyDiff(input, { verifiedRun });
+          const options = yield* Effect.gen(function* () {
+            const threadId = input.threadId;
+            if (threadId === undefined) return undefined;
+            const shell = yield* threadManagement.getThreadShell(threadId);
+            if (shell == null || shell.deletedAt != null) return undefined;
+            const root =
+              shell.worktreePath ??
+              Option.getOrUndefined(yield* projectStore.get(shell.projectId))?.workspaceRoot;
+            if (root === undefined) return undefined;
+            const fs = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const canonicalRoot = yield* fs.realPath(root);
+            const relative = path.relative(canonicalRoot, yield* fs.realPath(input.cwd));
+            if (
+              path.isAbsolute(relative) ||
+              relative === ".." ||
+              relative.startsWith(`..${path.sep}`)
+            ) {
+              return undefined;
+            }
+            const teamThreadId = yield* TeamScratchpadStore.resolveTeamThreadIdFromLookup(
+              threadId,
+              (id) => threadManagement.getThreadShell(id),
+              { strict: true },
+            );
+            if (teamThreadId === null) return undefined;
+            const verifiedRun = Option.isSome(simMemoryOption)
+              ? yield* resolveThreadSimRun(threadManagement, threadId).pipe(
+                  Effect.catchCause(() => Effect.undefined),
+                )
+              : undefined;
+            const isLead =
+              teamThreadId === threadId &&
+              shell.lineage.relationshipToParent !== "subagent" &&
+              shell.delegatedFrom == null;
+            const readLeaderCheckoutRoot = Effect.gen(function* () {
+              const current = yield* threadManagement.getThreadShell(threadId);
+              if (
+                current == null ||
+                current.deletedAt != null ||
+                current.lineage.relationshipToParent === "subagent" ||
+                current.delegatedFrom != null
+              )
+                return undefined;
+              const destination =
+                current.worktreePath ??
+                Option.getOrUndefined(yield* projectStore.get(current.projectId))?.workspaceRoot;
+              return destination === undefined ? undefined : yield* fs.realPath(destination);
+            }).pipe(Effect.orElseSucceed(() => undefined));
+            return {
+              teamThreadId,
+              callerThreadId: threadId,
+              verifiedRun,
+              ...(isLead ? { leaderCheckoutRoot: canonicalRoot, readLeaderCheckoutRoot } : {}),
+              isolation: shell.worktreePath === null ? ("shared" as const) : ("worktree" as const),
+            };
+          }).pipe(Effect.catchCause(() => Effect.undefined));
+          return yield* reviewVerification.verifyDiff(input, options);
         }),
         [WS_METHODS.reviewCancelVerifyDiff]: (input) => reviewVerification.cancelVerifyDiff(input),
         [WS_METHODS.terminalOpen]: (input) =>

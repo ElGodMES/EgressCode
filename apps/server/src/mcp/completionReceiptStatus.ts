@@ -24,5 +24,5 @@ export function deriveCompletionReceiptStatus(input: {
   for (const check of decisiveBySource.values()) {
     if (isFailingCheck(check)) return "failed";
   }
-  return decisiveBySource.size > 0 || input.fileCount === 0 ? "passed" : "partial";
+  return postFinalEdit.length > 0 || input.fileCount === 0 ? "passed" : "partial";
 }

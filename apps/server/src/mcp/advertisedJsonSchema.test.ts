@@ -15,6 +15,7 @@ import {
   MAX_READ_MAX_BYTES,
   MIN_READ_MAX_BYTES,
 } from "./toolkits/lesson/tools.ts";
+import { ReviewToolkit } from "./toolkits/review/tools.ts";
 import { ScratchpadToolkit } from "./toolkits/scratchpad/tools.ts";
 import { ThemeToolkit } from "./toolkits/theme/tools.ts";
 import {
@@ -62,6 +63,71 @@ it("drops JSON noise, merges tagged unions, and keeps null where it is required"
     },
     required: ["beforeRunId", "every"],
   });
+});
+
+const permissiveObjectBranch = { type: "object", additionalProperties: {} };
+
+it("drops only the redundant object branch from the advertised candidate selector", () => {
+  const tool = ReviewToolkit.tools.ec_verify_diff;
+  const raw = Tool.getJsonSchema(tool) as {
+    properties: { candidate: { allOf?: unknown } };
+  };
+  const { allOf, ...expected } = raw.properties.candidate;
+  expect(allOf).toEqual([permissiveObjectBranch]);
+  expect(advertisedJsonSchema(tool).properties).toHaveProperty("candidate", expected);
+
+  const decode = Schema.decodeUnknownOption(tool.parametersSchema);
+  const candidate = { receiptId: "a".repeat(64) };
+  expect(decode({ candidate })).toMatchObject({ _tag: "Some", value: { candidate } });
+  expect(decode({ candidate: { ...candidate, fallback: true } })).toMatchObject({
+    _tag: "None",
+  });
+  expect(decode({ candidate: { receiptId: "invalid" } })).toMatchObject({ _tag: "None" });
+});
+
+it.each([
+  ["object type imposed by the branch", { allOf: [permissiveObjectBranch] }],
+  [
+    "constrained additional properties",
+    { type: "object", allOf: [{ type: "object", additionalProperties: { type: "string" } }] },
+  ],
+  [
+    "an annotated branch",
+    { type: "object", allOf: [{ ...permissiveObjectBranch, description: "Arbitrary metadata" }] },
+  ],
+  ["multiple branches", { type: "object", allOf: [permissiveObjectBranch, { required: ["id"] }] }],
+  [
+    "composition on the same object",
+    {
+      type: "object",
+      allOf: [permissiveObjectBranch],
+      oneOf: [{ required: ["id"] }, { required: ["name"] }],
+    },
+  ],
+  [
+    "a reference into the branch",
+    {
+      type: "object",
+      allOf: [permissiveObjectBranch],
+      properties: { entry: { $ref: "#/allOf/0" } },
+    },
+  ],
+  [
+    "additionalProperties annotations consumed through a reference",
+    {
+      type: "object",
+      properties: {
+        entry: { $ref: "#/$defs/entry", unevaluatedProperties: false },
+      },
+      $defs: {
+        entry: { type: "object", allOf: [permissiveObjectBranch] },
+      },
+    },
+  ],
+])("preserves allOf with %s", (_case, parameters) => {
+  const tool = Tool.dynamic("example", { parameters });
+
+  expect(advertisedJsonSchema(tool)).toEqual(parameters);
 });
 
 it("advertises only string enum values, which Gemini requires", () => {
@@ -241,18 +307,21 @@ it("advertises aligned workspace, lesson, scratchpad, and checklist schema bound
   });
 
   const checklistSchema = advertisedJsonSchema(ScratchpadToolkit.tools.ec_checklist) as {
-    properties?: Record<string, Record<string, unknown>>;
-    $defs?: Record<string, Record<string, unknown>>;
+    allOf?: unknown;
+    properties: {
+      verificationEvidence: unknown;
+      items: { items: { properties: { verificationEvidence: unknown } } };
+      files: unknown;
+    };
+    $defs: Record<string, unknown>;
   };
-  const checklistProps = checklistSchema.properties ?? {};
-  const resolveRef = (
-    node: Record<string, unknown> | undefined,
-    defs: Record<string, Record<string, unknown>> | undefined,
-  ) =>
-    typeof node?.$ref === "string" && node.$ref.startsWith("#/$defs/")
-      ? defs?.[node.$ref.slice("#/$defs/".length)]
-      : node;
-  expect(resolveRef(checklistProps.verificationEvidence, checklistSchema.$defs)).toMatchObject({
+  const checklistProps = checklistSchema.properties;
+  expect(checklistSchema.allOf).toBeUndefined();
+  expect(checklistProps.verificationEvidence).toEqual({ $ref: "#/$defs/Evidence" });
+  expect(checklistProps.items.items.properties.verificationEvidence).toEqual({
+    $ref: "#/$defs/Evidence",
+  });
+  expect(checklistSchema.$defs.Evidence).toMatchObject({
     type: "array",
     maxItems: MAX_VERIFICATION_EVIDENCE_PER_ITEM,
   });

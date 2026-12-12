@@ -1164,6 +1164,43 @@ describe("delegatedRootContext", () => {
   );
 
   it.effect(
+    "keeps explicitly requested skills ahead of a crowded catalog and preserves root rules",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped();
+        yield* fs.writeFileString(
+          path.join(root, "AGENTS.md"),
+          "Run the parser suite before merging.",
+        );
+        for (const name of [...Array.from({ length: 24 }, (_, i) => `aaa-${i}`), "z-parser"]) {
+          const dir = path.join(root, ".agents", "skills", name);
+          yield* fs.makeDirectory(dir, { recursive: true });
+          yield* fs.writeFileString(
+            path.join(dir, "SKILL.md"),
+            [
+              "---",
+              `name: ${name}`,
+              `description: ${"Optional documentation ".repeat(8)}`,
+              "---",
+              name === "z-parser" ? "Keep the scanner incremental." : "Unrelated procedure.",
+            ].join("\n"),
+          );
+        }
+        const context = yield* createDelegatedRootContextLoader().load({
+          root,
+          task: "Use z-parser for this fix.",
+          role: "coder",
+        });
+        expect(context).toContain("Keep the scanner incremental.");
+        expect(context).toContain("Run the parser suite before merging.");
+        expect(context).not.toContain("Unrelated procedure.");
+        expect(utf8ByteLength(context!)).toBeLessThan(2_048);
+      }).pipe(Effect.scoped, Effect.provide(configuredRootContextLayer)),
+  );
+
+  it.effect(
     "keeps underscore-joined tool identifiers as single tokens when scoring skill excerpts",
     () =>
       Effect.scoped(
@@ -1348,9 +1385,9 @@ describe("delegatedRootContext", () => {
             "`eccode.task_cancel`",
             '`eccode.ec_scratchpad` (`action: "append"`)',
             "`eccode.ec_checklist`",
-            "`eccode.ec_build_hint`",
-            "`eccode.ec_diff`",
-            "`eccode.ec_verify`",
+            'Find `eccode.ec_build_hint` via tool_search. Check with action:"check", absolute path, relative files.',
+            "`eccode.ec_diff` (paths)",
+            "`eccode.ec_verify` (files)",
           ]) {
             expect(orchestrator).toContain(snippet);
           }
@@ -1590,7 +1627,86 @@ describe("delegatedRootContext", () => {
       ).pipe(Effect.provide(configuredRootContextLayer)),
   );
 
-  it.effect("keeps every active checklist path at the exact byte boundary", () =>
+  it.effect("injects a single assignment and its prerequisites ahead of unrelated work", () =>
+    Effect.gen(function* () {
+      const teamScope = yield* teamScratchpadScope(ThreadId.make("thread:focused"));
+      const root = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      yield* mutateTeamChecklist(teamScope, {
+        action: "set",
+        items: [
+          ...Array.from({ length: 25 }, (_, i) => ({
+            id: `old-${i}`,
+            text: "Historical work ".repeat(14),
+            status: "completed" as const,
+          })),
+          { id: "spec", text: "Agree on syntax", status: "completed" },
+          {
+            id: "parse",
+            text: "Build parser",
+            dependsOn: ["spec"],
+            files: ["src/parse.ts"],
+            verifyCmd: "vp test run parse.test.ts",
+            acceptanceCriteria: "Accept empty strings",
+          },
+        ],
+      });
+      for (const [checklistItemId, note] of [
+        ["spec", "The grammar requires a terminator."],
+        ["parse", "Look for the lexer."],
+        ["old-0", "Unrelated Build parser src/parse.ts " + "x".repeat(5_000)],
+      ] as const) {
+        yield* mutateTeamScratchpad(teamScope, {
+          action: "append",
+          kind: "handoff",
+          checklistItemId,
+          note,
+        });
+      }
+      const ctx = yield* loadPreinjectedRootContext(createDelegatedRootContextLoader(), {
+        root,
+        teamScope,
+        role: "coder",
+        activeChecklistItemId: "parse",
+        task: "Build parser",
+      });
+      expect(ctx?.split("Accept empty strings")).toHaveLength(2);
+      expect(ctx).toContain("Agree on syntax");
+      expect(ctx).toContain("The grammar requires a terminator.");
+      expect(ctx).toContain("Look for the lexer.");
+      expect(ctx).not.toContain("Unrelated Build parser");
+      expect(ctx).not.toContain("Historical work");
+      expect(utf8ByteLength(ctx!)).toBeLessThan(2_048);
+      for (let i = 0; i < 6; i++) {
+        yield* mutateTeamScratchpad(teamScope, {
+          action: "append",
+          checklistItemId: "parse",
+          note: `Build parser update ${i} ${"🧪".repeat(250)}`,
+        });
+      }
+      const crowded = yield* loadPreinjectedRootContext(createDelegatedRootContextLoader(), {
+        root,
+        teamScope,
+        role: "coder",
+        activeChecklistItemId: "parse",
+        task: "Build parser",
+      });
+      expect(crowded).toContain("Build parser update");
+      expect(crowded).toContain("The grammar requires a terminator.");
+      expect(crowded).not.toContain("\uFFFD");
+      const review = yield* loadPreinjectedRootContext(createDelegatedRootContextLoader(), {
+        root,
+        teamScope,
+        role: "review",
+        activeChecklistItemId: "parse",
+        task: "Check parser",
+      });
+      expect(review).toContain("Accept empty strings");
+      expect(review).not.toContain("Historical work");
+      expect(review).not.toContain("The grammar requires a terminator.");
+    }).pipe(Effect.scoped, Effect.provide(configuredRootContextLayer)),
+  );
+
+  it.effect("keeps every active reviewer checklist path at the exact byte boundary", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const root = yield* fs.makeTempDirectoryScoped();
@@ -1618,7 +1734,7 @@ describe("delegatedRootContext", () => {
       const context = yield* loadPreinjectedRootContext(createDelegatedRootContextLoader(), {
         root,
         teamScope,
-        role: "coder",
+        role: "reviewer",
         activeChecklistItemId: "active",
         task: "Check the files",
       });
@@ -1687,15 +1803,33 @@ describe("delegatedRootContext", () => {
           activeChecklistItemId: "active",
           task: "Check the files",
         });
-        const list = context?.match(/files=\[([^\]\n]*)\]/)?.[1];
+        const owned = context?.match(/- Owned paths: ([^\n]+)/)?.[1];
+        expect(owned).toContain(files[0]);
+        if (budget === "tight") {
+          const count = files.filter((file) => owned?.includes(file)).length;
+          expect(owned).toContain(`(+${files.length - count} more)`);
+        } else {
+          expect(owned).toBe(files.join(", "));
+        }
+        const review = yield* loadPreinjectedRootContext(createDelegatedRootContextLoader(), {
+          root,
+          teamScope,
+          role: "reviewer",
+          activeChecklistItemId: "active",
+          task: "Check the files",
+        });
+        const list = review?.match(/files=\[([^\]\n]*)\]/)?.[1];
         expect(list).toContain(files[0]);
         if (budget !== "tight") {
           expect(list).toBe(files.join(", "));
           if (budget === "long details") {
-            expect(context).toContain("verifyCmd=");
+            expect(context).toContain("- Expected check:");
             expect(context).toContain("[...more item details via ec_checklist]");
+            expect(context).not.toContain("vvvv...");
+            expect(review).toContain("verifyCmd=");
+            expect(review).toContain("[...more item details via ec_checklist]");
             expect(
-              utf8ByteLength(context!.match(/- \[in_progress\][^\n]*/)?.[0] ?? ""),
+              utf8ByteLength(review!.match(/- \[in_progress\][^\n]*/)?.[0] ?? ""),
             ).toBeLessThanOrEqual(4_096);
           }
         } else {
@@ -2018,6 +2152,7 @@ describe("delegatedRootContext", () => {
                 {
                   id: "p5-iso",
                   text: "Enforce zero-chat reviewer isolation",
+                  dependsOn: ["completed-0"],
                   owner: "Coder",
                   files: ["apps/server/src/mcp/delegatedRootContext.ts"],
                   acceptanceCriteria: "Reviewer sees spec, diff, and verification only",
@@ -2087,6 +2222,7 @@ describe("delegatedRootContext", () => {
             expect(reviewerContext!.indexOf("p5-iso")).toBeLessThan(
               reviewerContext!.indexOf("completed-0"),
             );
+            expect(reviewerContext!).not.toContain("completed-1");
             expect(reviewerContext!).toContain("Verification Receipts:");
             expect(reviewerContext!).toContain("test:exit=0,err=0");
             expect(reviewerContext!).not.toContain("Scratchpad:");

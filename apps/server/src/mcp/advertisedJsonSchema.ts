@@ -81,16 +81,61 @@ const mergeTaggedObjects = (branches: ReadonlyArray<Json>): JsonObject | undefin
   return { type: "object", properties, required: [tag, ...requiredByAll] };
 };
 
+const PLAIN_OBJECT_SCHEMA_KEYS = new Set([
+  "type",
+  "properties",
+  "required",
+  "allOf",
+  "$defs",
+  "title",
+  "description",
+]);
+
+const hasEvaluationOrReferenceDependencies = (schema: Json): boolean => {
+  if (Array.isArray(schema)) return schema.some(hasEvaluationOrReferenceDependencies);
+  return (
+    Predicate.isObject(schema) &&
+    (Object.hasOwn(schema, "unevaluatedProperties") ||
+      Object.hasOwn(schema, "$dynamicRef") ||
+      Object.hasOwn(schema, "$recursiveRef") ||
+      (typeof schema.$ref === "string" && !/^#\/\$defs\/[\w-]+$/u.test(schema.$ref)) ||
+      Object.values(schema).some(hasEvaluationOrReferenceDependencies))
+  );
+};
+
+const hasRedundantObjectBranch = (schema: JsonObject) => {
+  if (
+    schema.type !== "object" ||
+    !Object.keys(schema).every((key) => PLAIN_OBJECT_SCHEMA_KEYS.has(key))
+  )
+    return false;
+  if (!Array.isArray(schema.allOf) || schema.allOf.length !== 1) return false;
+  const [branch] = schema.allOf;
+  return (
+    Predicate.isObject(branch) &&
+    Object.keys(branch).length === 2 &&
+    branch.type === "object" &&
+    Predicate.isObject(branch.additionalProperties) &&
+    Object.keys(branch.additionalProperties).length === 0
+  );
+};
+
 const compact = (
   schema: Json,
   optional: boolean,
   unadvertisedAliases: ReadonlySet<string> | undefined,
+  omitRedundantObjectBranches: boolean,
 ): Json => {
-  if (Array.isArray(schema)) return schema.map((item) => compact(item, false, unadvertisedAliases));
+  if (Array.isArray(schema))
+    return schema.map((item) =>
+      compact(item, false, unadvertisedAliases, omitRedundantObjectBranches),
+    );
   if (!Predicate.isObject(schema)) return schema;
   const required = new Set(Array.isArray(schema.required) ? schema.required : []);
   let result: JsonObject = {};
   for (const [key, value] of Object.entries(schema)) {
+    if (key === "allOf" && omitRedundantObjectBranches && hasRedundantObjectBranch(schema))
+      continue;
     if (key === "additionalProperties" && value === true) continue;
     if (SAFE_INTEGER_BOUNDS[key] === value) continue;
     if (isNonStringEnum(key, value)) continue;
@@ -100,7 +145,12 @@ const compact = (
           .filter(([name]) => !unadvertisedAliases?.has(name))
           .map(([name, property]) => [
             name,
-            compact(property, !required.has(name), unadvertisedAliases),
+            compact(
+              property,
+              !required.has(name),
+              unadvertisedAliases,
+              omitRedundantObjectBranches,
+            ),
           ]),
       );
       continue;
@@ -112,7 +162,7 @@ const compact = (
       if (filtered.length > 0) result[key] = filtered;
       continue;
     }
-    result[key] = compact(value, false, unadvertisedAliases);
+    result[key] = compact(value, false, unadvertisedAliases, omitRedundantObjectBranches);
   }
   if (Array.isArray(result.anyOf)) {
     const branches = result.anyOf
@@ -130,9 +180,13 @@ const compact = (
  * safe-integer bounds, nested `anyOf`, JSON-string fallbacks, optional `null` branches, and
  * `UnadvertisedAliases`) and merges tagged object unions. Decoding still uses the full schema.
  */
-export const advertisedJsonSchema = (tool: Tool.Any) =>
-  compact(
-    Tool.getJsonSchema(tool),
+export const advertisedJsonSchema = (tool: Tool.Any) => {
+  const schema = Tool.getJsonSchema(tool);
+  // A permissive branch can mark properties as evaluated or be a reference target.
+  return compact(
+    schema,
     false,
     Context.getOrUndefined(tool.annotations, UnadvertisedAliases),
+    !hasEvaluationOrReferenceDependencies(schema),
   ) as ReturnType<typeof Tool.getJsonSchema>;
+};

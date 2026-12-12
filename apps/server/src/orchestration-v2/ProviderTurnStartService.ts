@@ -378,12 +378,16 @@ export class ProviderTurnStartServiceV2 extends Context.Service<
   ProviderTurnStartServiceV2Shape
 >()("ec/orchestration-v2/ProviderTurnStartService/ProviderTurnStartServiceV2") {}
 
-const ADAPTIVE_INDEPENDENT_REVIEWER_ROLES: ReadonlySet<string> = new Set([
-  "reviewer",
-  "review",
-  "security-reviewer",
-  "test-engineer",
-]);
+function delegatedInstructionOptions(
+  role: string | undefined,
+): AdaptiveInstructionOptions | undefined {
+  const delegatedRole = normalizeDelegatedRole(role?.trim().toLowerCase());
+  if (!delegatedRole) return undefined;
+  return {
+    delegatedRole,
+    ...(isIndependentReviewerRole(delegatedRole) ? { isIndependentReviewer: true } : {}),
+  };
+}
 
 export function isSlashCommandPrompt(text: string): boolean {
   return text.trimStart().startsWith("/");
@@ -393,16 +397,13 @@ export function adaptiveInstructionOptionsFromDecision(
   decision: AdaptiveExecutionDecision,
   delegatedRole?: string,
 ): AdaptiveInstructionOptions {
-  const normalizedRole = delegatedRole?.trim().toLowerCase();
-  const isIndependentReviewer =
-    normalizedRole !== undefined && ADAPTIVE_INDEPENDENT_REVIEWER_ROLES.has(normalizedRole);
   return {
     resolvedExecutionMode: decision.resolvedMode,
     activatedCapabilities: [...decision.activatedCapabilities],
     ...(decision.recommendedRoles !== undefined && decision.recommendedRoles.length > 0
       ? { recommendedRoles: [...decision.recommendedRoles] }
       : {}),
-    ...(isIndependentReviewer ? { isIndependentReviewer: true } : {}),
+    ...delegatedInstructionOptions(delegatedRole),
   };
 }
 
@@ -2440,9 +2441,10 @@ export const layer: Layer.Layer<
       let preinjectedLessons: PreinjectedLessons | undefined;
       let teamContextSimMemory: ReadonlyArray<SimMemoryInjectedRef> = [];
       let adaptiveContextNote: string | undefined;
-      let adaptiveInstructionOptions:
-        | ProviderAdapter.ProviderAdapterV2TurnInput["adaptiveInstructions"]
-        | undefined;
+      // Shared checkouts already carry workspace context and skip the worktree loader below.
+      let adaptiveInstructionOptions = isDelegatedAppThread(projection.thread)
+        ? delegatedInstructionOptions(delegatedRoleFromPrompt(firstUserMessage?.text))
+        : undefined;
       let hostEnvironmentNote: string | undefined;
       const targetRun = resumeSource ?? run;
       const firstRun = projection.runs.reduce<OrchestrationV2Run | undefined>(
@@ -2694,6 +2696,9 @@ export const layer: Layer.Layer<
           !lineageLookupFailed &&
           (!taskContextReadFailed || lineageRoleFromParent !== undefined);
         const omitPeerNotes = lineageIndependentReviewer || !roleEstablished;
+        if (lineageIndependentReviewer || roleEstablished) {
+          adaptiveInstructionOptions = delegatedInstructionOptions(resolvedDelegatedRole);
+        }
         const lessonRole = isLessonRole(resolvedDelegatedRole)
           ? resolvedDelegatedRole
           : lineageIndependentReviewer

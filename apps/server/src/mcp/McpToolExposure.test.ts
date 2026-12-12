@@ -397,11 +397,133 @@ it.effect("trims eager tools/list for delegated roles while keeping tool_search 
       expect(exposure.isListed("s-root-other", tool, undefined), tool).toBe(false);
     }
 
+    for (const role of [undefined, "planner", "coder"] as const) {
+      const session = `history-${role ?? "lead"}`;
+      const tools = ["ec_thread_search", "ec_thread_read"];
+      const matches = yield* exposure.search(session, tools.join(" "), [role]);
+      for (const tool of tools) {
+        expect(matches.map((match) => match.name)).toContain(tool);
+        expect(McpToolAccess.isToolListedForDelegatedRole(role, tool)).toBe(true);
+        expect(exposure.isListed(session, tool, role)).toBe(true);
+      }
+    }
     yield* exposure.search("s-inspector", "pull_request_read ec_diff ec_verify");
     expect(exposure.isListed("s-inspector", "pull_request_read", "inspector")).toBe(false);
     expect(exposure.isListed("s-inspector", "ec_diff", "inspector")).toBe(false);
     expect(exposure.isListed("s-inspector", "ec_verify", "inspector")).toBe(false);
   }).pipe(Effect.provide(layerAdvertisedToolsWithSearch)),
+);
+
+it.effect.each([
+  "mcp_eccode_",
+  "mcp__eccode-direct__",
+  "mcp__ec_code__",
+  "mcp__ec-code__",
+  "eccode/",
+  "mcp::eccode::",
+  "eccode::",
+  "mcp__eccode__",
+  "eccode.",
+  "eccode-direct.",
+])("ranks %s tool names like their bare names", (prefix) =>
+  Effect.gen(function* () {
+    const exposure = McpToolExposure.make(
+      () => [
+        { name: "ec_build_hint", description: "Check build hints" },
+        { name: "ec_ws_symbols", description: "Find workspace symbols" },
+        { name: "preview_open", description: "Open browser" },
+        { name: "ec_scratchpad", description: "Team notes" },
+      ],
+      () => Effect.void,
+    );
+    const bare = yield* exposure.search("bare", "ec_build_hint ec_ws_symbols browser", [undefined]);
+    expect(bare.map(({ name }) => name)).toEqual([
+      "ec_build_hint",
+      "ec_ws_symbols",
+      "preview_open",
+    ]);
+
+    const qualified = yield* exposure.search(
+      "qualified",
+      `Open browser, then try (${prefix}ec_build_hint), [${prefix.toUpperCase()}ec_ws_symbols].`,
+      [undefined],
+    );
+    expect(qualified.map(({ name }) => name)).toEqual(bare.map(({ name }) => name));
+    expect(exposure.isListed("qualified", "ec_ws_symbols")).toBe(true);
+    expect(exposure.isListed("fresh", "ec_ws_symbols")).toBe(false);
+    expect(yield* exposure.search("reviewer", `${prefix}ec_scratchpad`, ["reviewer"])).toEqual([]);
+  }),
+);
+
+it.effect.each([
+  "mcp__other__",
+  "mcp::other::",
+  "other::",
+  "other.",
+  "other/",
+  "com.other::",
+  "com.other.",
+  "com.other/",
+])("ignores foreign tool names with the %s prefix", (prefix) =>
+  Effect.gen(function* () {
+    const exposure = McpToolExposure.make(
+      () => [
+        { name: "ec_build_hint", description: "Check build hints" },
+        { name: "preview_open", description: "Open browser" },
+      ],
+      () => Effect.void,
+    );
+    const found = yield* exposure.search("foreign", `(${prefix}ec_build_hint), browser/search.`, [
+      undefined,
+    ]);
+    expect(found.map(({ name }) => name)).toEqual(["preview_open"]);
+    expect(exposure.isListed("foreign", "ec_build_hint")).toBe(false);
+  }),
+);
+
+it.effect.each(["other::", "other.", "other/", "com.other::", "com.other.", "com.other/"])(
+  "ignores %s qualifiers for EC tools absent from the session catalog",
+  (prefix) =>
+    Effect.gen(function* () {
+      const exposure = McpToolExposure.make(
+        () => [
+          { name: "ec_ws_read", description: "Read source before using ec_ws_replace" },
+          { name: "orchestrator_capabilities", description: "Inspect other providers" },
+          { name: "preview_open", description: "Open browser" },
+        ],
+        () => Effect.void,
+      );
+      const found = yield* exposure.search(
+        "reviewer",
+        `(${prefix}ec_ws_replace), browser/search.`,
+        ["reviewer"],
+      );
+      expect(found.map(({ name }) => name)).toEqual(["preview_open"]);
+    }),
+);
+
+it.effect("keeps punctuation-separated tool names in a multi-tool search", () =>
+  Effect.gen(function* () {
+    const exposure = McpToolExposure.make(
+      () => [
+        { name: "ec_build_hint", description: "" },
+        { name: "ec_ws_symbols", description: "" },
+        { name: "ec_ws_read", description: "" },
+        { name: "preview_open", description: "Open browser" },
+      ],
+      () => Effect.void,
+    );
+    const found = yield* exposure.search(
+      "punctuation",
+      "(ec_build_hint.ec_ws_symbols/ec_ws_read), browser/search.",
+    );
+    expect(found.map(({ name }) => name)).toEqual([
+      "ec_build_hint",
+      "ec_ws_symbols",
+      "ec_ws_read",
+      "preview_open",
+    ]);
+  }),
 );
 
 it.effect("finds ordinary diff verification by typecheck, lint, or test in fresh sessions", () =>

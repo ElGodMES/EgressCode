@@ -603,6 +603,59 @@ export const formatCappedSearchResult = (input: FormatSearchInput, maxBytes?: nu
   return sliceUtf8Prefix(ellipsisTemplate, maxBytes);
 };
 
+export interface SearchFileResult {
+  readonly path: string;
+  readonly match?: { readonly count: number; readonly firstLine: number };
+}
+
+export const formatSearchFiles = (
+  files: ReadonlyArray<SearchFileResult>,
+  input: {
+    readonly offset: number;
+    readonly limit: number;
+    readonly maxBytes: number;
+    readonly countComplete: boolean;
+    readonly totalMatches?: number | undefined;
+  },
+): { readonly text: string; readonly count: number } => {
+  const page = files.slice(input.offset, input.offset + input.limit);
+  const header = (count: number) => {
+    const next = input.offset + count;
+    const hasMore = count > 0 && next < files.length;
+    const truncated = hasMore || !input.countComplete;
+    return (
+      `${count}/${files.length} files` +
+      (input.totalMatches === undefined
+        ? ""
+        : `, ${input.totalMatches} hits (count, first line, path)`) +
+      (input.offset === 0 ? "" : `, offset=${input.offset}`) +
+      (truncated ? ", truncated" : "") +
+      (input.countComplete ? "" : ", count incomplete") +
+      (hasMore ? `, next_cursor=${next}` : "")
+    );
+  };
+
+  const rows: string[] = [];
+  let rowBytes = 0;
+  for (const file of page) {
+    const label = formatPathLabel(file.path);
+    const prefix = file.match === undefined ? "" : `${file.match.count} L${file.match.firstLine} `;
+    const row = prefix + label;
+    const candidateBytes =
+      utf8ByteLength(header(rows.length + 1)) + rowBytes + 1 + utf8ByteLength(row);
+    if (candidateBytes > input.maxBytes) {
+      if (rows.length > 0) break;
+      const suffix = "… [path clipped]";
+      const budget = input.maxBytes - utf8ByteLength(header(1) + "\n" + prefix + suffix);
+      rows.push(prefix + sliceUtf8Prefix(label, budget) + suffix);
+      break;
+    }
+    rows.push(row);
+    rowBytes += 1 + utf8ByteLength(row);
+  }
+  return { text: [header(rows.length), ...rows].join("\n"), count: rows.length };
+};
+
 export const countSearchResultLines = (text: string): number => {
   if (text.length === 0) return 0;
   let count = 0;
@@ -614,39 +667,94 @@ export const countSearchResultLines = (text: string): number => {
   return count;
 };
 
-const appendTreeLines = (
+interface MapRow {
+  readonly text: string;
+  readonly parent?: string;
+}
+
+const appendTreeRows = (
   nodes: ReadonlyArray<FormatMapNode>,
   indentLevel: number,
-  out: string[],
+  out: MapRow[],
+  parent?: string,
 ): void => {
   const indent = "  ".repeat(indentLevel);
   for (const node of nodes) {
-    const label = formatPathLabel(node.name);
+    const label = `${indent}${formatPathLabel(node.name)}`;
+    const context = parent === undefined ? {} : { parent };
     if (node.kind === "directory") {
-      out.push(`${indent}${label}/`);
-      if (node.children !== undefined && node.children.length > 0) {
-        appendTreeLines(node.children, indentLevel + 1, out);
+      out.push({ text: `${label}/`, ...context });
+      if (node.children !== undefined) {
+        appendTreeRows(
+          node.children,
+          indentLevel + 1,
+          out,
+          parent ? `${parent}/${node.name}` : node.name,
+        );
       }
       continue;
     }
-    out.push(node.size === undefined ? `${indent}${label}` : `${indent}${label} (${node.size}B)`);
+    out.push({
+      text: node.size === undefined ? label : `${label} (${node.size}B)`,
+      ...context,
+    });
   }
 };
 
-export const formatMapResult = (input: FormatMapInput): string => {
-  const truncatedFlag = input.truncated ? ", truncated" : "";
-  const lines = [
-    `${formatPathLabel(input.headerPath)} (${input.fileCount} files, ${input.dirCount} dirs, depth ${input.depth}${truncatedFlag})`,
-  ];
-  appendTreeLines(input.tree, 0, lines);
+const mapRows = (input: FormatMapInput): MapRow[] => {
+  const rows: MapRow[] = [];
+  appendTreeRows(input.tree, 0, rows);
   if (input.roots !== undefined && input.roots.length > 1) {
-    lines.push("", "roots");
+    rows.push({ text: "" }, { text: "roots" });
     for (const root of input.roots) {
       const marker = root.selected ? "*" : "-";
-      lines.push(`${marker} ${formatPathLabel(root.label)}  ${formatPathLabel(root.path)}`);
+      rows.push({
+        text: `${marker} ${formatPathLabel(root.label)}  ${formatPathLabel(root.path)}`,
+      });
     }
   }
-  return lines.join("\n");
+  return rows;
+};
+
+const mapHeader = (input: FormatMapInput, flags: string): string =>
+  `${formatPathLabel(input.headerPath)} (${input.fileCount} files, ${input.dirCount} dirs, depth ${input.depth}${flags})`;
+
+export const formatMapResult = (input: FormatMapInput): string =>
+  [
+    mapHeader(input, input.truncated ? ", truncated" : ""),
+    ...mapRows(input).map((row) => row.text),
+  ].join("\n");
+
+export const formatMapPage = (
+  input: FormatMapInput,
+  offset: number,
+  maxBytes: number,
+  overview: boolean,
+): string | undefined => {
+  const rows = mapRows(input);
+  if (offset > rows.length) return undefined;
+
+  const parent = rows[offset]?.parent;
+  const flags =
+    (input.truncated ? ", walk truncated" : "") +
+    (overview ? ", overview: narrow with path or set depth" : "") +
+    (parent === undefined ? "" : `, parent=${formatPathLabel(parent)}`);
+  const headerFor = (end: number) =>
+    mapHeader(input, flags + (end < rows.length ? `, next_cursor=${end}` : ""));
+  if (offset === rows.length) {
+    const header = headerFor(offset);
+    return serializedStringBytes(header) <= maxBytes ? header : undefined;
+  }
+
+  let end = offset;
+  let bodyBytes = 0;
+  for (const row of rows.slice(offset)) {
+    bodyBytes += escapedStringBytes(row.text) + 2; // JSON escapes the row separator.
+    if (serializedStringBytes(headerFor(end + 1)) + bodyBytes > maxBytes) break;
+    end += 1;
+  }
+  if (end === offset) return undefined;
+  return [headerFor(end), ...rows.slice(offset, end).map((row) => row.text)].join("\n");
 };
 
 const symbolKindLabel = (hit: FormatSymbolHit): string => {

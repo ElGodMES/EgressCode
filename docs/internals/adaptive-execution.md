@@ -63,14 +63,22 @@ Scratchpad intelligence mechanisms:
   - `warn` (default, advisory): reports overlapping reservations held by other threads without blocking edits.
   - `enforce` (blocking): rejects conflicting write leases on paths already reserved by another active thread until released (`releaseTeamReservation`, `releaseTeamReservationsByOwner`) or transferred (`transferTeamReservationsByOwner`).
 
+### Item-scoped handoffs
+
+Use the same `checklistItemId` on a delegation and on `ec_scratchpad` reads or appends. The [scratchpad handler](../../apps/server/src/mcp/toolkits/scratchpad/handlers.ts) infers the active assignment on append. The [store](../../apps/server/src/teamScratchpadStore.ts) keeps this optional link in note metadata. Deduplication respects the link, so two items can record identical decisions. Settling a task with `recordToScratchpad` stores the resulting entry ID on the task. Use `ec_scratchpad` with `id` for that exact entry.
+
+A scoped read defaults to five matching notes within 2,048 bytes of note text. It also returns the current item, direct prerequisites and up to four related thread links. It checks team membership and the caller’s thread-search access, skips the caller and leaves transcript delivery untouched. Use `ec_thread_search` for missing context in other project threads. It excludes subagents. A scoped repeat read compares the actual result, including item status and links, so an unrelated append can return `unchanged` with the current file revision. Pass `force: true` to request the body again.
+
+The [delegated context loader](../../apps/server/src/mcp/delegatedRootContext.ts) renders a Coder’s assignment once, keeps direct prerequisites and other active owners visible, and gives linked decisions priority over general notes. It ranks matching skills ahead of directory entries. Each role applies the supplied workspace instructions and reads missing rules, nested instructions or required skill bodies for its scope. [ACP sessions](../../packages/provider-core/src/server/orchestrationInstructions.ts) reuse unchanged instruction sections across adaptive transitions and receive a full brief after role, tool or interaction changes.
+
 ## Reviewer independence and anti-runaway guards
 
 ### Independent reviewer context filtering
 
 When [`loadPreinjectedRootContext`](../../apps/server/src/mcp/delegatedRootContext.ts) builds `<preinjected_workspace_context>` for a delegated child, it checks `isIndependentReviewerRole` (`reviewer`, `security-reviewer`, and review-role aliases from [`delegatedTaskModes.ts`](../../apps/server/src/mcp/delegatedTaskModes.ts)):
 
-- Calls `queryScratchpadRelevant` with `excludeHypotheses: true` and `includeStale: false` so reviewers do not inherit unverified implementer speculation or stale notes.
-- Expands the bounded query budget (`max(adaptiveBudgetBytes * 2, 4_096)`, up to `30` entries) and attaches `listTeamCompletionReceipts(teamScope)` so reviewers inspect verified facts, diffs, and completion receipts independently.
+- Skips the scratchpad query entirely, including entries a teammate marked verified. The MCP handler also denies direct scratchpad access to independent reviewers.
+- For a bound review, supplies the original item, its direct prerequisites and matching completion receipts. The reviewer verifies the actual diff and commands independently.
 - Restricts read-only specialist roles (`architect`, `researcher`, `reviewer`, `security-reviewer`) via `readOnlySpecialistDelegationModes` / `reviewerDelegationModes` so they cannot mutate workspace files.
 
 ### Anti-runaway guards
@@ -135,6 +143,14 @@ To eliminate redundant startup discovery without bloating Mode A (`native`) or l
 - **Coder exact assignment scoping ([`delegatedRootContext.ts`](../../apps/server/src/mcp/delegatedRootContext.ts)):** When `loadPreinjectedRootContextWithSelection` serves a verified Coder/implementer role (`coder`, `implementer`, `implementation` with `!omitPeerNotes`) and a normalized-root-matched `activeChecklistItemId`, the `Assigned checklist item (sole assigned scope):` section and expanded active checklist details are scoped exclusively to that assigned item. Non-Coder roles and foreign-root items do not receive Coder assignment scope; independent Reviewers keep their isolated diff/receipt verification packet (`excludeHypotheses: true`, `includeStale: false`).
 - **Lead completion wake evidence ([`delegatedCompletionBanner.ts`](../../apps/server/src/orchestration-v2/delegatedCompletionBanner.ts), [`ProviderTurnStartService.ts`](../../apps/server/src/orchestration-v2/ProviderTurnStartService.ts)):** When delegated tasks wake the lead, `ProviderTurnStartService` validates each receipt against expected `childThreadId` (local or remote) and `checklistItemId` plus `readTeamDelegatedTaskContext` success before attaching structured evidence to `formatDelegatedCompletionBanner`. Missing (`none`) or mismatched (`invalid`) receipts surface `Verification: unknown (...)` and `Next action: Verify missing evidence before accepting or continuing.`; failing checks are preserved without source-collapsing or copying raw `check.summary` command strings; and review-role wakes emit neutral `Next action: Read the reviewer verdict.` cues without parsing prose for approval.
 - **Offline prompt-delta and grader verification ([`agent-orientation.ndjson`](../../evals/mcp-tool-use/cases/agent-orientation.ndjson), [`agentOrientation.test.ts`](../../evals/mcp-tool-use/agentOrientation.test.ts)):** `evals/mcp-tool-use/run.ts` exercises the exported production formatters under `--orientation-mode candidate|baseline` and `--dry-run` for Mode B solo turns, missing/failed team-lead wakes, and Mode A native parity. Live model pass rates on these cases remain unmeasured until run against a configured provider key or proxy.
+
+### Verification evidence
+
+- A child completion receipt records the edit epoch on each check and the final edit epoch on the receipt. Edited work requires a check from the final epoch to pass. When no check ran at that epoch, the most recent pre-edit result per check source can still indicate failure. A pre-edit green leaves the receipt partial. Older receipts without epoch data remain in history.
+- Candidate review names the selected immutable target receipt and the independent replay receipt. Both receipts must still match the pinned candidate, checklist policy, and assigned reviewer. Candidate replay can settle the candidate checklist item through its assigned reviewer.
+- Integrated checkout verification binds the lead's destination directory, pinned command and base, Git HEAD, index, and working tree content. The sidecar fences concurrent attempts and removes the previous readiness when a new full attempt starts. The server checks the revision again after verification and when displaying evidence or closing a gated checklist item. Scoped checks, command overrides, cancelled runs, and caller-supplied checklist entries cannot produce current checkout evidence.
+
+The [completion status reducer](../../apps/server/src/mcp/completionReceiptStatus.ts), [review verification service](../../apps/server/src/review/ReviewVerificationService.ts), and [team scratchpad store](../../apps/server/src/teamScratchpadStore.ts) maintain these records.
 
 ## Empirical ablation baseline
 

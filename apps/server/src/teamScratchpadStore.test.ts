@@ -1,4 +1,5 @@
 import { approveChecklistCap } from "./testUtils/checklistCap.ts";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
@@ -20,15 +21,18 @@ import {
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import { ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Spy on bigint lstat and substitute raw open handles to exercise path and file identity validation.
 import * as NodeFSP from "node:fs/promises";
@@ -57,17 +61,25 @@ import {
   mutateTeamScratchpad,
   normalizeRootErrorSignature,
   queryScratchpadRelevant,
+  readFullTeamScratchpad,
   readTeamChecklist,
   readTeamCompletionReceiptPatch,
+  readTeamDelegatedTaskBudgetHistory,
   readTeamDelegatedTaskContext,
   readTeamScratchpad,
   readTeamScratchpadNotes,
   reassignChecklistItem,
   recordAdaptiveStateToScratchpadStore,
+  cancelCheckoutEvidence,
+  checkoutPolicy,
+  recordCheckoutEvidence,
+  startCheckoutEvidence,
+  TeamScratchpadMutationQueue,
   recordChecklistVerificationAttempt,
   recordTeamCompletionReceipt,
   recordTeamDelegatedTaskContext,
   releaseTeamReservation,
+  removeUncommittedTeamDelegatedTaskIntent,
   requiresWorktreeReceiptPatch,
   reserveTeamFiles,
   resolveTeamThreadIdFromLookup,
@@ -75,7 +87,11 @@ import {
   settleTeamDelegatedTask,
   teamScratchpadScope,
   verifyTeamCompletionReceiptPatch,
+  withTeamDelegatedTaskRegistration,
 } from "./teamScratchpadStore.ts";
+
+import { captureCheckoutRevision } from "./review/checkoutRevision.ts";
+import { GitVcsDriver, layer as gitLayer } from "./vcs/GitVcsDriver.ts";
 
 vi.mock("node:fs/promises", { spy: true });
 
@@ -437,6 +453,1726 @@ const receiptForDamageTest = decodeCompletionReceiptSummary({
   completedAt: "2026-11-25T00:00:00.000Z",
 });
 
+it.effect("fences superseded checkout writes and preserves evidence across sidecar updates", () =>
+  Effect.gen(function* () {
+    const scope = yield* teamScratchpadScope(teamThreadId);
+    const baseSha = "a".repeat(40);
+    const created = yield* mutateTeamChecklist(scope, {
+      action: "set",
+      items: [{ id: "checkout", text: "Verify checkout", baseSha }],
+    });
+    const item = created.items[0]!;
+    const root = process.cwd();
+    const policy = checkoutPolicy(item, root);
+    const old = yield* startCheckoutEvidence(scope, item.id, { root, policy });
+    const active = yield* startCheckoutEvidence(scope, item.id, { root, policy });
+    const evidence = {
+      runId: "checkout-run",
+      root,
+      baseSha,
+      headSha: "b".repeat(40),
+      digest: "c".repeat(64),
+      recordedAt: "2026-12-11T00:00:00.000Z",
+      outcome: "passed" as const,
+      freshness: "current" as const,
+    };
+    expect(old).toBeDefined();
+    expect(active).toBeDefined();
+    expect(old).not.toEqual(active);
+    const rejected = yield* Effect.exit(
+      recordCheckoutEvidence(scope, item.id, {
+        root,
+        policy,
+        token: old!,
+        evidence,
+      }),
+    );
+    expect(Exit.isFailure(rejected)).toBe(true);
+    expect((yield* readTeamChecklist(scope)).items[0]?.checkoutEvidence).toBeUndefined();
+    const fenced = yield* recordChecklistVerificationAttempt(
+      scope,
+      { id: item.id, passed: true },
+      { root, policy, token: active, evidence },
+    );
+    expect(fenced.superseded).toBe(false);
+    yield* cancelCheckoutEvidence(scope, item.id, old);
+    expect((yield* readTeamChecklist(scope)).items[0]?.checkoutEvidence?.runId).toBe(
+      evidence.runId,
+    );
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const superseded = yield* recordChecklistVerificationAttempt(
+        scope,
+        { id: item.id, passed: false, rootErrorSignature: "old failure" },
+        { root, policy, token: old },
+      );
+      expect(superseded.superseded).toBe(true);
+      expect(superseded.item.verificationRetryCount).toBe(0);
+      expect(superseded.circuitBreakerTripped).toBe(false);
+    }
+    yield* mutateTeamChecklist(scope, { action: "reassign_item", id: item.id, owner: "Reviewer" });
+    expect((yield* readTeamChecklist(scope)).items[0]?.checkoutEvidence?.runId).toBe(
+      evidence.runId,
+    );
+    yield* mutateTeamChecklist(scope, {
+      action: "set",
+      expectedRevision: (yield* readTeamChecklist(scope)).revision,
+      items: [{ id: item.id, text: item.text, baseSha }],
+    });
+    expect((yield* readTeamChecklist(scope)).items[0]?.checkoutEvidence?.runId).toBe(
+      evidence.runId,
+    );
+    yield* mutateTeamChecklist(scope, { action: "update_item", id: item.id, owner: "Runner" });
+    expect((yield* readTeamChecklist(scope)).items[0]?.checkoutEvidence).toEqual({
+      ...evidence,
+      freshness: "unknown",
+    });
+    yield* mutateTeamChecklist(scope, { action: "update_item", id: item.id, text: "New policy" });
+    expect((yield* readTeamChecklist(scope)).items[0]?.checkoutEvidence?.freshness).toBe("stale");
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const metaPath = path.join(scope.dir, "checklist-meta.json");
+    const malformed = JSON.stringify({
+      version: 1,
+      items: { [item.id]: { checkoutAttempt: { token: false } } },
+    });
+    yield* fs.writeFileString(metaPath, malformed);
+    const rejectedUpdate = yield* Effect.flip(
+      mutateTeamChecklist(scope, { action: "update_item", id: item.id, owner: "Runner" }),
+    );
+    expect(rejectedUpdate.message).toContain("Invalid checkout attempt metadata");
+    expect(yield* fs.readFileString(metaPath)).toBe(malformed);
+  }).pipe(Effect.scoped, Effect.provide(damagedReceiptStoreLayer)),
+);
+
+it.effect.each([
+  "modified",
+  "reappeared",
+  "moved",
+  "removed",
+  "final destination",
+  "receipt linking",
+  "sidecar boundary",
+  "prepare-checklist",
+  "rename-checklist",
+  "concurrent readers",
+  "evicted replay",
+  "unpinned evicted replay",
+  "checklist publication failure",
+  "replacement",
+  "evicted failure",
+  "equal-timestamp eviction",
+  "unpinned equal-timestamp eviction",
+  "sibling reopened in closing set",
+] as const)("rejects integrated checkout closure after %s during evidence validation", (change) =>
+  Effect.gen(function* () {
+    const scope = yield* teamScratchpadScope(teamThreadId);
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const otherRoot = yield* fs.makeTempDirectoryScoped();
+    const source = path.join(root, "tracked");
+    if (change !== "reappeared") yield* fs.writeFileString(source, "old");
+    const id = "checkout-race";
+    const evictedReplay = change === "evicted replay" || change === "unpinned evicted replay";
+    const unpinned =
+      change === "unpinned equal-timestamp eviction" || change === "unpinned evicted replay";
+    const equalTimestamp = change === "equal-timestamp eviction" || unpinned || evictedReplay;
+    const baseSha = "a".repeat(40);
+    const sibling = {
+      id: "sibling",
+      text: "Sibling",
+      files: ["other"],
+      status: "completed" as const,
+    };
+    const closingWithReopenedSibling = change === "sibling reopened in closing set";
+    const {
+      items: [item],
+    } = yield* mutateTeamChecklist(scope, {
+      action: "set",
+      items: [
+        {
+          id,
+          text: "Verify checkout",
+          status: "in_progress",
+          ...(unpinned ? {} : { baseSha, verifyCmd: "npm test" }),
+        },
+        ...(closingWithReopenedSibling ? [sibling] : []),
+      ],
+    });
+    const receipt: CompletionReceiptSummary = {
+      ...receiptForDamageTest,
+      checklistItemId: id,
+      ownerRole: "coder",
+      root,
+      baseSha,
+      headSha: baseSha,
+      files: ["tracked"],
+      finalEditEpoch: 1,
+      checks: [{ source: "test", editEpoch: 1, exitCode: 0, errorCount: 0, warningCount: 0 }],
+    };
+    if (change !== "evicted failure") {
+      yield* recordTeamCompletionReceipt(scope, receipt, {
+        terminalKey: "initial",
+        ...(equalTimestamp && !evictedReplay ? { patch: "" } : {}),
+      });
+    }
+    let destination: string | undefined = root;
+    let inventories = 0;
+    let closing = false;
+    let destinationReads = 0;
+    const replace = recordTeamCompletionReceipt(
+      scope,
+      {
+        ...receipt,
+        ...(equalTimestamp
+          ? { id: "rcpt-equal-failure", taskId: NodeId.make("node:equal-failure") }
+          : {}),
+        status: "failed",
+        checks: [{ source: "test", editEpoch: 1, exitCode: 1, errorCount: 1, warningCount: 0 }],
+      },
+      { terminalKey: "replacement" },
+    ).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, path),
+    );
+    const execute: GitVcsDriver["Service"]["execute"] = ({ args }) =>
+      Effect.gen(function* () {
+        if (args.includes("--show-toplevel") && closing && ++inventories === 2) {
+          if (change === "modified" || change === "reappeared") {
+            yield* fs.writeFileString(source, "new content");
+          } else if (change === "moved" || change === "removed") {
+            destination = change === "moved" ? otherRoot : undefined;
+          }
+        }
+        return {
+          exitCode: ChildProcessSpawner.ExitCode(0),
+          stdout: args.includes("--show-toplevel")
+            ? root + "\n"
+            : args.includes("HEAD")
+              ? baseSha + "\n"
+              : args.includes("--stage")
+                ? `100644 ${"b".repeat(40)} 0\ttracked\0`
+                : "",
+          stderr: "",
+          stdoutTruncated: false,
+          stderrTruncated: false,
+        };
+      }).pipe(Effect.orDie);
+    if (!unpinned) {
+      const revision = yield* captureCheckoutRevision(execute, root);
+      expect(revision).not.toBeNull();
+      const policy = checkoutPolicy(item!, root, closingWithReopenedSibling ? sibling.files : []);
+      const token = yield* startCheckoutEvidence(scope, id, { root, policy });
+      const recorded = yield* recordCheckoutEvidence(scope, id, {
+        root,
+        policy,
+        token,
+        evidence: {
+          ...revision!,
+          runId: "closure-race",
+          baseSha,
+          recordedAt: "2026-12-11T00:00:00.000Z",
+          outcome: "passed",
+          freshness: "current",
+        },
+      });
+      if (change === "replacement") expect(recorded).toBeUndefined();
+    }
+    const services = Layer.mergeAll(
+      Layer.mock(GitVcsDriver)({ execute }),
+      Layer.mock(ThreadManagement.ThreadManagementService)({
+        getThreadShell: () =>
+          Effect.sync(() => {
+            if (closing && ++destinationReads === 3 && change === "final destination") {
+              destination = undefined;
+            }
+            return destination === undefined
+              ? null
+              : { ...liveThreadShell(teamThreadId), worktreePath: destination };
+          }),
+      }),
+    );
+    if (!unpinned) {
+      expect(
+        (yield* readTeamChecklist(scope).pipe(Effect.provide(services))).items[0]?.checkoutEvidence
+          ?.freshness,
+      ).toBe("current");
+    }
+
+    if (change === "replacement" || change === "evicted failure" || equalTimestamp) yield* replace;
+    if (equalTimestamp && !evictedReplay) {
+      expect(yield* sealTeamWorktreeReceipt(scope, receipt.taskId, "initial")).toBe(true);
+    }
+    if (change === "evicted failure" || equalTimestamp) {
+      const unrelated = (index: number) => ({
+        ...receiptForDamageTest,
+        id: `rcpt-eviction-${index}`,
+        taskId: NodeId.make(`node:eviction-${index}`),
+        completedAt: "2026-12-12T00:00:00.000Z",
+      });
+      if (evictedReplay) {
+        for (let index = 0; index < 200; index++) {
+          yield* recordTeamCompletionReceipt(scope, unrelated(index));
+        }
+      } else {
+        const envelope = JSON.parse(yield* fs.readFileString(scope.receiptsPath));
+        envelope.receipts.unshift(...Array.from({ length: 199 }, (_, index) => unrelated(index)));
+        yield* fs.writeFileString(scope.receiptsPath, JSON.stringify(envelope));
+        yield* recordTeamCompletionReceipt(scope, unrelated(199));
+      }
+      const retained = yield* listTeamCompletionReceiptRecords(scope);
+      expect(
+        retained.some(
+          ({ receipt: saved }) =>
+            saved.taskId === (equalTimestamp ? "node:equal-failure" : receipt.taskId),
+        ),
+      ).toBe(false);
+      if (evictedReplay) {
+        expect(retained.some(({ receipt: saved }) => saved.id === receipt.id)).toBe(false);
+        yield* recordTeamCompletionReceipt(scope, receipt, { terminalKey: "initial" });
+        expect(
+          (yield* listTeamCompletionReceiptRecords(scope)).some(
+            ({ receipt: saved }) => saved.id === receipt.id,
+          ),
+        ).toBe(false);
+      } else if (equalTimestamp) {
+        expect(retained.find(({ receipt: saved }) => saved.id === receipt.id)?.sealed).toBe(true);
+      }
+    }
+    const metaPath = path.join(scope.dir, "checklist-meta.json");
+    let editedDuringLink = false;
+    let checklistRenames = 0;
+    const renamed = yield* Deferred.make<void>();
+    const resumePublication = yield* Deferred.make<void>();
+    const beforeMeta = unpinned ? undefined : yield* fs.readFileString(metaPath);
+    const beforeChecklist = yield* fs.readFileString(scope.checklistPath);
+    const closureFs = {
+      ...fs,
+      makeTempFileScoped: (options?: Parameters<typeof fs.makeTempFileScoped>[0]) =>
+        fs.makeTempFileScoped(options).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              if (change === "prepare-checklist" && options?.prefix === ".checklist.md.") {
+                destination = otherRoot;
+              }
+            }),
+          ),
+        ),
+      readFileString: (file: string, encoding?: string) =>
+        fs.readFileString(file, encoding).pipe(
+          Effect.tap(() =>
+            Effect.suspend(() => {
+              if (change !== "receipt linking" || editedDuringLink || file !== scope.receiptsPath) {
+                return Effect.void;
+              }
+              expect(inventories).toBe(0);
+              editedDuringLink = true;
+              return fs.writeFileString(source, "edit during receipt linking");
+            }),
+          ),
+        ),
+      rename: (oldPath: string, newPath: string) =>
+        change === "checklist publication failure" && newPath === scope.checklistPath
+          ? Effect.fail(
+              PlatformError.systemError({
+                _tag: "PermissionDenied",
+                module: "FileSystem",
+                method: "rename",
+                pathOrDescriptor: newPath,
+                description: "Injected checklist publication failure",
+              }),
+            )
+          : fs.rename(oldPath, newPath).pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  if (newPath === scope.checklistPath) checklistRenames++;
+                  if (
+                    (change === "sidecar boundary" && newPath === metaPath) ||
+                    ((change === "rename-checklist" || change === "concurrent readers") &&
+                      newPath === scope.checklistPath)
+                  )
+                    destination = otherRoot;
+                }),
+              ),
+              Effect.tap(() =>
+                change === "concurrent readers" &&
+                newPath === scope.checklistPath &&
+                checklistRenames === 1
+                  ? Deferred.succeed(renamed, undefined).pipe(
+                      Effect.andThen(Deferred.await(resumePublication)),
+                    )
+                  : Effect.void,
+              ),
+            ),
+    };
+    const { revision: expectedRevision } = yield* readTeamChecklist(scope);
+    closing = true;
+    const closure = Effect.result(
+      mutateTeamChecklist(
+        scope,
+        closingWithReopenedSibling
+          ? {
+              action: "set",
+              expectedRevision,
+              items: [
+                { ...item!, status: "completed" },
+                { ...sibling, status: "in_progress" },
+              ],
+              enforceEvidenceGate: true,
+            }
+          : {
+              action: "update_item",
+              id,
+              status: "completed",
+              enforceEvidenceGate: true,
+              ...(unpinned
+                ? {
+                    verificationEvidence: [
+                      {
+                        kind: "diff_verified",
+                        passed: true,
+                        summary: "Older check",
+                        recordedAt: receipt.completedAt,
+                      },
+                    ],
+                  }
+                : {}),
+            },
+      ).pipe(Effect.provide(services), Effect.provideService(FileSystem.FileSystem, closureFs)),
+    );
+    const readDuringPublication = Effect.gen(function* () {
+      const writer = yield* Effect.forkChild(closure);
+      yield* Deferred.await(renamed);
+      const readers = yield* Effect.forEach(
+        [
+          readTeamChecklist(scope).pipe(Effect.map(({ items }) => items)),
+          readTeamScratchpad(teamThreadId).pipe(Effect.map(({ checklist }) => checklist)),
+          readFullTeamScratchpad(teamThreadId).pipe(Effect.map(({ checklist }) => checklist)),
+        ],
+        (read) =>
+          Effect.gen(function* () {
+            const ready = yield* Deferred.make<void>();
+            const signal = Deferred.succeed(ready, undefined).pipe(Effect.asVoid);
+            const reader = yield* Effect.forkChild(
+              read.pipe(
+                Effect.provide(services),
+                Effect.provideService(TeamScratchpadMutationQueue, signal),
+                Effect.ensuring(signal),
+              ),
+            );
+            return { reader, ready };
+          }),
+      );
+      yield* Effect.forEach(readers, ({ ready }) => Deferred.await(ready));
+      yield* Deferred.succeed(resumePublication, undefined);
+      const settled = yield* Fiber.join(writer);
+      for (const { reader } of readers) {
+        const [snapshot] = yield* Fiber.join(reader);
+        expect(snapshot?.status).toBe("in_progress");
+        expect(snapshot?.checkoutEvidence?.freshness).toBe("stale");
+      }
+      return settled;
+    });
+    const result = yield* change === "concurrent readers" ? readDuringPublication : closure;
+    expect(result._tag).toBe("Failure");
+    if (change === "receipt linking") expect(editedDuringLink).toBe(true);
+    if (change === "prepare-checklist") expect(checklistRenames).toBe(0);
+    if (change === "rename-checklist") expect(checklistRenames).toBe(2);
+    const publicationRace =
+      change === "sidecar boundary" ||
+      change === "prepare-checklist" ||
+      change === "rename-checklist" ||
+      change === "concurrent readers";
+    const publicationFailed = change === "checklist publication failure";
+    if (publicationRace || publicationFailed) {
+      expect(yield* fs.readFileString(metaPath)).toBe(beforeMeta);
+      expect(yield* fs.readFileString(scope.checklistPath)).toBe(beforeChecklist);
+    }
+    if (result._tag === "Failure") {
+      expect(result.failure.message).toContain(
+        unpinned
+          ? "latest implementation receipt"
+          : publicationFailed
+            ? "publish"
+            : "without current integrated checkout verification",
+      );
+    }
+    closing = false;
+    const projected = (yield* readTeamChecklist(scope).pipe(Effect.provide(services))).items[0];
+    expect(projected?.status).toBe("in_progress");
+    if (
+      change === "replacement" ||
+      change === "evicted failure" ||
+      (equalTimestamp && !unpinned) ||
+      publicationRace
+    ) {
+      expect(projected?.checkoutEvidence?.freshness).toBe("stale");
+    }
+    if (evictedReplay) {
+      yield* recordTeamCompletionReceipt(scope, receipt, { terminalKey: "fresh-rerun" });
+      if (!unpinned) {
+        const policy = checkoutPolicy(item!, root, []);
+        const token = yield* startCheckoutEvidence(scope, id, { root, policy });
+        const revision = yield* captureCheckoutRevision(execute, root);
+        yield* recordCheckoutEvidence(scope, id, {
+          root,
+          policy,
+          token,
+          evidence: {
+            ...revision!,
+            runId: "fresh-rerun",
+            baseSha,
+            recordedAt: "2026-12-11T00:00:00.000Z",
+            outcome: "passed",
+            freshness: "current",
+          },
+        });
+      }
+      const fresh = yield* closure;
+      expect(fresh._tag).toBe("Success");
+    }
+  }).pipe(Effect.scoped, Effect.provide(damagedReceiptStoreLayer)),
+);
+
+it.effect.each(["receipts.json", "delegated-tasks.json"])(
+  "requires integrated checkout verification when %s is unreadable",
+  (filename) =>
+    Effect.gen(function* () {
+      const scope = yield* teamScratchpadScope(teamThreadId);
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const id = "pinned";
+      yield* mutateTeamChecklist(scope, {
+        action: "set",
+        items: [{ id, text: "Pinned", baseSha: "a".repeat(40), verifyCmd: "npm test" }],
+      });
+      yield* fs.writeFileString(path.join(scope.dir, filename), "{");
+      const error = yield* Effect.flip(
+        mutateTeamChecklist(scope, {
+          action: "update_item",
+          id,
+          status: "completed",
+          verificationEvidence: [
+            {
+              kind: "diff_verified",
+              passed: true,
+              summary: "Generic pass",
+              recordedAt: "2026-12-11T00:00:00.000Z",
+            },
+          ],
+        }),
+      );
+      expect(error.message).toContain("without current integrated checkout verification");
+    }).pipe(Effect.scoped, Effect.provide(damagedReceiptStoreLayer)),
+);
+
+it.effect.each(["partial", "failed", "legacy", "red"] as const)(
+  "rejects an older generic pass when the latest implementation is %s",
+  (kind) =>
+    Effect.gen(function* () {
+      const scope = yield* teamScratchpadScope(teamThreadId);
+      const genericPass = {
+        kind: "test" as const,
+        passed: true,
+        summary: "Earlier test passed",
+        recordedAt: "2026-11-25T00:00:00.000Z",
+      };
+      yield* mutateTeamChecklist(scope, {
+        action: "set",
+        items: [
+          { id: "ordinary", text: "Ordinary", verificationEvidence: [genericPass] },
+          {
+            id: "implementation",
+            text: "Implement",
+            status: "in_progress",
+            verificationEvidence: [genericPass],
+          },
+        ],
+      });
+      yield* recordTeamCompletionReceipt(scope, {
+        ...receiptForDamageTest,
+        checklistItemId: "implementation",
+        ownerRole: "coder",
+        files: ["feature.ts"],
+        status: kind === "partial" || kind === "failed" ? kind : "passed",
+        ...(kind === "legacy" ? {} : { finalEditEpoch: 1 }),
+        checks:
+          kind === "red"
+            ? [{ source: "test", editEpoch: 1, exitCode: 1, errorCount: 1, warningCount: 0 }]
+            : [],
+      });
+      const error = yield* Effect.flip(
+        mutateTeamChecklist(scope, {
+          action: "update_item",
+          id: "implementation",
+          status: "completed",
+        }),
+      );
+      expect(error.message).toContain("latest implementation receipt did not pass verification");
+      const reviewerTask = NodeId.make("node:generic-gate-reviewer");
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId: reviewerTask,
+        childThreadId: ownerB,
+        checklistItemId: "implementation",
+        ownerRole: "reviewer",
+        baseSha: null,
+      });
+      yield* settleTeamDelegatedTask(scope, {
+        taskId: reviewerTask,
+        terminalRunId: RunId.make("run:generic-gate-reviewer"),
+        terminalStatus: "completed",
+        verbatimSummary: "PASS\nLooks clean.",
+        receiptFinalized: "not_applicable",
+      });
+      expect(
+        (yield* readTeamChecklist(scope)).items.find(({ id }) => id === "implementation")?.status,
+      ).toBe("in_progress");
+      expect(
+        (yield* readTeamDelegatedTaskContext(scope, reviewerTask))?.checklistSettledKey,
+      ).toBeTruthy();
+      const ordinary = yield* mutateTeamChecklist(scope, {
+        action: "update_item",
+        id: "ordinary",
+        status: "completed",
+        enforceEvidenceGate: true,
+      });
+      expect(ordinary.items.find(({ id }) => id === "ordinary")?.status).toBe("completed");
+    }).pipe(Effect.scoped, Effect.provide(damagedReceiptStoreLayer)),
+);
+
+it.effect.each(["receipts.json", "delegated-tasks.json"])(
+  "rejects unpinned closure with a generic pass and unreadable %s",
+  (filename) =>
+    Effect.gen(function* () {
+      const scope = yield* teamScratchpadScope(teamThreadId);
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const genericPass = {
+        kind: "test" as const,
+        passed: true,
+        summary: "Earlier test passed",
+        recordedAt: "2026-11-25T00:00:00.000Z",
+      };
+      yield* mutateTeamChecklist(scope, {
+        action: "set",
+        items: ["ordinary", "damaged"].map((id) => ({
+          id,
+          text: id,
+          verificationEvidence: [genericPass],
+        })),
+      });
+      const close = (id: string) =>
+        mutateTeamChecklist(scope, {
+          action: "update_item",
+          id,
+          status: "completed",
+          enforceEvidenceGate: true,
+        });
+      expect((yield* close("ordinary")).items[0]?.status).toBe("completed");
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId: receiptForDamageTest.taskId,
+        childThreadId: ownerA,
+        checklistItemId: "damaged",
+        ownerRole: "coder",
+        baseSha: null,
+      });
+      const { ownerRole: _ownerRole, ...legacyReceipt } = receiptForDamageTest;
+      yield* recordTeamCompletionReceipt(scope, {
+        ...legacyReceipt,
+        checklistItemId: "damaged",
+        files: ["feature.ts"],
+        status: "partial",
+      });
+      yield* fs.writeFileString(path.join(scope.dir, filename), "{");
+      const result = yield* Effect.result(close("damaged"));
+      expect(result._tag).toBe("Failure");
+      if (result._tag === "Failure") expect(result.failure.message).toContain("without passing");
+    }).pipe(Effect.scoped, Effect.provide(damagedReceiptStoreLayer)),
+);
+
+it.effect.each(["zero-file", "retention", "direct-set", "staged-set", "remove-and-add"] as const)(
+  "keeps the integrated checkout requirement across %s",
+  (transition) =>
+    Effect.gen(function* () {
+      const scope = yield* teamScratchpadScope(teamThreadId);
+      const id = "pinned";
+      const item = { id, text: "Pinned", verifyCmd: "npm test", baseSha: "a".repeat(40) };
+      const { revision } = yield* mutateTeamChecklist(scope, { action: "set", items: [item] });
+      yield* recordTeamCompletionReceipt(scope, {
+        ...receiptForDamageTest,
+        checklistItemId: id,
+        ownerRole: "coder",
+        files: ["feature.ts"],
+        finalEditEpoch: 1,
+      });
+      const withoutCommand = { id, text: item.text, baseSha: item.baseSha };
+      if (transition === "zero-file") {
+        yield* recordTeamCompletionReceipt(scope, {
+          ...receiptForDamageTest,
+          id: "rcpt-zero-file",
+          checklistItemId: id,
+          ownerRole: "coder",
+          completedAt: "2026-11-25T00:00:01.000Z",
+        });
+      } else if (transition === "retention") {
+        const fs = yield* FileSystem.FileSystem;
+        const { receipts } = JSON.parse(yield* fs.readFileString(scope.receiptsPath));
+        const newerReceipt = (index: number) => ({
+          ...receiptForDamageTest,
+          id: `rcpt-retention-${index}`,
+          taskId: NodeId.make(`node:retention-${index}`),
+          completedAt: "2026-11-25T00:00:01.000Z",
+        });
+        yield* fs.writeFileString(
+          scope.receiptsPath,
+          JSON.stringify({
+            version: 1,
+            receipts: [
+              ...Array.from({ length: 199 }, (_, index) => newerReceipt(index)),
+              ...receipts,
+            ],
+          }),
+        );
+        yield* recordTeamCompletionReceipt(scope, newerReceipt(199));
+        expect(
+          (yield* listTeamCompletionReceiptRecords(scope)).some(
+            ({ receipt }) => receipt.taskId === receiptForDamageTest.taskId,
+          ),
+        ).toBe(false);
+      } else if (transition === "staged-set") {
+        yield* mutateTeamChecklist(scope, {
+          action: "set",
+          items: [withoutCommand],
+          expectedRevision: revision,
+        });
+      } else if (transition === "remove-and-add") {
+        yield* mutateTeamChecklist(scope, { action: "remove_item", id });
+        yield* mutateTeamChecklist(scope, {
+          action: "set",
+          items: [{ id, text: item.text, verifyCmd: item.verifyCmd }],
+        });
+      }
+      const error = yield* Effect.flip(
+        mutateTeamChecklist(
+          scope,
+          transition === "direct-set"
+            ? {
+                action: "set",
+                items: [{ ...withoutCommand, status: "completed" }],
+                expectedRevision: revision,
+              }
+            : { action: "update_item", id, status: "completed" },
+        ),
+      );
+      expect(error.message).toContain("without current integrated checkout verification");
+    }).pipe(Effect.scoped, Effect.provide(damagedReceiptStoreLayer)),
+);
+
+it.effect.each([
+  { label: "eviction", fixForReviewTaskId: undefined },
+  { label: "ordinary task", fixForReviewTaskId: null },
+  { label: "corrective task", fixForReviewTaskId: NodeId.make("node:corrective-review") },
+])("keeps failed implementation authority after $label", ({ fixForReviewTaskId }) =>
+  Effect.gen(function* () {
+    const scope = yield* teamScratchpadScope(teamThreadId);
+    const fs = yield* FileSystem.FileSystem;
+    const id = "latest-implementation";
+    yield* mutateTeamChecklist(scope, {
+      action: "set",
+      items: [{ id, text: "Implement feature" }],
+    });
+    const taskId = receiptForDamageTest.taskId;
+    if (fixForReviewTaskId !== undefined) {
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId,
+        childThreadId: receiptForDamageTest.childThreadId,
+        checklistItemId: id,
+        baseSha: null,
+        fixForReviewTaskId,
+      });
+    }
+    const { ownerRole: _fixtureRole, ...rolelessReceipt } = receiptForDamageTest;
+    yield* recordTeamCompletionReceipt(scope, {
+      ...rolelessReceipt,
+      checklistItemId: id,
+      ...(fixForReviewTaskId === undefined ? { ownerRole: "coder" } : {}),
+      status: "failed",
+      files: ["feature.ts"],
+    });
+    if (fixForReviewTaskId === undefined) {
+      const envelope = JSON.parse(yield* fs.readFileString(scope.receiptsPath));
+      const unrelated = (index: number) => ({
+        ...receiptForDamageTest,
+        id: `rcpt-unrelated-${index}`,
+        taskId: NodeId.make(`node:unrelated-${index}`),
+        completedAt: "2026-12-12T00:00:00.000Z",
+      });
+      envelope.receipts.unshift(...Array.from({ length: 199 }, (_, i) => unrelated(i)));
+      yield* fs.writeFileString(scope.receiptsPath, JSON.stringify(envelope));
+      yield* recordTeamCompletionReceipt(scope, unrelated(199));
+      expect(
+        (yield* listTeamCompletionReceiptRecords(scope)).some(
+          ({ receipt }) => receipt.taskId === taskId,
+        ),
+      ).toBe(false);
+    }
+    const result = yield* Effect.result(
+      mutateTeamChecklist(scope, {
+        action: "update_item",
+        id,
+        status: "completed",
+        enforceEvidenceGate: true,
+        verificationEvidence: [
+          {
+            kind: "diff_verified",
+            passed: true,
+            summary: "Older check",
+            recordedAt: "2026-12-10T00:00:00.000Z",
+          },
+        ],
+      }),
+    );
+    expect(result._tag).toBe("Failure");
+    if (result._tag === "Failure")
+      expect(result.failure.message).toContain("latest implementation receipt");
+  }).pipe(Effect.scoped, Effect.provide(damagedReceiptStoreLayer)),
+);
+
+it.effect.each([
+  { scenario: "missing managed patch" },
+  { scenario: "different child" },
+  { scenario: "failed" },
+  { scenario: "valid control" },
+  { scenario: "direct" },
+  ...(["missing managed patch", "different child", "direct"] as const).flatMap((scenario) =>
+    [false, true].flatMap((evicted) => [
+      { scenario, transition: "replacement", evicted },
+      { scenario, transition: "rerun", evicted },
+    ]),
+  ),
+])("preserves authoritative validation for $scenario ($transition, $evicted)", (testCase) =>
+  Effect.gen(function* () {
+    const scope = yield* teamScratchpadScope(teamThreadId);
+    const { scenario } = testCase;
+    const transition = "transition" in testCase ? testCase.transition : undefined;
+    const evicted = "evicted" in testCase ? testCase.evicted : true;
+    const fs = yield* FileSystem.FileSystem;
+    const id = "evicted-validation";
+    const receipt = {
+      ...receiptForDamageTest,
+      checklistItemId: id,
+      ownerRole: "coder",
+      status: scenario === "failed" ? "failed" : "passed",
+      files: [],
+      checks: [],
+    } satisfies CompletionReceiptSummary;
+    const valid = scenario === "valid control" || scenario === "direct";
+    yield* mutateTeamChecklist(scope, {
+      action: "set",
+      items: [{ id, text: "Implement feature", status: "in_progress" }],
+    });
+    if (scenario !== "direct") {
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId: receipt.taskId,
+        childThreadId:
+          scenario === "different child" ? ThreadId.make("other-child") : receipt.childThreadId,
+        checklistItemId: id,
+        ...(scenario === "failed" ? { fixForReviewTaskId: null } : { ownerRole: "coder" }),
+        baseSha: null,
+        ...(scenario === "missing managed patch"
+          ? { receiptGitBaseline: { state: "pending" } }
+          : {}),
+      });
+    }
+    const { ownerRole: _ownerRole, ...roleless } = receipt;
+    yield* recordTeamCompletionReceipt(scope, scenario === "failed" ? roleless : receipt, {
+      terminalKey: "initial",
+    });
+    if (scenario !== "direct") {
+      yield* settleTeamDelegatedTask(scope, {
+        taskId: receipt.taskId,
+        terminalRunId: RunId.make("run:validation"),
+        terminalStatus: "failed",
+        verbatimSummary: "Task ended",
+      });
+      for (let index = 0; index < 400; index++) {
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: NodeId.make(`node:settled-unrelated-${index}`),
+          childThreadId: null,
+          baseSha: null,
+        });
+      }
+      if (scenario === "missing managed patch") {
+        // Live pruning retains unresolved worktree tasks. Simulate loss of that history.
+        const path = yield* Path.Path;
+        const historyPath = path.join(scope.dir, "delegated-tasks.json");
+        const history = JSON.parse(yield* fs.readFileString(historyPath));
+        history.tasks = history.tasks.filter(
+          (task: { taskId: string }) => task.taskId !== receipt.taskId,
+        );
+        yield* fs.writeFileString(historyPath, JSON.stringify(history));
+      }
+      expect(yield* readTeamDelegatedTaskContext(scope, receipt.taskId)).toBeUndefined();
+    }
+    const close = Effect.result(
+      mutateTeamChecklist(scope, {
+        action: "update_item",
+        id,
+        status: "completed",
+        requireVerificationEvidence: true,
+        ...(valid || transition !== undefined
+          ? {}
+          : {
+              verificationEvidence: [
+                {
+                  kind: "diff_verified",
+                  passed: true,
+                  summary: "Older check",
+                  recordedAt: "2026-12-10T00:00:00.000Z",
+                },
+              ],
+            }),
+      }),
+    );
+    const expected = valid ? "Success" : "Failure";
+    expect((yield* close)._tag).toBe(expected);
+    if (valid) {
+      yield* mutateTeamChecklist(scope, { action: "update_item", id, status: "in_progress" });
+    }
+    if (evicted) {
+      const unrelated = (index: number) => ({
+        ...receiptForDamageTest,
+        id: `rcpt-unrelated-${index}`,
+        taskId: NodeId.make(`node:unrelated-${index}`),
+      });
+      const envelope = JSON.parse(yield* fs.readFileString(scope.receiptsPath));
+      envelope.receipts.unshift(...Array.from({ length: 199 }, (_, index) => unrelated(index)));
+      yield* fs.writeFileString(scope.receiptsPath, JSON.stringify(envelope));
+      yield* recordTeamCompletionReceipt(scope, unrelated(199));
+    }
+    expect(
+      (yield* listTeamCompletionReceiptRecords(scope)).some(
+        ({ receipt: saved }) => saved.id === receipt.id,
+      ),
+    ).toBe(!evicted);
+    if (transition !== undefined) {
+      const before = JSON.parse(yield* fs.readFileString(scope.receiptsPath));
+      if (transition === "replacement") {
+        yield* recordTeamCompletionReceipt(scope, {
+          ...receipt,
+          headSha: "b".repeat(40),
+          files: ["src/feature.ts"],
+          finalEditEpoch: 1,
+          checks: [{ source: "test", exitCode: 0, editEpoch: 1, errorCount: 0, warningCount: 0 }],
+        });
+      } else {
+        yield* recordTeamCompletionReceipt(scope, receipt, { terminalKey: "rerun" });
+      }
+      const after = JSON.parse(yield* fs.readFileString(scope.receiptsPath));
+      expect(after.nextSequence).toBe(before.nextSequence + 1);
+      expect(after.latestImplementationByItem[id].verified).toBe(valid);
+    }
+    expect((yield* close)._tag).toBe(expected);
+  }).pipe(Effect.scoped, Effect.provide(damagedReceiptStoreLayer)),
+);
+
+it.effect.each(
+  (
+    [
+      "late intent binding",
+      "corrected binding",
+      "delayed first receipt",
+      "legacy envelope",
+      "direct receipt",
+    ] as const
+  ).flatMap((scenario) => [false, true].map((evicted) => ({ scenario, evicted }))),
+)("preserves final task binding for $scenario (evicted=$evicted)", ({ scenario, evicted }) =>
+  Effect.gen(function* () {
+    const scope = yield* teamScratchpadScope(teamThreadId);
+    const fs = yield* FileSystem.FileSystem;
+    const id = "final-binding";
+    const receipt = {
+      ...receiptForDamageTest,
+      checklistItemId: id,
+      ownerRole: "coder",
+      files: [],
+      checks: [],
+    } satisfies CompletionReceiptSummary;
+    const task = {
+      taskId: receipt.taskId,
+      childThreadId: ThreadId.make("expected"),
+      checklistItemId: id,
+      ownerRole: "coder",
+      baseSha: null,
+    } as const;
+    const direct = scenario === "direct receipt";
+    const delayed = scenario === "delayed first receipt";
+    const recordInitial = recordTeamCompletionReceipt(scope, receipt, { terminalKey: "initial" });
+    yield* mutateTeamChecklist(scope, {
+      action: "set",
+      items: [{ id, text: "Implement feature", status: "in_progress" }],
+    });
+    if (scenario === "late intent binding") {
+      yield* recordTeamDelegatedTaskContext(scope, {
+        ...task,
+        childThreadId: null,
+        registrationState: "intent",
+      });
+    } else if (scenario === "corrected binding" || scenario === "legacy envelope") {
+      yield* recordTeamDelegatedTaskContext(scope, {
+        ...task,
+        childThreadId: receipt.childThreadId,
+      });
+    }
+    if (!delayed) yield* recordInitial;
+    if (scenario === "legacy envelope") {
+      const { receipts } = JSON.parse(yield* fs.readFileString(scope.receiptsPath));
+      yield* fs.writeFileString(scope.receiptsPath, JSON.stringify({ version: 1, receipts }));
+    }
+    if (!direct) {
+      yield* recordTeamDelegatedTaskContext(scope, task);
+      yield* settleTeamDelegatedTask(scope, {
+        taskId: task.taskId,
+        terminalRunId: RunId.make("run:final-binding"),
+        terminalStatus: "failed",
+        verbatimSummary: "Task ended",
+      });
+      for (let index = 0; index < 400; index++) {
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: NodeId.make(`node:final-binding-unrelated-${index}`),
+          childThreadId: null,
+          baseSha: null,
+        });
+      }
+      expect(yield* readTeamDelegatedTaskContext(scope, task.taskId)).toBeUndefined();
+    }
+    if (delayed) {
+      expect(yield* listTeamCompletionReceipts(scope)).toEqual([]);
+      const envelope = JSON.parse(yield* fs.readFileString(scope.receiptsPath));
+      expect(envelope).toMatchObject({
+        version: 1,
+        receipts: [],
+        taskBindingsByTaskId: { [task.taskId]: { childThreadId: task.childThreadId } },
+      });
+      yield* recordInitial;
+    }
+    if (evicted) {
+      for (let index = 0; index < 200; index++) {
+        yield* recordTeamCompletionReceipt(scope, {
+          ...receiptForDamageTest,
+          id: `rcpt-final-binding-unrelated-${index}`,
+          taskId: NodeId.make(`node:final-binding-unrelated-${index}`),
+        });
+      }
+    }
+    expect(
+      (yield* listTeamCompletionReceipts(scope)).some((saved) => saved.id === receipt.id),
+    ).toBe(!evicted);
+
+    const assertClosure = Effect.gen(function* () {
+      const result = yield* Effect.result(
+        mutateTeamChecklist(scope, {
+          action: "update_item",
+          id,
+          status: "completed",
+          requireVerificationEvidence: true,
+        }),
+      );
+      expect(result._tag).toBe(direct ? "Success" : "Failure");
+      if (direct) {
+        yield* mutateTeamChecklist(scope, { action: "update_item", id, status: "in_progress" });
+      }
+    });
+    yield* assertClosure;
+    const before = JSON.parse(yield* fs.readFileString(scope.receiptsPath));
+    yield* recordTeamCompletionReceipt(scope, {
+      ...receipt,
+      headSha: "b".repeat(40),
+      files: ["src/feature.ts"],
+      finalEditEpoch: 1,
+      checks: [{ source: "test", exitCode: 0, editEpoch: 1, errorCount: 0, warningCount: 0 }],
+    });
+    yield* assertClosure;
+    yield* recordTeamCompletionReceipt(scope, receipt, { terminalKey: "rerun" });
+    const after = JSON.parse(yield* fs.readFileString(scope.receiptsPath));
+    expect(after.nextSequence).toBe(before.nextSequence + 2);
+    yield* assertClosure;
+  }).pipe(Effect.scoped, Effect.provide(damagedReceiptStoreLayer)),
+);
+
+function pauseSettlementAtChecklist(scope: Effect.Success<ReturnType<typeof teamScratchpadScope>>) {
+  return Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const contextRead = yield* Deferred.make<void>();
+    const resumeSettlement = yield* Deferred.make<void>();
+    const settlementFs = {
+      ...fs,
+      readFileString: (file: string, encoding?: string) =>
+        fs
+          .readFileString(file, encoding)
+          .pipe(
+            Effect.tap(() =>
+              file === scope.checklistPath
+                ? Deferred.succeed(contextRead, undefined).pipe(
+                    Effect.andThen(Deferred.await(resumeSettlement)),
+                  )
+                : Effect.void,
+            ),
+          ),
+    };
+    return { contextRead, resumeSettlement, settlementFs };
+  });
+}
+
+it.effect.each(
+  (["correction", "intent binding", "pruned task"] as const).flatMap((binding) =>
+    [false, true].map((evicted) => ({ binding, evicted })),
+  ),
+)(
+  "preserves concurrent rebinding during settlement for $binding (evicted=$evicted)",
+  ({ binding, evicted }) =>
+    Effect.gen(function* () {
+      const scope = yield* teamScratchpadScope(teamThreadId);
+      const fs = yield* FileSystem.FileSystem;
+      const id = "concurrent-binding";
+      const claimToken = "claim-concurrent-binding";
+      const terminalRunId = RunId.make("run:concurrent-binding");
+      const pruned = binding === "pruned task";
+      const priorSettlementKey = `${receiptForDamageTest.taskId}:run:previous:completed`;
+      const receipt = {
+        ...receiptForDamageTest,
+        childThreadId: ThreadId.make("unexpected"),
+        checklistItemId: id,
+        ownerRole: "coder",
+      } satisfies CompletionReceiptSummary;
+      const task = {
+        taskId: receipt.taskId,
+        checklistItemId: id,
+        claimToken,
+        ownerRole: "coder",
+        baseSha: null,
+        ...(pruned
+          ? { checklistSettledKey: priorSettlementKey, scratchpadRecordedKey: priorSettlementKey }
+          : {}),
+      } as const;
+      yield* mutateTeamChecklist(scope, {
+        action: "set",
+        items: [{ id, text: "Implement feature" }],
+      });
+      yield* claimChecklistItemForDelegation(scope, { id, claimToken });
+      yield* withTeamDelegatedTaskRegistration(
+        scope,
+        recordTeamDelegatedTaskContext(
+          scope,
+          binding === "intent binding"
+            ? { ...task, childThreadId: null, registrationState: "intent" }
+            : { ...task, childThreadId: receipt.childThreadId },
+        ),
+      );
+      const recordInitialReceipt = recordTeamCompletionReceipt(scope, receipt, {
+        terminalKey: `${task.taskId}:${terminalRunId}:failed`,
+      });
+      if (!pruned || evicted) yield* recordInitialReceipt;
+
+      const { contextRead, resumeSettlement, settlementFs } =
+        yield* pauseSettlementAtChecklist(scope);
+      const settling = yield* Effect.forkChild(
+        settleTeamDelegatedTask(scope, {
+          taskId: task.taskId,
+          terminalRunId,
+          terminalStatus: "failed",
+        }).pipe(Effect.provideService(FileSystem.FileSystem, settlementFs)),
+      );
+      yield* Deferred.await(contextRead);
+      const expectedChild = ThreadId.make("expected");
+      yield* withTeamDelegatedTaskRegistration(
+        scope,
+        recordTeamDelegatedTaskContext(scope, { ...task, childThreadId: expectedChild }),
+      );
+      expect((yield* readTeamDelegatedTaskContext(scope, task.taskId))?.childThreadId).toBe(
+        expectedChild,
+      );
+      const pruneTask = Effect.gen(function* () {
+        for (let index = 0; index < 400; index++) {
+          yield* recordTeamDelegatedTaskContext(scope, {
+            taskId: NodeId.make(`node:concurrent-binding-unrelated-${index}`),
+            childThreadId: null,
+            baseSha: null,
+          });
+        }
+        expect(yield* readTeamDelegatedTaskContext(scope, task.taskId)).toBeUndefined();
+      });
+      if (pruned) yield* pruneTask;
+      else {
+        yield* Deferred.succeed(resumeSettlement, undefined);
+        yield* Fiber.join(settling);
+        yield* pruneTask;
+      }
+      if (evicted) {
+        for (let index = 0; index < 200; index++) {
+          yield* recordTeamCompletionReceipt(scope, {
+            ...receiptForDamageTest,
+            id: `rcpt-concurrent-binding-unrelated-${index}`,
+            taskId: NodeId.make(`node:concurrent-binding-unrelated-${index}`),
+          });
+        }
+      }
+      if (pruned) {
+        yield* Deferred.succeed(resumeSettlement, undefined);
+        yield* Fiber.join(settling);
+        expect(yield* readTeamDelegatedTaskContext(scope, task.taskId)).toBeUndefined();
+        if (!evicted) yield* recordInitialReceipt;
+      }
+      expect(
+        (yield* listTeamCompletionReceipts(scope)).some((saved) => saved.id === receipt.id),
+      ).toBe(!evicted);
+
+      const close = Effect.gen(function* () {
+        const result = yield* Effect.result(
+          mutateTeamChecklist(scope, {
+            action: "update_item",
+            id,
+            status: "completed",
+            requireVerificationEvidence: true,
+          }),
+        );
+        if (result._tag === "Success") {
+          yield* mutateTeamChecklist(scope, { action: "update_item", id, status: "in_progress" });
+        }
+        return result._tag;
+      });
+      const unchanged = yield* close;
+      const before = JSON.parse(yield* fs.readFileString(scope.receiptsPath));
+      yield* recordTeamCompletionReceipt(scope, {
+        ...receipt,
+        headSha: "b".repeat(40),
+        files: ["src/feature.ts"],
+        finalEditEpoch: 1,
+        checks: [{ source: "test", exitCode: 0, editEpoch: 1, errorCount: 0, warningCount: 0 }],
+      });
+      const replacement = yield* close;
+      yield* recordTeamCompletionReceipt(scope, receipt, { terminalKey: "rerun" });
+      const newTerminalKey = yield* close;
+      const after = JSON.parse(yield* fs.readFileString(scope.receiptsPath));
+      expect(after.nextSequence).toBe(before.nextSequence + 2);
+      expect(after.taskBindingsByTaskId[task.taskId].childThreadId).toBe(expectedChild);
+      expect({ unchanged, replacement, newTerminalKey }).toEqual({
+        unchanged: "Failure",
+        replacement: "Failure",
+        newTerminalKey: "Failure",
+      });
+    }).pipe(Effect.scoped, Effect.provide(damagedReceiptStoreLayer)),
+);
+
+it.effect("does not recreate an intent removed during settlement", () =>
+  Effect.gen(function* () {
+    const scope = yield* teamScratchpadScope(teamThreadId);
+    const id = "rollback-during-settlement";
+    const taskId = NodeId.make(`node:${id}`);
+    const commandId = id;
+    yield* mutateTeamChecklist(scope, {
+      action: "set",
+      items: [{ id, text: "Implement feature" }],
+    });
+    yield* recordTeamDelegatedTaskContext(scope, {
+      taskId,
+      commandId,
+      checklistItemId: id,
+      childThreadId: null,
+      baseSha: null,
+      registrationState: "intent",
+    });
+
+    const { contextRead, resumeSettlement, settlementFs } =
+      yield* pauseSettlementAtChecklist(scope);
+    const settling = yield* Effect.forkChild(
+      settleTeamDelegatedTask(scope, {
+        taskId,
+        terminalRunId: RunId.make(`run:${id}`),
+        terminalStatus: "failed",
+      }).pipe(Effect.provideService(FileSystem.FileSystem, settlementFs)),
+    );
+    yield* Deferred.await(contextRead);
+    yield* withTeamDelegatedTaskRegistration(
+      scope,
+      removeUncommittedTeamDelegatedTaskIntent(scope, { taskId, commandId }),
+    );
+    expect(yield* readTeamDelegatedTaskContext(scope, taskId)).toBeUndefined();
+    yield* Deferred.succeed(resumeSettlement, undefined);
+    yield* Fiber.join(settling);
+
+    expect(yield* readTeamDelegatedTaskContext(scope, taskId)).toBeUndefined();
+    expect(
+      (yield* readTeamDelegatedTaskBudgetHistory(scope)).map((task) => task.taskId),
+    ).not.toContain(taskId);
+  }).pipe(Effect.scoped, Effect.provide(damagedReceiptStoreLayer)),
+);
+
+it.effect("retains final task binding when pruning cannot publish receipts", () =>
+  Effect.gen(function* () {
+    const scope = yield* teamScratchpadScope(teamThreadId);
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const id = "binding-publication-failure";
+    const receipt = { ...receiptForDamageTest, checklistItemId: id };
+    const expectedChild = ThreadId.make("expected");
+    yield* mutateTeamChecklist(scope, {
+      action: "set",
+      items: [{ id, text: "Implement feature", status: "in_progress" }],
+    });
+    yield* recordTeamCompletionReceipt(scope, receipt);
+    yield* recordTeamDelegatedTaskContext(scope, {
+      taskId: receipt.taskId,
+      childThreadId: expectedChild,
+      checklistItemId: id,
+      ownerRole: "coder",
+      baseSha: null,
+    });
+    yield* settleTeamDelegatedTask(scope, {
+      taskId: receipt.taskId,
+      terminalRunId: RunId.make("run:binding-publication"),
+      terminalStatus: "failed",
+      verbatimSummary: "Task ended",
+    });
+    for (let index = 0; index < 399; index++) {
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId: NodeId.make(`node:binding-publication-unrelated-${index}`),
+        childThreadId: null,
+        baseSha: null,
+      });
+    }
+    const priorReceipts = yield* fs.readFileString(scope.receiptsPath);
+    yield* recordTeamDelegatedTaskContext(scope, {
+      taskId: NodeId.make("node:binding-publication-trigger"),
+      childThreadId: null,
+      baseSha: null,
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, {
+        ...fs,
+        rename: (from, to) =>
+          to === scope.receiptsPath
+            ? Effect.fail(
+                PlatformError.systemError({
+                  _tag: "PermissionDenied",
+                  module: "FileSystem",
+                  method: "rename",
+                  pathOrDescriptor: to,
+                  description: "Injected index publication failure",
+                }),
+              )
+            : fs.rename(from, to),
+      }),
+    );
+
+    const history = JSON.parse(
+      yield* fs.readFileString(path.join(scope.dir, "delegated-tasks.json")),
+    );
+    expect(history.tasks).toHaveLength(401);
+    expect((yield* readTeamDelegatedTaskContext(scope, receipt.taskId))?.childThreadId).toBe(
+      expectedChild,
+    );
+    expect(yield* fs.readFileString(scope.receiptsPath)).toBe(priorReceipts);
+    const result = yield* Effect.result(
+      mutateTeamChecklist(scope, {
+        action: "update_item",
+        id,
+        status: "completed",
+        requireVerificationEvidence: true,
+      }),
+    );
+    expect(result._tag).toBe("Failure");
+  }).pipe(Effect.scoped, Effect.provide(damagedReceiptStoreLayer)),
+);
+
+it.effect.each([
+  { evicted: false, keyed: true, key: "initial", reordered: false },
+  { evicted: false, keyed: true, key: undefined, reordered: false },
+  { evicted: false, keyed: false, key: undefined, reordered: true },
+  { evicted: false, keyed: true, key: undefined, reordered: true },
+  { evicted: true, keyed: true, key: "initial", reordered: false },
+  { evicted: true, keyed: true, key: undefined, reordered: false },
+  { evicted: true, keyed: false, key: undefined, reordered: true },
+  { evicted: true, keyed: true, key: undefined, reordered: true },
+  { evicted: false, keyed: true, key: undefined, reordered: false, corrective: true },
+  { evicted: true, keyed: true, key: undefined, reordered: false, corrective: true },
+])(
+  "keeps equal-timestamp failure over replay ($evicted, $keyed, $key, $reordered, $corrective)",
+  ({ evicted, keyed, key, reordered, corrective }) =>
+    Effect.gen(function* () {
+      const scope = yield* teamScratchpadScope(teamThreadId);
+      const fs = yield* FileSystem.FileSystem;
+      const id = "replay";
+      const green = {
+        ...receiptForDamageTest,
+        checklistItemId: id,
+        ownerRole: "coder",
+        checks: [{ source: "test", exitCode: 0, editEpoch: 1, errorCount: 0, warningCount: 0 }],
+      } satisfies CompletionReceiptSummary;
+      const red = {
+        ...green,
+        id: "rcpt-replay-failure",
+        taskId: NodeId.make("node:replay-failure"),
+        status: "failed",
+      } satisfies CompletionReceiptSummary;
+      yield* mutateTeamChecklist(scope, { action: "set", items: [{ id, text: "Replay" }] });
+      for (const receipt of [green, red]) {
+        yield* recordTeamDelegatedTaskContext(scope, {
+          taskId: receipt.taskId,
+          childThreadId: receipt.childThreadId,
+          checklistItemId: id,
+          ownerRole: "coder",
+          baseSha: null,
+          ...(corrective && receipt === green
+            ? { fixForReviewTaskId: NodeId.make("review-1") }
+            : {}),
+        });
+      }
+      yield* recordTeamCompletionReceipt(
+        scope,
+        green,
+        keyed ? { terminalKey: "initial" } : undefined,
+      );
+      yield* recordTeamCompletionReceipt(scope, red, { terminalKey: "failed" });
+      if (corrective) {
+        yield* settleTeamDelegatedTask(scope, {
+          taskId: green.taskId,
+          terminalRunId: RunId.make("run:corrective"),
+          terminalStatus: "failed",
+          verbatimSummary: "Task ended",
+        });
+        for (let index = 0; index < 400; index++) {
+          yield* recordTeamDelegatedTaskContext(scope, {
+            taskId: NodeId.make(`node:replay-settled-${index}`),
+            childThreadId: null,
+            baseSha: null,
+          });
+        }
+        expect(yield* readTeamDelegatedTaskContext(scope, green.taskId)).toBeUndefined();
+      }
+      if (evicted) {
+        const unrelated = (index: number) => ({
+          ...receiptForDamageTest,
+          id: `rcpt-replay-unrelated-${index}`,
+          taskId: NodeId.make(`node:replay-unrelated-${index}`),
+          completedAt: "2026-12-12T00:00:00.000Z",
+        });
+        const envelope = JSON.parse(yield* fs.readFileString(scope.receiptsPath));
+        envelope.receipts.unshift(...Array.from({ length: 199 }, (_, index) => unrelated(index)));
+        yield* fs.writeFileString(scope.receiptsPath, JSON.stringify(envelope));
+        yield* recordTeamCompletionReceipt(scope, unrelated(199));
+        expect(
+          (yield* listTeamCompletionReceiptRecords(scope)).some(
+            ({ receipt }) => receipt.id === green.id,
+          ),
+        ).toBe(false);
+      }
+      const replay = reordered ? decodeCompletionReceiptSummary(green) : green;
+      const before = JSON.parse(yield* fs.readFileString(scope.receiptsPath));
+      yield* recordTeamCompletionReceipt(
+        scope,
+        replay,
+        key === undefined ? undefined : { terminalKey: key },
+      );
+      const after = JSON.parse(yield* fs.readFileString(scope.receiptsPath));
+      expect(after.nextSequence).toBe(before.nextSequence);
+      const close = mutateTeamChecklist(scope, {
+        action: "update_item",
+        id,
+        status: "completed",
+        enforceEvidenceGate: true,
+      });
+      expect((yield* Effect.flip(close)).message).toContain("latest implementation receipt");
+      yield* recordTeamCompletionReceipt(scope, green, { terminalKey: "rerun" });
+      expect((yield* close).items[0]?.status).toBe("completed");
+    }).pipe(Effect.scoped, Effect.provide(damagedReceiptStoreLayer)),
+);
+
+it.effect(
+  "replaces a keyed shared-checkout receipt when an unkeyed write changes its content",
+  () =>
+    Effect.gen(function* () {
+      const scope = yield* teamScratchpadScope(teamThreadId);
+      const initial = {
+        ...receiptForDamageTest,
+        headSha: receiptForDamageTest.baseSha,
+        files: [],
+        additions: 0,
+        checks: [],
+      } satisfies CompletionReceiptSummary;
+      const updated = {
+        ...initial,
+        headSha: "b".repeat(40),
+        files: ["src/feature.ts"],
+        additions: 1,
+        checks: [{ source: "test", exitCode: 0, editEpoch: 1, errorCount: 0, warningCount: 0 }],
+      } satisfies CompletionReceiptSummary;
+      yield* recordTeamCompletionReceipt(scope, initial, { terminalKey: "initial" });
+      const [before] = yield* listTeamCompletionReceiptRecords(scope);
+
+      expect(yield* recordTeamCompletionReceipt(scope, updated)).toEqual(updated);
+      const records = yield* listTeamCompletionReceiptRecords(scope);
+      expect(records).toHaveLength(1);
+      expect(records[0]?.receipt).toEqual(updated);
+      expect(records[0]?.sequence).toBe((before?.sequence ?? 0) + 1);
+    }).pipe(Effect.scoped, Effect.provide(damagedReceiptStoreLayer)),
+);
+
+it.live("keeps real checkout evidence current after receipt decoding and eviction", () =>
+  Effect.gen(function* () {
+    const scope = yield* teamScratchpadScope(teamThreadId);
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const { execute } = yield* GitVcsDriver.pipe(
+      Effect.provide(
+        gitLayer.pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+      ),
+    );
+    const git = (...args: string[]) =>
+      execute({ cwd: root, args, operation: "receipt checkout fixture" });
+    yield* git("init");
+    yield* fs.writeFileString(path.join(root, "tracked"), "base");
+    yield* git("add", "tracked");
+    yield* git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "base");
+    const baseSha = (yield* git("rev-parse", "HEAD")).stdout.trim();
+    yield* fs.writeFileString(path.join(root, "tracked"), "edit");
+    const revision = yield* captureCheckoutRevision(execute, root);
+    expect(revision).not.toBeNull();
+
+    const id = "canonical-checks";
+    const {
+      items: [item],
+    } = yield* mutateTeamChecklist(scope, {
+      action: "set",
+      items: [{ id, text: "Verify checkout", baseSha, verifyCmd: "npm test" }],
+    });
+    yield* recordTeamCompletionReceipt(scope, {
+      ...receiptForDamageTest,
+      checklistItemId: id,
+      ownerRole: "coder",
+      root,
+      baseSha,
+      headSha: baseSha,
+      files: ["tracked"],
+      finalEditEpoch: 1,
+      checks: [{ source: "test", exitCode: 0, editEpoch: 1, errorCount: 0, warningCount: 0 }],
+    });
+    const implementationKey = () =>
+      fs
+        .readFileString(scope.receiptsPath)
+        .pipe(
+          Effect.map((raw) => JSON.parse(raw).latestImplementationByItem[id].implementationKey),
+        );
+    const initialKey = yield* implementationKey();
+    const policy = checkoutPolicy(item!, root, []);
+    const token = yield* startCheckoutEvidence(scope, id, { root, policy });
+    yield* recordCheckoutEvidence(scope, id, {
+      root,
+      policy,
+      token,
+      evidence: {
+        ...revision!,
+        runId: "canonical-checks",
+        baseSha,
+        recordedAt: "2026-12-11T00:00:00.000Z",
+        outcome: "passed",
+        freshness: "current",
+      },
+    });
+    const services = Layer.mergeAll(
+      Layer.mock(GitVcsDriver)({ execute }),
+      Layer.mock(ThreadManagement.ThreadManagementService)({
+        getThreadShell: () =>
+          Effect.succeed({ ...liveThreadShell(teamThreadId), worktreePath: root }),
+      }),
+    );
+    const checklist = readTeamChecklist(scope).pipe(Effect.provide(services));
+    expect((yield* checklist).items[0]?.checkoutEvidence?.freshness).toBe("current");
+    for (let index = 0; index < 200; index++) {
+      yield* recordTeamCompletionReceipt(scope, {
+        ...receiptForDamageTest,
+        id: `rcpt-checkout-unrelated-${index}`,
+        taskId: NodeId.make(`node:checkout-unrelated-${index}`),
+      });
+    }
+    expect(
+      (yield* listTeamCompletionReceiptRecords(scope)).some(
+        ({ receipt }) => receipt.id === receiptForDamageTest.id,
+      ),
+    ).toBe(false);
+    expect(yield* implementationKey()).toBe(initialKey);
+    expect((yield* checklist).items[0]?.checkoutEvidence?.freshness).toBe("current");
+    const closed = yield* mutateTeamChecklist(scope, {
+      action: "update_item",
+      id,
+      status: "completed",
+    }).pipe(Effect.provide(services));
+    expect(closed.items[0]?.status).toBe("completed");
+  }).pipe(Effect.scoped, Effect.provide(damagedReceiptStoreLayer)),
+);
+
+it.effect.each(["roleless failure", "valid coder"] as const)(
+  "rejects receipt writes with unreadable task history for %s",
+  (scenario) =>
+    Effect.gen(function* () {
+      const scope = yield* teamScratchpadScope(teamThreadId);
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const id = "unreadable-history";
+      const failed = scenario === "roleless failure";
+      const { ownerRole: _ownerRole, ...fixture } = receiptForDamageTest;
+      const receipt = {
+        ...fixture,
+        checklistItemId: id,
+        ...(failed ? {} : { ownerRole: "coder" }),
+        status: failed ? "failed" : "passed",
+      } satisfies CompletionReceiptSummary;
+      yield* mutateTeamChecklist(scope, { action: "set", items: [{ id, text: "Check history" }] });
+      yield* recordTeamCompletionReceipt(scope, {
+        ...receipt,
+        id: "older-green",
+        taskId: NodeId.make("node:older-green"),
+        ownerRole: "coder",
+        status: "passed",
+        completedAt: "2026-11-01T00:00:00.000Z",
+      });
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId: receipt.taskId,
+        childThreadId: receipt.childThreadId,
+        checklistItemId: id,
+        baseSha: null,
+        ...(failed ? { fixForReviewTaskId: null } : { ownerRole: "coder" }),
+      });
+      const historyPath = path.join(scope.dir, "delegated-tasks.json");
+      const history = yield* fs.readFileString(historyPath);
+      const before = yield* fs.readFileString(scope.receiptsPath);
+      const write = recordTeamCompletionReceipt(scope, receipt);
+      const unreadableFs = {
+        ...fs,
+        readFileString: (file: string, encoding?: string) =>
+          file === historyPath
+            ? Effect.fail(
+                PlatformError.systemError({
+                  _tag: "PermissionDenied",
+                  module: "FileSystem",
+                  method: "readFileString",
+                  pathOrDescriptor: file,
+                  description: "Injected task history read failure",
+                }),
+              )
+            : fs.readFileString(file, encoding),
+      };
+      const error = yield* Effect.flip(
+        write.pipe(Effect.provideService(FileSystem.FileSystem, unreadableFs)),
+      );
+      expect(error.message).toContain(historyPath);
+      expect(yield* fs.readFileString(scope.receiptsPath)).toBe(before);
+      expect(yield* fs.readFileString(historyPath)).toBe(history);
+      yield* write;
+      const latest = JSON.parse(yield* fs.readFileString(scope.receiptsPath))
+        .latestImplementationByItem[id];
+      expect(latest).toMatchObject({
+        receiptId: receipt.id,
+        status: receipt.status,
+        verified: !failed,
+      });
+      const close = Effect.result(
+        mutateTeamChecklist(scope, {
+          action: "update_item",
+          id,
+          status: "completed",
+          enforceEvidenceGate: true,
+        }),
+      );
+      expect((yield* close)._tag).toBe(failed ? "Failure" : "Success");
+    }).pipe(Effect.scoped, Effect.provide(damagedReceiptStoreLayer)),
+);
+
+it.effect(
+  "rejects older green, legacy green, and reviewer receipts for a newer implementation",
+  () =>
+    Effect.gen(function* () {
+      const scope = yield* teamScratchpadScope(teamThreadId);
+      const id = "implementation";
+      yield* mutateTeamChecklist(scope, {
+        action: "set",
+        items: [{ id, text: "Implement feature" }],
+      });
+      const record = (
+        suffix: string,
+        completedAt: string,
+        fields: Partial<typeof receiptForDamageTest>,
+      ) =>
+        recordTeamCompletionReceipt(
+          scope,
+          {
+            ...receiptForDamageTest,
+            id: `rcpt-${suffix}`,
+            taskId: NodeId.make(`node:${suffix}`),
+            checklistItemId: id,
+            completedAt,
+            ...fields,
+          },
+          { patch: "+feature\n" },
+        );
+      yield* record("old-green", "2026-12-11T00:00:00.000Z", {
+        ownerRole: "coder",
+        files: ["feature.ts"],
+        finalEditEpoch: 1,
+        checks: [{ source: "test", editEpoch: 1, exitCode: 0, errorCount: 0, warningCount: 0 }],
+      });
+      yield* record("legacy-green", "2026-12-11T00:00:01.000Z", {
+        ownerRole: "coder",
+        files: ["feature.ts"],
+        checks: [{ source: "test", exitCode: 0, errorCount: 0, warningCount: 0 }],
+      });
+      yield* record("review-green", "2026-12-11T00:00:02.000Z", { ownerRole: "reviewer" });
+      yield* record("other-item", "2026-12-11T00:00:03.000Z", {
+        ownerRole: "coder",
+        checklistItemId: "other",
+      });
+      yield* record("red-as-green", "2026-12-11T00:00:04.000Z", {
+        ownerRole: "coder",
+        files: ["feature.ts"],
+        finalEditEpoch: 1,
+        checks: [{ source: "test", editEpoch: 1, exitCode: 1, errorCount: 1, warningCount: 0 }],
+      });
+      for (const [kind, receiptId] of [
+        ["completion_receipt", "rcpt-red-as-green"],
+        ["independent_review", "rcpt-review-green"],
+        ["diff_verified", "rcpt-other-item"],
+      ] as const) {
+        const result = yield* Effect.exit(
+          mutateTeamChecklist(scope, {
+            action: "update_item",
+            id,
+            status: "completed",
+            enforceEvidenceGate: true,
+            verificationEvidence: [
+              {
+                kind,
+                receiptId,
+                passed: true,
+                summary: "Claimed pass",
+                recordedAt: "2026-12-11T00:00:05.000Z",
+              },
+            ],
+          }),
+        );
+        expect(Exit.isFailure(result)).toBe(true);
+      }
+      expect((yield* readTeamChecklist(scope)).items[0]?.status).toBe("pending");
+      expect(
+        (yield* listTeamCompletionReceiptRecords(scope, { strict: true })).find(
+          ({ receipt }) => receipt.id === "rcpt-old-green",
+        )?.receipt,
+      ).toMatchObject({
+        finalEditEpoch: 1,
+        checks: [{ editEpoch: 1 }],
+      });
+    }).pipe(Effect.scoped, Effect.provide(damagedReceiptStoreLayer)),
+);
+
 it.effect.each([
   ["malformed JSON", "["],
   ["unexpected shape", '{"receipts":{}}'],
@@ -695,9 +2431,13 @@ it.effect.each([
     } else {
       if (Exit.isSuccess(result))
         throw new Error("Unverified receipt completed the checklist item");
+      const expectedMessage =
+        scenario === "previously linked patch" || scenario === "managed summary only"
+          ? "latest implementation receipt did not pass verification"
+          : "without passing";
       expect(Cause.squash(result.cause)).toHaveProperty(
         "message",
-        expect.stringContaining("without passing"),
+        expect.stringContaining(expectedMessage),
       );
       expect(after).toEqual(before);
     }
@@ -1278,6 +3018,196 @@ it.effect.each([
     }).pipe(Effect.scoped, Effect.provide(damagedReceiptStoreLayer)),
 );
 
+it.effect.each([
+  {
+    label: "coder",
+    ownerRole: "coder",
+    fixForReviewTaskId: undefined,
+    status: "passed",
+    expected: "in_progress",
+  },
+  {
+    label: "ordinary",
+    ownerRole: undefined,
+    fixForReviewTaskId: null,
+    status: "passed",
+    expected: "in_progress",
+  },
+  {
+    label: "corrective",
+    ownerRole: undefined,
+    fixForReviewTaskId: NodeId.make("node:review"),
+    status: "passed",
+    expected: "in_progress",
+  },
+  {
+    label: "ordinary failed",
+    ownerRole: undefined,
+    fixForReviewTaskId: null,
+    status: "failed",
+    expected: "in_progress",
+  },
+  {
+    label: "corrective failed",
+    ownerRole: undefined,
+    fixForReviewTaskId: NodeId.make("node:review"),
+    status: "failed",
+    expected: "in_progress",
+  },
+  {
+    label: "legacy",
+    ownerRole: undefined,
+    fixForReviewTaskId: undefined,
+    status: "passed",
+    expected: "completed",
+  },
+] as const)(
+  "settles $label tasks as $expected",
+  ({ ownerRole, fixForReviewTaskId, status, expected }) =>
+    Effect.gen(function* () {
+      const scope = yield* teamScratchpadScope(teamThreadId);
+      const id = "settlement-kind";
+      const { ownerRole: _role, ...receipt } = receiptForDamageTest;
+      const terminalRunId = RunId.make("run:settlement-kind");
+      yield* mutateTeamChecklist(scope, {
+        action: "set",
+        items: [
+          {
+            id,
+            text: "Settle implementation",
+            status: "in_progress",
+            ...(status === "failed" ? { baseSha: "a".repeat(40), verifyCmd: "npm test" } : {}),
+          },
+        ],
+      });
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId: receipt.taskId,
+        childThreadId: receipt.childThreadId,
+        checklistItemId: id,
+        baseSha: null,
+        ...(ownerRole === undefined ? {} : { ownerRole }),
+        ...(fixForReviewTaskId === undefined ? {} : { fixForReviewTaskId }),
+      });
+      yield* recordTeamCompletionReceipt(
+        scope,
+        {
+          ...receipt,
+          checklistItemId: id,
+          status,
+          ...(ownerRole === undefined ? {} : { ownerRole }),
+        },
+        { terminalKey: `${receipt.taskId}:${terminalRunId}:completed` },
+      );
+      yield* settleTeamDelegatedTask(scope, {
+        taskId: receipt.taskId,
+        terminalRunId,
+        terminalStatus: "completed",
+        receiptFinalized: true,
+        verbatimSummary: "Done",
+      });
+      expect((yield* readTeamChecklist(scope)).items[0]?.status).toBe(expected);
+    }).pipe(Effect.scoped, Effect.provide(damagedReceiptStoreLayer)),
+);
+
+it.effect.each(["dependency", "child", "partial implementation", "failed implementation"] as const)(
+  "handles reviewer settlement blocked by %s",
+  (blocker) =>
+    Effect.gen(function* () {
+      const scope = yield* teamScratchpadScope(teamThreadId);
+      const checklistItemId = "review-parent";
+      const taskId = receiptForDamageTest.taskId;
+      const terminalRunId = RunId.make("run:review-retry");
+      const blockedByEvidence =
+        blocker === "partial implementation" || blocker === "failed implementation";
+      yield* mutateTeamChecklist(scope, {
+        action: "set",
+        items: [
+          {
+            id: checklistItemId,
+            text: "Review parent",
+            status: "in_progress",
+            ...(blocker === "dependency" ? { dependsOn: ["review-prerequisite"] } : {}),
+          },
+          {
+            id: "review-prerequisite",
+            text: "Finish prerequisite",
+            ...(blocker === "child" ? { parentId: checklistItemId } : {}),
+            ...(blocker === "dependency" ? { status: "completed" as const } : {}),
+          },
+        ],
+      });
+      if (blocker === "dependency") {
+        yield* mutateTeamChecklist(scope, {
+          action: "update_item",
+          id: "review-prerequisite",
+          status: "pending",
+        });
+      }
+      yield* recordTeamDelegatedTaskContext(scope, {
+        taskId,
+        childThreadId: ownerA,
+        checklistItemId,
+        ownerRole: "reviewer",
+        baseSha: null,
+      });
+      yield* recordTeamCompletionReceipt(
+        scope,
+        {
+          ...receiptForDamageTest,
+          checklistItemId,
+        },
+        { terminalKey: `${taskId}:${terminalRunId}:completed` },
+      );
+      if (blockedByEvidence) {
+        yield* recordTeamCompletionReceipt(scope, {
+          ...receiptForDamageTest,
+          id: "rcpt-review-blocked-by-implementation",
+          taskId: NodeId.make("node:review-blocked-by-implementation"),
+          checklistItemId,
+          ownerRole: "coder",
+          status: blocker === "partial implementation" ? "partial" : "failed",
+          files: ["feature.ts"],
+        });
+      }
+      const settle = settleTeamDelegatedTask(scope, {
+        taskId,
+        terminalRunId,
+        terminalStatus: "completed",
+        verbatimSummary: "PASS\nApproved.",
+        receiptFinalized: true,
+      });
+      if (blockedByEvidence) {
+        yield* settle;
+        expect(
+          (yield* readTeamChecklist(scope)).items.find(({ id }) => id === checklistItemId)?.status,
+        ).toBe("in_progress");
+        expect(
+          (yield* readTeamDelegatedTaskContext(scope, taskId))?.checklistSettledKey,
+        ).toBeDefined();
+        return;
+      }
+      const premature = yield* Effect.result(settle);
+      expect(premature._tag).toBe("Failure");
+      if (premature._tag === "Failure") {
+        expect(premature.failure.message).toContain(
+          blocker === "child" ? "child subtasks" : "dependencies",
+        );
+      }
+      expect(
+        (yield* readTeamDelegatedTaskContext(scope, taskId))?.checklistSettledKey,
+      ).toBeUndefined();
+      yield* mutateTeamChecklist(scope, {
+        action: "update_item",
+        id: "review-prerequisite",
+        status: "completed",
+      });
+      yield* settle;
+      expect(
+        (yield* readTeamChecklist(scope)).items.find(({ id }) => id === checklistItemId)?.status,
+      ).toBe("completed");
+    }).pipe(Effect.scoped, Effect.provide(damagedReceiptStoreLayer)),
+);
+
 it.effect.each(["missing", "digest-mismatched"] as const)(
   "withholds a reviewer PASS for a %s saved patch without affecting other receipts",
   (damage) =>
@@ -1309,7 +3239,7 @@ it.effect.each(["missing", "digest-mismatched"] as const)(
         });
         yield* recordTeamCompletionReceipt(
           scope,
-          { ...receiptForDamageTest, id: `rcpt-${checklistItemId}`, taskId },
+          { ...receiptForDamageTest, id: `rcpt-${checklistItemId}`, taskId, checklistItemId },
           { patch: `+${checklistItemId}\n`, terminalKey: `${taskId}:${terminalRunId}:completed` },
         );
       }
@@ -2382,6 +4312,7 @@ it.effect(
 
         const fact1 = yield* mutateTeamScratchpad(scope, {
           action: "append",
+          checklistItemId: "session",
           author: "Inspector",
           heading: "Auth token check",
           note: "<thinking>internal scratch</thinking>Auth token expiry is validated in src/auth.ts.<thought>more internal</thought>",
@@ -2405,6 +4336,7 @@ it.effect(
         // 2. SHA-256 content dedup within same scope+root merges tags and increments version without growing file.
         const deduped = yield* mutateTeamScratchpad(scope, {
           action: "append",
+          checklistItemId: "session",
           author: "Coder",
           heading: "Auth token check",
           note: "  Auth   token expiry is validated in src/auth.ts. ",
@@ -2436,6 +4368,7 @@ it.effect(
 
         const rootBFact = yield* mutateTeamScratchpad(scope, {
           action: "append",
+          checklistItemId: "session",
           author: "Inspector",
           heading: "Billing root fact",
           note: "Auth token proxy in repo-b uses separate signing key.",
@@ -2445,6 +4378,12 @@ it.effect(
           files: ["src/billing.ts"],
         }).pipe(Effect.provide(configLayer));
         expect(rootBFact.deduplicated).toBe(false);
+        const linked = queryScratchpadRelevant(scope, {
+          checklistItemId: "session",
+          root: rootA,
+          query: "auth token",
+        }).pipe(Effect.provide(configLayer));
+        expect((yield* linked).entries.map((entry) => entry.metadata?.id)).toEqual([fact1.entryId]);
 
         const workspaceConstraint = yield* mutateTeamScratchpad(scope, {
           action: "append",
@@ -2539,6 +4478,7 @@ it.effect(
           Effect.provide(configLayer),
         );
         expect(afterEdit.entries?.map((e) => e.metadata?.id)).not.toContain(fact1.entryId);
+        expect((yield* linked).entries).toHaveLength(0);
 
         const afterEditWithStale = yield* readTeamScratchpadNotes(scope, {
           root: rootA,
@@ -2759,9 +4699,11 @@ it.effect(
             additions: 12,
             deletions: 2,
             status: "passed",
+            finalEditEpoch: 1,
             checks: [
               {
                 source: "test",
+                editEpoch: 1,
                 exitCode: 0,
                 errorCount: 0,
                 warningCount: 0,
@@ -3659,7 +5601,8 @@ it.effect(
             additions: 1,
             deletions: 0,
             status: "passed",
-            checks: [{ source: "test", exitCode: 0, errorCount: 0, warningCount: 0 }],
+            finalEditEpoch: 1,
+            checks: [{ source: "test", editEpoch: 1, exitCode: 0, errorCount: 0, warningCount: 0 }],
             completedAt: "2026-11-25T00:00:00.000Z",
           }),
         ).pipe(Effect.provide(configLayer));
@@ -4306,7 +6249,8 @@ it.effect(
             additions: 3,
             deletions: 1,
             status: "passed",
-            checks: [{ source: "test", exitCode: 0, errorCount: 0, warningCount: 0 }],
+            finalEditEpoch: 1,
+            checks: [{ source: "test", editEpoch: 1, exitCode: 0, errorCount: 0, warningCount: 0 }],
             completedAt: "2026-11-25T00:11:00.000Z",
           }),
         ).pipe(Effect.provide(configLayer));

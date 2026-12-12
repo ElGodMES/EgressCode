@@ -12,6 +12,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
+import * as Semaphore from "effect/Semaphore";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -57,15 +58,22 @@ import { recordSimRunOutcomeBestEffort } from "../simMemory/simRunOutcomeHelpers
 import { isIndependentReviewerRole } from "../mcp/delegatedTaskModes.ts";
 import {
   assertConfinedTeamFile,
+  checkoutPolicy,
+  computeSiblingExemptFiles,
   findTeamDelegatedTaskContextByChildThread,
   normalizeRootErrorSignature,
   persistTeamCandidateAttempt,
+  cancelCheckoutEvidence,
+  isCheckoutAttemptActive,
   readChecklistSourceDirectory,
   readTeamCandidateIndex,
   readTeamChecklist,
   recordChecklistVerificationAttempt,
+  recordCheckoutEvidenceWithResult,
   sha256Hex,
+  startCheckoutEvidence,
   teamScratchpadScope,
+  type CheckoutAttemptFence,
   type TeamScratchpadChecklistItem,
   type TeamScratchpadScope,
 } from "../teamScratchpadStore.ts";
@@ -92,6 +100,7 @@ import {
   type SealedSnapshot,
   type SnapshotSelectionBinding,
 } from "./candidateSnapshot.ts";
+import { captureCheckoutRevision } from "./checkoutRevision.ts";
 import {
   isChangedFileInChecklistScope,
   scanForbiddenDiffPatterns,
@@ -773,64 +782,6 @@ function deriveScopedRootErrorSignature(
   return normalizeRootErrorSignature(`${command} exit code ${exitCode}`);
 }
 
-const WINDOWS_DRIVE_ROOT_RE = /^[A-Za-z]:\//;
-const WINDOWS_UNC_ROOT_RE = /^\/\/[^/]+\/[^/]+/;
-
-function normalizeChecklistItemRoot(
-  rawRoot: string | undefined,
-  platform: NodeJS.Platform,
-): string | undefined {
-  if (rawRoot === undefined) return undefined;
-  const trimmed = rawRoot.trim();
-  if (trimmed.length === 0) return undefined;
-  const slashes = trimmed.replace(/\\/g, "/");
-  let prefix = "";
-  let prefixNeedsSlash = false;
-  let rest = slashes;
-  let caseInsensitive = platform === "win32";
-  if (WINDOWS_DRIVE_ROOT_RE.test(slashes)) {
-    prefix = slashes.slice(0, 3);
-    rest = slashes.slice(3);
-    caseInsensitive = true;
-  } else {
-    const uncMatch = WINDOWS_UNC_ROOT_RE.exec(slashes);
-    if (uncMatch !== null) {
-      prefix = uncMatch[0];
-      prefixNeedsSlash = true;
-      rest = slashes.slice(prefix.length);
-      caseInsensitive = true;
-    } else if (slashes.startsWith("/")) {
-      prefix = "/";
-      rest = slashes.slice(1);
-      caseInsensitive = false;
-    }
-  }
-  const parts: Array<string> = [];
-  for (const segment of rest.split("/")) {
-    if (segment.length === 0 || segment === ".") continue;
-    if (segment === "..") {
-      if (parts.length > 0 && parts[parts.length - 1] !== "..") {
-        parts.pop();
-      } else if (prefix.length === 0) {
-        parts.push("..");
-      }
-      continue;
-    }
-    parts.push(segment);
-  }
-  const collapsed =
-    prefix.length === 0
-      ? parts.length === 0
-        ? "."
-        : parts.join("/")
-      : parts.length === 0
-        ? prefix
-        : prefixNeedsSlash
-          ? `${prefix}/${parts.join("/")}`
-          : `${prefix}${parts.join("/")}`;
-  return caseInsensitive ? collapsed.toLowerCase() : collapsed;
-}
-
 interface LinkedChecklistItemSnapshot {
   readonly id: string;
   readonly files?: ReadonlyArray<string>;
@@ -891,6 +842,8 @@ export interface VerificationProtocolOptions {
   readonly teamScope?: TeamScratchpadScope;
   readonly checklistItemId?: string;
   readonly callerThreadId?: ThreadId;
+  readonly leaderCheckoutRoot?: string;
+  readonly readLeaderCheckoutRoot?: Effect.Effect<string | undefined>;
   readonly isIndependentReviewer?: boolean;
   readonly isolation?: "worktree" | "shared";
   readonly checklistItem?: LinkedChecklistItemSnapshot;
@@ -1281,20 +1234,7 @@ const authorizeCandidateBinding = Effect.fn("CandidateVerification.authorize")(f
     }
   }
   const platform = yield* HostProcess.Platform;
-  const itemRoot = normalizeChecklistItemRoot(item.root, platform);
-  const exemptFiles = [
-    ...new Set(
-      checklist.items
-        .filter(
-          (sibling) =>
-            sibling.id !== item.id &&
-            sibling.status === "completed" &&
-            normalizeChecklistItemRoot(sibling.root, platform) === itemRoot,
-        )
-        .flatMap((sibling) => sibling.files ?? [])
-        .filter((file) => file.trim().length > 0),
-    ),
-  ];
+  const exemptFiles = computeSiblingExemptFiles(item, checklist.items, platform);
   return { item, exemptFiles };
 });
 
@@ -2109,10 +2049,24 @@ export const makeCandidateVerificationBackend = Effect.gen(function* () {
   return CandidateVerificationBackend.of({ verify, readReceipt, readArtifactPage });
 });
 
+type VerificationRunState = "running" | "cancelling" | "published";
+
 interface ActiveVerificationRun {
+  readonly publishGate: Semaphore.Semaphore;
+  readonly runStateRef: Ref.Ref<VerificationRunState>;
   readonly fiber: Fiber.Fiber<ReviewVerifyDiffResult, ReviewVerificationError>;
   readonly cancelled: Ref.Ref<boolean>;
 }
+
+const beginVerificationCancellation = (active: ActiveVerificationRun) =>
+  active.publishGate.withPermits(1)(
+    Effect.gen(function* () {
+      if ((yield* Ref.get(active.runStateRef)) === "published") return false;
+      yield* Ref.set(active.runStateRef, "cancelling");
+      yield* Ref.set(active.cancelled, true);
+      return true;
+    }),
+  );
 
 export class ReviewVerificationService extends Context.Service<
   ReviewVerificationService,
@@ -2169,7 +2123,9 @@ export const make = Effect.gen(function* () {
       yield* Effect.forEach(
         entries,
         (entry) =>
-          Ref.set(entry.cancelled, true).pipe(Effect.andThen(Fiber.interrupt(entry.fiber))),
+          Effect.gen(function* () {
+            if (yield* beginVerificationCancellation(entry)) yield* Fiber.interrupt(entry.fiber);
+          }),
         { concurrency: "unbounded", discard: true },
       );
     }),
@@ -3121,27 +3077,22 @@ export const make = Effect.gen(function* () {
       options?.checklistItem?.id;
 
     let linkedItem: LinkedChecklistItemSnapshot | undefined = options?.checklistItem;
+    let storedItem: TeamScratchpadChecklistItem | undefined;
     if (teamScope !== undefined && checklistItemId !== undefined) {
-      const checklist = yield* readTeamChecklist(teamScope).pipe(
+      const checklist = yield* readTeamChecklist(teamScope, { projectEvidence: false }).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
         Effect.orElseSucceed(() => undefined),
       );
       const matched = checklist?.items.find((entry) => entry.id === checklistItemId);
       if (matched !== undefined) {
+        storedItem = matched;
         const hostPlatform = yield* HostProcess.Platform;
-        const matchedRoot = normalizeChecklistItemRoot(matched.root, hostPlatform);
-        const siblingExemptFiles: Array<string> = [];
-        const seenExemptFiles = new Set<string>();
-        for (const sibling of checklist?.items ?? []) {
-          if (sibling.id === matched.id || sibling.status !== "completed") continue;
-          if (normalizeChecklistItemRoot(sibling.root, hostPlatform) !== matchedRoot) continue;
-          for (const file of sibling.files ?? []) {
-            if (file.trim().length === 0 || seenExemptFiles.has(file)) continue;
-            seenExemptFiles.add(file);
-            siblingExemptFiles.push(file);
-          }
-        }
+        const siblingExemptFiles = computeSiblingExemptFiles(
+          matched,
+          checklist?.items ?? [],
+          hostPlatform,
+        );
         const resolvedBaseSha = matched.baseSha ?? delegatedTask?.baseSha ?? undefined;
         linkedItem = {
           id: matched.id,
@@ -3161,6 +3112,8 @@ export const make = Effect.gen(function* () {
       checklistItemId,
       isIndependentReviewer,
       linkedItem,
+      storedItem,
+      callerThreadId,
       isolation: options?.isolation,
     };
   });
@@ -3263,6 +3216,7 @@ export const make = Effect.gen(function* () {
     readonly evidenceKind: VerificationEvidence["kind"];
     readonly summary: string;
     readonly command?: string | undefined;
+    readonly checkoutAttemptFence?: CheckoutAttemptFence;
   }) {
     const { teamScope, checklistItemId, isIndependentReviewer, linkedItem, isolation } =
       params.protocolContext;
@@ -3284,19 +3238,23 @@ export const make = Effect.gen(function* () {
       recordedAt,
     };
 
-    const attempt = yield* recordChecklistVerificationAttempt(teamScope, {
-      id: checklistItemId,
-      passed: params.passed,
-      ...(!params.passed && params.rootErrorSignature.length > 0
-        ? { rootErrorSignature: params.rootErrorSignature }
-        : {}),
-      evidence,
-    }).pipe(
+    const attempt = yield* recordChecklistVerificationAttempt(
+      teamScope,
+      {
+        id: checklistItemId,
+        passed: params.passed,
+        ...(!params.passed && params.rootErrorSignature.length > 0
+          ? { rootErrorSignature: params.rootErrorSignature }
+          : {}),
+        evidence,
+      },
+      params.checkoutAttemptFence,
+    ).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
       Effect.orElseSucceed(() => undefined),
     );
-    if (attempt === undefined) return undefined;
+    if (attempt === undefined || attempt.superseded) return undefined;
 
     const baseSha = attempt.item.baseSha ?? linkedItem?.baseSha;
     const rollbackSkippedEntries =
@@ -3313,6 +3271,7 @@ export const make = Effect.gen(function* () {
 
     return {
       rollbackSkippedEntries,
+      checkoutEvidence: attempt.checkoutEvidence,
       circuitBreakerTripped: attempt.circuitBreakerTripped,
       circuitBreakerJustTripped: attempt.circuitBreakerJustTripped,
       circuitBreakerSummary: attempt.item.circuitBreakerSummary,
@@ -3338,6 +3297,13 @@ export const make = Effect.gen(function* () {
           detail: `Invalid scoped verification path "${normalized.invalidPath}": ${normalized.reason}`,
         });
       }
+      if (normalized.paths.length === 0) {
+        return yield* new ReviewVerificationError({
+          operation: "ReviewVerificationService.verifyDiff",
+          detail:
+            "Explicit 'paths' selection must contain at least one path; omit 'paths' to verify the full diff.",
+        });
+      }
       normalizedPaths = normalized.paths;
     }
 
@@ -3356,6 +3322,10 @@ export const make = Effect.gen(function* () {
     // The display cap must not hide the non-typecheck error that keys a strike signature.
     let firstNonTypecheckError: ReviewDiagnosticItem | undefined;
     let currentSource: ReviewDiagnosticSource | null = null;
+    let cancelAttempt: Effect.Effect<void, ReviewVerificationError> = Effect.void;
+    const cancelledRef = yield* Ref.make(false);
+    const publishGate = yield* Semaphore.make(1);
+    const runStateRef = yield* Ref.make<VerificationRunState>("running");
     let currentStepStartMs = 0;
 
     const appendDiagnostics = (
@@ -3445,11 +3415,114 @@ export const make = Effect.gen(function* () {
         input.checklistItemId,
       );
       const linkedItem = protocolContext.linkedItem;
-      const explicitPaths =
-        normalizedPaths !== undefined && normalizedPaths.length > 0 ? normalizedPaths : undefined;
-      const hasExplicitPaths = explicitPaths !== undefined;
+      const explicitPaths = normalizedPaths;
+      const hasExplicitPaths = normalizedPaths !== undefined;
       // Only a full diff run can record a checklist attempt or SIM outcome.
       const isPartialRun = hasExplicitPaths || input.scopedOnly === true;
+      const { storedItem, teamScope, callerThreadId } = protocolContext;
+      const leaderRoot = options?.leaderCheckoutRoot;
+      const pinnedCmd = storedItem?.verifyCmd?.trim();
+      const pinnedBase = storedItem?.baseSha;
+      const checkoutAttempt = yield* Effect.gen(function* () {
+        if (
+          teamScope === undefined ||
+          callerThreadId !== teamScope.teamThreadId ||
+          protocolContext.isIndependentReviewer ||
+          storedItem === undefined ||
+          isPartialRun ||
+          input.verifyCmd !== undefined ||
+          input.baseRef !== undefined ||
+          pinnedCmd === undefined ||
+          pinnedCmd.length === 0 ||
+          pinnedBase === undefined ||
+          !FULL_HEX_SHA_RE.test(pinnedBase) ||
+          leaderRoot === undefined ||
+          candidateCwd !== leaderRoot
+        )
+          return undefined;
+        const attempt = {
+          policy: checkoutPolicy(storedItem, leaderRoot, linkedItem?.exemptFiles),
+          root: leaderRoot,
+        };
+        const provideStore = <A, E>(
+          effect: Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>,
+        ) =>
+          effect.pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+          );
+        const fence = yield* Effect.uninterruptible(
+          Effect.gen(function* () {
+            const token = yield* provideStore(
+              startCheckoutEvidence(teamScope, storedItem.id, attempt),
+            ).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ReviewVerificationError({
+                    operation: "ReviewVerificationService.startCheckoutEvidence",
+                    detail: cause.message,
+                    cause,
+                  }),
+              ),
+            );
+            cancelAttempt = provideStore(
+              cancelCheckoutEvidence(teamScope, storedItem.id, token),
+            ).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ReviewVerificationError({
+                    operation: "ReviewVerificationService.cancelCheckoutEvidence",
+                    detail: cause.message,
+                    cause,
+                  }),
+              ),
+              Effect.uninterruptible,
+            );
+            return { ...attempt, token };
+          }),
+        );
+        const revision = yield* provideStore(captureCheckoutRevision(git.execute, leaderRoot));
+        const revalidateEvidence = (
+          evidence: NonNullable<ReviewVerifyDiffResult["checkoutEvidence"]>,
+        ) =>
+          provideStore(
+            Effect.gen(function* () {
+              const readDestination = options?.readLeaderCheckoutRoot;
+              if (readDestination !== undefined && (yield* readDestination) !== evidence.root) {
+                return { ...evidence, freshness: "stale" as const };
+              }
+              const current = yield* captureCheckoutRevision(git.execute, evidence.root);
+              if (current === null) return { ...evidence, freshness: "unknown" as const };
+              if (
+                current.headSha !== evidence.headSha ||
+                current.digest !== evidence.digest ||
+                (readDestination !== undefined && (yield* readDestination) !== evidence.root)
+              ) {
+                return { ...evidence, freshness: "stale" as const };
+              }
+              return evidence;
+            }),
+          );
+        const publicationFence = { ...fence, revalidateEvidence };
+        const isActive = provideStore(
+          isCheckoutAttemptActive(teamScope, storedItem.id, fence),
+        ).pipe(Effect.orElseSucceed(() => false));
+        const record = (evidence: NonNullable<ReviewVerifyDiffResult["checkoutEvidence"]>) =>
+          provideStore(
+            recordCheckoutEvidenceWithResult(teamScope, storedItem.id, {
+              ...publicationFence,
+              evidence,
+            }),
+          ).pipe(Effect.orElseSucceed(() => undefined));
+        return {
+          fence: publicationFence,
+          isActive,
+          record,
+          revision,
+          baseSha: pinnedBase,
+          command: pinnedCmd,
+        };
+      });
       const diffWorkspace = yield* loadDiffWorkspace(
         candidateCwd,
         input.baseRef,
@@ -3813,9 +3886,10 @@ export const make = Effect.gen(function* () {
         currentSource = null;
       }
 
-      const verifyCmd = input.verifyCmd ?? options?.checklistVerifyCmd;
+      const checklistCommand = storedItem?.verifyCmd ?? options?.checklistVerifyCmd;
+      const verifyCmd = input.verifyCmd ?? checklistCommand;
       const skipChecklistCommand =
-        isPartialRun && input.verifyCmd === undefined && options?.checklistVerifyCmd !== undefined;
+        isPartialRun && input.verifyCmd === undefined && checklistCommand !== undefined;
       const normalizedVerifyCmd = skipChecklistCommand
         ? {
             kind: "skip" as const,
@@ -3975,20 +4049,148 @@ export const make = Effect.gen(function* () {
               : completedChecks,
           )
         : "";
-      const breakerOutcome = !recordsOutcome
-        ? undefined
-        : yield* recordVerificationProtocolOutcome({
-            protocolContext,
-            effectiveRoot,
-            passed: !anyFailed,
-            rootErrorSignature,
-            evidenceKind: "diff_verified",
-            summary: anyFailed
-              ? rootErrorSignature || "verifyDiff failed"
-              : `verifyDiff passed (${completedChecks.length} checks)`,
+      currentSource = null;
+      const activeBeforeSim = checkoutAttempt === undefined || (yield* checkoutAttempt.isActive);
+      if (
+        activeBeforeSim &&
+        !(yield* Ref.get(cancelledRef)) &&
+        recordsOutcome &&
+        options?.isIndependentReviewer !== true &&
+        options?.verifiedRun !== undefined &&
+        (anyFailed || completedChecks.length > 0)
+      ) {
+        const result = anyFailed ? "fail" : "pass";
+        const digest = sha256Hex(
+          encodeVerifyEvidenceKey({
+            cwd: effectiveRoot,
+            baseRef: input.baseRef ?? null,
+            paths: input.paths ?? [],
             command:
               normalizedVerifyCmd?.kind === "run" ? normalizedVerifyCmd.command : "ec_verify_diff",
-          });
+          }),
+        ).slice(0, 24);
+        yield* recordSimRunOutcomeBestEffort(simMemoryOption, options.verifiedRun, {
+          source: "verify",
+          key: `verify_diff:${result}:${digest}`,
+          result,
+          summary: anyFailed
+            ? rootErrorSignature || "verifyDiff failed"
+            : `verifyDiff passed (${completedChecks.length} checks)`,
+          at: DateTime.formatIso(yield* DateTime.now),
+        });
+      }
+      if (yield* Ref.get(cancelledRef)) return yield* Effect.interrupt;
+      const pendingCheckoutEvidence = yield* Effect.gen(function* () {
+        if (
+          checkoutAttempt?.revision == null ||
+          diffWorkspace.worktreeState !== "available" ||
+          effectiveRoot !== checkoutAttempt.revision.root ||
+          normalizedVerifyCmd?.kind !== "run" ||
+          normalizedVerifyCmd.strippedToolCalls ||
+          verifyCmd?.trim() !== checkoutAttempt.command
+        )
+          return undefined;
+        const commandCheck = completedChecks.find(({ source }) => source === "verify_cmd");
+        if (commandCheck === undefined) return undefined;
+        const before = checkoutAttempt.revision;
+        const afterRoot =
+          options?.readLeaderCheckoutRoot === undefined
+            ? leaderRoot
+            : yield* options.readLeaderCheckoutRoot;
+        const after =
+          afterRoot === before.root
+            ? yield* captureCheckoutRevision(git.execute, before.root).pipe(
+                Effect.provideService(Path.Path, path),
+              )
+            : null;
+        const postCaptureRoot =
+          options?.readLeaderCheckoutRoot === undefined
+            ? leaderRoot
+            : yield* options.readLeaderCheckoutRoot;
+        const outcome = anyFailed ? ("failed" as const) : ("passed" as const);
+        const allChecksPassed = completedChecks.every(
+          (check) =>
+            check.status === "skipped" ||
+            (check.status === "passed" && check.exitCode === 0 && check.errorCount === 0),
+        );
+        const freshness =
+          afterRoot !== before.root || postCaptureRoot !== before.root
+            ? ("stale" as const)
+            : after === null
+              ? ("unknown" as const)
+              : after.digest !== before.digest ||
+                  outcome === "failed" ||
+                  !allChecksPassed ||
+                  commandCheck.status !== "passed" ||
+                  commandCheck.exitCode !== 0
+                ? ("stale" as const)
+                : ("current" as const);
+        const evidence = {
+          runId: input.runId,
+          root: TrimmedNonEmptyString.make(before.root),
+          baseSha: TrimmedNonEmptyString.make(checkoutAttempt.baseSha),
+          headSha: TrimmedNonEmptyString.make(before.headSha),
+          digest: before.digest,
+          recordedAt: DateTime.formatIso(yield* DateTime.now),
+          outcome,
+          freshness,
+        };
+        return evidence;
+      });
+      const completedAt = DateTime.formatIso(yield* DateTime.now);
+      const attemptActive = checkoutAttempt === undefined || (yield* checkoutAttempt.isActive);
+      const publication = yield* Effect.uninterruptible(
+        publishGate.withPermits(1)(
+          Effect.gen(function* () {
+            if ((yield* Ref.get(runStateRef)) !== "running" || (yield* Ref.get(cancelledRef))) {
+              return undefined;
+            }
+            let evidence = pendingCheckoutEvidence;
+            if (
+              evidence?.freshness === "current" &&
+              options?.readLeaderCheckoutRoot !== undefined
+            ) {
+              const publishRoot = yield* options.readLeaderCheckoutRoot;
+              if (publishRoot !== evidence.root) evidence = { ...evidence, freshness: "stale" };
+            }
+            const breakerOutcome =
+              !recordsOutcome || !attemptActive
+                ? undefined
+                : yield* recordVerificationProtocolOutcome({
+                    protocolContext,
+                    ...(checkoutAttempt === undefined
+                      ? {}
+                      : {
+                          checkoutAttemptFence: {
+                            ...checkoutAttempt.fence,
+                            ...(evidence === undefined ? {} : { evidence }),
+                          },
+                        }),
+                    effectiveRoot,
+                    passed: !anyFailed,
+                    rootErrorSignature,
+                    evidenceKind: "diff_verified",
+                    summary: anyFailed
+                      ? rootErrorSignature || "verifyDiff failed"
+                      : `verifyDiff passed (${completedChecks.length} checks)`,
+                    command:
+                      normalizedVerifyCmd?.kind === "run"
+                        ? normalizedVerifyCmd.command
+                        : "ec_verify_diff",
+                  });
+            const checkoutEvidence =
+              !attemptActive || evidence === undefined
+                ? undefined
+                : recordsOutcome
+                  ? breakerOutcome?.checkoutEvidence
+                  : yield* checkoutAttempt!.record(evidence);
+            yield* Ref.set(runStateRef, "published");
+            return { breakerOutcome, checkoutEvidence };
+          }),
+        ),
+      );
+      if (publication === undefined) return yield* Effect.interrupt;
+      const { breakerOutcome, checkoutEvidence } = publication;
       if (
         anyFailed &&
         breakerOutcome !== undefined &&
@@ -4021,33 +4223,6 @@ export const make = Effect.gen(function* () {
         }
       }
 
-      const completedAt = DateTime.formatIso(yield* DateTime.now);
-      if (
-        recordsOutcome &&
-        options?.isIndependentReviewer !== true &&
-        options?.verifiedRun !== undefined &&
-        (anyFailed || completedChecks.length > 0)
-      ) {
-        const result = anyFailed ? "fail" : "pass";
-        const digest = sha256Hex(
-          encodeVerifyEvidenceKey({
-            cwd: effectiveRoot,
-            baseRef: input.baseRef ?? null,
-            paths: input.paths ?? [],
-            command:
-              normalizedVerifyCmd?.kind === "run" ? normalizedVerifyCmd.command : "ec_verify_diff",
-          }),
-        ).slice(0, 24);
-        yield* recordSimRunOutcomeBestEffort(simMemoryOption, options.verifiedRun, {
-          source: "verify",
-          key: `verify_diff:${result}:${digest}`,
-          result,
-          summary: anyFailed
-            ? rootErrorSignature || "verifyDiff failed"
-            : `verifyDiff passed (${completedChecks.length} checks)`,
-          at: completedAt,
-        });
-      }
       return {
         runId: input.runId,
         cwd: input.cwd,
@@ -4064,16 +4239,27 @@ export const make = Effect.gen(function* () {
             }
           : {}),
         ...(isPartialRun ? { partial: true } : {}),
+        ...(checkoutEvidence === undefined ? {} : { checkoutEvidence }),
       } satisfies ReviewVerifyDiffResult;
     });
 
-    const cancelledRef = yield* Ref.make(false);
     const fiber = yield* Effect.forkDetach(runWorkflow);
-    activeRuns.set(input.runId, { fiber, cancelled: cancelledRef });
+    activeRuns.set(input.runId, { fiber, cancelled: cancelledRef, publishGate, runStateRef });
 
     const exit = yield* Fiber.await(fiber).pipe(
       Effect.onInterrupt(() =>
-        Ref.set(cancelledRef, true).pipe(Effect.andThen(Fiber.interrupt(fiber))),
+        Effect.gen(function* () {
+          const cancelling = yield* beginVerificationCancellation({
+            fiber,
+            cancelled: cancelledRef,
+            publishGate,
+            runStateRef,
+          });
+          if (cancelling) {
+            yield* Fiber.interrupt(fiber);
+            yield* cancelAttempt.pipe(Effect.ignore);
+          }
+        }),
       ),
       Effect.ensuring(
         Effect.sync(() => {
@@ -4084,12 +4270,11 @@ export const make = Effect.gen(function* () {
       ),
     );
 
-    if (Exit.isSuccess(exit)) {
-      return exit.value;
-    }
-
     const wasCancelled = yield* Ref.get(cancelledRef);
-    if (wasCancelled || Cause.hasInterruptsOnly(exit.cause)) {
+    if (Exit.isSuccess(exit) && !wasCancelled) return exit.value;
+
+    if (wasCancelled || (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))) {
+      yield* cancelAttempt;
       const nowMs = yield* Clock.currentTimeMillis;
       if (currentSource !== null) {
         completedChecks.push({
@@ -4114,6 +4299,7 @@ export const make = Effect.gen(function* () {
       };
     }
 
+    if (Exit.isSuccess(exit)) return exit.value;
     const errorOption = Cause.findErrorOption(exit.cause);
     if (Option.isSome(errorOption)) {
       return yield* errorOption.value;
@@ -4132,10 +4318,15 @@ export const make = Effect.gen(function* () {
     if (!active) {
       return { runId: input.runId, cancelled: false };
     }
-    activeRuns.delete(input.runId);
-    yield* Ref.set(active.cancelled, true);
-    yield* Fiber.interrupt(active.fiber);
-    return { runId: input.runId, cancelled: true };
+    const cancelled = yield* Effect.uninterruptible(
+      Effect.gen(function* () {
+        const cancelling = yield* beginVerificationCancellation(active);
+        if (activeRuns.get(input.runId) === active) activeRuns.delete(input.runId);
+        if (cancelling) yield* Fiber.interrupt(active.fiber);
+        return cancelling;
+      }),
+    );
+    return { runId: input.runId, cancelled };
   });
 
   const resolveEnclosingWorkspaceRoot = Effect.fn(

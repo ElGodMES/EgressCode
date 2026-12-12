@@ -202,13 +202,37 @@ function countHeader(label: string, flagsText: string | undefined): ToolWorkspac
 }
 
 const SEARCH_HEADER = /^(\d+\/\d+ hits)(?:, (.+))?$/;
+const SEARCH_FILES_HEADER =
+  /^(\d+\/\d+ files)(?:, (\d+ hits \(count, first line, path\)))?(?:, (.+))?$/;
+const SEARCH_FILE_MATCH = /^(\d+) (L\d+) (.+)$/;
 const SEARCH_HIT = /^ {2}(\d+):(\d+)\|(?: (.*))?$/;
 const SEARCH_CONTEXT = /^ {2}(\d+)-(?: (.*))?$/;
 const SEARCH_SCOPE = /^ {2}\[(.+)\]$/;
 
+function parseSearchFiles(lines: ReadonlyArray<string>): ParsedBody | null {
+  const head = SEARCH_FILES_HEADER.exec(lines[0] ?? "");
+  if (!head?.[1]) return null;
+  const header = countHeader(head[1], head[3]);
+  const rows: Row[] = [];
+  for (const line of lines.slice(1)) {
+    if (line === "") return null;
+    if (head[2] === undefined) {
+      rows.push({ kind: "file", path: line });
+      continue;
+    }
+    const match = SEARCH_FILE_MATCH.exec(line);
+    if (!match?.[3]) return null;
+    const count = match[1];
+    const detail = `${count} ${count === "1" ? "hit" : "hits"}, ${match[2]}`;
+    rows.push({ kind: "file", path: match[3], detail });
+  }
+  const flags = head[2] ? [parseHeaderFlag(head[2]), ...header.flags] : header.flags;
+  return { header: { ...header, flags }, rows };
+}
+
 function parseSearch(lines: ReadonlyArray<string>): ParsedBody | null {
   const head = SEARCH_HEADER.exec(lines[0] ?? "");
-  if (!head?.[1]) return null;
+  if (!head?.[1]) return parseSearchFiles(lines);
   const rows: Row[] = [];
   let inFile = false;
   for (const line of lines.slice(1)) {
@@ -236,20 +260,27 @@ function parseSearch(lines: ReadonlyArray<string>): ParsedBody | null {
   return { header: countHeader(head[1], head[2]), rows };
 }
 
-const MAP_HEADER = /^(.+) \((\d+ files), (\d+ dirs), (depth \d+)(, truncated)?\)$/;
+const MAP_HEADER =
+  /^(?<path>.+?) \((?<files>\d+ files), (?<dirs>\d+ dirs), (?<depth>depth \d+)(?:, (?<truncation>truncated|walk truncated))?(?:, (?<overview>overview: narrow with path or set depth))?(?:, parent=(?<parent>.+?))?(?:, (?<cursor>next_cursor=\d+))?\)$/;
 const MAP_ROOT = /^([*-]) (.+?) {2}(.+)$/;
 
+function isMapRootContinuation(line: string | undefined): boolean {
+  const path = MAP_ROOT.exec(line ?? "")?.[3];
+  // Without the section marker, only absolute root paths distinguish these from tree rows.
+  return path !== undefined && /^(?:[/\\]|[A-Za-z]:[/\\])/.test(path);
+}
+
 function parseMap(lines: ReadonlyArray<string>): ParsedBody | null {
-  const head = MAP_HEADER.exec(lines[0] ?? "");
-  if (!head?.[1] || !head[2] || !head[3] || !head[4]) return null;
-  const flags: ToolDiffHeaderFlag[] = [head[2], head[3], head[4]].map((value) => ({
-    key: null,
-    value,
-    kind: "muted",
-  }));
-  if (head[5]) flags.push({ key: null, value: "truncated", kind: "warning" });
+  const head = MAP_HEADER.exec(lines[0] ?? "")?.groups;
+  if (!head?.path || !head.files || !head.dirs || !head.depth) return null;
+  const { path, files, dirs, depth, truncation, overview, parent, cursor } = head;
+  const flags = [files, dirs, depth].map(parseHeaderFlag);
+  if (truncation) flags.push({ key: null, value: truncation, kind: "warning" });
+  if (overview) flags.push(parseHeaderFlag(overview));
+  if (parent) flags.push({ key: "parent", value: parent, kind: "muted" });
+  if (cursor) flags.push(parseHeaderFlag(cursor));
   const rows: Row[] = [];
-  let inRoots = false;
+  let inRoots = isMapRootContinuation(lines[1]);
   for (let index = 1; index < lines.length; index += 1) {
     const line = lines[index] ?? "";
     if (inRoots) {
@@ -258,10 +289,15 @@ function parseMap(lines: ReadonlyArray<string>): ParsedBody | null {
       rows.push({ kind: "root", selected: root[1] === "*", label: root[2], path: root[3] });
       continue;
     }
-    if (line === "") {
-      if (lines[index + 1] !== "roots") return null;
+    if (line === "" && lines[index + 1] !== "roots") return null;
+    if (
+      line === "" ||
+      (index === 1 &&
+        line === "roots" &&
+        (isMapRootContinuation(lines[2]) || (lines.length === 2 && cursor !== undefined)))
+    ) {
       inRoots = true;
-      index += 1;
+      if (line === "") index += 1;
       rows.push({ kind: "section", text: "roots" });
       continue;
     }
@@ -281,7 +317,7 @@ function parseMap(lines: ReadonlyArray<string>): ParsedBody | null {
         : { kind: "tree", depth, name, directory: false },
     );
   }
-  return { header: { label: head[1], labelKind: "path", flags }, rows };
+  return { header: { label: path, labelKind: "path", flags }, rows };
 }
 
 const SYMBOLS_EMPTY = /^(0 symbols)(?:, (count incomplete))?$/;

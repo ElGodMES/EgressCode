@@ -6,12 +6,78 @@ import {
   fitReadBlockToByteCap,
   formatCappedReadBlocks,
   formatCappedSearchResult,
+  formatMapPage,
+  formatMapResult,
   formatReadBlock,
+  formatSearchFiles,
   formatSearchResult,
   MAX_SEARCH_LINE_CHARS,
+  serializedStringBytes,
+  type FormatMapInput,
   type FormatReadBlockInput,
   type FormatSearchHit,
 } from "./format.ts";
+
+it("paginates file summaries by UTF-8 bytes and advances past an overlong path", () => {
+  const files = [
+    { path: `src/${"é".repeat(42)}.ts`, match: { count: 3, firstLine: 7 } },
+    { path: `src/${"😀".repeat(150)}.ts`, match: { count: 2, firstLine: 1 } },
+    { path: "src/last.ts", match: { count: 1, firstLine: 4 } },
+  ];
+  const args = { limit: 20, maxBytes: 200, countComplete: true, totalMatches: 6 };
+  const first = formatSearchFiles(files, { ...args, offset: 0 });
+  expect(first.count).toBe(1);
+  expect(first.text).toBe(
+    `1/3 files, 6 hits (count, first line, path), truncated, next_cursor=1\n3 L7 ${files[0]!.path}`,
+  );
+  const second = formatSearchFiles(files, { ...args, offset: 1 });
+  expect(second.count).toBe(1);
+  expect(second.text).toContain("next_cursor=2");
+  expect(second.text.split("\n")[1]).toMatch(/^2 L1 .+\[path clipped\]$/);
+  expect(second.text).not.toMatch(/[\uD800-\uDFFF]/u);
+  expect(Buffer.byteLength(second.text)).toBeLessThanOrEqual(args.maxBytes);
+  const last = formatSearchFiles(files, { ...args, offset: 2 });
+  expect(last.text).toBe("1/3 files, 6 hits (count, first line, path), offset=2\n1 L4 src/last.ts");
+});
+
+it("paginates tree and root rows losslessly, independently of walk truncation", () => {
+  const input: FormatMapInput = {
+    headerPath: "/active",
+    fileCount: 1,
+    dirCount: 1,
+    depth: 2,
+    truncated: true,
+    tree: [
+      {
+        name: "sub",
+        kind: "directory",
+        children: [{ name: `file\n${"😀".repeat(24)}.ts`, kind: "file", size: 10 }],
+      },
+    ],
+    roots: [
+      { path: "/active", label: "active", selected: true },
+      { path: "/other", label: "other", selected: false },
+    ],
+  };
+  const rows: string[] = [];
+  let offset = 0;
+  const maxBytes = 200;
+  while (true) {
+    const page = formatMapPage(input, offset, maxBytes, false)!;
+    expect(serializedStringBytes(page)).toBeLessThanOrEqual(maxBytes);
+    const [header, ...body] = page.split("\n");
+    expect(header).toContain("walk truncated");
+    rows.push(...body);
+    const next = header?.match(/next_cursor=(\d+)/)?.[1];
+    if (next === undefined) break;
+    expect(Number(next)).toBeGreaterThan(offset);
+    offset = Number(next);
+  }
+  expect(rows).toEqual(formatMapResult(input).split("\n").slice(1));
+  expect(rows).toContain("* active  /active");
+  expect(formatMapPage(input, 1, maxBytes, false)).toContain("parent=sub");
+  expect(formatMapPage(input, rows.length + 1, maxBytes, false)).toBeUndefined();
+});
 
 describe("read block formatting extensions", () => {
   it("preserves legacy format when optional fields are omitted", () => {

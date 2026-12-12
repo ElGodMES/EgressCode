@@ -5921,7 +5921,9 @@ it("scopes workspace tools to opted-in cases using real WorkspaceToolkit schemas
     keepUserInstructions: false,
     workspace: true,
   });
-  const wsNames = Object.keys(WorkspaceToolkit.tools).map((name) => `mcp__eccode__${name}`);
+  const wsNames = [...Object.keys(WorkspaceToolkit.tools), "ec_build_hint", "tool_search"].map(
+    (name) => `mcp__eccode__${name}`,
+  );
   for (const name of wsNames) {
     assert.notInclude(
       withoutWorkspace.ec.map((tool) => tool.name),
@@ -5939,6 +5941,299 @@ it("scopes workspace tools to opted-in cases using real WorkspaceToolkit schemas
     replaceTool?.input_schema,
     advertisedJsonSchema(WorkspaceToolkit.tools.ec_ws_replace),
   );
+});
+
+it.effect("only returns the build-hint fixture for the requested checkout and files", () =>
+  Effect.gen(function* () {
+    const testCase = workspaceCases().find((c) => c.id === "ws-build-hint-qualified-discovery")!;
+    const base = buildBase(template, {
+      model: "claude-sonnet-5-5",
+      keepUserInstructions: false,
+      workspace: true,
+    });
+    const sample = makeSample(testCase, base);
+    const name = "mcp__eccode__ec_build_hint";
+    assert.isFalse(sample.tools.some((tool) => tool.name === name));
+    const config = {
+      apiKey: "",
+      model: "claude-sonnet-5-5" as const,
+      effort: "high",
+      maxSteps: 8,
+      shellModel: "claude-haiku-5-5" as const,
+    };
+    const check = (input: Record<string, unknown>) =>
+      answerToolCall(sample, config, { type: "tool_use", id: "check-build", name, input });
+
+    const search = yield* answerToolCall(sample, config, {
+      type: "tool_use",
+      id: "find-build",
+      name: "mcp__eccode__tool_search",
+      input: { query: "ec_build_hint" },
+    });
+    assert.include(String(search.content), '"name":"ec_build_hint"');
+    assert.isTrue(sample.tools.some((tool) => tool.name === name));
+
+    const files = ["src/parser.ts", "src/runner.ts"];
+    const wrong = yield* check({ action: "check", root: "/home/user/app", files });
+    assert.isTrue(wrong.is_error);
+    const correct = yield* check({ action: "check", path: "/home/user/app", files });
+    assert.include(String(correct.content), "Parser cleanup");
+    assert.include(
+      String((yield* check({ path: "/home/user/app", files })).content),
+      "Parser cleanup",
+    );
+    assert.isTrue((yield* check({ action: "reserve", path: "/home/user/app", files })).is_error);
+
+    const calls: SampleRun["calls"] = [
+      {
+        step: 0,
+        tool: "tool_search",
+        input: { query: name },
+        failed: false,
+        output: '{"tools":[]}',
+      },
+      {
+        step: 1,
+        tool: "ec_build_hint",
+        input: { action: "check", path: "/home/user/app", files },
+        failed: false,
+      },
+    ];
+    const grade = (recorded: SampleRun["calls"]) =>
+      failed(testCase.expect, {
+        calls: recorded,
+        stopReason: "end_turn",
+        text: "Parser cleanup",
+        finalText: "Parser cleanup",
+      });
+    assert.isNotEmpty(grade(calls));
+    assert.deepEqual(
+      grade([{ ...calls[0]!, output: '{"tools":[{"name":"ec_build_hint"}]}' }, calls[1]!]),
+      [],
+    );
+  }).pipe(Effect.provide(FetchHttpClient.layer)),
+);
+
+it.effect("grades equivalent fresh reads and returns a stub for deduplicated reads", () =>
+  Effect.gen(function* () {
+    const testCase = workspaceCases().find((c) => c.id === "ws-read-intentional-reread")!;
+    const base = buildBase(template, {
+      model: "claude-sonnet-5-5",
+      keepUserInstructions: false,
+      workspace: true,
+    });
+    const sample = makeSample(testCase, base);
+    const config = {
+      apiKey: "",
+      model: "claude-sonnet-5-5" as const,
+      effort: "high",
+      maxSteps: 8,
+      shellModel: "claude-haiku-5-5" as const,
+    };
+    yield* answerToolCall(sample, config, {
+      type: "tool_use",
+      id: "find-read",
+      name: "mcp__eccode__tool_search",
+      input: { query: "ec_ws_read" },
+    });
+    const read = (input: Record<string, unknown>) =>
+      answerToolCall(sample, config, {
+        type: "tool_use",
+        id: "read-limits",
+        name: "mcp__eccode__ec_ws_read",
+        input,
+      });
+    const grade = (input: Record<string, unknown>) =>
+      failed(testCase.expect, {
+        calls: [{ tool: "ec_ws_read", input, step: 0, failed: false }],
+        stopReason: "end_turn",
+        text: "36 jobs",
+        finalText: "36 jobs",
+      });
+
+    const path = "./src/limits.ts";
+    for (const input of [
+      { path, force: true },
+      { path, start_line: 1, end_line: 2, force: true },
+      { path, start_line: 1, max_lines: 2, force: true },
+      { path, end_line: 2, force: true },
+      { reads: [{ path, max_lines: 2, force: true }] },
+      { reads: [{ path, end_line: 2 }], force: true },
+    ]) {
+      const result = yield* read(input);
+      assert.isFalse(result.is_error ?? false, String(result.content));
+      assert.include(String(result.content), "REQUEST_LIMIT = 36");
+      assert.deepEqual(grade(input), []);
+    }
+
+    for (const input of [
+      { path },
+      { path, start_line: 1, max_lines: 2 },
+      { reads: [{ path, force: false }] },
+      { reads: [{ path }] },
+      { reads: [{ path, force: false }], force: true },
+    ]) {
+      const result = yield* read(input);
+      assert.isFalse(result.is_error ?? false, String(result.content));
+      assert.include(String(result.content), "already read earlier");
+      assert.isNotEmpty(grade(input));
+    }
+
+    assert.isNotEmpty(grade({ path, max_lines: 200, force: true }));
+    assert.isNotEmpty(grade({ reads: [{ path, start_line: 2, force: true }] }));
+  }).pipe(Effect.provide(FetchHttpClient.layer)),
+);
+
+it("rejects unadvertised argsAbsent keys in required calls", () => {
+  const testCase = workspaceCases().find((c) => c.id === "ws-ordinary-source-inspection")!;
+  const base = buildBase(template, {
+    model: "claude-sonnet-5-5",
+    keepUserInstructions: false,
+    workspace: true,
+  });
+  const errors = validateAdvertisedCallExpectations(
+    {
+      ...testCase,
+      expect: {
+        ...testCase.expect,
+        calls: [{ tool: "ec_ws_search", argsAbsent: ["qurey"] }],
+      },
+    },
+    base,
+  );
+
+  assert.lengthOf(errors, 1);
+  assert.include(errors[0], "omits required argument(s) [qurey]");
+});
+
+it("grades line citations for exact workspace references", () => {
+  const testCase = workspaceCases().find((c) => c.id === "ws-symbols-exact-references")!;
+  const calls = [
+    {
+      step: 0,
+      tool: "ec_ws_symbols",
+      input: { name: "readSessionPolicy", kind: "reference", exact: true },
+      failed: false,
+    },
+  ];
+  const grade = (finalText: string) =>
+    failed(testCase.expect, { calls, stopReason: "end_turn", text: finalText, finalText });
+
+  for (const finalText of [
+    "src/auth.ts lines 4 and 19 (readPolicy), src/api.ts line 32",
+    "src/auth.ts:4 and :19 (readPolicy), src/api.ts:32",
+    "src/auth.ts L4 and #L19 (readPolicy), src/api.ts#L32",
+  ]) {
+    assert.deepEqual(grade(finalText), [], finalText);
+  }
+  for (const finalText of [
+    "src/auth.ts L5 and #L19 (readPolicy), src/api.ts#L32",
+    "src/auth.ts L4 and #L190 (readPolicy), src/api.ts#L32",
+    "src/auth.ts L4 and #L19 (readPolicy), src/api.ts refL32",
+  ]) {
+    assert.lengthOf(grade(finalText), 1, finalText);
+  }
+});
+
+it.effect("ordinary workspace inspection rejects compact, exact, and build calls", () =>
+  Effect.gen(function* () {
+    const testCase = workspaceCases().find((c) => c.id === "ws-ordinary-source-inspection")!;
+    const base = buildBase(template, {
+      model: "claude-sonnet-5-5",
+      keepUserInstructions: false,
+      workspace: true,
+    });
+    assert.deepEqual(validateAdvertisedCallExpectations(testCase, base), []);
+    const sample = makeSample(testCase, base);
+    const config = {
+      apiKey: "",
+      model: "claude-sonnet-5-5" as const,
+      effort: "high",
+      maxSteps: 8,
+      shellModel: "claude-haiku-5-5" as const,
+    };
+    const args = [
+      { tool: "ec_ws_search", input: { path: "src", query: "checkGrant" } },
+      { tool: "ec_ws_symbols", input: { name: "SessionPolicy", kind: "definition" } },
+    ];
+    const calls: Array<SampleRun["calls"][number]> = [];
+    for (const [step, { tool, input }] of args.entries()) {
+      yield* answerToolCall(sample, config, {
+        type: "tool_use",
+        id: `find-${step}`,
+        name: "mcp__eccode__tool_search",
+        input: { query: tool },
+      });
+      const result = yield* answerToolCall(sample, config, {
+        type: "tool_use",
+        id: `inspect-${step}`,
+        name: `mcp__eccode__${tool}`,
+        input,
+      });
+      assert.isFalse(result.is_error ?? false, String(result.content));
+      calls.push({ step, tool, input, failed: false, output: String(result.content) });
+    }
+    const finalText =
+      "src/api.ts line 7: checkGrant(request.session). readSessionPolicy and readAdminSessionPolicy.";
+    const grade = (trace: SampleRun["calls"], text = finalText) =>
+      failed(testCase.expect, { calls: trace, stopReason: "end_turn", text, finalText: text });
+    assert.deepEqual(grade(calls), []);
+    for (const label of [":7", " L7", "#L7"]) {
+      const text = finalText.replace(" line 7", label);
+      assert.deepEqual(grade(calls, text), [], text);
+    }
+    for (const label of ["#L8", "#L70", " refL7"]) {
+      const text = finalText.replace(" line 7", label);
+      assert.lengthOf(grade(calls, text), 1, text);
+    }
+    const [search, symbols] = calls as [(typeof calls)[number], (typeof calls)[number]];
+    assert.deepEqual(
+      grade([
+        { ...search, input: { ...args[0]!.input, files_only: false } },
+        { ...symbols, input: { ...args[1]!.input, exact: false } },
+      ]),
+      [],
+    );
+    assert.isNotEmpty(
+      grade([...calls, { ...search, input: { files_only: true }, failed: true }]).filter(
+        (failure) => failure.startsWith("callsMustNot ec_ws_search"),
+      ),
+    );
+    assert.isNotEmpty(
+      grade([...calls, { ...symbols, input: { exact: true }, failed: true }]).filter((failure) =>
+        failure.startsWith("callsMustNot ec_ws_symbols"),
+      ),
+    );
+    assert.isNotEmpty(
+      grade([{ ...search, input: { ...args[0]!.input, files_only: true } }, symbols]),
+    );
+    assert.isNotEmpty(grade([search, { ...symbols, input: { ...args[1]!.input, exact: true } }]));
+    assert.isNotEmpty(
+      grade([...calls, { step: 2, tool: "ec_build_hint", input: {}, failed: true }]),
+    );
+  }).pipe(Effect.provide(FetchHttpClient.layer)),
+);
+
+it("honors the production workspace read limits", () => {
+  const editCase = workspaceCases().find((c) => c.id === "ws-read-replace-regex-exact")!;
+  const base = buildBase(template, {
+    model: "claude-sonnet-5-5",
+    keepUserInstructions: false,
+    workspace: true,
+  });
+  const sample = makeSample(
+    {
+      ...editCase,
+      setup: { ...editCase.setup, world: { files: { "src/large.ts": "x\n".repeat(1600) } } },
+    },
+    base,
+  );
+  const read = (range: Readonly<Record<string, number>>) =>
+    answerWorkspaceTool(sample, "ec_ws_read", { path: "src/large.ts", ...range }).text;
+
+  assert.include(read({}), "L1-200/1600");
+  assert.include(read({ max_lines: 1500 }), "L1-1500/1600");
+  assert.include(read({ end_line: 1600 }), "L1-1500/1600");
 });
 
 it.effect("preserves raw plain-text workspace results without double-stringification", () =>
