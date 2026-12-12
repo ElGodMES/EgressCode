@@ -42,6 +42,7 @@
         "sign-macos.ts",
         "prepare-server-compile-cache.cjs",
         "smoke-desktop-app.ts",
+        "smoke-windows-upgrade.ts",
         "verify-windows-desktop-artifact.ts",
       ],
       // apps/mobile/scripts/sync-context-chip-icons.mjs and sync-link-icons.ts

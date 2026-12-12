@@ -1,6 +1,5 @@
 const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
-const { spawnSync } = require("node:child_process");
 const {
   copyFileSync,
   existsSync,
@@ -14,6 +13,7 @@ const {
 const { tmpdir } = require("node:os");
 const { join, posix } = require("node:path");
 const { test } = require("node:test");
+const { spawnWorkflowBash } = require("./workflow-test-bash.cjs");
 
 const release = readFileSync(join(__dirname, "../workflows/release.yml"), "utf8");
 const marketing = readFileSync(join(__dirname, "../workflows/marketing.yml"), "utf8");
@@ -30,12 +30,11 @@ assert.equal(steps.length, 3, "Expected one hosted web, marketing, and web previ
 const url = "https://eccode-fixture-pinglabs.vercel.app";
 const warning = 'Error while parsing config file: "/runner/eccode/pnpm-lock.yaml"';
 
-function runStep(script, stdout, exitCode = 0) {
+function runStep(script, stdout, exitCode = 0, requiresJq = false) {
   const directory = mkdtempSync(join(tmpdir(), "ec-vercel-output-"));
   const outputFile = join(directory, "output");
   try {
-    const result = spawnSync(
-      "bash",
+    const result = spawnWorkflowBash(
       [
         "-c",
         'vp() { printf "%s\\n" "$FIXTURE_STDOUT"; return "$FIXTURE_EXIT"; }\n' +
@@ -55,6 +54,7 @@ function runStep(script, stdout, exitCode = 0) {
           FIXTURE_EXIT: String(exitCode),
         },
       },
+      { requiresJq },
     );
     assert.ifError(result.error);
     return {
@@ -73,7 +73,7 @@ for (const [name, script] of steps) {
     ["trailing diagnostic", `${url}\nDone`],
   ]) {
     test(`${name}: saves one deployment URL after ${label}`, () => {
-      const result = runStep(script, stdout);
+      const result = runStep(script, stdout, 0, name === "marketing");
       assert.equal(result.status, 0, result.stderr);
       assert.deepEqual(
         result.output.split("\n").filter((line) => !line.startsWith("project_id=")),
@@ -89,7 +89,7 @@ for (const [name, script] of steps) {
     ["failed deployment", url, 1],
   ]) {
     test(`${name}: rejects ${label} without saving output`, () => {
-      const result = runStep(script, stdout, exitCode);
+      const result = runStep(script, stdout, exitCode, name === "marketing");
       assert.notEqual(result.status, 0);
       assert.equal(result.output, "");
     });
@@ -111,7 +111,7 @@ test("release preflight verifies Windows-only desktop updater support", () => {
   const tempDir = mkdtempSync(join(tmpdir(), "ec-release-preflight-"));
   const ref = "b".repeat(40);
   function run(channel, cwd) {
-    const result = spawnSync("bash", ["-c", script.replace(/^          /gm, "")], {
+    const result = spawnWorkflowBash(["-c", script.replace(/^          /gm, "")], {
       cwd,
       encoding: "utf8",
       env: {
@@ -203,8 +203,7 @@ function runWindowsReleaseStep(workflow, step, channel, files, setup = () => "")
       join(cwd, ".github/scripts/verify-windows-updater.cjs"),
     );
     const prefix = channel === "nightly" ? "nightly" : "latest";
-    const result = spawnSync(
-      "bash",
+    const result = spawnWorkflowBash(
       [
         "-c",
         setup(cwd) +
@@ -582,22 +581,26 @@ curl() {
   }
 
   function run(script, name, sha, event = "push", candidate = "") {
-    const result = spawnSync("bash", ["-c", commands + script.replace(/^          /gm, "")], {
-      cwd: directory,
-      encoding: "utf8",
-      env: {
-        PATH: process.env.PATH,
-        GITHUB_EVENT_NAME: event,
-        GITHUB_OUTPUT: name + ".output",
-        GITHUB_REPOSITORY: "fixture/repo",
-        GITHUB_SHA: sha,
-        GITHUB_TOKEN: "fixture-github-token",
-        VERCEL_ORG_ID: "fixture-org",
-        VERCEL_TOKEN: "fixture-token",
-        DEPLOYMENT_URL: candidate,
-        FIXTURE_RUN: name,
+    const result = spawnWorkflowBash(
+      ["-c", commands + script.replace(/^          /gm, "")],
+      {
+        cwd: directory,
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          GITHUB_EVENT_NAME: event,
+          GITHUB_OUTPUT: name + ".output",
+          GITHUB_REPOSITORY: "fixture/repo",
+          GITHUB_SHA: sha,
+          GITHUB_TOKEN: "fixture-github-token",
+          VERCEL_ORG_ID: "fixture-org",
+          VERCEL_TOKEN: "fixture-token",
+          DEPLOYMENT_URL: candidate,
+          FIXTURE_RUN: name,
+        },
       },
-    });
+      { requiresJq: true },
+    );
     assert.ifError(result.error);
     return result;
   }
@@ -681,8 +684,7 @@ test("marketing allows bootstrap but requires an override for unverified product
     ["manual override", project(legacy), "workflow_dispatch", true],
   ]) {
     await t.test(name, () => {
-      const result = spawnSync(
-        "bash",
+      const result = spawnWorkflowBash(
         [
           "-c",
           "exec 3>&1\n" +
@@ -704,6 +706,7 @@ test("marketing allows bootstrap but requires an override for unverified product
             FIXTURE_PROJECT_JSON: projectJson,
           },
         },
+        { requiresJq: true },
       );
       assert.ifError(result.error);
       if (shouldPromote) {
@@ -729,8 +732,7 @@ test("marketing allows bootstrap but requires an override for unverified product
 test("the shell installer directs Intel Macs to the source-install guide", () => {
   const home = mkdtempSync(join(tmpdir(), "ec-intel-install-"));
   try {
-    const result = spawnSync(
-      "bash",
+    const result = spawnWorkflowBash(
       [
         "-c",
         'uname() { case "$1" in -s) printf "Darwin\\n";; -m) printf "x86_64\\n";; esac; }\n' +
@@ -868,7 +870,7 @@ test("product release checks exclude marketing without re-running root typecheck
   const invocation = /^vp check --no-error-on-unmatched-pattern "\$\{check_paths\[@\]\}"$/m;
   const script = check.replace(/^          /gm, "");
   assert.match(script, invocation);
-  const result = spawnSync("bash", ["-e", "-s"], {
+  const result = spawnWorkflowBash(["-e", "-s"], {
     cwd: join(__dirname, "../.."),
     encoding: "utf8",
     input: script.replace(invocation, () => 'printf "%s\\n" "${check_paths[@]}"'),
@@ -900,24 +902,28 @@ test("product release checks exclude marketing without re-running root typecheck
   assert.match(tests, /--filter '!@egresscode\/marketing'/);
 });
 
-function runCandidateSmoke(workflow, name, curl, fixtureMode) {
+function runCandidateSmoke(workflow, name, curl, fixtureMode, requiresJq = false) {
   const step = workflow
     .split(`      - name: ${name}\n`)[1]
     .match(/        run: \|\n((?:          .*\n|\n)+)/)[1]
     .replace(/^          /gm, "");
   const directory = mkdtempSync(join(tmpdir(), "ec-vercel-smoke-"));
   try {
-    const result = spawnSync("bash", ["-c", curl + "\n" + step], {
-      cwd: join(__dirname, "../.."),
-      encoding: "utf8",
-      env: {
-        PATH: process.env.PATH,
-        RUNNER_TEMP: directory,
-        DEPLOYMENT_URL: url,
-        VERCEL_BYPASS: "",
-        FIXTURE_MODE: fixtureMode,
+    const result = spawnWorkflowBash(
+      ["-c", curl + "\n" + step],
+      {
+        cwd: join(__dirname, "../.."),
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          RUNNER_TEMP: directory,
+          DEPLOYMENT_URL: url,
+          VERCEL_BYPASS: "",
+          FIXTURE_MODE: fixtureMode,
+        },
       },
-    });
+      { requiresJq },
+    );
     assert.ifError(result.error);
     const endpointsFile = join(directory, "requested-endpoints.txt");
     return {
@@ -1011,7 +1017,35 @@ test("hosted web candidate requires the extensionless AASA with every app ID", (
       "Smoke-test candidate Apple universal links",
       curl,
       mode,
+      true,
     );
     assert.equal(result.status, status, result.stderr);
   }
+});
+
+test("Windows release verification stages and runs the installed upgrade gate before publication", () => {
+  const [, build, verify] = desktopRelease.split(/^  (?:build|verify):$/m);
+  assert.match(build, /--external:playwright-core/);
+  assert.match(build, /tar -czf verify\/windows-smoke-inputs\.tar\.gz/);
+  assert.match(verify, /timeout-minutes: 30/);
+  const orderedSteps = [
+    "Validate native Windows release runner",
+    "Verify packaged installer",
+    "Resolve and download published Windows baseline",
+    "Smoke-test installed Windows app and upgrade",
+  ];
+  let previous = -1;
+  for (const step of orderedSteps) {
+    const position = verify.indexOf(`- name: ${step}`);
+    assert.ok(position > previous, `Missing or misplaced ${step}`);
+    previous = position;
+  }
+  assert.match(verify, /gh api --paginate --slurp/);
+  assert.match(
+    verify,
+    /verify-windows-updater\.cjs "verify\/baseline\/\$manifest" "\$version" both/,
+  );
+  const publication = release.split("\n  release:\n")[1];
+  assert.match(publication, /needs\.desktop_win_x64\.result == 'success'/);
+  assert.match(publication, /needs\.desktop_win_arm64\.result == 'success'/);
 });

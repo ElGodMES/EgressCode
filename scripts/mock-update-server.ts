@@ -7,7 +7,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import { HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 interface MockUpdateServerConfig {
   readonly port: number;
@@ -106,7 +106,10 @@ const isServableFile = Effect.fn("mock-update-server.isServableFile")(function* 
   return yield* isWithinRoot(rootRealPath, filePath);
 });
 
-export const makeMockUpdateRouteLayer = (rootRealPath: string) => {
+export const makeMockUpdateRouteLayer = (
+  rootRealPath: string,
+  onServe?: (requestPath: string) => void,
+) => {
   return HttpRouter.add(
     "*",
     "*",
@@ -122,11 +125,12 @@ export const makeMockUpdateRouteLayer = (rootRealPath: string) => {
       }
 
       if (!(yield* isServableFile(rootRealPath, filePath))) {
-        yield* Effect.logWarning(`Attempted to access invalid file: ${filePath}`);
+        yield* Effect.logWarning("Requested update asset is missing or invalid");
         return HttpServerResponse.text("Not Found", { status: 404 });
       }
 
-      yield* Effect.logInfo(`Serving file: ${filePath}`);
+      yield* Effect.logInfo("Serving requested update asset");
+      onServe?.(requestPath);
       return yield* HttpServerResponse.file(filePath, { status: 200 });
     }).pipe(
       Effect.catchCause((cause) =>
@@ -158,4 +162,34 @@ if (import.meta.main) {
     Effect.provide(NodeServices.layer),
     NodeRuntime.runMain,
   );
+}
+
+export function withMockUpdateServer<A, E, R>(
+  rootRealPath: string,
+  use: (port: number, served: ReadonlySet<string>) => Effect.Effect<A, E, R>,
+) {
+  return Effect.suspend(() => {
+    const served = new Set<string>();
+    return Effect.gen(function* () {
+      const { address } = yield* HttpServer.HttpServer;
+      if (address._tag !== "InetAddressV4")
+        return yield* Effect.die("Expected an IPv4 update feed");
+      return yield* use(address.port, served);
+    }).pipe(
+      Effect.provide(
+        HttpRouter.serve(
+          makeMockUpdateRouteLayer(rootRealPath, (path) => served.add(path)),
+          {
+            disableListenLog: true,
+            disableLogger: true,
+          },
+        ).pipe(
+          Layer.provideMerge(
+            NodeHttpServer.layer(NodeHttp.createServer, { host: "127.0.0.1", port: 0 }),
+          ),
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    );
+  });
 }

@@ -1,15 +1,15 @@
 import { NodeHttpServer, NodeServices } from "@effect/platform-node";
-import { assert, it } from "@effect/vitest";
+import { assert, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import { HttpClient, HttpRouter } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpRouter } from "effect/http";
 
-import { makeMockUpdateRouteLayer } from "./mock-update-server.ts";
+import { makeMockUpdateRouteLayer, withMockUpdateServer } from "./mock-update-server.ts";
 import { symlinksSupported } from "@egresscode/shared/testing/symlinks";
 
-const withMockUpdateServer = <A, E, R>(rootRealPath: string, effect: Effect.Effect<A, E, R>) =>
+const withTestMockUpdateServer = <A, E, R>(rootRealPath: string, effect: Effect.Effect<A, E, R>) =>
   effect.pipe(
     Effect.provide(
       HttpRouter.serve(makeMockUpdateRouteLayer(rootRealPath), {
@@ -34,7 +34,7 @@ it.layer(NodeServices.layer)("mock-update-server", (it) => {
 
       yield* fileSystem.writeFileString(path.join(outside, "secret.txt"), "nope\n");
 
-      yield* withMockUpdateServer(
+      yield* withTestMockUpdateServer(
         rootRealPath,
         Effect.gen(function* () {
           const client = yield* HttpClient.HttpClient;
@@ -68,7 +68,7 @@ it.layer(NodeServices.layer)("mock-update-server", (it) => {
         yield* fileSystem.makeDirectory(linksDir, { recursive: true });
         yield* fileSystem.symlink(outsideFile, symlinkPath);
 
-        yield* withMockUpdateServer(
+        yield* withTestMockUpdateServer(
           rootRealPath,
           Effect.gen(function* () {
             const client = yield* HttpClient.HttpClient;
@@ -81,3 +81,32 @@ it.layer(NodeServices.layer)("mock-update-server", (it) => {
       }),
   );
 });
+
+it.live("serves the candidate from an ephemeral loopback port and closes it on failure", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const files = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* files.makeTempDirectoryScoped({ prefix: "windows-upgrade-feed-" });
+      yield* files.writeFileString(path.join(root, "latest.yml"), "version: 0.1.41\n");
+      const realPath = yield* files.realPath(root);
+      let origin: string | undefined;
+      const getManifest = (url: string) =>
+        HttpClient.get(`${url}/latest.yml`, { headers: { connection: "close" } }).pipe(
+          Effect.flatMap((response) => response.text),
+        );
+      const failure = new Error("abort download");
+      const aborted = yield* withMockUpdateServer(realPath, (port, served) =>
+        Effect.gen(function* () {
+          origin = `http://localhost:${port}`;
+          expect(yield* getManifest(origin)).toBe("version: 0.1.41\n");
+          expect(served.has("/latest.yml")).toBe(true);
+          return yield* Effect.fail(failure);
+        }),
+      ).pipe(Effect.flip);
+      expect(aborted).toBe(failure);
+      expect(origin).toBeDefined();
+      yield* getManifest(origin!).pipe(Effect.flip);
+    }),
+  ).pipe(Effect.provide([NodeServices.layer, FetchHttpClient.layer])),
+);

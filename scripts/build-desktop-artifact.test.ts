@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - Tests use Node's glob matcher to verify electron-builder exclusions.
 import * as NodeCrypto from "node:crypto";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeZlib from "node:zlib";
 
@@ -409,7 +410,58 @@ it.live("fails the standalone Windows verifier on the wrong Node architecture", 
   ).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
+const checkoutBin = NodePath.resolve(import.meta.dirname, "../node_modules/.bin");
+
+const withCheckoutBuildLauncher = Effect.provide(
+  Layer.effect(
+    HostProcess.Environment,
+    Effect.gen(function* () {
+      const env = yield* HostProcess.Environment;
+      if ((yield* HostProcess.Platform) !== "win32") return env;
+      const fs = yield* FileSystem.FileSystem;
+      assert.isTrue(
+        yield* fs.exists(NodePath.join(checkoutBin, "vp.cmd")),
+        "Missing checkout vp.cmd",
+      );
+      return {
+        ...env,
+        PATH: [checkoutBin, env.PATH ?? env.Path ?? env.path].join(NodePath.delimiter),
+      };
+    }),
+  ),
+);
+
+const bundleScratchFileSystem = Layer.effect(
+  FileSystem.FileSystem,
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    return {
+      ...fs,
+      makeTempDirectoryScoped: (options) => {
+        if (options?.prefix !== "eccode-bundle-selfcheck-" || options.directory !== undefined) {
+          return fs.makeTempDirectoryScoped(options);
+        }
+        return Effect.gen(function* () {
+          for (const parent of [NodeOS.tmpdir(), NodePath.resolve(import.meta.dirname, "../..")]) {
+            const directory = yield* fs.realPath(parent);
+            const nodeModules = [
+              NodePath.join(directory, "node_modules"),
+              ...ancestorNodeModulesPaths(directory, NodePath.sep),
+            ];
+            const shadowing = yield* Effect.findFirst(nodeModules, fs.exists);
+            if (Option.isNone(shadowing))
+              return yield* fs.makeTempDirectoryScoped({ ...options, directory });
+          }
+          return yield* Effect.die(
+            new Error("No clean scratch parent for bundle self-check fixtures"),
+          );
+        });
+      },
+    };
+  }),
+).pipe(Layer.provideMerge(NodeServices.layer));
+
+it.layer(bundleScratchFileSystem)("build-desktop-artifact", (it) => {
   it.effect("rejects overlapping builds from another process until restoration finishes", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -484,7 +536,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       for (const relativePath of releasePackageFiles) {
         assert.equal(yield* fs.readFileString(path.join(root, relativePath)), original);
       }
-    }),
+    }).pipe(withCheckoutBuildLauncher),
   );
 
   it.effect("restores manifests and releases the checkout lock after interruption", () =>
@@ -626,7 +678,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         assert.isFalse(yield* fs.exists(path.join(root, "unexpected-build.txt")));
         assert.isFalse(yield* fs.exists(path.join(root, ".desktop-build.lock")));
         assert.equal(yield* fs.readFileString(path.join(root, "package.json")), packageJson);
-      }),
+      }).pipe(withCheckoutBuildLauncher),
   );
 
   it.effect("reports a restore failure while still restoring the remaining manifests", () =>
@@ -668,7 +720,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       for (const relativePath of releasePackageFiles.slice(1)) {
         assert.equal(yield* fs.readFileString(path.join(root, relativePath)), original);
       }
-    }),
+    }).pipe(withCheckoutBuildLauncher),
   );
 
   it.effect("omits update feeds for pull request preview builds", () =>
@@ -1849,6 +1901,30 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     ),
   );
 
+  it.effect("refuses a probe under fixture-owned node_modules", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const parent = yield* fs.makeTempDirectoryScoped({ prefix: "ec-shadowed-bundle-" });
+      const nodeModules = path.join(parent, "node_modules");
+      yield* fs.makeDirectory(nodeModules);
+      const fixture = yield* makeWindowsPayloadFixture({ copyUnpackedNatives: true });
+      const error = yield* verifyPackagedBundleIsSelfContained({
+        asarPath: path.join(fixture.packagedAppDir, "resources", WINDOWS_SERVER_ASAR_RESOURCE),
+        verbose: false,
+      }).pipe(
+        Effect.flip,
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          makeTempDirectoryScoped: (options) =>
+            fs.makeTempDirectoryScoped({ ...options, directory: parent }),
+        }),
+      );
+      assert.instanceOf(error, BundleNotSelfContainedError);
+      assert.include(error.output, `Refusing to report success: ${nodeModules} is visible`);
+    }),
+  );
+
   it.effect("rejects a sidecar whose extracted server bundle cannot resolve", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -1947,6 +2023,11 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
           assert.isTrue(desktop?.needs?.includes("relay_public_config"));
           assert.strictEqual(desktop?.with?.verify_runner, runner);
           assert.strictEqual(desktop?.with?.target, "nsis");
+          assert.strictEqual(
+            desktop?.with?.previous_tag,
+            "${{ needs.preflight.outputs.previous_tag }}",
+          );
+          assert.isUndefined(cli?.with?.previous_tag);
           assert.strictEqual(cli?.with?.cli_only, true);
           assert.strictEqual(cli?.with?.arch, arch);
         }

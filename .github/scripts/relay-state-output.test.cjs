@@ -1,9 +1,9 @@
 const assert = require("node:assert/strict");
-const { spawnSync } = require("node:child_process");
 const { mkdtempSync, readFileSync, rmSync, existsSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { test } = require("node:test");
+const { spawnWorkflowBash } = require("./workflow-test-bash.cjs");
 
 const workflow = readFileSync(join(__dirname, "../workflows/release.yml"), "utf8");
 const step = workflow.match(
@@ -21,8 +21,7 @@ const json = JSON.stringify(config, null, 2);
 function runStep(stdout, exitCode = 0) {
   const runnerTemp = mkdtempSync(join(tmpdir(), "ec-relay-state-test-"));
   try {
-    const result = spawnSync(
-      "bash",
+    const result = spawnWorkflowBash(
       ["-c", 'npx() { printf "%s\\n" "$FIXTURE_STDOUT"; return "$FIXTURE_EXIT"; }\n' + script],
       {
         encoding: "utf8",
@@ -33,6 +32,7 @@ function runStep(stdout, exitCode = 0) {
           FIXTURE_EXIT: String(exitCode),
         },
       },
+      { requiresJq: true },
     );
     assert.ifError(result.error);
     const envPath = join(runnerTemp, "relay-client-tracing.env");

@@ -522,7 +522,7 @@ break:
   `node_modules/` with the Linux node-pty binary, and must not carry a loose
   server bundle (`bin.mjs`).
 - The external Windows resource monitor is absent.
-- The unpacked Windows application contains more than 80 files.
+- The unpacked Windows application contains more than 120 files.
 
 Cross-architecture Windows builds retain every structural and extracted-sidecar
 check, but skip executing the target Electron binary. A same-architecture build
@@ -531,6 +531,35 @@ for each release target must exercise the primary native-load probe.
 NSIS differential packaging remains enabled. A sidecar layout transition can
 produce a larger one-time download; subsequent small releases retain their
 blockmaps, with a 60 MB maximum for a representative sidecar-to-sidecar update.
+
+### Windows installed-app release gate
+
+The x64 job runs on GitHub-hosted `windows-2025` and the arm64 job runs on
+`windows-11-arm`. Each job verifies the extracted payload, then exercises a silent
+per-user install. Stable and nightly jobs require the earlier published release
+selected by preflight on the same channel. Both predecessor installers must match
+the published merged manifest. Missing releases, assets, and hash mismatches block
+publication.
+
+The job launches the predecessor with a seeded thread, checks for the exact
+candidate through a loopback update feed, and verifies the downloaded installer
+against the candidate manifest before running it silently. The installed candidate
+must reopen the thread and retain a renderer storage value in the same profile.
+The job uninstalls the app and removes the disposable profile. The job has 30
+minutes, with 120 seconds per installer, 60 seconds per UI step, and 180 seconds
+for the download.
+
+Previews exercise candidate install and relaunch. To authorize a channel's first
+published installer, set the repository variable `WINDOWS_UPGRADE_BOOTSTRAP_TAG` to
+the exact release tag for that run. The job still requires a successful paginated
+release lookup showing there is no earlier published release on that channel.
+Git-only tags can appear in changelog history before the first published installer.
+Remove the variable after the bootstrap.
+
+Keep the manual Windows upgrade check until a true predecessor upgrade has passed
+on both GitHub-hosted architectures. The automated gate drives the desktop check
+and download actions and runs the cached installer directly. Manual verification
+still covers the updater's install action and restart.
 
 ## 0) npm OIDC trusted publishing setup (CLI)
 
@@ -568,6 +597,22 @@ not deploy marketing.
 
 Manual `channel=stable` is also a real stable-channel release. Omitting signing secrets only makes
 platform artifacts unsigned; it does not prevent publication.
+
+### Run workflow tests from Windows
+
+The workflow fixtures use Git for Windows Bash. Marketing, Apple universal link, and relay tests
+also need jq. For checkout-local setup, download `jq-windows-amd64.exe` from the jq 1.8.1 release
+and verify its SHA-256 with `Get-FileHash -Algorithm SHA256`. The expected digest is
+`23cb60a1354eed6bcc8d9b9735e8c7b388cd1fdcb75726b93bc299ef22dd9334`. Save the verified file as
+`node_modules/.cache/workflow-tools/jq.exe`. If that file is absent, the tests use jq if it is
+already available to Git Bash. The Windows-filtered installer workflow cases require only Git Bash.
+
+From PowerShell at the checkout root, run:
+
+```powershell
+$tests = Get-ChildItem -LiteralPath .github/scripts -Filter '*.test.cjs' -File
+node --test @($tests.FullName)
+```
 
 ### Local Windows installer handoff
 

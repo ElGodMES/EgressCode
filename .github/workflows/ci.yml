@@ -603,6 +603,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           vp test run --maxWorkers=4 scripts/prove-scenario.test.ts scripts/scenarios/shell.test.ts scripts/check-changed.test.ts scripts/build-desktop-artifact.test.ts scripts/merge-release-update-manifests.test.ts scripts/merge-update-manifests.test.ts apps/server/src/mcp/completionReceiptStatus.test.ts apps/server/src/device/AgentDeviceShim.test.ts apps/server/src/device/DeviceService.test.ts apps/server/src/device/AgentDeviceTarget.test.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          vp test run --maxWorkers=3 scripts/smoke-windows-upgrade.test.ts scripts/mock-update-server.test.ts apps/desktop/src/updates/DesktopUpdates.test.ts apps/desktop/src/updates/updateMachine.test.ts apps/desktop/src/updates/githubUpdateFeed.test.ts apps/desktop/src/updates/egressUpdateFeed.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           vp exec -- node --test --test-name-pattern=Windows .github/scripts/vercel-deployment-output.test.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
