@@ -74,6 +74,7 @@ import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.
 import type { ProviderInstance } from "@egresscode/provider-core/server/driver";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -101,12 +102,10 @@ import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as SecretResolver from "@egresscode/secret-provider-core/server/SecretResolver";
-import { ChildProcessSpawner } from "effect/process";
 import { CloudManagedEndpointRuntime } from "../cloud/ManagedEndpointRuntime.ts";
 import { AnalyticsService } from "../telemetry/AnalyticsService.ts";
 import { ServerSecretStore } from "../auth/ServerSecretStore.ts";
 import { DocumentText } from "../provider/DocumentText.ts";
-import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
 import { VcsStatusBroadcaster } from "../vcs/VcsStatusBroadcaster.ts";
 import { ProjectCloneTracker } from "../project/ProjectCloneTracker.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
@@ -404,16 +403,41 @@ const layerTest = Layer.mergeAll(
   Layer.provide(layerPlatformTest),
 );
 
-it.effect("production preparation recovery delivers the persisted attempt once", () =>
+it.live("production preparation recovery delivers the persisted attempt once", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const directory = yield* fs.makeTempDirectoryScoped({ prefix: "production-recovery-" });
     const repository = path.join(directory, "repository");
-    const root = path.join(directory, "checkout");
+    const checkout = path.join(directory, "checkout");
     yield* fs.makeDirectory(repository);
-    yield* fs.makeDirectory(root);
     const branch = "feature";
+    const vcs = yield* VcsProcess.VcsProcess;
+    const git = (...args: string[]) =>
+      vcs.run({
+        operation: "test.preparationRecovery",
+        command: "git",
+        cwd: repository,
+        args: ["-c", "core.longpaths=true", ...args],
+        outputMode: "error",
+      });
+    yield* git("init", "-b", "main");
+    yield* git(
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.test",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "--allow-empty",
+      "-m",
+      "Initial commit",
+    );
+    yield* Effect.acquireRelease(git("worktree", "add", "-b", branch, checkout), () =>
+      git("worktree", "remove", "--force", checkout).pipe(Effect.orDie),
+    );
+    const root = yield* fs.realPath(checkout);
     const starts: Array<Pick<ProviderAdapter.ProviderAdapterV2TurnInput, "runId" | "attemptId">> =
       [];
     const instance: ProviderInstance = {
@@ -496,6 +520,7 @@ it.effect("production preparation recovery delivers the persisted attempt once",
       Layer.provide(
         Layer.mergeAll(
           WorktreeSetupTracker.layer,
+          GitVcsDriver.layer,
           ManagedPolicy.layerTest(),
           Layer.mock(ServerSecretStore)({
             directory,
@@ -525,25 +550,6 @@ it.effect("production preparation recovery delivers the persisted attempt once",
           }),
           Layer.mock(GitWorkflow.GitWorkflowService)({
             currentBranch: () => Effect.succeed(branch),
-          }),
-          Layer.mock(GitVcsDriver)({
-            listWorktreePaths: () => Effect.succeed([repository, root]),
-            execute: ({ args }) =>
-              Effect.succeed({
-                exitCode: ChildProcessSpawner.ExitCode(0),
-                stdout:
-                  args.length === 3 &&
-                  args[0] === "symbolic-ref" &&
-                  args[1] === "--quiet" &&
-                  args[2] === "HEAD"
-                    ? `refs/heads/${branch}\n`
-                    : repository +
-                      "/.git\n" +
-                      (args.includes("--show-toplevel") ? root.replaceAll("\\", "/") + "\n" : ""),
-                stderr: "",
-                stdoutTruncated: false,
-                stderrTruncated: false,
-              }),
           }),
           Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
             getInstance: () => Effect.succeed(instance),
@@ -648,7 +654,7 @@ it.effect("production preparation recovery delivers the persisted attempt once",
       yield* worker.drain();
       assert.deepEqual(starts, [{ runId: run.id, attemptId: run.activeAttemptId }]);
     }).pipe(Effect.provide(production));
-  }).pipe(Effect.provide(layerPlatformTest)),
+  }).pipe(Effect.provide(VcsProcess.layer.pipe(Layer.provideMerge(layerPlatformTest)))),
 );
 
 const layerLegacyImportTest = Layer.merge(RuntimeLayer.layer, layerProjectionReplayTest).pipe(

@@ -22,6 +22,7 @@ interface RunOptions {
   readonly allowExit?: ReadonlyArray<number>;
   /** Prints the command's output to stderr as it arrives, keeping stdout for results. */
   readonly echo?: boolean;
+  readonly timeoutMs?: number;
 }
 
 function concatBytes(chunks: Iterable<Uint8Array>): Uint8Array {
@@ -39,6 +40,18 @@ function concatBytes(chunks: Iterable<Uint8Array>): Uint8Array {
     offset += chunk.byteLength;
   }
   return combined;
+}
+
+const commandName = (program: string) => program.split(/[\\/]/).at(-1);
+
+function diagnostic(output: string) {
+  return output
+    .replace(/https?:\/\/[^\s"'<>]+/gi, "<url>")
+    .replace(
+      /\b(?:bearer|[\w-]*(?:token|secret|password|api[_-]?key|credential)[\w-]*\s*[:=])\s*\S+/gi,
+      "<credential>",
+    )
+    .slice(-600);
 }
 
 // Called within scenario.run's span.
@@ -59,7 +72,7 @@ const collect = Effect.fnUntraced(function* <E>(
     ),
     Stream.decodeText(),
     Stream.splitLines,
-    Stream.runForEach((line) => Console.error(normalizeUtf8ProcessOutput(line))),
+    Stream.runForEach((line) => Console.error(diagnostic(normalizeUtf8ProcessOutput(line)))),
   );
   return normalizeUtf8ProcessOutput(concatBytes(chunks));
 });
@@ -95,13 +108,29 @@ export const run = Effect.fn("scenario.run")(
     );
     if (!(options.allowExit ?? [0]).includes(exitCode)) {
       return yield* new ScenarioError({
-        message: `${program} ${args.slice(0, 3).join(" ")} exited with ${exitCode}: ${stderr.trim().slice(-600)}`,
+        message: `${commandName(program)} exited with ${exitCode}: ${diagnostic(stderr.trim())}`,
       });
     }
     return { stdout, stderr, exitCode: Number(exitCode) };
   },
-  Effect.scoped,
+  (effect, program, _args, options?: RunOptions) => {
+    const scoped = Effect.scoped(effect);
+    const timeoutMs = options?.timeoutMs;
+    return timeoutMs === undefined
+      ? scoped
+      : scoped.pipe(
+          Effect.timeoutOrElse({
+            duration: timeoutMs,
+            orElse: () =>
+              new ScenarioError({
+                message: `${commandName(program)} timed out after ${timeoutMs} ms`,
+              }),
+          }),
+        );
+  },
   Effect.mapError((error) =>
-    error._tag === "ScenarioError" ? error : new ScenarioError({ message: String(error) }),
+    error._tag === "ScenarioError"
+      ? error
+      : new ScenarioError({ message: diagnostic(String(error)) }),
   ),
 );

@@ -11,6 +11,7 @@ import {
 } from "@egresscode/contracts";
 import { expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -112,6 +113,7 @@ const withRoutes = <A, E>(
   use: (handler: Handler, auth: EnvironmentAuth.EnvironmentAuth["Service"]) => Effect.Effect<A, E>,
   linkState = notLinked,
   linkedEnvironmentsEnabled = true,
+  config = ConfigProvider.fromEnv(),
 ) =>
   Effect.gen(function* () {
     const random = yield* SecureRandom.SecureRandom;
@@ -125,7 +127,11 @@ const withRoutes = <A, E>(
       linkedEnvironmentsEnabled,
     );
     return yield* Effect.acquireUseRelease(
-      Effect.sync(() => HttpRouter.toWebHandler(layerRoutes, { disableLogger: true })),
+      Effect.sync(() =>
+        HttpRouter.toWebHandler(layerRoutes.pipe(Layer.provide(ConfigProvider.layer(config))), {
+          disableLogger: true,
+        }),
+      ),
       (web) =>
         Effect.gen(function* () {
           const handler: Handler = (request) => Effect.promise(() => web.handler(request, context));
@@ -764,13 +770,13 @@ it.effect(
               return { location: response.headers.get("location")!, query: query.toString() };
             }),
           { ...notLinked, linked: true, cloudUserId: "user_1", tunnelHostname },
+          true,
+          ConfigProvider.fromEnv({ env: { ECCODE_HOSTED_APP_URL: "https://app.example.test" } }),
         );
 
       const onTunnel = yield* handoff("box.example.ts.net");
       const hosted = new URL(onTunnel.location);
-      expect(`${hosted.origin}${hosted.pathname}`).toBe(
-        "https://github.com/ElGodMES/EgressCode/approve-agent",
-      );
+      expect(`${hosted.origin}${hosted.pathname}`).toBe("https://app.example.test/approve-agent");
       expect(hosted.searchParams.get("environment")).toEqual(expect.any(String));
       hosted.searchParams.delete("environment");
       expect(hosted.searchParams.toString()).toBe(onTunnel.query);

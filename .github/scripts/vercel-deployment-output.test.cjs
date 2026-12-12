@@ -1,6 +1,8 @@
 const assert = require("node:assert/strict");
+const { createHash } = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 const {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -195,6 +197,11 @@ function runWindowsReleaseStep(workflow, step, channel, files, setup = () => "")
       mkdirSync(join(cwd, posix.dirname(path)), { recursive: true });
       writeFileSync(join(cwd, path), content);
     }
+    mkdirSync(join(cwd, ".github/scripts"), { recursive: true });
+    copyFileSync(
+      join(__dirname, "verify-windows-updater.cjs"),
+      join(cwd, ".github/scripts/verify-windows-updater.cjs"),
+    );
     const prefix = channel === "nightly" ? "nightly" : "latest";
     const result = spawnSync(
       "bash",
@@ -237,12 +244,23 @@ function runWindowsReleaseStep(workflow, step, channel, files, setup = () => "")
 const installer = "EgressCode-1.2.3-x64.exe";
 const armInstaller = "EgressCode-1.2.3-arm64.exe";
 const staleInstaller = "EgressCode-1.2.2-x64.exe";
-const sampleSha512 = `${"A".repeat(86)}==`;
+const installerBytes = {
+  [installer]: "Distinct installer for x64",
+  [armInstaller]: "Distinct installer for ARM",
+  [staleInstaller]: "Stale installer",
+};
+const checksum = (name) => createHash("sha512").update(installerBytes[name]).digest("base64");
+const sampleSha512 = checksum(installer);
 const updaterManifest = (...names) =>
   [
     "version: '1.2.3'",
     "files:",
-    ...names.map((name) => `  - url: ${name}\n    sha512: ${sampleSha512}\n    size: 100`),
+    ...names.map(
+      (name) =>
+        `  - url: ${name}
+    sha512: ${checksum(name)}
+    size: ${Buffer.byteLength(installerBytes[name])}`,
+    ),
     "releaseDate: '2026-01-01T00:00:00.000Z'",
     "",
   ].join("\n");
@@ -255,14 +273,14 @@ for (const channel of ["stable", "nightly", "preview"]) {
     runWindowsReleaseStep(release, "Resolve release asset list", channel, files);
   const archManifest = `${prefix}-win-x64.yml`;
   const collected = {
-    [`release/${installer}`]: "",
+    [`release/${installer}`]: installerBytes[installer],
     [`release/${installer}.blockmap`]: "",
     [`release/${prefix}.yml`]: updaterManifest(installer),
     "release/builder-debug.yml": "",
   };
   const releaseFiles = {
-    [`release-assets/${installer}`]: "",
-    [`release-assets/${armInstaller}`]: "",
+    [`release-assets/${installer}`]: installerBytes[installer],
+    [`release-assets/${armInstaller}`]: installerBytes[armInstaller],
     ...(channel === "preview"
       ? {}
       : {
@@ -272,7 +290,7 @@ for (const channel of ["stable", "nightly", "preview"]) {
         }),
   };
   const candidate = {
-    [`release-desktop/${installer}`]: "",
+    [`release-desktop/${installer}`]: installerBytes[installer],
     ...(channel === "preview"
       ? {}
       : {
@@ -283,6 +301,14 @@ for (const channel of ["stable", "nightly", "preview"]) {
   const verify = (files) =>
     runWindowsReleaseStep(desktopRelease, "Verify packaged installer", channel, files, (cwd) => {
       mkdirSync(join(cwd, "verify"));
+      copyFileSync(
+        join(__dirname, "verify-windows-updater.cjs"),
+        join(cwd, "verify/verify-windows-updater.cjs"),
+      );
+      writeFileSync(
+        join(cwd, "verify/verify-windows-desktop-artifact.mjs"),
+        String.raw`for (const arg of process.argv.slice(1)) console.log(arg.replaceAll("\\", "/"));`,
+      );
       writeFileSync(
         join(cwd, "verify/7za.exe"),
         `#!/usr/bin/env bash
@@ -291,7 +317,7 @@ touch "\${4#-o}/EgressCode.exe"\n`,
         { mode: 0o755 },
       );
       return `cygpath() { printf "%s\\n" "$2"; }
-node() { printf "%s\\n" "$@"; }`;
+`;
     });
 
   for (const [name, run, files, missing, manifest, wrong] of [
@@ -339,6 +365,21 @@ node() { printf "%s\\n" "$@"; }`;
     if (channel !== "preview") {
       const expected = name === "publishes" ? [installer, armInstaller] : [installer];
       const valid = updaterManifest(...expected);
+      for (const [reason, bytes] of [
+        ["altered installer bytes", installerBytes[installer].replace("Distinct", "Modified")],
+        ["truncated installer bytes", installerBytes[installer].slice(1)],
+        ["swapped installer bytes", installerBytes[armInstaller]],
+      ]) {
+        test(`${channel} ${name} no Windows release with ${reason}`, () => {
+          const path = Object.keys(files).find((file) => file.endsWith("/" + installer));
+          assert.equal(installerBytes[installer].length, installerBytes[armInstaller].length);
+          const result = run({ ...files, [path]: bytes });
+          assert.equal(result.status, 1, result.stderr);
+          assert.match(result.stderr, /installer (size|SHA-512) mismatch/);
+          assert.equal(result.output, "");
+          assert.deepEqual(result.published, []);
+        });
+      }
       const invalidManifests = [
         ["a mismatched installer", wrong],
         ["a stale installer listed first", updaterManifest(staleInstaller, ...expected)],
@@ -361,12 +402,26 @@ node() { printf "%s\\n" "$@"; }`;
           "an inline files sequence",
           `version: '1.2.3'\nfiles: [{ url: ${expected[0]}, sha512: abc123, size: 100 }]\nreleaseDate: '2026-01-01T00:00:00.000Z'\n`,
         ],
-        ["an incomplete file entry", valid.replace("    size: 100\n", "")],
+        ["an incomplete file entry", valid.replace(/^    size: \d+\n/m, "")],
         ["a boolean releaseDate", valid.replace(/^releaseDate:.*$/m, "releaseDate: false")],
+        ["a numeric releaseDate", valid.replace(/^releaseDate:.*$/m, "releaseDate: 1e3")],
+        ["a null releaseDate", valid.replace(/^releaseDate:.*$/m, "releaseDate: null")],
+        ["a double-quoted releaseDate", valid.replace(/^releaseDate:.*$/m, 'releaseDate: "date"')],
+        [
+          "a malformed quoted releaseDate",
+          valid.replace(/^releaseDate:.*$/m, "releaseDate: 'bad'quote'"),
+        ],
+        ["a whitespace-only releaseDate", valid.replace(/^releaseDate:.*$/m, "releaseDate: '  '")],
+        ["a trailing comment", valid.replace(/^releaseDate:.*$/m, "releaseDate: date # comment")],
+        ["a duplicate top-level key", valid + "version: 1.2.3\n"],
+        ["an unsafe size", valid.replace(/size: \d+/, "size: 9007199254740992")],
+        ["whitespace in an unquoted URL", valid.replace(installer, installer + " extra")],
+        ["brackets in an unquoted URL", valid.replace(installer, "[" + installer + "]")],
+
         ["an empty releaseDate", valid.replace(/^releaseDate:.*$/m, "releaseDate: ''")],
         ["a YAML sequence sha512", valid.replace(sampleSha512, "[]")],
         ["a non-digest sha512", valid.replace(sampleSha512, "abc123")],
-        ["a zero file size", valid.replace("size: 100", "size: 0")],
+        ["a zero file size", valid.replace(/size: \d+/, "size: 0")],
         ["a mismatched version", valid.replace("version: '1.2.3'", "version: '1.2.2'")],
         [
           "an invalid top-level path",
@@ -404,7 +459,7 @@ node() { printf "%s\\n" "$@"; }`;
       channel === "preview" ? [installer] : [installer, `${installer}.blockmap`, archManifest],
     );
   });
-  test(`${channel} publishes explicit installer filenames`, () => {
+  test(`${channel} publishes explicit Windows installer filenames`, () => {
     const result = resolve(releaseFiles);
     assert.equal(result.status, 0, result.stderr);
     const paths = result.output.trim().split(/\r?\n/).slice(1, -1);
@@ -419,7 +474,7 @@ node() { printf "%s\\n" "$@"; }`;
     );
   });
   if (channel !== "preview") {
-    test(`${channel} publishes when the manifest lists arm64 before x64`, () => {
+    test(`${channel} publishes Windows installers when the manifest lists arm64 before x64`, () => {
       const result = resolve({
         ...releaseFiles,
         [`release-assets/${prefix}.yml`]: updaterManifest(armInstaller, installer),
@@ -429,7 +484,7 @@ node() { printf "%s\\n" "$@"; }`;
       assert.ok(result.output.includes(`release-assets/${armInstaller}`));
     });
   }
-  test(`${channel} verifies the extracted candidate installer with the WSL payload check`, () => {
+  test(`${channel} verifies the extracted Windows candidate installer with the WSL payload check`, () => {
     const result = verify(candidate);
     assert.equal(result.status, 0, result.stderr);
     assert.match(

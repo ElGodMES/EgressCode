@@ -15,6 +15,8 @@ outputs:
     value: ${{ steps.detect.outputs.test_web }}
   test_server:
     value: ${{ steps.detect.outputs.test_server }}
+  test_windows:
+    value: ${{ steps.detect.outputs.test_windows }}
   rust:
     value: ${{ steps.detect.outputs.rust }}
   release_smoke:

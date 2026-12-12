@@ -18,8 +18,8 @@ jobs:
   # server shards, a server change does not run the mobile tests, and the macOS
   # lint (~6.7x a Linux minute) runs only for native mobile sources.
   # .github/scripts/ci-changes.cjs maps changed files to workspace packages and
-  # their dependents. Pushes to main still run every Linux job. Detection fails
-  # open: if the diff cannot be resolved, everything runs.
+  # their dependents. Pushes to main run the Linux jobs and the selected Windows tests.
+  # If the diff cannot be resolved, all change-gated jobs run.
   changes:
     name: Changes
     runs-on: blacksmith-2vcpu-ubuntu-2404
@@ -32,6 +32,7 @@ jobs:
       test_packages: ${{ steps.detect.outputs.test_packages }}
       test_web: ${{ steps.detect.outputs.test_web }}
       test_server: ${{ steps.detect.outputs.test_server }}
+      test_windows: ${{ steps.detect.outputs.test_windows }}
       rust: ${{ steps.detect.outputs.rust }}
       release_smoke: ${{ steps.detect.outputs.release_smoke }}
       mobile_native: ${{ steps.detect.outputs.mobile_native }}
@@ -554,6 +555,57 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+  test_windows:
+    name: Windows Tests
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test_windows != 'false' }}
+    runs-on: blacksmith-8vcpu-windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: |
+            /*
+            !/.repos/
+            !/apps/mobile/modules/ec-terminal/Vendor/**/*.a
+          sparse-checkout-cone-mode: false
+
+      # Share the Windows package store cache with the manual Windows workflow.
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
+        with:
+          node-version-file: package.json
+          cache: false
+          run-install: false
+
+      - name: Resolve package cache path
+        id: package_cache_path
+        shell: pwsh
+        run: '"path=$(vp pm cache dir)" >> $env:GITHUB_OUTPUT'
+
+      - name: Cache packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.package_cache_path.outputs.path }}
+          key: windows-tests-packages-v1-${{ hashFiles('pnpm-lock.yaml') }}
+
+      - name: Install
+        run: vp install
+
+      - name: Run selected Windows tests
+        shell: pwsh
+        run: |
+          $env:Path = "$env:ProgramFiles\Git\bin;$env:Path;$env:ProgramFiles\Git\usr\bin"
+          vp test run --maxWorkers=4 apps/server/src/auth/McpOAuth.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          vp test run --maxWorkers=4 apps/server/src/orchestration-v2/runtimeLayer.test.ts -t "production preparation recovery delivers the persisted attempt once"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          vp test run --maxWorkers=4 scripts/prove-scenario.test.ts scripts/scenarios/shell.test.ts scripts/check-changed.test.ts scripts/build-desktop-artifact.test.ts scripts/merge-release-update-manifests.test.ts scripts/merge-update-manifests.test.ts apps/server/src/mcp/completionReceiptStatus.test.ts apps/server/src/device/AgentDeviceShim.test.ts apps/server/src/device/DeviceService.test.ts apps/server/src/device/AgentDeviceTarget.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          vp exec -- node --test --test-name-pattern=Windows .github/scripts/vercel-deployment-output.test.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   # Split out of Check and Test: both paid ~7-9s to install a Rust toolchain
   # for checks that take under 3s, on the critical path of every PR.
   rust:
@@ -663,6 +715,7 @@ jobs:
         test,
         test_web,
         test_server,
+        test_windows,
         rust,
         mobile_native_static_analysis,
         release_smoke,

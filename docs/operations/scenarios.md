@@ -130,17 +130,11 @@ commits and compares the two reports. It prints, and writes to `scripts/.e2e/pro
 its commit, ready for a pull request description. `--upload-command` names a command that takes
 the capture paths and prints one URL per line. `--head` defaults to `HEAD`.
 
-It exits 0 only when the scenario fails on base and passes on head, and 1 when it ran and did not
-prove the fix. A scenario that passes on base does not reproduce the bug, and the verdict says so.
-
-Two more codes mean there is no verdict on the behavior, and `couldNotRun` in the proof says
-which:
-
-- **3, `scenario`:** the app ran and the scenario stopped before its assertion, usually on a
-  control it did not find. Read that side's `message` and `steps`, fix the scenario, and run it
-  again.
-- **2, `app`:** the app did not start or no test ran: a bad revision, a failed install, a port in
-  use. `scripts/.e2e/app.log` has the app's output.
+Exit code **0** means the scenario fails on base and passes on head. Exit code **1** means the
+proof is inconclusive. Check the verdict and each side's message and steps. The proof's
+`couldNotRun` field identifies whether the app did not start or select a test (`app`), or the
+scenario stopped before its assertion (`scenario`). Exit code **2** means the proof command
+failed, including checkout setup or cleanup errors. `scripts/.e2e/app.log` has the app's output.
 
 Each side's result is also written as it ends, to `scripts/.e2e/prove/base.json` and
 `head.json`, so a run that is cut short keeps the side it finished.
@@ -149,10 +143,14 @@ It runs the scenario on one target: iOS when the file imports `ec-mobile.ts`, we
 `--target web` or `--target ios` overrides that.
 
 The scenario and e2e always come from your checkout. Only the app comes from the commit under
-test: a temporary worktree beside your checkout, installed with `vp i` and removed afterwards (one
-left by a run that was killed is replaced). A
-commit that is your clean `HEAD` runs in place. So a new scenario can prove a fix against a base
-that predates it.
+test. The command uses a short, unique sibling worktree for each side and installs its dependencies
+with `vp i --frozen-lockfile -- --yes`. A commit that is your clean `HEAD` runs in place, so a new
+scenario can prove a fix against a base that predates it. Git operations time out after 90 seconds.
+Dependency installation and each e2e run time out after 10 minutes.
+
+Cleanup checks the temporary worktree's ownership, detached registration, and commit. On Windows,
+it removes long paths without following junctions or symlinks. If cleanup fails, the command
+reports the checkout path and exits 2. A later run reserves a different path.
 
 ## iOS
 

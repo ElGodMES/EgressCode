@@ -1,6 +1,10 @@
 #!/usr/bin/env node
 // Runs one scenario with `e2e run` on a base and a head commit and says whether it fails on
 // base and passes on head. See docs/operations/scenarios.md.
+// @effect-diagnostics-next-line nodeBuiltinImport:off - Long Windows paths and junction-safe traversal require native filesystem options.
+import * as NodeFSP from "node:fs/promises";
+// @effect-diagnostics-next-line nodeBuiltinImport:off - Windows long paths require toNamespacedPath.
+import * as NodePath from "node:path";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@egresscode/shared/HostProcess";
@@ -197,11 +201,151 @@ const roots = Effect.gen(function* () {
   return { scripts, repo: path.dirname(path.resolve(scripts)) };
 });
 
+const gitTimeoutMs = 90_000;
+const scenarioTimeoutMs = 600_000;
+
+const gitAt = (cwd: string, args: ReadonlyArray<string>) =>
+  run("git", ["-c", "core.longpaths=true", ...args], { cwd, timeoutMs: gitTimeoutMs }).pipe(
+    Effect.map(({ stdout }) => stdout.trim()),
+  );
+
 const git = Effect.fn("prove.git")(function* (args: ReadonlyArray<string>) {
-  return (yield* run("git", args, { cwd: (yield* roots).repo })).stdout.trim();
+  return yield* gitAt((yield* roots).repo, args);
 });
 
-/** Runs `use` with a checkout of `sha`: this one when it already is that commit, else a worktree. */
+const namespaced = (path: string) => NodePath.toNamespacedPath(path);
+
+async function removeEntry(path: string): Promise<void> {
+  const entry = await NodeFSP.lstat(namespaced(path));
+  if (!entry.isDirectory() || entry.isSymbolicLink()) {
+    await NodeFSP.unlink(namespaced(path));
+    return;
+  }
+  for (const name of await NodeFSP.readdir(namespaced(path))) {
+    await removeEntry(NodePath.join(path, name));
+  }
+  await NodeFSP.rmdir(namespaced(path));
+}
+
+const checkoutFs = <A>(operation: string, run: () => Promise<A>) =>
+  Effect.tryPromise({
+    try: run,
+    catch: (error) => new ScenarioError({ message: operation + ": " + String(error) }),
+  });
+
+export const withTemporaryCheckout = Effect.fn("prove.withTemporaryCheckout")(function* <A, E, R>(
+  repo: string,
+  sha: string,
+  use: (appDir: string) => Effect.Effect<A, E, R>,
+) {
+  const canonicalRepo = yield* checkoutFs("Resolve scenario repository", () =>
+    NodeFSP.realpath(repo),
+  );
+  const parent = NodePath.dirname(canonicalRepo);
+  return yield* Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* () {
+      const worktree = yield* checkoutFs("Reserve scenario checkout", () =>
+        NodeFSP.mkdtemp(NodePath.join(parent, "ecp-")),
+      );
+      const identity = yield* checkoutFs("Identify scenario checkout", () =>
+        NodeFSP.lstat(namespaced(worktree), { bigint: true }),
+      );
+      let added = false;
+      const cleanup = Effect.gen(function* () {
+        const listed = yield* gitAt(canonicalRepo, ["worktree", "list", "--porcelain", "-z"]);
+        const registered = listed
+          .split("\0\0")
+          .slice(1)
+          .map((record) => record.split("\0"))
+          .filter(
+            ([entry]) =>
+              entry?.startsWith("worktree ") && NodePath.relative(worktree, entry.slice(9)) === "",
+          );
+        if (
+          registered.length > 1 ||
+          (added && registered.length !== 1) ||
+          registered.some(
+            (fields) => !fields.includes("detached") || !fields.includes("HEAD " + sha),
+          )
+        ) {
+          return yield* new ScenarioError({
+            message: "Scenario worktree registration changed: " + worktree,
+          });
+        }
+        yield* checkoutFs("Remove owned scenario checkout contents", async () => {
+          const current = await NodeFSP.lstat(namespaced(worktree), { bigint: true }).catch(
+            (error) => {
+              if (!added && registered.length === 0 && error.code === "ENOENT") return undefined;
+              throw error;
+            },
+          );
+          if (!current) return;
+          if (
+            !current.isDirectory() ||
+            current.isSymbolicLink() ||
+            current.dev !== identity.dev ||
+            current.ino !== identity.ino ||
+            current.birthtimeNs !== identity.birthtimeNs ||
+            NodePath.relative(worktree, await NodeFSP.realpath(namespaced(worktree))) !== ""
+          ) {
+            throw new Error("Scenario checkout identity changed: " + worktree);
+          }
+          if (registered.length === 0) {
+            await removeEntry(worktree);
+            return;
+          }
+          // Git removes the registration and the short root after we've removed long paths.
+          for (const name of await NodeFSP.readdir(namespaced(worktree))) {
+            const entry = NodePath.join(worktree, name);
+            if (name === ".git") {
+              if (!(await NodeFSP.lstat(namespaced(entry))).isFile()) {
+                throw new Error("Expected a worktree Git file: " + entry);
+              }
+            } else {
+              await removeEntry(entry);
+            }
+          }
+        });
+        if (registered.length === 1) {
+          yield* gitAt(canonicalRepo, ["worktree", "remove", "--force", worktree]);
+        }
+      }).pipe(
+        Effect.mapError(
+          (error) =>
+            new ScenarioError({
+              message: "Scenario checkout cleanup failed for " + worktree + ": " + error.message,
+            }),
+        ),
+      );
+      return yield* restore(
+        gitAt(canonicalRepo, ["worktree", "add", "--quiet", "--detach", worktree, sha]).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              added = true;
+            }),
+          ),
+          Effect.andThen(use(worktree)),
+        ),
+      ).pipe(Effect.onExit(() => cleanup));
+    }),
+  );
+});
+
+export const installScenarioDependencies = Effect.fn("prove.installScenarioDependencies")(
+  function* (repo: string, worktree: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const name = (yield* HostProcess.isWindows) ? "vp.cmd" : "vp";
+    const local = NodePath.resolve(repo, "node_modules", ".bin", name);
+    const executable = (yield* fs.exists(local)) ? local : "vp";
+    return yield* run(executable, ["i", "--frozen-lockfile", "--", "--yes"], {
+      cwd: worktree,
+      echo: true,
+      timeoutMs: scenarioTimeoutMs,
+    });
+  },
+);
+
+/** Runs with the requested commit, reusing the current checkout when it is clean. */
 const withCheckout = Effect.fn("prove.withCheckout")(function* <A, E, R>(
   sha: string,
   use: (appDir: string) => Effect.Effect<A, E, R>,
@@ -209,20 +353,8 @@ const withCheckout = Effect.fn("prove.withCheckout")(function* <A, E, R>(
   const { repo } = yield* roots;
   const clean = (yield* git(["status", "--porcelain", "--untracked-files=no"])).length === 0;
   if (clean && (yield* git(["rev-parse", "HEAD"])) === sha) return yield* use(repo);
-  // Beside this checkout, not in the temp directory, so tooling resolves as it does here.
-  const worktree = `${repo}-scenario-${short(sha)}`;
-  // A run that was killed left its worktree behind, and git refuses to add over it.
-  const discard = git(["worktree", "remove", "--force", worktree]).pipe(
-    Effect.ignore,
-    Effect.andThen(git(["worktree", "prune"])),
-    Effect.ignore,
-  );
-  return yield* Effect.acquireUseRelease(
-    discard.pipe(
-      Effect.andThen(git(["worktree", "add", "--quiet", "--detach", "--force", worktree, sha])),
-    ),
-    () => run("vp", ["i"], { cwd: worktree, echo: true }).pipe(Effect.andThen(use(worktree))),
-    () => discard,
+  return yield* withTemporaryCheckout(repo, sha, (worktree) =>
+    installScenarioDependencies(repo, worktree).pipe(Effect.andThen(use(worktree))),
   );
 });
 
@@ -240,10 +372,11 @@ const runSide = Effect.fn("prove.runSide")(function* (
   const outDir = path.join(scripts, ".e2e/prove", side);
   yield* fs.remove(outDir, { recursive: true, force: true });
   const environment = yield* HostProcess.Environment;
+  const platform = yield* HostProcess.Platform;
   yield* withCheckout(sha, (appDir) =>
     // The scenario and e2e come from this checkout; only the app comes from `appDir`.
     run(
-      path.join(scripts, "node_modules/.bin/e2e"),
+      path.join(scripts, "node_modules/.bin", platform === "win32" ? "e2e.cmd" : "e2e"),
       ["run", scenarioPath, "--target", target, "--output", path.relative(scripts, outDir)],
       {
         cwd: scripts,
@@ -251,6 +384,7 @@ const runSide = Effect.fn("prove.runSide")(function* (
         // The report says how the run went; e2e's exit code only repeats it.
         allowExit: [0, 1, 2, 3, 4],
         echo: true,
+        timeoutMs: scenarioTimeoutMs,
       },
     ),
   );
@@ -331,14 +465,16 @@ const prove = Effect.fn("prove")(function* (input: {
   yield* fs.writeFileString(path.join(proveDir, "proof.md"), proof.markdown);
   yield* fs.writeFileString(path.join(proveDir, "proof.json"), `${json}\n`);
   yield* Console.log(json);
-  return proof.failsOnBase && proof.passesOnHead
-    ? 0
-    : proof.couldNotRun === "scenario"
-      ? 3
-      : proof.couldNotRun === "app"
-        ? 2
-        : 1;
+  return proof;
 });
+
+export const proofExitCode = <E, R>(
+  proof: Effect.Effect<Pick<ReturnType<typeof buildProof>, "failsOnBase" | "passesOnHead">, E, R>,
+) =>
+  proof.pipe(
+    Effect.map(({ failsOnBase, passesOnHead }) => (failsOnBase && passesOnHead ? 0 : 1)),
+    Effect.catch((error) => Console.error(String(error)).pipe(Effect.as(2))),
+  );
 
 const command = Command.make(
   "prove-scenario",
@@ -363,9 +499,7 @@ const command = Command.make(
     ),
   },
   (input) =>
-    prove(input).pipe(
-      // A bad revision or a failed install is "could not run" (2), not "did not prove" (1).
-      Effect.catch((error) => Console.error(String(error)).pipe(Effect.as(2))),
+    proofExitCode(prove(input)).pipe(
       Effect.flatMap((exitCode) =>
         Effect.sync(() => {
           process.exitCode = exitCode;

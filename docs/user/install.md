@@ -80,8 +80,8 @@ To package a Windows installer from source, use `vp run dist:desktop:win`,
 ### The `ec` command
 
 The desktop app includes the `ec` command-line tool. A new install sets it up
-on first launch; after an update, or any time, choose **Install** next to
-**ec command** in **Settings → About**. The desktop app adds its command folder
+on first launch. After an update or any time, choose **Install** under
+**Settings → System & iPhone → ec command** (`/settings/maintenance`). The desktop app adds its command folder
 to your `PATH`. Open a new terminal afterwards. Choose **Remove** in the same
 settings section to take it off. If you already have another `ec`, it stays as it is.
 

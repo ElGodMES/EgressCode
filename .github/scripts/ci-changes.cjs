@@ -161,6 +161,19 @@ function decide(files, packages, full) {
       }
     }
     scriptsChanged = affected.has("@egresscode/scripts");
+  }
+
+  const testWindows =
+    everything ||
+    rust ||
+    [
+      "ec",
+      "@egresscode/desktop",
+      "@egresscode/shared",
+      "@egresscode/contracts",
+      "@egresscode/scripts",
+    ].some((name) => affected.has(name));
+  if (!everything) {
     for (const [name, deps] of Object.entries(TEST_ONLY_DEPS)) {
       if (deps.some((dep) => affected.has(dep))) affected.add(name);
     }
@@ -187,6 +200,7 @@ function decide(files, packages, full) {
       test_packages: everything ? "" : tested.map((pkg) => pkg.name).join(" "),
       test_web: has("@egresscode/web"),
       test_server: has("ec"),
+      test_windows: testWindows,
       rust: everything || rust,
       release_smoke: scriptsChanged,
       mobile_native: files === null || files.some((file) => MOBILE_NATIVE.test(file)),

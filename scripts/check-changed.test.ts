@@ -97,6 +97,48 @@ describe("check:changed", () => {
     });
   });
 
+  it("runs the Windows tests for changes that can affect the selected suites", () => {
+    const packages = readWorkspace();
+    assert.isTrue(decide([], packages, true).outputs.test_windows, "full run");
+    assert.isTrue(decide(null, packages, false).outputs.test_windows, "unknown diff");
+
+    for (const file of [
+      "unknown.txt",
+      "package.json",
+      "apps/web/package.json",
+      "apps/server/src/ws.ts",
+      "apps/server/src/auth/McpOAuth.test.ts",
+      "apps/desktop/src/main.ts",
+      "packages/shared/src/HostProcess.ts",
+      "packages/shared/src/agentTeamSend.ts",
+      "packages/contracts/src/settings.ts",
+      "scripts/prove-scenario.test.ts",
+      ".github/scripts/ci-changes.cjs",
+      ".github/workflows/ci.yml",
+      ".github/workflows/windows-tests.yml",
+      ".github/workflows/release.yml",
+      "native/resource-monitor/src/main.rs",
+      "native/hyprland-snap-shot/Cargo.toml",
+      "docs/user/ec-connect-troubleshooting.md",
+    ]) {
+      assert.isTrue(decide([file], packages, false).outputs.test_windows, file);
+    }
+  });
+
+  it("explicitly skips Windows tests for unrelated changes", () => {
+    const packages = readWorkspace();
+    for (const file of [
+      "docs/user/install.md",
+      "apps/marketing/src/lib/platform.test.ts",
+      "apps/marketing/package.json",
+      ".github/workflows/marketing.yml",
+      "apps/mobile/src/features/review/reviewState.ts",
+      "apps/web/src/components/DiffPanel.tsx",
+    ]) {
+      assert.isFalse(decide([file], packages, false).outputs.test_windows, file);
+    }
+  });
+
   it("runs the server tests for the one guide they read and leaves other docs inert", () => {
     const packages = readWorkspace();
     assert.isTrue(
