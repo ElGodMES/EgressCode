@@ -1,8 +1,5 @@
 import type {
-  EnvironmentId,
   ProviderConsumeResetCreditInput,
-  ProviderInstanceId,
-  ServerProvider,
   ServerProviderResetCredits,
   ServerProviderUsageLimits,
   ServerProviderUsageWindow,
@@ -15,12 +12,12 @@ import * as DateTime from "effect/DateTime";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
-import { isLocalLoopbackHost, isWildcardHost } from "./hostClassification.ts";
 import {
   collectExternalUsageLinks as collectExternalUsageLinksWith,
   collectLimitAccounts,
   cursorUsageWindowDetails as cursorUsageWindowDetailsBase,
   DEVIN_RATE_LIMIT_WINDOW_ID,
+  type DevinUsageLimitReadingIdentity,
   type LimitAccount,
   type LimitPool,
   type LimitPresentations,
@@ -157,27 +154,160 @@ function isAmbiguousBareStem(stem: string): boolean {
   );
 }
 
-/** @public */
-export function createDevinNoticeSanitizer(
+function collectAccountIdVariants(rawId: string): readonly string[] {
+  const trimmed = rawId.trim();
+  if (!trimmed) return [];
+  const encoded = encodeIdentityComponent(trimmed);
+  return encoded === trimmed ? [trimmed] : [trimmed, encoded];
+}
+
+function stripJsonExtension(value: string): string {
+  return value.replace(/\.json$/i, "").trim();
+}
+
+interface JsonStemPairGroup {
+  readonly files: readonly string[];
+  readonly stems: readonly string[];
+}
+
+function addJsonStemPairs(
+  rawId: string,
+  groups: Map<string, JsonStemPairGroup>,
+  stemsByFileLower: Map<string, Set<string>>,
+): void {
+  const files: string[] = [];
+  const stems = new Set<string>();
+  for (const variant of collectAccountIdVariants(rawId)) {
+    if (!variant || !/\.json$/i.test(variant)) continue;
+    files.push(variant);
+    const stem = stripJsonExtension(variant);
+    if (stem && !(stem.includes("@") && !stem.includes(" · "))) {
+      stems.add(stem);
+    }
+  }
+  if (files.length === 0 || stems.size === 0) return;
+  const sortedFiles = [...new Set(files)].sort((left, right) => right.length - left.length);
+  const sortedStems = [...stems].sort((left, right) => right.length - left.length);
+  for (const file of sortedFiles) {
+    const key = file.toLowerCase();
+    let set = stemsByFileLower.get(key);
+    if (!set) {
+      set = new Set<string>();
+      stemsByFileLower.set(key, set);
+    }
+    for (const stem of sortedStems) set.add(stem.toLowerCase());
+  }
+  const groupKey = `${sortedFiles.join("\0")}\u0001${sortedStems.join("\0")}`;
+  if (!groups.has(groupKey)) {
+    groups.set(groupKey, { files: sortedFiles, stems: sortedStems });
+  }
+}
+
+const OPERAND_KEYWORD_PREFIX =
+  "\\b(?:file|path|credential|credentials|profile|account)\\s*[:=]\\s*";
+const OPERAND_VERB_PREFIX = "\\b(?:reading|opening|loading|parsing)\\s+";
+const OPERAND_VERB_BOUNDARY_LOOKAHEAD =
+  "(?=[.!?,;:\\)](?=\\s|$|\\)|['\"`])|\\s*\\(|\\s+in\\s+\\S+(?:(?<=[.!?,;:\\)])(?=\\s|$)|(?=\\s*\\()|$)|$)";
+const OPERAND_PATH_LOOKAHEAD = "(?=[/\\\\]|(?![A-Za-z0-9_-])(?!\\.[A-Za-z0-9_-]))";
+
+interface MatchedJsonPair {
+  readonly file: string;
+  readonly openParen: string;
+  readonly stem: string;
+  readonly closeParen: string;
+}
+
+function buildJsonPairBranches(
+  groups: ReadonlyMap<string, JsonStemPairGroup>,
+  closingQuoteRef: string,
+): string | null {
+  if (groups.size === 0) return null;
+  const ordered = [...groups.values()].sort(
+    (left, right) => (right.files[0]?.length ?? 0) - (left.files[0]?.length ?? 0),
+  );
+  return ordered
+    .map(
+      (group) =>
+        `(?:${group.files.map(escapeRegExp).join("|")})${closingQuoteRef}\\s*\\(\\s*(?:${group.stems
+          .map(escapeRegExp)
+          .join("|")})\\s*\\)`,
+    )
+    .join("|");
+}
+
+function buildQuotedPathPairRegexes(
+  groups: ReadonlyMap<string, JsonStemPairGroup>,
+): ReadonlyArray<{ readonly quote: string; readonly regex: RegExp }> {
+  if (groups.size === 0) return [];
+  const quoteChars = ['"', "'", "`"] as const;
+  return quoteChars.map((quote) => {
+    const escapedQuote = escapeRegExp(quote);
+    const branches = buildJsonPairBranches(groups, escapedQuote)!;
+    return {
+      quote,
+      regex: new RegExp(
+        `${escapedQuote}((?:[^${escapedQuote}\\r\\n]*[/\\\\])?)(${branches})`,
+        "gi",
+      ),
+    };
+  });
+}
+
+function parseMatchedJsonPair(
+  body: string,
+  stemsByFileLower: ReadonlyMap<string, ReadonlySet<string>>,
+  closingQuote: string,
+): MatchedJsonPair | null {
+  const jsonRe = /\.json/gi;
+  for (const hit of body.matchAll(jsonRe)) {
+    const endIdx = (hit.index ?? 0) + hit[0].length;
+    if (closingQuote && body.slice(endIdx, endIdx + closingQuote.length) !== closingQuote) {
+      continue;
+    }
+    const file = body.slice(0, endIdx);
+    const stems = stemsByFileLower.get(file.toLowerCase());
+    if (!stems) continue;
+    const restStart = endIdx + closingQuote.length;
+    const rest = body.slice(restStart).match(/^(\s*\(\s*)([\s\S]*?)(\s*\))$/);
+    if (!rest || !stems.has(rest[2]!.toLowerCase())) continue;
+    return {
+      file,
+      openParen: rest[1]!,
+      stem: rest[2]!,
+      closeParen: rest[3]!,
+    };
+  }
+  return null;
+}
+
+function formatMatchedJsonPair(
+  body: string,
+  stemsByFileLower: ReadonlyMap<string, ReadonlySet<string>>,
+  openingPrefix: string,
+  closingQuote: string,
+): string {
+  const parsed = parseMatchedJsonPair(body, stemsByFileLower, closingQuote);
+  if (!parsed) return `${openingPrefix}${body}`;
+  return `${openingPrefix}${REDACTED_FILENAME_PLACEHOLDER}${closingQuote}${parsed.openParen}${REDACTED_FILENAME_PLACEHOLDER}${parsed.closeParen}`;
+}
+
+function createDevinNoticeSanitizerWithContextual(
   accountIds: readonly string[],
+  contextualAccountIds: readonly string[] = [],
 ): (text: string) => string {
   const directPatterns = new Set<string>();
   const contextualPatterns = new Set<string>();
+  const directPairGroups = new Map<string, JsonStemPairGroup>();
+  const directPairStems = new Map<string, Set<string>>();
+  const ctxPairGroups = new Map<string, JsonStemPairGroup>();
+  const ctxPairStems = new Map<string, Set<string>>();
   for (const rawId of accountIds) {
-    const trimmed = rawId.trim();
-    if (!trimmed) continue;
-    const decoded = decodeIdentityComponent(trimmed);
-    const variants = new Set([
-      trimmed,
-      decoded,
-      encodeIdentityComponent(decoded),
-      encodeIdentityComponent(trimmed),
-    ]);
-    for (const variant of variants) {
+    addJsonStemPairs(rawId, directPairGroups, directPairStems);
+    for (const variant of collectAccountIdVariants(rawId)) {
       if (!variant) continue;
       if (/\.json$/i.test(variant)) {
         directPatterns.add(variant);
-        const stem = variant.replace(/\.json$/i, "");
+        const stem = stripJsonExtension(variant);
         if (stem && !(stem.includes("@") && !stem.includes(" · "))) {
           if (isAmbiguousBareStem(stem)) contextualPatterns.add(stem);
           else directPatterns.add(stem);
@@ -189,9 +319,31 @@ export function createDevinNoticeSanitizer(
       else directPatterns.add(variant);
     }
   }
+  for (const rawId of contextualAccountIds) {
+    addJsonStemPairs(rawId, ctxPairGroups, ctxPairStems);
+    for (const variant of collectAccountIdVariants(rawId)) {
+      if (!variant) continue;
+      if (/\.json$/i.test(variant)) {
+        contextualPatterns.add(variant);
+        const stem = stripJsonExtension(variant);
+        if (stem && !(stem.includes("@") && !stem.includes(" · "))) {
+          contextualPatterns.add(stem);
+        }
+        continue;
+      }
+      if (variant.includes("@") && !variant.includes(" · ")) continue;
+      contextualPatterns.add(variant);
+    }
+  }
   if (directPatterns.size === 0 && contextualPatterns.size === 0) {
     return sanitizeUsageLimitNotice;
   }
+
+  const directQuotedPairRegexes = buildQuotedPathPairRegexes(directPairGroups);
+  const directPairBranches = buildJsonPairBranches(directPairGroups, "");
+  const directPairRe = directPairBranches
+    ? new RegExp(`(?<![A-Za-z0-9_-])(?:${directPairBranches})`, "gi")
+    : null;
 
   const directRe =
     directPatterns.size > 0
@@ -203,6 +355,18 @@ export function createDevinNoticeSanitizer(
           "gi",
         )
       : null;
+
+  const ctxQuotedPairRegexes = buildQuotedPathPairRegexes(ctxPairGroups);
+  const ctxPairBranches = buildJsonPairBranches(ctxPairGroups, "");
+  const pathCtxPairRe = ctxPairBranches
+    ? new RegExp(`([/\\\\])(?:${ctxPairBranches})`, "gi")
+    : null;
+  const keywordCtxPairRe = ctxPairBranches
+    ? new RegExp(`(${OPERAND_KEYWORD_PREFIX})(?:${ctxPairBranches})`, "gi")
+    : null;
+  const verbCtxPairRe = ctxPairBranches
+    ? new RegExp(`(${OPERAND_VERB_PREFIX})(?:${ctxPairBranches})`, "gi")
+    : null;
 
   const ctxAlts =
     contextualPatterns.size > 0
@@ -216,21 +380,45 @@ export function createDevinNoticeSanitizer(
     ? new RegExp(`([/\\\\])(?:${ctxAlts})(?=[/\\\\]|(?![A-Za-z0-9_-]))`, "gi")
     : null;
   const keywordCtxRe = ctxAlts
-    ? new RegExp(
-        `(\\b(?:file|path|credential|credentials|profile|account)\\s*[:=]\\s*)(?:${ctxAlts})(?![A-Za-z0-9_-])`,
-        "gi",
-      )
+    ? new RegExp(`(${OPERAND_KEYWORD_PREFIX})(?:${ctxAlts})(?![A-Za-z0-9_-])`, "gi")
     : null;
   const verbCtxRe = ctxAlts
-    ? new RegExp(
-        `(\\b(?:reading|opening|loading|parsing)\\s+)(?:${ctxAlts})(?=[.!?,;:\\)]|\\s+\\(|$)`,
-        "gi",
-      )
+    ? new RegExp(`(${OPERAND_VERB_PREFIX})(?:${ctxAlts})${OPERAND_VERB_BOUNDARY_LOOKAHEAD}`, "gi")
     : null;
 
   return (text: string) => {
     let sanitized = text;
+    for (const { quote, regex } of directQuotedPairRegexes) {
+      sanitized = sanitized.replace(regex, (_match, dirPrefix: string, pairBody: string) =>
+        formatMatchedJsonPair(pairBody, directPairStems, `${quote}${dirPrefix}`, quote),
+      );
+    }
+    if (directPairRe) {
+      sanitized = sanitized.replace(directPairRe, (match) =>
+        formatMatchedJsonPair(match, directPairStems, "", ""),
+      );
+    }
     if (directRe) sanitized = sanitized.replace(directRe, REDACTED_FILENAME_PLACEHOLDER);
+    for (const { quote, regex } of ctxQuotedPairRegexes) {
+      sanitized = sanitized.replace(regex, (_match, dirPrefix: string, pairBody: string) =>
+        formatMatchedJsonPair(pairBody, ctxPairStems, `${quote}${dirPrefix}`, quote),
+      );
+    }
+    if (pathCtxPairRe) {
+      sanitized = sanitized.replace(pathCtxPairRe, (match, prefix: string) =>
+        formatMatchedJsonPair(match.slice(prefix.length), ctxPairStems, prefix, ""),
+      );
+    }
+    if (keywordCtxPairRe) {
+      sanitized = sanitized.replace(keywordCtxPairRe, (match, prefix: string) =>
+        formatMatchedJsonPair(match.slice(prefix.length), ctxPairStems, prefix, ""),
+      );
+    }
+    if (verbCtxPairRe) {
+      sanitized = sanitized.replace(verbCtxPairRe, (match, prefix: string) =>
+        formatMatchedJsonPair(match.slice(prefix.length), ctxPairStems, prefix, ""),
+      );
+    }
     if (quotedCtxRe)
       sanitized = sanitized.replace(quotedCtxRe, `$1${REDACTED_FILENAME_PLACEHOLDER}$1`);
     if (pathCtxRe) sanitized = sanitized.replace(pathCtxRe, `$1${REDACTED_FILENAME_PLACEHOLDER}`);
@@ -242,89 +430,790 @@ export function createDevinNoticeSanitizer(
   };
 }
 
-function extractReportLinkedAccountIds(
+/** @public */
+export function createDevinNoticeSanitizer(
+  accountIds: readonly string[],
+): (text: string) => string {
+  return createDevinNoticeSanitizerWithContextual(accountIds);
+}
+
+const REMOTE_REPORT_PREFIX_RE =
+  /^(https?:\/\/(?:\[[\da-f:.]+\]|[^:/?#@]+))(?::(\d+)(?=[/:]))?(\/[^:]*)?(?=:)/i;
+
+function isStandaloneEmail(value: string): boolean {
+  return value.includes("@") && !value.includes(" · ");
+}
+
+function hasJsonExtension(value: string): boolean {
+  return /\.json$/i.test(value);
+}
+
+function isBareIdentityStem(value: string): boolean {
+  const stem = stripJsonExtension(decodeIdentityComponent(value));
+  return !stem || isAmbiguousBareStem(stem);
+}
+
+interface AmbiguousReportAlternative {
+  readonly alternative: string;
+  readonly current: string;
+  readonly requireFullAlternative?: boolean | undefined;
+}
+
+interface ResolvedReportAccountComponents {
+  readonly primary: readonly string[];
+  readonly contextual: readonly string[];
+  readonly ambiguousAlternative?: AmbiguousReportAlternative | undefined;
+}
+
+function resolveReportLinkedAccountComponents(
   account: Pick<UsageLimitsReport["accounts"][number], "id" | "label" | "instanceId">,
-): readonly string[] {
-  if (account.instanceId) return [];
+): ResolvedReportAccountComponents {
+  if (account.instanceId) return { primary: [], contextual: [] };
   const rawId = account.id.trim();
-  if (!rawId) return [];
-  const hasDevinPrefix = /^devin:/i.test(rawId);
-  const rawParts = rawId.split(":");
-  const normalized = hasDevinPrefix ? rawId.replace(/^devin:/i, "") : rawId;
-  const parts = normalized.split(":");
-  const extracted = new Set<string>();
-  const addExtracted = (value: string) => {
-    if (!value) return;
-    extracted.add(value);
-    const decoded = decodeIdentityComponent(value);
-    if (decoded) extracted.add(decoded);
-  };
+  if (!rawId) return { primary: [], contextual: [] };
 
   const labelTokens = account.label.trim().split(" · ");
-  if (rawParts.length >= 2 && labelTokens.length > 0) {
-    const colonSpans: Array<{ readonly raw: string; readonly decoded: string }> = [];
-    const seenSpanKeys = new Set<string>();
-    const addSpan = (raw: string) => {
-      if (!raw || seenSpanKeys.has(raw)) return;
-      seenSpanKeys.add(raw);
-      colonSpans.push({ raw, decoded: decodeIdentityComponent(raw) });
+  const exactLabelSuffixes = new Set<string>();
+  const lowerLabelSuffixes = new Set<string>();
+  for (let start = 0; start < labelTokens.length; start += 1) {
+    const candidate = labelTokens.slice(start).join(" · ").trim();
+    if (!candidate) continue;
+    exactLabelSuffixes.add(candidate);
+    lowerLabelSuffixes.add(candidate.toLowerCase());
+  }
+
+  const exactStemMatch = (value: string): boolean => {
+    const rawStem = stripJsonExtension(value);
+    const decodedStem = stripJsonExtension(decodeIdentityComponent(value));
+    return (
+      (decodedStem.length > 0 && exactLabelSuffixes.has(decodedStem)) ||
+      (rawStem.length > 0 && exactLabelSuffixes.has(rawStem))
+    );
+  };
+  const exactRawJsonMatch = (value: string): boolean => {
+    if (!hasJsonExtension(value)) return false;
+    const raw = value.trim();
+    const decoded = decodeIdentityComponent(value).trim();
+    return (
+      (decoded.length > 0 && exactLabelSuffixes.has(decoded)) ||
+      (raw.length > 0 && exactLabelSuffixes.has(raw))
+    );
+  };
+  const ciMatchesLabel = (value: string): boolean => {
+    const rawLower = value.trim().toLowerCase();
+    const decodedLower = decodeIdentityComponent(value).trim().toLowerCase();
+    const rawStemLower = stripJsonExtension(value).toLowerCase();
+    const decodedStemLower = stripJsonExtension(decodeIdentityComponent(value)).toLowerCase();
+    return (
+      (rawLower.length > 0 && lowerLabelSuffixes.has(rawLower)) ||
+      (decodedLower.length > 0 && lowerLabelSuffixes.has(decodedLower)) ||
+      (rawStemLower.length > 0 && lowerLabelSuffixes.has(rawStemLower)) ||
+      (decodedStemLower.length > 0 && lowerLabelSuffixes.has(decodedStemLower))
+    );
+  };
+  const findLongestLabelMatch = (candidates: readonly string[]): string | null => {
+    const unique = [...new Set(candidates.filter((value) => value.length > 0))].sort(
+      (left, right) => right.length - left.length,
+    );
+    return (
+      unique.find(exactStemMatch) ??
+      unique.find(exactRawJsonMatch) ??
+      unique.find(ciMatchesLabel) ??
+      null
+    );
+  };
+
+  // Resolve an account with optional trailing workspace (`rest` after any endpoint prefix).
+  const resolveRestAfterEndpoint = (restParts: readonly string[]): readonly string[] => {
+    if (restParts.length === 1) return restParts[0] ? [restParts[0]] : [];
+    const first = restParts[0] ?? "";
+    const full = restParts.join(":");
+    if (restParts.length === 2) {
+      const second = restParts[1] ?? "";
+      if (
+        exactStemMatch(full) ||
+        exactRawJsonMatch(full) ||
+        (ciMatchesLabel(full) && !ciMatchesLabel(first))
+      ) {
+        return [full];
+      }
+      if (!first) return [];
+      if (isStandaloneEmail(first) || hasJsonExtension(first)) return [first];
+      // Preserve legacy raw-colon `.json` accounts without touching a `.json` workspace alone.
+      if (hasJsonExtension(second)) return [first, full];
+      return [first];
+    }
+    const withoutLast = restParts.slice(0, -1).join(":");
+    const matched = findLongestLabelMatch([full, withoutLast, first]);
+    if (matched) return [matched];
+    if (first && (isStandaloneEmail(first) || hasJsonExtension(first))) return [first];
+    if (hasJsonExtension(restParts[restParts.length - 2]!)) return withoutLast ? [withoutLast] : [];
+    if (hasJsonExtension(restParts[restParts.length - 1]!)) {
+      return [first, full].filter((value) => value.length > 0);
+    }
+    return withoutLast ? [withoutLast] : first ? [first] : [];
+  };
+
+  // Report components are encoded once by the producer; normalize to raw IDs at the boundary.
+  const finish = (
+    primary: readonly string[],
+    contextual: readonly string[] = [],
+    ambiguous?: AmbiguousReportAlternative,
+  ): ResolvedReportAccountComponents => {
+    const decodedAlternative = ambiguous ? decodeIdentityComponent(ambiguous.alternative) : "";
+    const decodedCurrent = ambiguous ? decodeIdentityComponent(ambiguous.current) : "";
+    const ambiguousAlternative =
+      decodedAlternative.length > 0 &&
+      decodedCurrent.length > 0 &&
+      !isStandaloneEmail(decodedAlternative) &&
+      decodedAlternative.toLowerCase() !== decodedCurrent.toLowerCase()
+        ? {
+            alternative: decodedAlternative,
+            current: decodedCurrent,
+            ...(ambiguous?.requireFullAlternative ? { requireFullAlternative: true } : {}),
+          }
+        : undefined;
+    return {
+      primary: primary.filter((value) => value.length > 0).map(decodeIdentityComponent),
+      contextual: contextual.filter((value) => value.length > 0).map(decodeIdentityComponent),
+      ...(ambiguousAlternative ? { ambiguousAlternative } : {}),
     };
-    const spanSources = hasDevinPrefix && parts.length >= 2 ? [parts, rawParts] : [rawParts];
-    for (const sourceParts of spanSources) {
-      for (let start = 1; start < sourceParts.length; start += 1) {
-        let joined = "";
-        for (let end = start; end < sourceParts.length; end += 1) {
-          joined = end === start ? sourceParts[end]! : `${joined}:${sourceParts[end]!}`;
-          addSpan(joined);
+  };
+
+  const remoteStripped = rawId.replace(/^devin:/i, "");
+  const remoteMatch = remoteStripped.match(REMOTE_REPORT_PREFIX_RE);
+  if (remoteMatch) {
+    const hasPort = remoteMatch[2] !== undefined;
+    const hasPath = remoteMatch[3] !== undefined && remoteMatch[3].length > 0;
+    const afterPrefix = remoteStripped.slice(remoteMatch[0].length);
+    // Bare origins without port/path escape numeric-leading accounts with `::` when a workspace follows.
+    const rest =
+      !hasPort && !hasPath && /^::\d+(?:\/|$|:)/.test(afterPrefix)
+        ? afterPrefix.slice(2)
+        : afterPrefix.slice(1);
+    if (!rest) return { primary: [], contextual: [] };
+    return finish(resolveRestAfterEndpoint(rest.split(":")));
+  }
+
+  const rawParts = rawId.split(":");
+  if (rawParts.length === 1) return finish([rawParts[0]!]);
+  if (rawParts.length === 2) return finish(rawParts[1] ? [rawParts[1]] : []);
+
+  const hasDevinPrefix = rawParts[0]!.toLowerCase() === "devin";
+  if (!hasDevinPrefix) {
+    return finish(resolveRestAfterEndpoint(rawParts.slice(1)));
+  }
+
+  type PickOutcome =
+    | {
+        readonly selected: "withWs" | "noWs";
+        readonly matchedLabel: boolean;
+        readonly secondary?: string | undefined;
+        readonly exactJsonSecondary?: boolean | undefined;
+      }
+    | {
+        readonly selected: "unresolved";
+        readonly candidates: readonly string[];
+      };
+
+  // Disambiguate `<prefix>:<withWs>:<noWs>` where `withWs` has a trailing workspace and `noWs` does not.
+  const pickBetweenWithWsAndNoWs = (withWs: string, noWs: string): PickOutcome => {
+    const decodedWithWs = decodeIdentityComponent(withWs).trim();
+    const decodedNoWs = decodeIdentityComponent(noWs).trim();
+    if (
+      decodedWithWs.length > 0 &&
+      decodedNoWs.length > 0 &&
+      decodedWithWs.toLowerCase() === decodedNoWs.toLowerCase() &&
+      decodedWithWs.toLowerCase() !== "devin"
+    ) {
+      return {
+        selected: "withWs",
+        matchedLabel: exactStemMatch(withWs) || exactRawJsonMatch(withWs),
+      };
+    }
+
+    const altWithWs = withWs && withWs.toLowerCase() !== "devin" ? withWs : undefined;
+    const withWsExactStem = exactStemMatch(withWs);
+    const noWsExactStem = exactStemMatch(noWs);
+    if (withWsExactStem && !noWsExactStem) {
+      return { selected: "withWs", matchedLabel: true, secondary: noWs || undefined };
+    }
+    if (noWsExactStem && !withWsExactStem) {
+      return { selected: "noWs", matchedLabel: true, secondary: altWithWs };
+    }
+
+    if (isStandaloneEmail(withWs)) {
+      return { selected: "withWs", matchedLabel: false, secondary: noWs || undefined };
+    }
+    if (isStandaloneEmail(noWs)) {
+      return { selected: "noWs", matchedLabel: false, secondary: withWs || undefined };
+    }
+    if (withWs.toLowerCase() === "devin" && noWs) return { selected: "noWs", matchedLabel: false };
+
+    const withWsBare = isBareIdentityStem(withWs);
+    const noWsBare = isBareIdentityStem(noWs);
+    const withWsJson = hasJsonExtension(withWs);
+    const noWsJson = hasJsonExtension(noWs);
+
+    const withWsExactJson = exactRawJsonMatch(withWs);
+    const noWsExactJson = exactRawJsonMatch(noWs);
+    if (withWsExactJson && !noWsExactJson) {
+      return { selected: "withWs", matchedLabel: true, secondary: noWs || undefined };
+    }
+    if (noWsExactJson && !withWsExactJson) {
+      // Legacy `.json`-in-label fixtures only occur after a bare extensionless source prefix (e.g. `hub`).
+      if (withWsBare && !withWsJson) {
+        return { selected: "noWs", matchedLabel: true, secondary: altWithWs };
+      }
+      return {
+        selected: "withWs",
+        matchedLabel: false,
+        secondary: noWs || undefined,
+        exactJsonSecondary: !withWsJson,
+      };
+    }
+
+    if (withWsJson) {
+      return { selected: "withWs", matchedLabel: false, secondary: noWs || undefined };
+    }
+
+    if (noWsJson) {
+      if (withWsBare) {
+        return { selected: "noWs", matchedLabel: false, secondary: withWs || undefined };
+      }
+      return { selected: "withWs", matchedLabel: false, secondary: noWs || undefined };
+    }
+
+    if (!withWsBare && noWsBare) {
+      return { selected: "withWs", matchedLabel: false, secondary: noWs || undefined };
+    }
+    return {
+      selected: "unresolved",
+      candidates: [withWs, noWs].filter((value) => value.length > 0),
+    };
+  };
+
+  if (rawParts.length === 3) {
+    const [, first = "", second = ""] = rawParts;
+    const combined = `${first}:${second}`;
+    if (
+      exactStemMatch(combined) ||
+      exactRawJsonMatch(combined) ||
+      (ciMatchesLabel(combined) && !ciMatchesLabel(first) && !ciMatchesLabel(second))
+    ) {
+      return finish([combined]);
+    }
+    const picked = pickBetweenWithWsAndNoWs(first, second);
+    if (picked.selected === "unresolved") {
+      return finish([], picked.candidates);
+    }
+    const { selected, matchedLabel, secondary, exactJsonSecondary } = picked;
+    const contextual = secondary ? [secondary] : [];
+    if (selected === "noWs") {
+      if (
+        !matchedLabel &&
+        hasJsonExtension(second) &&
+        !hasJsonExtension(first) &&
+        first.toLowerCase() !== "devin"
+      ) {
+        return finish([second, combined], contextual);
+      }
+      return finish(
+        second ? [second] : [],
+        contextual,
+        matchedLabel && secondary && second
+          ? { alternative: secondary, current: second }
+          : undefined,
+      );
+    }
+    return finish(
+      first ? [first] : [],
+      contextual,
+      exactJsonSecondary && secondary && first
+        ? { alternative: secondary, current: first, requireFullAlternative: true }
+        : undefined,
+    );
+  }
+
+  const collectPlausibleAlternatives = (
+    current: string,
+    candidates: readonly string[],
+  ): {
+    readonly contextual: readonly string[];
+    readonly ambiguous?: AmbiguousReportAlternative | undefined;
+  } => {
+    const currentLower = current.toLowerCase();
+    const contextual = candidates.filter(
+      (value) =>
+        value.length > 0 &&
+        value.toLowerCase() !== currentLower &&
+        !isStandaloneEmail(value) &&
+        (hasJsonExtension(value) || !isBareIdentityStem(value)),
+    );
+    const fileAlt =
+      !isStandaloneEmail(current) && !hasJsonExtension(current)
+        ? contextual.find(hasJsonExtension)
+        : undefined;
+    return {
+      contextual,
+      ...(fileAlt
+        ? { ambiguous: { alternative: fileAlt, current, requireFullAlternative: true } }
+        : {}),
+    };
+  };
+
+  if (rawParts.length === 4) {
+    const [, p1 = "", p2 = "", p3 = ""] = rawParts;
+    const rawNoWs = `${p1}:${p2}:${p3}`;
+    const canonRawWithWs = `${p1}:${p2}`;
+    const prefixedRawNoWs = `${p2}:${p3}`;
+    const p1StrongJson = hasJsonExtension(p1) && !isBareIdentityStem(p1);
+    const multiMatch = findLongestLabelMatch(
+      p1StrongJson ? [rawNoWs, canonRawWithWs] : [rawNoWs, canonRawWithWs, prefixedRawNoWs],
+    );
+    if (multiMatch) return finish([multiMatch]);
+
+    // Canonical `devin:<account>:<raw:workspace>` when `p1` is an unambiguous account token.
+    if (p1 && (exactStemMatch(p1) || isStandaloneEmail(p1))) {
+      const { contextual, ambiguous } = collectPlausibleAlternatives(p1, [p2, p3]);
+      return finish([p1], contextual, ambiguous);
+    }
+    if (
+      p1 &&
+      p1StrongJson &&
+      !exactStemMatch(p2) &&
+      !exactRawJsonMatch(p2) &&
+      !exactStemMatch(p3)
+    ) {
+      return finish([p1], p2 ? [p2] : []);
+    }
+
+    const picked = pickBetweenWithWsAndNoWs(p2, p3);
+    if (picked.selected === "unresolved") {
+      return finish([], picked.candidates);
+    }
+    const { selected, matchedLabel, secondary, exactJsonSecondary } = picked;
+    const contextual = secondary ? [secondary] : [];
+    if (selected === "noWs") {
+      if (
+        !matchedLabel &&
+        hasJsonExtension(p3) &&
+        !hasJsonExtension(p2) &&
+        p2.toLowerCase() !== "devin"
+      ) {
+        return finish([p3, prefixedRawNoWs], contextual);
+      }
+      return finish(
+        p3 ? [p3] : [],
+        contextual,
+        matchedLabel && secondary && p3 ? { alternative: secondary, current: p3 } : undefined,
+      );
+    }
+    if (
+      !matchedLabel &&
+      hasJsonExtension(p2) &&
+      !hasJsonExtension(p1) &&
+      p1.toLowerCase() !== "devin"
+    ) {
+      return finish([p2, canonRawWithWs], contextual);
+    }
+    return finish(
+      p2 ? [p2] : [],
+      contextual,
+      exactJsonSecondary && secondary && p2
+        ? { alternative: secondary, current: p2, requireFullAlternative: true }
+        : undefined,
+    );
+  }
+
+  if (rawParts.length === 5) {
+    const [, p1 = "", p2 = "", p3 = "", p4 = ""] = rawParts;
+    const canonRawWithWs = `${p1}:${p2}:${p3}`;
+    const prefixedRawWithWs = `${p2}:${p3}`;
+    const envRawNoWs = `${p3}:${p4}`;
+    const p2StrongJson = hasJsonExtension(p2) && !isBareIdentityStem(p2);
+    const matched = findLongestLabelMatch(
+      p2StrongJson
+        ? [canonRawWithWs, prefixedRawWithWs, p2, p3]
+        : [canonRawWithWs, prefixedRawWithWs, envRawNoWs, p2, p3],
+    );
+    if (matched) {
+      if (matched === p2 || matched === p3) {
+        const others = matched === p2 ? [p3, p4] : [p2, p4];
+        const { contextual, ambiguous } = collectPlausibleAlternatives(matched, others);
+        return finish([matched], contextual, ambiguous);
+      }
+      return finish([matched]);
+    }
+    if (isStandaloneEmail(p3)) return finish([p3]);
+    if (isStandaloneEmail(p2)) return finish([p2]);
+    if (p2StrongJson) return finish([p2], p3 ? [p3] : []);
+    if (hasJsonExtension(p3) && !hasJsonExtension(p2) && p2.toLowerCase() !== "devin") {
+      return finish([p3, prefixedRawWithWs]);
+    }
+    if (!hasJsonExtension(p3) && hasJsonExtension(p4)) {
+      return finish(p3 ? [p3, envRawNoWs] : [envRawNoWs]);
+    }
+    return finish(p3 ? [p3] : []);
+  }
+
+  const p3 = rawParts[3] ?? "";
+  const canonRawWithWs = rawParts.slice(1, -1).join(":");
+  const prefixedRawWithWs = rawParts.slice(2, -1).join(":");
+  const envRawWithWs = rawParts.slice(3, -1).join(":");
+  const envRawNoWs = rawParts.slice(3).join(":");
+  const p3StrongJson = hasJsonExtension(p3) && !isBareIdentityStem(p3);
+  const matched = findLongestLabelMatch(
+    p3StrongJson
+      ? [canonRawWithWs, prefixedRawWithWs, envRawWithWs, p3]
+      : [canonRawWithWs, prefixedRawWithWs, envRawWithWs, envRawNoWs, p3],
+  );
+  if (matched) return finish([matched]);
+  if (p3 && (isStandaloneEmail(p3) || p3StrongJson)) {
+    return finish([p3]);
+  }
+  return finish([envRawWithWs, prefixedRawWithWs]);
+}
+
+interface DevinSourceAccountLookup {
+  readonly accountIds: readonly string[];
+  readonly match: (reportAccountId: string) => string | null;
+}
+
+const EMPTY_DEVIN_SOURCE_LOOKUP: DevinSourceAccountLookup = {
+  accountIds: [],
+  match: () => null,
+};
+
+function createDevinSourceAccountLookup(
+  sources: UsageLimitSourceSnapshots | undefined,
+): DevinSourceAccountLookup {
+  if (!sources || sources.length === 0) return EMPTY_DEVIN_SOURCE_LOOKUP;
+  const accountIds = new Set<string>();
+  const byCanonical = new Map<string, string>();
+  const byRemote = new Map<string, string>();
+  for (const source of sources) {
+    const encodedSource = encodeIdentityComponent(String(source.id));
+    for (const account of source.accounts) {
+      const kind = usageLimitProviderKind(
+        account.driver,
+        account.usageLimits.windows,
+        undefined,
+        account.usageProviderKind,
+      );
+      if (kind !== "devin" || account.id.trim().length === 0) continue;
+      accountIds.add(account.id);
+      const canonical = sourceAccountPublicId(encodedSource, account);
+      if (!byCanonical.has(canonical)) byCanonical.set(canonical, account.id);
+      if (source.endpoint) {
+        const remote = formatRemoteHubAccountPublicId(source.endpoint, account);
+        if (!byRemote.has(remote)) byRemote.set(remote, account.id);
+      }
+    }
+  }
+  if (accountIds.size === 0) return EMPTY_DEVIN_SOURCE_LOOKUP;
+  return {
+    accountIds: [...accountIds],
+    match: (reportAccountId: string): string | null => {
+      const trimmed = reportAccountId.trim();
+      if (!trimmed) return null;
+      const exactCanonical = byCanonical.get(trimmed);
+      if (exactCanonical !== undefined) return exactCanonical;
+      const withoutDevinPrefix = trimmed.replace(/^devin:/i, "");
+      const hasDevinPrefix = withoutDevinPrefix.length !== trimmed.length;
+      if (hasDevinPrefix) {
+        const prefixedCanonical = byCanonical.get(withoutDevinPrefix);
+        if (prefixedCanonical !== undefined) return prefixedCanonical;
+        const firstColon = withoutDevinPrefix.indexOf(":");
+        if (firstColon > 0) {
+          const envPrefixedCanonical = byCanonical.get(withoutDevinPrefix.slice(firstColon + 1));
+          if (envPrefixedCanonical !== undefined) return envPrefixedCanonical;
+        }
+      }
+      const exactRemote = byRemote.get(trimmed);
+      if (exactRemote !== undefined) return exactRemote;
+      if (hasDevinPrefix) {
+        const prefixedRemote = byRemote.get(withoutDevinPrefix);
+        if (prefixedRemote !== undefined) return prefixedRemote;
+      }
+      return null;
+    },
+  };
+}
+
+function collectOperandTokens(rawId: string): readonly string[] {
+  const tokens = new Set<string>();
+  for (const variant of collectAccountIdVariants(rawId)) {
+    if (!variant || isStandaloneEmail(variant)) continue;
+    tokens.add(variant.toLowerCase());
+    if (hasJsonExtension(variant)) {
+      const stem = stripJsonExtension(variant);
+      if (stem && !isStandaloneEmail(stem)) tokens.add(stem.toLowerCase());
+    }
+  }
+  return [...tokens];
+}
+
+function collectAlternativeEvidenceTokens(amb: AmbiguousReportAlternative): ReadonlySet<string> {
+  if (amb.requireFullAlternative && hasJsonExtension(amb.alternative)) {
+    return new Set(
+      collectAccountIdVariants(amb.alternative)
+        .filter((variant) => variant.length > 0 && !isStandaloneEmail(variant))
+        .map((variant) => variant.toLowerCase()),
+    );
+  }
+  return new Set(collectOperandTokens(amb.alternative));
+}
+
+function flipAmbiguousReportAccount(
+  resolved: ResolvedReportAccountComponents,
+  amb: AmbiguousReportAlternative,
+): ResolvedReportAccountComponents {
+  const altLower = amb.alternative.toLowerCase();
+  const curLower = amb.current.toLowerCase();
+  return {
+    primary: [amb.alternative],
+    contextual: [
+      amb.current,
+      ...resolved.contextual.filter((id) => {
+        const lower = id.toLowerCase();
+        return lower !== altLower && lower !== curLower;
+      }),
+    ],
+  };
+}
+
+interface ExplicitOperandMatcher {
+  readonly extract: (text: string) => ReadonlySet<string>;
+}
+
+function createExplicitOperandMatcher(rawIds: readonly string[]): ExplicitOperandMatcher | null {
+  const pairGroups = new Map<string, JsonStemPairGroup>();
+  const pairStems = new Map<string, Set<string>>();
+  const tokens = new Set<string>();
+  for (const rawId of rawIds) {
+    addJsonStemPairs(rawId, pairGroups, pairStems);
+    for (const token of collectOperandTokens(rawId)) {
+      tokens.add(token);
+    }
+  }
+  const unique = [...tokens].sort((left, right) => right.length - left.length);
+  if (unique.length === 0) return null;
+  const alts = unique.map(escapeRegExp).join("|");
+  const quotedPairRegexes = buildQuotedPathPairRegexes(pairGroups);
+  const pairBranches = buildJsonPairBranches(pairGroups, "");
+  const pairRe = pairBranches ? new RegExp(`(?<![A-Za-z0-9_-])(?:${pairBranches})`, "gi") : null;
+  const pathRe = new RegExp(`[/\\\\](${alts})${OPERAND_PATH_LOOKAHEAD}`, "gi");
+  const keywordRe = new RegExp(
+    `${OPERAND_KEYWORD_PREFIX}(${alts})(?![A-Za-z0-9_-])(?!\\.[A-Za-z0-9_-])`,
+    "gi",
+  );
+  const keywordQuotedRe = new RegExp(`${OPERAND_KEYWORD_PREFIX}(['"\`])(${alts})\\1`, "gi");
+  const verbRe = new RegExp(
+    `${OPERAND_VERB_PREFIX}(${alts})${OPERAND_VERB_BOUNDARY_LOOKAHEAD}`,
+    "gi",
+  );
+  const verbQuotedRe = new RegExp(`${OPERAND_VERB_PREFIX}(['"\`])(${alts})\\1`, "gi");
+  return {
+    extract: (text: string): ReadonlySet<string> => {
+      const found = new Set<string>();
+      for (const { quote, regex } of quotedPairRegexes) {
+        for (const match of text.matchAll(regex)) {
+          const parsed = parseMatchedJsonPair(match[2]!, pairStems, quote);
+          if (parsed) found.add(parsed.file.toLowerCase());
+        }
+      }
+      if (pairRe) {
+        for (const match of text.matchAll(pairRe)) {
+          const parsed = parseMatchedJsonPair(match[0], pairStems, "");
+          if (parsed) found.add(parsed.file.toLowerCase());
+        }
+      }
+      for (const match of text.matchAll(pathRe)) {
+        if (match[1]) found.add(match[1].toLowerCase());
+      }
+      for (const match of text.matchAll(keywordRe)) {
+        if (match[1]) found.add(match[1].toLowerCase());
+      }
+      for (const match of text.matchAll(keywordQuotedRe)) {
+        if (match[2]) found.add(match[2].toLowerCase());
+      }
+      for (const match of text.matchAll(verbRe)) {
+        if (match[1]) found.add(match[1].toLowerCase());
+      }
+      for (const match of text.matchAll(verbQuotedRe)) {
+        if (match[2]) found.add(match[2].toLowerCase());
+      }
+      return found;
+    },
+  };
+}
+
+function resolveSingleDevinReportAccount(
+  account: Pick<UsageLimitsReport["accounts"][number], "id" | "label" | "instanceId" | "limits">,
+  lookup?: DevinSourceAccountLookup,
+): ResolvedReportAccountComponents {
+  if (account.instanceId) return { primary: [], contextual: [] };
+  const matchedSourceAccountId = lookup?.match(account.id) ?? null;
+  if (matchedSourceAccountId !== null) {
+    return { primary: [matchedSourceAccountId], contextual: [] };
+  }
+  const resolved = resolveReportLinkedAccountComponents(account);
+  const amb = resolved.ambiguousAlternative;
+  const message = account.limits.unavailable?.message;
+  if (amb && message) {
+    const altTokens = collectAlternativeEvidenceTokens(amb);
+    const curTokens = new Set(collectOperandTokens(amb.current));
+    const found = createExplicitOperandMatcher([amb.alternative, amb.current])?.extract(message);
+    if (found) {
+      let hasAlt = false;
+      let hasCur = false;
+      for (const token of found) {
+        if (altTokens.has(token)) hasAlt = true;
+        if (curTokens.has(token)) hasCur = true;
+      }
+      if (hasAlt && !hasCur) {
+        return flipAmbiguousReportAccount(resolved, amb);
+      }
+    }
+  }
+  return resolved;
+}
+
+function resolveReportDevinAccounts(
+  report: UsageLimitsReport,
+  lookup: DevinSourceAccountLookup,
+): ReadonlyArray<ResolvedReportAccountComponents> {
+  const results: ResolvedReportAccountComponents[] = new Array(report.accounts.length);
+  const ambiguousIndices: number[] = [];
+  const rowEvidence = new Map<number, { alt: boolean; cur: boolean }>();
+  const matchedSourceAccountIds = new Set<string>();
+
+  for (let index = 0; index < report.accounts.length; index += 1) {
+    const account = report.accounts[index]!;
+    const kind = usageLimitProviderKind(
+      account.driver,
+      account.limits.windows,
+      account.instanceId,
+      account.usageProviderKind,
+    );
+    if (kind !== "devin" || account.instanceId) {
+      results[index] = { primary: [], contextual: [] };
+      continue;
+    }
+    const matchedSourceAccountId = lookup.match(account.id);
+    if (matchedSourceAccountId !== null) {
+      matchedSourceAccountIds.add(matchedSourceAccountId);
+      results[index] = { primary: [matchedSourceAccountId], contextual: [] };
+      continue;
+    }
+    const resolved = resolveReportLinkedAccountComponents(account);
+    results[index] = resolved;
+    const amb = resolved.ambiguousAlternative;
+    if (!amb) continue;
+    ambiguousIndices.push(index);
+    const evidence = { alt: false, cur: false };
+    const message = account.limits.unavailable?.message;
+    if (message) {
+      const altTokens = collectAlternativeEvidenceTokens(amb);
+      const curTokens = new Set(collectOperandTokens(amb.current));
+      const found = createExplicitOperandMatcher([amb.alternative, amb.current])?.extract(message);
+      if (found) {
+        for (const token of found) {
+          if (altTokens.has(token)) evidence.alt = true;
+          if (curTokens.has(token)) evidence.cur = true;
         }
       }
     }
-    for (let start = 0; start < labelTokens.length; start += 1) {
-      const candidate = labelTokens.slice(start).join(" · ").trim().toLowerCase();
-      if (!candidate) continue;
-      const matchesCandidate = (span: { readonly raw: string; readonly decoded: string }) => {
-        const rawLower = span.raw.toLowerCase();
-        const decodedLower = span.decoded.toLowerCase();
-        return (
-          rawLower === candidate ||
-          decodedLower === candidate ||
-          rawLower.replace(/\.json$/i, "") === candidate ||
-          decodedLower.replace(/\.json$/i, "") === candidate
-        );
-      };
-      const matched =
-        colonSpans.find((span) => /\.json$/i.test(span.raw) && matchesCandidate(span)) ??
-        colonSpans.find(matchesCandidate);
-      if (matched) {
-        addExtracted(matched.raw);
-        break;
+    rowEvidence.set(index, evidence);
+  }
+
+  if (ambiguousIndices.length > 0 && report.notices.length > 0) {
+    // Index known operand variants by owning row (and unmatched source) once per batch.
+    const ownersByToken = new Map<string, Set<number>>();
+    const allRawIds = new Set<string>();
+    const registerOwner = (rawId: string, ownerId: number) => {
+      if (rawId) allRawIds.add(rawId);
+      for (const token of collectOperandTokens(rawId)) {
+        const owners = ownersByToken.get(token);
+        if (owners) owners.add(ownerId);
+        else ownersByToken.set(token, new Set([ownerId]));
+      }
+    };
+    for (let index = 0; index < report.accounts.length; index += 1) {
+      const resolved = results[index]!;
+      for (const id of resolved.primary) registerOwner(id, index);
+      for (const id of resolved.contextual) registerOwner(id, index);
+    }
+    let unmatchedSourceOwner = -1;
+    for (const sourceAccountId of lookup.accountIds) {
+      if (matchedSourceAccountIds.has(sourceAccountId)) continue;
+      registerOwner(sourceAccountId, unmatchedSourceOwner);
+      unmatchedSourceOwner -= 1;
+    }
+
+    const ambiguousTokensByRow = new Map<
+      number,
+      { readonly alt: ReadonlySet<string>; readonly cur: ReadonlySet<string> }
+    >();
+    for (const index of ambiguousIndices) {
+      const amb = results[index]!.ambiguousAlternative!;
+      ambiguousTokensByRow.set(index, {
+        alt: collectAlternativeEvidenceTokens(amb),
+        cur: new Set(collectOperandTokens(amb.current)),
+      });
+    }
+
+    const matcher = createExplicitOperandMatcher([...allRawIds]);
+    if (matcher) {
+      for (const notice of report.notices) {
+        const found = matcher.extract(notice);
+        if (found.size === 0) continue;
+        let uniqueRow: number | null = null;
+        let ambiguousOwner = false;
+        for (const token of found) {
+          const owners = ownersByToken.get(token);
+          if (!owners || owners.size !== 1) {
+            ambiguousOwner = true;
+            break;
+          }
+          const [owner] = owners;
+          if (owner === undefined || owner < 0) {
+            ambiguousOwner = true;
+            break;
+          }
+          if (uniqueRow === null) uniqueRow = owner;
+          else if (uniqueRow !== owner) {
+            ambiguousOwner = true;
+            break;
+          }
+        }
+        if (ambiguousOwner || uniqueRow === null) continue;
+        const rowTokens = ambiguousTokensByRow.get(uniqueRow);
+        const evidence = rowEvidence.get(uniqueRow);
+        if (!rowTokens || !evidence) continue;
+        let noticeAlt = false;
+        let noticeCur = false;
+        for (const token of found) {
+          if (rowTokens.alt.has(token)) noticeAlt = true;
+          if (rowTokens.cur.has(token)) noticeCur = true;
+        }
+        if (noticeAlt) evidence.alt = true;
+        if (noticeCur) evidence.cur = true;
       }
     }
   }
 
-  if (extracted.size === 0) {
-    if (hasDevinPrefix && parts[0] && /\.json$/i.test(parts[0])) {
-      addExtracted(parts[0]);
-    } else {
-      const jsonIndex = parts.findIndex((part, index) => index >= 1 && /\.json$/i.test(part));
-      if (jsonIndex >= 1) {
-        const candidate =
-          hasDevinPrefix && jsonIndex >= 2
-            ? parts[jsonIndex]!
-            : jsonIndex === 1
-              ? parts[1]!
-              : parts.slice(1, jsonIndex + 1).join(":");
-        if (candidate) addExtracted(candidate);
-      } else if (parts.length >= 2 && parts[1]) {
-        addExtracted(parts[1]);
-      } else if (hasDevinPrefix && parts.length === 1 && parts[0]) {
-        addExtracted(parts[0]);
-      } else if (/\.json$/i.test(normalized)) {
-        addExtracted(normalized);
-      }
+  for (const index of ambiguousIndices) {
+    const resolved = results[index]!;
+    const amb = resolved.ambiguousAlternative!;
+    const evidence = rowEvidence.get(index);
+    if (evidence?.alt && !evidence.cur) {
+      results[index] = flipAmbiguousReportAccount(resolved, amb);
     }
   }
-  return [...extracted];
+
+  return results;
 }
 
 function collectSourcesLinkedDevinAccountIds(
@@ -359,19 +1248,16 @@ export function devinSourcesNoticeSanitizer(
   sources: UsageLimitSourceSnapshots | undefined,
   report?: UsageLimitsReport | null,
 ): (text: string) => string {
-  const ids = [...collectSourcesLinkedDevinAccountIds(sources)];
+  const lookup = createDevinSourceAccountLookup(sources);
+  const ids = [...lookup.accountIds];
+  const contextualIds: string[] = [];
   if (report) {
-    for (const account of report.accounts) {
-      const kind = usageLimitProviderKind(
-        account.driver,
-        account.limits.windows,
-        account.instanceId,
-        account.usageProviderKind,
-      );
-      if (kind === "devin") ids.push(...extractReportLinkedAccountIds(account));
+    for (const resolved of resolveReportDevinAccounts(report, lookup)) {
+      ids.push(...resolved.primary);
+      contextualIds.push(...resolved.contextual);
     }
   }
-  return createDevinNoticeSanitizer(ids);
+  return createDevinNoticeSanitizerWithContextual(ids, contextualIds);
 }
 
 /** @public */
@@ -530,47 +1416,23 @@ function decodeIdentityComponent(value: string): string {
   return value.replace(/%(?:25|3A)/g, (token) => (token === "%25" ? "%" : ":"));
 }
 
-function linkedAccountIdStems(accountId: string): ReadonlySet<string> {
-  const rawId = accountId.trim();
+function linkedAccountIdStems(primaryIds: readonly string[]): ReadonlySet<string> {
   const stems = new Set<string>();
   const addSingle = (value: string) => {
     if (!value) return;
     // Preserve standalone email labels so they stay behind the redacted toggle.
-    if (value.includes("@") && !value.includes(" · ")) return;
+    if (isStandaloneEmail(value)) return;
     stems.add(value.toLowerCase());
-    const withoutJson = value.replace(/\.json$/i, "");
-    if (withoutJson && (!withoutJson.includes("@") || withoutJson.includes(" · "))) {
+    const withoutJson = stripJsonExtension(value);
+    if (withoutJson && !isStandaloneEmail(withoutJson)) {
       stems.add(withoutJson.toLowerCase());
     }
   };
-  const addValue = (part: string) => {
-    addSingle(part);
-    const trimmed = part.trim();
-    if (trimmed !== part) addSingle(trimmed);
-  };
-  const addComponent = (part: string) => {
-    addValue(part);
-    const decoded = decodeIdentityComponent(part);
-    if (decoded !== part) addValue(decoded);
-  };
-  const addSuffixSpans = (candidateId: string) => {
-    addComponent(candidateId);
-    const firstColon = candidateId.indexOf(":");
-    if (firstColon < 0) return;
-    const suffix = candidateId.slice(firstColon + 1);
-    addComponent(suffix);
-    const parts = suffix.split(":");
-    for (let start = 0; start < parts.length; start += 1) {
-      let joined = "";
-      for (let end = start; end < parts.length; end += 1) {
-        joined = end === start ? parts[end]! : `${joined}:${parts[end]!}`;
-        addComponent(joined);
-      }
+  for (const rawId of primaryIds) {
+    for (const variant of collectAccountIdVariants(rawId)) {
+      addSingle(variant);
     }
-  };
-  addSuffixSpans(rawId);
-  const stripped = rawId.replace(/^devin:/i, "");
-  if (stripped !== rawId) addSuffixSpans(stripped);
+  }
   return stems;
 }
 
@@ -597,9 +1459,9 @@ function devinComposerBaseLabel(segments: ReadonlyArray<DevinComposerSummarySegm
   ].join(" · ");
 }
 
-/** @public */
-export function devinComposerSummarySegments(
+function devinComposerSummarySegmentsWithPrimaryIds(
   account: UsageLimitsReport["accounts"][number],
+  primaryIds: readonly string[],
 ): ReadonlyArray<DevinComposerSummarySegment> {
   if (account.instanceId) {
     const raw = account.displayName?.trim() ?? "";
@@ -608,7 +1470,7 @@ export function devinComposerSummarySegments(
     }
     return [{ key: raw, text: raw, redacted: raw.includes("@") }];
   }
-  const idStems = linkedAccountIdStems(account.id);
+  const idStems = linkedAccountIdStems(primaryIds);
   const label = account.label.trim();
   if (!label) return [];
   const rawTokens = label.split(" · ");
@@ -640,7 +1502,7 @@ export function devinComposerSummarySegments(
       continue;
     }
     const lower = part.toLowerCase();
-    if (lower === "devin" || lower.endsWith(".json")) {
+    if (lower === "devin") {
       continue;
     }
     push(part, false);
@@ -649,8 +1511,24 @@ export function devinComposerSummarySegments(
 }
 
 /** @public */
+export function devinComposerSummarySegments(
+  account: UsageLimitsReport["accounts"][number],
+  sources?: UsageLimitSourceSnapshots,
+): ReadonlyArray<DevinComposerSummarySegment> {
+  if (account.instanceId) {
+    return devinComposerSummarySegmentsWithPrimaryIds(account, []);
+  }
+  const resolved = resolveSingleDevinReportAccount(
+    account,
+    createDevinSourceAccountLookup(sources),
+  );
+  return devinComposerSummarySegmentsWithPrimaryIds(account, resolved.primary);
+}
+
+/** @public */
 export function devinComposerSummaries(
   report: UsageLimitsReport,
+  sources?: UsageLimitSourceSnapshots,
 ): ReadonlyMap<string, DevinComposerSummary> {
   const entries: Array<{
     readonly accountId: string;
@@ -658,7 +1536,21 @@ export function devinComposerSummaries(
     readonly baseLabel: string;
   }> = [];
   const seenAccountIds = new Set<string>();
-  for (const account of report.accounts) {
+  const needsLookup = report.accounts.some(
+    (account) =>
+      !account.instanceId &&
+      usageLimitProviderKind(
+        account.driver,
+        account.limits.windows,
+        account.instanceId,
+        account.usageProviderKind,
+      ) === "devin",
+  );
+  const resolvedByRow = needsLookup
+    ? resolveReportDevinAccounts(report, createDevinSourceAccountLookup(sources))
+    : null;
+  for (let index = 0; index < report.accounts.length; index += 1) {
+    const account = report.accounts[index]!;
     const kind = usageLimitProviderKind(
       account.driver,
       account.limits.windows,
@@ -667,7 +1559,10 @@ export function devinComposerSummaries(
     );
     if (kind !== "devin" || seenAccountIds.has(account.id)) continue;
     seenAccountIds.add(account.id);
-    const segments = devinComposerSummarySegments(account);
+    const segments = devinComposerSummarySegmentsWithPrimaryIds(
+      account,
+      account.instanceId ? [] : (resolvedByRow?.[index]?.primary ?? []),
+    );
     entries.push({
       accountId: account.id,
       segments,
@@ -1088,30 +1983,7 @@ function encodeTupleKey(tag: string, ...parts: readonly string[]): string {
   return JSON.stringify([tag, ...parts]);
 }
 
-type HubIdentity =
-  | { readonly kind: "remote"; readonly endpoint: string }
-  | {
-      readonly kind: "local";
-      readonly environmentId: EnvironmentId | undefined;
-      readonly sourceId: string;
-    };
-
 const REMOTE_ENDPOINT_PARTS_RE = /^(https?:\/\/(?:\[[\da-f:.]+\]|[^:/?#@]+)(?::\d+)?)(\/.*)?$/i;
-
-function resolveHubIdentity(
-  environmentId: EnvironmentId | undefined,
-  source: UsageLimitSourceSnapshot,
-): HubIdentity {
-  const endpoint = source.endpoint;
-  const host = endpoint?.match(/^https?:\/\/(\[[\da-f:.]+\]|[^:/?#@]+)(?::\d+)?(?:\/|$)/i)?.[1];
-  const local =
-    !host ||
-    isLocalLoopbackHost(host) ||
-    isWildcardHost(host) ||
-    /\.localhost\.*$|^\[::ffff:(?:127\.|7f[\da-f]{2}:)/i.test(host);
-  if (endpoint && !local) return { kind: "remote", endpoint };
-  return { kind: "local", environmentId, sourceId: String(source.id) };
-}
 
 function formatRemoteHubAccountPublicId(
   endpoint: string,
@@ -1139,53 +2011,6 @@ function formatRemoteHubAccountPublicId(
   return `${prefix}:${disambiguatePort ? ":" : ""}${accountPart}${workspacePart}`;
 }
 
-function hubPublicPrefix(hub: Extract<HubIdentity, { readonly kind: "local" }>): string {
-  return hub.environmentId !== undefined
-    ? `${encodeIdentityComponent(String(hub.environmentId))}:${encodeIdentityComponent(hub.sourceId)}`
-    : encodeIdentityComponent(hub.sourceId);
-}
-
-function nativePoolPublicKey(environmentId: EnvironmentId, instanceId: ProviderInstanceId): string {
-  return `${encodeIdentityComponent(String(environmentId))}:${encodeIdentityComponent(String(instanceId))}`;
-}
-
-function nativeFallbackGroupKey(
-  environmentId: EnvironmentId | undefined,
-  instanceId: ProviderInstanceId,
-): string {
-  return encodeTupleKey(
-    "native",
-    environmentId === undefined ? "" : String(environmentId),
-    String(instanceId),
-  );
-}
-
-function sourceFallbackGroupKey(
-  scope: string,
-  environmentId: EnvironmentId | undefined,
-  source: UsageLimitSourceSnapshot,
-  account: Pick<UsageLimitSourceSnapshot["accounts"][number], "id" | "workspaceId">,
-): string {
-  const hub = resolveHubIdentity(environmentId, source);
-  if (hub.kind === "remote") {
-    return encodeTupleKey(
-      "source-remote",
-      scope,
-      hub.endpoint,
-      account.id,
-      account.workspaceId ?? "",
-    );
-  }
-  return encodeTupleKey(
-    "source-local",
-    scope,
-    environmentId === undefined ? "" : String(environmentId),
-    String(source.id),
-    account.id,
-    account.workspaceId ?? "",
-  );
-}
-
 function sourceAccountPublicId(
   scopePrefix: string,
   account: Pick<UsageLimitSourceSnapshot["accounts"][number], "id" | "workspaceId">,
@@ -1195,168 +2020,6 @@ function sourceAccountPublicId(
     ? `:${encodeIdentityComponent(account.workspaceId)}`
     : "";
   return `${scopePrefix}:${accountPart}${workspacePart}`;
-}
-
-function sourcePoolPublicKey(
-  resolvedKind: UsageProviderKind | null,
-  resolvedIdentity: string | null,
-  environmentId: EnvironmentId,
-  source: UsageLimitSourceSnapshot,
-  account: UsageLimitSourceSnapshot["accounts"][number],
-): string {
-  let base: string;
-  if (resolvedIdentity !== null) {
-    base = sourceAccountPublicId(
-      `${encodeIdentityComponent(String(environmentId))}:${encodeIdentityComponent(String(source.id))}`,
-      account,
-    );
-  } else {
-    const hub = resolveHubIdentity(environmentId, source);
-    base =
-      hub.kind === "remote"
-        ? formatRemoteHubAccountPublicId(hub.endpoint, account)
-        : sourceAccountPublicId(hubPublicPrefix(hub), account);
-  }
-  return resolvedKind === "devin" ? `devin:${base}` : base;
-}
-
-interface DevinReportIdentityInput {
-  readonly driver: ServerProvider["driver"];
-  readonly usageProviderKind?: UsageProviderKind | undefined;
-  readonly instanceId?: ProviderInstanceId | undefined;
-  readonly email?: string | undefined;
-  readonly workspaceId?: string | undefined;
-  readonly usageLimits?: ServerProviderUsageLimits | undefined;
-}
-
-interface DevinIdentityEntry {
-  readonly email: string | undefined;
-  readonly fingerprint: string | undefined;
-  readonly workspaceId: string | undefined;
-}
-
-function devinIdentityEntry(report: DevinReportIdentityInput): DevinIdentityEntry {
-  return {
-    email: report.email?.trim().toLowerCase() || undefined,
-    fingerprint: report.usageLimits?.credentialFingerprint || undefined,
-    workspaceId: report.workspaceId || undefined,
-  };
-}
-
-function nativeIdentityReport(provider: ServerProvider): DevinReportIdentityInput {
-  return {
-    driver: provider.driver,
-    usageProviderKind: provider.usageProviderKind,
-    instanceId: provider.instanceId,
-    email: provider.auth.email,
-    workspaceId: provider.auth.workspaceId,
-    usageLimits: provider.usageLimits,
-  };
-}
-
-function createDevinIdentityKeyResolver(presentations: LimitPresentations) {
-  const devinByEmail = new Map<string, DevinIdentityEntry[]>();
-  const devinByFingerprint = new Map<string, DevinIdentityEntry[]>();
-  const reports: DevinReportIdentityInput[] = [];
-  for (const presentation of presentations.values()) {
-    for (const provider of presentation.serverConfig?.providers ?? []) {
-      if (provider.enabled) reports.push(nativeIdentityReport(provider));
-    }
-    for (const source of presentation.serverConfig?.usageLimitSources ?? []) {
-      for (const account of source.accounts) reports.push(account);
-    }
-  }
-  for (const report of reports) {
-    const scope =
-      usageLimitProviderKind(
-        report.driver,
-        report.usageLimits?.windows,
-        report.instanceId,
-        report.usageProviderKind,
-      ) ?? report.driver;
-    if (scope !== "devin") continue;
-    const entry = devinIdentityEntry(report);
-    if (entry.email) {
-      const list = devinByEmail.get(entry.email);
-      if (list) list.push(entry);
-      else devinByEmail.set(entry.email, [entry]);
-    }
-    if (entry.fingerprint) {
-      const list = devinByFingerprint.get(entry.fingerprint);
-      if (list) list.push(entry);
-      else devinByFingerprint.set(entry.fingerprint, [entry]);
-    }
-  }
-  return (report: DevinReportIdentityInput): string | null => {
-    const scope =
-      usageLimitProviderKind(
-        report.driver,
-        report.usageLimits?.windows,
-        report.instanceId,
-        report.usageProviderKind,
-      ) ?? report.driver;
-    if (scope !== "devin") return null;
-    const entry = devinIdentityEntry(report);
-    if (!entry.email && !entry.fingerprint) return null;
-    let email = entry.email;
-    let fingerprint = entry.fingerprint;
-    let workspaceId = entry.workspaceId;
-
-    if (email === undefined && fingerprint !== undefined) {
-      const emails = new Set<string>();
-      for (const candidate of devinByFingerprint.get(fingerprint) ?? []) {
-        if (
-          workspaceId !== undefined &&
-          candidate.workspaceId !== undefined &&
-          candidate.workspaceId !== workspaceId
-        ) {
-          continue;
-        }
-        if (candidate.email !== undefined) emails.add(candidate.email);
-      }
-      if (emails.size > 1) return null;
-      if (emails.size === 1) email = [...emails][0];
-    } else if (fingerprint === undefined && email !== undefined) {
-      const fingerprints = new Set<string>();
-      for (const candidate of devinByEmail.get(email) ?? []) {
-        if (
-          workspaceId !== undefined &&
-          candidate.workspaceId !== undefined &&
-          candidate.workspaceId !== workspaceId
-        ) {
-          continue;
-        }
-        if (candidate.fingerprint !== undefined) fingerprints.add(candidate.fingerprint);
-      }
-      if (fingerprints.size > 1) return null;
-      if (fingerprints.size === 1) fingerprint = [...fingerprints][0];
-    }
-
-    if (workspaceId === undefined) {
-      const knownWorkspaces = new Set<string>();
-      const candidates = [
-        ...(email !== undefined ? (devinByEmail.get(email) ?? []) : []),
-        ...(fingerprint !== undefined ? (devinByFingerprint.get(fingerprint) ?? []) : []),
-      ];
-      for (const candidate of candidates) {
-        if (email !== undefined && candidate.email !== undefined && candidate.email !== email) {
-          continue;
-        }
-        if (
-          fingerprint !== undefined &&
-          candidate.fingerprint !== undefined &&
-          candidate.fingerprint !== fingerprint
-        ) {
-          continue;
-        }
-        if (candidate.workspaceId !== undefined) knownWorkspaces.add(candidate.workspaceId);
-      }
-      if (knownWorkspaces.size > 1) return null;
-      if (knownWorkspaces.size === 1) workspaceId = [...knownWorkspaces][0];
-    }
-
-    return encodeTupleKey("devin", email ?? "", fingerprint ?? "", workspaceId ?? "");
-  };
 }
 
 function stripNumericSuffix(label: string): string {
@@ -1396,8 +2059,49 @@ export function collectDevinDisplayIdentities(
     visibleDevinAccounts.push(account);
   }
 
-  const resolveDevinKey = createDevinIdentityKeyResolver(presentations);
-  const groupToVisibleKey = new Map<string, string>();
+  const groupToVisibleKey = new Map<symbol, string>();
+  const sourceDriversByPublicKey = new Map<string, Set<string>>();
+  const qualifiedVisibleKeyBySource = new Map<string, string>();
+  for (const account of visibleDevinAccounts) {
+    if (account.environments.length > 0 || !account.key.startsWith('["public-source",')) {
+      continue;
+    }
+    try {
+      const parsed: unknown = JSON.parse(account.key);
+      if (
+        Array.isArray(parsed) &&
+        parsed.length >= 4 &&
+        parsed[0] === "public-source" &&
+        typeof parsed[1] === "string" &&
+        typeof parsed[2] === "string" &&
+        typeof parsed[3] === "string"
+      ) {
+        const baseQualified = encodeTupleKey("public-source", parsed[1], parsed[2], parsed[3]);
+        if (!qualifiedVisibleKeyBySource.has(baseQualified)) {
+          qualifiedVisibleKeyBySource.set(baseQualified, account.key);
+        }
+      }
+    } catch {
+      // Ignore keys that are not JSON-encoded source tuples.
+    }
+  }
+  const resolveVisibleSourceKey = (
+    account: UsageLimitSourceSnapshot["accounts"][number],
+    kind: UsageProviderKind,
+    identity: DevinUsageLimitReadingIdentity,
+  ): string | null => {
+    const direct = visibleByKey.get(identity.publicKey);
+    if (direct !== undefined && direct.driver === account.driver) {
+      return identity.publicKey;
+    }
+    const qualified = qualifiedVisibleKeyBySource.get(
+      encodeTupleKey("public-source", account.driver, kind, identity.publicKey),
+    );
+    if (qualified !== undefined && visibleByKey.get(qualified)?.driver === account.driver) {
+      return qualified;
+    }
+    return groupToVisibleKey.get(identity.group) ?? null;
+  };
   const visibleLinkedSources = new Map<
     string,
     Array<{ readonly environmentLabel: string; readonly sourceLabel: string }>
@@ -1406,18 +2110,12 @@ export function collectDevinDisplayIdentities(
   for (const [environmentId, presentation] of presentations) {
     for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
       if (!provider.usageLimits) continue;
-      const kind = usageLimitProviderKind(
-        provider.driver,
-        provider.usageLimits.windows,
-        provider.instanceId,
-        provider.usageProviderKind,
-      );
-      if (kind !== "devin") continue;
-      const publicKey = nativePoolPublicKey(environmentId, provider.instanceId);
-      const groupKey =
-        resolveDevinKey(nativeIdentityReport(provider)) ??
-        nativeFallbackGroupKey(environmentId, provider.instanceId);
-      if (visibleByKey.has(publicKey)) groupToVisibleKey.set(groupKey, publicKey);
+      const identity = devinVisibility.nativeIdentity(environmentId, provider);
+      if (!identity) continue;
+      const direct = visibleByKey.get(identity.publicKey);
+      if (direct !== undefined && direct.driver === provider.driver) {
+        groupToVisibleKey.set(identity.group, identity.publicKey);
+      }
     }
     for (const source of presentation.serverConfig?.usageLimitSources ?? []) {
       for (const account of source.accounts) {
@@ -1428,11 +2126,16 @@ export function collectDevinDisplayIdentities(
           account.usageProviderKind,
         );
         if (kind !== "devin") continue;
-        const resolved = resolveDevinKey(account);
-        const publicKey = sourcePoolPublicKey(kind, resolved, environmentId, source, account);
-        const groupKey =
-          resolved ?? sourceFallbackGroupKey("devin", environmentId, source, account);
-        if (visibleByKey.has(publicKey)) groupToVisibleKey.set(groupKey, publicKey);
+        const identity = devinVisibility.sourceIdentity(environmentId, source, account);
+        if (!identity) continue;
+        let drivers = sourceDriversByPublicKey.get(identity.publicKey);
+        if (!drivers) {
+          drivers = new Set();
+          sourceDriversByPublicKey.set(identity.publicKey, drivers);
+        }
+        drivers.add(account.driver);
+        const visibleKey = resolveVisibleSourceKey(account, kind, identity);
+        if (visibleKey !== null) groupToVisibleKey.set(identity.group, visibleKey);
       }
     }
   }
@@ -1448,13 +2151,9 @@ export function collectDevinDisplayIdentities(
           account.usageProviderKind,
         );
         if (kind !== "devin") continue;
-        const resolved = resolveDevinKey(account);
-        const publicKey = sourcePoolPublicKey(kind, resolved, environmentId, source, account);
-        const groupKey =
-          resolved ?? sourceFallbackGroupKey("devin", environmentId, source, account);
-        const matchedVisibleKey = visibleByKey.has(publicKey)
-          ? publicKey
-          : (groupToVisibleKey.get(groupKey) ?? null);
+        const identity = devinVisibility.sourceIdentity(environmentId, source, account);
+        if (!identity) continue;
+        const matchedVisibleKey = resolveVisibleSourceKey(account, kind, identity);
         if (matchedVisibleKey === null) continue;
         const list = visibleLinkedSources.get(matchedVisibleKey);
         const entry = { environmentLabel, sourceLabel: source.label };
@@ -1616,13 +2315,13 @@ export function collectDevinDisplayIdentities(
           devin.notice &&
           (devin.status === null || provider.usageLimits.unavailable !== undefined)
         ) {
-          const publicKey = nativePoolPublicKey(environmentId, provider.instanceId);
-          const groupKey =
-            resolveDevinKey(nativeIdentityReport(provider)) ??
-            nativeFallbackGroupKey(environmentId, provider.instanceId);
-          const matchedVisibleKey = visibleByKey.has(publicKey)
-            ? publicKey
-            : (groupToVisibleKey.get(groupKey) ?? null);
+          const identity = devinVisibility.nativeIdentity(environmentId, provider);
+          if (!identity) continue;
+          const direct = visibleByKey.get(identity.publicKey);
+          const matchedVisibleKey =
+            direct !== undefined && direct.driver === provider.driver
+              ? identity.publicKey
+              : (groupToVisibleKey.get(identity.group) ?? null);
           if (matchedVisibleKey !== null) {
             addVisibleNoticeFormatter(matchedVisibleKey, (alias) =>
               devinLabel(environmentLabel, alias),
@@ -1643,7 +2342,7 @@ export function collectDevinDisplayIdentities(
                 : sanitizeDevinLabelPart(rawName, "Devin");
             const subject = devinLabel(environmentLabel, safeName);
             addUnmatchedNotice(
-              publicKey,
+              identity.publicKey,
               subject,
               (allocatedSubject) => `${allocatedSubject}: ${devin.notice}`,
               false,
@@ -1708,13 +2407,9 @@ export function collectDevinDisplayIdentities(
             devin.notice &&
             (devin.status === null || account.usageLimits.unavailable !== undefined)
           ) {
-            const resolved = resolveDevinKey(account);
-            const publicKey = sourcePoolPublicKey(kind, resolved, environmentId, source, account);
-            const groupKey =
-              resolved ?? sourceFallbackGroupKey("devin", environmentId, source, account);
-            const matchedVisibleKey = visibleByKey.has(publicKey)
-              ? publicKey
-              : (groupToVisibleKey.get(groupKey) ?? null);
+            const identity = devinVisibility.sourceIdentity(environmentId, source, account);
+            if (!identity) continue;
+            const matchedVisibleKey = resolveVisibleSourceKey(account, kind, identity);
             if (matchedVisibleKey !== null) {
               addVisibleNoticeFormatter(matchedVisibleKey, (alias) =>
                 formatLinkedDevinSubject(environmentLabel, source.label, alias),
@@ -1729,8 +2424,12 @@ export function collectDevinDisplayIdentities(
             } else {
               const baseSubject = formatLinkedSubjectNoEnv(source.label, "Devin");
               const subject = formatLinkedDevinSubject(environmentLabel, source.label, "Devin");
+              const unmatchedKey =
+                (sourceDriversByPublicKey.get(identity.publicKey)?.size ?? 0) > 1
+                  ? encodeTupleKey("public-source", account.driver, kind, identity.publicKey)
+                  : identity.publicKey;
               addUnmatchedNotice(
-                publicKey,
+                unmatchedKey,
                 subject,
                 (allocatedSubject) => `${allocatedSubject}: ${devin.notice}`,
                 false,

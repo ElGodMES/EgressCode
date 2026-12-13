@@ -1182,6 +1182,11 @@ export interface DevinUsageLimitReadingVisibility {
   readonly suppressed: boolean;
 }
 
+export interface DevinUsageLimitReadingIdentity {
+  readonly group: symbol;
+  readonly publicKey: string;
+}
+
 export interface DevinUsageLimitVisibility {
   readonly nativeState: (
     environmentId: EnvironmentId,
@@ -1192,6 +1197,15 @@ export interface DevinUsageLimitVisibility {
     source: UsageLimitSourceSnapshot,
     account: UsageLimitSourceSnapshot["accounts"][number],
   ) => DevinUsageLimitReadingVisibility | null;
+  readonly nativeIdentity: (
+    environmentId: EnvironmentId,
+    provider: ServerProvider,
+  ) => DevinUsageLimitReadingIdentity | null;
+  readonly sourceIdentity: (
+    environmentId: EnvironmentId,
+    source: UsageLimitSourceSnapshot,
+    account: UsageLimitSourceSnapshot["accounts"][number],
+  ) => DevinUsageLimitReadingIdentity | null;
 }
 
 /**
@@ -1217,6 +1231,7 @@ export function resolveDevinUsageLimitVisibility(
         readonly kind: "native";
         readonly environmentId: EnvironmentId;
         readonly provider: ServerProvider;
+        readonly publicKey: string;
         readonly state: UsageLimitReadingState;
         readonly checkedAtMs: number;
         readonly tieBreak: DevinTieBreak;
@@ -1226,6 +1241,7 @@ export function resolveDevinUsageLimitVisibility(
         readonly environmentId: EnvironmentId;
         readonly source: UsageLimitSourceSnapshot;
         readonly account: UsageLimitSourceSnapshot["accounts"][number];
+        readonly publicKey: string;
         readonly state: UsageLimitReadingState;
         readonly checkedAtMs: number;
         readonly tieBreak: DevinTieBreak;
@@ -1261,6 +1277,7 @@ export function resolveDevinUsageLimitVisibility(
         kind: "native",
         environmentId,
         provider,
+        publicKey: nativePoolPublicKey(environmentId, provider.instanceId),
         state,
         checkedAtMs: checkedAtMillis(prunedLimits.checkedAt),
         tieBreak: nativeDevinTieBreak(provider.instanceId, environmentId),
@@ -1281,14 +1298,22 @@ export function resolveDevinUsageLimitVisibility(
           resolvedKind,
         );
         const state = classifyUsageLimitReading(account.usageLimits, prunedLimits);
+        const resolvedIdentity = resolveKey(account);
         const groupKey =
-          resolveKey(account) ??
+          resolvedIdentity ??
           sourceFallbackGroupKey(account.driver, resolvedKind, environmentId, source, account);
         addEntry(groupKey, {
           kind: "source",
           environmentId,
           source,
           account,
+          publicKey: sourcePoolPublicKey(
+            resolvedKind,
+            resolvedIdentity,
+            environmentId,
+            source,
+            account,
+          ),
           state,
           checkedAtMs: checkedAtMillis(prunedLimits.checkedAt),
           tieBreak: sourceDevinTieBreak(source, account, environmentId),
@@ -1308,8 +1333,20 @@ export function resolveDevinUsageLimitVisibility(
       Map<UsageLimitSourceSnapshot["accounts"][number], DevinUsageLimitReadingVisibility>
     >
   >();
+  const nativeIdentities = new Map<
+    EnvironmentId,
+    Map<ServerProvider, DevinUsageLimitReadingIdentity>
+  >();
+  const sourceIdentities = new Map<
+    EnvironmentId,
+    Map<
+      UsageLimitSourceSnapshot,
+      Map<UsageLimitSourceSnapshot["accounts"][number], DevinUsageLimitReadingIdentity>
+    >
+  >();
 
   for (const entries of groups.values()) {
+    const group = Symbol("devin-group");
     const hasReadableSibling = entries.some((entry) => entry.state === "readable");
     let fallbackWinner: Entry | null = null;
     if (!hasReadableSibling) {
@@ -1334,6 +1371,10 @@ export function resolveDevinUsageLimitVisibility(
         suppressed:
           entry.state === "prunedEmpty" && (hasReadableSibling || entry !== fallbackWinner),
       };
+      const identity: DevinUsageLimitReadingIdentity = {
+        group,
+        publicKey: entry.publicKey,
+      };
       if (entry.kind === "native") {
         let byProvider = nativeStates.get(entry.environmentId);
         if (!byProvider) {
@@ -1341,6 +1382,12 @@ export function resolveDevinUsageLimitVisibility(
           nativeStates.set(entry.environmentId, byProvider);
         }
         byProvider.set(entry.provider, visibility);
+        let idByProvider = nativeIdentities.get(entry.environmentId);
+        if (!idByProvider) {
+          idByProvider = new Map();
+          nativeIdentities.set(entry.environmentId, idByProvider);
+        }
+        idByProvider.set(entry.provider, identity);
       } else {
         let bySource = sourceStates.get(entry.environmentId);
         if (!bySource) {
@@ -1353,6 +1400,17 @@ export function resolveDevinUsageLimitVisibility(
           bySource.set(entry.source, byAccount);
         }
         byAccount.set(entry.account, visibility);
+        let idBySource = sourceIdentities.get(entry.environmentId);
+        if (!idBySource) {
+          idBySource = new Map();
+          sourceIdentities.set(entry.environmentId, idBySource);
+        }
+        let idByAccount = idBySource.get(entry.source);
+        if (!idByAccount) {
+          idByAccount = new Map();
+          idBySource.set(entry.source, idByAccount);
+        }
+        idByAccount.set(entry.account, identity);
       }
     }
   }
@@ -1362,6 +1420,10 @@ export function resolveDevinUsageLimitVisibility(
       nativeStates.get(environmentId)?.get(provider) ?? null,
     sourceState: (environmentId, source, account) =>
       sourceStates.get(environmentId)?.get(source)?.get(account) ?? null,
+    nativeIdentity: (environmentId, provider) =>
+      nativeIdentities.get(environmentId)?.get(provider) ?? null,
+    sourceIdentity: (environmentId, source, account) =>
+      sourceIdentities.get(environmentId)?.get(source)?.get(account) ?? null,
   };
 }
 
@@ -1726,11 +1788,16 @@ function consolidateDevinSelection(
     redeemTarget = { kind: "native", record: eligibleNativeRedeem };
   }
 
-  const limits = shownCredits
-    ? { ...combinedLimits, resetCredits: shownCredits }
-    : combinedLimits.resetCredits === undefined
-      ? combinedLimits
-      : { ...combinedLimits, resetCredits: undefined };
+  const limits = (() => {
+    if (shownCredits) {
+      return { ...combinedLimits, resetCredits: shownCredits };
+    }
+    if (combinedLimits.resetCredits === undefined) {
+      return combinedLimits;
+    }
+    const { resetCredits: _dropped, ...withoutCredits } = combinedLimits;
+    return withoutCredits;
+  })();
 
   const envMap = new Map<EnvironmentId, string>();
   if (nativeFallback !== null) {
@@ -1951,7 +2018,10 @@ export function collectLimitAccounts(
   const creditSources = new Map<string, DatedDevinCandidate<NonDevinCreditCandidate>>();
   const nativeCreditSources = new Map<string, DatedDevinCandidate<NonDevinCreditCandidate>>();
   const hubCreditSources = new Map<string, DatedDevinCandidate<NonDevinCreditCandidate>>();
-  const nativeUsageWinners = new Map<string, LimitAccount>();
+  const nativeReadableRedeemFallbacks = new Map<
+    string,
+    DatedDevinCandidate<LimitAccount["redeem"]>
+  >();
   const planSources = new Map<string, LimitAccount>();
   const devinGroups = new Map<string, DevinGroupBucket>();
   const slotOrder: Array<
@@ -1999,25 +2069,7 @@ export function collectLimitAccounts(
   const mergeNonDevin = (key: string, next: LimitAccount) => {
     const previous = accounts.get(key);
     const mergedKind = next.usageProviderKind ?? previous?.usageProviderKind ?? null;
-    const isNative = next.environments.length > 0;
     const nextCheckedAtMs = checkedAtMillis(next.limits.checkedAt);
-
-    if (isNative) {
-      const prevNativeWinner = nativeUsageWinners.get(key);
-      if (!prevNativeWinner) {
-        nativeUsageWinners.set(key, next);
-      } else {
-        const nativeMerged = mergeDuplicateUsageLimits(
-          prevNativeWinner.limits,
-          next.limits,
-          evaluationMs,
-          mergedKind,
-        );
-        if (nativeMerged.winnerIsNext) {
-          nativeUsageWinners.set(key, next);
-        }
-      }
-    }
 
     const nextPlan = nonEmptyText(next.plan);
     if (nextPlan !== undefined) {
@@ -2144,6 +2196,14 @@ export function collectLimitAccounts(
         nativeRedeem,
       );
       if (limitsNotice(prunedLimits) !== null) continue;
+      nativeReadableRedeemFallbacks.set(
+        mergeKey,
+        pickFresherDevinCandidate(nativeReadableRedeemFallbacks.get(mergeKey) ?? null, {
+          value: nativeRedeem,
+          checkedAtMs: checkedAtMillis(prunedLimits.checkedAt),
+          tieBreak: nativeDevinTieBreak(provider.instanceId, environmentId),
+        })!,
+      );
       mergeNonDevin(mergeKey, {
         key: nativePoolPublicKey(environmentId, provider.instanceId),
         driver: provider.driver,
@@ -2266,14 +2326,18 @@ export function collectLimitAccounts(
           : null;
       const nativeFallbackRedeem =
         nativeCreditSources.get(slot.key)?.value.redeem ??
-        nativeUsageWinners.get(slot.key)?.redeem ??
+        nativeReadableRedeemFallbacks.get(slot.key)?.value ??
         null;
-      const nextLimits =
-        shownCredits !== undefined
-          ? { ...account.limits, resetCredits: shownCredits }
-          : account.limits.resetCredits === undefined
-            ? account.limits
-            : { ...account.limits, resetCredits: undefined };
+      const nextLimits = (() => {
+        if (shownCredits !== undefined) {
+          return { ...account.limits, resetCredits: shownCredits };
+        }
+        if (account.limits.resetCredits === undefined) {
+          return account.limits;
+        }
+        const { resetCredits: _dropped, ...withoutCredits } = account.limits;
+        return withoutCredits;
+      })();
       result.push({
         ...account,
         redeem: latestHubRedeem ?? nativeFallbackRedeem,
@@ -2285,7 +2349,46 @@ export function collectLimitAccounts(
       if (account) result.push(account);
     }
   }
-  return result;
+  const rawKeyCounts = new Map<string, number>();
+  for (const account of result) {
+    rawKeyCounts.set(account.key, (rawKeyCounts.get(account.key) ?? 0) + 1);
+  }
+  const isQualifiableSourceCollision = (account: LimitAccount): boolean =>
+    account.environments.length === 0 && (rawKeyCounts.get(account.key) ?? 0) > 1;
+  if (!result.some(isQualifiableSourceCollision)) {
+    return result;
+  }
+  const reservedKeys = new Set<string>();
+  for (const account of result) {
+    if (!isQualifiableSourceCollision(account)) {
+      reservedKeys.add(account.key);
+    }
+  }
+  return result.map((account) => {
+    if (!isQualifiableSourceCollision(account)) {
+      return account;
+    }
+    const kind = account.usageProviderKind ?? account.driver;
+    let candidate = encodeTupleKey("public-source", account.driver, kind, account.key);
+    if (reservedKeys.has(candidate)) {
+      let attempt = 2;
+      while (
+        reservedKeys.has(
+          (candidate = encodeTupleKey(
+            "public-source",
+            account.driver,
+            kind,
+            account.key,
+            String(attempt),
+          )),
+        )
+      ) {
+        attempt += 1;
+      }
+    }
+    reservedKeys.add(candidate);
+    return { ...account, key: candidate };
+  });
 }
 
 export interface LimitPoolMember {
@@ -2800,12 +2903,14 @@ function diagnosticDevinReportLimits(
 ): ServerProviderUsageLimits {
   const nextWindows = activeStop ? [activeStop] : [];
   if (
+    prunedLimits.resetCredits === undefined &&
     nextWindows.length === prunedLimits.windows.length &&
     nextWindows.every((window, index) => window === prunedLimits.windows[index])
   ) {
     return prunedLimits;
   }
-  return { ...prunedLimits, windows: nextWindows };
+  const { resetCredits: _dropped, ...withoutCredits } = prunedLimits;
+  return { ...withoutCredits, windows: nextWindows };
 }
 
 function formatDevinNativeDiagnosticRow(
@@ -3062,13 +3167,77 @@ function collectDevinProviderUsageLimits(
   return { createdAt: DateTime.formatIso(DateTime.makeUnsafe(now)), accounts, notices };
 }
 
+export function nextProviderUsageLimitsDeadlineMs(
+  instanceId: ProviderInstanceId,
+  providers: readonly ServerProvider[],
+  sources: UsageLimitSourceSnapshots,
+  now: number,
+): number | null {
+  const selected = providers.find((provider) => provider.instanceId === instanceId);
+  if (!selected || !hasProviderUsageLimits(instanceId, providers, sources)) return null;
+  const selectedKind = usageLimitProviderKind(
+    selected.driver,
+    selected.usageLimits?.windows,
+    selected.instanceId,
+    selected.usageProviderKind,
+  );
+  if (selectedKind !== "devin") return null;
+  const selectedKey = usageLimitCoverageKey(
+    selected.driver,
+    selected.usageLimits?.windows,
+    selected.instanceId,
+    selected.usageProviderKind,
+  );
+  const evaluationMs = resolveEvaluationTimeMs(now);
+  let earliest: number | null = null;
+  const considerWindows = (windows: ReadonlyArray<ServerProviderUsageWindow>) => {
+    for (const window of windows) {
+      if (!isOperationalFailureWindow(window, "devin") || !(window.usedPercent >= 100)) continue;
+      const resetsAtMs = resetMillis(window);
+      if (resetsAtMs === null || resetsAtMs <= evaluationMs) continue;
+      if (earliest === null || resetsAtMs < earliest) earliest = resetsAtMs;
+    }
+  };
+  for (const provider of providersWithLimits(providers)) {
+    if (
+      !provider.usageLimits ||
+      usageLimitCoverageKey(
+        provider.driver,
+        provider.usageLimits.windows,
+        provider.instanceId,
+        provider.usageProviderKind,
+      ) !== selectedKey
+    ) {
+      continue;
+    }
+    considerWindows(provider.usageLimits.windows);
+  }
+  for (const source of sources) {
+    for (const account of source.accounts) {
+      if (
+        usageLimitCoverageKey(
+          account.driver,
+          account.usageLimits.windows,
+          undefined,
+          account.usageProviderKind,
+        ) !== selectedKey
+      ) {
+        continue;
+      }
+      considerWindows(account.usageLimits.windows);
+    }
+  }
+  return earliest;
+}
+
 export function collectProviderUsageLimits(
   instanceId: ProviderInstanceId,
   providers: readonly ServerProvider[],
   sources: UsageLimitSourceSnapshots,
   now: number,
+  evaluationMs: number = now,
 ): UsageLimitsReport | null {
-  const evaluationMs = resolveEvaluationTimeMs(now);
+  const resolvedEvaluationMs = resolveEvaluationTimeMs(evaluationMs);
   const selected = providers.find((provider) => provider.instanceId === instanceId);
   if (!selected || !hasProviderUsageLimits(instanceId, providers, sources)) return null;
   const selectedKind = usageLimitProviderKind(
@@ -3084,7 +3253,13 @@ export function collectProviderUsageLimits(
     selected.usageProviderKind,
   );
   if (selectedKind === "devin") {
-    return collectDevinProviderUsageLimits(selectedKey, providers, sources, evaluationMs, now);
+    return collectDevinProviderUsageLimits(
+      selectedKey,
+      providers,
+      sources,
+      resolvedEvaluationMs,
+      now,
+    );
   }
   const resolveKey = accountKeyResolver([
     ...providers.filter((provider) => provider.enabled).map(nativeReport),
@@ -3108,23 +3283,37 @@ export function collectProviderUsageLimits(
     > | null;
     latestHub: DatedDevinCandidate<SourceRecord> | null;
     latestNative: DatedDevinCandidate<NativeSnapshot> | null;
+    latestReadableNative: DatedDevinCandidate<NativeSnapshot> | null;
   };
   const creditEvidenceByKey = new Map<string, ReportCreditEvidence>();
   const getCreditEvidence = (creditKey: string): ReportCreditEvidence => {
     let entry = creditEvidenceByKey.get(creditKey);
     if (!entry) {
-      entry = { latestExplicit: null, latestHub: null, latestNative: null };
+      entry = {
+        latestExplicit: null,
+        latestHub: null,
+        latestNative: null,
+        latestReadableNative: null,
+      };
       creditEvidenceByKey.set(creditKey, entry);
     }
     return entry;
   };
   const recordNativeCreditEvidence = (creditKey: string, snapshot: NativeSnapshot) => {
+    const checkedAtMs = checkedAtMillis(snapshot.limits.checkedAt);
+    const tieBreak = nativeDevinTieBreak(snapshot.provider.instanceId);
+    if (limitsNotice(snapshot.limits) === null) {
+      const evidence = getCreditEvidence(creditKey);
+      evidence.latestReadableNative = pickFresherDevinCandidate(evidence.latestReadableNative, {
+        value: snapshot,
+        checkedAtMs,
+        tieBreak,
+      });
+    }
     if (snapshot.limits.unavailable !== undefined || snapshot.limits.resetCredits === undefined) {
       return;
     }
     const evidence = getCreditEvidence(creditKey);
-    const checkedAtMs = checkedAtMillis(snapshot.limits.checkedAt);
-    const tieBreak = nativeDevinTieBreak(snapshot.provider.instanceId);
     evidence.latestExplicit = pickFresherDevinCandidate(evidence.latestExplicit, {
       value: snapshot.limits.resetCredits,
       checkedAtMs,
@@ -3177,7 +3366,11 @@ export function collectProviderUsageLimits(
     const snapshot: NativeSnapshot = {
       provider,
       resolvedKind,
-      limits: pruneExpiredOperationalFailures(provider.usageLimits, evaluationMs, resolvedKind),
+      limits: pruneExpiredOperationalFailures(
+        provider.usageLimits,
+        resolvedEvaluationMs,
+        resolvedKind,
+      ),
     };
     const key =
       resolveKey(nativeReport(provider)) ??
@@ -3191,7 +3384,7 @@ export function collectProviderUsageLimits(
     const merged = mergeDuplicateUsageLimits(
       previous.usage.limits,
       snapshot.limits,
-      evaluationMs,
+      resolvedEvaluationMs,
       resolvedKind,
     );
     const winningProvider = merged.winnerIsNext ? snapshot.provider : previous.usage.provider;
@@ -3234,7 +3427,7 @@ export function collectProviderUsageLimits(
       );
       const prunedLimits = pruneExpiredOperationalFailures(
         account.usageLimits,
-        evaluationMs,
+        resolvedEvaluationMs,
         resolvedKind,
       );
       const key = resolveKey(account);
@@ -3263,6 +3456,7 @@ export function collectProviderUsageLimits(
     const key = resolveKey(nativeReport(provider));
     const evidence = creditEvidenceByKey.get(creditKey);
     const nativeCredits = evidence?.latestNative?.value ?? null;
+    const readableNativeFallback = evidence?.latestReadableNative?.value ?? null;
     const canReconcileCredits =
       key !== null &&
       ((limits.unavailable === undefined && nativeAccountKeys.has(key)) || nativeCredits !== null);
@@ -3295,7 +3489,12 @@ export function collectProviderUsageLimits(
               accountId: latestHub.account.id,
               creditId: hubCreditId,
             }
-          : { instanceId: nativeCredits?.provider.instanceId ?? provider.instanceId },
+          : {
+              instanceId:
+                nativeCredits?.provider.instanceId ??
+                readableNativeFallback?.provider.instanceId ??
+                provider.instanceId,
+            },
       ...(provider.displayName ? { displayName: provider.displayName } : {}),
       ...(provider.accentColor ? { accentColor: provider.accentColor } : {}),
       ...(provider.auth.email ? { email: provider.auth.email } : {}),
@@ -3307,12 +3506,17 @@ export function collectProviderUsageLimits(
       record.limits.unavailable === undefined &&
       (limitsNotice(record.limits) === null || record.limits.resetCredits !== undefined);
     if (!shouldReconcileCredits) {
+      let diagnosticLimits = record.limits;
+      if (record.limits.unavailable !== undefined && record.limits.resetCredits !== undefined) {
+        const { resetCredits: _dropped, ...withoutResetCredits } = record.limits;
+        diagnosticLimits = withoutResetCredits;
+      }
       accounts.push(
         formatSourceReportRow(
           record.source,
           record.account,
           record.resolvedKind,
-          record.limits,
+          diagnosticLimits,
           null,
         ),
       );

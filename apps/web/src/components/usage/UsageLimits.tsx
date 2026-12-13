@@ -348,22 +348,79 @@ const OUTCOME_TEXT: Record<ProviderConsumeResetCreditOutcome, string> = {
   alreadyRedeemed: msg("That credit was already redeemed."),
 };
 
-export function useResetCredit(environmentId: EnvironmentId) {
+interface PendingResetCredit {
+  readonly environmentId: EnvironmentId;
+  readonly routeKey: string;
+  readonly choice: ResetCreditChoice;
+}
+
+export function resetCreditRouteKey(
+  environmentId: EnvironmentId,
+  input: ProviderConsumeResetCreditInput,
+): string {
+  return "instanceId" in input
+    ? JSON.stringify(["native", environmentId, input.instanceId, input.creditId ?? null])
+    : JSON.stringify(["source", environmentId, input.sourceId, input.accountId, input.creditId]);
+}
+
+function choiceMatchesRouteInput(
+  routeInput: ProviderConsumeResetCreditInput,
+  choiceInput: ProviderConsumeResetCreditInput,
+): boolean {
+  if ("instanceId" in routeInput) {
+    return (
+      "instanceId" in choiceInput &&
+      choiceInput.instanceId === routeInput.instanceId &&
+      (routeInput.creditId === undefined || choiceInput.creditId === routeInput.creditId)
+    );
+  }
+  return (
+    !("instanceId" in choiceInput) &&
+    choiceInput.sourceId === routeInput.sourceId &&
+    choiceInput.accountId === routeInput.accountId &&
+    choiceInput.creditId === routeInput.creditId
+  );
+}
+
+export function useResetCredit(
+  environmentId: EnvironmentId,
+  input: ProviderConsumeResetCreditInput,
+) {
   const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
   const consume = useAtomCommand(serverEnvironment.consumeResetCredit, { reportFailure: false });
   const m = useMessages();
+  const routeKey = resetCreditRouteKey(environmentId, input);
   // Kept after close so the dialog's text survives its exit animation.
-  const [choice, setChoice] = useState<ResetCreditChoice | null>(null);
+  const [pending, setPending] = useState<PendingResetCredit | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
 
+  const pendingMatchesRoute =
+    pending !== null &&
+    pending.environmentId === environmentId &&
+    pending.routeKey === routeKey &&
+    choiceMatchesRouteInput(input, pending.choice.input);
+  const choice = pendingMatchesRoute ? pending.choice : null;
+  const activeConfirming = confirming && pendingMatchesRoute;
+
   const redeem = async () => {
     setConfirming(false);
-    if (!choice || !readEnvironmentScope(environmentId, AuthProvidersManageScope)) return;
+    if (
+      !pending ||
+      pending.environmentId !== environmentId ||
+      pending.routeKey !== routeKey ||
+      !choiceMatchesRouteInput(input, pending.choice.input) ||
+      !readEnvironmentScope(pending.environmentId, AuthProvidersManageScope)
+    ) {
+      return;
+    }
     setBusy(true);
     setStatus(null);
-    const result = await consume({ environmentId, input: choice.input });
+    const result = await consume({
+      environmentId: pending.environmentId,
+      input: pending.choice.input,
+    });
     setBusy(false);
     if (result._tag === "Success") {
       setStatus(result.value.warning ?? m(OUTCOME_TEXT[result.value.outcome]));
@@ -377,12 +434,26 @@ export function useResetCredit(environmentId: EnvironmentId) {
   };
 
   const confirm = (next: ResetCreditChoice) => {
-    if (!readEnvironmentScope(environmentId, AuthProvidersManageScope)) return;
-    setChoice(next);
+    if (
+      !choiceMatchesRouteInput(input, next.input) ||
+      !readEnvironmentScope(environmentId, AuthProvidersManageScope)
+    ) {
+      return;
+    }
+    setPending({ environmentId, routeKey, choice: next });
     setConfirming(true);
   };
 
-  return { canManageProviders, choice, confirming, setConfirming, confirm, busy, status, redeem };
+  return {
+    canManageProviders,
+    choice,
+    confirming: activeConfirming,
+    setConfirming,
+    confirm,
+    busy,
+    status,
+    redeem,
+  };
 }
 
 /** Require confirmation because redemption spends credits. Mount outside popovers, which stack above
@@ -422,7 +493,7 @@ export function ResetCreditDialog({
   );
 }
 
-export function ResetCredits({
+function ResetCreditsForRoute({
   environmentId,
   input,
   credits,
@@ -434,7 +505,7 @@ export function ResetCredits({
   readonly now: number;
 }) {
   const { canManageProviders, choice, confirming, setConfirming, confirm, busy, status, redeem } =
-    useResetCredit(environmentId);
+    useResetCredit(environmentId, input);
   const gt = useGT();
   const m = useMessages();
   if (credits.availableCount === 0 && status === null) return null;
@@ -464,6 +535,17 @@ export function ResetCredits({
         disabled={!canManageProviders}
       />
     </div>
+  );
+}
+
+export function ResetCredits(props: {
+  readonly environmentId: EnvironmentId;
+  readonly input: ProviderConsumeResetCreditInput;
+  readonly credits: ServerProviderResetCredits;
+  readonly now: number;
+}) {
+  return (
+    <ResetCreditsForRoute key={resetCreditRouteKey(props.environmentId, props.input)} {...props} />
   );
 }
 

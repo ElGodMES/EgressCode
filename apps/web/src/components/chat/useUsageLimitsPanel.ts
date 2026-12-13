@@ -6,10 +6,15 @@ import type {
   ServerProvider,
   UsageLimitSourceSnapshots,
 } from "@egresscode/contracts";
-import { collectProviderUsageLimits, hasProviderUsageLimits } from "@egresscode/shared/usageLimits";
+import {
+  collectProviderUsageLimits,
+  hasProviderUsageLimits,
+  nextProviderUsageLimitsDeadlineMs,
+} from "@egresscode/shared/usageLimits";
 import { useState } from "react";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { toastManager } from "../ui/toast";
+import { useDevinDeadlineNow } from "../usage/UsageLimits";
 import { usageLimitsBannerItem } from "./ComposerUsageLimits";
 
 /** Keep opened data live. Retain hidden panels during reconnect; clear when quota-spending work resumes. */
@@ -31,15 +36,32 @@ export function useUsageLimitsPanel(input: {
   if (panel !== null && panelKey !== null && panel.key !== panelKey) {
     setPanel(null);
   }
-  const report =
+  const activePanel =
     panel !== null && panelKey !== null && panel.key === panelKey && providerInstanceId !== null
-      ? collectProviderUsageLimits(providerInstanceId, providers, sources, panel.now)
+      ? panel
+      : null;
+  const evaluationNow = useDevinDeadlineNow(
+    (currentNow) =>
+      activePanel !== null && providerInstanceId !== null
+        ? nextProviderUsageLimitsDeadlineMs(providerInstanceId, providers, sources, currentNow)
+        : null,
+    activePanel?.now ?? 0,
+  );
+  const report =
+    activePanel !== null && providerInstanceId !== null
+      ? collectProviderUsageLimits(
+          providerInstanceId,
+          providers,
+          sources,
+          activePanel.now,
+          evaluationNow,
+        )
       : null;
   const banner =
-    report !== null && panel !== null
+    report !== null && activePanel !== null
       ? // A fresh id per opening: the stack keeps the last dismissed id as "exiting".
         usageLimitsBannerItem(
-          `usage-limits:${panel.key}:${panel.now}`,
+          `usage-limits:${activePanel.key}:${activePanel.now}`,
           report,
           environmentId,
           () => setPanel(null),

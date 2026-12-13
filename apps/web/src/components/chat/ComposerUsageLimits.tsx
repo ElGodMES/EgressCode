@@ -144,9 +144,9 @@ export function usageLimitsBannerItem(
 ): ComposerBannerStackItem {
   const [first] = report.accounts;
   const single = report.accounts.length === 1 && first ? first : null;
-  const singleSummaries = single ? devinComposerSummaries(report) : null;
+  const devinSummaries = devinComposerSummaries(report, sources);
   const summary = single ? (
-    <AccountSummary account={single} summary={singleSummaries?.get(single.id)} />
+    <AccountSummary account={single} summary={devinSummaries.get(single.id)} />
   ) : (
     resolve(
       msg("{count, plural, one {{count} account} other {{count} accounts}}", {
@@ -163,7 +163,12 @@ export function usageLimitsBannerItem(
     dismissLabel: resolve(msg("Dismiss usage limits")),
     onDismiss,
     children: (
-      <UsageLimitsBannerBody report={report} environmentId={environmentId} sources={sources} />
+      <UsageLimitsBannerBody
+        report={report}
+        environmentId={environmentId}
+        sources={sources}
+        devinSummaries={devinSummaries}
+      />
     ),
   };
 }
@@ -302,17 +307,18 @@ function UsageLimitsBannerBody({
   report,
   environmentId,
   sources,
+  devinSummaries,
 }: {
   readonly report: UsageLimitsReport;
   readonly environmentId: EnvironmentId;
   readonly sources?: UsageLimitSourceSnapshots | undefined;
+  readonly devinSummaries: ReadonlyMap<string, DevinComposerSummary>;
 }) {
   const nowMinute = useNowMinute();
   const reportNow = Date.parse(report.createdAt);
   const minuteNow = Date.parse(`${nowMinute}:00Z`);
   const baseNow = Number.isFinite(reportNow) ? Math.max(reportNow, minuteNow) : minuteNow;
   const devinNoticeSanitizer = devinReportNoticeSanitizer(report, sources);
-  const devinSummaries = devinComposerSummaries(report);
   return (
     <ComposerBanner.Scroll>
       <ComposerBanner.Body className="flex flex-col gap-2 pt-1 pb-1.5 pe-2">

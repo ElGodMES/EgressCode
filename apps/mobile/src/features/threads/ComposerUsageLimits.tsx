@@ -2,23 +2,83 @@ import { providerClients } from "@egresscode/client-runtime/provider-clients";
 import {
   officialAcpRegistryIconUrlForAgentId,
   type EnvironmentId,
+  type ProviderInstanceId,
+  type ServerProvider,
   type UsageLimitSourceSnapshots,
   type UsageLimitsReport,
 } from "@egresscode/contracts";
-import { usageLimitProviderKind } from "@egresscode/shared/usageLimits";
+import {
+  collectProviderUsageLimits,
+  nextProviderUsageLimitsDeadlineMs,
+  usageLimitProviderKind,
+} from "@egresscode/shared/usageLimits";
 import {
   devinComposerSummaries,
   devinReportNoticeSanitizer,
   keyedUsageLimitNotices,
 } from "@egresscode/shared/usageLimitsCopy";
 import { T, useGT } from "gt-react-native";
+import { useState } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useNowMinuteMs } from "../../lib/clock";
-import { AccountLimits, ResetCredits } from "../usage/UsageLimitsSection";
+import { AccountLimits, ResetCredits, useDevinDeadlineNow } from "../usage/UsageLimitsSection";
 import { PROVIDER_LABEL } from "../usage/usageProviders";
+
+export function useComposerUsageLimitsPanel(input: {
+  readonly panelKey: string;
+  readonly threadKey: string;
+  readonly providerInstanceId: ProviderInstanceId;
+  readonly providers: readonly ServerProvider[];
+  readonly sources: UsageLimitSourceSnapshots;
+}) {
+  const { panelKey, threadKey, providerInstanceId, providers, sources } = input;
+  const [panel, setPanel] = useState<{
+    readonly key: string;
+    readonly threadKey: string;
+    readonly now: number;
+  } | null>(null);
+  if (panel !== null && panel.key !== panelKey) {
+    setPanel(null);
+  }
+  const activePanel = panel !== null && panel.key === panelKey ? panel : null;
+  const evaluationNow = useDevinDeadlineNow(
+    (currentNow) =>
+      activePanel !== null
+        ? nextProviderUsageLimitsDeadlineMs(providerInstanceId, providers, sources, currentNow)
+        : null,
+    activePanel?.now ?? 0,
+  );
+  const report =
+    activePanel !== null
+      ? collectProviderUsageLimits(
+          providerInstanceId,
+          providers,
+          sources,
+          activePanel.now,
+          evaluationNow,
+        )
+      : null;
+  const show = (next: Pick<UsageLimitsReport, "createdAt"> | null) =>
+    setPanel(
+      next === null
+        ? null
+        : {
+            key: panelKey,
+            threadKey,
+            now: Date.parse(next.createdAt),
+          },
+    );
+  const dismiss = () => setPanel(null);
+  // Late sends clear only their originating thread's limits panel.
+  const clearFor = (originThreadKey: string) =>
+    setPanel((current) =>
+      current !== null && current.threadKey === originThreadKey ? null : current,
+    );
+  return { report, show, dismiss, clearFor };
+}
 
 function accountUsageKind(account: UsageLimitsReport["accounts"][number]) {
   return usageLimitProviderKind(
@@ -47,7 +107,7 @@ export function ComposerUsageLimits({
   const reportNow = Date.parse(report.createdAt);
   const now = Number.isFinite(reportNow) ? Math.max(reportNow, minuteNow) : minuteNow;
   const devinNoticeSanitizer = devinReportNoticeSanitizer(report, sources);
-  const devinSummaries = devinComposerSummaries(report);
+  const devinSummaries = devinComposerSummaries(report, sources);
   const close = (
     <Pressable
       accessibilityLabel={gt("Dismiss usage limits")}

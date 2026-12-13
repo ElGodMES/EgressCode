@@ -4,15 +4,20 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
-  type UsageLimitSourceSnapshots,
-  type UsageLimitsReport,
   UsageLimitSourceId,
+  UsageLimitSourceSnapshots,
+  UsageLimitsReport,
 } from "@egresscode/contracts";
 import {
   collectProviderUsageLimits,
   DEVIN_RATE_LIMIT_WINDOW_ID,
 } from "@egresscode/shared/usageLimits";
+import {
+  devinComposerSummaries,
+  devinReportNoticeSanitizer,
+} from "@egresscode/shared/usageLimitsCopy";
 import { Atom, AtomRegistry } from "effect/reactivity";
+import * as Schema from "effect/Schema";
 import { RegistryContext } from "@effect/atom-react";
 import type { ReactNode } from "react";
 import { act } from "react";
@@ -30,15 +35,28 @@ import mobRu from "../../i18n/translations/ru.json";
 import mobSv from "../../i18n/translations/sv.json";
 import mobZh from "../../i18n/translations/zh.json";
 
-const { presentationsAtom, refreshFailuresAtom, navigateMock } = vi.hoisted(() => ({
-  presentationsAtom: {} as {
-    current?: ReturnType<typeof Atom.make<ReadonlyMap<EnvironmentId, unknown>>>;
-  },
-  refreshFailuresAtom: {} as {
-    current?: ReturnType<typeof Atom.make<readonly EnvironmentId[]>>;
-  },
-  navigateMock: vi.fn(),
-}));
+type MockLayoutEvent = {
+  readonly nativeEvent: {
+    readonly layout: {
+      readonly width: number;
+      readonly height: number;
+    };
+  };
+};
+type MockOnLayout = (event: MockLayoutEvent) => void;
+
+const { presentationsAtom, refreshFailuresAtom, navigateMock, viewOnLayoutHandlers } = vi.hoisted(
+  () => ({
+    presentationsAtom: {} as {
+      current?: ReturnType<typeof Atom.make<ReadonlyMap<EnvironmentId, unknown>>>;
+    },
+    refreshFailuresAtom: {} as {
+      current?: ReturnType<typeof Atom.make<readonly EnvironmentId[]>>;
+    },
+    navigateMock: vi.fn(),
+    viewOnLayoutHandlers: new WeakMap<HTMLDivElement, MockOnLayout>(),
+  }),
+);
 presentationsAtom.current = Atom.make<ReadonlyMap<EnvironmentId, unknown>>(new Map());
 refreshFailuresAtom.current = Atom.make<readonly EnvironmentId[]>([]);
 
@@ -58,7 +76,19 @@ vi.mock("react-native", () => ({
     </button>
   ),
   ScrollView: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
-  View: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  View: ({ children, onLayout }: { children?: ReactNode; onLayout?: MockOnLayout }) => (
+    <div
+      ref={
+        onLayout
+          ? (node) => {
+              if (node) viewOnLayoutHandlers.set(node, onLayout);
+            }
+          : undefined
+      }
+    >
+      {children}
+    </div>
+  ),
 }));
 vi.mock("@react-navigation/native", () => ({
   useNavigation: () => ({ navigate: navigateMock }),
@@ -120,7 +150,7 @@ vi.mock("../usage/usageLimitsRefresh", () => ({
   refreshEnvironmentLimits: vi.fn(async () => undefined),
 }));
 
-import { ComposerUsageLimits } from "./ComposerUsageLimits";
+import { ComposerUsageLimits, useComposerUsageLimitsPanel } from "./ComposerUsageLimits";
 import { UsageLimitAccountScreen, UsageLimitsSection } from "../usage/UsageLimitsPooled";
 import { useRefreshLimits } from "../usage/UsageLimitsSection";
 
@@ -4621,6 +4651,3569 @@ describe("mobile Devin usage limits views", () => {
     } finally {
       poolView.unmount();
       vi.useRealTimers();
+    }
+  });
+
+  it("preserves workspace-matching headings and masks structural filenames across canonical, historical, escaped, composite, raw-colon, and email reports on mobile with and without original sources", () => {
+    vi.useFakeTimers({ now: Date.parse(checkedAt) });
+    const envA = EnvironmentId.make("env-a");
+    const devinProvider: ServerProvider = {
+      instanceId: ProviderInstanceId.make("acpRegistry_ws_match_mob"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin",
+      displayName: "Devin",
+      enabled: true,
+      installed: true,
+      version: "1.0.0",
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt,
+      models: [],
+      slashCommands: [],
+      skills: [],
+      usageLimits: {
+        checkedAt,
+        windows: [
+          {
+            id: DEVIN_DAILY_WINDOW_ID,
+            kind: "session",
+            label: "Daily",
+            usedPercent: 15,
+            resetsAt: dailyResetsAt,
+          },
+        ],
+      },
+    };
+    const workspaceSources: UsageLimitSourceSnapshots = [
+      {
+        id: UsageLimitSourceId.make("devin"),
+        kind: "cliproxy",
+        label: "Office · Work",
+        checkedAt,
+        accounts: [
+          {
+            id: "private-secret.json",
+            workspaceId: "work",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin",
+            usageLimits: {
+              checkedAt,
+              windows: [
+                {
+                  id: DEVIN_DAILY_WINDOW_ID,
+                  kind: "session",
+                  label: "Daily",
+                  usedPercent: 20,
+                  resetsAt: dailyResetsAt,
+                },
+              ],
+              resetCredits: { availableCount: 1, nextCreditId: "cred-mob-work-1" },
+            },
+          },
+          {
+            id: "private · mid.json",
+            workspaceId: "work",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin",
+            usageLimits: {
+              checkedAt,
+              windows: [
+                {
+                  id: DEVIN_DAILY_WINDOW_ID,
+                  kind: "session",
+                  label: "Daily",
+                  usedPercent: 25,
+                  resetsAt: dailyResetsAt,
+                },
+              ],
+            },
+          },
+          {
+            id: "private · opaque:id.json",
+            workspaceId: "work",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin",
+            usageLimits: {
+              checkedAt,
+              windows: [
+                {
+                  id: DEVIN_DAILY_WINDOW_ID,
+                  kind: "session",
+                  label: "Daily",
+                  usedPercent: 30,
+                  resetsAt: dailyResetsAt,
+                },
+              ],
+            },
+          },
+          {
+            id: "private · opaque%3Aid.json",
+            workspaceId: "work",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin",
+            usageLimits: {
+              checkedAt,
+              windows: [
+                {
+                  id: DEVIN_DAILY_WINDOW_ID,
+                  kind: "session",
+                  label: "Daily",
+                  usedPercent: 35,
+                  resetsAt: dailyResetsAt,
+                },
+              ],
+            },
+          },
+          {
+            id: "alice@example.com",
+            workspaceId: "work",
+            email: "alice@example.com",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin",
+            usageLimits: {
+              checkedAt,
+              windows: [
+                {
+                  id: DEVIN_DAILY_WINDOW_ID,
+                  kind: "session",
+                  label: "Daily",
+                  usedPercent: 40,
+                  resetsAt: dailyResetsAt,
+                },
+              ],
+            },
+          },
+        ],
+      },
+      {
+        id: UsageLimitSourceId.make("source:east"),
+        kind: "cliproxy",
+        label: "East · Work",
+        checkedAt,
+        accounts: [
+          {
+            id: "colon-src-secret.json",
+            workspaceId: "work",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin",
+            usageLimits: {
+              checkedAt,
+              windows: [
+                {
+                  id: DEVIN_DAILY_WINDOW_ID,
+                  kind: "session",
+                  label: "Daily",
+                  usedPercent: 45,
+                  resetsAt: dailyResetsAt,
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ];
+    const collected = collectProviderUsageLimits(
+      devinProvider.instanceId,
+      [devinProvider],
+      workspaceSources,
+      Date.parse(checkedAt),
+    );
+    expect(collected).not.toBeNull();
+    const makeDiagAccount = (
+      id: string,
+      label: string,
+      message: string,
+    ): UsageLimitsReport["accounts"][number] => ({
+      id,
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin",
+      label,
+      limits: {
+        checkedAt,
+        windows: [],
+        unavailable: { reason: "probeFailed", message },
+      },
+    });
+    const collectedBeforeSnapshot = collected!.accounts.map((account) => ({
+      id: account.id,
+      resetCreditInput: account.resetCreditInput,
+    }));
+    expect(
+      collected!.accounts.find((account) => account.id === "devin:private-secret.json:work")
+        ?.resetCreditInput,
+    ).toEqual({
+      sourceId: UsageLimitSourceId.make("devin"),
+      accountId: "private-secret.json",
+      creditId: "cred-mob-work-1",
+    });
+
+    const diagnosticReport: UsageLimitsReport = {
+      createdAt: checkedAt,
+      notices: [],
+      accounts: [
+        makeDiagAccount(
+          "devin:private-secret.json:work",
+          "Office · Work",
+          "503 reading private-secret.json and private-secret in work.",
+        ),
+        makeDiagAccount(
+          "devin:private · mid.json:work",
+          "Office · Work",
+          "503 reading private · mid.json and private · mid in work.",
+        ),
+        makeDiagAccount(
+          "devin:private · opaque%3Aid.json:work",
+          "Office · Work",
+          "503 reading private · opaque:id.json and private · opaque:id in work.",
+        ),
+        makeDiagAccount(
+          "devin:private · opaque%253Aid.json:work",
+          "Office · Work",
+          "503 reading private · opaque%3Aid.json and private · opaque%3Aid in work.",
+        ),
+        makeDiagAccount(
+          "devin:private:raw.json:work",
+          "Office · Work",
+          "503 reading private:raw.json and private:raw in work.",
+        ),
+        makeDiagAccount(
+          "devin:opaque-stem:work",
+          "Office · Work",
+          "503 reading opaque-stem in work.",
+        ),
+        makeDiagAccount(
+          "devin:alice@example.com:work",
+          "Office · Work · alice@example.com",
+          "503 for alice@example.com in work.",
+        ),
+        makeDiagAccount(
+          "hub:hub-secret.json:work",
+          "Hub · Work",
+          "503 reading hub-secret.json and hub-secret in work.",
+        ),
+        makeDiagAccount(
+          "source%3Aeast:colon-src-secret.json:work",
+          "East · Work",
+          "503 reading colon-src-secret.json and colon-src-secret in work.",
+        ),
+        makeDiagAccount(
+          "hub:private · opaque:legacy.json:work",
+          "Hub · Work",
+          "503 reading private · opaque:legacy.json and private · opaque:legacy in work.",
+        ),
+        makeDiagAccount(
+          "hub:safe-control.json:work",
+          "Office · Team Lead",
+          "503 reading safe-control.json in work.",
+        ),
+        makeDiagAccount(
+          "devin:hub:prefixed-secret.json:work",
+          "Prefixed · Work",
+          "503 reading prefixed-secret.json and prefixed-secret in work.",
+        ),
+        makeDiagAccount(
+          "devin:devin:double-devin-secret.json:work",
+          "Double · Work",
+          "503 reading double-devin-secret.json and double-devin-secret in work.",
+        ),
+        makeDiagAccount(
+          "devin:desk:hub:env-prefixed-secret.json:work",
+          "EnvPrefixed · Work",
+          "503 reading env-prefixed-secret.json and env-prefixed-secret in work.",
+        ),
+        makeDiagAccount(
+          "devin:hub:prefixed:raw.json:work",
+          "PrefixedRaw · Work",
+          "503 reading prefixed:raw.json and prefixed:raw in work.",
+        ),
+        makeDiagAccount(
+          "devin:hub:prefixed-opaque:work",
+          "PrefixedOpaque · Work",
+          "503 reading prefixed-opaque in work.",
+        ),
+      ],
+    };
+    const diagBeforeSnapshot = diagnosticReport.accounts.map((account) => ({
+      id: account.id,
+      resetCreditInput: account.resetCreditInput,
+    }));
+
+    try {
+      for (const sourcesArg of [undefined, workspaceSources] as const) {
+        const collectedView = renderIntoDiv(
+          <ComposerUsageLimits
+            report={collected!}
+            environmentId={envA}
+            sources={sourcesArg}
+            maxHeight={320}
+            onClose={() => {}}
+          />,
+        );
+        try {
+          const collectedText = collectedView.container.textContent ?? "";
+          expect(collectedText).toContain("Devin· Office· Work(1)");
+          expect(collectedText).toContain("Devin· East· Work");
+          expect(collectedText).not.toContain("private-secret");
+          expect(collectedText).not.toContain("private · mid");
+          expect(collectedText).not.toContain("private · opaque:id");
+          expect(collectedText).not.toContain("private · opaque%3Aid");
+          expect(collectedText).not.toContain("colon-src-secret");
+          expect(collectedText).not.toContain("alice@example.com");
+        } finally {
+          collectedView.unmount();
+        }
+
+        const view = renderIntoDiv(
+          <ComposerUsageLimits
+            report={diagnosticReport}
+            environmentId={envA}
+            sources={sourcesArg}
+            maxHeight={320}
+            onClose={() => {}}
+          />,
+        );
+        try {
+          const text = view.container.textContent ?? "";
+          expect(text).toContain("Devin· Office· Work(1)");
+          expect(text).toContain("Devin· Hub· Work(1)");
+          expect(text).toContain("Devin· Hub· Work(2)");
+          expect(text).toContain("Devin· East· Work");
+          expect(text).toContain("Devin· Office· Team Lead");
+          expect(text).toContain("Devin· Prefixed· Work");
+          expect(text).toContain("Devin· Double· Work");
+          expect(text).toContain("Devin· EnvPrefixed· Work");
+          expect(text).toContain("Devin· PrefixedRaw· Work");
+          expect(text).toContain("Devin· PrefixedOpaque· Work");
+          expect(text).toContain("503 for AE in work.");
+          expect(text).not.toContain("private-secret");
+          expect(text).not.toContain("private · mid");
+          expect(text).not.toContain("private · opaque:id");
+          expect(text).not.toContain("private · opaque%3Aid");
+          expect(text).not.toContain("private:raw");
+          expect(text).not.toContain("opaque-stem");
+          expect(text).not.toContain("hub-secret");
+          expect(text).not.toContain("colon-src-secret");
+          expect(text).not.toContain("private · opaque:legacy");
+          expect(text).not.toContain("safe-control");
+          expect(text).not.toContain("prefixed-secret");
+          expect(text).not.toContain("double-devin-secret");
+          expect(text).not.toContain("env-prefixed-secret");
+          expect(text).not.toContain("prefixed:raw");
+          expect(text).not.toContain("prefixed-opaque");
+          expect(text).not.toContain("alice@example.com");
+          const revealBtn = Array.from(view.container.querySelectorAll("button")).find(
+            (button) => button.getAttribute("aria-label") === "Reveal account label",
+          );
+          expect(revealBtn).toBeDefined();
+        } finally {
+          view.unmount();
+        }
+      }
+      expect(
+        collected!.accounts.map((account) => ({
+          id: account.id,
+          resetCreditInput: account.resetCreditInput,
+        })),
+      ).toEqual(collectedBeforeSnapshot);
+      expect(
+        diagnosticReport.accounts.map((account) => ({
+          id: account.id,
+          resetCreditInput: account.resetCreditInput,
+        })),
+      ).toEqual(diagBeforeSnapshot);
+
+      // Real collected rows with .json workspaces and source IDs such as devin, hub, crew.json, and org:west.
+      const jsonWorkspaceSources: UsageLimitSourceSnapshots = [
+        {
+          id: UsageLimitSourceId.make("devin"),
+          kind: "cliproxy",
+          label: "Office · Work",
+          checkedAt,
+          accounts: [
+            {
+              id: "private-secret.json",
+              workspaceId: "work.json",
+              driver: ProviderDriverKind.make("acpRegistry"),
+              usageProviderKind: "devin",
+              usageLimits: {
+                checkedAt,
+                windows: [
+                  {
+                    id: DEVIN_DAILY_WINDOW_ID,
+                    kind: "session",
+                    label: "Daily",
+                    usedPercent: 20,
+                    resetsAt: dailyResetsAt,
+                  },
+                ],
+                resetCredits: { availableCount: 1, nextCreditId: "cred-mob-ws-json-1" },
+              },
+            },
+          ],
+        },
+        {
+          id: UsageLimitSourceId.make("hub"),
+          kind: "cliproxy",
+          label: "Hub",
+          checkedAt,
+          accounts: [
+            {
+              id: "private-secret.json",
+              workspaceId: "work.json",
+              driver: ProviderDriverKind.make("acpRegistry"),
+              usageProviderKind: "devin",
+              usageLimits: {
+                checkedAt,
+                windows: [],
+                unavailable: {
+                  reason: "probeFailed",
+                  message: "503 reading private-secret.json (private-secret) in work.json.",
+                },
+              },
+            },
+          ],
+        },
+        {
+          id: UsageLimitSourceId.make("crew.json"),
+          kind: "cliproxy",
+          label: "crew.json",
+          checkedAt,
+          accounts: [
+            {
+              id: "opaque-stem",
+              workspaceId: "work.json",
+              driver: ProviderDriverKind.make("acpRegistry"),
+              usageProviderKind: "devin",
+              usageLimits: {
+                checkedAt,
+                windows: [],
+                unavailable: {
+                  reason: "probeFailed",
+                  message: "503 reading opaque-stem in work.json.",
+                },
+              },
+            },
+          ],
+        },
+        {
+          id: UsageLimitSourceId.make("org:west"),
+          kind: "cliproxy",
+          label: "Org West",
+          checkedAt,
+          accounts: [
+            {
+              id: "private-secret.json",
+              workspaceId: "org:work.json",
+              driver: ProviderDriverKind.make("acpRegistry"),
+              usageProviderKind: "devin",
+              usageLimits: {
+                checkedAt,
+                windows: [],
+                unavailable: {
+                  reason: "probeFailed",
+                  message: "503 reading private-secret.json in org:work.json.",
+                },
+              },
+            },
+          ],
+        },
+      ];
+      const jsonCollected = collectProviderUsageLimits(
+        devinProvider.instanceId,
+        [devinProvider],
+        jsonWorkspaceSources,
+        Date.parse(checkedAt),
+      );
+      expect(jsonCollected).not.toBeNull();
+      const jsonCollectedSnapshot = jsonCollected!.accounts.map((account) => ({
+        id: account.id,
+        resetCreditInput: account.resetCreditInput,
+      }));
+      expect(
+        jsonCollected!.accounts.find(
+          (account) => account.id === "devin:private-secret.json:work.json",
+        )?.resetCreditInput,
+      ).toEqual({
+        sourceId: UsageLimitSourceId.make("devin"),
+        accountId: "private-secret.json",
+        creditId: "cred-mob-ws-json-1",
+      });
+
+      const collectedIsolatedChecks: ReadonlyArray<{
+        readonly id: string;
+        readonly expectHeading: string;
+        readonly expectKeep?: string;
+        readonly expectHidden: readonly string[];
+      }> = [
+        {
+          id: "devin:private-secret.json:work.json",
+          expectHeading: "Devin· Office· Work",
+          expectHidden: ["private-secret"],
+        },
+        {
+          id: "hub:private-secret.json:work.json",
+          expectHeading: "Devin· Hub",
+          expectKeep: "in work.json.",
+          expectHidden: ["private-secret"],
+        },
+        {
+          id: "crew.json:opaque-stem:work.json",
+          expectHeading: "Devin· crew.json",
+          expectKeep: "in work.json.",
+          expectHidden: ["opaque-stem"],
+        },
+        {
+          id: "org%3Awest:private-secret.json:org%3Awork.json",
+          expectHeading: "Devin· Org West",
+          expectKeep: "in org:work.json.",
+          expectHidden: ["private-secret"],
+        },
+      ];
+      for (const check of collectedIsolatedChecks) {
+        const account = jsonCollected!.accounts.find((entry) => entry.id === check.id);
+        expect(account, `missing collected account ${check.id}`).toBeDefined();
+        const singleCollectedReport: UsageLimitsReport = {
+          createdAt: checkedAt,
+          notices: [],
+          accounts: [account!],
+        };
+        for (const sourcesArg of [undefined, jsonWorkspaceSources] as const) {
+          const isoView = renderIntoDiv(
+            <ComposerUsageLimits
+              report={singleCollectedReport}
+              environmentId={envA}
+              sources={sourcesArg}
+              maxHeight={320}
+              onClose={() => {}}
+            />,
+          );
+          try {
+            const isoText = isoView.container.textContent ?? "";
+            expect(isoText).toContain(check.expectHeading);
+            if (check.expectKeep) expect(isoText).toContain(check.expectKeep);
+            for (const hidden of check.expectHidden) {
+              expect(isoText).not.toContain(hidden);
+            }
+          } finally {
+            isoView.unmount();
+          }
+        }
+      }
+      expect(
+        jsonCollected!.accounts.map((account) => ({
+          id: account.id,
+          resetCreditInput: account.resetCreditInput,
+        })),
+      ).toEqual(jsonCollectedSnapshot);
+
+      // Isolated single-account reports so sibling rows cannot mask diagnostics.
+      const isolatedCases: ReadonlyArray<{
+        readonly id: string;
+        readonly label: string;
+        readonly message: string;
+        readonly expectHeading: string;
+        readonly expectKeep: string;
+        readonly expectHidden: readonly string[];
+        readonly sources?: UsageLimitSourceSnapshots;
+      }> = [
+        {
+          id: "devin:private-secret.json:work.json",
+          label: "Office · Work",
+          message: "503 reading private-secret.json (private-secret) in work.json.",
+          expectHeading: "Devin· Office· Work",
+          expectKeep: "in work.json.",
+          expectHidden: ["private-secret"],
+        },
+        {
+          id: "devin:private-secret.json:work.json",
+          label: "Office · work.json",
+          message: "503 reading private-secret.json (private-secret) in work.json.",
+          expectHeading: "Devin· Office· work.json",
+          expectKeep: "in work.json.",
+          expectHidden: ["private-secret"],
+        },
+        {
+          id: "hub:private-secret.json:work.json",
+          label: "Office · work.json",
+          message: "503 reading private-secret.json (private-secret) in work.json.",
+          expectHeading: "Devin· Office· work.json",
+          expectKeep: "in work.json.",
+          expectHidden: ["private-secret"],
+        },
+        {
+          id: "devin:opaque-stem:work",
+          label: "Office · Work",
+          message: "503 reading opaque-stem in work.",
+          expectHeading: "Devin· Office· Work",
+          expectKeep: "in work.",
+          expectHidden: ["opaque-stem"],
+        },
+        {
+          id: "devin:opaque-stem:work.json",
+          label: "Office · work.json",
+          message: "503 reading opaque-stem in work.json.",
+          expectHeading: "Devin· Office· work.json",
+          expectKeep: "in work.json.",
+          expectHidden: ["opaque-stem"],
+        },
+        {
+          id: "devin:hub:prefixed-opaque",
+          label: "Hub · prefixed-opaque",
+          message: "503 reading prefixed-opaque.",
+          expectHeading: "Devin· Hub",
+          expectKeep: "503 reading",
+          expectHidden: ["prefixed-opaque"],
+        },
+        {
+          id: "devin:hub:prefixed-opaque",
+          label: "PrefixedOpaque · Work",
+          message: "503 reading prefixed-opaque.",
+          expectHeading: "Devin· PrefixedOpaque· Work",
+          expectKeep: "503 reading",
+          expectHidden: ["prefixed-opaque"],
+        },
+        {
+          id: "devin:hub:prefixed-opaque:work.json",
+          label: "Office · work.json",
+          message: "503 reading prefixed-opaque in work.json.",
+          expectHeading: "Devin· Office· work.json",
+          expectKeep: "in work.json.",
+          expectHidden: ["prefixed-opaque"],
+        },
+        {
+          id: "devin:main:hub:prefixed-opaque",
+          label: "Hub · prefixed-opaque",
+          message: "503 reading prefixed-opaque.",
+          expectHeading: "Devin· Hub",
+          expectKeep: "503 reading",
+          expectHidden: ["prefixed-opaque"],
+        },
+        {
+          id: "devin:main:hub:prefixed-opaque",
+          label: "Office · Work",
+          message: "503 reading prefixed-opaque.",
+          expectHeading: "Devin· Office· Work",
+          expectKeep: "503 reading",
+          expectHidden: ["prefixed-opaque"],
+        },
+        {
+          id: "devin:main:hub:prefixed-opaque:work.json",
+          label: "Office · work.json",
+          message: "503 reading prefixed-opaque in work.json.",
+          expectHeading: "Devin· Office· work.json",
+          expectKeep: "in work.json.",
+          expectHidden: ["prefixed-opaque"],
+        },
+        {
+          id: "devin:https://hub.example:2026-private.json:work",
+          label: "Office · Work",
+          message: "503 reading 2026-private.json (2026-private) in work.",
+          expectHeading: "Devin· Office· Work",
+          expectKeep: "in work.",
+          expectHidden: ["2026-private", "2026"],
+        },
+        {
+          id: "devin:https://hub.example:8443/api:2026-private.json:work.json",
+          label: "Office · work.json",
+          message: "503 reading 2026-private.json (2026-private) in work.json.",
+          expectHeading: "Devin· Office· work.json",
+          expectKeep: "in work.json.",
+          expectHidden: ["2026-private", "2026"],
+        },
+        {
+          id: "devin:https://[2001:db8::1]:8443/hub:2026-private.json:work.json",
+          label: "Office · Work",
+          message: "503 reading 2026-private.json (2026-private) in work.json.",
+          expectHeading: "Devin· Office· Work",
+          expectKeep: "in work.json.",
+          expectHidden: ["2026-private", "2026"],
+        },
+        {
+          id: "devin:https://hub.example::8080:work",
+          label: "Office · 8080",
+          message: "503 reading /creds/8080 in work.",
+          expectHeading: "Devin· Office",
+          expectKeep: "in work.",
+          expectHidden: ["8080"],
+        },
+        {
+          id: "devin:private · opaque%253Aid.json:work.json",
+          label: "Office · Work",
+          message:
+            "503 reading private · opaque%3Aid.json beside private · opaque:id.json in work.json.",
+          expectHeading: "Devin· Office· Work",
+          expectKeep: "beside private · opaque:id.json in work.json.",
+          expectHidden: ["opaque%3Aid"],
+        },
+        {
+          id: "devin:alice.json:zone-1",
+          label: "Office · Zone-1",
+          message:
+            "503 reading alice.json. Try again in zone-1. Error reading a response. Check the account rate.",
+          expectHeading: "Devin· Office· Zone-1",
+          expectKeep:
+            "503 reading ••••••. Try again in zone-1. Error reading a response. Check the account rate.",
+          expectHidden: ["alice"],
+        },
+        {
+          id: "devin:devin:alice.json:zone-1",
+          label: "Office · Zone-1",
+          message:
+            "503 while reading alice.json (permission denied). Try again in zone-1. Check the account rate.",
+          expectHeading: "Devin· Office· Zone-1",
+          expectKeep:
+            "503 while reading •••••• (permission denied). Try again in zone-1. Check the account rate.",
+          expectHidden: ["alice"],
+        },
+        {
+          id: "devin:alice.json:zone-1",
+          label: "Office · Unrelated Alias",
+          message: '503 reading "alice.json" and ./alice.json in zone-1.',
+          expectHeading: "Devin· Office· Unrelated Alias",
+          expectKeep: '503 reading "••••••" and ./•••••• in zone-1.',
+          expectHidden: ["alice"],
+        },
+        {
+          id: "devin:org%3Awest:alice.json",
+          label: "Office · alice",
+          message: "503 reading alice.json. Try again in work.json. Error reading a response.",
+          expectHeading: "Devin· Office",
+          expectKeep: "503 reading ••••••. Try again in work.json. Error reading a response.",
+          expectHidden: ["alice"],
+        },
+        {
+          id: "devin:main:org%3Awest:alice.json",
+          label: "Office · alice",
+          message: "503 while reading alice.json (permission denied). Check the account rate.",
+          expectHeading: "Devin· Office",
+          expectKeep: "503 while reading •••••• (permission denied). Check the account rate.",
+          expectHidden: ["alice"],
+        },
+        {
+          id: "devin:devin%3Aroot:alice.json",
+          label: "Office · alice",
+          message: "503 reading ./alice.json. Retry a moment later.",
+          expectHeading: "Devin· Office",
+          expectKeep: "503 reading ./••••••. Retry a moment later.",
+          expectHidden: ["alice"],
+        },
+        {
+          id: "devin:hub.1:x.json",
+          label: "Office · x",
+          message: "503 reading x.json. 503 reading x. Try again in work.json.",
+          expectHeading: "Devin· Office",
+          expectKeep: "503 reading ••••••. 503 reading ••••••. Try again in work.json.",
+          expectHidden: ["x.json"],
+        },
+        {
+          id: "devin:hub.1:a.json",
+          label: "Office · a",
+          message:
+            "503 reading a.json. 503 reading a. Error reading a response. Check the account rate.",
+          expectHeading: "Devin· Office",
+          expectKeep:
+            "503 reading ••••••. 503 reading ••••••. Error reading a response. Check the account rate.",
+          expectHidden: ["a.json"],
+        },
+        {
+          id: "devin:crew.json:prefixed-opaque",
+          label: "Office · prefixed-opaque",
+          message: "503 reading prefixed-opaque. Try again in work.json.",
+          expectHeading: "Devin· Office",
+          expectKeep: "503 reading ••••••. Try again in work.json.",
+          expectHidden: ["prefixed-opaque"],
+        },
+        {
+          id: "devin:org%3Awest:alice.json",
+          label: "Office · Unrelated Alias",
+          message:
+            '503 reading alice.json. 503 while reading alice.json (permission denied). 503 reading "alice.json". 503 reading ./alice.json. Try again in work.json. Error reading a response. Check the account rate.',
+          expectHeading: "Devin· Office· Unrelated Alias",
+          expectKeep:
+            '503 reading ••••••. 503 while reading •••••• (permission denied). 503 reading "••••••". 503 reading ./••••••. Try again in work.json. Error reading a response. Check the account rate.',
+          expectHidden: ["alice"],
+        },
+        {
+          id: "devin:crew.json:prefixed-opaque",
+          label: "Office · Unrelated Alias",
+          message:
+            '503 reading prefixed-opaque. 503 while reading prefixed-opaque (permission denied). 503 reading "prefixed-opaque". 503 reading ./prefixed-opaque. Try again in zone-1. Error reading a response. Check the account rate.',
+          expectHeading: "Devin· Office· Unrelated Alias",
+          expectKeep:
+            '503 reading ••••••. 503 while reading •••••• (permission denied). 503 reading "••••••". 503 reading ./••••••. Try again in zone-1. Error reading a response. Check the account rate.',
+          expectHidden: ["prefixed-opaque"],
+        },
+        {
+          id: "devin:main:hub.1:a.json",
+          label: "Office · Unrelated Alias",
+          message:
+            '503 reading a.json. 503 while reading a.json (permission denied). 503 reading "a.json". 503 reading ./a.json. Try again in work.json. Error reading a response. Check the account rate.',
+          expectHeading: "Devin· Office· Unrelated Alias",
+          expectKeep:
+            '503 reading ••••••. 503 while reading •••••• (permission denied). 503 reading "••••••". 503 reading ./••••••. Try again in work.json. Error reading a response. Check the account rate.',
+          expectHidden: ["a.json"],
+        },
+        {
+          id: "devin:a.json:work.json",
+          label: "Office · Work.json",
+          message:
+            '503 reading a.json. 503 reading "a". Try again in work.json. Error reading a response. Check the account rate.',
+          expectHeading: "Devin· Office· Work.json",
+          expectKeep:
+            '503 reading ••••••. 503 reading "••••••". Try again in work.json. Error reading a response. Check the account rate.',
+          expectHidden: ["a.json"],
+        },
+        {
+          id: "devin:hub:alpha.json",
+          label: "Office · alpha.json",
+          message: "503 reading alpha.json. Try again in work.json.",
+          expectHeading: "Devin· Office",
+          expectKeep: "503 reading ••••••. Try again in work.json.",
+          expectHidden: ["alpha.json"],
+        },
+        {
+          id: "devin:org%3Awest:alice.json",
+          label: "Office · Unrelated Alias",
+          message: "503 for alice.json in work.json. Error reading a response.",
+          expectHeading: "Devin· Office· Unrelated Alias",
+          expectKeep: "503 for •••••• in work.json. Error reading a response.",
+          expectHidden: ["alice"],
+          sources: [
+            {
+              id: UsageLimitSourceId.make("org:west"),
+              kind: "cliproxy",
+              label: "Office",
+              checkedAt,
+              accounts: [
+                {
+                  id: "alice.json",
+                  driver: ProviderDriverKind.make("acpRegistry"),
+                  usageProviderKind: "devin",
+                  usageLimits: { checkedAt, windows: [] },
+                },
+              ],
+            },
+          ],
+        },
+      ];
+      for (const [index, entry] of isolatedCases.entries()) {
+        const singleCaseReport: UsageLimitsReport = {
+          createdAt: checkedAt,
+          notices: [],
+          accounts: [makeDiagAccount(entry.id, entry.label, entry.message)],
+        };
+        const isoView = renderIntoDiv(
+          <ComposerUsageLimits
+            report={singleCaseReport}
+            sources={entry.sources}
+            environmentId={envA}
+            maxHeight={320}
+            onClose={() => {}}
+          />,
+        );
+        try {
+          const closeButton = isoView.container.querySelector(
+            'button[aria-label="Dismiss usage limits"]',
+          );
+          const isoHeading = closeButton?.previousElementSibling?.textContent ?? "";
+          const isoBody = closeButton?.parentElement?.nextElementSibling?.textContent ?? "";
+          expect(isoHeading, `case ${index} (${entry.id}) heading`).toBe(entry.expectHeading);
+          expect(isoBody, `case ${index} (${entry.id}) keep`).toContain(entry.expectKeep);
+          for (const hidden of entry.expectHidden) {
+            expect(isoHeading, `case ${index} (${entry.id}) heading hide ${hidden}`).not.toContain(
+              hidden,
+            );
+            expect(isoBody, `case ${index} (${entry.id}) body hide ${hidden}`).not.toContain(
+              hidden,
+            );
+          }
+        } finally {
+          isoView.unmount();
+        }
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("sanitizes external provider dashboard card messages from selected environments on mobile while preserving grouping, eligibility, labels, and URLs", async () => {
+    vi.useFakeTimers({ now: Date.parse(checkedAt) });
+    const envA = EnvironmentId.make("env-a");
+    const envB = EnvironmentId.make("env-b");
+    const externalUrl = "https://dashboard.example.com/usage";
+    const { Linking } = await import("react-native");
+    const openUrlMock = vi.mocked(Linking.openURL);
+    openUrlMock.mockReset();
+    openUrlMock.mockResolvedValue(undefined as never);
+
+    const externalA: ServerProvider = {
+      instanceId: ProviderInstanceId.make("acpRegistry_mob_ext_a"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "acpRegistry",
+      displayName: "Generic Ext A",
+      enabled: true,
+      installed: true,
+      version: "1.0.0",
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt,
+      models: [],
+      slashCommands: [],
+      skills: [],
+      usageLimits: {
+        checkedAt,
+        windows: [],
+        externalUsage: { label: "External Dashboard", url: externalUrl },
+      },
+    };
+    const externalB: ServerProvider = {
+      ...externalA,
+      instanceId: ProviderInstanceId.make("acpRegistry_mob_ext_b"),
+      displayName: "Generic Ext B",
+      usageLimits: {
+        checkedAt,
+        windows: [],
+        unavailable: {
+          reason: "probeFailed",
+          message:
+            "External 503 reading private-secret.json (private-secret) for alice@example.com near env-b-secret.json.",
+        },
+        externalUsage: { label: "External Dashboard", url: externalUrl },
+      },
+    };
+    const signedOutExternal: ServerProvider = {
+      ...externalA,
+      instanceId: ProviderInstanceId.make("acpRegistry_mob_ext_signed_out"),
+      displayName: "Signed Out Ext",
+      auth: { status: "unauthenticated" },
+      usageLimits: {
+        checkedAt,
+        windows: [],
+        unavailable: { reason: "probeFailed", message: "Should not render." },
+        externalUsage: {
+          label: "Signed Out Dashboard",
+          url: "https://signedout.example.com/usage",
+        },
+      },
+    };
+
+    const registry = AtomRegistry.make();
+    registry.set(
+      presentationsAtom.current!,
+      new Map([
+        [
+          envA,
+          {
+            entry: { target: { label: "Env A" } },
+            serverConfig: {
+              providers: [externalA, externalB, signedOutExternal],
+              usageLimitSources: [
+                {
+                  id: UsageLimitSourceId.make("devin"),
+                  kind: "cliproxy",
+                  label: "Office · Work",
+                  checkedAt,
+                  accounts: [
+                    {
+                      id: "private-secret.json",
+                      workspaceId: "work",
+                      driver: ProviderDriverKind.make("acpRegistry"),
+                      usageProviderKind: "devin",
+                      usageLimits: {
+                        checkedAt,
+                        windows: [
+                          {
+                            id: DEVIN_DAILY_WINDOW_ID,
+                            kind: "session",
+                            label: "Daily",
+                            usedPercent: 20,
+                            resetsAt: dailyResetsAt,
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+        [
+          envB,
+          {
+            entry: { target: { label: "Env B" } },
+            serverConfig: {
+              providers: [],
+              usageLimitSources: [
+                {
+                  id: UsageLimitSourceId.make("hub-b"),
+                  kind: "cliproxy",
+                  label: "Hub B",
+                  checkedAt,
+                  accounts: [
+                    {
+                      id: "env-b-secret.json",
+                      driver: ProviderDriverKind.make("acpRegistry"),
+                      usageProviderKind: "devin",
+                      usageLimits: {
+                        checkedAt,
+                        windows: [
+                          {
+                            id: DEVIN_DAILY_WINDOW_ID,
+                            kind: "session",
+                            label: "Daily",
+                            usedPercent: 10,
+                            resetsAt: dailyResetsAt,
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      ]),
+    );
+
+    const findExternalCard = (container: Element) =>
+      Array.from(container.querySelectorAll("div")).find((div) => {
+        const directHeading = Array.from(div.children).some(
+          (child) => child.textContent === "External Dashboard",
+        );
+        return directHeading && div.textContent?.includes("Manage usage");
+      });
+
+    try {
+      const envAView = renderIntoDiv(
+        <RegistryContext.Provider value={registry}>
+          <UsageLimitsSection
+            now={Date.parse(checkedAt)}
+            failedLabels={[]}
+            selectedEnvironmentIds={new Set([envA])}
+          />
+        </RegistryContext.Provider>,
+      );
+      try {
+        const card = findExternalCard(envAView.container);
+        expect(card).toBeDefined();
+        const cardText = card?.textContent ?? "";
+        expect(cardText).toContain("Generic Ext A on Env A, Generic Ext B on Env A");
+        expect(cardText).toContain("External 503 reading");
+        expect(cardText).toContain("for AE near env-b-secret.json.");
+        expect(cardText).not.toContain("private-secret");
+        expect(cardText).not.toContain("alice@example.com");
+        expect(envAView.container.textContent).not.toContain("Signed Out Dashboard");
+
+        const manageBtn = card?.querySelector("button");
+        expect(manageBtn?.textContent).toContain("Manage usage");
+        runAct(() => {
+          manageBtn?.click();
+        });
+        expect(openUrlMock).toHaveBeenCalledWith(externalUrl);
+      } finally {
+        envAView.unmount();
+      }
+
+      const bothEnvView = renderIntoDiv(
+        <RegistryContext.Provider value={registry}>
+          <UsageLimitsSection
+            now={Date.parse(checkedAt)}
+            failedLabels={[]}
+            selectedEnvironmentIds={new Set([envA, envB])}
+          />
+        </RegistryContext.Provider>,
+      );
+      try {
+        const card = findExternalCard(bothEnvView.container);
+        expect(card).toBeDefined();
+        const cardText = card?.textContent ?? "";
+        expect(cardText).toContain("External 503 reading");
+        expect(cardText).toContain("for AE near");
+        expect(cardText).not.toContain("private-secret");
+        expect(cardText).not.toContain("env-b-secret");
+      } finally {
+        bothEnvView.unmount();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps allocated Devin account aliases visible through measured mobile meter width transitions across distinct, reordered, colliding, and numbered same-email workspaces without changing other providers or fixed layouts", () => {
+    vi.useFakeTimers({ now: Date.parse(checkedAt) });
+    const deskId = EnvironmentId.make("desk");
+    const sharedEmail = "shared@example.com";
+    const widthsPerSegment = [95, 96, 180, 219, 220, 180] as const;
+
+    const findPoolBar = (container: Element, windowLabel: string): HTMLDivElement => {
+      const bars = Array.from(container.querySelectorAll("div")).filter(
+        (div) =>
+          viewOnLayoutHandlers.has(div) &&
+          div.closest("button") === null &&
+          Array.from(div.children).some((child) => child.tagName === "BUTTON"),
+      );
+      const match = bars.find((bar) => {
+        const card = bar.parentElement?.parentElement;
+        return card?.textContent?.includes(windowLabel) ?? false;
+      });
+      expect(match, `expected pool bar for ${windowLabel}`).toBeDefined();
+      return match!;
+    };
+
+    const triggerBarLayout = (bar: HTMLDivElement, segmentWidth: number, columnCount: number) => {
+      const onLayout = viewOnLayoutHandlers.get(bar);
+      expect(onLayout).toBeDefined();
+      runAct(() => {
+        onLayout!({ nativeEvent: { layout: { width: segmentWidth * columnCount, height: 28 } } });
+      });
+    };
+
+    const barButtons = (bar: HTMLDivElement): HTMLButtonElement[] =>
+      Array.from(bar.children).filter(
+        (child): child is HTMLButtonElement => child.tagName === "BUTTON",
+      );
+
+    const legendButtons = (bar: HTMLDivElement): HTMLButtonElement[] => {
+      const legend = bar.nextElementSibling;
+      return legend ? Array.from(legend.querySelectorAll("button")) : [];
+    };
+
+    const makeWorkspaceDevin = (
+      instanceId: string,
+      displayName: string,
+      workspaceId: string,
+      windows: NonNullable<ServerProvider["usageLimits"]>["windows"],
+    ): ServerProvider => ({
+      instanceId: ProviderInstanceId.make(instanceId),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin",
+      displayName,
+      enabled: true,
+      installed: true,
+      version: "1.0.0",
+      status: "ready",
+      auth: { status: "authenticated", email: sharedEmail, workspaceId },
+      checkedAt,
+      models: [],
+      slashCommands: [],
+      skills: [],
+      usageLimits: { checkedAt, windows },
+    });
+
+    const otherProvider: ServerProvider = {
+      instanceId: ProviderInstanceId.make("acpRegistry_custom_wide"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "acpRegistry",
+      displayName: "Custom ACP",
+      enabled: true,
+      installed: true,
+      version: "1.0.0",
+      status: "ready",
+      auth: { status: "authenticated", email: "other@example.com" },
+      checkedAt,
+      models: [],
+      slashCommands: [],
+      skills: [],
+      usageLimits: {
+        checkedAt,
+        windows: [
+          {
+            id: "acp-session",
+            kind: "session",
+            label: "Session",
+            usedPercent: 25,
+            resetsAt: dailyResetsAt,
+          },
+        ],
+      },
+    };
+
+    const percentTokenRe = (percent: number) => new RegExp(`(?<!\\d)${percent}%`);
+    const percentLeftTokenRe = (percent: number) => new RegExp(`(?<!\\d)${percent}% left`);
+
+    const openDetailsAndAssert = (
+      registry: ReturnType<typeof AtomRegistry.make>,
+      button: HTMLButtonElement,
+      expected: {
+        readonly header: string;
+        readonly remainingPercent: number;
+        readonly windowId: string;
+        readonly sourceText: string;
+        readonly blockedModel?: string;
+      },
+    ) => {
+      navigateMock.mockReset();
+      runAct(() => {
+        button.click();
+      });
+      expect(navigateMock).toHaveBeenCalledTimes(1);
+      expect(navigateMock).toHaveBeenCalledWith(
+        "SettingsUsageAccount",
+        expect.objectContaining({
+          windowId: expected.windowId,
+          environmentIds: [deskId],
+          now: Date.parse(checkedAt),
+        }),
+      );
+      const params = navigateMock.mock.calls[0]?.[1];
+      const detailsView = renderIntoDiv(
+        <RegistryContext.Provider value={registry}>
+          <UsageLimitAccountScreen route={{ params } as never} />
+        </RegistryContext.Provider>,
+      );
+      try {
+        const text = detailsView.container.textContent ?? "";
+        expect(text).toContain(expected.header);
+        expect(text).toMatch(percentLeftTokenRe(expected.remainingPercent));
+        expect(text).toContain(expected.sourceText);
+        expect(text).not.toContain(sharedEmail);
+        if (expected.blockedModel) {
+          expect(text).toContain(
+            `Requests for ${expected.blockedModel} are blocked until the limit resets.`,
+          );
+        } else {
+          expect(text).not.toContain("are blocked until the limit resets.");
+        }
+      } finally {
+        detailsView.unmount();
+      }
+    };
+
+    try {
+      // 1. Two distinct named workspaces at a shared email, in both input orders.
+      for (const reversed of [false, true] as const) {
+        const studio = makeWorkspaceDevin("acpRegistry_ws_studio", "Studio", "ws-studio", [
+          {
+            id: DEVIN_DAILY_WINDOW_ID,
+            kind: "session",
+            label: "Daily",
+            usedPercent: 20,
+            resetsAt: dailyResetsAt,
+          },
+          {
+            id: DEVIN_WEEKLY_WINDOW_ID,
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 100,
+            resetsAt: weeklyResetsAt,
+          },
+          {
+            id: DEVIN_RATE_LIMIT_WINDOW_ID,
+            kind: "session",
+            label: "Rate limit",
+            usedPercent: 100,
+            resetsAt: rateLimitResetsAt,
+            modelIds: ["swe-2"],
+          },
+        ]);
+        const projects = makeWorkspaceDevin("acpRegistry_ws_projects", "Projects", "ws-projects", [
+          {
+            id: DEVIN_DAILY_WINDOW_ID,
+            kind: "session",
+            label: "Daily",
+            usedPercent: 60,
+            resetsAt: dailyResetsAt,
+          },
+          {
+            id: DEVIN_WEEKLY_WINDOW_ID,
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 30,
+            resetsAt: weeklyResetsAt,
+          },
+        ]);
+
+        const registry = AtomRegistry.make();
+        registry.set(
+          presentationsAtom.current!,
+          new Map([
+            [
+              deskId,
+              {
+                entry: { target: { label: "Desk" } },
+                serverConfig: {
+                  providers: reversed
+                    ? [projects, studio, otherProvider]
+                    : [studio, projects, otherProvider],
+                },
+              },
+            ],
+          ]),
+        );
+
+        const wideView = renderIntoDiv(
+          <RegistryContext.Provider value={registry}>
+            <UsageLimitsSection
+              now={Date.parse(checkedAt)}
+              failedLabels={[]}
+              selectedEnvironmentIds={new Set([deskId])}
+              wide
+            />
+          </RegistryContext.Provider>,
+        );
+        try {
+          const dailyBar = findPoolBar(wideView.container, "Daily");
+          const weeklyBar = findPoolBar(wideView.container, "Weekly");
+          const otherBar = findPoolBar(wideView.container, "Session");
+
+          for (const [stepIndex, width] of widthsPerSegment.entries()) {
+            triggerBarLayout(dailyBar, width, 2);
+            triggerBarLayout(weeklyBar, width, 2);
+            triggerBarLayout(otherBar, width, 1);
+
+            const dailySegments = barButtons(dailyBar);
+            const dailyLegend = legendButtons(dailyBar);
+            const weeklySegments = barButtons(weeklyBar);
+            const weeklyLegend = legendButtons(weeklyBar);
+            const otherSegments = barButtons(otherBar);
+            const otherLegend = legendButtons(otherBar);
+
+            expect(dailySegments).toHaveLength(2);
+            expect(weeklySegments).toHaveLength(2);
+            expect(otherSegments).toHaveLength(1);
+
+            // Accessible names stay accurate on bar segments at every width.
+            expect(
+              dailySegments.find((btn) =>
+                /Studio.*(?<!\d)80% left.*Daily/.test(btn.getAttribute("aria-label") ?? ""),
+              ),
+            ).toBeDefined();
+            expect(
+              dailySegments.find((btn) =>
+                /Projects.*(?<!\d)40% left.*Daily/.test(btn.getAttribute("aria-label") ?? ""),
+              ),
+            ).toBeDefined();
+            expect(
+              weeklySegments.find((btn) =>
+                /Studio.*(?<!\d)0% left.*Weekly/.test(btn.getAttribute("aria-label") ?? ""),
+              ),
+            ).toBeDefined();
+            expect(
+              weeklySegments.find((btn) =>
+                /Projects.*(?<!\d)70% left.*Weekly/.test(btn.getAttribute("aria-label") ?? ""),
+              ),
+            ).toBeDefined();
+
+            // Operational status stays associated with Studio across transitions.
+            expect(wideView.container.textContent).toContain(
+              "Studio · Rate limit Requests for swe-2 are blocked until the limit resets.",
+            );
+            expect(wideView.container.textContent).not.toContain("Projects · Rate limit");
+
+            if (width < 220) {
+              // Legend stays visible and maps numbered segments to Studio and Projects.
+              expect(dailySegments.map((btn) => btn.textContent?.trim())).toEqual(["1", "2"]);
+              expect(dailyLegend).toHaveLength(2);
+              const studioDailyLegend = dailyLegend.find((btn) =>
+                btn.textContent?.includes("Studio"),
+              );
+              const projectsDailyLegend = dailyLegend.find((btn) =>
+                btn.textContent?.includes("Projects"),
+              );
+              expect(studioDailyLegend?.textContent).toMatch(percentTokenRe(80));
+              expect(projectsDailyLegend?.textContent).toMatch(percentTokenRe(40));
+              expect(studioDailyLegend?.getAttribute("aria-label")).toMatch(
+                /Studio.*(?<!\d)80% left.*Daily/,
+              );
+              expect(projectsDailyLegend?.getAttribute("aria-label")).toMatch(
+                /Projects.*(?<!\d)40% left.*Daily/,
+              );
+              const studioDailySegmentIndex = dailySegments.findIndex((btn) =>
+                /Studio.*(?<!\d)80% left.*Daily/.test(btn.getAttribute("aria-label") ?? ""),
+              );
+              const projectsDailySegmentIndex = dailySegments.findIndex((btn) =>
+                /Projects.*(?<!\d)40% left.*Daily/.test(btn.getAttribute("aria-label") ?? ""),
+              );
+              expect(studioDailySegmentIndex).toBeGreaterThanOrEqual(0);
+              expect(projectsDailySegmentIndex).toBeGreaterThanOrEqual(0);
+              expect(studioDailySegmentIndex).not.toBe(projectsDailySegmentIndex);
+              expect(
+                studioDailyLegend?.textContent?.trim().startsWith(`${studioDailySegmentIndex + 1}`),
+              ).toBe(true);
+              expect(
+                projectsDailyLegend?.textContent
+                  ?.trim()
+                  .startsWith(`${projectsDailySegmentIndex + 1}`),
+              ).toBe(true);
+
+              expect(weeklySegments.map((btn) => btn.textContent?.trim())).toEqual(["1", "2"]);
+              expect(weeklyLegend).toHaveLength(2);
+              const studioWeeklyLegend = weeklyLegend.find((btn) =>
+                btn.textContent?.includes("Studio"),
+              );
+              const projectsWeeklyLegend = weeklyLegend.find((btn) =>
+                btn.textContent?.includes("Projects"),
+              );
+              expect(studioWeeklyLegend?.textContent).toMatch(percentTokenRe(0));
+              expect(studioWeeklyLegend?.textContent).not.toMatch(percentTokenRe(70));
+              expect(studioWeeklyLegend?.getAttribute("aria-label")).toMatch(
+                /Studio.*(?<!\d)0% left.*Weekly/,
+              );
+              expect(projectsWeeklyLegend?.textContent).toMatch(percentTokenRe(70));
+              expect(projectsWeeklyLegend?.getAttribute("aria-label")).toMatch(
+                /Projects.*(?<!\d)70% left.*Weekly/,
+              );
+
+              if (width === 180) {
+                openDetailsAndAssert(registry, studioDailyLegend!, {
+                  header: "Studio",
+                  remainingPercent: 80,
+                  windowId: DEVIN_DAILY_WINDOW_ID,
+                  sourceText: "Desk",
+                  blockedModel: "swe-2",
+                });
+                openDetailsAndAssert(registry, dailySegments[projectsDailySegmentIndex]!, {
+                  header: "Projects",
+                  remainingPercent: 40,
+                  windowId: DEVIN_DAILY_WINDOW_ID,
+                  sourceText: "Desk",
+                });
+                if (stepIndex === widthsPerSegment.length - 1) {
+                  openDetailsAndAssert(registry, studioWeeklyLegend!, {
+                    header: "Studio",
+                    remainingPercent: 0,
+                    windowId: DEVIN_WEEKLY_WINDOW_ID,
+                    sourceText: "Desk",
+                    blockedModel: "swe-2",
+                  });
+                }
+              }
+            } else {
+              // At 220px per segment, inline names fit so legend hides while segments show full aliases.
+              expect(dailyLegend).toHaveLength(0);
+              const studioDailySegment = dailySegments.find((btn) =>
+                btn.textContent?.includes("Studio"),
+              );
+              const projectsDailySegment = dailySegments.find((btn) =>
+                btn.textContent?.includes("Projects"),
+              );
+              expect(studioDailySegment?.textContent).toMatch(percentTokenRe(80));
+              expect(projectsDailySegment?.textContent).toMatch(percentTokenRe(40));
+
+              expect(weeklyLegend).toHaveLength(0);
+              const studioWeeklySegment = weeklySegments.find((btn) =>
+                btn.textContent?.includes("Studio"),
+              );
+              const projectsWeeklySegment = weeklySegments.find((btn) =>
+                btn.textContent?.includes("Projects"),
+              );
+              expect(studioWeeklySegment?.textContent).toMatch(percentTokenRe(0));
+              expect(studioWeeklySegment?.textContent).not.toMatch(percentTokenRe(70));
+              expect(projectsWeeklySegment?.textContent).toMatch(percentTokenRe(70));
+
+              openDetailsAndAssert(registry, studioDailySegment!, {
+                header: "Studio",
+                remainingPercent: 80,
+                windowId: DEVIN_DAILY_WINDOW_ID,
+                sourceText: "Desk",
+                blockedModel: "swe-2",
+              });
+              openDetailsAndAssert(registry, projectsWeeklySegment!, {
+                header: "Projects",
+                remainingPercent: 70,
+                windowId: DEVIN_WEEKLY_WINDOW_ID,
+                sourceText: "Desk",
+              });
+              openDetailsAndAssert(registry, studioWeeklySegment!, {
+                header: "Studio",
+                remainingPercent: 0,
+                windowId: DEVIN_WEEKLY_WINDOW_ID,
+                sourceText: "Desk",
+                blockedModel: "swe-2",
+              });
+            }
+
+            // Other providers preserve their existing 96px chip / 220px name responsive breakpoints.
+            if (width < 96) {
+              expect(otherSegments[0]?.textContent?.trim()).toBe("1");
+              expect(otherLegend).toHaveLength(1);
+              expect(otherLegend[0]?.textContent).toContain("Custom ACP");
+              expect(otherLegend[0]?.textContent).toContain("75%");
+            } else if (width < 220) {
+              expect(otherLegend).toHaveLength(0);
+              expect(otherSegments[0]?.textContent).toContain("OE");
+              expect(otherSegments[0]?.textContent).toContain("75%");
+              expect(otherSegments[0]?.textContent).not.toContain("Custom ACP");
+            } else {
+              expect(otherLegend).toHaveLength(0);
+              expect(otherSegments[0]?.textContent).toContain("OE");
+              expect(otherSegments[0]?.textContent).toContain("Custom ACP");
+              expect(otherSegments[0]?.textContent).toContain("75%");
+            }
+          }
+        } finally {
+          wideView.unmount();
+        }
+
+        // Fixed (narrow) layout stays numbered with legend even when measured wide.
+        if (!reversed) {
+          const narrowView = renderIntoDiv(
+            <RegistryContext.Provider value={registry}>
+              <UsageLimitsSection
+                now={Date.parse(checkedAt)}
+                failedLabels={[]}
+                selectedEnvironmentIds={new Set([deskId])}
+              />
+            </RegistryContext.Provider>,
+          );
+          try {
+            const narrowDailyBar = findPoolBar(narrowView.container, "Daily");
+            triggerBarLayout(narrowDailyBar, 300, 2);
+            expect(barButtons(narrowDailyBar).map((btn) => btn.textContent?.trim())).toEqual([
+              "1",
+              "2",
+            ]);
+            const narrowLegend = legendButtons(narrowDailyBar);
+            expect(narrowLegend).toHaveLength(2);
+            expect(narrowLegend.some((btn) => btn.textContent?.includes("Studio"))).toBe(true);
+            expect(narrowLegend.some((btn) => btn.textContent?.includes("Projects"))).toBe(true);
+          } finally {
+            narrowView.unmount();
+          }
+        }
+      }
+
+      // 2. Colliding names, preserved numbered suffixes, active stop, and linked source label at shared email.
+      const collidingRegistry = AtomRegistry.make();
+      collidingRegistry.set(
+        presentationsAtom.current!,
+        new Map([
+          [
+            deskId,
+            {
+              entry: { target: { label: "Desk" } },
+              serverConfig: {
+                providers: [
+                  makeWorkspaceDevin("acpRegistry_studio_a", "Studio", "ws-c1", [
+                    {
+                      id: DEVIN_DAILY_WINDOW_ID,
+                      kind: "session",
+                      label: "Daily",
+                      usedPercent: 50,
+                      resetsAt: dailyResetsAt,
+                    },
+                    {
+                      id: DEVIN_RATE_LIMIT_WINDOW_ID,
+                      kind: "session",
+                      label: "Rate limit",
+                      usedPercent: 100,
+                      resetsAt: rateLimitResetsAt,
+                      modelIds: ["swe-3"],
+                    },
+                  ]),
+                  makeWorkspaceDevin("acpRegistry_studio_b", "Studio", "ws-c2", [
+                    {
+                      id: DEVIN_DAILY_WINDOW_ID,
+                      kind: "session",
+                      label: "Daily",
+                      usedPercent: 80,
+                      resetsAt: dailyResetsAt,
+                    },
+                  ]),
+                  makeWorkspaceDevin("acpRegistry_studio_one", "Studio (1)", "ws-c3", [
+                    {
+                      id: DEVIN_DAILY_WINDOW_ID,
+                      kind: "session",
+                      label: "Daily",
+                      usedPercent: 30,
+                      resetsAt: dailyResetsAt,
+                    },
+                  ]),
+                ],
+                usageLimitSources: [
+                  {
+                    id: UsageLimitSourceId.make("hub"),
+                    kind: "cliproxy",
+                    label: "CLI Proxy",
+                    checkedAt,
+                    accounts: [
+                      {
+                        id: "linked-source.json",
+                        workspaceId: "ws-linked",
+                        email: sharedEmail,
+                        driver: ProviderDriverKind.make("acpRegistry"),
+                        usageProviderKind: "devin",
+                        usageLimits: {
+                          checkedAt,
+                          windows: [
+                            {
+                              id: DEVIN_DAILY_WINDOW_ID,
+                              kind: "session",
+                              label: "Daily",
+                              usedPercent: 10,
+                              resetsAt: dailyResetsAt,
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        ]),
+      );
+
+      const collidingView = renderIntoDiv(
+        <RegistryContext.Provider value={collidingRegistry}>
+          <UsageLimitsSection
+            now={Date.parse(checkedAt)}
+            failedLabels={[]}
+            selectedEnvironmentIds={new Set([deskId])}
+            wide
+          />
+        </RegistryContext.Provider>,
+      );
+      try {
+        const dailyBar = findPoolBar(collidingView.container, "Daily");
+        for (const [stepIndex, width] of widthsPerSegment.entries()) {
+          triggerBarLayout(dailyBar, width, 4);
+          const segments = barButtons(dailyBar);
+          const legend = legendButtons(dailyBar);
+          expect(segments).toHaveLength(4);
+
+          expect(collidingView.container.textContent).toContain(
+            "Studio (2) · Rate limit Requests for swe-3 are blocked until the limit resets.",
+          );
+
+          const visibleRows = width < 220 ? legend : segments;
+          if (width < 220) {
+            expect(segments.map((btn) => btn.textContent?.trim())).toEqual(["1", "2", "3", "4"]);
+            expect(legend).toHaveLength(4);
+          } else {
+            expect(legend).toHaveLength(0);
+          }
+
+          const studioOneRow = visibleRows.find((btn) => btn.textContent?.includes("Studio (1)"));
+          const studioTwoRow = visibleRows.find((btn) => btn.textContent?.includes("Studio (2)"));
+          const studioThreeRow = visibleRows.find((btn) => btn.textContent?.includes("Studio (3)"));
+          const linkedRow = visibleRows.find(
+            (btn) => btn.textContent?.includes("SE") && !btn.textContent?.includes("Studio"),
+          );
+          expect(studioOneRow?.textContent).toMatch(percentTokenRe(70));
+          expect(studioTwoRow?.textContent).toMatch(percentTokenRe(50));
+          expect(studioThreeRow?.textContent).toMatch(percentTokenRe(20));
+          expect(linkedRow?.textContent).toMatch(percentTokenRe(90));
+
+          if (width === 220 || stepIndex === widthsPerSegment.length - 1) {
+            openDetailsAndAssert(collidingRegistry, studioOneRow!, {
+              header: "Studio (1)",
+              remainingPercent: 70,
+              windowId: DEVIN_DAILY_WINDOW_ID,
+              sourceText: "Desk",
+            });
+            openDetailsAndAssert(collidingRegistry, studioTwoRow!, {
+              header: "Studio (2)",
+              remainingPercent: 50,
+              windowId: DEVIN_DAILY_WINDOW_ID,
+              sourceText: "Desk",
+              blockedModel: "swe-3",
+            });
+            openDetailsAndAssert(collidingRegistry, studioThreeRow!, {
+              header: "Studio (3)",
+              remainingPercent: 20,
+              windowId: DEVIN_DAILY_WINDOW_ID,
+              sourceText: "Desk",
+            });
+            openDetailsAndAssert(collidingRegistry, linkedRow!, {
+              header: "Devin",
+              remainingPercent: 90,
+              windowId: DEVIN_DAILY_WINDOW_ID,
+              sourceText: "CLI Proxy",
+            });
+          }
+        }
+      } finally {
+        collidingView.unmount();
+      }
+
+      // 3. Partial weekly reading: first ordered column (Projects) absent, second (Studio) present with genuine 0%.
+      const partialProjects = makeWorkspaceDevin(
+        "acpRegistry_partial_projects",
+        "Projects",
+        "ws-partial-projects",
+        [
+          {
+            id: DEVIN_DAILY_WINDOW_ID,
+            kind: "session",
+            label: "Daily",
+            usedPercent: 30,
+            resetsAt: dailyResetsAt,
+          },
+        ],
+      );
+      const partialStudio = makeWorkspaceDevin(
+        "acpRegistry_partial_studio",
+        "Studio",
+        "ws-partial-studio",
+        [
+          {
+            id: DEVIN_DAILY_WINDOW_ID,
+            kind: "session",
+            label: "Daily",
+            usedPercent: 20,
+            resetsAt: dailyResetsAt,
+          },
+          {
+            id: DEVIN_WEEKLY_WINDOW_ID,
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 100,
+            resetsAt: weeklyResetsAt,
+          },
+          {
+            id: DEVIN_RATE_LIMIT_WINDOW_ID,
+            kind: "session",
+            label: "Rate limit",
+            usedPercent: 100,
+            resetsAt: rateLimitResetsAt,
+            modelIds: ["swe-4"],
+          },
+        ],
+      );
+      const partialRegistry = AtomRegistry.make();
+      partialRegistry.set(
+        presentationsAtom.current!,
+        new Map([
+          [
+            deskId,
+            {
+              entry: { target: { label: "Desk" } },
+              serverConfig: {
+                providers: [partialStudio, partialProjects],
+              },
+            },
+          ],
+        ]),
+      );
+
+      const partialView = renderIntoDiv(
+        <RegistryContext.Provider value={partialRegistry}>
+          <UsageLimitsSection
+            now={Date.parse(checkedAt)}
+            failedLabels={[]}
+            selectedEnvironmentIds={new Set([deskId])}
+            wide
+          />
+        </RegistryContext.Provider>,
+      );
+      try {
+        const weeklyBar = findPoolBar(partialView.container, "Weekly");
+        for (const [stepIndex, width] of widthsPerSegment.entries()) {
+          // Layout width covers all 2 columns so width per segment stays width even with 1 present weekly window.
+          triggerBarLayout(weeklyBar, width, 2);
+
+          const slots = Array.from(weeklyBar.children);
+          expect(slots).toHaveLength(2);
+          // First missing slot renders a placeholder View with no Pressable.
+          expect(slots[0]?.tagName).toBe("DIV");
+          expect(slots[0]?.querySelector("button")).toBeNull();
+          expect(slots[1]?.tagName).toBe("BUTTON");
+
+          const weeklySegments = barButtons(weeklyBar);
+          const weeklyLegend = legendButtons(weeklyBar);
+          expect(weeklySegments).toHaveLength(1);
+          const studioSegment = weeklySegments[0]!;
+          expect(studioSegment.getAttribute("aria-label")).toMatch(
+            /^Segment 2, Studio, (?<!\d)0% left.*Weekly$/,
+          );
+
+          // Operational status stays associated with Studio and never Projects.
+          expect(partialView.container.textContent).toContain(
+            "Studio · Rate limit Requests for swe-4 are blocked until the limit resets.",
+          );
+          expect(partialView.container.textContent).not.toContain("Projects · Rate limit");
+
+          if (width < 220) {
+            expect(studioSegment.textContent?.trim()).toBe("2");
+            expect(weeklyLegend).toHaveLength(1);
+            const studioLegend = weeklyLegend[0]!;
+            expect(studioLegend.textContent?.trim().startsWith("2")).toBe(true);
+            expect(studioLegend.textContent).toContain("Studio");
+            expect(studioLegend.textContent).toMatch(percentTokenRe(0));
+            expect(studioLegend.textContent).not.toMatch(percentTokenRe(70));
+            expect(studioLegend.getAttribute("aria-label")).toMatch(
+              /^Segment 2, Studio, (?<!\d)0% left.*Weekly$/,
+            );
+            if (width === 180 && stepIndex === widthsPerSegment.length - 1) {
+              openDetailsAndAssert(partialRegistry, studioLegend, {
+                header: "Studio",
+                remainingPercent: 0,
+                windowId: DEVIN_WEEKLY_WINDOW_ID,
+                sourceText: "Desk",
+                blockedModel: "swe-4",
+              });
+            }
+          } else {
+            expect(weeklyLegend).toHaveLength(0);
+            expect(studioSegment.textContent).toContain("Studio");
+            expect(studioSegment.textContent).toMatch(percentTokenRe(0));
+            expect(studioSegment.textContent).not.toMatch(percentTokenRe(70));
+            openDetailsAndAssert(partialRegistry, studioSegment, {
+              header: "Studio",
+              remainingPercent: 0,
+              windowId: DEVIN_WEEKLY_WINDOW_ID,
+              sourceText: "Desk",
+              blockedModel: "swe-4",
+            });
+          }
+        }
+      } finally {
+        partialView.unmount();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rebuilds open useComposerUsageLimitsPanel Devin reports at exact raw deadlines across stale refreshes, earlier replacements, dismissal timer cleanup, clearFor, reopening and provider isolation", () => {
+    const startIso = "2026-10-25T16:00:00.000Z";
+    const startMs = Date.parse(startIso);
+    const wholeResetAt = "2026-10-25T16:00:30.000Z";
+    const modelResetAt = "2026-10-25T16:00:45.000Z";
+    vi.useFakeTimers({ now: startMs });
+
+    const deskId = EnvironmentId.make("desk");
+    const devinWholeId = ProviderInstanceId.make("acpRegistry_devin_whole");
+    const devinModelId = ProviderInstanceId.make("acpRegistry_devin_model");
+    const codexId = ProviderInstanceId.make("codex_isolated");
+
+    const buildProviders = (
+      wholeDeadline = wholeResetAt,
+      modelDeadline = modelResetAt,
+    ): readonly ServerProvider[] => [
+      {
+        instanceId: devinWholeId,
+        driver: ProviderDriverKind.make("acpRegistry"),
+        usageProviderKind: "devin",
+        displayName: "Devin Whole",
+        enabled: true,
+        installed: true,
+        version: "1.0.0",
+        status: "ready",
+        auth: { status: "authenticated", email: "devin-mobile@example.com" },
+        checkedAt: startIso,
+        models: [],
+        slashCommands: [],
+        skills: [],
+        usageLimits: {
+          checkedAt: "2026-10-25T15:55:00.000Z",
+          credentialFingerprint: "fp-devin-mobile",
+          windows: [
+            {
+              id: DEVIN_DAILY_WINDOW_ID,
+              kind: "session",
+              label: "Daily",
+              usedPercent: 20,
+              resetsAt: dailyResetsAt,
+              windowDurationMins: 24 * 60,
+            },
+            {
+              id: DEVIN_RATE_LIMIT_WINDOW_ID,
+              kind: "session",
+              label: "Rate limit",
+              usedPercent: 100,
+              resetsAt: wholeDeadline,
+            },
+          ],
+          resetCredits: { availableCount: 2 },
+        },
+      },
+      {
+        instanceId: devinModelId,
+        driver: ProviderDriverKind.make("acpRegistry"),
+        usageProviderKind: "devin",
+        displayName: "Devin Model",
+        enabled: true,
+        installed: true,
+        version: "1.0.0",
+        status: "ready",
+        auth: { status: "unknown" },
+        checkedAt: startIso,
+        models: [],
+        slashCommands: [],
+        skills: [],
+        usageLimits: {
+          checkedAt: "2026-10-25T15:58:00.000Z",
+          credentialFingerprint: "fp-devin-mobile",
+          windows: [
+            {
+              id: DEVIN_DAILY_WINDOW_ID,
+              kind: "session",
+              label: "Daily",
+              usedPercent: 35,
+              resetsAt: dailyResetsAt,
+              windowDurationMins: 24 * 60,
+            },
+            {
+              id: DEVIN_WEEKLY_WINDOW_ID,
+              kind: "weekly",
+              label: "Weekly",
+              usedPercent: 45,
+              resetsAt: weeklyResetsAt,
+              windowDurationMins: 7 * 24 * 60,
+            },
+            {
+              id: DEVIN_RATE_LIMIT_WINDOW_ID,
+              kind: "session",
+              label: "Rate limit",
+              usedPercent: 100,
+              resetsAt: modelDeadline,
+              modelIds: ["swe-2"],
+            },
+          ],
+        },
+      },
+      {
+        instanceId: codexId,
+        driver: ProviderDriverKind.make("codex"),
+        displayName: "Codex",
+        enabled: true,
+        installed: true,
+        version: "1.0.0",
+        status: "ready",
+        auth: { status: "authenticated", email: "codex@example.com" },
+        checkedAt: startIso,
+        models: [],
+        slashCommands: [],
+        skills: [],
+        usageLimits: {
+          checkedAt: startIso,
+          windows: [
+            {
+              id: "five_hour",
+              kind: "session",
+              label: "5h",
+              usedPercent: 15,
+              resetsAt: dailyResetsAt,
+            },
+          ],
+        },
+      },
+    ];
+
+    const buildSources = (): UsageLimitSourceSnapshots => [
+      {
+        id: UsageLimitSourceId.make("devin-mobile-hub"),
+        kind: "cliproxy",
+        label: "CLI Proxy",
+        checkedAt: startIso,
+        error: "Hub notice referencing secret-mobile-devin.json during sync.",
+        accounts: [
+          {
+            id: "secret-mobile-devin.json",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin",
+            email: "devin-mobile@example.com",
+            usageLimits: {
+              checkedAt: "2026-10-25T15:57:00.000Z",
+              credentialFingerprint: "fp-devin-mobile",
+              windows: [],
+              resetCredits: { availableCount: 2, nextCreditId: "mobile-hub-credit" },
+            },
+          },
+        ],
+      },
+    ];
+
+    let panelHandle!: ReturnType<typeof useComposerUsageLimitsPanel>;
+    function MobilePanelHarness({
+      panelKey,
+      threadKey = "thread-1",
+      providerInstanceId,
+      providers,
+      sources,
+    }: {
+      readonly panelKey: string;
+      readonly threadKey?: string;
+      readonly providerInstanceId: ProviderInstanceId;
+      readonly providers: readonly ServerProvider[];
+      readonly sources: UsageLimitSourceSnapshots;
+    }) {
+      const panel = useComposerUsageLimitsPanel({
+        panelKey,
+        threadKey,
+        providerInstanceId,
+        providers,
+        sources,
+      });
+      panelHandle = panel;
+      return panel.report ? (
+        <div data-testid="mobile-panel" data-created-at={panel.report.createdAt}>
+          <ComposerUsageLimits
+            report={panel.report}
+            sources={sources}
+            environmentId={deskId}
+            maxHeight={320}
+            onClose={panel.dismiss}
+          />
+        </div>
+      ) : null;
+    }
+
+    const view = renderIntoDiv(
+      <MobilePanelHarness
+        panelKey={`thread-1:${devinWholeId}`}
+        providerInstanceId={devinWholeId}
+        providers={buildProviders()}
+        sources={buildSources()}
+      />,
+    );
+    try {
+      // Closed baseline has zero timers armed.
+      const closedBaseline = vi.getTimerCount();
+      expect(closedBaseline).toBe(0);
+      expect(view.container.querySelector('[data-testid="mobile-panel"]')).toBeNull();
+
+      // Open at :00 using only opening createdAt and raw snapshots.
+      runAct(() => {
+        panelHandle.show({ createdAt: startIso });
+      });
+      expect(
+        view.container
+          .querySelector('[data-testid="mobile-panel"]')
+          ?.getAttribute("data-created-at"),
+      ).toBe(startIso);
+      expect(view.container.textContent).toContain("Requests are blocked until the limit resets.");
+      expect(view.container.textContent).not.toContain(
+        "Requests for swe-2 are blocked until the limit resets.",
+      );
+      expect(view.container.textContent).toContain("65% left");
+      expect(view.container.textContent).toContain("55% left");
+      expect(view.container.textContent).not.toContain("secret-mobile-devin.json");
+
+      // Replace snapshots at +15s: still whole-instance, same opening createdAt.
+      runAct(() => {
+        vi.advanceTimersByTime(15_000);
+      });
+      view.rerender(
+        <MobilePanelHarness
+          panelKey={`thread-1:${devinWholeId}`}
+          providerInstanceId={devinWholeId}
+          providers={buildProviders()}
+          sources={buildSources()}
+        />,
+      );
+      expect(
+        view.container
+          .querySelector('[data-testid="mobile-panel"]')
+          ?.getAttribute("data-created-at"),
+      ).toBe(startIso);
+      expect(view.container.textContent).toContain("Requests are blocked until the limit resets.");
+
+      // At +30s: whole-instance expires, revealing swe-2 only; opening createdAt, meters and credits remain.
+      runAct(() => {
+        vi.advanceTimersByTime(15_000);
+      });
+      expect(
+        view.container
+          .querySelector('[data-testid="mobile-panel"]')
+          ?.getAttribute("data-created-at"),
+      ).toBe(startIso);
+      expect(view.container.textContent).not.toContain(
+        "Requests are blocked until the limit resets.",
+      );
+      expect(view.container.textContent).toContain(
+        "Requests for swe-2 are blocked until the limit resets.",
+      );
+      expect(view.container.textContent).toContain("65% left");
+      expect(view.container.textContent).toContain("55% left");
+      expect(view.container.textContent).not.toContain("secret-mobile-devin.json");
+
+      // Replace with newly allocated stale readings at +35s: whole-instance stays expired and only swe-2 remains.
+      runAct(() => {
+        vi.advanceTimersByTime(5_000);
+      });
+      view.rerender(
+        <MobilePanelHarness
+          panelKey={`thread-1:${devinWholeId}`}
+          providerInstanceId={devinWholeId}
+          providers={buildProviders()}
+          sources={buildSources()}
+        />,
+      );
+      expect(
+        view.container
+          .querySelector('[data-testid="mobile-panel"]')
+          ?.getAttribute("data-created-at"),
+      ).toBe(startIso);
+      expect(view.container.textContent).not.toContain(
+        "Requests are blocked until the limit resets.",
+      );
+      expect(view.container.textContent).toContain(
+        "Requests for swe-2 are blocked until the limit resets.",
+      );
+
+      // At +45s: model restriction clears completely while plan windows and credits remain.
+      runAct(() => {
+        vi.advanceTimersByTime(10_000);
+      });
+      expect(
+        view.container
+          .querySelector('[data-testid="mobile-panel"]')
+          ?.getAttribute("data-created-at"),
+      ).toBe(startIso);
+      expect(view.container.textContent).not.toContain(
+        "Requests are blocked until the limit resets.",
+      );
+      expect(view.container.textContent).not.toContain(
+        "Requests for swe-2 are blocked until the limit resets.",
+      );
+      expect(view.container.textContent).toContain("65% left");
+      expect(view.container.textContent).toContain("55% left");
+
+      // Replacing with an earlier deadline reschedules accurately (+60s -> replaced at +5s by +10s).
+      const laterStartMs = startMs + 45_000;
+      const farDeadline = new Date(laterStartMs + 60_000).toISOString();
+      const earlierDeadline = new Date(laterStartMs + 10_000).toISOString();
+      view.rerender(
+        <MobilePanelHarness
+          panelKey={`thread-1:${devinWholeId}`}
+          providerInstanceId={devinWholeId}
+          providers={buildProviders(farDeadline, farDeadline)}
+          sources={buildSources()}
+        />,
+      );
+      expect(view.container.textContent).toContain("Requests are blocked until the limit resets.");
+      runAct(() => {
+        vi.advanceTimersByTime(5_000);
+      });
+      view.rerender(
+        <MobilePanelHarness
+          panelKey={`thread-1:${devinWholeId}`}
+          providerInstanceId={devinWholeId}
+          providers={buildProviders(earlierDeadline, farDeadline)}
+          sources={buildSources()}
+        />,
+      );
+      runAct(() => {
+        vi.advanceTimersByTime(5_000);
+      });
+      expect(view.container.textContent).not.toContain(
+        "Requests are blocked until the limit resets.",
+      );
+      expect(view.container.textContent).toContain(
+        "Requests for swe-2 are blocked until the limit resets.",
+      );
+
+      // Dismissing before expiry via the rendered close button cleans up timers and stays closed across expiry.
+      const closeButton = view.container.querySelector(
+        'button[aria-label="Dismiss usage limits"]',
+      ) as HTMLButtonElement | null;
+      expect(closeButton).not.toBeNull();
+      runAct(() => {
+        closeButton!.click();
+      });
+      expect(view.container.querySelector('[data-testid="mobile-panel"]')).toBeNull();
+      expect(vi.getTimerCount()).toBe(closedBaseline);
+      runAct(() => {
+        vi.advanceTimersByTime(60_000);
+      });
+      expect(view.container.querySelector('[data-testid="mobile-panel"]')).toBeNull();
+
+      // Reopening with a fresh timestamp reflects current expired scope and honors thread-scoped clearFor.
+      const reopenedMs = laterStartMs + 70_000;
+      const reopenedIso = new Date(reopenedMs).toISOString();
+      runAct(() => {
+        panelHandle.show({ createdAt: reopenedIso });
+      });
+      expect(
+        view.container
+          .querySelector('[data-testid="mobile-panel"]')
+          ?.getAttribute("data-created-at"),
+      ).toBe(reopenedIso);
+      expect(view.container.textContent).not.toContain("blocked until");
+
+      runAct(() => {
+        panelHandle.clearFor("other-thread");
+      });
+      expect(view.container.querySelector('[data-testid="mobile-panel"]')).not.toBeNull();
+      runAct(() => {
+        panelHandle.clearFor("thread-1");
+      });
+      expect(view.container.querySelector('[data-testid="mobile-panel"]')).toBeNull();
+      expect(vi.getTimerCount()).toBe(closedBaseline);
+
+      // Provider isolation: switching to non-Devin Codex shows Codex limits with no Devin stop.
+      const futureStop = new Date(reopenedMs + 30_000).toISOString();
+      view.rerender(
+        <MobilePanelHarness
+          panelKey={`thread-1:${codexId}`}
+          providerInstanceId={codexId}
+          providers={buildProviders(futureStop, futureStop)}
+          sources={buildSources()}
+        />,
+      );
+      runAct(() => {
+        panelHandle.show({ createdAt: reopenedIso });
+      });
+      expect(view.container.textContent).toContain("85% left");
+      expect(view.container.textContent).not.toContain("blocked until");
+    } finally {
+      view.unmount();
+      vi.useRealTimers();
+    }
+  });
+
+  it("resolves authoritative Devin source identities once for mobile headings and notices while preserving report-only fallbacks and single-pass escaping", () => {
+    vi.useFakeTimers({ now: Date.parse(checkedAt) });
+    const envA = EnvironmentId.make("env-a");
+    const decodeReport = Schema.decodeUnknownSync(UsageLimitsReport);
+    const decodeSources = Schema.decodeUnknownSync(UsageLimitSourceSnapshots);
+    const devinProvider: ServerProvider = {
+      instanceId: ProviderInstanceId.make("acpRegistry_mob_auth_id"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin",
+      displayName: "Devin",
+      enabled: true,
+      installed: true,
+      version: "1.0.0",
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt,
+      models: [],
+      slashCommands: [],
+      skills: [],
+      usageLimits: { checkedAt, windows: [] },
+    };
+
+    const makeSource = (
+      sourceId: string,
+      label: string,
+      accountId: string,
+      workspaceId?: string,
+      message?: string,
+    ) => ({
+      id: sourceId,
+      kind: "cliproxy" as const,
+      label,
+      checkedAt,
+      accounts: [
+        {
+          id: accountId,
+          ...(workspaceId !== undefined ? { workspaceId } : {}),
+          driver: "acpRegistry",
+          usageProviderKind: "devin" as const,
+          usageLimits: {
+            checkedAt,
+            windows: [],
+            ...(message !== undefined
+              ? { unavailable: { reason: "probeFailed" as const, message } }
+              : {}),
+          },
+        },
+      ],
+    });
+
+    const makeDecodedReport = (
+      accounts: ReadonlyArray<{
+        readonly id: string;
+        readonly label: string;
+        readonly message: string;
+        readonly resetCreditInput?: UsageLimitsReport["accounts"][number]["resetCreditInput"];
+      }>,
+      notices: readonly string[] = [],
+    ): UsageLimitsReport =>
+      decodeReport({
+        createdAt: checkedAt,
+        notices: [...notices],
+        accounts: accounts.map((account) => ({
+          id: account.id,
+          driver: "acpRegistry",
+          usageProviderKind: "devin",
+          label: account.label,
+          ...(account.resetCreditInput !== undefined
+            ? { resetCreditInput: account.resetCreditInput }
+            : {}),
+          limits: {
+            checkedAt,
+            windows: [],
+            unavailable: { reason: "probeFailed", message: account.message },
+          },
+        })),
+      });
+
+    try {
+      const emailWsSources = decodeSources([
+        makeSource(
+          "devin",
+          "Office",
+          "private-secret.json",
+          "team@example.com",
+          "503 reading private-secret.json (private-secret) in team@example.com.",
+        ),
+      ]);
+      const emailWsCollected = collectProviderUsageLimits(
+        devinProvider.instanceId,
+        [devinProvider],
+        emailWsSources,
+        Date.parse(checkedAt),
+      );
+      expect(emailWsCollected).not.toBeNull();
+      const emailWsRow = emailWsCollected!.accounts.find((account) => !account.instanceId);
+      expect(emailWsRow).toBeDefined();
+      expect(emailWsRow!.id).toBe("devin:private-secret.json:team@example.com");
+      expect(emailWsRow!.label).toBe("Office · private-secret");
+
+      const scenarios: ReadonlyArray<{
+        readonly name: string;
+        readonly id: string;
+        readonly label: string;
+        readonly message: string;
+        readonly notice: string;
+        readonly sources: UsageLimitSourceSnapshots;
+        readonly modes: ReadonlyArray<"reportOnly" | "withSources">;
+        readonly expectHeading: string;
+        readonly expectBodyKeep: readonly string[];
+        readonly expectHidden: readonly string[];
+      }> = [
+        {
+          name: "email workspace collected stem",
+          id: emailWsRow!.id,
+          label: emailWsRow!.label,
+          message: "503 reading private-secret.json (private-secret) in team@example.com.",
+          notice: "Notice reading private-secret.json in team@example.com.",
+          sources: emailWsSources,
+          modes: ["reportOnly", "withSources"],
+          expectHeading: "Devin· Office",
+          expectBodyKeep: ["503 reading •••••• (••••••) in TE.", "Notice reading •••••• in TE."],
+          expectHidden: ["private-secret", "team@example.com"],
+        },
+        {
+          name: "extensionless alice with Zone-1 alias",
+          id: "devin:alice:zone-1",
+          label: "Office · Zone-1",
+          message:
+            "503 reading /creds/alice. 503 reading alice in zone-1. Try again in zone-1. Error reading a response. Check the account rate.",
+          notice: "Notice opening /creds/alice in zone-1.",
+          sources: decodeSources([makeSource("devin", "Office", "alice", "zone-1")]),
+          modes: ["reportOnly", "withSources"],
+          expectHeading: "Devin· Office· Zone-1",
+          expectBodyKeep: [
+            "503 reading /creds/••••••. 503 reading •••••• in zone-1. Try again in zone-1. Error reading a response. Check the account rate.",
+            "Notice opening /creds/•••••• in zone-1.",
+          ],
+          expectHidden: ["alice"],
+        },
+        {
+          name: "extensionless alice with unrelated alias",
+          id: "devin:alice:zone-1",
+          label: "Office · Unrelated Alias",
+          message: "503 reading /creds/alice. Try again in zone-1.",
+          notice: "Notice reading alice in zone-1.",
+          sources: decodeSources([makeSource("devin", "Office", "alice", "zone-1")]),
+          modes: ["reportOnly", "withSources"],
+          expectHeading: "Devin· Office· Unrelated Alias",
+          expectBodyKeep: [
+            "503 reading /creds/••••••. Try again in zone-1.",
+            "Notice reading •••••• in zone-1.",
+          ],
+          expectHidden: ["alice"],
+        },
+        {
+          name: "source-backed lowercase workspace alias zone-1",
+          id: "devin:alice:zone-1",
+          label: "Office · zone-1",
+          message: "503 reading /creds/alice. 503 reading alice in zone-1. Try again in zone-1.",
+          notice: "Notice opening /creds/alice in zone-1.",
+          sources: decodeSources([makeSource("devin", "Office", "alice", "zone-1")]),
+          modes: ["withSources"],
+          expectHeading: "Devin· Office· zone-1",
+          expectBodyKeep: [
+            "503 reading /creds/••••••. 503 reading •••••• in zone-1. Try again in zone-1.",
+            "Notice opening /creds/•••••• in zone-1.",
+          ],
+          expectHidden: ["alice"],
+        },
+        {
+          name: "competing historical before canonical source prefers exact canonical (preserves workspace alias)",
+          id: "devin:alice:zone-1",
+          label: "Office · zone-1",
+          message: "503 reading /creds/alice. Try again later.",
+          notice: "Notice reading alice in other-ws.",
+          sources: decodeSources([
+            makeSource("alice", "Historical", "zone-1"),
+            makeSource("devin", "Office", "alice", "zone-1"),
+          ]),
+          modes: ["withSources"],
+          expectHeading: "Devin· Office· zone-1",
+          expectBodyKeep: [
+            "503 reading /creds/••••••. Try again later.",
+            "Notice reading •••••• in other-ws.",
+          ],
+          expectHidden: ["alice"],
+        },
+        {
+          name: "competing historical before canonical source strips canonical account stem",
+          id: "devin:alice:zone-1",
+          label: "Office · alice",
+          message: "503 reading /creds/alice. Try again later.",
+          notice: "Notice reading alice in other-ws.",
+          sources: decodeSources([
+            makeSource("alice", "Historical", "zone-1"),
+            makeSource("devin", "Office", "alice", "zone-1"),
+          ]),
+          modes: ["withSources"],
+          expectHeading: "Devin· Office",
+          expectBodyKeep: [
+            "503 reading /creds/••••••. Try again later.",
+            "Notice reading •••••• in other-ws.",
+          ],
+          expectHidden: ["alice"],
+        },
+        {
+          name: "source-backed exact filename workspace with reading alice in work.json",
+          id: "devin:alice:work.json",
+          label: "Office · work.json",
+          message: "503 reading alice in work.json. Try again in work.json.",
+          notice: "Notice reading alice in work.json.",
+          sources: decodeSources([makeSource("devin", "Office", "alice", "work.json")]),
+          modes: ["withSources"],
+          expectHeading: "Devin· Office· work.json",
+          expectBodyKeep: [
+            "503 reading •••••• in work.json. Try again in work.json.",
+            "Notice reading •••••• in work.json.",
+          ],
+          expectHidden: ["alice"],
+        },
+        {
+          name: "four-part dotted source with Work alias",
+          id: "devin:crew-west.json:alice.json:work",
+          label: "Office · Work",
+          message: '503 reading "alice.json" and /creds/alice.json in work. Try again in work.',
+          notice: 'Notice opening "alice.json" in work.',
+          sources: decodeSources([makeSource("crew-west.json", "Office", "alice.json", "work")]),
+          modes: ["reportOnly", "withSources"],
+          expectHeading: "Devin· Office· Work",
+          expectBodyKeep: [
+            '503 reading "••••••" and /creds/•••••• in work. Try again in work.',
+            'Notice opening "••••••" in work.',
+          ],
+          expectHidden: ["alice.json"],
+        },
+        {
+          name: "dotted source with extensionless prefixed-opaque in work",
+          id: "devin:crew.json:prefixed-opaque",
+          label: "Office · Unrelated Alias",
+          message:
+            "503 reading prefixed-opaque in work. Error reading a response. Check the account rate.",
+          notice: "Notice reading prefixed-opaque in work.",
+          sources: decodeSources([makeSource("crew.json", "Office", "prefixed-opaque")]),
+          modes: ["reportOnly", "withSources"],
+          expectHeading: "Devin· Office· Unrelated Alias",
+          expectBodyKeep: [
+            "503 reading •••••• in work. Error reading a response. Check the account rate.",
+            "Notice reading •••••• in work.",
+          ],
+          expectHidden: ["prefixed-opaque"],
+        },
+        {
+          name: "raw literal percent opaque%3Aid.json preserves unrelated opaque:id.json",
+          id: "devin:private · opaque%253Aid.json:work.json",
+          label: "Office · private · opaque:id",
+          message:
+            "503 reading private · opaque%3Aid.json and private · opaque%253Aid.json beside private · opaque:id.json in work.json.",
+          notice: "Notice reading private · opaque%3Aid.json beside private · opaque:id.json.",
+          sources: decodeSources([
+            makeSource("devin", "Office", "private · opaque%3Aid.json", "work.json"),
+          ]),
+          modes: ["reportOnly", "withSources"],
+          expectHeading: "Devin· Office· private· opaque:id",
+          expectBodyKeep: [
+            "503 reading •••••• and •••••• beside private · opaque:id.json in work.json.",
+            "Notice reading •••••• beside private · opaque:id.json.",
+          ],
+          expectHidden: ["opaque%3Aid", "opaque%253Aid"],
+        },
+        {
+          name: "inverse raw colon opaque:id.json preserves unrelated opaque%253Aid.json",
+          id: "devin:private · opaque%3Aid.json:work.json",
+          label: "Office · private · opaque%253Aid",
+          message:
+            "503 reading private · opaque:id.json and private · opaque%3Aid.json beside private · opaque%253Aid.json in work.json.",
+          notice: "Notice reading private · opaque:id.json beside private · opaque%253Aid.json.",
+          sources: decodeSources([
+            makeSource("devin", "Office", "private · opaque:id.json", "work.json"),
+          ]),
+          modes: ["reportOnly", "withSources"],
+          expectHeading: "Devin· Office· private· opaque%253Aid",
+          expectBodyKeep: [
+            "503 reading •••••• and •••••• beside private · opaque%253Aid.json in work.json.",
+            "Notice reading •••••• beside private · opaque%253Aid.json.",
+          ],
+          expectHidden: ["opaque:id", "opaque%3Aid"],
+        },
+      ];
+
+      for (const scenario of scenarios) {
+        for (const mode of scenario.modes) {
+          const singleReport = makeDecodedReport(
+            [{ id: scenario.id, label: scenario.label, message: scenario.message }],
+            [scenario.notice],
+          );
+          const isoView = renderIntoDiv(
+            <ComposerUsageLimits
+              report={singleReport}
+              sources={mode === "withSources" ? scenario.sources : undefined}
+              environmentId={envA}
+              maxHeight={320}
+              onClose={() => {}}
+            />,
+          );
+          try {
+            const closeButton = isoView.container.querySelector(
+              'button[aria-label="Dismiss usage limits"]',
+            );
+            const heading = closeButton?.previousElementSibling?.textContent ?? "";
+            const fullText = isoView.container.textContent ?? "";
+            expect(heading, `${scenario.name} (${mode}) heading`).toBe(scenario.expectHeading);
+            for (const keep of scenario.expectBodyKeep) {
+              expect(fullText, `${scenario.name} (${mode}) keep`).toContain(keep);
+            }
+            for (const hidden of scenario.expectHidden) {
+              expect(heading, `${scenario.name} (${mode}) heading hide ${hidden}`).not.toContain(
+                hidden,
+              );
+              expect(fullText, `${scenario.name} (${mode}) body hide ${hidden}`).not.toContain(
+                hidden,
+              );
+            }
+          } finally {
+            isoView.unmount();
+          }
+        }
+      }
+
+      // Multi-account mobile headings, report notices, email disclosure control, and preserved raw IDs/credits.
+      const multiSources = decodeSources([
+        makeSource("devin", "Office", "private-secret.json", "team@example.com"),
+        makeSource("devin", "Office", "alice", "zone-1"),
+        makeSource("hub", "Hub", "alice@example.com"),
+      ]);
+      const creditInput = {
+        sourceId: UsageLimitSourceId.make("devin"),
+        accountId: "private-secret.json",
+        creditId: "cred-mob-auth-1",
+      } as const;
+      const multiReport = makeDecodedReport(
+        [
+          {
+            id: "devin:private-secret.json:team@example.com",
+            label: "Office · private-secret",
+            message: "503 reading private-secret.json in team@example.com.",
+            resetCreditInput: creditInput,
+          },
+          {
+            id: "devin:alice:zone-1",
+            label: "Office · zone-1",
+            message: "503 reading /creds/alice in zone-1.",
+          },
+          {
+            id: "devin:hub:alice@example.com",
+            label: "Hub · alice@example.com",
+            message: "503 for alice@example.com in work.",
+          },
+        ],
+        ["Batch reading private-secret.json and /creds/alice for alice@example.com."],
+      );
+      const multiBefore = multiReport.accounts.map((account) => ({
+        id: account.id,
+        resetCreditInput: account.resetCreditInput,
+      }));
+      const multiView = renderIntoDiv(
+        <ComposerUsageLimits
+          report={multiReport}
+          sources={multiSources}
+          environmentId={envA}
+          maxHeight={320}
+          onClose={() => {}}
+        />,
+      );
+      try {
+        const text = multiView.container.textContent ?? "";
+        expect(text).toContain("Devin· Office");
+        expect(text).toContain("Devin· Office· zone-1");
+        expect(text).toContain("503 reading •••••• in TE.");
+        expect(text).toContain("503 reading /creds/•••••• in zone-1.");
+        expect(text).toContain("503 for AE in work.");
+        expect(text).toContain("Batch reading •••••• and /creds/•••••• for AE.");
+        expect(text).not.toContain("private-secret");
+        expect(text).not.toContain("alice@example.com");
+        const toggleButton = multiView.container.querySelector(
+          'button[aria-label="Reveal account label"]',
+        ) as HTMLButtonElement | null;
+        expect(toggleButton).not.toBeNull();
+        runAct(() => {
+          toggleButton!.click();
+        });
+        expect(multiView.container.textContent).toContain("alice@example.com");
+      } finally {
+        multiView.unmount();
+      }
+      expect(
+        multiReport.accounts.map((account) => ({
+          id: account.id,
+          resetCreditInput: account.resetCreditInput,
+        })),
+      ).toEqual(multiBefore);
+
+      // In-memory batch cost check: linear source scan (once per batch, not once per report account).
+      const sourceCount = 20;
+      const batchAccounts: Array<{
+        readonly id: string;
+        readonly label: string;
+        readonly message: string;
+      }> = [];
+      const readCounts = Array.from({ length: sourceCount }, () => 0);
+      const spiedSources: UsageLimitSourceSnapshots = Array.from(
+        { length: sourceCount },
+        (_, i) => {
+          const sourceId = `src-${i}`;
+          const accountId = `acct-${i}.json`;
+          batchAccounts.push({
+            id: `${sourceId}:${accountId}:ws-${i}`,
+            label: `Source ${i} · acct-${i}`,
+            message: `503 reading ${accountId} in ws-${i}.`,
+          });
+          const raw = decodeSources([
+            makeSource(sourceId, `Source ${i}`, accountId, `ws-${i}`),
+          ])[0]!;
+          return {
+            ...raw,
+            get accounts() {
+              readCounts[i] = (readCounts[i] ?? 0) + 1;
+              return raw.accounts;
+            },
+          };
+        },
+      );
+      const batchReport = makeDecodedReport(batchAccounts);
+      const summaries = devinComposerSummaries(batchReport, spiedSources);
+      expect(summaries.size).toBe(sourceCount);
+      expect(readCounts.reduce((sum, count) => sum + count, 0)).toBe(sourceCount);
+
+      readCounts.fill(0);
+      const sanitizer = devinReportNoticeSanitizer(batchReport, spiedSources);
+      expect(sanitizer("503 reading acct-19.json in ws-19.")).toBe("503 reading •••••• in ws-19.");
+      expect(readCounts.reduce((sum, count) => sum + count, 0)).toBe(sourceCount);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("protects ambiguous report-only operands, attributable workspace aliases, parenthesized stems, and trimmed .json spacing on mobile", () => {
+    vi.useFakeTimers({ now: Date.parse(checkedAt) });
+    const envA = EnvironmentId.make("env-a");
+    const decodeReport = Schema.decodeUnknownSync(UsageLimitsReport);
+    const decodeSources = Schema.decodeUnknownSync(UsageLimitSourceSnapshots);
+    const devinProvider: ServerProvider = {
+      driver: ProviderDriverKind.make("acpRegistry"),
+      instanceId: ProviderInstanceId.make("acpRegistry_devin_auth_id"),
+      usageProviderKind: "devin",
+      displayName: "Devin",
+      enabled: true,
+      installed: true,
+      version: "1.0.0",
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt,
+      models: [],
+      slashCommands: [],
+      skills: [],
+      usageLimits: { checkedAt, windows: [] },
+    };
+
+    const makeSource = (
+      sourceId: string,
+      label: string,
+      accountId: string,
+      workspaceId?: string,
+      options?: {
+        readonly message?: string;
+        readonly healthy?: boolean;
+      },
+    ) => ({
+      id: sourceId,
+      kind: "cliproxy" as const,
+      label,
+      checkedAt,
+      accounts: [
+        {
+          id: accountId,
+          ...(workspaceId !== undefined ? { workspaceId } : {}),
+          driver: "acpRegistry",
+          usageProviderKind: "devin" as const,
+          usageLimits: {
+            checkedAt,
+            windows: options?.healthy
+              ? [
+                  {
+                    id: "devin-daily",
+                    kind: "session" as const,
+                    label: "Daily",
+                    usedPercent: 20,
+                    resetsAt: "2026-04-12T18:00:00.000Z",
+                  },
+                ]
+              : [],
+            ...(options?.message !== undefined
+              ? { unavailable: { reason: "probeFailed" as const, message: options.message } }
+              : {}),
+          },
+        },
+      ],
+    });
+
+    const makeDecodedReport = (
+      accounts: ReadonlyArray<{
+        readonly id: string;
+        readonly label: string;
+        readonly message?: string;
+        readonly healthy?: boolean;
+      }>,
+      notices: readonly string[] = [],
+    ): UsageLimitsReport =>
+      decodeReport({
+        createdAt: checkedAt,
+        notices: [...notices],
+        accounts: accounts.map((account) => ({
+          id: account.id,
+          driver: "acpRegistry",
+          usageProviderKind: "devin",
+          label: account.label,
+          limits: {
+            checkedAt,
+            windows: account.healthy
+              ? [
+                  {
+                    id: "devin-daily",
+                    kind: "session",
+                    label: "Daily",
+                    usedPercent: 20,
+                    resetsAt: "2026-04-12T18:00:00.000Z",
+                  },
+                ]
+              : [],
+            ...(account.message !== undefined
+              ? { unavailable: { reason: "probeFailed", message: account.message } }
+              : {}),
+          },
+        })),
+      });
+
+    try {
+      // 1) Healthy collected accounts with 1 and 2 spaces before .json / .JSON must strip trimmed stems in headings.
+      for (const spec of [
+        { accountId: "private-secret .json", expectedLabel: "Office · private-secret " },
+        { accountId: "private-secret  .JSON", expectedLabel: "Office · private-secret  " },
+      ]) {
+        const healthySources = decodeSources([
+          makeSource("devin", "Office", spec.accountId, "work.json", { healthy: true }),
+        ]);
+        const collected = collectProviderUsageLimits(
+          devinProvider.instanceId,
+          [devinProvider],
+          healthySources,
+          Date.parse(checkedAt),
+        );
+        expect(collected).not.toBeNull();
+        const row = collected!.accounts.find((account) => !account.instanceId);
+        expect(row).toBeDefined();
+        expect(row!.label).toBe(spec.expectedLabel);
+        const singleHealthyReport = decodeReport({
+          createdAt: checkedAt,
+          notices: [],
+          accounts: [row!],
+        });
+        for (const mode of ["reportOnly", "withSources"] as const) {
+          const view = renderIntoDiv(
+            <ComposerUsageLimits
+              report={singleHealthyReport}
+              sources={mode === "withSources" ? healthySources : undefined}
+              environmentId={envA}
+              maxHeight={320}
+              onClose={() => {}}
+            />,
+          );
+          try {
+            const closeButton = view.container.querySelector(
+              'button[aria-label="Dismiss usage limits"]',
+            );
+            const heading = closeButton?.previousElementSibling?.textContent ?? "";
+            expect(heading, `${spec.accountId} (${mode}) heading`).toBe("Devin· Office");
+            expect(heading, `${spec.accountId} (${mode}) hide stem`).not.toContain(
+              "private-secret",
+            );
+          } finally {
+            view.unmount();
+          }
+        }
+      }
+
+      // 2) Isolated single-account scenarios covering all three problem classes and controls.
+      const scenarios: ReadonlyArray<{
+        readonly name: string;
+        readonly id: string;
+        readonly label: string;
+        readonly message: string;
+        readonly notices: readonly string[];
+        readonly sources?: UsageLimitSourceSnapshots;
+        readonly modes: ReadonlyArray<"reportOnly" | "withSources">;
+        readonly expectHeading: string;
+        readonly expectBodyKeep: readonly string[];
+        readonly expectHidden: readonly string[];
+      }> = [
+        {
+          name: "ambiguous work.json without evidence keeps filename concealed",
+          id: "devin:alice:work.json",
+          label: "Office · work.json",
+          message: "503 Try again in work.json.",
+          notices: ["Notice Try again in work.json."],
+          modes: ["reportOnly"],
+          expectHeading: "Devin· Office",
+          expectBodyKeep: ["503 Try again in ••••••.", "Notice Try again in ••••••."],
+          expectHidden: ["work.json"],
+        },
+        {
+          name: "ambiguous work.json with inline alice file operands preserves workspace alias",
+          id: "devin:alice:work.json",
+          label: "Office · work.json",
+          message:
+            "503 reading 'alice' and /creds/alice. 503 reading alice in work.json. Try again in work.json.",
+          notices: ["Notice Try again in work.json."],
+          sources: decodeSources([makeSource("devin", "Office", "alice", "work.json")]),
+          modes: ["reportOnly", "withSources"],
+          expectHeading: "Devin· Office· work.json",
+          expectBodyKeep: [
+            "503 reading '••••••' and /creds/••••••. 503 reading •••••• in work.json. Try again in work.json.",
+            "Notice Try again in work.json.",
+          ],
+          expectHidden: ["alice"],
+        },
+        {
+          name: "ambiguous zone-1 with inline alice operands preserves workspace alias",
+          id: "devin:alice:zone-1",
+          label: "Office · zone-1",
+          message:
+            '503 reading "alice" and /creds/alice. 503 reading alice. 503 reading alice in zone-1. Try again in zone-1.',
+          notices: ["Notice opening /creds/alice in zone-1."],
+          sources: decodeSources([makeSource("devin", "Office", "alice", "zone-1")]),
+          modes: ["reportOnly", "withSources"],
+          expectHeading: "Devin· Office· zone-1",
+          expectBodyKeep: [
+            '503 reading "••••••" and /creds/••••••. 503 reading ••••••. 503 reading •••••• in zone-1. Try again in zone-1.',
+            "Notice opening /creds/•••••• in zone-1.",
+          ],
+          expectHidden: ["alice"],
+        },
+        {
+          name: "ambiguous work.json with uniquely attributable standalone notice preserves workspace alias",
+          id: "devin:alice:work.json",
+          label: "Office · work.json",
+          message: "503 Try again in work.json.",
+          notices: ["Notice reading /creds/alice in work.json."],
+          modes: ["reportOnly"],
+          expectHeading: "Devin· Office· work.json",
+          expectBodyKeep: [
+            "503 Try again in work.json.",
+            "Notice reading /creds/•••••• in work.json.",
+          ],
+          expectHidden: ["alice"],
+        },
+        {
+          name: "ambiguous work.json with conflicting inline operands retains concealment and masks both",
+          id: "devin:alice:work.json",
+          label: "Office · work.json",
+          message: "503 reading /creds/alice and /creds/work.json.",
+          notices: [],
+          modes: ["reportOnly"],
+          expectHeading: "Devin· Office",
+          expectBodyKeep: ["503 reading /creds/•••••• and /creds/••••••."],
+          expectHidden: ["alice", "work.json"],
+        },
+        {
+          name: "ambiguous work.json with conflicting standalone notice retains concealment and masks both",
+          id: "devin:alice:work.json",
+          label: "Office · work.json",
+          message: "503 reading /creds/alice.",
+          notices: ["Notice reading /creds/work.json."],
+          modes: ["reportOnly"],
+          expectHeading: "Devin· Office",
+          expectBodyKeep: ["503 reading /creds/••••••.", "Notice reading /creds/••••••."],
+          expectHidden: ["alice", "work.json"],
+        },
+        {
+          name: "authoritative historical source overrides alice operand in report",
+          id: "devin:alice:work.json",
+          label: "Office · work.json",
+          message: "503 reading /creds/alice in work.json.",
+          notices: [],
+          sources: decodeSources([makeSource("alice", "Office", "work.json")]),
+          modes: ["withSources"],
+          expectHeading: "Devin· Office",
+          expectBodyKeep: ["503 reading /creds/alice in ••••••."],
+          expectHidden: ["work.json"],
+        },
+        {
+          name: "historical source alice with work stem preserves Office · alice and source prose",
+          id: "devin:alice:work.json",
+          label: "Office · alice · work",
+          message: "503 reading work.json. From alice team.",
+          notices: [],
+          sources: decodeSources([makeSource("alice", "Office · alice", "work.json")]),
+          modes: ["reportOnly", "withSources"],
+          expectHeading: "Devin· Office· alice",
+          expectBodyKeep: ["503 reading ••••••. From alice team."],
+          expectHidden: ["work.json"],
+        },
+        {
+          name: "unrelated alias conceals both names in reading alice in work.json without sources",
+          id: "devin:alice:work.json",
+          label: "Office · Personal",
+          message: "503 reading alice in work.json.",
+          notices: [],
+          modes: ["reportOnly"],
+          expectHeading: "Devin· Office· Personal",
+          expectBodyKeep: ["503 reading •••••• in ••••••."],
+          expectHidden: ["alice", "work.json"],
+        },
+        {
+          name: "four-part short name protects a as file operand and preserves Error reading a response",
+          id: "devin:hub:a:project.alpha.json",
+          label: "Office · project.alpha",
+          message:
+            '503 reading "a" and /creds/a. 503 reading project.alpha.json. Error reading a response.',
+          notices: [],
+          modes: ["reportOnly"],
+          expectHeading: "Devin· Office",
+          expectBodyKeep: [
+            '503 reading "••••••" and /creds/••••••. 503 reading ••••••. Error reading a response.',
+          ],
+          expectHidden: ['"a"', "/creds/a", "project.alpha"],
+        },
+        {
+          name: "ambiguous alice suffix keeps Office and masks contextual work.json pair while preserving prose",
+          id: "devin:alice:work.json",
+          label: "Office · alice",
+          message: '503 reading "work.json" and /creds/work.json (work). Try again in work.json.',
+          notices: [],
+          modes: ["reportOnly"],
+          expectHeading: "Devin· Office",
+          expectBodyKeep: [
+            '503 reading "••••••" and /creds/•••••• (••••••). Try again in work.json.',
+          ],
+          expectHidden: ["alice"],
+        },
+        {
+          name: "historical hub alpha.json retains full-filename concealment",
+          id: "devin:hub:alpha.json",
+          label: "Hub · alpha.json",
+          message: "503 reading alpha.json.",
+          notices: [],
+          modes: ["reportOnly"],
+          expectHeading: "Devin· Hub",
+          expectBodyKeep: ["503 reading ••••••."],
+          expectHidden: ["alpha.json"],
+        },
+        {
+          name: "parenthesized bare stem pair masks both words and preserves explanations, mismatched parens, and spacing",
+          id: "devin:hub:alice.json",
+          label: "Office · alice",
+          message:
+            '503 reading alice.json (alice), "alice.json" (alice), alice.JSON (ALICE), alice.json (bob), and alice.json (permission denied). Error reading a response.',
+          notices: ["Notice reading alice.json  (alice) and alice.json(alice)."],
+          sources: decodeSources([makeSource("hub", "Office", "alice.json")]),
+          modes: ["reportOnly", "withSources"],
+          expectHeading: "Devin· Office",
+          expectBodyKeep: [
+            '503 reading •••••• (••••••), "••••••" (••••••), •••••• (••••••), •••••• (bob), and •••••• (permission denied). Error reading a response.',
+            "Notice reading ••••••  (••••••) and ••••••(••••••).",
+          ],
+          expectHidden: ["alice"],
+        },
+        {
+          name: "bare stem with space before .json stays contextual in prose and masks paired parenthetical",
+          id: "devin:alice .json:work.json",
+          label: "Office · alice ",
+          message: "503 reading alice .json (alice). Contact alice in work.json.",
+          notices: [],
+          sources: decodeSources([makeSource("devin", "Office", "alice .json", "work.json")]),
+          modes: ["reportOnly", "withSources"],
+          expectHeading: "Devin· Office",
+          expectBodyKeep: ["503 reading •••••• (••••••). Contact alice in work.json."],
+          expectHidden: ["alice .json", "(alice)"],
+        },
+        {
+          name: "spaced private-secret .json trims stem and preserves surrounding spaces in diagnostics",
+          id: "devin:private-secret .json:work.json",
+          label: "Office · private-secret ",
+          message:
+            "503 reading private-secret .json (private-secret) and private-secret  in work.json.",
+          notices: ["Notice reading private-secret .json (permission denied)."],
+          sources: decodeSources([
+            makeSource("devin", "Office", "private-secret .json", "work.json"),
+          ]),
+          modes: ["reportOnly", "withSources"],
+          expectHeading: "Devin· Office",
+          expectBodyKeep: [
+            "503 reading •••••• (••••••) and ••••••  in work.json.",
+            "Notice reading •••••• (permission denied).",
+          ],
+          expectHidden: ["private-secret"],
+        },
+        {
+          name: "two-space private-secret  .JSON trims stem and masks paired parenthetical",
+          id: "devin:private-secret  .JSON:work.json",
+          label: "Office · private-secret  ",
+          message: "503 reading private-secret  .JSON (private-secret) in work.json.",
+          notices: [],
+          sources: decodeSources([
+            makeSource("devin", "Office", "private-secret  .JSON", "work.json"),
+          ]),
+          modes: ["reportOnly", "withSources"],
+          expectHeading: "Devin· Office",
+          expectBodyKeep: ["503 reading •••••• (••••••) in work.json."],
+          expectHidden: ["private-secret"],
+        },
+        {
+          name: "composite raw literal percent spaced filename preserves single-pass escaping and pairs",
+          id: "devin:private · opaque%253Aid .json:work.json",
+          label: "Office · private · opaque%3Aid ",
+          message:
+            "503 reading private · opaque%3Aid .json (private · opaque%3Aid) and private · opaque%253Aid .json (private · opaque%3Aid) beside private · opaque:id .json (private · opaque:id) in work.json.",
+          notices: [
+            "Notice reading private · opaque%3Aid .json (private · opaque%253Aid) beside private · opaque:id .json.",
+          ],
+          sources: decodeSources([
+            makeSource("devin", "Office", "private · opaque%3Aid .json", "work.json"),
+          ]),
+          modes: ["reportOnly", "withSources"],
+          expectHeading: "Devin· Office",
+          expectBodyKeep: [
+            "503 reading •••••• (••••••) and •••••• (••••••) beside private · opaque:id .json (private · opaque:id) in work.json.",
+            "Notice reading •••••• (••••••) beside private · opaque:id .json.",
+          ],
+          expectHidden: ["opaque%3Aid", "opaque%253Aid"],
+        },
+        {
+          name: "escaped ambiguous literal percent promotes on raw operand without double-decoding colon",
+          id: "devin:a%253Ab:zone-1",
+          label: "Office · zone-1",
+          message: '503 reading "a%3Ab". Try again in zone-1. Beside "a:b".',
+          notices: [],
+          modes: ["reportOnly"],
+          expectHeading: "Devin· Office· zone-1",
+          expectBodyKeep: ['503 reading "••••••". Try again in zone-1. Beside "a:b".'],
+          expectHidden: ["a%3Ab", "a%253Ab"],
+        },
+        {
+          name: "quoted Unix and Windows paths with matching stems mask both words and preserve explanations",
+          id: "devin:hub:alice.json",
+          label: "Office · alice",
+          message:
+            '503 reading "/creds/alice.json" (alice), "C:\\creds\\alice.json"(alice), "/creds/alice.json" (bob), and "/creds/alice.json" (permission denied).',
+          notices: [
+            "Notice reading '/creds/alice.json' (alice) and \"C:\\Users\\O'Brien\\alice.json\" ( alice ).",
+          ],
+          sources: decodeSources([makeSource("hub", "Office", "alice.json")]),
+          modes: ["reportOnly", "withSources"],
+          expectHeading: "Devin· Office",
+          expectBodyKeep: [
+            '503 reading "/creds/••••••" (••••••), "C:\\creds\\••••••"(••••••), "/creds/••••••" (bob), and "/creds/••••••" (permission denied).',
+            "Notice reading '/creds/••••••' (••••••) and \"C:\\Users\\O'Brien\\••••••\" ( •••••• ).",
+          ],
+          expectHidden: ["alice"],
+        },
+        {
+          name: "quoted paths with raw and escaped names preserve single-pass escaping",
+          id: "devin:hub:alice%253A1.json",
+          label: "Office · alice%3A1",
+          message:
+            '503 reading "/creds/alice%3A1.json" (alice%3A1), "C:\\creds\\alice%253A1.json"(alice%3A1), and "/creds/alice:1.json" (alice:1).',
+          notices: ['Notice reading "/creds/alice%3A1.json" (alice%253A1).'],
+          sources: decodeSources([makeSource("hub", "Office", "alice%3A1.json")]),
+          modes: ["reportOnly", "withSources"],
+          expectHeading: "Devin· Office",
+          expectBodyKeep: [
+            '503 reading "/creds/••••••" (••••••), "C:\\creds\\••••••"(••••••), and "/creds/alice:1.json" (alice:1).',
+            'Notice reading "/creds/••••••" (••••••).',
+          ],
+          expectHidden: ["alice%3A1", "alice%253A1"],
+        },
+        {
+          name: "conflicting adjacent parenthetical work.json(work) retains concealment and masks both",
+          id: "devin:alice:work.json",
+          label: "Office · work.json",
+          message: "reading /creds/alice. reading work.json(work).",
+          notices: [],
+          modes: ["reportOnly"],
+          expectHeading: "Devin· Office",
+          expectBodyKeep: ["reading /creds/••••••. reading ••••••(••••••)."],
+          expectHidden: ["alice", "work.json", "(work)"],
+        },
+        {
+          name: "arbitrary quoted source prose does not authorize disclosing work.json",
+          id: "devin:alice:work.json",
+          label: "Office · work.json",
+          message: 'Source "alice" did not respond.',
+          notices: ['Source "alice" timed out.'],
+          modes: ["reportOnly"],
+          expectHeading: "Devin· Office",
+          expectBodyKeep: ['Source "••••••" did not respond.', 'Source "••••••" timed out.'],
+          expectHidden: ["alice", "work.json"],
+        },
+        {
+          name: "clear quoted read and quoted path evidence for alice keeps genuine work.json workspace",
+          id: "devin:alice:work.json",
+          label: "Office · work.json",
+          message: '503 reading "alice".',
+          notices: ['Notice reading "/creds/alice".'],
+          modes: ["reportOnly"],
+          expectHeading: "Devin· Office· work.json",
+          expectBodyKeep: ['503 reading "••••••".', 'Notice reading "/creds/••••••".'],
+          expectHidden: ["alice"],
+        },
+        {
+          name: "identical account and workspace components collapse into one primary account",
+          id: "devin:private-secret:private-secret",
+          label: "Office · private-secret",
+          message: "503 reading private-secret in Office.",
+          notices: ["Notice reading /creds/private-secret."],
+          modes: ["reportOnly"],
+          expectHeading: "Devin· Office",
+          expectBodyKeep: ["503 reading •••••• in Office.", "Notice reading /creds/••••••."],
+          expectHidden: ["private-secret"],
+        },
+        {
+          name: "four-part prefix heading masks alice.json without evidence and preserves hub on unique evidence",
+          id: "devin:hub:alice.json:work",
+          label: "Office · hub",
+          message: '503 reading /creds/hub and "/creds/alice.json" (alice).',
+          notices: [],
+          modes: ["reportOnly"],
+          expectHeading: "Devin· Office",
+          expectBodyKeep: ['503 reading /creds/•••••• and "/creds/••••••" (••••••).'],
+          expectHidden: ["hub", "alice"],
+        },
+        {
+          name: "four-part prefix heading preserves real hub context given unique alice.json evidence",
+          id: "devin:hub:alice.json:work",
+          label: "Office · hub",
+          message: "503 reading /creds/alice.json (alice).",
+          notices: ['Notice reading "/creds/alice.json" (alice).'],
+          modes: ["reportOnly"],
+          expectHeading: "Devin· Office· hub",
+          expectBodyKeep: [
+            "503 reading /creds/•••••• (••••••).",
+            'Notice reading "/creds/••••••" (••••••).',
+          ],
+          expectHidden: ["alice"],
+        },
+        {
+          name: "five-part prefix heading masks alice.json without evidence and preserves hub on unique evidence",
+          id: "devin:main:hub:alice.json:work",
+          label: "Office · hub",
+          message: '503 reading /creds/hub and "/creds/alice.json" (alice).',
+          notices: [],
+          modes: ["reportOnly"],
+          expectHeading: "Devin· Office",
+          expectBodyKeep: ['503 reading /creds/•••••• and "/creds/••••••" (••••••).'],
+          expectHidden: ["hub", "alice"],
+        },
+        {
+          name: "five-part prefix heading preserves real hub context given unique standalone alice.json evidence",
+          id: "devin:main:hub:alice.json:work",
+          label: "Office · hub",
+          message: "503 upstream timeout.",
+          notices: ["Notice reading /creds/alice.json (alice)."],
+          modes: ["reportOnly"],
+          expectHeading: "Devin· Office· hub",
+          expectBodyKeep: ["503 upstream timeout.", "Notice reading /creds/•••••• (••••••)."],
+          expectHidden: ["alice"],
+        },
+        {
+          name: "dotted prefix without explicit file evidence preserves filename-shaped workspace alias",
+          id: "devin:hub.1:alice.json",
+          label: "Office · alice.json",
+          message: "503 upstream unavailable.",
+          notices: [],
+          modes: ["reportOnly"],
+          expectHeading: "Devin· Office· alice.json",
+          expectBodyKeep: ["503 upstream unavailable."],
+          expectHidden: ["hub.1"],
+        },
+        {
+          name: "dotted prefix with strong explicit /creds/alice.json evidence protects full filename in heading",
+          id: "devin:hub.1:alice.json",
+          label: "Office · alice.json",
+          message: "503 reading /creds/alice.json.",
+          notices: [],
+          modes: ["reportOnly"],
+          expectHeading: "Devin· Office",
+          expectBodyKeep: ["503 reading /creds/••••••."],
+          expectHidden: ["alice.json"],
+        },
+        {
+          name: "dotted prefix with uniquely attributable standalone /creds/alice.json notice protects full filename in heading",
+          id: "devin:hub.1:alice.json",
+          label: "Office · alice.json",
+          message: "503 upstream timeout.",
+          notices: ['Notice reading "/creds/alice.json" (alice).'],
+          modes: ["reportOnly"],
+          expectHeading: "Devin· Office",
+          expectBodyKeep: ["503 upstream timeout.", 'Notice reading "/creds/••••••" (••••••).'],
+          expectHidden: ["alice"],
+        },
+        {
+          name: "dotted prefix with matching original source always trusts source workspace alias",
+          id: "devin:hub.1:alice.json",
+          label: "Office · alice.json",
+          message: "503 reading /creds/alice.json.",
+          notices: [],
+          sources: decodeSources([makeSource("devin", "Office", "hub.1", "alice.json")]),
+          modes: ["withSources"],
+          expectHeading: "Devin· Office· alice.json",
+          expectBodyKeep: ["503 reading /creds/alice.json."],
+          expectHidden: ["hub.1"],
+        },
+        {
+          name: "genuine opaque-stem work.json workspace alias stays visible absent contrary file evidence",
+          id: "devin:opaque-stem:work.json",
+          label: "Office · work.json",
+          message: "503 GET /v1/work failed. Try again in work.json.",
+          notices: [],
+          modes: ["reportOnly"],
+          expectHeading: "Devin· Office· work.json",
+          expectBodyKeep: ["503 GET /v1/•••••• failed. Try again in work.json."],
+          expectHidden: ["opaque-stem"],
+        },
+      ];
+
+      for (const scenario of scenarios) {
+        for (const mode of scenario.modes) {
+          const singleReport = makeDecodedReport(
+            [{ id: scenario.id, label: scenario.label, message: scenario.message }],
+            scenario.notices,
+          );
+          const isoView = renderIntoDiv(
+            <ComposerUsageLimits
+              report={singleReport}
+              sources={mode === "withSources" ? scenario.sources : undefined}
+              environmentId={envA}
+              maxHeight={320}
+              onClose={() => {}}
+            />,
+          );
+          try {
+            const closeButton = isoView.container.querySelector(
+              'button[aria-label="Dismiss usage limits"]',
+            );
+            const heading = closeButton?.previousElementSibling?.textContent ?? "";
+            const fullText = isoView.container.textContent ?? "";
+            expect(heading, `${scenario.name} (${mode}) heading`).toBe(scenario.expectHeading);
+            for (const keep of scenario.expectBodyKeep) {
+              expect(fullText, `${scenario.name} (${mode}) keep`).toContain(keep);
+            }
+            for (const hidden of scenario.expectHidden) {
+              expect(heading, `${scenario.name} (${mode}) heading hide ${hidden}`).not.toContain(
+                hidden,
+              );
+              expect(fullText, `${scenario.name} (${mode}) body hide ${hidden}`).not.toContain(
+                hidden,
+              );
+            }
+          } finally {
+            isoView.unmount();
+          }
+        }
+      }
+
+      // 3) Duplicate-owner standalone notice and sibling-row isolation checks.
+      const dupOwnerReport = makeDecodedReport(
+        [
+          {
+            id: "devin:alice:work.json",
+            label: "Office · work.json",
+            message: "503 Try again in work.json.",
+          },
+          {
+            id: "devin:alice:zone-1",
+            label: "Office · zone-1",
+            message: "503 Try again in zone-1.",
+          },
+        ],
+        ["Notice reading /creds/alice."],
+      );
+      const dupView = renderIntoDiv(
+        <ComposerUsageLimits
+          report={dupOwnerReport}
+          environmentId={envA}
+          maxHeight={320}
+          onClose={() => {}}
+        />,
+      );
+      try {
+        const dupBody = dupView.container.textContent ?? "";
+        expect(dupBody).toContain("Devin· Office(1)");
+        expect(dupBody).toContain("Devin· Office(2)");
+        expect(dupBody).toContain("Notice reading /creds/••••••.");
+        expect(dupBody).not.toContain("alice");
+        expect(dupBody).not.toContain("work.json");
+        expect(dupBody).not.toContain("zone-1");
+      } finally {
+        dupView.unmount();
+      }
+
+      const siblingIsolationReport = makeDecodedReport([
+        {
+          id: "devin:alice:work.json",
+          label: "Office · work.json",
+          message: "503 Try again in work.json.",
+        },
+        {
+          id: "devin:alice:zone-1",
+          label: "Office · zone-1",
+          message: "503 reading /creds/alice. Try again in zone-1.",
+        },
+      ]);
+      const siblingView = renderIntoDiv(
+        <ComposerUsageLimits
+          report={siblingIsolationReport}
+          environmentId={envA}
+          maxHeight={320}
+          onClose={() => {}}
+        />,
+      );
+      try {
+        const siblingBody = siblingView.container.textContent ?? "";
+        expect(siblingBody).toContain("Devin· Office· zone-1");
+        expect(siblingBody).toContain("503 reading /creds/••••••. Try again in zone-1.");
+        expect(siblingBody).not.toContain("Devin· Office· work.json");
+        expect(siblingBody).not.toContain("alice");
+        expect(siblingBody).not.toContain("work.json");
+      } finally {
+        siblingView.unmount();
+      }
+
+      // Multi-row standalone notice mentioning two rows must not promote either row.
+      const multiRowNoticeReport = makeDecodedReport(
+        [
+          {
+            id: "devin:alice:work.json",
+            label: "Office · work.json",
+            message: "503 Try again in work.json.",
+          },
+          {
+            id: "devin:bob:other",
+            label: "Office · Other",
+            message: "503 upstream failed.",
+          },
+        ],
+        ["Notice reading /creds/alice and /creds/bob."],
+      );
+      const multiNoticeView = renderIntoDiv(
+        <ComposerUsageLimits
+          report={multiRowNoticeReport}
+          environmentId={envA}
+          maxHeight={320}
+          onClose={() => {}}
+        />,
+      );
+      try {
+        const multiNoticeBody = multiNoticeView.container.textContent ?? "";
+        expect(multiNoticeBody).toContain("Notice reading /creds/•••••• and /creds/••••••.");
+        expect(multiNoticeBody).not.toContain("Devin· Office· work.json");
+        expect(multiNoticeBody).not.toContain("alice");
+        expect(multiNoticeBody).not.toContain("work.json");
+      } finally {
+        multiNoticeView.unmount();
+      }
+
+      // Standalone notice shared with an unmatched source account must not promote the ambiguous row.
+      const unmatchedSource = decodeSources([makeSource("other", "Other", "alice", "other-ws")]);
+      const sharedSourceNoticeReport = makeDecodedReport(
+        [
+          {
+            id: "devin:alice:work.json",
+            label: "Office · work.json",
+            message: "503 Try again in work.json.",
+          },
+        ],
+        ["Notice reading /creds/alice."],
+      );
+      const sharedSourceView = renderIntoDiv(
+        <ComposerUsageLimits
+          report={sharedSourceNoticeReport}
+          sources={unmatchedSource}
+          environmentId={envA}
+          maxHeight={320}
+          onClose={() => {}}
+        />,
+      );
+      try {
+        const closeButton = sharedSourceView.container.querySelector(
+          'button[aria-label="Dismiss usage limits"]',
+        );
+        expect(closeButton?.previousElementSibling?.textContent).toBe("Devin· Office");
+        expect(sharedSourceView.container.textContent).toContain("Notice reading /creds/••••••.");
+        expect(sharedSourceView.container.textContent).not.toContain("work.json");
+      } finally {
+        sharedSourceView.unmount();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("renders direct and ACP Devin pools without duplicate keys, attributes simultaneous warnings per driver, and masks quoted path pairs on external cards", () => {
+    const envA = EnvironmentId.make("env-mobile-pooled-cross");
+    const directDevinDriver = ProviderDriverKind.make("devin");
+    const acpRegistryDriver = ProviderDriverKind.make("acpRegistry");
+    const dailyResetsAt = "2026-10-25T20:00:00.000Z";
+    const baseWindow = {
+      id: DEVIN_DAILY_WINDOW_ID,
+      kind: "session" as const,
+      label: "Daily",
+      usedPercent: 30,
+      resetsAt: dailyResetsAt,
+    };
+
+    const makeDevinProvider = (
+      id: string,
+      driver: ProviderDriverKind,
+      displayName: string,
+      limits: ServerProvider["usageLimits"],
+    ): ServerProvider => ({
+      instanceId: ProviderInstanceId.make(id),
+      driver,
+      usageProviderKind: "devin",
+      displayName,
+      enabled: true,
+      installed: true,
+      version: "1.0.0",
+      status: "ready",
+      auth: { status: "authenticated", email: "shared@example.com" },
+      checkedAt,
+      models: [],
+      slashCommands: [],
+      skills: [],
+      usageLimits: limits,
+    });
+
+    const directHealthy = makeDevinProvider("devin-studio", directDevinDriver, "Studio", {
+      checkedAt,
+      windows: [{ ...baseWindow, usedPercent: 20 }],
+    });
+    const acpHealthy = makeDevinProvider("acp-projects", acpRegistryDriver, "Projects", {
+      checkedAt,
+      windows: [{ ...baseWindow, usedPercent: 55 }],
+    });
+    const directFailed = makeDevinProvider("devin-studio-fail", directDevinDriver, "Studio Fail", {
+      checkedAt: "2026-10-25T16:01:00.000Z",
+      unavailable: { reason: "probeFailed", message: "Studio 503." },
+      windows: [],
+    });
+    const acpFailed = makeDevinProvider("acp-projects-fail", acpRegistryDriver, "Projects Fail", {
+      checkedAt: "2026-10-25T16:01:00.000Z",
+      unavailable: { reason: "probeFailed", message: "Projects 504." },
+      windows: [],
+    });
+    const externalCard: ServerProvider = {
+      instanceId: ProviderInstanceId.make("ext-quoted-card"),
+      driver: ProviderDriverKind.make("kiro"),
+      displayName: "Ext Card",
+      enabled: true,
+      installed: true,
+      version: "1.0.0",
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt,
+      models: [],
+      slashCommands: [],
+      skills: [],
+      usageLimits: {
+        checkedAt,
+        windows: [],
+        unavailable: {
+          reason: "probeFailed",
+          message:
+            'External 503 reading "/creds/alice.json" (alice) and "/creds/alice.json" (bob).',
+        },
+        externalUsage: {
+          url: "https://example.com/usage",
+          label: "Ext Dashboard",
+        },
+      },
+    };
+    const decodeSources = Schema.decodeUnknownSync(UsageLimitSourceSnapshots);
+    const sources = decodeSources([
+      {
+        id: UsageLimitSourceId.make("hub-alice"),
+        kind: "cliproxy",
+        label: "Hub Alice",
+        checkedAt,
+        accounts: [
+          {
+            id: "alice.json",
+            driver: acpRegistryDriver,
+            usageProviderKind: "devin",
+            usageLimits: {
+              checkedAt,
+              windows: [{ ...baseWindow, usedPercent: 40 }],
+            },
+          },
+        ],
+      },
+    ]);
+
+    const registry = AtomRegistry.make();
+    registry.set(
+      presentationsAtom.current!,
+      new Map([
+        [
+          envA,
+          {
+            entry: { target: { label: "Desk" } },
+            serverConfig: {
+              providers: [directHealthy, acpHealthy, directFailed, acpFailed, externalCard],
+              usageLimitSources: sources,
+            },
+          },
+        ],
+      ]),
+    );
+
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const view = renderIntoDiv(
+      <RegistryContext.Provider value={registry}>
+        <UsageLimitsSection
+          now={Date.parse(checkedAt)}
+          failedLabels={[]}
+          selectedEnvironmentIds={new Set([envA])}
+        />
+      </RegistryContext.Provider>,
+    );
+    try {
+      const text = view.container.textContent ?? "";
+      expect(text).toContain("Studio: Studio 503.");
+      expect(text).toContain("Projects: Projects 504.");
+      expect(text).not.toContain("Projects: Studio 503.");
+      expect(text).toContain(
+        'External 503 reading "/creds/••••••" (••••••) and "/creds/••••••" (bob).',
+      );
+      expect(text).not.toContain("alice");
+      const duplicateKeyWarnings = errorSpy.mock.calls.filter((args) =>
+        args.some(
+          (arg) => typeof arg === "string" && arg.includes("two children with the same key"),
+        ),
+      );
+      expect(duplicateKeyWarnings).toEqual([]);
+    } finally {
+      view.unmount();
+      errorSpy.mockRestore();
     }
   });
 });

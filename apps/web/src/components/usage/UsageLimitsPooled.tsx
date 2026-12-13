@@ -43,6 +43,7 @@ import {
   PaceIcon,
   ResetCreditDialog,
   barColor,
+  resetCreditRouteKey,
   useDevinDeadlineNow,
   useDevinStopEvaluationNow,
   usePaceMark,
@@ -375,6 +376,9 @@ function ActiveSegmentPopover({
   readonly now: number;
   readonly devinNow: number;
 }) {
+  const payloadRouteKey = payload.account.redeem
+    ? resetCreditRouteKey(payload.account.redeem.environmentId, payload.account.redeem.input)
+    : null;
   let current: {
     readonly account: LimitAccount;
     readonly accountLabel: string | undefined;
@@ -386,11 +390,16 @@ function ActiveSegmentPopover({
     const poolIsDevin = poolUsageKind(pool) === "devin";
     for (const poolWindow of displayLimitWindows(pool)) {
       if (poolWindow.id !== payload.window.id || poolWindow.kind !== payload.window.kind) continue;
-      const member = poolWindow.members.find(
-        (candidate) =>
-          candidate.account.key === payload.account.key &&
-          Boolean(candidate.account.redeem) === Boolean(payload.redeem),
-      );
+      const member = poolWindow.members.find((candidate) => {
+        if (candidate.account.key !== payload.account.key) return false;
+        const candidateRouteKey = candidate.account.redeem
+          ? resetCreditRouteKey(
+              candidate.account.redeem.environmentId,
+              candidate.account.redeem.input,
+            )
+          : null;
+        return candidateRouteKey === payloadRouteKey;
+      });
       if (member) {
         current = {
           account: member.account,
@@ -456,7 +465,12 @@ function PoolSegment({
   readonly reportingCount: number;
 }) {
   return account.redeem ? (
-    <RedeemableSegment account={account} redeemAt={account.redeem} {...props} />
+    <RedeemableSegment
+      key={resetCreditRouteKey(account.redeem.environmentId, account.redeem.input)}
+      account={account}
+      redeemAt={account.redeem}
+      {...props}
+    />
   ) : (
     <SegmentTriggers account={account} redeem={null} {...props} />
   );
@@ -468,7 +482,7 @@ function RedeemableSegment({
 }: Omit<Parameters<typeof SegmentTriggers>[0], "redeem"> & {
   readonly redeemAt: NonNullable<LimitAccount["redeem"]>;
 }) {
-  const redeem = useResetCredit(redeemAt.environmentId);
+  const redeem = useResetCredit(redeemAt.environmentId, redeemAt.input);
   const gt = useGT();
   return (
     <>
@@ -1030,7 +1044,7 @@ export function UsageLimitsPooled({
           {pools.map((pool) => {
             const poolKind = poolUsageKind(pool);
             return (
-              <Fragment key={poolKind ?? pool.driver}>
+              <Fragment key={JSON.stringify([pool.driver, poolKind ?? pool.driver])}>
                 <PoolSection
                   pool={pool}
                   now={poolKind === "devin" ? devinNow : now}
@@ -1076,7 +1090,9 @@ export function UsageLimitsPooled({
                     <T>View usage in ChatGPT with your connected account.</T>
                   </p>
                 ) : link.message ? (
-                  <p className="max-w-xl text-xs text-muted-foreground">{link.message}</p>
+                  <p className="max-w-xl text-xs text-muted-foreground">
+                    {devinNoticeSanitizer(link.message)}
+                  </p>
                 ) : null}
               </div>
             </div>

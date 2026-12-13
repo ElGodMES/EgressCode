@@ -1,14 +1,16 @@
 import { RegistryContext } from "@effect/atom-react";
 import { minuteTick } from "@egresscode/client-runtime/clock";
 import {
+  AuthProvidersManageScope,
   EnvironmentId,
   officialAcpRegistryIconUrlForAgentId,
+  type ProviderConsumeResetCreditInput,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
   UsageLimitSourceId,
-  type UsageLimitSourceSnapshots,
-  type UsageLimitsReport,
+  UsageLimitSourceSnapshots,
+  UsageLimitsReport,
   type UsageProviderKind,
 } from "@egresscode/contracts";
 import {
@@ -16,7 +18,12 @@ import {
   collectProviderUsageLimits,
   DEVIN_RATE_LIMIT_WINDOW_ID,
 } from "@egresscode/shared/usageLimits";
+import {
+  devinComposerSummaries,
+  devinReportNoticeSanitizer,
+} from "@egresscode/shared/usageLimitsCopy";
 import { Atom, AtomRegistry } from "effect/reactivity";
+import * as Schema from "effect/Schema";
 import { GTProvider } from "gt-react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -38,12 +45,16 @@ import { WorkspacePageContainer } from "../WorkspacePageContainer";
 import { usageLimitsBannerItem } from "../chat/ComposerUsageLimits";
 import { useUsageLimitsPanel } from "../chat/useUsageLimitsPanel";
 import { ThreadDetailsUsage } from "../chat/ThreadDetailsUsage";
-import { UsageLimitsSection } from "./UsageLimits";
+import { ResetCredits, UsageLimitsSection } from "./UsageLimits";
 import { UsageLimitsPooled } from "./UsageLimitsPooled";
 
-const { presentationsAtom } = vi.hoisted(() => ({
+const { presentationsAtom, resetCreditHarness } = vi.hoisted(() => ({
   presentationsAtom: {} as {
     current?: ReturnType<typeof Atom.make<ReadonlyMap<EnvironmentId, unknown>>>;
+  },
+  resetCreditHarness: {
+    scopesByEnvironment: null as ReadonlyMap<EnvironmentId, ReadonlySet<string>> | null,
+    consume: null as ((payload: unknown) => Promise<unknown>) | null,
   },
 }));
 presentationsAtom.current = Atom.make<ReadonlyMap<EnvironmentId, unknown>>(new Map());
@@ -56,10 +67,81 @@ vi.mock(import("../../state/presentation"), () => ({
   } as never,
 }));
 
+vi.mock(import("../../state/session"), async (original) => {
+  const actual = await original();
+  return {
+    ...actual,
+    useEnvironmentScope: (environmentId, scope) =>
+      resetCreditHarness.scopesByEnvironment !== null
+        ? environmentId !== null &&
+          (resetCreditHarness.scopesByEnvironment.get(environmentId)?.has(scope) ?? false)
+        : actual.useEnvironmentScope(environmentId, scope),
+    readEnvironmentScope: (environmentId, scope) =>
+      resetCreditHarness.scopesByEnvironment !== null
+        ? (resetCreditHarness.scopesByEnvironment.get(environmentId)?.has(scope) ?? false)
+        : actual.readEnvironmentScope(environmentId, scope),
+  };
+});
+
+vi.mock(import("../../state/use-atom-command"), async (original) => {
+  const actual = await original();
+  return {
+    ...actual,
+    useAtomCommand: ((command: unknown, options?: unknown) => {
+      if (resetCreditHarness.consume !== null) {
+        const handler = resetCreditHarness.consume;
+        return (value: unknown) => handler(value);
+      }
+      return actual.useAtomCommand(command as never, options as never);
+    }) as typeof actual.useAtomCommand,
+  };
+});
+
 const checkedAt = "2026-10-25T16:00:00.000Z";
 const devinIconUrl = officialAcpRegistryIconUrlForAgentId("devin") ?? undefined;
 const DEVIN_DAILY_WINDOW_ID = "devin-daily";
 const DEVIN_WEEKLY_WINDOW_ID = "devin-weekly";
+
+function PanelHarness({
+  environmentId = EnvironmentId.make("desk"),
+  threadKey = "thread-1",
+  panelKey,
+  providerInstanceId,
+  providers,
+  sources,
+}: {
+  readonly environmentId?: EnvironmentId;
+  readonly threadKey?: string;
+  readonly panelKey?: string;
+  readonly providerInstanceId: ProviderInstanceId;
+  readonly providers: readonly ServerProvider[];
+  readonly sources: UsageLimitSourceSnapshots;
+}) {
+  const panel = useUsageLimitsPanel({
+    environmentId,
+    threadKey,
+    panelKey: panelKey ?? `panel:${providerInstanceId}`,
+    providerInstanceId,
+    providers,
+    sources,
+  });
+  return (
+    <div data-testid="panel-harness">
+      <button type="button" onClick={() => panel.open()}>
+        Open limits
+      </button>
+      {panel.banner ? (
+        <div data-testid="panel-banner" data-banner-id={panel.banner.id}>
+          <div data-testid="panel-description">{panel.banner.description}</div>
+          <button type="button" onClick={panel.banner.onDismiss}>
+            {panel.banner.dismissLabel}
+          </button>
+          <div data-testid="panel-body">{panel.banner.children}</div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 function managedChatGpt(instanceId: string, displayName: string): ServerProvider {
   return {
@@ -1904,40 +1986,7 @@ describe("Devin privacy, stale-reset expiry, and French localization regressions
     const weeklyResetsAt = "2026-11-01T00:00:00.000Z";
     const stopResetsAt = "2026-10-25T16:45:00.000Z";
 
-    function PanelHarness({
-      providerInstanceId,
-      providers,
-      sources,
-    }: {
-      readonly providerInstanceId: ProviderInstanceId;
-      readonly providers: readonly ServerProvider[];
-      readonly sources: UsageLimitSourceSnapshots;
-    }) {
-      const panel = useUsageLimitsPanel({
-        environmentId: deskId,
-        threadKey: "thread-1",
-        panelKey: `panel:${providerInstanceId}`,
-        providerInstanceId,
-        providers,
-        sources,
-      });
-      return (
-        <div data-testid="panel-harness">
-          <button type="button" onClick={() => panel.open()}>
-            Open limits
-          </button>
-          {panel.banner ? (
-            <div data-testid="panel-banner">
-              <div data-testid="panel-description">{panel.banner.description}</div>
-              <button type="button" onClick={panel.banner.onDismiss}>
-                {panel.banner.dismissLabel}
-              </button>
-              <div data-testid="panel-body">{panel.banner.children}</div>
-            </div>
-          ) : null}
-        </div>
-      );
-    }
+    // Uses top-level UsageLimitsPanelHarness.
 
     // 1) Mixed-source generic ACP: Devin row is filtered out, yet original environment sources mask its filename in both account & source diagnostics without touching another environment's filename.
     const genericProvider: ServerProvider = {
@@ -4950,5 +4999,3101 @@ describe("Devin privacy, stale-reset expiry, and French localization regressions
     expect(healthyText).toContain("Session");
     expect(healthyText).toContain("70%");
     expect(healthyText).not.toContain("Unavailable");
+  });
+
+  it("preserves workspace-matching headings and masks structural filenames across canonical, historical, escaped, composite, raw-colon, and email reports with and without original sources", async () => {
+    using _timers = fakeTimers({ now: Date.parse(checkedAt) });
+    const envA = EnvironmentId.make("env-a");
+
+    // Single-account report-only compatibility where label ends with the workspace name.
+    const singleWorkspaceReport: UsageLimitsReport = {
+      createdAt: checkedAt,
+      notices: [],
+      accounts: [
+        {
+          id: "devin:private-secret.json:work",
+          driver: ProviderDriverKind.make("acpRegistry"),
+          usageProviderKind: "devin",
+          label: "Office · Work",
+          limits: {
+            checkedAt,
+            windows: [],
+            unavailable: {
+              reason: "probeFailed",
+              message: "503 reading private-secret.json (private-secret) in work.",
+            },
+          },
+        },
+      ],
+    };
+    const singleItem = usageLimitsBannerItem(
+      "usage-limits:workspace-match-single",
+      singleWorkspaceReport,
+      envA,
+      () => {},
+    );
+    await using screen = await render(
+      <div>
+        <div data-testid="ws-single-desc">{singleItem.description}</div>
+        <div data-testid="ws-single-body">{singleItem.children}</div>
+      </div>,
+    );
+    const singleDescText = screen.getByTestId("ws-single-desc").element().textContent ?? "";
+    const singleBodyText = screen.getByTestId("ws-single-body").element().textContent ?? "";
+    expect(singleDescText).toContain("Devin · Office · Work");
+    expect(singleDescText).not.toContain("private-secret");
+    expect(singleBodyText).toContain("503 reading");
+    expect(singleBodyText).toContain("in work.");
+    expect(singleBodyText).not.toContain("private-secret");
+
+    // Real collected report with source label "Office · Work" and workspaceId "work".
+    const devinProvider = managedDevin({
+      instanceId: "acpRegistry_ws_match",
+      displayName: "Devin",
+      usageProviderKind: "devin",
+      windows: [devinDailyWindow(15)],
+    });
+    const workspaceSources: UsageLimitSourceSnapshots = [
+      {
+        id: UsageLimitSourceId.make("devin"),
+        kind: "cliproxy",
+        label: "Office · Work",
+        checkedAt,
+        accounts: [
+          {
+            id: "private-secret.json",
+            workspaceId: "work",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin",
+            usageLimits: {
+              checkedAt,
+              windows: [devinDailyWindow(20)],
+              resetCredits: { availableCount: 1, nextCreditId: "cred-work-1" },
+            },
+          },
+          {
+            id: "private · mid.json",
+            workspaceId: "work",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin",
+            usageLimits: { checkedAt, windows: [devinDailyWindow(25)] },
+          },
+          {
+            id: "private · opaque:id.json",
+            workspaceId: "work",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin",
+            usageLimits: { checkedAt, windows: [devinDailyWindow(30)] },
+          },
+          {
+            id: "private · opaque%3Aid.json",
+            workspaceId: "work",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin",
+            usageLimits: { checkedAt, windows: [devinDailyWindow(35)] },
+          },
+          {
+            id: "alice@example.com",
+            workspaceId: "work",
+            email: "alice@example.com",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin",
+            usageLimits: { checkedAt, windows: [devinDailyWindow(40)] },
+          },
+        ],
+      },
+      {
+        id: UsageLimitSourceId.make("source:east"),
+        kind: "cliproxy",
+        label: "East · Work",
+        checkedAt,
+        accounts: [
+          {
+            id: "colon-src-secret.json",
+            workspaceId: "work",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin",
+            usageLimits: { checkedAt, windows: [devinDailyWindow(45)] },
+          },
+        ],
+      },
+    ];
+    const collected = collectProviderUsageLimits(
+      devinProvider.instanceId,
+      [devinProvider],
+      workspaceSources,
+      Date.parse(checkedAt),
+    );
+    expect(collected).not.toBeNull();
+
+    const makeDiagAccount = (
+      id: string,
+      label: string,
+      message: string,
+    ): UsageLimitsReport["accounts"][number] => ({
+      id,
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin",
+      label,
+      limits: {
+        checkedAt,
+        windows: [],
+        unavailable: { reason: "probeFailed", message },
+      },
+    });
+    const collectedBeforeSnapshot = collected!.accounts.map((account) => ({
+      id: account.id,
+      resetCreditInput: account.resetCreditInput,
+    }));
+    expect(
+      collected!.accounts.find((account) => account.id === "devin:private-secret.json:work")
+        ?.resetCreditInput,
+    ).toEqual({
+      sourceId: UsageLimitSourceId.make("devin"),
+      accountId: "private-secret.json",
+      creditId: "cred-work-1",
+    });
+
+    const diagnosticReport: UsageLimitsReport = {
+      createdAt: checkedAt,
+      notices: [],
+      accounts: [
+        makeDiagAccount(
+          "devin:private-secret.json:work",
+          "Office · Work",
+          "503 reading private-secret.json and private-secret in work.",
+        ),
+        makeDiagAccount(
+          "devin:private · mid.json:work",
+          "Office · Work",
+          "503 reading private · mid.json and private · mid in work.",
+        ),
+        makeDiagAccount(
+          "devin:private · opaque%3Aid.json:work",
+          "Office · Work",
+          "503 reading private · opaque:id.json and private · opaque:id in work.",
+        ),
+        makeDiagAccount(
+          "devin:private · opaque%253Aid.json:work",
+          "Office · Work",
+          "503 reading private · opaque%3Aid.json and private · opaque%3Aid in work.",
+        ),
+        makeDiagAccount(
+          "devin:private:raw.json:work",
+          "Office · Work",
+          "503 reading private:raw.json and private:raw in work.",
+        ),
+        makeDiagAccount(
+          "devin:opaque-stem:work",
+          "Office · Work",
+          "503 reading opaque-stem in work.",
+        ),
+        makeDiagAccount(
+          "devin:alice@example.com:work",
+          "Office · Work · alice@example.com",
+          "503 for alice@example.com in work.",
+        ),
+        makeDiagAccount(
+          "hub:hub-secret.json:work",
+          "Hub · Work",
+          "503 reading hub-secret.json and hub-secret in work.",
+        ),
+        makeDiagAccount(
+          "source%3Aeast:colon-src-secret.json:work",
+          "East · Work",
+          "503 reading colon-src-secret.json and colon-src-secret in work.",
+        ),
+        makeDiagAccount(
+          "hub:private · opaque:legacy.json:work",
+          "Hub · Work",
+          "503 reading private · opaque:legacy.json and private · opaque:legacy in work.",
+        ),
+        makeDiagAccount(
+          "hub:safe-control.json:work",
+          "Office · Team Lead",
+          "503 reading safe-control.json in work.",
+        ),
+        makeDiagAccount(
+          "devin:hub:prefixed-secret.json:work",
+          "Prefixed · Work",
+          "503 reading prefixed-secret.json and prefixed-secret in work.",
+        ),
+        makeDiagAccount(
+          "devin:devin:double-devin-secret.json:work",
+          "Double · Work",
+          "503 reading double-devin-secret.json and double-devin-secret in work.",
+        ),
+        makeDiagAccount(
+          "devin:desk:hub:env-prefixed-secret.json:work",
+          "EnvPrefixed · Work",
+          "503 reading env-prefixed-secret.json and env-prefixed-secret in work.",
+        ),
+        makeDiagAccount(
+          "devin:hub:prefixed:raw.json:work",
+          "PrefixedRaw · Work",
+          "503 reading prefixed:raw.json and prefixed:raw in work.",
+        ),
+        makeDiagAccount(
+          "devin:hub:prefixed-opaque:work",
+          "PrefixedOpaque · Work",
+          "503 reading prefixed-opaque in work.",
+        ),
+      ],
+    };
+    const diagBeforeSnapshot = diagnosticReport.accounts.map((account) => ({
+      id: account.id,
+      resetCreditInput: account.resetCreditInput,
+    }));
+
+    for (const sourcesArg of [undefined, workspaceSources] as const) {
+      const collectedItem = usageLimitsBannerItem(
+        sourcesArg ? "usage-limits:ws-collected-sources" : "usage-limits:ws-collected-report-only",
+        collected!,
+        envA,
+        () => {},
+        undefined,
+        sourcesArg,
+      );
+      const diagItem = usageLimitsBannerItem(
+        sourcesArg ? "usage-limits:ws-with-sources" : "usage-limits:ws-report-only",
+        diagnosticReport,
+        envA,
+        () => {},
+        undefined,
+        sourcesArg,
+      );
+      await screen.rerender(
+        <div>
+          <div data-testid="ws-collected-composer">{collectedItem.children}</div>
+          <div data-testid="ws-combined-composer">{diagItem.children}</div>
+        </div>,
+      );
+      const collectedText = screen.getByTestId("ws-collected-composer").element().textContent ?? "";
+      expect(collectedText).toContain("Devin · Office · Work (1)");
+      expect(collectedText).toContain("Devin · East · Work");
+      expect(collectedText).not.toContain("private-secret");
+      expect(collectedText).not.toContain("private · mid");
+      expect(collectedText).not.toContain("private · opaque:id");
+      expect(collectedText).not.toContain("private · opaque%3Aid");
+      expect(collectedText).not.toContain("colon-src-secret");
+      expect(collectedText).not.toContain("alice@example.com");
+
+      const text = screen.getByTestId("ws-combined-composer").element().textContent ?? "";
+      expect(text).toContain("Devin · Office · Work (1)");
+      expect(text).toContain("Devin · Hub · Work (1)");
+      expect(text).toContain("Devin · Hub · Work (2)");
+      expect(text).toContain("Devin · East · Work");
+      expect(text).toContain("Devin · Office · Team Lead");
+      expect(text).toContain("Devin · Prefixed · Work");
+      expect(text).toContain("Devin · Double · Work");
+      expect(text).toContain("Devin · EnvPrefixed · Work");
+      expect(text).toContain("Devin · PrefixedRaw · Work");
+      expect(text).toContain("Devin · PrefixedOpaque · Work");
+      expect(text).toContain("503 for AE in work.");
+      expect(text).not.toContain("private-secret");
+      expect(text).not.toContain("private · mid");
+      expect(text).not.toContain("private · opaque:id");
+      expect(text).not.toContain("private · opaque%3Aid");
+      expect(text).not.toContain("private:raw");
+      expect(text).not.toContain("opaque-stem");
+      expect(text).not.toContain("hub-secret");
+      expect(text).not.toContain("colon-src-secret");
+      expect(text).not.toContain("private · opaque:legacy");
+      expect(text).not.toContain("safe-control");
+      expect(text).not.toContain("prefixed-secret");
+      expect(text).not.toContain("double-devin-secret");
+      expect(text).not.toContain("env-prefixed-secret");
+      expect(text).not.toContain("prefixed:raw");
+      expect(text).not.toContain("prefixed-opaque");
+      expect(text).not.toContain("alice@example.com");
+      await expect
+        .element(screen.getByRole("button", { name: "Toggle account label visibility" }).first())
+        .toBeVisible();
+    }
+    expect(
+      collected!.accounts.map((account) => ({
+        id: account.id,
+        resetCreditInput: account.resetCreditInput,
+      })),
+    ).toEqual(collectedBeforeSnapshot);
+    expect(
+      diagnosticReport.accounts.map((account) => ({
+        id: account.id,
+        resetCreditInput: account.resetCreditInput,
+      })),
+    ).toEqual(diagBeforeSnapshot);
+
+    // Real collected rows with .json workspaces and source IDs such as devin, hub, crew.json, and org:west.
+    const jsonWorkspaceSources: UsageLimitSourceSnapshots = [
+      {
+        id: UsageLimitSourceId.make("devin"),
+        kind: "cliproxy",
+        label: "Office · Work",
+        checkedAt,
+        accounts: [
+          {
+            id: "private-secret.json",
+            workspaceId: "work.json",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin",
+            usageLimits: {
+              checkedAt,
+              windows: [devinDailyWindow(20)],
+              resetCredits: { availableCount: 1, nextCreditId: "cred-ws-json-1" },
+            },
+          },
+        ],
+      },
+      {
+        id: UsageLimitSourceId.make("hub"),
+        kind: "cliproxy",
+        label: "Hub",
+        checkedAt,
+        accounts: [
+          {
+            id: "private-secret.json",
+            workspaceId: "work.json",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin",
+            usageLimits: {
+              checkedAt,
+              windows: [],
+              unavailable: {
+                reason: "probeFailed",
+                message: "503 reading private-secret.json (private-secret) in work.json.",
+              },
+            },
+          },
+        ],
+      },
+      {
+        id: UsageLimitSourceId.make("crew.json"),
+        kind: "cliproxy",
+        label: "crew.json",
+        checkedAt,
+        accounts: [
+          {
+            id: "opaque-stem",
+            workspaceId: "work.json",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin",
+            usageLimits: {
+              checkedAt,
+              windows: [],
+              unavailable: {
+                reason: "probeFailed",
+                message: "503 reading opaque-stem in work.json.",
+              },
+            },
+          },
+        ],
+      },
+      {
+        id: UsageLimitSourceId.make("org:west"),
+        kind: "cliproxy",
+        label: "Org West",
+        checkedAt,
+        accounts: [
+          {
+            id: "private-secret.json",
+            workspaceId: "org:work.json",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin",
+            usageLimits: {
+              checkedAt,
+              windows: [],
+              unavailable: {
+                reason: "probeFailed",
+                message: "503 reading private-secret.json in org:work.json.",
+              },
+            },
+          },
+        ],
+      },
+    ];
+    const jsonCollected = collectProviderUsageLimits(
+      devinProvider.instanceId,
+      [devinProvider],
+      jsonWorkspaceSources,
+      Date.parse(checkedAt),
+    );
+    expect(jsonCollected).not.toBeNull();
+    const jsonCollectedSnapshot = jsonCollected!.accounts.map((account) => ({
+      id: account.id,
+      resetCreditInput: account.resetCreditInput,
+    }));
+    const devinJsonRow = jsonCollected!.accounts.find(
+      (account) => account.id === "devin:private-secret.json:work.json",
+    );
+    expect(devinJsonRow?.resetCreditInput).toEqual({
+      sourceId: UsageLimitSourceId.make("devin"),
+      accountId: "private-secret.json",
+      creditId: "cred-ws-json-1",
+    });
+
+    const collectedIsolatedChecks: ReadonlyArray<{
+      readonly id: string;
+      readonly expectHeading: string;
+      readonly expectKeep?: string;
+      readonly expectHidden: readonly string[];
+    }> = [
+      {
+        id: "devin:private-secret.json:work.json",
+        expectHeading: "Devin · Office · Work",
+        expectHidden: ["private-secret"],
+      },
+      {
+        id: "hub:private-secret.json:work.json",
+        expectHeading: "Devin · Hub",
+        expectKeep: "in work.json.",
+        expectHidden: ["private-secret"],
+      },
+      {
+        id: "crew.json:opaque-stem:work.json",
+        expectHeading: "Devin · crew.json",
+        expectKeep: "in work.json.",
+        expectHidden: ["opaque-stem"],
+      },
+      {
+        id: "org%3Awest:private-secret.json:org%3Awork.json",
+        expectHeading: "Devin · Org West",
+        expectKeep: "in org:work.json.",
+        expectHidden: ["private-secret"],
+      },
+    ];
+    for (const check of collectedIsolatedChecks) {
+      const account = jsonCollected!.accounts.find((entry) => entry.id === check.id);
+      expect(account, `missing collected account ${check.id}`).toBeDefined();
+      const singleCollectedReport: UsageLimitsReport = {
+        createdAt: checkedAt,
+        notices: [],
+        accounts: [account!],
+      };
+      for (const sourcesArg of [undefined, jsonWorkspaceSources] as const) {
+        const item = usageLimitsBannerItem(
+          `usage-limits:json-collected:${check.id}:${sourcesArg ? "src" : "rep"}`,
+          singleCollectedReport,
+          envA,
+          () => {},
+          undefined,
+          sourcesArg,
+        );
+        await screen.rerender(
+          <div>
+            <div data-testid="iso-desc">{item.description}</div>
+            <div data-testid="iso-body">{item.children}</div>
+          </div>,
+        );
+        const desc = screen.getByTestId("iso-desc").element().textContent ?? "";
+        const body = screen.getByTestId("iso-body").element().textContent ?? "";
+        expect(desc).toContain(check.expectHeading);
+        if (check.expectKeep) expect(body).toContain(check.expectKeep);
+        for (const hidden of check.expectHidden) {
+          expect(desc).not.toContain(hidden);
+          expect(body).not.toContain(hidden);
+        }
+      }
+    }
+    expect(
+      jsonCollected!.accounts.map((account) => ({
+        id: account.id,
+        resetCreditInput: account.resetCreditInput,
+      })),
+    ).toEqual(jsonCollectedSnapshot);
+
+    // Isolated single-account reports so sibling rows cannot mask diagnostics.
+    const isolatedCases: ReadonlyArray<{
+      readonly id: string;
+      readonly label: string;
+      readonly message: string;
+      readonly expectHeading: string;
+      readonly expectKeep: string;
+      readonly expectHidden: readonly string[];
+      readonly sources?: UsageLimitSourceSnapshots;
+    }> = [
+      {
+        id: "devin:private-secret.json:work.json",
+        label: "Office · Work",
+        message: "503 reading private-secret.json (private-secret) in work.json.",
+        expectHeading: "Devin · Office · Work",
+        expectKeep: "in work.json.",
+        expectHidden: ["private-secret"],
+      },
+      {
+        id: "devin:private-secret.json:work.json",
+        label: "Office · work.json",
+        message: "503 reading private-secret.json (private-secret) in work.json.",
+        expectHeading: "Devin · Office · work.json",
+        expectKeep: "in work.json.",
+        expectHidden: ["private-secret"],
+      },
+      {
+        id: "hub:private-secret.json:work.json",
+        label: "Office · work.json",
+        message: "503 reading private-secret.json (private-secret) in work.json.",
+        expectHeading: "Devin · Office · work.json",
+        expectKeep: "in work.json.",
+        expectHidden: ["private-secret"],
+      },
+      {
+        id: "devin:opaque-stem:work",
+        label: "Office · Work",
+        message: "503 reading opaque-stem in work.",
+        expectHeading: "Devin · Office · Work",
+        expectKeep: "in work.",
+        expectHidden: ["opaque-stem"],
+      },
+      {
+        id: "devin:opaque-stem:work.json",
+        label: "Office · work.json",
+        message: "503 reading opaque-stem in work.json.",
+        expectHeading: "Devin · Office · work.json",
+        expectKeep: "in work.json.",
+        expectHidden: ["opaque-stem"],
+      },
+      {
+        id: "devin:hub:prefixed-opaque",
+        label: "Hub · prefixed-opaque",
+        message: "503 reading prefixed-opaque.",
+        expectHeading: "Devin · Hub",
+        expectKeep: "503 reading",
+        expectHidden: ["prefixed-opaque"],
+      },
+      {
+        id: "devin:hub:prefixed-opaque",
+        label: "PrefixedOpaque · Work",
+        message: "503 reading prefixed-opaque.",
+        expectHeading: "Devin · PrefixedOpaque · Work",
+        expectKeep: "503 reading",
+        expectHidden: ["prefixed-opaque"],
+      },
+      {
+        id: "devin:hub:prefixed-opaque:work.json",
+        label: "Office · work.json",
+        message: "503 reading prefixed-opaque in work.json.",
+        expectHeading: "Devin · Office · work.json",
+        expectKeep: "in work.json.",
+        expectHidden: ["prefixed-opaque"],
+      },
+      {
+        id: "devin:main:hub:prefixed-opaque",
+        label: "Hub · prefixed-opaque",
+        message: "503 reading prefixed-opaque.",
+        expectHeading: "Devin · Hub",
+        expectKeep: "503 reading",
+        expectHidden: ["prefixed-opaque"],
+      },
+      {
+        id: "devin:main:hub:prefixed-opaque",
+        label: "Office · Work",
+        message: "503 reading prefixed-opaque.",
+        expectHeading: "Devin · Office · Work",
+        expectKeep: "503 reading",
+        expectHidden: ["prefixed-opaque"],
+      },
+      {
+        id: "devin:main:hub:prefixed-opaque:work.json",
+        label: "Office · work.json",
+        message: "503 reading prefixed-opaque in work.json.",
+        expectHeading: "Devin · Office · work.json",
+        expectKeep: "in work.json.",
+        expectHidden: ["prefixed-opaque"],
+      },
+      {
+        id: "devin:https://hub.example:2026-private.json:work",
+        label: "Office · Work",
+        message: "503 reading 2026-private.json (2026-private) in work.",
+        expectHeading: "Devin · Office · Work",
+        expectKeep: "in work.",
+        expectHidden: ["2026-private", "2026"],
+      },
+      {
+        id: "devin:https://hub.example:8443/api:2026-private.json:work.json",
+        label: "Office · work.json",
+        message: "503 reading 2026-private.json (2026-private) in work.json.",
+        expectHeading: "Devin · Office · work.json",
+        expectKeep: "in work.json.",
+        expectHidden: ["2026-private", "2026"],
+      },
+      {
+        id: "devin:https://[2001:db8::1]:8443/hub:2026-private.json:work.json",
+        label: "Office · Work",
+        message: "503 reading 2026-private.json (2026-private) in work.json.",
+        expectHeading: "Devin · Office · Work",
+        expectKeep: "in work.json.",
+        expectHidden: ["2026-private", "2026"],
+      },
+      {
+        id: "devin:https://hub.example::8080:work",
+        label: "Office · 8080",
+        message: "503 reading /creds/8080 in work.",
+        expectHeading: "Devin · Office",
+        expectKeep: "in work.",
+        expectHidden: ["8080"],
+      },
+      {
+        id: "devin:private · opaque%253Aid.json:work.json",
+        label: "Office · Work",
+        message:
+          "503 reading private · opaque%3Aid.json beside private · opaque:id.json in work.json.",
+        expectHeading: "Devin · Office · Work",
+        expectKeep: "beside private · opaque:id.json in work.json.",
+        expectHidden: ["opaque%3Aid"],
+      },
+      {
+        id: "devin:alice.json:zone-1",
+        label: "Office · Zone-1",
+        message:
+          "503 reading alice.json. Try again in zone-1. Error reading a response. Check the account rate.",
+        expectHeading: "Devin · Office · Zone-1",
+        expectKeep:
+          "503 reading ••••••. Try again in zone-1. Error reading a response. Check the account rate.",
+        expectHidden: ["alice"],
+      },
+      {
+        id: "devin:devin:alice.json:zone-1",
+        label: "Office · Zone-1",
+        message:
+          "503 while reading alice.json (permission denied). Try again in zone-1. Check the account rate.",
+        expectHeading: "Devin · Office · Zone-1",
+        expectKeep:
+          "503 while reading •••••• (permission denied). Try again in zone-1. Check the account rate.",
+        expectHidden: ["alice"],
+      },
+      {
+        id: "devin:alice.json:zone-1",
+        label: "Office · Unrelated Alias",
+        message: '503 reading "alice.json" and ./alice.json in zone-1.',
+        expectHeading: "Devin · Office · Unrelated Alias",
+        expectKeep: '503 reading "••••••" and ./•••••• in zone-1.',
+        expectHidden: ["alice"],
+      },
+      {
+        id: "devin:org%3Awest:alice.json",
+        label: "Office · alice",
+        message: "503 reading alice.json. Try again in work.json. Error reading a response.",
+        expectHeading: "Devin · Office",
+        expectKeep: "503 reading ••••••. Try again in work.json. Error reading a response.",
+        expectHidden: ["alice"],
+      },
+      {
+        id: "devin:main:org%3Awest:alice.json",
+        label: "Office · alice",
+        message: "503 while reading alice.json (permission denied). Check the account rate.",
+        expectHeading: "Devin · Office",
+        expectKeep: "503 while reading •••••• (permission denied). Check the account rate.",
+        expectHidden: ["alice"],
+      },
+      {
+        id: "devin:devin%3Aroot:alice.json",
+        label: "Office · alice",
+        message: "503 reading ./alice.json. Retry a moment later.",
+        expectHeading: "Devin · Office",
+        expectKeep: "503 reading ./••••••. Retry a moment later.",
+        expectHidden: ["alice"],
+      },
+      {
+        id: "devin:hub.1:x.json",
+        label: "Office · x",
+        message: "503 reading x.json. 503 reading x. Try again in work.json.",
+        expectHeading: "Devin · Office",
+        expectKeep: "503 reading ••••••. 503 reading ••••••. Try again in work.json.",
+        expectHidden: ["x.json"],
+      },
+      {
+        id: "devin:hub.1:a.json",
+        label: "Office · a",
+        message:
+          "503 reading a.json. 503 reading a. Error reading a response. Check the account rate.",
+        expectHeading: "Devin · Office",
+        expectKeep:
+          "503 reading ••••••. 503 reading ••••••. Error reading a response. Check the account rate.",
+        expectHidden: ["a.json"],
+      },
+      {
+        id: "devin:crew.json:prefixed-opaque",
+        label: "Office · prefixed-opaque",
+        message: "503 reading prefixed-opaque. Try again in work.json.",
+        expectHeading: "Devin · Office",
+        expectKeep: "503 reading ••••••. Try again in work.json.",
+        expectHidden: ["prefixed-opaque"],
+      },
+      {
+        id: "devin:org%3Awest:alice.json",
+        label: "Office · Unrelated Alias",
+        message:
+          '503 reading alice.json. 503 while reading alice.json (permission denied). 503 reading "alice.json". 503 reading ./alice.json. Try again in work.json. Error reading a response. Check the account rate.',
+        expectHeading: "Devin · Office · Unrelated Alias",
+        expectKeep:
+          '503 reading ••••••. 503 while reading •••••• (permission denied). 503 reading "••••••". 503 reading ./••••••. Try again in work.json. Error reading a response. Check the account rate.',
+        expectHidden: ["alice"],
+      },
+      {
+        id: "devin:crew.json:prefixed-opaque",
+        label: "Office · Unrelated Alias",
+        message:
+          '503 reading prefixed-opaque. 503 while reading prefixed-opaque (permission denied). 503 reading "prefixed-opaque". 503 reading ./prefixed-opaque. Try again in zone-1. Error reading a response. Check the account rate.',
+        expectHeading: "Devin · Office · Unrelated Alias",
+        expectKeep:
+          '503 reading ••••••. 503 while reading •••••• (permission denied). 503 reading "••••••". 503 reading ./••••••. Try again in zone-1. Error reading a response. Check the account rate.',
+        expectHidden: ["prefixed-opaque"],
+      },
+      {
+        id: "devin:main:hub.1:a.json",
+        label: "Office · Unrelated Alias",
+        message:
+          '503 reading a.json. 503 while reading a.json (permission denied). 503 reading "a.json". 503 reading ./a.json. Try again in work.json. Error reading a response. Check the account rate.',
+        expectHeading: "Devin · Office · Unrelated Alias",
+        expectKeep:
+          '503 reading ••••••. 503 while reading •••••• (permission denied). 503 reading "••••••". 503 reading ./••••••. Try again in work.json. Error reading a response. Check the account rate.',
+        expectHidden: ["a.json"],
+      },
+      {
+        id: "devin:a.json:work.json",
+        label: "Office · Work.json",
+        message:
+          '503 reading a.json. 503 reading "a". Try again in work.json. Error reading a response. Check the account rate.',
+        expectHeading: "Devin · Office · Work.json",
+        expectKeep:
+          '503 reading ••••••. 503 reading "••••••". Try again in work.json. Error reading a response. Check the account rate.',
+        expectHidden: ["a.json"],
+      },
+      {
+        id: "devin:hub:alpha.json",
+        label: "Office · alpha.json",
+        message: "503 reading alpha.json. Try again in work.json.",
+        expectHeading: "Devin · Office",
+        expectKeep: "503 reading ••••••. Try again in work.json.",
+        expectHidden: ["alpha.json"],
+      },
+      {
+        id: "devin:org%3Awest:alice.json",
+        label: "Office · Unrelated Alias",
+        message: "503 for alice.json in work.json. Error reading a response.",
+        expectHeading: "Devin · Office · Unrelated Alias",
+        expectKeep: "503 for •••••• in work.json. Error reading a response.",
+        expectHidden: ["alice"],
+        sources: [
+          {
+            id: UsageLimitSourceId.make("org:west"),
+            kind: "cliproxy",
+            label: "Office",
+            checkedAt,
+            accounts: [
+              {
+                id: "alice.json",
+                driver: ProviderDriverKind.make("acpRegistry"),
+                usageProviderKind: "devin",
+                usageLimits: { checkedAt, windows: [] },
+              },
+            ],
+          },
+        ],
+      },
+    ];
+    for (const [index, entry] of isolatedCases.entries()) {
+      const singleCaseReport: UsageLimitsReport = {
+        createdAt: checkedAt,
+        notices: [],
+        accounts: [makeDiagAccount(entry.id, entry.label, entry.message)],
+      };
+      const item = usageLimitsBannerItem(
+        `usage-limits:isolated:${index}`,
+        singleCaseReport,
+        envA,
+        () => {},
+        undefined,
+        entry.sources,
+      );
+      await screen.rerender(
+        <div>
+          <div data-testid="iso-desc">{item.description}</div>
+          <div data-testid="iso-body">{item.children}</div>
+        </div>,
+      );
+      const desc = screen.getByTestId("iso-desc").element().textContent ?? "";
+      const body = screen.getByTestId("iso-body").element().textContent ?? "";
+      expect(desc, `case ${index} (${entry.id}) heading`).toBe(entry.expectHeading);
+      expect(body, `case ${index} (${entry.id}) keep`).toContain(entry.expectKeep);
+      for (const hidden of entry.expectHidden) {
+        expect(desc, `case ${index} (${entry.id}) desc hide ${hidden}`).not.toContain(hidden);
+        expect(body, `case ${index} (${entry.id}) body hide ${hidden}`).not.toContain(hidden);
+      }
+    }
+  });
+
+  it("sanitizes external provider dashboard card messages from selected environments with Devin visible and hidden while preserving grouping, eligibility, ChatGPT copy, and URLs", async () => {
+    using _timers = fakeTimers({ now: Date.parse(checkedAt) });
+    const envA = EnvironmentId.make("env-a");
+    const envB = EnvironmentId.make("env-b");
+    const externalUrl = "https://dashboard.example.com/usage";
+
+    const externalA: ServerProvider = {
+      instanceId: ProviderInstanceId.make("acpRegistry_ext_a"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "acpRegistry",
+      displayName: "Generic Ext A",
+      enabled: true,
+      installed: true,
+      version: "1.0.0",
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt,
+      models: [],
+      slashCommands: [],
+      skills: [],
+      usageLimits: {
+        checkedAt,
+        windows: [],
+        externalUsage: { label: "External Dashboard", url: externalUrl },
+      },
+    };
+    const externalB: ServerProvider = {
+      ...externalA,
+      instanceId: ProviderInstanceId.make("acpRegistry_ext_b"),
+      displayName: "Generic Ext B",
+      usageLimits: {
+        checkedAt,
+        windows: [],
+        unavailable: {
+          reason: "probeFailed",
+          message:
+            "External 503 reading private-secret.json (private-secret) for alice@example.com near env-b-secret.json.",
+        },
+        externalUsage: { label: "External Dashboard", url: externalUrl },
+      },
+    };
+    const signedOutExternal: ServerProvider = {
+      ...externalA,
+      instanceId: ProviderInstanceId.make("acpRegistry_ext_signed_out"),
+      displayName: "Signed Out Ext",
+      auth: { status: "unauthenticated" },
+      usageLimits: {
+        checkedAt,
+        windows: [],
+        unavailable: { reason: "probeFailed", message: "Should not render." },
+        externalUsage: {
+          label: "Signed Out Dashboard",
+          url: "https://signedout.example.com/usage",
+        },
+      },
+    };
+    const chatGpt = managedChatGpt("chatgpt_ext_card", "ChatGPT Work");
+
+    const registry = AtomRegistry.make();
+    registry.set(
+      presentationsAtom.current!,
+      new Map([
+        [
+          envA,
+          {
+            entry: { target: { label: "Env A" } },
+            serverConfig: {
+              providers: [externalA, externalB, signedOutExternal, chatGpt],
+              usageLimitSources: [
+                {
+                  id: UsageLimitSourceId.make("devin"),
+                  kind: "cliproxy",
+                  label: "Office · Work",
+                  checkedAt,
+                  accounts: [
+                    {
+                      id: "private-secret.json",
+                      workspaceId: "work",
+                      driver: ProviderDriverKind.make("acpRegistry"),
+                      usageProviderKind: "devin",
+                      usageLimits: { checkedAt, windows: [devinDailyWindow(20)] },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+        [
+          envB,
+          {
+            entry: { target: { label: "Env B" } },
+            serverConfig: {
+              providers: [],
+              usageLimitSources: [
+                {
+                  id: UsageLimitSourceId.make("hub-b"),
+                  kind: "cliproxy",
+                  label: "Hub B",
+                  checkedAt,
+                  accounts: [
+                    {
+                      id: "env-b-secret.json",
+                      driver: ProviderDriverKind.make("acpRegistry"),
+                      usageProviderKind: "devin",
+                      usageLimits: { checkedAt, windows: [devinDailyWindow(10)] },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      ]),
+    );
+
+    const findCard = (container: Element, heading: string) =>
+      Array.from(container.querySelectorAll("section")).find((section) =>
+        section.querySelector("h2")?.textContent?.includes(heading),
+      );
+
+    await using screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <UsageLimitsSection
+          selectedEnvironmentIds={new Set([envA])}
+          hiddenProviders={new Set()}
+          now={Date.parse(checkedAt)}
+        />
+      </RegistryContext.Provider>,
+    );
+
+    for (const hiddenProviders of [
+      new Set<UsageProviderKind>(),
+      new Set<UsageProviderKind>(["devin"]),
+    ]) {
+      await screen.rerender(
+        <RegistryContext.Provider value={registry}>
+          <UsageLimitsSection
+            selectedEnvironmentIds={new Set([envA])}
+            hiddenProviders={hiddenProviders}
+            now={Date.parse(checkedAt)}
+          />
+        </RegistryContext.Provider>,
+      );
+      const extCard = findCard(screen.container, "External Dashboard");
+      expect(extCard).toBeDefined();
+      const extText = extCard?.textContent ?? "";
+      expect(extText).toContain("Generic Ext A on Env A, Generic Ext B on Env A");
+      expect(extText).toContain("External 503 reading");
+      expect(extText).toContain("for AE near env-b-secret.json.");
+      expect(extText).toContain("Manage usage");
+      expect(extText).not.toContain("private-secret");
+      expect(extText).not.toContain("alice@example.com");
+
+      const chatGptCard = findCard(screen.container, "ChatGPT usage");
+      expect(chatGptCard).toBeDefined();
+      expect(chatGptCard?.textContent).toContain("ChatGPT Work on Env A");
+      expect(chatGptCard?.textContent).toContain(
+        "View usage in ChatGPT with your connected account.",
+      );
+      expect(findCard(screen.container, "Signed Out Dashboard")).toBeUndefined();
+    }
+
+    // Selecting both envA and envB masks both selected environments' filenames inside the card.
+    await screen.rerender(
+      <RegistryContext.Provider value={registry}>
+        <UsageLimitsSection
+          selectedEnvironmentIds={new Set([envA, envB])}
+          hiddenProviders={new Set(["devin"])}
+          now={Date.parse(checkedAt)}
+        />
+      </RegistryContext.Provider>,
+    );
+    const bothEnvCard = findCard(screen.container, "External Dashboard");
+    expect(bothEnvCard).toBeDefined();
+    const bothEnvText = bothEnvCard?.textContent ?? "";
+    expect(bothEnvText).toContain("External 503 reading");
+    expect(bothEnvText).toContain("for AE near");
+    expect(bothEnvText).not.toContain("private-secret");
+    expect(bothEnvText).not.toContain("env-b-secret");
+  });
+
+  it("rebuilds open useUsageLimitsPanel Devin reports at exact raw deadlines across stale refreshes, earlier replacements, dismissal timer cleanup, reopening and provider isolation", async () => {
+    const startMs = Date.parse("2026-10-25T16:00:00.000Z");
+    const wholeResetAt = "2026-10-25T16:00:30.000Z";
+    const modelResetAt = "2026-10-25T16:00:45.000Z";
+    const dailyResetsAt = "2026-10-26T00:00:00.000Z";
+    const weeklyResetsAt = "2026-11-01T00:00:00.000Z";
+    using _timers = fakeTimers({ now: startMs });
+
+    const deskId = EnvironmentId.make("desk");
+    const devinWholeId = ProviderInstanceId.make("acpRegistry_devin_whole");
+    const devinModelId = ProviderInstanceId.make("acpRegistry_devin_model");
+    const codexId = ProviderInstanceId.make("codex_isolated");
+
+    const buildProviders = (
+      wholeDeadline = wholeResetAt,
+      modelDeadline = modelResetAt,
+      includeCredits = true,
+    ): readonly ServerProvider[] => [
+      {
+        instanceId: devinWholeId,
+        driver: ProviderDriverKind.make("acpRegistry"),
+        usageProviderKind: "devin",
+        displayName: "Devin Whole",
+        enabled: true,
+        installed: true,
+        version: "1.0.0",
+        status: "ready",
+        auth: { status: "authenticated", email: "devin-live@example.com" },
+        checkedAt,
+        models: [],
+        slashCommands: [],
+        skills: [],
+        usageLimits: {
+          checkedAt: "2026-10-25T15:55:00.000Z",
+          credentialFingerprint: "fp-devin-live",
+          windows: [
+            devinDailyWindow(20, dailyResetsAt),
+            devinRateLimitWindow({ resetsAt: wholeDeadline }),
+          ],
+          ...(includeCredits ? { resetCredits: { availableCount: 2 } } : {}),
+        },
+      },
+      {
+        instanceId: devinModelId,
+        driver: ProviderDriverKind.make("acpRegistry"),
+        usageProviderKind: "devin",
+        displayName: "Devin Model",
+        enabled: true,
+        installed: true,
+        version: "1.0.0",
+        status: "ready",
+        auth: { status: "unknown" },
+        checkedAt,
+        models: [],
+        slashCommands: [],
+        skills: [],
+        usageLimits: {
+          checkedAt: "2026-10-25T15:58:00.000Z",
+          credentialFingerprint: "fp-devin-live",
+          windows: [
+            devinDailyWindow(35, dailyResetsAt),
+            devinWeeklyWindow(45, weeklyResetsAt),
+            devinRateLimitWindow({ resetsAt: modelDeadline, modelIds: ["swe-2"] }),
+          ],
+        },
+      },
+      {
+        instanceId: codexId,
+        driver: ProviderDriverKind.make("codex"),
+        displayName: "Codex",
+        enabled: true,
+        installed: true,
+        version: "1.0.0",
+        status: "ready",
+        auth: { status: "authenticated", email: "codex@example.com" },
+        checkedAt,
+        models: [],
+        slashCommands: [],
+        skills: [],
+        usageLimits: {
+          checkedAt,
+          windows: [
+            {
+              id: "five_hour",
+              kind: "session",
+              label: "5h",
+              usedPercent: 15,
+              resetsAt: dailyResetsAt,
+            },
+          ],
+        },
+      },
+    ];
+
+    const buildSources = (includeCredits = true): UsageLimitSourceSnapshots => [
+      {
+        id: UsageLimitSourceId.make("devin-live-hub"),
+        kind: "cliproxy",
+        label: "CLI Proxy",
+        checkedAt,
+        error: "Notice mentioning secret-devin-live.json in hub sync.",
+        accounts: [
+          {
+            id: "secret-devin-live.json",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin",
+            email: "devin-live@example.com",
+            usageLimits: {
+              checkedAt: "2026-10-25T15:57:00.000Z",
+              credentialFingerprint: "fp-devin-live",
+              windows: [],
+              ...(includeCredits
+                ? { resetCredits: { availableCount: 2, nextCreditId: "hub-live-credit" } }
+                : {}),
+            },
+          },
+        ],
+      },
+    ];
+
+    // 1) Timer cleanup & Enter dismissal before expiry: verifies exact deadline timer and minuteTick cleanup.
+    let activeMinuteSubscribers = 0;
+    const realMinuteSubscribe = minuteTick.subscribe;
+    const minuteSpy = vi.spyOn(minuteTick, "subscribe").mockImplementation((listener) => {
+      activeMinuteSubscribers += 1;
+      const unsubscribe = realMinuteSubscribe(listener);
+      return () => {
+        activeMinuteSubscribers -= 1;
+        unsubscribe();
+      };
+    });
+    const activeDeadlineTimers = new Set<unknown>();
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+      fn: TimerHandler,
+      delay?: number,
+      ...args: unknown[]
+    ) => {
+      const id = realSetTimeout(fn, delay, ...args);
+      if (typeof delay === "number" && delay >= 20_000 && delay <= 35_000) {
+        activeDeadlineTimers.add(id);
+      }
+      return id;
+    }) as typeof globalThis.setTimeout);
+    const clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout").mockImplementation(((
+      id?: Parameters<typeof globalThis.clearTimeout>[0],
+    ) => {
+      if (id !== undefined) activeDeadlineTimers.delete(id);
+      return realClearTimeout(id);
+    }) as typeof globalThis.clearTimeout);
+
+    try {
+      await using timerScreen = await render(
+        <PanelHarness
+          environmentId={deskId}
+          providerInstanceId={devinWholeId}
+          providers={buildProviders(wholeResetAt, modelResetAt, false)}
+          sources={buildSources(false)}
+        />,
+      );
+      expect(activeMinuteSubscribers).toBe(0);
+      expect(activeDeadlineTimers.size).toBe(0);
+
+      await userEvent.click(timerScreen.getByRole("button", { name: "Open limits" }));
+      expect(timerScreen.getByTestId("panel-body").element().textContent).toContain(
+        "Requests are blocked until the limit resets.",
+      );
+      expect(activeDeadlineTimers.size).toBeGreaterThan(0);
+
+      const dismissBeforeExpiry = timerScreen.getByRole("button", {
+        name: "Dismiss usage limits",
+      });
+      (dismissBeforeExpiry.element() as HTMLElement).focus();
+      await userEvent.keyboard("{Enter}");
+      expect(timerScreen.container.querySelector('[data-testid="panel-banner"]')).toBeNull();
+      await vi.waitFor(() => {
+        expect(activeMinuteSubscribers).toBe(0);
+        expect(activeDeadlineTimers.size).toBe(0);
+      });
+
+      // Advance past both expiries while closed: panel stays closed and no timer fires it open.
+      await act(() => vi.advanceTimersByTime(50_000));
+      expect(timerScreen.container.querySelector('[data-testid="panel-banner"]')).toBeNull();
+      expect(activeMinuteSubscribers).toBe(0);
+      expect(activeDeadlineTimers.size).toBe(0);
+
+      // Reopen with fresh timestamp reflects expired scope.
+      await userEvent.click(timerScreen.getByRole("button", { name: "Open limits" }));
+      expect(timerScreen.getByTestId("panel-body").element().textContent).not.toContain(
+        "blocked until",
+      );
+    } finally {
+      minuteSpy.mockRestore();
+      setTimeoutSpy.mockRestore();
+      clearTimeoutSpy.mockRestore();
+    }
+
+    // Reset clock to :00 for the full live expiry sequence with credits and source context.
+    vi.setSystemTime(startMs);
+    await using screen = await render(
+      <PanelHarness
+        environmentId={deskId}
+        providerInstanceId={devinWholeId}
+        providers={buildProviders()}
+        sources={buildSources()}
+      />,
+    );
+
+    // Open at :00 -> whole-instance restriction covers swe-2; source context sanitizes filename.
+    await userEvent.click(screen.getByRole("button", { name: "Open limits" }));
+    const initialBanner = screen.getByTestId("panel-banner").element();
+    const openedBannerId = initialBanner.getAttribute("data-banner-id");
+    expect(openedBannerId).toMatch(new RegExp(`^usage-limits:panel:${devinWholeId}:\\d+$`));
+    const initialBody = screen.getByTestId("panel-body").element().textContent ?? "";
+    expect(initialBody).toContain("Requests are blocked until the limit resets.");
+    expect(initialBody).not.toContain("Requests for swe-2 are blocked until the limit resets.");
+    expect(initialBody).toContain("65% left");
+    expect(initialBody).toContain("55% left");
+    expect(initialBody).toContain("2");
+    expect(initialBody).not.toContain("secret-devin-live.json");
+
+    // Replace snapshots at +15s: still whole-instance, same opening banner identity.
+    await act(() => vi.advanceTimersByTime(15_000));
+    await screen.rerender(
+      <PanelHarness
+        environmentId={deskId}
+        providerInstanceId={devinWholeId}
+        providers={buildProviders()}
+        sources={buildSources()}
+      />,
+    );
+    expect(screen.getByTestId("panel-banner").element().getAttribute("data-banner-id")).toBe(
+      openedBannerId,
+    );
+    expect(screen.getByTestId("panel-body").element().textContent).toContain(
+      "Requests are blocked until the limit resets.",
+    );
+
+    // At +30s: whole-instance expires, revealing swe-2 only; opening identity, meters and credits remain.
+    await act(() => vi.advanceTimersByTime(15_000));
+    expect(screen.getByTestId("panel-banner").element().getAttribute("data-banner-id")).toBe(
+      openedBannerId,
+    );
+    const midBody = screen.getByTestId("panel-body").element().textContent ?? "";
+    expect(midBody).not.toContain("Requests are blocked until the limit resets.");
+    expect(midBody).toContain("Requests for swe-2 are blocked until the limit resets.");
+    expect(midBody).toContain("65% left");
+    expect(midBody).toContain("55% left");
+    expect(midBody).not.toContain("secret-devin-live.json");
+
+    // Replace with newly allocated stale readings at +35s (still carrying raw +30s and +45s stops):
+    // whole-instance must stay expired and only swe-2 remains.
+    await act(() => vi.advanceTimersByTime(5_000));
+    await screen.rerender(
+      <PanelHarness
+        environmentId={deskId}
+        providerInstanceId={devinWholeId}
+        providers={buildProviders()}
+        sources={buildSources()}
+      />,
+    );
+    expect(screen.getByTestId("panel-banner").element().getAttribute("data-banner-id")).toBe(
+      openedBannerId,
+    );
+    const staleMidBody = screen.getByTestId("panel-body").element().textContent ?? "";
+    expect(staleMidBody).not.toContain("Requests are blocked until the limit resets.");
+    expect(staleMidBody).toContain("Requests for swe-2 are blocked until the limit resets.");
+
+    // At +45s: model restriction clears completely while plan windows and credits remain.
+    await act(() => vi.advanceTimersByTime(10_000));
+    expect(screen.getByTestId("panel-banner").element().getAttribute("data-banner-id")).toBe(
+      openedBannerId,
+    );
+    const clearBody = screen.getByTestId("panel-body").element().textContent ?? "";
+    expect(clearBody).not.toContain("Requests are blocked until the limit resets.");
+    expect(clearBody).not.toContain("Requests for swe-2 are blocked until the limit resets.");
+    expect(clearBody).toContain("65% left");
+    expect(clearBody).toContain("55% left");
+
+    // Replacing with an earlier deadline reschedules accurately (+60s -> replaced at +5s by +10s).
+    const laterStartMs = startMs + 45_000;
+    const farDeadline = new Date(laterStartMs + 60_000).toISOString();
+    const earlierDeadline = new Date(laterStartMs + 10_000).toISOString();
+    await screen.rerender(
+      <PanelHarness
+        environmentId={deskId}
+        providerInstanceId={devinWholeId}
+        providers={buildProviders(farDeadline, farDeadline)}
+        sources={buildSources()}
+      />,
+    );
+    expect(screen.getByTestId("panel-body").element().textContent).toContain(
+      "Requests are blocked until the limit resets.",
+    );
+    await act(() => vi.advanceTimersByTime(5_000));
+    await screen.rerender(
+      <PanelHarness
+        environmentId={deskId}
+        providerInstanceId={devinWholeId}
+        providers={buildProviders(earlierDeadline, farDeadline)}
+        sources={buildSources()}
+      />,
+    );
+    await act(() => vi.advanceTimersByTime(5_000));
+    const rescheduledBody = screen.getByTestId("panel-body").element().textContent ?? "";
+    expect(rescheduledBody).not.toContain("Requests are blocked until the limit resets.");
+    expect(rescheduledBody).toContain("Requests for swe-2 are blocked until the limit resets.");
+
+    // Dismissing via Enter keeps panel closed across expiry; reopening gets a fresh banner id and expired scope.
+    const dismissButton = screen.getByRole("button", { name: "Dismiss usage limits" });
+    (dismissButton.element() as HTMLElement).focus();
+    await userEvent.keyboard("{Enter}");
+    expect(screen.container.querySelector('[data-testid="panel-banner"]')).toBeNull();
+
+    await act(() => vi.advanceTimersByTime(60_000));
+    expect(screen.container.querySelector('[data-testid="panel-banner"]')).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Open limits" }));
+    const reopenedBanner = screen.getByTestId("panel-banner").element();
+    const reopenedBannerId = reopenedBanner.getAttribute("data-banner-id");
+    expect(reopenedBannerId).toMatch(new RegExp(`^usage-limits:panel:${devinWholeId}:\\d+$`));
+    expect(reopenedBannerId).not.toBe(openedBannerId);
+    expect(screen.getByTestId("panel-body").element().textContent).not.toContain("blocked until");
+
+    // Provider isolation: switching to non-Devin Codex closes Devin panel and arms no Devin deadline timer.
+    const futureStop = new Date(laterStartMs + 100_000).toISOString();
+    await screen.rerender(
+      <PanelHarness
+        environmentId={deskId}
+        providerInstanceId={codexId}
+        providers={buildProviders(futureStop, futureStop)}
+        sources={buildSources()}
+      />,
+    );
+    expect(screen.container.querySelector('[data-testid="panel-banner"]')).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Open limits" }));
+    expect(screen.getByTestId("panel-body").element().textContent).toContain("85% left");
+    expect(screen.getByTestId("panel-body").element().textContent).not.toContain("blocked until");
+  });
+
+  it("resolves authoritative Devin source identities once for headings and notices while preserving report-only fallbacks and single-pass escaping", async () => {
+    using _timers = fakeTimers({ now: Date.parse(checkedAt) });
+    const envA = EnvironmentId.make("env-a");
+    const decodeReport = Schema.decodeUnknownSync(UsageLimitsReport);
+    const decodeSources = Schema.decodeUnknownSync(UsageLimitSourceSnapshots);
+    const devinProvider = managedDevin({ instanceId: "acpRegistry_devin_auth_id", windows: [] });
+
+    const makeSource = (
+      sourceId: string,
+      label: string,
+      accountId: string,
+      workspaceId?: string,
+      message?: string,
+    ) => ({
+      id: sourceId,
+      kind: "cliproxy" as const,
+      label,
+      checkedAt,
+      accounts: [
+        {
+          id: accountId,
+          ...(workspaceId !== undefined ? { workspaceId } : {}),
+          driver: "acpRegistry",
+          usageProviderKind: "devin" as const,
+          usageLimits: {
+            checkedAt,
+            windows: [],
+            ...(message !== undefined
+              ? { unavailable: { reason: "probeFailed" as const, message } }
+              : {}),
+          },
+        },
+      ],
+    });
+
+    const makeDecodedReport = (
+      accounts: ReadonlyArray<{
+        readonly id: string;
+        readonly label: string;
+        readonly message: string;
+        readonly resetCreditInput?: UsageLimitsReport["accounts"][number]["resetCreditInput"];
+      }>,
+      notices: readonly string[] = [],
+    ): UsageLimitsReport =>
+      decodeReport({
+        createdAt: checkedAt,
+        notices: [...notices],
+        accounts: accounts.map((account) => ({
+          id: account.id,
+          driver: "acpRegistry",
+          usageProviderKind: "devin",
+          label: account.label,
+          ...(account.resetCreditInput !== undefined
+            ? { resetCreditInput: account.resetCreditInput }
+            : {}),
+          limits: {
+            checkedAt,
+            windows: [],
+            unavailable: { reason: "probeFailed", message: account.message },
+          },
+        })),
+      });
+
+    await using screen = await render(<div />);
+
+    // 1) Real collected report for email-shaped workspace (`devin:private-secret.json:team@example.com`).
+    const emailWsSources = decodeSources([
+      makeSource(
+        "devin",
+        "Office",
+        "private-secret.json",
+        "team@example.com",
+        "503 reading private-secret.json (private-secret) in team@example.com.",
+      ),
+    ]);
+    const emailWsCollected = collectProviderUsageLimits(
+      devinProvider.instanceId,
+      [devinProvider],
+      emailWsSources,
+      Date.parse(checkedAt),
+    );
+    expect(emailWsCollected).not.toBeNull();
+    const emailWsRow = emailWsCollected!.accounts.find((account) => !account.instanceId);
+    expect(emailWsRow).toBeDefined();
+    expect(emailWsRow!.id).toBe("devin:private-secret.json:team@example.com");
+    expect(emailWsRow!.label).toBe("Office · private-secret");
+
+    // 2) Five isolated single-account scenarios (plus controls), each verified without and with sources.
+    const scenarios: ReadonlyArray<{
+      readonly name: string;
+      readonly id: string;
+      readonly label: string;
+      readonly message: string;
+      readonly notice: string;
+      readonly sources: UsageLimitSourceSnapshots;
+      readonly modes: ReadonlyArray<"reportOnly" | "withSources">;
+      readonly expectHeading: string;
+      readonly expectBodyKeep: readonly string[];
+      readonly expectHidden: readonly string[];
+    }> = [
+      {
+        name: "email workspace collected stem",
+        id: emailWsRow!.id,
+        label: emailWsRow!.label,
+        message: "503 reading private-secret.json (private-secret) in team@example.com.",
+        notice: "Notice reading private-secret.json in team@example.com.",
+        sources: emailWsSources,
+        modes: ["reportOnly", "withSources"],
+        expectHeading: "Devin · Office",
+        expectBodyKeep: ["503 reading •••••• (••••••) in TE.", "Notice reading •••••• in TE."],
+        expectHidden: ["private-secret", "team@example.com"],
+      },
+      {
+        name: "extensionless alice with Zone-1 alias",
+        id: "devin:alice:zone-1",
+        label: "Office · Zone-1",
+        message:
+          "503 reading /creds/alice. 503 reading alice in zone-1. Try again in zone-1. Error reading a response. Check the account rate.",
+        notice: "Notice opening /creds/alice in zone-1.",
+        sources: decodeSources([makeSource("devin", "Office", "alice", "zone-1")]),
+        modes: ["reportOnly", "withSources"],
+        expectHeading: "Devin · Office · Zone-1",
+        expectBodyKeep: [
+          "503 reading /creds/••••••. 503 reading •••••• in zone-1. Try again in zone-1. Error reading a response. Check the account rate.",
+          "Notice opening /creds/•••••• in zone-1.",
+        ],
+        expectHidden: ["alice"],
+      },
+      {
+        name: "extensionless alice with unrelated alias",
+        id: "devin:alice:zone-1",
+        label: "Office · Unrelated Alias",
+        message: "503 reading /creds/alice. Try again in zone-1.",
+        notice: "Notice reading alice in zone-1.",
+        sources: decodeSources([makeSource("devin", "Office", "alice", "zone-1")]),
+        modes: ["reportOnly", "withSources"],
+        expectHeading: "Devin · Office · Unrelated Alias",
+        expectBodyKeep: [
+          "503 reading /creds/••••••. Try again in zone-1.",
+          "Notice reading •••••• in zone-1.",
+        ],
+        expectHidden: ["alice"],
+      },
+      {
+        name: "source-backed lowercase workspace alias zone-1",
+        id: "devin:alice:zone-1",
+        label: "Office · zone-1",
+        message: "503 reading /creds/alice. 503 reading alice in zone-1. Try again in zone-1.",
+        notice: "Notice opening /creds/alice in zone-1.",
+        sources: decodeSources([makeSource("devin", "Office", "alice", "zone-1")]),
+        modes: ["withSources"],
+        expectHeading: "Devin · Office · zone-1",
+        expectBodyKeep: [
+          "503 reading /creds/••••••. 503 reading •••••• in zone-1. Try again in zone-1.",
+          "Notice opening /creds/•••••• in zone-1.",
+        ],
+        expectHidden: ["alice"],
+      },
+      {
+        name: "competing historical before canonical source prefers exact canonical (preserves workspace alias)",
+        id: "devin:alice:zone-1",
+        label: "Office · zone-1",
+        message: "503 reading /creds/alice. Try again later.",
+        notice: "Notice reading alice in other-ws.",
+        sources: decodeSources([
+          makeSource("alice", "Historical", "zone-1"),
+          makeSource("devin", "Office", "alice", "zone-1"),
+        ]),
+        modes: ["withSources"],
+        expectHeading: "Devin · Office · zone-1",
+        expectBodyKeep: [
+          "503 reading /creds/••••••. Try again later.",
+          "Notice reading •••••• in other-ws.",
+        ],
+        expectHidden: ["alice"],
+      },
+      {
+        name: "competing historical before canonical source strips canonical account stem",
+        id: "devin:alice:zone-1",
+        label: "Office · alice",
+        message: "503 reading /creds/alice. Try again later.",
+        notice: "Notice reading alice in other-ws.",
+        sources: decodeSources([
+          makeSource("alice", "Historical", "zone-1"),
+          makeSource("devin", "Office", "alice", "zone-1"),
+        ]),
+        modes: ["withSources"],
+        expectHeading: "Devin · Office",
+        expectBodyKeep: [
+          "503 reading /creds/••••••. Try again later.",
+          "Notice reading •••••• in other-ws.",
+        ],
+        expectHidden: ["alice"],
+      },
+      {
+        name: "source-backed exact filename workspace with reading alice in work.json",
+        id: "devin:alice:work.json",
+        label: "Office · work.json",
+        message: "503 reading alice in work.json. Try again in work.json.",
+        notice: "Notice reading alice in work.json.",
+        sources: decodeSources([makeSource("devin", "Office", "alice", "work.json")]),
+        modes: ["withSources"],
+        expectHeading: "Devin · Office · work.json",
+        expectBodyKeep: [
+          "503 reading •••••• in work.json. Try again in work.json.",
+          "Notice reading •••••• in work.json.",
+        ],
+        expectHidden: ["alice"],
+      },
+      {
+        name: "four-part dotted source with Work alias",
+        id: "devin:crew-west.json:alice.json:work",
+        label: "Office · Work",
+        message: '503 reading "alice.json" and /creds/alice.json in work. Try again in work.',
+        notice: 'Notice opening "alice.json" in work.',
+        sources: decodeSources([makeSource("crew-west.json", "Office", "alice.json", "work")]),
+        modes: ["reportOnly", "withSources"],
+        expectHeading: "Devin · Office · Work",
+        expectBodyKeep: [
+          '503 reading "••••••" and /creds/•••••• in work. Try again in work.',
+          'Notice opening "••••••" in work.',
+        ],
+        expectHidden: ["alice.json"],
+      },
+      {
+        name: "dotted source with extensionless prefixed-opaque in work",
+        id: "devin:crew.json:prefixed-opaque",
+        label: "Office · Unrelated Alias",
+        message:
+          "503 reading prefixed-opaque in work. Error reading a response. Check the account rate.",
+        notice: "Notice reading prefixed-opaque in work.",
+        sources: decodeSources([makeSource("crew.json", "Office", "prefixed-opaque")]),
+        modes: ["reportOnly", "withSources"],
+        expectHeading: "Devin · Office · Unrelated Alias",
+        expectBodyKeep: [
+          "503 reading •••••• in work. Error reading a response. Check the account rate.",
+          "Notice reading •••••• in work.",
+        ],
+        expectHidden: ["prefixed-opaque"],
+      },
+      {
+        name: "raw literal percent opaque%3Aid.json preserves unrelated opaque:id.json",
+        id: "devin:private · opaque%253Aid.json:work.json",
+        label: "Office · private · opaque:id",
+        message:
+          "503 reading private · opaque%3Aid.json and private · opaque%253Aid.json beside private · opaque:id.json in work.json.",
+        notice: "Notice reading private · opaque%3Aid.json beside private · opaque:id.json.",
+        sources: decodeSources([
+          makeSource("devin", "Office", "private · opaque%3Aid.json", "work.json"),
+        ]),
+        modes: ["reportOnly", "withSources"],
+        expectHeading: "Devin · Office · private · opaque:id",
+        expectBodyKeep: [
+          "503 reading •••••• and •••••• beside private · opaque:id.json in work.json.",
+          "Notice reading •••••• beside private · opaque:id.json.",
+        ],
+        expectHidden: ["opaque%3Aid", "opaque%253Aid"],
+      },
+      {
+        name: "inverse raw colon opaque:id.json preserves unrelated opaque%253Aid.json",
+        id: "devin:private · opaque%3Aid.json:work.json",
+        label: "Office · private · opaque%253Aid",
+        message:
+          "503 reading private · opaque:id.json and private · opaque%3Aid.json beside private · opaque%253Aid.json in work.json.",
+        notice: "Notice reading private · opaque:id.json beside private · opaque%253Aid.json.",
+        sources: decodeSources([
+          makeSource("devin", "Office", "private · opaque:id.json", "work.json"),
+        ]),
+        modes: ["reportOnly", "withSources"],
+        expectHeading: "Devin · Office · private · opaque%253Aid",
+        expectBodyKeep: [
+          "503 reading •••••• and •••••• beside private · opaque%253Aid.json in work.json.",
+          "Notice reading •••••• beside private · opaque%253Aid.json.",
+        ],
+        expectHidden: ["opaque:id", "opaque%3Aid"],
+      },
+    ];
+
+    for (const [index, scenario] of scenarios.entries()) {
+      for (const mode of scenario.modes) {
+        const singleReport = makeDecodedReport(
+          [{ id: scenario.id, label: scenario.label, message: scenario.message }],
+          [scenario.notice],
+        );
+        const sourcesArg = mode === "withSources" ? scenario.sources : undefined;
+        const item = usageLimitsBannerItem(
+          `usage-limits:auth-iso:${index}:${mode}`,
+          singleReport,
+          envA,
+          () => {},
+          undefined,
+          sourcesArg,
+        );
+        await screen.rerender(
+          <div>
+            <div data-testid="auth-desc">{item.description}</div>
+            <div data-testid="auth-body">{item.children}</div>
+          </div>,
+        );
+        const desc = screen.getByTestId("auth-desc").element().textContent ?? "";
+        const body = screen.getByTestId("auth-body").element().textContent ?? "";
+        expect(desc, `${scenario.name} (${mode}) heading`).toBe(scenario.expectHeading);
+        for (const keep of scenario.expectBodyKeep) {
+          expect(body, `${scenario.name} (${mode}) keep`).toContain(keep);
+        }
+        for (const hidden of scenario.expectHidden) {
+          expect(desc, `${scenario.name} (${mode}) desc hide ${hidden}`).not.toContain(hidden);
+          expect(body, `${scenario.name} (${mode}) body hide ${hidden}`).not.toContain(hidden);
+        }
+      }
+    }
+
+    // 3) Multi-account headings, report notices, email disclosure control, and preserved raw IDs/credits.
+    const multiSources = decodeSources([
+      makeSource("devin", "Office", "private-secret.json", "team@example.com"),
+      makeSource("devin", "Office", "alice", "zone-1"),
+      makeSource("hub", "Hub", "alice@example.com"),
+    ]);
+    const creditInput = {
+      sourceId: UsageLimitSourceId.make("devin"),
+      accountId: "private-secret.json",
+      creditId: "cred-auth-1",
+    } as const;
+    const multiReport = makeDecodedReport(
+      [
+        {
+          id: "devin:private-secret.json:team@example.com",
+          label: "Office · private-secret",
+          message: "503 reading private-secret.json in team@example.com.",
+          resetCreditInput: creditInput,
+        },
+        {
+          id: "devin:alice:zone-1",
+          label: "Office · zone-1",
+          message: "503 reading /creds/alice in zone-1.",
+        },
+        {
+          id: "devin:hub:alice@example.com",
+          label: "Hub · alice@example.com",
+          message: "503 for alice@example.com in work.",
+        },
+      ],
+      ["Batch reading private-secret.json and /creds/alice for alice@example.com."],
+    );
+    const multiBefore = multiReport.accounts.map((account) => ({
+      id: account.id,
+      resetCreditInput: account.resetCreditInput,
+    }));
+    const multiItem = usageLimitsBannerItem(
+      "usage-limits:auth-multi",
+      multiReport,
+      envA,
+      () => {},
+      undefined,
+      multiSources,
+    );
+    await screen.rerender(
+      <div>
+        <div data-testid="auth-multi-desc">{multiItem.description}</div>
+        <div data-testid="auth-multi-body">{multiItem.children}</div>
+      </div>,
+    );
+    expect(screen.getByTestId("auth-multi-desc").element().textContent).toBe("3 accounts");
+    const multiBody = screen.getByTestId("auth-multi-body").element().textContent ?? "";
+    expect(multiBody).toContain("Devin · Office");
+    expect(multiBody).toContain("Devin · Office · zone-1");
+    expect(multiBody).toContain("503 reading •••••• in TE.");
+    expect(multiBody).toContain("503 reading /creds/•••••• in zone-1.");
+    expect(multiBody).toContain("503 for AE in work.");
+    expect(multiBody).toContain("Batch reading •••••• and /creds/•••••• for AE.");
+    expect(multiBody).not.toContain("private-secret");
+    expect(multiBody).not.toContain("alice@example.com");
+    const emailToggle = screen.getByRole("button", { name: "Toggle account label visibility" });
+    await expect.element(emailToggle).toBeVisible();
+    (emailToggle.element() as HTMLElement).focus();
+    await userEvent.keyboard("{Enter}");
+    expect(screen.getByTestId("auth-multi-body").element().textContent).toContain(
+      "alice@example.com",
+    );
+    expect(
+      multiReport.accounts.map((account) => ({
+        id: account.id,
+        resetCreditInput: account.resetCreditInput,
+      })),
+    ).toEqual(multiBefore);
+
+    // 4) In-memory batch cost check: linear source scan (once per batch, not once per report account).
+    const sourceCount = 20;
+    const batchAccounts: Array<{
+      readonly id: string;
+      readonly label: string;
+      readonly message: string;
+    }> = [];
+    const readCounts = Array.from({ length: sourceCount }, () => 0);
+    const spiedSources: UsageLimitSourceSnapshots = Array.from({ length: sourceCount }, (_, i) => {
+      const sourceId = `src-${i}`;
+      const accountId = `acct-${i}.json`;
+      batchAccounts.push({
+        id: `${sourceId}:${accountId}:ws-${i}`,
+        label: `Source ${i} · acct-${i}`,
+        message: `503 reading ${accountId} in ws-${i}.`,
+      });
+      const raw = decodeSources([makeSource(sourceId, `Source ${i}`, accountId, `ws-${i}`)])[0]!;
+      const spied = { ...raw };
+      Object.defineProperty(spied, "accounts", {
+        enumerable: false,
+        get() {
+          readCounts[i] = (readCounts[i] ?? 0) + 1;
+          return raw.accounts;
+        },
+      });
+      return spied;
+    });
+    const batchReport = makeDecodedReport(batchAccounts);
+    const summaries = devinComposerSummaries(batchReport, spiedSources);
+    expect(summaries.size).toBe(sourceCount);
+    expect(readCounts.reduce((sum, count) => sum + count, 0)).toBe(sourceCount);
+
+    readCounts.fill(0);
+    const sanitizer = devinReportNoticeSanitizer(batchReport, spiedSources);
+    expect(sanitizer("503 reading acct-19.json in ws-19.")).toBe("503 reading •••••• in ws-19.");
+    expect(readCounts.reduce((sum, count) => sum + count, 0)).toBe(sourceCount);
+
+    // Web banner computes summaries once (reused by description and body) and sanitizes once across all rows.
+    readCounts.fill(0);
+    const batchBanner = usageLimitsBannerItem(
+      "usage-limits:auth-batch-multi",
+      batchReport,
+      envA,
+      () => {},
+      undefined,
+      spiedSources,
+    );
+    expect(readCounts.reduce((sum, count) => sum + count, 0)).toBe(sourceCount);
+    await screen.rerender(
+      <div>
+        <div data-testid="batch-desc">{batchBanner.description}</div>
+        <div data-testid="batch-body">{batchBanner.children}</div>
+      </div>,
+    );
+    expect(screen.getByTestId("batch-desc").element().textContent).toBe("20 accounts");
+    // 1 source pass for devinComposerSummaries + 1 source pass for devinReportNoticeSanitizer.
+    expect(readCounts.reduce((sum, count) => sum + count, 0)).toBe(sourceCount * 2);
+  });
+
+  it("protects ambiguous report-only operands, attributable workspace aliases, parenthesized stems, and trimmed .json spacing", async () => {
+    using _timers = fakeTimers({ now: Date.parse(checkedAt) });
+    const envA = EnvironmentId.make("env-a");
+    const decodeReport = Schema.decodeUnknownSync(UsageLimitsReport);
+    const decodeSources = Schema.decodeUnknownSync(UsageLimitSourceSnapshots);
+    const devinProvider = managedDevin({ instanceId: "acpRegistry_devin_auth_id", windows: [] });
+
+    const makeSource = (
+      sourceId: string,
+      label: string,
+      accountId: string,
+      workspaceId?: string,
+      options?: {
+        readonly message?: string;
+        readonly healthy?: boolean;
+      },
+    ) => ({
+      id: sourceId,
+      kind: "cliproxy" as const,
+      label,
+      checkedAt,
+      accounts: [
+        {
+          id: accountId,
+          ...(workspaceId !== undefined ? { workspaceId } : {}),
+          driver: "acpRegistry",
+          usageProviderKind: "devin" as const,
+          usageLimits: {
+            checkedAt,
+            windows: options?.healthy
+              ? [
+                  {
+                    id: "devin-daily",
+                    kind: "session" as const,
+                    label: "Daily",
+                    usedPercent: 20,
+                    resetsAt: "2026-04-12T18:00:00.000Z",
+                  },
+                ]
+              : [],
+            ...(options?.message !== undefined
+              ? { unavailable: { reason: "probeFailed" as const, message: options.message } }
+              : {}),
+          },
+        },
+      ],
+    });
+
+    const makeDecodedReport = (
+      accounts: ReadonlyArray<{
+        readonly id: string;
+        readonly label: string;
+        readonly message?: string;
+        readonly healthy?: boolean;
+      }>,
+      notices: readonly string[] = [],
+    ): UsageLimitsReport =>
+      decodeReport({
+        createdAt: checkedAt,
+        notices: [...notices],
+        accounts: accounts.map((account) => ({
+          id: account.id,
+          driver: "acpRegistry",
+          usageProviderKind: "devin",
+          label: account.label,
+          limits: {
+            checkedAt,
+            windows: account.healthy
+              ? [
+                  {
+                    id: "devin-daily",
+                    kind: "session",
+                    label: "Daily",
+                    usedPercent: 20,
+                    resetsAt: "2026-04-12T18:00:00.000Z",
+                  },
+                ]
+              : [],
+            ...(account.message !== undefined
+              ? { unavailable: { reason: "probeFailed", message: account.message } }
+              : {}),
+          },
+        })),
+      });
+
+    await using screen = await render(<div />);
+
+    // 1) Healthy collected accounts with 1 and 2 spaces before .json / .JSON must strip trimmed stems in headings.
+    for (const [labelIdx, spec] of [
+      { accountId: "private-secret .json", expectedLabel: "Office · private-secret " },
+      { accountId: "private-secret  .JSON", expectedLabel: "Office · private-secret  " },
+    ].entries()) {
+      const healthySources = decodeSources([
+        makeSource("devin", "Office", spec.accountId, "work.json", { healthy: true }),
+      ]);
+      const collected = collectProviderUsageLimits(
+        devinProvider.instanceId,
+        [devinProvider],
+        healthySources,
+        Date.parse(checkedAt),
+      );
+      expect(collected).not.toBeNull();
+      const row = collected!.accounts.find((account) => !account.instanceId);
+      expect(row).toBeDefined();
+      expect(row!.label).toBe(spec.expectedLabel);
+      const singleHealthyReport = decodeReport({
+        createdAt: checkedAt,
+        notices: [],
+        accounts: [row!],
+      });
+      for (const mode of ["reportOnly", "withSources"] as const) {
+        const item = usageLimitsBannerItem(
+          `usage-limits:trimmed-healthy:${labelIdx}:${mode}`,
+          singleHealthyReport,
+          envA,
+          () => {},
+          undefined,
+          mode === "withSources" ? healthySources : undefined,
+        );
+        await screen.rerender(
+          <div>
+            <div data-testid="trim-desc">{item.description}</div>
+            <div data-testid="trim-body">{item.children}</div>
+          </div>,
+        );
+        const desc = screen.getByTestId("trim-desc").element().textContent ?? "";
+        expect(desc, `${spec.accountId} (${mode}) heading`).toBe("Devin · Office");
+        expect(desc, `${spec.accountId} (${mode}) hide stem`).not.toContain("private-secret");
+      }
+    }
+
+    // 2) Isolated single-account scenarios covering all three problem classes and controls.
+    const scenarios: ReadonlyArray<{
+      readonly name: string;
+      readonly id: string;
+      readonly label: string;
+      readonly message: string;
+      readonly notices: readonly string[];
+      readonly sources?: UsageLimitSourceSnapshots;
+      readonly modes: ReadonlyArray<"reportOnly" | "withSources">;
+      readonly expectHeading: string;
+      readonly expectBodyKeep: readonly string[];
+      readonly expectHidden: readonly string[];
+    }> = [
+      {
+        name: "ambiguous work.json without evidence keeps filename concealed",
+        id: "devin:alice:work.json",
+        label: "Office · work.json",
+        message: "503 Try again in work.json.",
+        notices: ["Notice Try again in work.json."],
+        modes: ["reportOnly"],
+        expectHeading: "Devin · Office",
+        expectBodyKeep: ["503 Try again in ••••••.", "Notice Try again in ••••••."],
+        expectHidden: ["work.json"],
+      },
+      {
+        name: "ambiguous work.json with inline alice file operands preserves workspace alias",
+        id: "devin:alice:work.json",
+        label: "Office · work.json",
+        message:
+          "503 reading 'alice' and /creds/alice. 503 reading alice in work.json. Try again in work.json.",
+        notices: ["Notice Try again in work.json."],
+        sources: decodeSources([makeSource("devin", "Office", "alice", "work.json")]),
+        modes: ["reportOnly", "withSources"],
+        expectHeading: "Devin · Office · work.json",
+        expectBodyKeep: [
+          "503 reading '••••••' and /creds/••••••. 503 reading •••••• in work.json. Try again in work.json.",
+          "Notice Try again in work.json.",
+        ],
+        expectHidden: ["alice"],
+      },
+      {
+        name: "ambiguous zone-1 with inline alice operands preserves workspace alias",
+        id: "devin:alice:zone-1",
+        label: "Office · zone-1",
+        message:
+          '503 reading "alice" and /creds/alice. 503 reading alice. 503 reading alice in zone-1. Try again in zone-1.',
+        notices: ["Notice opening /creds/alice in zone-1."],
+        sources: decodeSources([makeSource("devin", "Office", "alice", "zone-1")]),
+        modes: ["reportOnly", "withSources"],
+        expectHeading: "Devin · Office · zone-1",
+        expectBodyKeep: [
+          '503 reading "••••••" and /creds/••••••. 503 reading ••••••. 503 reading •••••• in zone-1. Try again in zone-1.',
+          "Notice opening /creds/•••••• in zone-1.",
+        ],
+        expectHidden: ["alice"],
+      },
+      {
+        name: "ambiguous work.json with uniquely attributable standalone notice preserves workspace alias",
+        id: "devin:alice:work.json",
+        label: "Office · work.json",
+        message: "503 Try again in work.json.",
+        notices: ["Notice reading /creds/alice in work.json."],
+        modes: ["reportOnly"],
+        expectHeading: "Devin · Office · work.json",
+        expectBodyKeep: [
+          "503 Try again in work.json.",
+          "Notice reading /creds/•••••• in work.json.",
+        ],
+        expectHidden: ["alice"],
+      },
+      {
+        name: "ambiguous work.json with conflicting inline operands retains concealment and masks both",
+        id: "devin:alice:work.json",
+        label: "Office · work.json",
+        message: "503 reading /creds/alice and /creds/work.json.",
+        notices: [],
+        modes: ["reportOnly"],
+        expectHeading: "Devin · Office",
+        expectBodyKeep: ["503 reading /creds/•••••• and /creds/••••••."],
+        expectHidden: ["alice", "work.json"],
+      },
+      {
+        name: "ambiguous work.json with conflicting standalone notice retains concealment and masks both",
+        id: "devin:alice:work.json",
+        label: "Office · work.json",
+        message: "503 reading /creds/alice.",
+        notices: ["Notice reading /creds/work.json."],
+        modes: ["reportOnly"],
+        expectHeading: "Devin · Office",
+        expectBodyKeep: ["503 reading /creds/••••••.", "Notice reading /creds/••••••."],
+        expectHidden: ["alice", "work.json"],
+      },
+      {
+        name: "authoritative historical source overrides alice operand in report",
+        id: "devin:alice:work.json",
+        label: "Office · work.json",
+        message: "503 reading /creds/alice in work.json.",
+        notices: [],
+        sources: decodeSources([makeSource("alice", "Office", "work.json")]),
+        modes: ["withSources"],
+        expectHeading: "Devin · Office",
+        expectBodyKeep: ["503 reading /creds/alice in ••••••."],
+        expectHidden: ["work.json"],
+      },
+      {
+        name: "historical source alice with work stem preserves Office · alice and source prose",
+        id: "devin:alice:work.json",
+        label: "Office · alice · work",
+        message: "503 reading work.json. From alice team.",
+        notices: [],
+        sources: decodeSources([makeSource("alice", "Office · alice", "work.json")]),
+        modes: ["reportOnly", "withSources"],
+        expectHeading: "Devin · Office · alice",
+        expectBodyKeep: ["503 reading ••••••. From alice team."],
+        expectHidden: ["work.json"],
+      },
+      {
+        name: "unrelated alias conceals both names in reading alice in work.json without sources",
+        id: "devin:alice:work.json",
+        label: "Office · Personal",
+        message: "503 reading alice in work.json.",
+        notices: [],
+        modes: ["reportOnly"],
+        expectHeading: "Devin · Office · Personal",
+        expectBodyKeep: ["503 reading •••••• in ••••••."],
+        expectHidden: ["alice", "work.json"],
+      },
+      {
+        name: "four-part short name protects a as file operand and preserves Error reading a response",
+        id: "devin:hub:a:project.alpha.json",
+        label: "Office · project.alpha",
+        message:
+          '503 reading "a" and /creds/a. 503 reading project.alpha.json. Error reading a response.',
+        notices: [],
+        modes: ["reportOnly"],
+        expectHeading: "Devin · Office",
+        expectBodyKeep: [
+          '503 reading "••••••" and /creds/••••••. 503 reading ••••••. Error reading a response.',
+        ],
+        expectHidden: ['"a"', "/creds/a", "project.alpha"],
+      },
+      {
+        name: "ambiguous alice suffix keeps Office and masks contextual work.json pair while preserving prose",
+        id: "devin:alice:work.json",
+        label: "Office · alice",
+        message: '503 reading "work.json" and /creds/work.json (work). Try again in work.json.',
+        notices: [],
+        modes: ["reportOnly"],
+        expectHeading: "Devin · Office",
+        expectBodyKeep: [
+          '503 reading "••••••" and /creds/•••••• (••••••). Try again in work.json.',
+        ],
+        expectHidden: ["alice"],
+      },
+      {
+        name: "historical hub alpha.json retains full-filename concealment",
+        id: "devin:hub:alpha.json",
+        label: "Hub · alpha.json",
+        message: "503 reading alpha.json.",
+        notices: [],
+        modes: ["reportOnly"],
+        expectHeading: "Devin · Hub",
+        expectBodyKeep: ["503 reading ••••••."],
+        expectHidden: ["alpha.json"],
+      },
+      {
+        name: "parenthesized bare stem pair masks both words and preserves explanations, mismatched parens, and spacing",
+        id: "devin:hub:alice.json",
+        label: "Office · alice",
+        message:
+          '503 reading alice.json (alice), "alice.json" (alice), alice.JSON (ALICE), alice.json (bob), and alice.json (permission denied). Error reading a response.',
+        notices: ["Notice reading alice.json  (alice) and alice.json(alice)."],
+        sources: decodeSources([makeSource("hub", "Office", "alice.json")]),
+        modes: ["reportOnly", "withSources"],
+        expectHeading: "Devin · Office",
+        expectBodyKeep: [
+          '503 reading •••••• (••••••), "••••••" (••••••), •••••• (••••••), •••••• (bob), and •••••• (permission denied). Error reading a response.',
+          "Notice reading ••••••  (••••••) and ••••••(••••••).",
+        ],
+        expectHidden: ["alice"],
+      },
+      {
+        name: "bare stem with space before .json stays contextual in prose and masks paired parenthetical",
+        id: "devin:alice .json:work.json",
+        label: "Office · alice ",
+        message: "503 reading alice .json (alice). Contact alice in work.json.",
+        notices: [],
+        sources: decodeSources([makeSource("devin", "Office", "alice .json", "work.json")]),
+        modes: ["reportOnly", "withSources"],
+        expectHeading: "Devin · Office",
+        expectBodyKeep: ["503 reading •••••• (••••••). Contact alice in work.json."],
+        expectHidden: ["alice .json", "(alice)"],
+      },
+      {
+        name: "spaced private-secret .json trims stem and preserves surrounding spaces in diagnostics",
+        id: "devin:private-secret .json:work.json",
+        label: "Office · private-secret ",
+        message:
+          "503 reading private-secret .json (private-secret) and private-secret  in work.json.",
+        notices: ["Notice reading private-secret .json (permission denied)."],
+        sources: decodeSources([
+          makeSource("devin", "Office", "private-secret .json", "work.json"),
+        ]),
+        modes: ["reportOnly", "withSources"],
+        expectHeading: "Devin · Office",
+        expectBodyKeep: [
+          "503 reading •••••• (••••••) and ••••••  in work.json.",
+          "Notice reading •••••• (permission denied).",
+        ],
+        expectHidden: ["private-secret"],
+      },
+      {
+        name: "two-space private-secret  .JSON trims stem and masks paired parenthetical",
+        id: "devin:private-secret  .JSON:work.json",
+        label: "Office · private-secret  ",
+        message: "503 reading private-secret  .JSON (private-secret) in work.json.",
+        notices: [],
+        sources: decodeSources([
+          makeSource("devin", "Office", "private-secret  .JSON", "work.json"),
+        ]),
+        modes: ["reportOnly", "withSources"],
+        expectHeading: "Devin · Office",
+        expectBodyKeep: ["503 reading •••••• (••••••) in work.json."],
+        expectHidden: ["private-secret"],
+      },
+      {
+        name: "composite raw literal percent spaced filename preserves single-pass escaping and pairs",
+        id: "devin:private · opaque%253Aid .json:work.json",
+        label: "Office · private · opaque%3Aid ",
+        message:
+          "503 reading private · opaque%3Aid .json (private · opaque%3Aid) and private · opaque%253Aid .json (private · opaque%3Aid) beside private · opaque:id .json (private · opaque:id) in work.json.",
+        notices: [
+          "Notice reading private · opaque%3Aid .json (private · opaque%253Aid) beside private · opaque:id .json.",
+        ],
+        sources: decodeSources([
+          makeSource("devin", "Office", "private · opaque%3Aid .json", "work.json"),
+        ]),
+        modes: ["reportOnly", "withSources"],
+        expectHeading: "Devin · Office",
+        expectBodyKeep: [
+          "503 reading •••••• (••••••) and •••••• (••••••) beside private · opaque:id .json (private · opaque:id) in work.json.",
+          "Notice reading •••••• (••••••) beside private · opaque:id .json.",
+        ],
+        expectHidden: ["opaque%3Aid", "opaque%253Aid"],
+      },
+      {
+        name: "escaped ambiguous literal percent promotes on raw operand without double-decoding colon",
+        id: "devin:a%253Ab:zone-1",
+        label: "Office · zone-1",
+        message: '503 reading "a%3Ab". Try again in zone-1. Beside "a:b".',
+        notices: [],
+        modes: ["reportOnly"],
+        expectHeading: "Devin · Office · zone-1",
+        expectBodyKeep: ['503 reading "••••••". Try again in zone-1. Beside "a:b".'],
+        expectHidden: ["a%3Ab", "a%253Ab"],
+      },
+      {
+        name: "quoted Unix and Windows paths with matching stems mask both words and preserve explanations",
+        id: "devin:hub:alice.json",
+        label: "Office · alice",
+        message:
+          '503 reading "/creds/alice.json" (alice), "C:\\creds\\alice.json"(alice), "/creds/alice.json" (bob), and "/creds/alice.json" (permission denied).',
+        notices: [
+          "Notice reading '/creds/alice.json' (alice) and \"C:\\Users\\O'Brien\\alice.json\" ( alice ).",
+        ],
+        sources: decodeSources([makeSource("hub", "Office", "alice.json")]),
+        modes: ["reportOnly", "withSources"],
+        expectHeading: "Devin · Office",
+        expectBodyKeep: [
+          '503 reading "/creds/••••••" (••••••), "C:\\creds\\••••••"(••••••), "/creds/••••••" (bob), and "/creds/••••••" (permission denied).',
+          "Notice reading '/creds/••••••' (••••••) and \"C:\\Users\\O'Brien\\••••••\" ( •••••• ).",
+        ],
+        expectHidden: ["alice"],
+      },
+      {
+        name: "quoted paths with raw and escaped names preserve single-pass escaping",
+        id: "devin:hub:alice%253A1.json",
+        label: "Office · alice%3A1",
+        message:
+          '503 reading "/creds/alice%3A1.json" (alice%3A1), "C:\\creds\\alice%253A1.json"(alice%3A1), and "/creds/alice:1.json" (alice:1).',
+        notices: ['Notice reading "/creds/alice%3A1.json" (alice%253A1).'],
+        sources: decodeSources([makeSource("hub", "Office", "alice%3A1.json")]),
+        modes: ["reportOnly", "withSources"],
+        expectHeading: "Devin · Office",
+        expectBodyKeep: [
+          '503 reading "/creds/••••••" (••••••), "C:\\creds\\••••••"(••••••), and "/creds/alice:1.json" (alice:1).',
+          'Notice reading "/creds/••••••" (••••••).',
+        ],
+        expectHidden: ["alice%3A1", "alice%253A1"],
+      },
+      {
+        name: "conflicting adjacent parenthetical work.json(work) retains concealment and masks both",
+        id: "devin:alice:work.json",
+        label: "Office · work.json",
+        message: "reading /creds/alice. reading work.json(work).",
+        notices: [],
+        modes: ["reportOnly"],
+        expectHeading: "Devin · Office",
+        expectBodyKeep: ["reading /creds/••••••. reading ••••••(••••••)."],
+        expectHidden: ["alice", "work.json", "(work)"],
+      },
+      {
+        name: "arbitrary quoted source prose does not authorize disclosing work.json",
+        id: "devin:alice:work.json",
+        label: "Office · work.json",
+        message: 'Source "alice" did not respond.',
+        notices: ['Source "alice" timed out.'],
+        modes: ["reportOnly"],
+        expectHeading: "Devin · Office",
+        expectBodyKeep: ['Source "••••••" did not respond.', 'Source "••••••" timed out.'],
+        expectHidden: ["alice", "work.json"],
+      },
+      {
+        name: "clear quoted read and quoted path evidence for alice keeps genuine work.json workspace",
+        id: "devin:alice:work.json",
+        label: "Office · work.json",
+        message: '503 reading "alice".',
+        notices: ['Notice reading "/creds/alice".'],
+        modes: ["reportOnly"],
+        expectHeading: "Devin · Office · work.json",
+        expectBodyKeep: ['503 reading "••••••".', 'Notice reading "/creds/••••••".'],
+        expectHidden: ["alice"],
+      },
+      {
+        name: "identical account and workspace components collapse into one primary account",
+        id: "devin:private-secret:private-secret",
+        label: "Office · private-secret",
+        message: "503 reading private-secret in Office.",
+        notices: ["Notice reading /creds/private-secret."],
+        modes: ["reportOnly"],
+        expectHeading: "Devin · Office",
+        expectBodyKeep: ["503 reading •••••• in Office.", "Notice reading /creds/••••••."],
+        expectHidden: ["private-secret"],
+      },
+      {
+        name: "four-part prefix heading masks alice.json without evidence and preserves hub on unique evidence",
+        id: "devin:hub:alice.json:work",
+        label: "Office · hub",
+        message: '503 reading /creds/hub and "/creds/alice.json" (alice).',
+        notices: [],
+        modes: ["reportOnly"],
+        expectHeading: "Devin · Office",
+        expectBodyKeep: ['503 reading /creds/•••••• and "/creds/••••••" (••••••).'],
+        expectHidden: ["hub", "alice"],
+      },
+      {
+        name: "four-part prefix heading preserves real hub context given unique alice.json evidence",
+        id: "devin:hub:alice.json:work",
+        label: "Office · hub",
+        message: "503 reading /creds/alice.json (alice).",
+        notices: ['Notice reading "/creds/alice.json" (alice).'],
+        modes: ["reportOnly"],
+        expectHeading: "Devin · Office · hub",
+        expectBodyKeep: [
+          "503 reading /creds/•••••• (••••••).",
+          'Notice reading "/creds/••••••" (••••••).',
+        ],
+        expectHidden: ["alice"],
+      },
+      {
+        name: "five-part prefix heading masks alice.json without evidence and preserves hub on unique evidence",
+        id: "devin:main:hub:alice.json:work",
+        label: "Office · hub",
+        message: '503 reading /creds/hub and "/creds/alice.json" (alice).',
+        notices: [],
+        modes: ["reportOnly"],
+        expectHeading: "Devin · Office",
+        expectBodyKeep: ['503 reading /creds/•••••• and "/creds/••••••" (••••••).'],
+        expectHidden: ["hub", "alice"],
+      },
+      {
+        name: "five-part prefix heading preserves real hub context given unique standalone alice.json evidence",
+        id: "devin:main:hub:alice.json:work",
+        label: "Office · hub",
+        message: "503 upstream timeout.",
+        notices: ["Notice reading /creds/alice.json (alice)."],
+        modes: ["reportOnly"],
+        expectHeading: "Devin · Office · hub",
+        expectBodyKeep: ["503 upstream timeout.", "Notice reading /creds/•••••• (••••••)."],
+        expectHidden: ["alice"],
+      },
+      {
+        name: "dotted prefix without explicit file evidence preserves filename-shaped workspace alias",
+        id: "devin:hub.1:alice.json",
+        label: "Office · alice.json",
+        message: "503 upstream unavailable.",
+        notices: [],
+        modes: ["reportOnly"],
+        expectHeading: "Devin · Office · alice.json",
+        expectBodyKeep: ["503 upstream unavailable."],
+        expectHidden: ["hub.1"],
+      },
+      {
+        name: "dotted prefix with strong explicit /creds/alice.json evidence protects full filename in heading",
+        id: "devin:hub.1:alice.json",
+        label: "Office · alice.json",
+        message: "503 reading /creds/alice.json.",
+        notices: [],
+        modes: ["reportOnly"],
+        expectHeading: "Devin · Office",
+        expectBodyKeep: ["503 reading /creds/••••••."],
+        expectHidden: ["alice.json"],
+      },
+      {
+        name: "dotted prefix with uniquely attributable standalone /creds/alice.json notice protects full filename in heading",
+        id: "devin:hub.1:alice.json",
+        label: "Office · alice.json",
+        message: "503 upstream timeout.",
+        notices: ['Notice reading "/creds/alice.json" (alice).'],
+        modes: ["reportOnly"],
+        expectHeading: "Devin · Office",
+        expectBodyKeep: ["503 upstream timeout.", 'Notice reading "/creds/••••••" (••••••).'],
+        expectHidden: ["alice"],
+      },
+      {
+        name: "dotted prefix with matching original source always trusts source workspace alias",
+        id: "devin:hub.1:alice.json",
+        label: "Office · alice.json",
+        message: "503 reading /creds/alice.json.",
+        notices: [],
+        sources: decodeSources([makeSource("devin", "Office", "hub.1", "alice.json")]),
+        modes: ["withSources"],
+        expectHeading: "Devin · Office · alice.json",
+        expectBodyKeep: ["503 reading /creds/alice.json."],
+        expectHidden: ["hub.1"],
+      },
+      {
+        name: "genuine opaque-stem work.json workspace alias stays visible absent contrary file evidence",
+        id: "devin:opaque-stem:work.json",
+        label: "Office · work.json",
+        message: "503 GET /v1/work failed. Try again in work.json.",
+        notices: [],
+        modes: ["reportOnly"],
+        expectHeading: "Devin · Office · work.json",
+        expectBodyKeep: ["503 GET /v1/•••••• failed. Try again in work.json."],
+        expectHidden: ["opaque-stem"],
+      },
+    ];
+
+    for (const [index, scenario] of scenarios.entries()) {
+      for (const mode of scenario.modes) {
+        const singleReport = makeDecodedReport(
+          [{ id: scenario.id, label: scenario.label, message: scenario.message }],
+          scenario.notices,
+        );
+        const item = usageLimitsBannerItem(
+          `usage-limits:disp-iso:${index}:${mode}`,
+          singleReport,
+          envA,
+          () => {},
+          undefined,
+          mode === "withSources" ? scenario.sources : undefined,
+        );
+        await screen.rerender(
+          <div>
+            <div data-testid="disp-desc">{item.description}</div>
+            <div data-testid="disp-body">{item.children}</div>
+          </div>,
+        );
+        const desc = screen.getByTestId("disp-desc").element().textContent ?? "";
+        const body = screen.getByTestId("disp-body").element().textContent ?? "";
+        expect(desc, `${scenario.name} (${mode}) heading`).toBe(scenario.expectHeading);
+        for (const keep of scenario.expectBodyKeep) {
+          expect(body, `${scenario.name} (${mode}) keep`).toContain(keep);
+        }
+        for (const hidden of scenario.expectHidden) {
+          expect(desc, `${scenario.name} (${mode}) desc hide ${hidden}`).not.toContain(hidden);
+          expect(body, `${scenario.name} (${mode}) body hide ${hidden}`).not.toContain(hidden);
+        }
+      }
+    }
+
+    // 3) Duplicate-owner standalone notice and sibling-row isolation checks.
+    const dupOwnerReport = makeDecodedReport(
+      [
+        {
+          id: "devin:alice:work.json",
+          label: "Office · work.json",
+          message: "503 Try again in work.json.",
+        },
+        {
+          id: "devin:alice:zone-1",
+          label: "Office · zone-1",
+          message: "503 Try again in zone-1.",
+        },
+      ],
+      ["Notice reading /creds/alice."],
+    );
+    const dupItem = usageLimitsBannerItem("usage-limits:dup-owner", dupOwnerReport, envA, () => {});
+    await screen.rerender(<div data-testid="dup-body">{dupItem.children}</div>);
+    const dupBody = screen.getByTestId("dup-body").element().textContent ?? "";
+    expect(dupBody).toContain("Devin · Office (1)");
+    expect(dupBody).toContain("Devin · Office (2)");
+    expect(dupBody).toContain("Notice reading /creds/••••••.");
+    expect(dupBody).not.toContain("alice");
+    expect(dupBody).not.toContain("work.json");
+    expect(dupBody).not.toContain("zone-1");
+
+    const siblingIsolationReport = makeDecodedReport([
+      {
+        id: "devin:alice:work.json",
+        label: "Office · work.json",
+        message: "503 Try again in work.json.",
+      },
+      {
+        id: "devin:alice:zone-1",
+        label: "Office · zone-1",
+        message: "503 reading /creds/alice. Try again in zone-1.",
+      },
+    ]);
+    const siblingItem = usageLimitsBannerItem(
+      "usage-limits:sibling-iso",
+      siblingIsolationReport,
+      envA,
+      () => {},
+    );
+    await screen.rerender(<div data-testid="sibling-body">{siblingItem.children}</div>);
+    const siblingBody = screen.getByTestId("sibling-body").element().textContent ?? "";
+    expect(siblingBody).toContain("Devin · Office · zone-1");
+    expect(siblingBody).toContain("503 reading /creds/••••••. Try again in zone-1.");
+    expect(siblingBody).not.toContain("Devin · Office · work.json");
+    expect(siblingBody).not.toContain("alice");
+    expect(siblingBody).not.toContain("work.json");
+
+    // Multi-row standalone notice mentioning two rows must not promote either row.
+    const multiRowNoticeReport = makeDecodedReport(
+      [
+        {
+          id: "devin:alice:work.json",
+          label: "Office · work.json",
+          message: "503 Try again in work.json.",
+        },
+        {
+          id: "devin:bob:other",
+          label: "Office · Other",
+          message: "503 upstream failed.",
+        },
+      ],
+      ["Notice reading /creds/alice and /creds/bob."],
+    );
+    const multiNoticeItem = usageLimitsBannerItem(
+      "usage-limits:multi-row-notice",
+      multiRowNoticeReport,
+      envA,
+      () => {},
+    );
+    await screen.rerender(<div data-testid="multi-notice-body">{multiNoticeItem.children}</div>);
+    const multiNoticeBody = screen.getByTestId("multi-notice-body").element().textContent ?? "";
+    expect(multiNoticeBody).toContain("Notice reading /creds/•••••• and /creds/••••••.");
+    expect(multiNoticeBody).not.toContain("Devin · Office · work.json");
+    expect(multiNoticeBody).not.toContain("alice");
+    expect(multiNoticeBody).not.toContain("work.json");
+
+    // Standalone notice shared with an unmatched source account must not promote the ambiguous row.
+    const unmatchedSource = decodeSources([makeSource("other", "Other", "alice", "other-ws")]);
+    const sharedSourceNoticeReport = makeDecodedReport(
+      [
+        {
+          id: "devin:alice:work.json",
+          label: "Office · work.json",
+          message: "503 Try again in work.json.",
+        },
+      ],
+      ["Notice reading /creds/alice."],
+    );
+    const sharedSourceItem = usageLimitsBannerItem(
+      "usage-limits:shared-source-notice",
+      sharedSourceNoticeReport,
+      envA,
+      () => {},
+      undefined,
+      unmatchedSource,
+    );
+    await screen.rerender(
+      <div>
+        <div data-testid="shared-src-desc">{sharedSourceItem.description}</div>
+        <div data-testid="shared-src-body">{sharedSourceItem.children}</div>
+      </div>,
+    );
+    expect(screen.getByTestId("shared-src-desc").element().textContent).toBe("Devin · Office");
+    expect(screen.getByTestId("shared-src-body").element().textContent).toContain(
+      "Notice reading /creds/••••••.",
+    );
+    expect(screen.getByTestId("shared-src-body").element().textContent).not.toContain("work.json");
+  });
+
+  it("renders direct and ACP Devin pools without duplicate keys, attributes simultaneous warnings per driver, and masks quoted path pairs on external cards", async () => {
+    const envA = EnvironmentId.make("env-pooled-cross");
+    const directDevinDriver = ProviderDriverKind.make("devin");
+    const acpRegistryDriver = ProviderDriverKind.make("acpRegistry");
+    const dailyResetsAt = "2026-10-25T20:00:00.000Z";
+    const baseWindow = {
+      id: DEVIN_DAILY_WINDOW_ID,
+      kind: "session" as const,
+      label: "Daily",
+      usedPercent: 30,
+      resetsAt: dailyResetsAt,
+    };
+
+    const makeDevinProvider = (
+      id: string,
+      driver: ProviderDriverKind,
+      displayName: string,
+      limits: ServerProvider["usageLimits"],
+    ): ServerProvider => ({
+      instanceId: ProviderInstanceId.make(id),
+      driver,
+      usageProviderKind: "devin",
+      displayName,
+      enabled: true,
+      installed: true,
+      version: "1.0.0",
+      status: "ready",
+      auth: { status: "authenticated", email: "shared@example.com" },
+      checkedAt,
+      models: [],
+      slashCommands: [],
+      skills: [],
+      usageLimits: limits,
+    });
+
+    const directHealthy = makeDevinProvider("devin-studio", directDevinDriver, "Studio", {
+      checkedAt,
+      windows: [{ ...baseWindow, usedPercent: 20 }],
+    });
+    const acpHealthy = makeDevinProvider("acp-projects", acpRegistryDriver, "Projects", {
+      checkedAt,
+      windows: [{ ...baseWindow, usedPercent: 55 }],
+    });
+    const directFailed = makeDevinProvider("devin-studio-fail", directDevinDriver, "Studio Fail", {
+      checkedAt: "2026-10-25T16:01:00.000Z",
+      unavailable: { reason: "probeFailed", message: "Studio 503." },
+      windows: [],
+    });
+    const acpFailed = makeDevinProvider("acp-projects-fail", acpRegistryDriver, "Projects Fail", {
+      checkedAt: "2026-10-25T16:01:00.000Z",
+      unavailable: { reason: "probeFailed", message: "Projects 504." },
+      windows: [],
+    });
+    const externalCard: ServerProvider = {
+      instanceId: ProviderInstanceId.make("ext-quoted-card"),
+      driver: ProviderDriverKind.make("kiro"),
+      displayName: "Ext Card",
+      enabled: true,
+      installed: true,
+      version: "1.0.0",
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt,
+      models: [],
+      slashCommands: [],
+      skills: [],
+      usageLimits: {
+        checkedAt,
+        windows: [],
+        unavailable: {
+          reason: "probeFailed",
+          message:
+            'External 503 reading "/creds/alice.json" (alice) and "/creds/alice.json" (bob).',
+        },
+        externalUsage: {
+          url: "https://example.com/usage",
+          label: "Ext Dashboard",
+        },
+      },
+    };
+    const decodeSources = Schema.decodeUnknownSync(UsageLimitSourceSnapshots);
+    const sources = decodeSources([
+      {
+        id: UsageLimitSourceId.make("hub-alice"),
+        kind: "cliproxy",
+        label: "Hub Alice",
+        checkedAt,
+        accounts: [
+          {
+            id: "alice.json",
+            driver: acpRegistryDriver,
+            usageProviderKind: "devin",
+            usageLimits: {
+              checkedAt,
+              windows: [{ ...baseWindow, usedPercent: 40 }],
+            },
+          },
+        ],
+      },
+    ]);
+
+    const presentations = new Map([
+      [
+        envA,
+        {
+          entry: { target: { label: "Desk" } },
+          serverConfig: {
+            providers: [directHealthy, acpHealthy, directFailed, acpFailed, externalCard],
+            usageLimitSources: sources,
+          },
+        },
+      ],
+    ]);
+
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await using screen = await render(
+        <UsageLimitsPooled presentations={presentations} now={Date.parse(checkedAt)} />,
+      );
+      const text = screen.container.textContent ?? "";
+      expect(text).toContain("Studio: Studio 503.");
+      expect(text).toContain("Projects: Projects 504.");
+      expect(text).not.toContain("Projects: Studio 503.");
+      expect(text).toContain(
+        'External 503 reading "/creds/••••••" (••••••) and "/creds/••••••" (bob).',
+      );
+      expect(text).not.toContain("alice");
+      const duplicateKeyWarnings = errorSpy.mock.calls.filter((args) =>
+        args.some(
+          (arg) => typeof arg === "string" && arg.includes("two children with the same key"),
+        ),
+      );
+      expect(duplicateKeyWarnings).toEqual([]);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+});
+
+describe("UsageLimits reset-credit route confirmation invalidation", () => {
+  interface ConsumeCall {
+    readonly environmentId: EnvironmentId;
+    readonly input: ProviderConsumeResetCreditInput;
+  }
+
+  function setupResetCreditMocks(grantedEnvironments: readonly EnvironmentId[]) {
+    const consumeCalls: ConsumeCall[] = [];
+    const scopes = new Map<EnvironmentId, Set<string>>(
+      grantedEnvironments.map((id) => [id, new Set<string>([AuthProvidersManageScope])]),
+    );
+    resetCreditHarness.scopesByEnvironment = scopes;
+    resetCreditHarness.consume = async (payload) => {
+      consumeCalls.push(payload as ConsumeCall);
+      return { _tag: "Success", value: { outcome: "reset" } };
+    };
+    return {
+      consumeCalls,
+      setScope(environmentId: EnvironmentId, granted: boolean) {
+        if (granted) {
+          scopes.set(environmentId, new Set<string>([AuthProvidersManageScope]));
+        } else {
+          scopes.set(environmentId, new Set<string>());
+        }
+      },
+      [Symbol.dispose]() {
+        resetCreditHarness.scopesByEnvironment = null;
+        resetCreditHarness.consume = null;
+      },
+    };
+  }
+
+  function makeCodexProvider(options: {
+    readonly instanceId: string;
+    readonly displayName: string;
+    readonly checkedAt: string;
+    readonly usedPercent?: number;
+    readonly windowless?: boolean;
+    readonly availableCount: number;
+  }): ServerProvider {
+    return {
+      instanceId: ProviderInstanceId.make(options.instanceId),
+      driver: ProviderDriverKind.make("codex"),
+      displayName: options.displayName,
+      enabled: true,
+      installed: true,
+      version: "0.164.0",
+      status: "ready",
+      auth: { status: "authenticated", email: "alice@example.com" },
+      checkedAt: options.checkedAt,
+      models: [],
+      slashCommands: [],
+      skills: [],
+      usageLimits: {
+        checkedAt: options.checkedAt,
+        windows: options.windowless
+          ? []
+          : [
+              {
+                id: "session",
+                kind: "session",
+                label: "5-hour",
+                usedPercent: options.usedPercent ?? 40,
+                resetsAt: "2026-10-25T19:00:00.000Z",
+                windowDurationMins: 300,
+              },
+            ],
+        resetCredits: { availableCount: options.availableCount },
+      },
+    };
+  }
+
+  it("invalidates open confirmation when a fresher windowless reading moves redemption to another environment, and dispatches only after fresh consent", async () => {
+    const envA = EnvironmentId.make("env-a");
+    const envB = EnvironmentId.make("env-b");
+    const t1 = "2026-10-25T16:00:00.000Z";
+    const t2 = "2026-10-25T16:05:00.000Z";
+    using harness = setupResetCreditMocks([envA, envB]);
+
+    const initialPresentations = new Map([
+      [
+        envA,
+        {
+          entry: { target: { label: "Desk" } },
+          serverConfig: {
+            providers: [
+              makeCodexProvider({
+                instanceId: "codex",
+                displayName: "Codex",
+                checkedAt: t1,
+                availableCount: 2,
+              }),
+            ],
+          },
+        },
+      ],
+    ]);
+
+    await using screen = await render(
+      <UsageLimitsPooled presentations={initialPresentations} now={Date.parse(t1)} />,
+    );
+
+    const meter = screen.getByRole("button", { name: /Codex: 60% left/i });
+    await meter.click();
+    const popover = page.getByRole("dialog");
+    await expect.element(popover).toBeVisible();
+    await popover.getByRole("button", { name: "Use reset" }).click();
+
+    const confirmDialog = page.getByRole("alertdialog");
+    await expect.element(confirmDialog).toBeVisible();
+    await expect.element(confirmDialog.getByText("Use a reset credit?")).toBeVisible();
+
+    const movedPresentations = new Map([
+      [
+        envA,
+        {
+          entry: { target: { label: "Desk" } },
+          serverConfig: {
+            providers: [
+              makeCodexProvider({
+                instanceId: "codex",
+                displayName: "Codex",
+                checkedAt: t1,
+                availableCount: 2,
+              }),
+            ],
+          },
+        },
+      ],
+      [
+        envB,
+        {
+          entry: { target: { label: "Laptop" } },
+          serverConfig: {
+            providers: [
+              makeCodexProvider({
+                instanceId: "codex_work",
+                displayName: "Codex Work",
+                checkedAt: t2,
+                windowless: true,
+                availableCount: 3,
+              }),
+            ],
+          },
+        },
+      ],
+    ]);
+
+    await screen.rerender(
+      <UsageLimitsPooled presentations={movedPresentations} now={Date.parse(t2)} />,
+    );
+
+    await expect.element(page.getByRole("alertdialog")).not.toBeInTheDocument();
+    expect(harness.consumeCalls).toEqual([]);
+
+    // Moving back to the original route must not resurrect the invalidated dialog.
+    await screen.rerender(
+      <UsageLimitsPooled presentations={initialPresentations} now={Date.parse(t2)} />,
+    );
+    await expect.element(page.getByRole("alertdialog")).not.toBeInTheDocument();
+    expect(harness.consumeCalls).toEqual([]);
+
+    // Restore the moved route and verify fresh consent dispatches the exact new destination.
+    await screen.rerender(
+      <UsageLimitsPooled presentations={movedPresentations} now={Date.parse(t2)} />,
+    );
+
+    const stableMeter = screen.getByRole("button", { name: /Codex: 60% left/i });
+    await stableMeter.click();
+    const nextPopover = page.getByRole("dialog");
+    await expect.element(nextPopover).toBeVisible();
+    await expect.element(nextPopover.getByText("3 banked")).toBeVisible();
+    await nextPopover.getByRole("button", { name: "Use reset" }).click();
+
+    const freshDialog = page.getByRole("alertdialog");
+    await expect.element(freshDialog).toBeVisible();
+    await freshDialog.getByRole("button", { name: "Use credit" }).click();
+
+    await expect.element(page.getByRole("alertdialog")).not.toBeInTheDocument();
+    expect(harness.consumeCalls).toEqual([
+      {
+        environmentId: envB,
+        input: { instanceId: ProviderInstanceId.make("codex_work") },
+      },
+    ]);
+    await expect
+      .element(screen.getByRole("status"))
+      .toHaveTextContent("Codex Reset applied. Your windows have cleared.");
+  });
+
+  it("keeps equal-route confirmation open across ordinary rerenders, supports cancel, and invalidates same-environment native and popover route changes", async () => {
+    const envA = EnvironmentId.make("env-same");
+    const envB = EnvironmentId.make("env-popover");
+    const t1 = "2026-10-25T16:00:00.000Z";
+    const t2 = "2026-10-25T16:02:00.000Z";
+    const t3 = "2026-10-25T16:05:00.000Z";
+    const t4 = "2026-10-25T16:08:00.000Z";
+    using harness = setupResetCreditMocks([envA, envB]);
+
+    const initialPresentations = new Map([
+      [
+        envA,
+        {
+          entry: { target: { label: "Desk" } },
+          serverConfig: {
+            providers: [
+              makeCodexProvider({
+                instanceId: "codex",
+                displayName: "Codex",
+                checkedAt: t1,
+                usedPercent: 40,
+                availableCount: 2,
+              }),
+            ],
+          },
+        },
+      ],
+    ]);
+
+    await using screen = await render(
+      <UsageLimitsPooled presentations={initialPresentations} now={Date.parse(t1)} />,
+    );
+
+    await screen.getByRole("button", { name: /Codex: 60% left/i }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "Use reset" }).click();
+    await expect.element(page.getByRole("alertdialog")).toBeVisible();
+
+    // Ordinary rerender with fresh equal route inputs keeps the dialog open.
+    const ordinaryUpdate = new Map([
+      [
+        envA,
+        {
+          entry: { target: { label: "Desk" } },
+          serverConfig: {
+            providers: [
+              makeCodexProvider({
+                instanceId: "codex",
+                displayName: "Codex",
+                checkedAt: t2,
+                usedPercent: 45,
+                availableCount: 2,
+              }),
+            ],
+          },
+        },
+      ],
+    ]);
+    await screen.rerender(
+      <UsageLimitsPooled presentations={ordinaryUpdate} now={Date.parse(t2)} />,
+    );
+    await expect.element(page.getByRole("alertdialog")).toBeVisible();
+
+    // Cancellation closes without dispatching.
+    await page.getByRole("alertdialog").getByRole("button", { name: "Cancel" }).click();
+    await expect.element(page.getByRole("alertdialog")).not.toBeInTheDocument();
+    expect(harness.consumeCalls).toEqual([]);
+
+    // Reopen confirmation, then change native instanceId within the same environment.
+    await screen.getByRole("button", { name: /Codex: 55% left/i }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "Use reset" }).click();
+    await expect.element(page.getByRole("alertdialog")).toBeVisible();
+
+    const sameEnvMoved = new Map([
+      [
+        envA,
+        {
+          entry: { target: { label: "Desk" } },
+          serverConfig: {
+            providers: [
+              makeCodexProvider({
+                instanceId: "codex",
+                displayName: "Codex",
+                checkedAt: t2,
+                usedPercent: 45,
+                availableCount: 2,
+              }),
+              makeCodexProvider({
+                instanceId: "codex_alt",
+                displayName: "Codex Alt",
+                checkedAt: t3,
+                windowless: true,
+                availableCount: 3,
+              }),
+            ],
+          },
+        },
+      ],
+    ]);
+    await screen.rerender(<UsageLimitsPooled presentations={sameEnvMoved} now={Date.parse(t3)} />);
+    await expect.element(page.getByRole("alertdialog")).not.toBeInTheDocument();
+    expect(harness.consumeCalls).toEqual([]);
+
+    // Open popover, move route to another environment while popover is open -> popover closes cleanly.
+    await screen.getByRole("button", { name: /Codex: 55% left/i }).click();
+    await expect.element(page.getByRole("dialog")).toBeVisible();
+
+    const crossEnvMovedWhilePopoverOpen = new Map([
+      ...sameEnvMoved,
+      [
+        envB,
+        {
+          entry: { target: { label: "Laptop" } },
+          serverConfig: {
+            providers: [
+              makeCodexProvider({
+                instanceId: "codex_remote",
+                displayName: "Codex Remote",
+                checkedAt: t4,
+                windowless: true,
+                availableCount: 4,
+              }),
+            ],
+          },
+        },
+      ],
+    ]);
+    await screen.rerender(
+      <UsageLimitsPooled presentations={crossEnvMovedWhilePopoverOpen} now={Date.parse(t4)} />,
+    );
+    await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+
+    await screen.getByRole("button", { name: /Codex: 55% left/i }).click();
+    const reopenedPopover = page.getByRole("dialog");
+    await expect.element(reopenedPopover).toBeVisible();
+    await expect.element(reopenedPopover.getByText("4 banked")).toBeVisible();
+    await reopenedPopover.getByRole("button", { name: "Use reset" }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Use credit" }).click();
+
+    expect(harness.consumeCalls).toEqual([
+      {
+        environmentId: envB,
+        input: { instanceId: ProviderInstanceId.make("codex_remote") },
+      },
+    ]);
+  });
+
+  it("invalidates ResetCredits confirmation on native/hub source, account, and credit changes and enforces permission recheck", async () => {
+    const envA = EnvironmentId.make("env-banner-a");
+    const envB = EnvironmentId.make("env-banner-b");
+    const now1 = Date.parse("2026-10-25T16:00:00.000Z");
+    const now2 = Date.parse("2026-10-25T16:01:00.000Z");
+    const credits = { availableCount: 2 };
+    using harness = setupResetCreditMocks([envA, envB]);
+
+    const nativeInput: ProviderConsumeResetCreditInput = {
+      instanceId: ProviderInstanceId.make("codex"),
+    };
+    const hub1: ProviderConsumeResetCreditInput = {
+      sourceId: UsageLimitSourceId.make("hub-1"),
+      accountId: "acct-1",
+      creditId: "cred-1",
+    };
+    const hubDiffCredit: ProviderConsumeResetCreditInput = {
+      sourceId: UsageLimitSourceId.make("hub-1"),
+      accountId: "acct-1",
+      creditId: "cred-2",
+    };
+    const hubDiffAccount: ProviderConsumeResetCreditInput = {
+      sourceId: UsageLimitSourceId.make("hub-1"),
+      accountId: "acct-2",
+      creditId: "cred-2",
+    };
+    const hubDiffSource: ProviderConsumeResetCreditInput = {
+      sourceId: UsageLimitSourceId.make("hub-2"),
+      accountId: "acct-2",
+      creditId: "cred-2",
+    };
+
+    await using screen = await render(
+      <ResetCredits environmentId={envA} input={nativeInput} credits={credits} now={now1} />,
+    );
+
+    // Open confirmation on native input; ordinary equal-input rerender keeps it open.
+    await screen.getByRole("button", { name: "Use reset" }).click();
+    await expect.element(page.getByRole("alertdialog")).toBeVisible();
+    await screen.rerender(
+      <ResetCredits
+        environmentId={envA}
+        input={{ instanceId: ProviderInstanceId.make("codex") }}
+        credits={{ availableCount: 2 }}
+        now={now2}
+      />,
+    );
+    await expect.element(page.getByRole("alertdialog")).toBeVisible();
+
+    // Native -> hub in same environment invalidates open confirmation.
+    await screen.rerender(
+      <ResetCredits environmentId={envA} input={hub1} credits={credits} now={now2} />,
+    );
+    await expect.element(page.getByRole("alertdialog")).not.toBeInTheDocument();
+
+    // Hub creditId change invalidates open confirmation.
+    await screen.getByRole("button", { name: "Use reset" }).click();
+    await expect.element(page.getByRole("alertdialog")).toBeVisible();
+    await screen.rerender(
+      <ResetCredits environmentId={envA} input={hubDiffCredit} credits={credits} now={now2} />,
+    );
+    await expect.element(page.getByRole("alertdialog")).not.toBeInTheDocument();
+
+    // Hub accountId change invalidates open confirmation.
+    await screen.getByRole("button", { name: "Use reset" }).click();
+    await expect.element(page.getByRole("alertdialog")).toBeVisible();
+    await screen.rerender(
+      <ResetCredits environmentId={envA} input={hubDiffAccount} credits={credits} now={now2} />,
+    );
+    await expect.element(page.getByRole("alertdialog")).not.toBeInTheDocument();
+
+    // Hub sourceId change invalidates open confirmation.
+    await screen.getByRole("button", { name: "Use reset" }).click();
+    await expect.element(page.getByRole("alertdialog")).toBeVisible();
+    await screen.rerender(
+      <ResetCredits environmentId={envA} input={hubDiffSource} credits={credits} now={now2} />,
+    );
+    await expect.element(page.getByRole("alertdialog")).not.toBeInTheDocument();
+
+    // Environment change on identical hub input invalidates open confirmation.
+    await screen.getByRole("button", { name: "Use reset" }).click();
+    await expect.element(page.getByRole("alertdialog")).toBeVisible();
+    await screen.rerender(
+      <ResetCredits environmentId={envB} input={hubDiffSource} credits={credits} now={now2} />,
+    );
+    await expect.element(page.getByRole("alertdialog")).not.toBeInTheDocument();
+
+    // Permission recheck at submit time blocks dispatch if scope is revoked while dialog is open.
+    await screen.getByRole("button", { name: "Use reset" }).click();
+    await expect.element(page.getByRole("alertdialog")).toBeVisible();
+    harness.setScope(envB, false);
+    await page.getByRole("alertdialog").getByRole("button", { name: "Use credit" }).click();
+    await expect.element(page.getByRole("alertdialog")).not.toBeInTheDocument();
+    expect(harness.consumeCalls).toEqual([]);
+
+    // Restoring scope and giving fresh consent dispatches the exact destination.
+    harness.setScope(envB, true);
+    await screen.rerender(
+      <ResetCredits environmentId={envB} input={hubDiffSource} credits={credits} now={now2} />,
+    );
+    await screen.getByRole("button", { name: "Use reset" }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Use credit" }).click();
+    await expect.element(page.getByRole("alertdialog")).not.toBeInTheDocument();
+
+    expect(harness.consumeCalls).toEqual([
+      {
+        environmentId: envB,
+        input: hubDiffSource,
+      },
+    ]);
+    await expect
+      .element(screen.getByText("Reset applied. Your windows have cleared."))
+      .toBeVisible();
   });
 });

@@ -274,9 +274,19 @@ function PoolWindowCard({
   const [barWidth, setBarWidth] = useState(0);
   // Each segment needs room for its account, percent and reset to label itself.
   const segmentWidth = barWidth / Math.max(pool.columns.length, 1);
-  const inlineLabels = wide && segmentWidth >= 96;
-  const inlineReset = wide && segmentWidth >= 150;
   const inlineName = wide && segmentWidth >= 220;
+  // Keep numbered segments and legend until named allocated accounts with email fit inline.
+  const requiresInlineName =
+    accountLabels !== undefined &&
+    pool.columns.some(
+      (member) =>
+        member.window !== null &&
+        Boolean(accountLabels.get(member.account.key)) &&
+        Boolean(accountEmail(member.account)) &&
+        Boolean(accountDisplayName(member.account)),
+    );
+  const inlineLabels = wide && (requiresInlineName ? inlineName : segmentWidth >= 96);
+  const inlineReset = wide && segmentWidth >= 150;
   const nextRefill = pool.resets.find((reset) => reset.restoresPercent > 0);
   const openAccount = (account: LimitAccount) =>
     navigation.navigate("SettingsUsageAccount", {
@@ -710,7 +720,7 @@ export function UsageLimitsSection({
             })
           : [];
         return (
-          <Fragment key={poolKind ?? pool.driver}>
+          <Fragment key={JSON.stringify([pool.driver, poolKind ?? pool.driver])}>
             <View className="gap-2">
               <View className="flex-row items-center gap-2 px-1">
                 <ProviderIcon provider={pool.driver} iconUrl={poolIconUrl} size={18} />
@@ -761,7 +771,9 @@ export function UsageLimitsSection({
           <Text className="text-base font-ec-medium text-foreground">{link.label}</Text>
           <Text className="text-xs text-foreground-muted">{link.accounts.join(", ")}</Text>
           {link.message ? (
-            <Text className="text-sm text-foreground-muted">{link.message}</Text>
+            <Text className="text-sm text-foreground-muted">
+              {devinNoticeSanitizer(link.message)}
+            </Text>
           ) : null}
           <Pressable
             accessibilityRole="link"
