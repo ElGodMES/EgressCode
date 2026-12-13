@@ -4,7 +4,7 @@ import {
   type OrchestrationV2ThreadScratchpadItem,
 } from "@egresscode/contracts";
 import { expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { useUiStateStore } from "~/uiStateStore";
@@ -169,6 +169,7 @@ it.each([
   ["pending", "Awaiting approval", "read-only"],
   ["declined", "Declined", "operator"],
   ["approved", "Approved", "operator"],
+  ["self_granted", "Approved", "operator"],
   ["stale", "Expired", "operator"],
 ] as const)(
   "shows a legacy %s request without decision controls for %s (%s)",
@@ -202,7 +203,16 @@ it.each([
         receipts={[]}
       />,
     );
-    await expect.element(screen.getByText(`Verify parser (parser) · ${label}`)).toBeVisible();
+    const details = screen.getByRole("button", { name: "Details (1)", exact: true });
+    const statusLine = screen.getByText(`Verify parser (parser) · ${label}`);
+    if (status === "pending") {
+      await expect.element(details).not.toBeInTheDocument();
+    } else {
+      await expect.element(details).toHaveAttribute("aria-expanded", "false");
+      await expect.element(statusLine).not.toBeInTheDocument();
+      await details.click();
+    }
+    await expect.element(statusLine).toBeVisible();
     await expect
       .element(screen.getByText("Additional reviews: 1. Additional fixes: 0."))
       .toBeVisible();
@@ -217,7 +227,7 @@ it.each([
 );
 
 it.each([220, 280])(
-  "renders slim compact rows with zero overflow at %dpx, expands/collapses items, persists density, and keeps cap approvals visible when collapsed",
+  "keeps extension history and row density independent at %dpx while decisions remain accessible",
   async (widthPx) => {
     resetChecklistCompactState();
     const container = document.createElement("div");
@@ -228,39 +238,81 @@ it.each([220, 280])(
     try {
       const threadOne = ThreadId.make(`thread-compact-1-${widthPx}`);
       const threadTwo = ThreadId.make(`thread-compact-2-${widthPx}`);
-      const checklist: ReadonlyArray<OrchestrationV2ThreadScratchpadItem> = [
+      const pending = {
+        requestId: "cap-compact-1",
+        checklistItemId: "item-1",
+        originRevision: "r1",
+        stateDigest: "test",
+        grant: {
+          recordedAt: "2026-11-25T12:00:00.000Z",
+          reason: "Need one extra fix",
+          reviewIncrement: 0,
+          fixIncrement: 1,
+        },
+        status: "pending" as const,
+      };
+      const capItems = (threadId: ThreadId): ReadonlyArray<OrchestrationV2ThreadScratchpadItem> => [
         {
           id: "item-1",
           text: "Implement narrow collapsible checklist layout without horizontal overflow",
           status: "in_progress",
           owner: "Coder",
           acceptanceCriteria: "Zero horizontal overflow at 220px",
-          capRequest: {
-            requestId: "cap-compact-1",
-            threadId: threadOne,
-            checklistItemId: "item-1",
-            originRevision: "r1",
-            stateDigest: "test",
-            grant: {
-              recordedAt: "2026-11-25T12:00:00.000Z",
-              reason: "Need one extra fix",
-              reviewIncrement: 0,
-              fixIncrement: 1,
-            },
-            status: "pending",
-          },
+          capRequest: { ...pending, threadId },
         },
+        ...(["approved", "declined", "approved"] as const).map((status, index) => ({
+          id: `extension-${index}`,
+          text: `Extension ${index}`,
+          status: "completed" as const,
+          capRequest: {
+            ...pending,
+            threadId,
+            requestId: `cap-extension-${index}`,
+            checklistItemId: `extension-${index}`,
+            grant: { ...pending.grant, reason: `Extension reason ${index}` },
+            status,
+            ...(index === 2 ? { continuationPending: true as const } : {}),
+          },
+        })),
       ];
 
       await using screen = await render(
         <MissionControlChecklistDag
           environmentId={environmentId}
           threadId={threadOne}
-          checklist={checklist}
+          checklist={capItems(threadOne)}
           receipts={[]}
         />,
         { container, router: false },
       );
+
+      const details = screen.getByRole("button", { name: "Details (2)", exact: true });
+      const checklistToggle = screen.getByRole("button", { name: "Checklist", exact: true });
+      const approved = screen.getByText("Extension 0 (extension-0) · Approved");
+      const declined = screen.getByText("Extension 1 (extension-1) · Declined");
+      const retry = screen.getByRole("button", { name: "Retry continuation", exact: true });
+      await expect.element(details).toHaveAttribute("aria-expanded", "false");
+      await expect.element(approved).not.toBeInTheDocument();
+      await expect.element(declined).not.toBeInTheDocument();
+      await expect.element(retry).toBeVisible();
+
+      await details.click();
+      await expect.element(details).toHaveAttribute("aria-expanded", "true");
+      await expect.element(approved).toBeVisible();
+      await expect.element(declined).toBeVisible();
+      expect(
+        approved.element().compareDocumentPosition(declined.element()) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth);
+      const heading = checklistToggle.getByText("Checklist", { exact: true }).element();
+      expect(heading.scrollWidth).toBeLessThanOrEqual(heading.clientWidth);
+
+      await userEvent.keyboard("{Enter}");
+      await expect.element(details).toHaveAttribute("aria-expanded", "false");
+      await expect.element(details).toHaveFocus();
+      await userEvent.keyboard(" ");
+      await expect.element(details).toHaveAttribute("aria-expanded", "true");
 
       // Default compact mode: single-line row, zero overflow.
       const row = container.querySelector('[data-checklist-item-id="item-1"]');
@@ -288,18 +340,41 @@ it.each([220, 280])(
       expect(row?.getAttribute("data-item-expanded")).toBe("false");
       expect(container.textContent).not.toContain("Coder");
 
-      // Header Details/Compact toggle persists checklistCompact in useUiStateStore.
-      await screen.getByRole("button", { name: "Details" }).click();
+      await expect.element(details).toHaveAttribute("aria-expanded", "true");
+      await screen
+        .getByRole("button", { name: "Show full details for all checklist items" })
+        .click();
       expect(useUiStateStore.getState().checklistCompact).toBe(false);
       expect(row?.getAttribute("data-item-expanded")).toBe("true");
-      await expect.element(screen.getByRole("button", { name: "Compact" })).toBeVisible();
+      await expect
+        .element(screen.getByRole("button", { name: "Show compact checklist rows" }))
+        .toBeVisible();
+      await expect.element(details).toHaveAttribute("aria-expanded", "true");
 
       // Collapsing Checklist header hides list while keeping pending ChecklistCapDecision visible.
-      await screen.getByRole("button", { name: "Checklist" }).click();
+      await checklistToggle.click();
       expect(container.querySelector("ul[aria-label='Thread checklist']")).toBeNull();
       await expect
         .element(screen.getByRole("button", { name: "Approve", exact: true }))
         .toBeVisible();
+
+      await expect.element(details).not.toBeInTheDocument();
+      await expect.element(approved).not.toBeInTheDocument();
+      await expect.element(retry).toBeVisible();
+      decide.mockReset().mockResolvedValue({ _tag: "Success" });
+      await retry.click();
+      expect(decide).toHaveBeenCalledExactlyOnceWith({
+        environmentId,
+        input: {
+          threadId: threadOne,
+          checklistItemId: "extension-2",
+          requestId: "cap-extension-2",
+          decision: "approve",
+        },
+      });
+      await checklistToggle.click();
+      await expect.element(details).toHaveAttribute("aria-expanded", "true");
+      await checklistToggle.click();
 
       // Switching threads resets per-thread collapsed state while preserving persisted checklistCompact.
       await screen.rerender(
@@ -307,6 +382,7 @@ it.each([220, 280])(
           environmentId={environmentId}
           threadId={threadTwo}
           checklist={[
+            ...capItems(threadTwo),
             {
               id: "item-2",
               text: "Second thread task",
@@ -320,6 +396,8 @@ it.each([220, 280])(
 
       expect(useUiStateStore.getState().checklistCompact).toBe(false);
       expect(container.querySelector("ul[aria-label='Thread checklist']")).not.toBeNull();
+      await expect.element(details).toHaveAttribute("aria-expanded", "false");
+      await expect.element(approved).not.toBeInTheDocument();
       const rowTwo = container.querySelector('[data-checklist-item-id="item-2"]');
       expect(rowTwo?.getAttribute("data-item-expanded")).toBe("true");
       await expect.element(screen.getByText("Reviewer", { exact: true })).toBeVisible();

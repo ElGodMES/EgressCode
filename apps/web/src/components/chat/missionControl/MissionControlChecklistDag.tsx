@@ -51,12 +51,13 @@ import {
   CopyIcon,
   FileCodeIcon,
   FolderIcon,
+  ListCollapseIcon,
   ReceiptTextIcon,
   ShieldAlertIcon,
   ShieldCheckIcon,
   XCircleIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { type ReactElement, useEffect, useRef, useState } from "react";
 
 import { useDiffPanelSessionStore, useDiffPanelStore } from "~/diffPanelStore";
 import { namedClipboardTarget, useCopyToClipboard } from "~/hooks/useCopyToClipboard";
@@ -133,7 +134,7 @@ function ChecklistCapDecision({
             ? gt("Approved, waiting to resume")
             : gt("Approved");
   return (
-    <div className="space-y-1 rounded-md border p-2 text-xs">
+    <div className="space-y-1 rounded-md border p-2 text-xs wrap-anywhere">
       <p className="font-medium">
         {itemText} ({request.checklistItemId}) · {status}
       </p>
@@ -1515,6 +1516,28 @@ export function MissionControlChecklistDag({
   const hierarchyTree = buildChecklistHierarchyTree(dagItems, { collapsedParentIds });
   const visibleNodes = flattenVisibleChecklistTree(hierarchyTree);
   const completedCount = checklist.filter((item) => item.status === "completed").length;
+  const actionableCapCards: ReactElement[] = [];
+  const resolvedCapCards: ReactElement[] = [];
+  for (const { capRequest, text } of checklist) {
+    if (!capRequest) continue;
+    const cards =
+      capRequest.status === "pending" || capRequest.continuationPending
+        ? actionableCapCards
+        : resolvedCapCards;
+    cards.push(
+      <ChecklistCapDecision
+        key={capRequest.requestId}
+        request={capRequest}
+        itemText={text}
+        environmentId={environmentId}
+        threadId={threadId}
+      />,
+    );
+  }
+  const hasCapHistory = resolvedCapCards.length > 0;
+  const densityAction = isCompact
+    ? gt("Show full details for all checklist items")
+    : gt("Show compact checklist rows");
 
   let verifiedCount = 0;
   let failedVerificationCount = 0;
@@ -1679,7 +1702,10 @@ export function MissionControlChecklistDag({
               type="button"
               aria-expanded={checklistExpanded}
               onClick={toggleChecklistExpanded}
-              className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 rounded-sm py-0.5 text-left text-xs font-medium text-foreground/90 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              className={cn(
+                "flex min-w-0 cursor-pointer items-center gap-1 rounded-sm py-0.5 text-left text-xs font-medium text-foreground/90 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                hasCapHistory ? "flex-auto" : "flex-1",
+              )}
             >
               <ChevronDownIcon
                 aria-hidden="true"
@@ -1725,36 +1751,55 @@ export function MissionControlChecklistDag({
               {checklistExpanded ? (
                 <Tooltip>
                   <TooltipTrigger
-                    render={<Button variant="ghost-muted" size="micro" onClick={toggleDensity} />}
+                    render={
+                      <Button
+                        variant="ghost-muted"
+                        size={hasCapHistory ? "icon-micro" : "micro"}
+                        aria-label={hasCapHistory ? densityAction : undefined}
+                        onClick={toggleDensity}
+                      />
+                    }
                   >
-                    <span>
-                      {isCompact
-                        ? gt("Details", { $context: "checklist density toggle" })
-                        : gt("Compact", { $context: "checklist density toggle" })}
-                    </span>
+                    {hasCapHistory ? (
+                      <ListCollapseIcon aria-hidden="true" />
+                    ) : (
+                      <span>
+                        {isCompact
+                          ? gt("Details", { $context: "checklist density toggle" })
+                          : gt("Compact", { $context: "checklist density toggle" })}
+                      </span>
+                    )}
                   </TooltipTrigger>
-                  <TooltipPopup side="top">
-                    {isCompact
-                      ? gt("Show full details for all checklist items")
-                      : gt("Show compact checklist rows")}
-                  </TooltipPopup>
+                  <TooltipPopup side="top">{densityAction}</TooltipPopup>
                 </Tooltip>
               ) : null}
             </div>
           </div>
 
-          {checklist.map(
-            (item) =>
-              item.capRequest && (
-                <ChecklistCapDecision
-                  key={item.capRequest.requestId}
-                  request={item.capRequest}
-                  itemText={item.text}
-                  environmentId={environmentId}
-                  threadId={threadId}
-                />
-              ),
-          )}
+          {actionableCapCards}
+          {hasCapHistory ? (
+            <Collapsible key={scopeKey} hidden={!checklistExpanded}>
+              {checklistExpanded ? (
+                <>
+                  <CollapsibleTrigger className="group flex w-full min-w-0 items-center justify-between gap-1 rounded-sm py-0.5 pe-1 text-left text-2xs font-medium text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+                    <span className="truncate">
+                      {gt("{label} ({count})", {
+                        label: gt("Details"),
+                        count: resolvedCapCards.length,
+                      })}
+                    </span>
+                    <ChevronDownIcon
+                      aria-hidden="true"
+                      className="size-3.5 shrink-0 -rotate-90 transition-transform group-data-panel-open:rotate-0 motion-reduce:transition-none"
+                    />
+                  </CollapsibleTrigger>
+                  <CollapsiblePanel>
+                    <div className="mt-1 space-y-1">{resolvedCapCards}</div>
+                  </CollapsiblePanel>
+                </>
+              ) : null}
+            </Collapsible>
+          ) : null}
           {checklistExpanded ? (
             <ul aria-label={gt("Thread checklist")} className="min-w-0 max-w-full space-y-1">
               {visibleNodes.map((treeNode) => {
