@@ -15,13 +15,17 @@ import * as HostProcess from "@egresscode/shared/HostProcess";
 import { createModelCapabilities } from "@egresscode/shared/model";
 import type { UsageLimitBreakerEntry } from "@egresscode/shared/usageLimits";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientError from "effect/http/HttpClientError";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
@@ -36,7 +40,7 @@ import * as ProviderHost from "@egresscode/provider-core/server/ProviderHost";
 import { AcpRegistryAdapterV2Driver, type AcpRegistryAdapterV2DriverEnv } from "./adapter.ts";
 import type { ProviderTextGeneration } from "@egresscode/provider-core/server/textGeneration";
 import { ProviderDriverError } from "@egresscode/provider-core/server/errors";
-import { makeManagedServerProvider } from "@egresscode/provider-core/server/managedProvider";
+import * as ManagedProvider from "@egresscode/provider-core/server/managedProvider";
 import { mergeProviderInstanceEnvironment } from "@egresscode/provider-core/server/instanceEnvironment";
 import {
   defaultProviderContinuationIdentity,
@@ -363,13 +367,20 @@ export function applyAcpRegistryAvailableCommands(
   });
 }
 
+function isDevinUsageEligible(provider: ServerProvider): boolean {
+  return provider.enabled && provider.installed && provider.auth.status !== "unauthenticated";
+}
+
 export function applyAcpRegistryLiveConfiguration(
   provider: ServerProvider,
   configuration: AcpRegistryLiveConfiguration,
   customModels: ReadonlyArray<CustomModelSetting>,
   previousModels: ReadonlyArray<ServerProviderModel> = provider.models,
 ): ServerProvider {
-  const { message: _staleProbeMessage, ...snapshot } = provider;
+  const preserveDevinStatus =
+    provider.usageProviderKind === "devin" && !isDevinUsageEligible(provider);
+  const { message: _staleProbeMessage, ...snapshotWithoutMessage } = provider;
+  const snapshot = preserveDevinStatus ? provider : snapshotWithoutMessage;
   // session/load may omit models (Kimi returns `{}`); keep the probed list
   // and apply any live option descriptors to it.
   const probedModels = provider.models.filter((model) => !model.isCustom);
@@ -402,7 +413,7 @@ export function applyAcpRegistryLiveConfiguration(
       };
   return {
     ...snapshot,
-    status: provider.enabled ? "ready" : provider.status,
+    status: preserveDevinStatus ? provider.status : provider.enabled ? "ready" : provider.status,
     models:
       !useLiveCatalog && configuration.configOptions.length === 0
         ? withAcpRegistryDefaultModel(provider.models, selectedProbedModelId)
@@ -614,11 +625,47 @@ export const checkAcpRegistryProviderReadiness = Effect.fn(
     : snapshot;
 });
 
+interface PendingStatusClearPublication {
+  readonly statusClearId: symbol;
+  readonly done: Deferred.Deferred<void>;
+}
+
 interface DevinPlanUsageState {
   readonly authGeneration: number;
   readonly planGeneration: number;
+  readonly statusClearId: symbol;
+  readonly pendingStatusClear: PendingStatusClearPublication | null;
   readonly suppressQuotaProbeCount: number;
   readonly plan: ServerProviderUsageLimits | undefined;
+  readonly planAuthRejected: boolean;
+  readonly authTransitionSignal: Deferred.Deferred<void>;
+}
+
+interface DevinAcceptedPlanReading {
+  readonly plan: ServerProviderUsageLimits;
+  readonly credentialFingerprint: string;
+  readonly authGeneration: number;
+  readonly statusClearId: symbol;
+}
+
+interface DevinRefreshOutcomeState {
+  superseded: boolean;
+  acceptedReading?: DevinAcceptedPlanReading | undefined;
+}
+
+interface DevinPreparedCheck {
+  readonly authGeneration: number;
+  readonly statusClearId: symbol;
+  readonly suppressed: boolean;
+  readonly supersededAtPrepare: boolean;
+}
+
+interface DevinCheckOwnership {
+  readonly authGeneration: number;
+  readonly planGeneration: number;
+  readonly statusClearId: symbol;
+  readonly suppressed: boolean;
+  readonly authTransitionSignal: Deferred.Deferred<void>;
 }
 
 interface DevinPublishState {
@@ -627,6 +674,11 @@ interface DevinPublishState {
 }
 
 const MAX_DEVIN_SNAPSHOT_READ_ATTEMPTS = 8;
+
+const DevinRefreshOutcome = Context.Reference<DevinRefreshOutcomeState | undefined>(
+  "@egresscode/provider-acp-registry/DevinRefreshOutcome",
+  { defaultValue: () => undefined },
+);
 
 export type AcpRegistryDriverEnv =
   | AcpRegistryAdapterV2DriverEnv
@@ -747,146 +799,287 @@ export const AcpRegistryDriver: ProviderDriver<
     const devinPlanState = yield* Ref.make<DevinPlanUsageState>({
       authGeneration: 0,
       planGeneration: 0,
+      statusClearId: Symbol(),
+      pendingStatusClear: null,
       suppressQuotaProbeCount: 0,
       plan: undefined,
+      planAuthRejected: false,
+      authTransitionSignal: yield* Deferred.make<void>(),
     });
+    let notifyCurrentDevinSnapshot: Effect.Effect<void> = Effect.void;
     const bumpAuthGeneration = Ref.update(devinPlanState, (current) => ({
       ...current,
       authGeneration: current.authGeneration + 1,
       planGeneration: current.planGeneration + 1,
+      statusClearId: Symbol(),
     }));
-    const withAuthTransition = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
-      isDevin
-        ? Effect.acquireUseRelease(
-            Ref.update(devinPlanState, (current) => ({
-              ...current,
-              authGeneration: current.authGeneration + 1,
-              planGeneration: current.planGeneration + 1,
-              suppressQuotaProbeCount: current.suppressQuotaProbeCount + 1,
-              plan: undefined,
-            })),
-            () => effect,
-            () =>
-              Ref.update(devinPlanState, (current) => ({
+    const withDevinAuthTransition = <A, E, R>(
+      effect: Effect.Effect<A, E, R>,
+    ): Effect.Effect<A, E, R> =>
+      Effect.acquireUseRelease(
+        Deferred.make<void>().pipe(
+          Effect.flatMap((nextSignal) =>
+            Ref.modify(devinPlanState, (current) => [
+              {
+                previousSignal: current.authTransitionSignal,
+                previousPending: current.pendingStatusClear,
+              },
+              {
                 ...current,
-                suppressQuotaProbeCount: Math.max(0, current.suppressQuotaProbeCount - 1),
-              })),
-          )
-        : bumpAuthGeneration.pipe(Effect.andThen(effect));
+                authGeneration: current.authGeneration + 1,
+                planGeneration: current.planGeneration + 1,
+                statusClearId: Symbol(),
+                pendingStatusClear: null,
+                suppressQuotaProbeCount: current.suppressQuotaProbeCount + 1,
+                plan: undefined,
+                planAuthRejected: false,
+                authTransitionSignal: nextSignal,
+              },
+            ]),
+          ),
+          Effect.tap(({ previousSignal, previousPending }) =>
+            Deferred.succeed(previousSignal, undefined).pipe(
+              Effect.andThen(
+                previousPending ? Deferred.succeed(previousPending.done, undefined) : Effect.void,
+              ),
+            ),
+          ),
+          Effect.asVoid,
+        ),
+        () => effect,
+        () =>
+          Ref.update(devinPlanState, (current) => ({
+            ...current,
+            suppressQuotaProbeCount: Math.max(0, current.suppressQuotaProbeCount - 1),
+          })),
+      );
+    const withAuthTransition = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+      isDevin ? withDevinAuthTransition(effect) : bumpAuthGeneration.pipe(Effect.andThen(effect));
+    const withLogoutAttempt = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+      isDevin ? withDevinAuthTransition(effect) : effect;
+    const isPreparedDevinCheckCurrent = (
+      current: DevinPlanUsageState,
+      prepared: DevinPreparedCheck,
+    ): boolean =>
+      !prepared.supersededAtPrepare &&
+      current.authGeneration === prepared.authGeneration &&
+      current.statusClearId === prepared.statusClearId &&
+      (prepared.suppressed ||
+        (current.suppressQuotaProbeCount === 0 && current.pendingStatusClear === null));
+    const isDevinCheckCurrent = (
+      current: DevinPlanUsageState,
+      ownership: DevinCheckOwnership,
+    ): boolean =>
+      current.authGeneration === ownership.authGeneration &&
+      current.planGeneration === ownership.planGeneration &&
+      current.statusClearId === ownership.statusClearId &&
+      (ownership.suppressed ||
+        (current.suppressQuotaProbeCount === 0 && current.pendingStatusClear === null));
+    const awaitPendingStatusClear: Effect.Effect<void> = Ref.get(devinPlanState).pipe(
+      Effect.flatMap((current) =>
+        current.pendingStatusClear === null
+          ? Effect.void
+          : Deferred.await(current.pendingStatusClear.done).pipe(
+              Effect.andThen(awaitPendingStatusClear),
+            ),
+      ),
+    );
+    const runUntilSuperseded = <A, E, R>(
+      effect: Effect.Effect<A, E, R>,
+      signal: Deferred.Deferred<void>,
+    ): Effect.Effect<Option.Option<A>, E, R> =>
+      Effect.raceFirst(
+        effect.pipe(Effect.asSome),
+        Deferred.await(signal).pipe(Effect.as(Option.none<A>())),
+      );
+    const supersededCommit: ManagedProvider.ManagedProviderCheckResult = {
+      resolveAtCommit: () => undefined,
+    };
     const stripUsageLimits = (provider: ServerProvider): ServerProvider => {
       if (provider.usageLimits === undefined) return provider;
       const { usageLimits: _dropped, ...withoutLimits } = provider;
       return withoutLimits;
     };
-    const isDevinUsageEligible = (provider: ServerProvider): boolean =>
-      provider.enabled && provider.installed && provider.auth.status !== "unauthenticated";
     const composeDevinSnapshot = (
       provider: ServerProvider,
       plan: ServerProviderUsageLimits | undefined,
+      planAuthRejected: boolean,
+      confirmed: boolean,
       failures: ReadonlyArray<UsageLimitBreakerEntry>,
       nowMs: number,
     ): ServerProvider => {
       if (!isDevin || !isDevinUsageEligible(provider)) {
         return stripUsageLimits(provider);
       }
+      const projectedProvider =
+        (planAuthRejected || !confirmed) && provider.auth.status === "authenticated"
+          ? { ...provider, auth: { ...provider.auth, status: "unknown" as const } }
+          : provider;
       const usageLimits = composeDevinUsageLimits({
         plan,
         failures,
-        checkedAt: provider.checkedAt,
+        checkedAt: projectedProvider.checkedAt,
         nowMs,
       });
-      return usageLimits === undefined ? stripUsageLimits(provider) : { ...provider, usageLimits };
+      return usageLimits === undefined
+        ? stripUsageLimits(projectedProvider)
+        : { ...projectedProvider, usageLimits };
     };
     const syncDevinPlanUsage = Effect.fn("AcpRegistryDriver.syncDevinPlanUsage")(function* (
       provider: ServerProvider,
-    ): Effect.fn.Return<ServerProvider> {
-      if (!isDevin || !isDevinUsageEligible(provider)) {
-        return provider;
+      ownership: DevinCheckOwnership,
+      onRejectionCommitted?: (owner: DevinCheckOwnership) => void,
+    ): Effect.fn.Return<
+      | { readonly superseded: true }
+      | {
+          readonly superseded: false;
+          readonly ownership: DevinCheckOwnership;
+          readonly provider: ServerProvider;
+          readonly onAcceptAction: "none" | "clearPlan" | "rotateStatusClear";
+          readonly acceptedPlan?: {
+            readonly plan: ServerProviderUsageLimits;
+            readonly credentialFingerprint: string;
+          };
+        }
+    > {
+      const beforeLookup = yield* Ref.get(devinPlanState);
+      if (!isDevinCheckCurrent(beforeLookup, ownership)) {
+        return { superseded: true as const };
       }
-      const startState = yield* Ref.get(devinPlanState);
-      if (startState.suppressQuotaProbeCount > 0) return provider;
-      const startAuthGeneration = startState.authGeneration;
-      const startPlanGeneration = startState.planGeneration;
-      const result = yield* readDevinPlanUsage({
-        environment: processEnvironment,
-        clientVersion: provider.version ?? undefined,
-      }).pipe(
-        Effect.provideService(HttpClient.HttpClient, httpClient),
-        Effect.provideService(Digest.Digest, digest),
-        Effect.provideService(FileSystem.FileSystem, fileSystem),
-        Effect.provideService(Path.Path, path),
-        Effect.provideService(HostProcess.Platform, hostPlatform),
-        Effect.provideService(HostProcess.HomeDirectory, hostHomeDirectory),
+      if (ownership.suppressed) {
+        return { superseded: false as const, ownership, provider, onAcceptAction: "none" as const };
+      }
+      if (!isDevinUsageEligible(provider)) {
+        return {
+          superseded: false as const,
+          ownership,
+          provider,
+          onAcceptAction: "clearPlan" as const,
+        };
+      }
+      const guardedHttpClient = httpClient.pipe(
+        HttpClient.mapRequestEffect((request) =>
+          Ref.get(devinPlanState).pipe(
+            Effect.flatMap((current) =>
+              isDevinCheckCurrent(current, ownership)
+                ? Effect.succeed(request)
+                : Effect.fail(
+                    new HttpClientError.HttpClientError({
+                      reason: new HttpClientError.TransportError({
+                        request,
+                        description: "Devin plan usage check superseded before HTTP dispatch",
+                      }),
+                    }),
+                  ),
+            ),
+          ),
+        ),
       );
+      const usageResult = yield* runUntilSuperseded(
+        readDevinPlanUsage({
+          environment: processEnvironment,
+          clientVersion: provider.version ?? undefined,
+        }).pipe(
+          Effect.provideService(HttpClient.HttpClient, guardedHttpClient),
+          Effect.provideService(Digest.Digest, digest),
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+          Effect.provideService(HostProcess.Platform, hostPlatform),
+          Effect.provideService(HostProcess.HomeDirectory, hostHomeDirectory),
+        ),
+        ownership.authTransitionSignal,
+      );
+      if (Option.isNone(usageResult)) {
+        return { superseded: true as const };
+      }
+      const result = usageResult.value;
       const beforePermit = yield* Ref.get(devinPlanState);
-      if (
-        beforePermit.authGeneration !== startAuthGeneration ||
-        beforePermit.planGeneration !== startPlanGeneration ||
-        beforePermit.suppressQuotaProbeCount > 0
-      ) {
-        return provider;
+      if (!isDevinCheckCurrent(beforePermit, ownership)) {
+        return { superseded: true as const };
       }
-      if (result.status === "unauthorized") {
-        const authRejected = yield* authUpdateSemaphore.withPermit(
-          Effect.gen(function* () {
-            const rejected = yield* Ref.modify(devinPlanState, (current) => {
-              if (
-                current.authGeneration !== startAuthGeneration ||
-                current.planGeneration !== startPlanGeneration ||
-                current.suppressQuotaProbeCount > 0
-              ) {
-                return [false, current] as const;
-              }
-              const resolved = resolveDevinPlanUsageLimits({
-                previous: current.plan,
-                result,
-              });
-              const planChanged = resolved.authChanged || resolved.usageLimits !== current.plan;
-              return [
-                true,
-                {
-                  ...current,
-                  authGeneration: resolved.authChanged
-                    ? current.authGeneration + 1
-                    : current.authGeneration,
-                  planGeneration: planChanged ? current.planGeneration + 1 : current.planGeneration,
-                  plan: resolved.usageLimits,
-                },
-              ] as const;
-            });
-            if (rejected) {
-              yield* confirmedAuthentication.set(false);
-            }
-            return rejected;
-          }),
-        );
-        return authRejected && provider.auth.status === "authenticated"
-          ? { ...provider, auth: { ...provider.auth, status: "unknown" as const } }
-          : provider;
-      }
-      yield* Ref.update(devinPlanState, (current) => {
-        if (
-          current.authGeneration !== startAuthGeneration ||
-          current.planGeneration !== startPlanGeneration ||
-          current.suppressQuotaProbeCount > 0
-        ) {
-          return current;
+      const applyResolvedPlan = (current: DevinPlanUsageState) => {
+        if (!isDevinCheckCurrent(current, ownership)) {
+          return [null, current] as const;
         }
         const resolved = resolveDevinPlanUsageLimits({
           previous: current.plan,
           result,
         });
-        const planChanged = resolved.authChanged || resolved.usageLimits !== current.plan;
+        const nextPlanAuthRejected = result.status === "unauthorized";
+        const planChanged =
+          resolved.authChanged ||
+          resolved.usageLimits !== current.plan ||
+          nextPlanAuthRejected !== current.planAuthRejected;
+        const nextAuthGeneration = resolved.authChanged
+          ? current.authGeneration + 1
+          : current.authGeneration;
+        const nextPlanGeneration = planChanged
+          ? current.planGeneration + 1
+          : current.planGeneration;
+        const nextStatusClearId = resolved.authChanged ? Symbol() : current.statusClearId;
+        return [
+          {
+            ...ownership,
+            authGeneration: nextAuthGeneration,
+            planGeneration: nextPlanGeneration,
+            statusClearId: nextStatusClearId,
+          },
+          {
+            ...current,
+            authGeneration: nextAuthGeneration,
+            planGeneration: nextPlanGeneration,
+            statusClearId: nextStatusClearId,
+            plan: resolved.usageLimits,
+            planAuthRejected: nextPlanAuthRejected,
+          },
+        ] as const;
+      };
+      if (result.status === "unauthorized") {
+        const accepted = yield* authUpdateSemaphore.withPermit(
+          Effect.gen(function* () {
+            const updated = yield* Ref.modify(devinPlanState, applyResolvedPlan);
+            if (updated !== null) {
+              onRejectionCommitted?.(updated);
+              yield* confirmedAuthentication.set(false);
+            }
+            return updated;
+          }),
+        );
+        if (accepted === null) {
+          return { superseded: true as const };
+        }
+        const afterPersist = yield* Ref.get(devinPlanState);
+        if (!isDevinCheckCurrent(afterPersist, accepted)) {
+          return { superseded: true as const };
+        }
         return {
-          ...current,
-          authGeneration: resolved.authChanged
-            ? current.authGeneration + 1
-            : current.authGeneration,
-          planGeneration: planChanged ? current.planGeneration + 1 : current.planGeneration,
-          plan: resolved.usageLimits,
+          superseded: false as const,
+          ownership: accepted,
+          provider:
+            provider.auth.status === "authenticated"
+              ? { ...provider, auth: { ...provider.auth, status: "unknown" as const } }
+              : provider,
+          onAcceptAction: "rotateStatusClear" as const,
         };
-      });
-      return provider;
+      }
+      const accepted = yield* Ref.modify(devinPlanState, applyResolvedPlan);
+      if (accepted === null) {
+        return { superseded: true as const };
+      }
+      return {
+        superseded: false as const,
+        ownership: accepted,
+        provider,
+        onAcceptAction: "none" as const,
+        ...(result.status === "ok"
+          ? {
+              acceptedPlan: {
+                plan: result.usageLimits,
+                credentialFingerprint: result.credentialFingerprint,
+              },
+            }
+          : {}),
+      };
     });
     const withLiveRuntimeState = Effect.fn("AcpRegistryDriver.withLiveRuntimeState")(function* (
       input: ServerProvider,
@@ -921,7 +1114,7 @@ export const AcpRegistryDriver: ProviderDriver<
     });
     // A local executable's version comes only from probing it, so readiness checks reuse the last report.
     const reportedLocalVersion = yield* Ref.make<string | null>(null);
-    const checkProvider = checkAcpRegistryProviderReadiness(readinessInput).pipe(
+    const checkBaseProvider = checkAcpRegistryProviderReadiness(readinessInput).pipe(
       Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
       Effect.flatMap((provider) =>
         Ref.get(reportedLocalVersion).pipe(
@@ -932,9 +1125,136 @@ export const AcpRegistryDriver: ProviderDriver<
           ),
         ),
       ),
-      Effect.flatMap(syncDevinPlanUsage),
-      Effect.flatMap(withLiveRuntimeState),
     );
+    const prepareDevinCheck: Effect.Effect<DevinPreparedCheck> = Ref.get(devinPlanState).pipe(
+      Effect.map((startState) => {
+        const suppressed = startState.suppressQuotaProbeCount > 0;
+        return {
+          authGeneration: startState.authGeneration,
+          statusClearId: startState.statusClearId,
+          suppressed,
+          supersededAtPrepare: !suppressed && startState.pendingStatusClear !== null,
+        };
+      }),
+    );
+    const checkDevinProvider = Effect.fn("AcpRegistryDriver.checkDevinProvider")(function* (
+      prepared: DevinPreparedCheck,
+    ): Effect.fn.Return<ManagedProvider.ManagedProviderCheckResult> {
+      const outcome = yield* DevinRefreshOutcome;
+      let unacceptedRejection: DevinCheckOwnership | null = null;
+      const releaseUnacceptedRejection = Effect.suspend(() => {
+        const owner = unacceptedRejection;
+        if (owner === null) return Effect.void;
+        unacceptedRejection = null;
+        return Ref.modify(devinPlanState, (current) =>
+          isDevinCheckCurrent(current, owner)
+            ? [true, { ...current, statusClearId: Symbol() }]
+            : [false, current],
+        ).pipe(Effect.flatMap((rotated) => (rotated ? notifyCurrentDevinSnapshot : Effect.void)));
+      });
+      return yield* Effect.gen(function* () {
+        const markSuperseded = () => {
+          if (outcome) outcome.superseded = true;
+          return supersededCommit;
+        };
+        const startState = yield* Ref.get(devinPlanState);
+        if (!isPreparedDevinCheckCurrent(startState, prepared)) {
+          return markSuperseded();
+        }
+        let ownership: DevinCheckOwnership = {
+          authGeneration: startState.authGeneration,
+          planGeneration: startState.planGeneration,
+          statusClearId: startState.statusClearId,
+          suppressed: prepared.suppressed,
+          authTransitionSignal: startState.authTransitionSignal,
+        };
+        const readinessResult = yield* runUntilSuperseded(
+          checkBaseProvider,
+          ownership.authTransitionSignal,
+        );
+        if (Option.isNone(readinessResult)) {
+          return markSuperseded();
+        }
+        const afterReadiness = yield* Ref.get(devinPlanState);
+        if (!isDevinCheckCurrent(afterReadiness, ownership)) {
+          return markSuperseded();
+        }
+        const synced = yield* syncDevinPlanUsage(readinessResult.value, ownership, (owner) => {
+          unacceptedRejection = owner;
+        });
+        if (synced.superseded) {
+          return markSuperseded();
+        }
+        ownership = synced.ownership;
+        const withLive = yield* withLiveRuntimeState(synced.provider);
+        const afterLiveState = yield* Ref.get(devinPlanState);
+        if (!isDevinCheckCurrent(afterLiveState, ownership)) {
+          return markSuperseded();
+        }
+        const committedOwnership = ownership;
+        const acceptedPlan = synced.acceptedPlan;
+        const hasOnAccepted =
+          synced.onAcceptAction !== "none" || (outcome !== undefined && acceptedPlan !== undefined);
+        return {
+          resolveAtCommit: () => {
+            if (isDevinCheckCurrent(Ref.getUnsafe(devinPlanState), committedOwnership)) {
+              return withLive;
+            }
+            if (outcome) outcome.superseded = true;
+            return undefined;
+          },
+          ...(hasOnAccepted
+            ? {
+                onAccepted: Ref.modify(devinPlanState, (current) => {
+                  if (!isDevinCheckCurrent(current, committedOwnership)) {
+                    return [false, current] as const;
+                  }
+                  if (synced.onAcceptAction === "none") {
+                    return [true, current] as const;
+                  }
+                  return [
+                    true,
+                    {
+                      ...current,
+                      ...(synced.onAcceptAction === "clearPlan"
+                        ? {
+                            planGeneration: current.planGeneration + 1,
+                            plan: undefined,
+                            planAuthRejected: false,
+                          }
+                        : {}),
+                      statusClearId: Symbol(),
+                    },
+                  ] as const;
+                }).pipe(
+                  Effect.tap((accepted) =>
+                    Effect.sync(() => {
+                      if (!accepted) return;
+                      unacceptedRejection = null;
+                      if (outcome !== undefined && acceptedPlan !== undefined) {
+                        outcome.acceptedReading = {
+                          plan: acceptedPlan.plan,
+                          credentialFingerprint: acceptedPlan.credentialFingerprint,
+                          authGeneration: committedOwnership.authGeneration,
+                          statusClearId: committedOwnership.statusClearId,
+                        };
+                      }
+                    }),
+                  ),
+                  Effect.asVoid,
+                ),
+              }
+            : {}),
+        };
+      }).pipe(
+        Effect.onExit((exit) => (Exit.isFailure(exit) ? releaseUnacceptedRejection : Effect.void)),
+      );
+    });
+    const checkProvider: ManagedProvider.ManagedProviderCheck = isDevin
+      ? {
+          prepare: prepareDevinCheck.pipe(Effect.map((prepared) => checkDevinProvider(prepared))),
+        }
+      : checkBaseProvider.pipe(Effect.flatMap(withLiveRuntimeState));
     const enrichProvider = checkAcpRegistryProviderStatus(
       {
         ...readinessInput,
@@ -1011,7 +1331,7 @@ export const AcpRegistryDriver: ProviderDriver<
       };
     });
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
-    const snapshot = yield* makeManagedServerProvider<
+    const snapshot = yield* ManagedProvider.makeManagedServerProvider<
       ProviderSnapshotSettings<AcpRegistrySettings>
     >({
       resolveMaintenance: () => Effect.succeed(MAINTENANCE),
@@ -1057,66 +1377,139 @@ export const AcpRegistryDriver: ProviderDriver<
                     if (!(yield* isCurrentGeneration(authGeneration))) {
                       return;
                     }
-                    let acceptedAuthGeneration = authGeneration;
+                    const makePendingStatusClear = () => {
+                      const pendingClearId = Symbol();
+                      return Deferred.make<void>().pipe(
+                        Effect.map((pendingDone) => ({
+                          pendingClearId,
+                          pendingDone,
+                          release: Ref.modify(devinPlanState, (current) =>
+                            current.pendingStatusClear?.statusClearId === pendingClearId
+                              ? [
+                                  true,
+                                  {
+                                    ...current,
+                                    statusClearId: Symbol(),
+                                    pendingStatusClear: null,
+                                  },
+                                ]
+                              : [false, current],
+                          ).pipe(
+                            Effect.andThen(Deferred.succeed(pendingDone, undefined)),
+                            Effect.asVoid,
+                          ),
+                        })),
+                      );
+                    };
                     if (provider.auth.status === "unauthenticated") {
-                      const claimedAuthGeneration = yield* authUpdateSemaphore.withPermit(
-                        Effect.gen(function* () {
-                          const currentCache = yield* Ref.get(enrichmentCache);
-                          if (currentCache.generation !== generation) {
-                            return null;
-                          }
-                          const nextAuthGeneration = yield* Ref.modify(
-                            devinPlanState,
-                            (current) => {
+                      const pending = isDevin ? yield* makePendingStatusClear() : null;
+                      yield* Effect.gen(function* () {
+                        const claimedAuthGeneration = yield* authUpdateSemaphore.withPermit(
+                          Effect.gen(function* () {
+                            const currentCache = yield* Ref.get(enrichmentCache);
+                            if (currentCache.generation !== generation) {
+                              return null;
+                            }
+                            const nextSignal = isDevin ? yield* Deferred.make<void>() : null;
+                            const claimed = yield* Ref.modify(devinPlanState, (current) => {
                               if (current.authGeneration !== authGeneration) {
                                 return [null, current] as const;
                               }
                               const nextGeneration = current.authGeneration + 1;
                               return [
-                                nextGeneration,
+                                {
+                                  nextGeneration,
+                                  previousSignal: current.authTransitionSignal,
+                                  previousPending: current.pendingStatusClear,
+                                },
                                 {
                                   ...current,
                                   authGeneration: nextGeneration,
                                   planGeneration: current.planGeneration + 1,
-                                  ...(isDevin ? { plan: undefined } : {}),
+                                  ...(pending !== null
+                                    ? {
+                                        statusClearId: pending.pendingClearId,
+                                        pendingStatusClear: {
+                                          statusClearId: pending.pendingClearId,
+                                          done: pending.pendingDone,
+                                        },
+                                        plan: undefined,
+                                        planAuthRejected: false,
+                                        authTransitionSignal: nextSignal!,
+                                      }
+                                    : {}),
                                 },
                               ] as const;
-                            },
-                          );
-                          if (nextAuthGeneration === null) {
-                            return null;
-                          }
-                          yield* confirmedAuthentication.set(false);
-                          return nextAuthGeneration;
-                        }),
-                      );
-                      if (claimedAuthGeneration === null) {
-                        return;
-                      }
-                      acceptedAuthGeneration = claimedAuthGeneration;
-                      // Persistence yielded; discard publication if auth or cache advanced meanwhile.
-                      if (!(yield* isCurrentGeneration(acceptedAuthGeneration))) {
-                        return;
-                      }
-                    }
-                    const enriched = yield* withLiveRuntimeState(provider);
-                    if (!(yield* isCurrentGeneration(acceptedAuthGeneration))) {
+                            });
+                            if (claimed === null) {
+                              return null;
+                            }
+                            if (pending !== null) {
+                              yield* Deferred.succeed(claimed.previousSignal, undefined);
+                              if (claimed.previousPending !== null) {
+                                yield* Deferred.succeed(claimed.previousPending.done, undefined);
+                              }
+                            }
+                            yield* confirmedAuthentication.set(false);
+                            return claimed.nextGeneration;
+                          }),
+                        );
+                        if (claimedAuthGeneration === null) {
+                          return;
+                        }
+                        // Persistence yielded; discard publication if auth or cache advanced meanwhile.
+                        if (!(yield* isCurrentGeneration(claimedAuthGeneration))) {
+                          return;
+                        }
+                        const enriched = yield* withLiveRuntimeState(provider);
+                        if (!(yield* isCurrentGeneration(claimedAuthGeneration))) {
+                          return;
+                        }
+                        yield* publishSnapshot(enriched);
+                      }).pipe(Effect.ensuring(pending ? pending.release : Effect.void));
                       return;
                     }
-                    if (
-                      isDevin &&
-                      provider.auth.status !== "unauthenticated" &&
-                      !isDevinUsageEligible(enriched)
-                    ) {
-                      yield* Ref.update(devinPlanState, (current) =>
-                        current.authGeneration === acceptedAuthGeneration
-                          ? {
+                    const enriched = yield* withLiveRuntimeState(provider);
+                    if (!(yield* isCurrentGeneration(authGeneration))) {
+                      return;
+                    }
+                    if (isDevin && !isDevinUsageEligible(enriched)) {
+                      const pending = yield* makePendingStatusClear();
+                      yield* Effect.gen(function* () {
+                        const nextSignal = yield* Deferred.make<void>();
+                        const claimed = yield* Ref.modify(devinPlanState, (current) => {
+                          if (current.authGeneration !== authGeneration) {
+                            return [null, current] as const;
+                          }
+                          return [
+                            {
+                              previousSignal: current.authTransitionSignal,
+                              previousPending: current.pendingStatusClear,
+                            },
+                            {
                               ...current,
                               planGeneration: current.planGeneration + 1,
+                              statusClearId: pending.pendingClearId,
+                              pendingStatusClear: {
+                                statusClearId: pending.pendingClearId,
+                                done: pending.pendingDone,
+                              },
                               plan: undefined,
-                            }
-                          : current,
-                      );
+                              planAuthRejected: false,
+                              authTransitionSignal: nextSignal,
+                            },
+                          ] as const;
+                        });
+                        if (claimed === null) {
+                          return;
+                        }
+                        yield* Deferred.succeed(claimed.previousSignal, undefined);
+                        if (claimed.previousPending !== null) {
+                          yield* Deferred.succeed(claimed.previousPending.done, undefined);
+                        }
+                        yield* publishSnapshot(enriched);
+                      }).pipe(Effect.ensuring(pending.release));
+                      return;
                     }
                     yield* publishSnapshot(enriched);
                   }),
@@ -1237,8 +1630,16 @@ export const AcpRegistryDriver: ProviderDriver<
           ) {
             return;
           }
+          const isConfirmed = yield* confirmedAuthentication.get;
           const nowMs = yield* Clock.currentTimeMillis;
-          const composed = composeDevinSnapshot(currentManaged, currentState.plan, failures, nowMs);
+          const composed = composeDevinSnapshot(
+            currentManaged,
+            currentState.plan,
+            currentState.planAuthRejected,
+            isConfirmed,
+            failures,
+            nowMs,
+          );
           yield* Ref.update(devinPublishState, (current) => ({
             ...current,
             publishEpoch: current.publishEpoch + 1,
@@ -1255,10 +1656,13 @@ export const AcpRegistryDriver: ProviderDriver<
             const currentManaged = yield* snapshot.getSnapshot;
             if (!isDevinUsageEligible(currentManaged)) return;
             const currentState = yield* Ref.get(devinPlanState);
+            const isConfirmed = yield* confirmedAuthentication.get;
             const nowMs = yield* Clock.currentTimeMillis;
             const composed = composeDevinSnapshot(
               currentManaged,
               currentState.plan,
+              currentState.planAuthRejected,
+              isConfirmed,
               failures,
               nowMs,
             );
@@ -1272,7 +1676,7 @@ export const AcpRegistryDriver: ProviderDriver<
       },
     );
     const readCurrentDevinSnapshot = Effect.fn("AcpRegistryDriver.readCurrentDevinSnapshot")(
-      function* (): Effect.fn.Return<ServerProvider> {
+      function* (preferredReading?: DevinAcceptedPlanReading): Effect.fn.Return<ServerProvider> {
         for (let attempt = 0; attempt < MAX_DEVIN_SNAPSHOT_READ_ATTEMPTS; attempt += 1) {
           const startManaged = yield* snapshot.getSnapshot;
           const startState = yield* Ref.get(devinPlanState);
@@ -1292,11 +1696,23 @@ export const AcpRegistryDriver: ProviderDriver<
               if (!isFresh && attempt + 1 < MAX_DEVIN_SNAPSHOT_READ_ATTEMPTS) {
                 return null;
               }
+              const isConfirmed = yield* confirmedAuthentication.get;
               const nowMs = yield* Clock.currentTimeMillis;
+              const canUsePreferredReading =
+                preferredReading !== undefined &&
+                isDevinUsageEligible(currentManaged) &&
+                !currentState.planAuthRejected &&
+                currentState.authGeneration === preferredReading.authGeneration &&
+                currentState.statusClearId === preferredReading.statusClearId &&
+                currentState.pendingStatusClear === null &&
+                currentState.suppressQuotaProbeCount === 0 &&
+                currentState.plan?.credentialFingerprint === preferredReading.credentialFingerprint;
               return composeDevinSnapshot(
                 currentManaged,
-                currentState.plan,
-                isDevinUsageEligible(currentManaged) ? failures : [],
+                canUsePreferredReading ? preferredReading.plan : currentState.plan,
+                canUsePreferredReading ? false : currentState.planAuthRejected,
+                isConfirmed,
+                isFresh && isDevinUsageEligible(currentManaged) ? failures : [],
                 nowMs,
               );
             }),
@@ -1315,6 +1731,7 @@ export const AcpRegistryDriver: ProviderDriver<
             Effect.flatMap((current) => publishDevinSnapshot(current)),
             Effect.ignoreCause({ log: true }),
           );
+    notifyCurrentDevinSnapshot = publishCurrentDevinSnapshot;
     if (devinChangesPubSub !== null) {
       yield* Stream.runForEach(snapshot.streamChanges, (next) => publishDevinSnapshot(next)).pipe(
         Effect.ignoreCause({ log: true }),
@@ -1390,7 +1807,7 @@ export const AcpRegistryDriver: ProviderDriver<
     const auth = {
       ...controller,
       logout: ((stopSessions) =>
-        withAuthTransition(
+        withLogoutAttempt(
           controller.logout(stopSessions).pipe(Effect.ensuring(publishCurrentDevinSnapshot)),
         )) satisfies typeof controller.logout,
       invalidate: withAuthTransition(
@@ -1415,10 +1832,16 @@ export const AcpRegistryDriver: ProviderDriver<
         : {
             ...snapshot,
             getSnapshot: readCurrentDevinSnapshot(),
-            refresh: snapshot.refresh.pipe(
-              Effect.tap(() => controller.refreshMethods ?? Effect.void),
-              Effect.andThen(readCurrentDevinSnapshot()),
-            ),
+            refresh: Effect.gen(function* () {
+              const outcome: DevinRefreshOutcomeState = { superseded: false };
+              yield* snapshot.refresh.pipe(Effect.provideService(DevinRefreshOutcome, outcome));
+              if (outcome.superseded) {
+                yield* awaitPendingStatusClear;
+              } else {
+                yield* controller.refreshMethods ?? Effect.void;
+              }
+              return yield* readCurrentDevinSnapshot(outcome.acceptedReading);
+            }),
             refreshUsage: Effect.void,
             get streamChanges() {
               return Stream.fromPubSub(devinChangesPubSub);
@@ -1497,7 +1920,7 @@ export const AcpRegistryDriver: ProviderDriver<
             }),
           ).pipe(Effect.tap(() => liveSnapshotSemaphore.withPermit(invalidateEnrichmentCache))),
         logout: (cwd) => {
-          const logout = withAuthTransition(
+          const logout = withLogoutAttempt(
             logoutAcpRegistry({
               instanceId,
               settings: effectiveConfig,
@@ -1507,7 +1930,11 @@ export const AcpRegistryDriver: ProviderDriver<
               Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
               Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
               Effect.provideService(SecureRandom.SecureRandom, random),
-              Effect.tap(() => authUpdateSemaphore.withPermit(confirmedAuthentication.set(false))),
+              Effect.tap(() =>
+                authUpdateSemaphore.withPermit(
+                  bumpAuthGeneration.pipe(Effect.andThen(confirmedAuthentication.set(false))),
+                ),
+              ),
               Effect.tap(() =>
                 liveSnapshotSemaphore.withPermit(
                   invalidateEnrichmentCache.pipe(

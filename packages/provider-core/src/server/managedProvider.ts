@@ -31,6 +31,11 @@ interface ProviderSnapshotState {
   readonly checked: boolean;
 }
 
+type SnapshotCommitOutcome =
+  | { readonly _tag: "skipped"; readonly snapshot: ServerProvider }
+  | { readonly _tag: "deferred"; readonly snapshot: ServerProvider }
+  | { readonly _tag: "committed"; readonly snapshot: ServerProvider; readonly generation: number };
+
 function withUsageLimits(
   snapshot: ServerProvider,
   usageLimits: ServerProvider["usageLimits"],
@@ -44,6 +49,24 @@ function withUsageLimits(
 
 const FAILED_CHECK_RECHECK_DELAY = "30 seconds";
 
+export type ManagedProviderCheckResult =
+  | ServerProvider
+  | {
+      readonly resolveAtCommit: () => ServerProvider | undefined;
+      readonly onAccepted?: Effect.Effect<void>;
+    };
+
+export type ManagedProviderCheckEffect = Effect.Effect<
+  ManagedProviderCheckResult,
+  ServerSettingsError
+>;
+
+export type ManagedProviderCheck =
+  | ManagedProviderCheckEffect
+  | {
+      readonly prepare: Effect.Effect<ManagedProviderCheckEffect>;
+    };
+
 export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(function* <
   Settings,
 >(input: {
@@ -52,7 +75,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   readonly streamSettings: Stream.Stream<Settings>;
   readonly haveSettingsChanged: (previous: Settings, next: Settings) => boolean;
   readonly initialSnapshot: (settings: Settings) => Effect.Effect<ServerProvider>;
-  readonly checkProvider: Effect.Effect<ServerProvider, ServerSettingsError>;
+  readonly checkProvider: ManagedProviderCheck;
   readonly checkUsageLimits?: Effect.Effect<ServerProvider["usageLimits"]>;
   readonly invalidateUsageCache?: Effect.Effect<void>;
   readonly enrichSnapshot?: (input: {
@@ -144,8 +167,14 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     yield* Ref.set(enrichmentFiberRef, fiber);
   });
 
+  const prepareCheck: Effect.Effect<ManagedProviderCheckEffect> =
+    "prepare" in input.checkProvider
+      ? input.checkProvider.prepare
+      : Effect.succeed(input.checkProvider);
+
   const applySnapshotBase = Effect.fn("applySnapshot")(function* (
     nextSettings: Settings,
+    preparedCheck: ManagedProviderCheckEffect,
     options?: { readonly forceRefresh?: boolean; readonly deferFailure?: boolean },
   ) {
     const previousSettings = yield* Ref.get(settingsRef);
@@ -178,22 +207,25 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
 
     // A probe without usage must not erase a report published while its I/O was in flight.
     const usageBeforeProbe = (yield* Ref.get(snapshotStateRef)).snapshot.usageLimits;
-    const probedSnapshot = yield* input.checkProvider;
-    // One failed periodic check over a ready provider is often transient; recheck before showing it.
-    if (
-      options?.deferFailure === true &&
-      probedSnapshot.status === "error" &&
-      probedSnapshot.auth.status !== "unauthenticated"
-    ) {
-      const { snapshot } = yield* Ref.get(snapshotStateRef);
-      if (snapshot.enabled && snapshot.status === "ready") {
-        yield* Ref.set(recheckPendingRef, true);
-        return snapshot;
-      }
-    }
-    const { snapshot: nextSnapshot, generation: nextGeneration } = yield* Ref.modify(
+    const probedResult = yield* preparedCheck;
+    const commitOutcome = yield* Ref.modify(
       snapshotStateRef,
-      (state) => {
+      (state): readonly [SnapshotCommitOutcome, ProviderSnapshotState] => {
+        const probedSnapshot =
+          "resolveAtCommit" in probedResult ? probedResult.resolveAtCommit() : probedResult;
+        if (probedSnapshot === undefined) {
+          return [{ _tag: "skipped" as const, snapshot: state.snapshot }, state] as const;
+        }
+        // One failed periodic check over a ready provider is often transient; recheck before showing it.
+        if (
+          options?.deferFailure === true &&
+          probedSnapshot.status === "error" &&
+          probedSnapshot.auth.status !== "unauthenticated" &&
+          state.snapshot.enabled &&
+          state.snapshot.status === "ready"
+        ) {
+          return [{ _tag: "deferred" as const, snapshot: state.snapshot }, state] as const;
+        }
         const generation = input.enrichSnapshot
           ? state.enrichmentGeneration + 1
           : state.enrichmentGeneration;
@@ -234,18 +266,36 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
           usageLimits,
         );
         return [
-          { snapshot, generation },
+          { _tag: "committed" as const, snapshot, generation },
           { snapshot, enrichmentGeneration: generation, usageAuthLabel, checked: true },
         ] as const;
       },
     );
+    if (commitOutcome._tag === "skipped") {
+      return commitOutcome.snapshot;
+    }
+    if (commitOutcome._tag === "deferred") {
+      yield* Ref.set(recheckPendingRef, true);
+      return commitOutcome.snapshot;
+    }
+    if ("resolveAtCommit" in probedResult && probedResult.onAccepted) {
+      yield* probedResult.onAccepted;
+    }
     yield* Ref.set(settingsRef, nextSettings);
-    yield* PubSub.publish(changesPubSub, nextSnapshot);
-    yield* restartSnapshotEnrichment(nextSettings, nextSnapshot, nextGeneration);
-    return nextSnapshot;
+    yield* PubSub.publish(changesPubSub, commitOutcome.snapshot);
+    yield* restartSnapshotEnrichment(
+      nextSettings,
+      commitOutcome.snapshot,
+      commitOutcome.generation,
+    );
+    return commitOutcome.snapshot;
   });
   const applySnapshot = (nextSettings: Settings, options?: { readonly forceRefresh?: boolean }) =>
-    refreshSemaphore.withPermits(1)(applySnapshotBase(nextSettings, options));
+    prepareCheck.pipe(
+      Effect.flatMap((preparedCheck) =>
+        refreshSemaphore.withPermits(1)(applySnapshotBase(nextSettings, preparedCheck, options)),
+      ),
+    );
 
   // Providers call this on every token-usage tick, usually without changing the snapshot.
   const applyUsageLimits: ManagedServerProvider["applyUsageLimits"] = Effect.fnUntraced(
@@ -286,9 +336,13 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     },
   );
 
-  const refreshSnapshot = Effect.fn("refreshSnapshot")(function* () {
+  const refreshSnapshot = Effect.fn("refreshSnapshot")(function* (
+    preparedCheck: ManagedProviderCheckEffect,
+  ) {
     const nextSettings = yield* input.getSettings;
-    return yield* applySnapshot(nextSettings, { forceRefresh: true });
+    return yield* refreshSemaphore.withPermits(1)(
+      applySnapshotBase(nextSettings, preparedCheck, { forceRefresh: true }),
+    );
   });
 
   const refreshUsage = Effect.fn("ManagedServerProvider.refreshUsage")(function* () {
@@ -308,12 +362,16 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
           held
             ? Effect.void
             : restore(
-                refreshSemaphore.withPermits(1)(
-                  release.pipe(
-                    Effect.andThen(input.invalidateUsageCache ?? Effect.void),
-                    Effect.andThen(input.getSettings),
-                    Effect.flatMap((settings) =>
-                      applySnapshotBase(settings, { forceRefresh: true }),
+                prepareCheck.pipe(
+                  Effect.flatMap((preparedCheck) =>
+                    refreshSemaphore.withPermits(1)(
+                      release.pipe(
+                        Effect.andThen(input.invalidateUsageCache ?? Effect.void),
+                        Effect.andThen(input.getSettings),
+                        Effect.flatMap((settings) =>
+                          applySnapshotBase(settings, preparedCheck, { forceRefresh: true }),
+                        ),
+                      ),
                     ),
                   ),
                 ),
@@ -336,12 +394,16 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
 
   const refreshOnInterval = Effect.fn("ManagedServerProvider.refreshOnInterval")(function* (
     deferFailure: boolean,
+    preparedCheck: ManagedProviderCheckEffect,
   ) {
     const { snapshot } = yield* Ref.get(snapshotStateRef);
     if (!snapshot.enabled) return;
     if (!needsUsageRecovery(snapshot) || !input.checkUsageLimits) {
       if (needsProviderRefresh(snapshot)) {
-        yield* applySnapshotBase(yield* input.getSettings, { forceRefresh: true, deferFailure });
+        yield* applySnapshotBase(yield* input.getSettings, preparedCheck, {
+          forceRefresh: true,
+          deferFailure,
+        });
       }
       return;
     }
@@ -425,7 +487,13 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
               ? shouldRefreshOnInterval.pipe(
                   Effect.flatMap((shouldRefresh) =>
                     shouldRefresh
-                      ? refreshSemaphore.withPermits(1)(refreshOnInterval(!recheckPending))
+                      ? prepareCheck.pipe(
+                          Effect.flatMap((preparedCheck) =>
+                            refreshSemaphore.withPermits(1)(
+                              refreshOnInterval(!recheckPending, preparedCheck),
+                            ),
+                          ),
+                        )
                       : Effect.void,
                   ),
                 )
@@ -440,10 +508,16 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   // Probes spawn provider CLIs; starting them during server startup slows the first client load.
   yield* (host.awaitServerReady ?? Effect.void).pipe(
     Effect.andThen(
-      // Read under the lock, so a settings check in flight cannot be overwritten with older settings.
-      refreshSemaphore.withPermits(1)(
-        Ref.get(settingsRef).pipe(
-          Effect.flatMap((settings) => applySnapshotBase(settings, { forceRefresh: true })),
+      prepareCheck.pipe(
+        Effect.flatMap((preparedCheck) =>
+          // Read under the lock, so a settings check in flight cannot be overwritten with older settings.
+          refreshSemaphore.withPermits(1)(
+            Ref.get(settingsRef).pipe(
+              Effect.flatMap((settings) =>
+                applySnapshotBase(settings, preparedCheck, { forceRefresh: true }),
+              ),
+            ),
+          ),
         ),
       ),
     ),
@@ -455,9 +529,15 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     resolveMaintenance: input.resolveMaintenance,
     getSnapshot: Ref.get(snapshotStateRef).pipe(Effect.map((state) => state.snapshot)),
     isAwaitingFirstCheck: Ref.get(snapshotStateRef).pipe(Effect.map((state) => !state.checked)),
-    refresh: input
-      .resolveMaintenance({ fresh: true })
-      .pipe(Effect.andThen(refreshSnapshot), Effect.tapError(Effect.logError), Effect.orDie),
+    refresh: prepareCheck.pipe(
+      Effect.flatMap((preparedCheck) =>
+        input
+          .resolveMaintenance({ fresh: true })
+          .pipe(Effect.andThen(refreshSnapshot(preparedCheck))),
+      ),
+      Effect.tapError(Effect.logError),
+      Effect.orDie,
+    ),
     applyUsageLimits,
     refreshUsage: refreshUsage(),
     get streamChanges() {
