@@ -847,6 +847,24 @@ export function ProviderInstanceCard({
     compatibility !== undefined &&
     compatibility.status !== "supported" &&
     compatibility.status !== "unknown";
+  const advisoryLatestVersion =
+    !hasCompatibilityWarning && liveProvider?.versionAdvisory?.status === "behind_latest"
+      ? liveProvider.versionAdvisory.latestVersion
+      : null;
+  const advisoryLatestVersionLabel = getProviderVersionLabel(advisoryLatestVersion);
+  const advisoryCurrentVersionLabel = getProviderVersionLabel(
+    liveProvider?.versionAdvisory?.currentVersion ?? liveProvider?.version,
+  );
+  const advisoryVersionSummary =
+    versionAdvisory &&
+    advisoryLatestVersion &&
+    advisoryLatestVersionLabel &&
+    !versionAdvisory.detail.includes(advisoryLatestVersion) &&
+    !versionAdvisory.detail.includes(advisoryLatestVersionLabel)
+      ? advisoryCurrentVersionLabel && advisoryCurrentVersionLabel !== advisoryLatestVersionLabel
+        ? `${advisoryCurrentVersionLabel} → ${advisoryLatestVersionLabel}`
+        : advisoryLatestVersionLabel
+      : null;
   const VersionAdvisoryIcon = hasCompatibilityWarning ? AlertTriangleIcon : ArrowUpCircleIcon;
   const onRunVersionAction = readOnly
     ? undefined
@@ -1089,9 +1107,16 @@ export function ProviderInstanceCard({
       <PopoverPopup side="bottom" align="end" width="md" aria-label={versionAdvisory.title}>
         <div className="grid min-w-0 gap-3">
           <div className="grid gap-0.5">
-            <p className="text-sm font-semibold leading-tight text-foreground">
-              {versionAdvisory.title}
-            </p>
+            <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+              <p className="text-sm font-semibold leading-tight text-foreground">
+                {versionAdvisory.title}
+              </p>
+              {advisoryVersionSummary ? (
+                <code className="max-w-full font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                  {advisoryVersionSummary}
+                </code>
+              ) : null}
+            </div>
             <p
               className={cn(
                 "text-xs leading-snug [overflow-wrap:anywhere]",
@@ -1169,6 +1194,26 @@ export function ProviderInstanceCard({
     </Popover>
   ) : null;
 
+  const directUpdateButton =
+    enabled && !readOnly && versionAdvisory && !versionAdvisory.targetVersion && onRunUpdate ? (
+      <Button
+        type="button"
+        size={mode === "list" ? "micro" : "xs"}
+        variant="outline"
+        disabled={isUpdating}
+        aria-busy={isUpdating || undefined}
+        aria-label={
+          isUpdating
+            ? gt("Updating {name}", { name: displayName })
+            : gt("Update {name}", { name: displayName })
+        }
+        onClick={onRunUpdate}
+      >
+        {isUpdating ? <Spinner /> : <DownloadIcon />}
+        {isUpdating ? gt("Updating") : gt("Update")}
+      </Button>
+    ) : null;
+
   if (mode === "list") {
     return (
       <div
@@ -1203,7 +1248,7 @@ export function ProviderInstanceCard({
               {versionAdvisoryNode}
             </span>
             <span className="mt-0.5 flex items-start gap-1.5 text-xs leading-normal text-muted-foreground/80">
-              {statusDotNode && !updateProgress ? (
+              {statusDotNode && !updateProgress && !updateProblem ? (
                 <span className="flex h-[1.45em] shrink-0 items-center">{statusDotNode}</span>
               ) : null}
               <ProviderStatusDiagnostic detail={statusDiagnostic}>
@@ -1214,6 +1259,8 @@ export function ProviderInstanceCard({
                 >
                   {updateProgress ? (
                     gt("Updating · {progress}", { progress: updateProgress })
+                  ) : updateProblem ? (
+                    <span className="text-warning">{updateProblem}</span>
                   ) : (
                     <>
                       {summary.headline}
@@ -1223,6 +1270,14 @@ export function ProviderInstanceCard({
                 </span>
               </ProviderStatusDiagnostic>
             </span>
+            {directUpdateButton ? (
+              <span className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                {/* Keep pointer-events active while the button is disabled so clicks cannot select the row. */}
+                <span className="pointer-events-auto relative inline-flex">
+                  {directUpdateButton}
+                </span>
+              </span>
+            ) : null}
           </span>
         </div>
         <span className="pointer-events-none relative flex h-5 shrink-0 items-center gap-1 *:pointer-events-auto">
@@ -1255,7 +1310,7 @@ export function ProviderInstanceCard({
   }
 
   const editorHeaderAction = (
-    <div className="flex shrink-0 items-center gap-1.5">
+    <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5">
       {driverOption?.badgeLabel ? (
         <Badge variant="warning" size="sm" className="shrink-0">
           {driverOption.badgeLabel}
@@ -1263,6 +1318,7 @@ export function ProviderInstanceCard({
       ) : null}
       {versionCodeNode}
       {versionAdvisoryNode}
+      {directUpdateButton}
       <span
         inert={readOnly}
         aria-disabled={readOnly || undefined}
@@ -1297,6 +1353,17 @@ export function ProviderInstanceCard({
           {editorStatusNode}
         </div>
       </ProviderStatusDiagnostic>
+      {updateProgress || updateProblem ? (
+        <p
+          aria-live="polite"
+          className={cn(
+            "text-xs leading-snug [overflow-wrap:anywhere]",
+            updateProblem ? "text-warning" : "text-muted-foreground",
+          )}
+        >
+          {updateProgress ?? updateProblem}
+        </p>
+      ) : null}
       {restartNotice ? (
         <p aria-live="polite" className="text-xs leading-snug [overflow-wrap:anywhere]">
           {restartNotice}

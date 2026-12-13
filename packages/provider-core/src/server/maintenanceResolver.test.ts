@@ -7,11 +7,14 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@egresscode/contracts";
 import * as HostProcess from "@egresscode/shared/HostProcess";
+import { SpawnExecutableResolution } from "@egresscode/shared/shell";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as PlatformError from "effect/PlatformError";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -33,6 +36,8 @@ import {
   npmGlobalPrefixFromCommandPath,
   parseChocolateyLatestVersion,
   parseHomebrewLatestVersion,
+  parseWinGetUpgradeVersion,
+  resolveLatestProviderUpdateAction,
   resolveLatestProviderVersion,
   resolvePackageManagedProviderMaintenance,
   resolveProviderMaintenanceCapabilitiesEffect,
@@ -866,11 +871,767 @@ it.layer(
       real: userWinGetPackage.toUpperCase(),
     },
     { name: "a native-looking alias", resolved: nativeClaude, real: userWinGetPackage },
-  ] as const)("keeps a WinGet Claude install manual-only through $name", (fixture) =>
+  ] as const)("keeps an unverified WinGet Claude install manual-only through $name", (fixture) =>
     Effect.gen(function* () {
-      const capabilities = yield* resolveInstall({ definition: claudeUpdate, ...fixture });
+      const capabilities = yield* resolveInstall({ definition: claudeUpdate, ...fixture }).pipe(
+        Effect.provideService(HostProcess.Environment, {
+          LOCALAPPDATA: "C:\\Users\\other\\AppData\\Local",
+          PATH: "",
+        }),
+      );
 
       expect(capabilities.update).toBeNull();
+    }),
+  );
+
+  const winGetFixturePaths = (localAppData: string) => {
+    const packageDir = NodePath.join(
+      localAppData,
+      "Microsoft",
+      "WinGet",
+      "Packages",
+      "Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe",
+    );
+    const linksDir = NodePath.join(localAppData, "Microsoft", "WinGet", "Links");
+    return {
+      packageDir,
+      linksDir,
+      packageExe: NodePath.join(packageDir, "claude.exe"),
+      linkExe: NodePath.join(linksDir, "claude.exe"),
+      windowsAppsWinget: NodePath.join(localAppData, "Microsoft", "WindowsApps", "winget.exe"),
+    };
+  };
+  const claudeWinGetOfferOutput = [
+    "Name        Id                   Version Available Source",
+    "---------------------------------------------------------",
+    "Claude Code Anthropic.ClaudeCode 2.1.332 2.1.346   winget",
+    "1 upgrades available.",
+  ].join("\r\n");
+
+  it.effect(
+    "enables one-click WinGet updates for verified per-user Claude installations using host LOCALAPPDATA and winget.exe",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = yield* makeTempDir("winget-claude-verified");
+        try {
+          const hostBin = NodePath.join(tempDir, "host-bin");
+          const providerBin = NodePath.join(tempDir, "provider-bin");
+          const hostLocalAppData = NodePath.join(tempDir, "RedirectedLocal");
+          const providerLocalAppData = NodePath.join(tempDir, "ProviderLocal");
+          const { packageDir, linksDir, packageExe, linkExe } =
+            winGetFixturePaths(hostLocalAppData);
+          const hostWingetExe = NodePath.join(hostBin, "winget.exe");
+          const providerWingetExe = NodePath.join(providerBin, "winget.exe");
+
+          for (const dir of [hostBin, providerBin, packageDir, linksDir]) {
+            NodeFS.mkdirSync(dir, { recursive: true });
+          }
+          NodeFS.writeFileSync(hostWingetExe, "");
+          NodeFS.writeFileSync(providerWingetExe, "");
+          NodeFS.writeFileSync(packageExe, "");
+
+          const probes: Array<{ command: string; args: ReadonlyArray<string> }> = [];
+          const spawner = stdoutSpawner((command, args) => {
+            probes.push({ command, args });
+            return claudeWinGetOfferOutput;
+          });
+
+          const hostEnv: NodeJS.ProcessEnv = {
+            LocalAppData: hostLocalAppData,
+            PATH: hostBin,
+            PATHEXT: ".EXE;.CMD",
+          };
+
+          const capabilities = yield* resolvePackageManagedProviderMaintenance(claudeUpdate, {
+            binaryPath: "claude",
+            resolvedCommandPath: linkExe,
+            realCommandPath: packageExe.toUpperCase(),
+            env: {
+              LOCALAPPDATA: providerLocalAppData,
+              PATH: providerBin,
+            },
+            platform: "win32",
+          }).pipe(
+            Effect.provideService(HostProcess.Platform, "win32"),
+            Effect.provideService(HostProcess.Environment, hostEnv),
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          );
+
+          expect(probes).toEqual([]);
+          expect(capabilities.update).not.toBeNull();
+          expect(capabilities.update?.executable).toBe(hostWingetExe);
+          expect(capabilities.update?.env).toBeUndefined();
+          expect(capabilities.latestVersion).toBeNull();
+          expect(capabilities.lookupLatestVersion).toBeDefined();
+          expect(makeTargetedProviderUpdateAction(capabilities, "2.1.346")).toBeNull();
+          expect(resolveLatestProviderUpdateAction(capabilities, null)).toBeNull();
+          expect(resolveLatestProviderUpdateAction(capabilities, "2.1.347-beta.1")).toBeNull();
+          expect(resolveLatestProviderUpdateAction(capabilities, "2.1.346-rc.1")).toBeNull();
+
+          const pinned = resolveLatestProviderUpdateAction(capabilities, "2.1.346");
+          expect(pinned).toMatchObject({
+            executable: hostWingetExe,
+            args: [
+              "upgrade",
+              "--id",
+              "Anthropic.ClaudeCode",
+              "--exact",
+              "--source",
+              "winget",
+              "--scope",
+              "user",
+              "--silent",
+              "--disable-interactivity",
+              "--version",
+              "2.1.346",
+            ],
+          });
+          expect(pinned?.command).toBe(
+            "winget upgrade --id Anthropic.ClaudeCode --exact --source winget --scope user --silent --disable-interactivity --version 2.1.346",
+          );
+
+          // Disabled update checks must not spawn winget list.
+          const npmGuard = HttpClient.make(() =>
+            Effect.die("WinGet Claude must not fall back to npm"),
+          );
+          const disabled = yield* enrichProviderSnapshotWithVersionAdvisory(
+            {
+              ...installedPackageToolProvider,
+              instanceId: ProviderInstanceId.make("claudeAgent"),
+              driver: driver("claudeAgent"),
+              version: "2.1.332",
+            },
+            capabilities,
+            { enableProviderUpdateChecks: false },
+          ).pipe(
+            Effect.provide(ProviderLatestVersions.layer),
+            Effect.provideService(HttpClient.HttpClient, npmGuard),
+          );
+          expect(probes).toEqual([]);
+          expect(disabled.versionAdvisory?.status).toBe("unknown");
+          expect(disabled.versionAdvisory?.canUpdate).toBe(false);
+          expect(disabled.versionAdvisory?.updateCommand).toBeNull();
+
+          // Concurrent lookups share a single bounded winget list probe.
+          const [first, second] = yield* Effect.all(
+            [
+              resolveLatestProviderVersion(capabilities),
+              resolveLatestProviderVersion(capabilities),
+            ],
+            { concurrency: "unbounded" },
+          ).pipe(
+            Effect.provide(ProviderLatestVersions.layer),
+            Effect.provideService(HttpClient.HttpClient, npmGuard),
+          );
+          expect(first).toBe("2.1.346");
+          expect(second).toBe("2.1.346");
+          expect(probes).toEqual([
+            {
+              command: hostWingetExe,
+              args: [
+                "list",
+                "--id",
+                "Anthropic.ClaudeCode",
+                "--exact",
+                "--source",
+                "winget",
+                "--scope",
+                "user",
+                "--upgrade-available",
+                "--disable-interactivity",
+              ],
+            },
+          ]);
+
+          // Invalidation forces a fresh probe on the next lookup.
+          yield* invalidateLatestProviderVersion(capabilities).pipe(
+            Effect.andThen(resolveLatestProviderVersion(capabilities)),
+            Effect.provide(ProviderLatestVersions.layer),
+            Effect.provideService(HttpClient.HttpClient, npmGuard),
+          );
+          expect(probes).toHaveLength(2);
+        } finally {
+          NodeFS.rmSync(tempDir, { recursive: true, force: true });
+        }
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect(
+    "resolves WindowsApps winget.exe App Execution Alias via readLink when stat fails with EACCES and spawns the alias path",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = yield* makeTempDir("winget-claude-alias");
+        try {
+          const baseFs = yield* FileSystem.FileSystem;
+          const hostLocalAppData = NodePath.join(tempDir, "Local");
+          const { packageDir, packageExe, windowsAppsWinget } =
+            winGetFixturePaths(hostLocalAppData);
+          const normalizedAlias = normalizeCommandPath(windowsAppsWinget);
+          NodeFS.mkdirSync(packageDir, { recursive: true });
+          NodeFS.writeFileSync(packageExe, "");
+
+          const makeAliasFs = (aliasTarget: string) =>
+            FileSystem.make({
+              ...baseFs,
+              stat: (filePath) =>
+                normalizeCommandPath(filePath) === normalizedAlias
+                  ? Effect.fail(
+                      PlatformError.systemError({
+                        _tag: "PermissionDenied",
+                        module: "FileSystem",
+                        method: "stat",
+                        pathOrDescriptor: filePath,
+                      }),
+                    )
+                  : baseFs.stat(filePath),
+              readLink: (filePath) =>
+                normalizeCommandPath(filePath) === normalizedAlias
+                  ? Effect.succeed(aliasTarget)
+                  : baseFs.readLink(filePath),
+            });
+
+          const hostEnv = {
+            LOCALAPPDATA: hostLocalAppData,
+            PATH: NodePath.dirname(windowsAppsWinget),
+            PATHEXT: ".EXE;.CMD",
+          };
+          const spawned: Array<{
+            readonly command: string;
+            readonly args: ReadonlyArray<string>;
+            readonly shell: unknown;
+          }> = [];
+          const spawner = ChildProcessSpawner.make((command) => {
+            const child = command as unknown as {
+              readonly command: string;
+              readonly args: ReadonlyArray<string>;
+              readonly options: { readonly shell?: unknown };
+            };
+            spawned.push({
+              command: child.command,
+              args: child.args,
+              shell: child.options.shell,
+            });
+            return Effect.succeed(
+              ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(1),
+                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                isRunning: Effect.succeed(false),
+                kill: () => Effect.void,
+                unref: Effect.succeed(Effect.void),
+                stdin: Sink.drain,
+                stdout: Stream.encodeText(Stream.make(claudeWinGetOfferOutput)),
+                stderr: Stream.empty,
+                all: Stream.empty,
+                getInputFd: () => Sink.drain,
+                getOutputFd: () => Stream.empty,
+              }),
+            );
+          });
+
+          const validTarget =
+            "C:\\Program Files\\WindowsApps\\Microsoft.DesktopAppInstaller_1.24.25200.0_x64__8wekyb3d8bbwe\\winget.exe";
+          const capabilities = yield* resolvePackageManagedProviderMaintenance(claudeUpdate, {
+            binaryPath: "claude",
+            resolvedCommandPath: packageExe,
+            realCommandPath: packageExe,
+            env: {},
+            platform: "win32",
+          }).pipe(
+            Effect.provideService(HostProcess.Platform, "win32"),
+            Effect.provideService(HostProcess.Environment, hostEnv),
+            Effect.provideService(FileSystem.FileSystem, makeAliasFs(validTarget)),
+            Effect.provideService(SpawnExecutableResolution, () => undefined),
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          );
+
+          expect(capabilities.update?.executable).toBe(windowsAppsWinget);
+          const latest = yield* resolveLatestProviderVersion(capabilities).pipe(
+            Effect.provide(ProviderLatestVersions.layer),
+            Effect.provideService(HostProcess.Platform, "win32"),
+            Effect.provideService(HostProcess.Environment, hostEnv),
+            Effect.provideService(SpawnExecutableResolution, () => undefined),
+            Effect.provideService(
+              HttpClient.HttpClient,
+              HttpClient.make(() => Effect.die("WinGet alias must not query npm")),
+            ),
+          );
+          expect(latest).toBe("2.1.346");
+          expect(spawned).toEqual([
+            {
+              command: windowsAppsWinget,
+              args: [
+                "list",
+                "--id",
+                "Anthropic.ClaudeCode",
+                "--exact",
+                "--source",
+                "winget",
+                "--scope",
+                "user",
+                "--upgrade-available",
+                "--disable-interactivity",
+              ],
+              shell: false,
+            },
+          ]);
+
+          for (const spoofedTarget of [
+            "C:\\Temp\\evil\\winget.exe",
+            "C:\\Program Files\\WindowsApps\\Other.Package_1.0.0.0_x64__8wekyb3d8bbwe\\winget.exe",
+            "C:\\Program Files\\WindowsApps\\Microsoft.DesktopAppInstaller_1.24.25200.0_x64__evilpub\\winget.exe",
+          ]) {
+            const rejected = yield* resolvePackageManagedProviderMaintenance(claudeUpdate, {
+              binaryPath: "claude",
+              resolvedCommandPath: packageExe,
+              realCommandPath: packageExe,
+              env: {},
+              platform: "win32",
+            }).pipe(
+              Effect.provideService(HostProcess.Platform, "win32"),
+              Effect.provideService(HostProcess.Environment, hostEnv),
+              Effect.provideService(FileSystem.FileSystem, makeAliasFs(spoofedTarget)),
+              Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+            );
+            expect(rejected.update).toBeNull();
+          }
+        } finally {
+          NodeFS.rmSync(tempDir, { recursive: true, force: true });
+        }
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect("avoids realPath probes for normal Windows Claude installations", () =>
+    Effect.gen(function* () {
+      const baseFs = yield* FileSystem.FileSystem;
+      let realPathCalls = 0;
+      const countingFs = FileSystem.make({
+        ...baseFs,
+        realPath: (target) => {
+          realPathCalls += 1;
+          return baseFs.realPath(target);
+        },
+      });
+      const capabilities = yield* resolveInstall({
+        definition: claudeUpdate,
+        resolved: nativeClaude,
+        real: nativeClaude,
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, countingFs),
+        Effect.provideService(HostProcess.Environment, {
+          LOCALAPPDATA: "C:\\Users\\me\\AppData\\Local",
+          PATH: "",
+        }),
+      );
+      expect(capabilities.update?.lockKey).toBe("claudeAgent-native");
+      expect(realPathCalls).toBe(0);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "keeps WinGet Claude manual-only when winget.exe is absent, batch-only, or overridden only in provider env",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = yield* makeTempDir("winget-claude-negative");
+        try {
+          const hostBin = NodePath.join(tempDir, "host-bin");
+          const providerBin = NodePath.join(tempDir, "provider-bin");
+          const hostLocalAppData = NodePath.join(tempDir, "RedirectedLocal");
+          const { packageDir, linksDir, packageExe, linkExe } =
+            winGetFixturePaths(hostLocalAppData);
+          const otherSourceDir = NodePath.join(
+            hostLocalAppData,
+            "Microsoft",
+            "WinGet",
+            "Packages",
+            "Anthropic.ClaudeCode_Custom.Source_123",
+          );
+          const otherSourceExe = NodePath.join(otherSourceDir, "claude.exe");
+
+          for (const dir of [hostBin, providerBin, packageDir, otherSourceDir, linksDir]) {
+            NodeFS.mkdirSync(dir, { recursive: true });
+          }
+          // Batch shims on host PATH and winget.exe on provider PATH must never be used.
+          NodeFS.writeFileSync(NodePath.join(hostBin, "winget.cmd"), "@echo off\r\n");
+          NodeFS.writeFileSync(NodePath.join(providerBin, "winget.exe"), "");
+          NodeFS.writeFileSync(packageExe, "");
+          NodeFS.writeFileSync(otherSourceExe, "");
+          NodeFS.writeFileSync(linkExe, "");
+
+          const hostEnv = { LOCALAPPDATA: hostLocalAppData, PATH: hostBin, PATHEXT: ".EXE;.CMD" };
+          const missingHostExe = yield* resolveInstall({
+            definition: claudeUpdate,
+            resolved: packageExe,
+            real: packageExe,
+            env: { LOCALAPPDATA: hostLocalAppData, PATH: providerBin },
+          }).pipe(Effect.provideService(HostProcess.Environment, hostEnv));
+          expect(missingHostExe.update).toBeNull();
+
+          // With real host winget.exe, unverified link alone and other sources still stay manual.
+          NodeFS.writeFileSync(NodePath.join(hostBin, "winget.exe"), "");
+          for (const candidate of [linkExe, otherSourceExe]) {
+            const caps = yield* resolveInstall({
+              definition: claudeUpdate,
+              resolved: candidate,
+              real: candidate,
+            }).pipe(Effect.provideService(HostProcess.Environment, hostEnv));
+            expect(caps.update).toBeNull();
+          }
+
+          // Provider-only LOCALAPPDATA cannot turn another root into a verified per-user install.
+          const providerOnlyLocal = yield* resolveInstall({
+            definition: claudeUpdate,
+            resolved: packageExe,
+            real: packageExe,
+            env: { LOCALAPPDATA: hostLocalAppData },
+          }).pipe(
+            Effect.provideService(HostProcess.Environment, {
+              LOCALAPPDATA: NodePath.join(tempDir, "DifferentHostLocal"),
+              PATH: hostBin,
+              PATHEXT: ".EXE;.CMD",
+            }),
+          );
+          expect(providerOnlyLocal.update).toBeNull();
+        } finally {
+          NodeFS.rmSync(tempDir, { recursive: true, force: true });
+        }
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect(
+    "resolves linked host LOCALAPPDATA and Links\\claude.exe and falls back to WindowsApps\\winget.exe",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = yield* makeTempDir("winget-claude-links");
+        try {
+          const realLocal = NodePath.join(tempDir, "real-local");
+          const linkedLocal = NodePath.join(tempDir, "linked-local");
+          const { packageDir, linksDir, packageExe, linkExe, windowsAppsWinget } =
+            winGetFixturePaths(realLocal);
+          const linkedPaths = winGetFixturePaths(linkedLocal);
+
+          for (const dir of [packageDir, linksDir, NodePath.dirname(windowsAppsWinget)]) {
+            NodeFS.mkdirSync(dir, { recursive: true });
+          }
+          NodeFS.writeFileSync(packageExe, "");
+          NodeFS.writeFileSync(windowsAppsWinget, "");
+          NodeFS.symlinkSync(realLocal, linkedLocal, windowsHost ? "junction" : "dir");
+          if (symlinksSupported) {
+            NodeFS.symlinkSync(packageExe, linkExe, "file");
+          }
+
+          const capabilities = yield* resolveInstall({
+            definition: claudeUpdate,
+            resolved: linkedPaths.linkExe,
+            real: symlinksSupported ? linkExe : packageExe,
+          }).pipe(
+            Effect.provideService(HostProcess.Environment, {
+              LOCALAPPDATA: linkedLocal,
+              PATH: "",
+              PATHEXT: ".EXE;.CMD",
+            }),
+          );
+
+          expect(capabilities.update?.executable).toBe(linkedPaths.windowsAppsWinget);
+          expect(resolveLatestProviderUpdateAction(capabilities, "2.1.346")?.args).toContain(
+            "--version",
+          );
+        } finally {
+          NodeFS.rmSync(tempDir, { recursive: true, force: true });
+        }
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect(
+    "suppresses npm fallback and stays unknown when WinGet list fails, hangs, or returns ambiguous output",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = yield* makeTempDir("winget-claude-no-npm-fallback");
+        try {
+          const hostBin = NodePath.join(tempDir, "host-bin");
+          const hostLocalAppData = NodePath.join(tempDir, "Local");
+          const { packageDir, packageExe } = winGetFixturePaths(hostLocalAppData);
+          const hostWingetExe = NodePath.join(hostBin, "winget.exe");
+
+          NodeFS.mkdirSync(hostBin, { recursive: true });
+          NodeFS.mkdirSync(packageDir, { recursive: true });
+          NodeFS.writeFileSync(hostWingetExe, "");
+          NodeFS.writeFileSync(packageExe, "");
+
+          const hostEnv = {
+            LOCALAPPDATA: hostLocalAppData,
+            PATH: hostBin,
+            PATHEXT: ".EXE;.CMD",
+          };
+          const resolver = makePackageManagedProviderMaintenanceResolver(claudeUpdate);
+          const npmGuard = HttpClient.make(() =>
+            Effect.die("verified WinGet Claude must never fall back to npm"),
+          );
+
+          // Non-zero exit code -> null without npm fallback.
+          const failedCapabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(resolver, {
+            binaryPath: packageExe,
+            env: {},
+          }).pipe(
+            Effect.provideService(HostProcess.Platform, "win32"),
+            Effect.provideService(HostProcess.Environment, hostEnv),
+            Effect.provideService(
+              ChildProcessSpawner.ChildProcessSpawner,
+              stdoutSpawner(
+                () => "",
+                () => 1,
+              ),
+            ),
+          );
+          expect(failedCapabilities.update?.executable).toBe(hostWingetExe);
+          const failedLatest = yield* resolveLatestProviderVersion(failedCapabilities).pipe(
+            Effect.provide(ProviderLatestVersions.layer),
+            Effect.provideService(HttpClient.HttpClient, npmGuard),
+          );
+          expect(failedLatest).toBeNull();
+
+          // Hanging probe -> bounded by PROBE_TIMEOUT_MS, returns null without npm fallback.
+          const hangingCapabilities = yield* resolvePackageManagedProviderMaintenance(
+            claudeUpdate,
+            {
+              binaryPath: "claude",
+              resolvedCommandPath: packageExe,
+              realCommandPath: packageExe,
+              env: {},
+              platform: "win32",
+            },
+          ).pipe(
+            Effect.provideService(HostProcess.Platform, "win32"),
+            Effect.provideService(HostProcess.Environment, hostEnv),
+            Effect.provideService(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make(() =>
+                Effect.succeed(
+                  ChildProcessSpawner.makeHandle({
+                    pid: ChildProcessSpawner.ProcessId(1),
+                    exitCode: Effect.never,
+                    isRunning: Effect.succeed(true),
+                    kill: () => Effect.void,
+                    unref: Effect.succeed(Effect.void),
+                    stdin: Sink.drain,
+                    stdout: Stream.never,
+                    stderr: Stream.empty,
+                    all: Stream.empty,
+                    getInputFd: () => Sink.drain,
+                    getOutputFd: () => Stream.empty,
+                  }),
+                ),
+              ),
+            ),
+          );
+          const fiber = yield* resolveLatestProviderVersion(hangingCapabilities).pipe(
+            Effect.provide(ProviderLatestVersions.layer),
+            Effect.provideService(HttpClient.HttpClient, npmGuard),
+            Effect.forkChild,
+          );
+          yield* TestClock.adjust("15 seconds");
+          expect(yield* Fiber.join(fiber)).toBeNull();
+        } finally {
+          NodeFS.rmSync(tempDir, { recursive: true, force: true });
+        }
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect.each([
+    {
+      name: "5-column output with spinner, ANSI codes, and footer",
+      output: [
+        "   - \r   \\ \r\x1b[36mName        Id                   Version Available Source\x1b[0m",
+        "---------------------------------------------------------",
+        "Claude Code Anthropic.ClaudeCode 2.1.332 2.1.346   winget",
+        "1 upgrades available.",
+      ].join("\r\n"),
+      expected: "2.1.346",
+    },
+    {
+      name: "4-column output with Source omitted when --source restricted",
+      output: [
+        "Name        Id                   Version Available",
+        "--------------------------------------------------",
+        "Claude Code Anthropic.ClaudeCode 2.1.332 2.1.346",
+      ].join("\n"),
+      expected: "2.1.346",
+    },
+    {
+      name: "localized 5-column header",
+      output: [
+        "Name        ID                   Version Verfuegbar Quelle",
+        "----------------------------------------------------------",
+        "Claude Code Anthropic.ClaudeCode 2.1.332 2.1.346    winget",
+      ].join("\n"),
+      expected: "2.1.346",
+    },
+    {
+      name: "multiword header",
+      output: [
+        "Package Name  Id                   Installed Version  Available Version  Source",
+        "-------------------------------------------------------------------------------",
+        "Claude Code   Anthropic.ClaudeCode 2.1.332            2.1.346            winget",
+      ].join("\n"),
+      expected: "2.1.346",
+    },
+    {
+      name: "localized Russian footer with count at end",
+      output: [
+        "Имя         ИД                   Версия  Доступно Источник",
+        "----------------------------------------------------------",
+        "Claude Code Anthropic.ClaudeCode 2.1.332 2.1.346  winget",
+        "Доступно обновлений: 1.",
+      ].join("\n"),
+      expected: "2.1.346",
+    },
+    {
+      name: "localized Chinese footer with count in middle",
+      output: [
+        "名称        ID                   版本    可用    源",
+        "---------------------------------------------------",
+        "Claude Code Anthropic.ClaudeCode 2.1.332 2.1.346 winget",
+        "有 1 个升级可用。",
+      ].join("\n"),
+      expected: "2.1.346",
+    },
+    {
+      name: "localized Japanese footer without spaces",
+      output: [
+        "名前        ID                   バージョン 利用可能 ソース",
+        "-----------------------------------------------------------",
+        "Claude Code Anthropic.ClaudeCode 2.1.332    2.1.346  winget",
+        "1個のアップグレードが利用可能です。",
+      ].join("\n"),
+      expected: "2.1.346",
+    },
+    {
+      name: "mismatched footer count",
+      output: [
+        "Name        Id                   Version Available Source",
+        "---------------------------------------------------------",
+        "Claude Code Anthropic.ClaudeCode 2.1.332 2.1.346   winget",
+        "2 upgrades available.",
+      ].join("\n"),
+      expected: null,
+    },
+    {
+      name: "prerelease beta available version",
+      output: [
+        "Name        Id                   Version Available      Source",
+        "--------------------------------------------------------------",
+        "Claude Code Anthropic.ClaudeCode 2.1.332 2.1.347-beta.1 winget",
+      ].join("\n"),
+      expected: null,
+    },
+    {
+      name: "prerelease rc available version",
+      output: [
+        "Name        Id                   Version Available    Source",
+        "------------------------------------------------------------",
+        "Claude Code Anthropic.ClaudeCode 2.1.332 2.1.346-rc.1 winget",
+      ].join("\n"),
+      expected: null,
+    },
+    {
+      name: "wrong source column",
+      output: [
+        "Name        Id                   Version Available Source",
+        "---------------------------------------------------------",
+        "Claude Code Anthropic.ClaudeCode 2.1.332 2.1.346   msstore",
+      ].join("\n"),
+      expected: null,
+    },
+    {
+      name: "4-column table without Available (Source instead)",
+      output: [
+        "Name        Id                   Version Source",
+        "-----------------------------------------------",
+        "Claude Code Anthropic.ClaudeCode 2.1.332 winget",
+      ].join("\n"),
+      expected: null,
+    },
+    {
+      name: "equal available version",
+      output: [
+        "Name        Id                   Version Available Source",
+        "---------------------------------------------------------",
+        "Claude Code Anthropic.ClaudeCode 2.1.346 2.1.346   winget",
+      ].join("\n"),
+      expected: null,
+    },
+    {
+      name: "older available version",
+      output: [
+        "Name        Id                   Version Available Source",
+        "---------------------------------------------------------",
+        "Claude Code Anthropic.ClaudeCode 2.1.350 2.1.346   winget",
+      ].join("\n"),
+      expected: null,
+    },
+    {
+      name: "unknown installed version",
+      output: [
+        "Name        Id                   Version Available Source",
+        "---------------------------------------------------------",
+        "Claude Code Anthropic.ClaudeCode Unknown 2.1.346   winget",
+      ].join("\n"),
+      expected: null,
+    },
+    {
+      name: "imprecise installed version",
+      output: [
+        "Name        Id                   Version   Available Source",
+        "-----------------------------------------------------------",
+        "Claude Code Anthropic.ClaudeCode < 2.1.332 2.1.346   winget",
+      ].join("\n"),
+      expected: null,
+    },
+    {
+      name: "truncated package id",
+      output: [
+        "Name        Id                   Version Available Source",
+        "---------------------------------------------------------",
+        "Claude Code Anthropic.ClaudeC…   2.1.332 2.1.346   winget",
+      ].join("\n"),
+      expected: null,
+    },
+    {
+      name: "truncated available version",
+      output: [
+        "Name        Id                   Version Available Source",
+        "---------------------------------------------------------",
+        "Claude Code Anthropic.ClaudeCode 2.1.332 2.1.34…   winget",
+      ].join("\n"),
+      expected: null,
+    },
+    {
+      name: "duplicate Claude rows",
+      output: [
+        "Name        Id                   Version Available Source",
+        "---------------------------------------------------------",
+        "Claude Code Anthropic.ClaudeCode 2.1.332 2.1.346   winget",
+        "Claude Code Anthropic.ClaudeCode 2.1.332 2.1.350   winget",
+      ].join("\n"),
+      expected: null,
+    },
+    {
+      name: "extra unrelated package row",
+      output: [
+        "Name        Id                   Version Available Source",
+        "---------------------------------------------------------",
+        "Claude Code Anthropic.ClaudeCode 2.1.332 2.1.346   winget",
+        "Other App   Other.App            1.0.0   2.0.0     winget",
+      ].join("\n"),
+      expected: null,
+    },
+    {
+      name: "no installed package message",
+      output: "No installed package found matching input criteria.\r\n",
+      expected: null,
+    },
+  ] as const)("parses WinGet upgrade list for $name", ({ output, expected }) =>
+    Effect.sync(() => {
+      expect(parseWinGetUpgradeVersion(output, "Anthropic.ClaudeCode", "winget")).toBe(expected);
     }),
   );
 

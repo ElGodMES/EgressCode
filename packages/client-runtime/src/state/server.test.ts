@@ -1,4 +1,6 @@
 import {
+  AuthProvidersManageScope,
+  type AuthSessionState,
   EnvironmentId,
   ProviderDriverKind,
   ServerSelfUpdateError,
@@ -46,6 +48,7 @@ import {
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import { RpcPermissionGuard } from "../rpc/client.ts";
+import * as RpcHttp from "../rpc/http.ts";
 import * as Persistence from "../platform/persistence.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type { RpcSession } from "../rpc/session.ts";
@@ -1779,17 +1782,36 @@ describe("provider setup commands", () => {
         [WS_METHODS.serverUpdateSettings]: () =>
           Deferred.succeed(settingsSaved, undefined).pipe(Effect.as(CONFIG.settings)),
       } as unknown as WsRpcProtocolClient;
+      const prepared: PreparedConnection = {
+        environmentId: TARGET.environmentId,
+        label: TARGET.label,
+        httpBaseUrl: "https://environment.example.test",
+        socketUrl: "wss://environment.example.test/ws",
+        httpAuthorization: { _tag: "Bearer", token: "bearer-token" },
+        target: TARGET,
+      };
+      const authSession: AuthSessionState = {
+        authenticated: true,
+        auth: {
+          policy: "remote-reachable",
+          bootstrapMethods: [],
+          sessionMethods: [],
+          sessionCookieName: "ec_session",
+        },
+        scopes: [AuthProvidersManageScope],
+        permissions: [AuthProvidersManageScope],
+      };
       const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
         target: TARGET,
         state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
         session: yield* SubscriptionRef.make(Option.some(session(client))),
-        prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
+        prepared: yield* SubscriptionRef.make(Option.some(prepared)),
         connect: Effect.void,
         disconnect: Effect.void,
         retryNow: Effect.void,
       } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
       const runtime = Atom.runtime(
-        Layer.merge(
+        Layer.mergeAll(
           Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
             run: (_environmentId, effect) =>
               Effect.provideService(
@@ -1797,7 +1819,14 @@ describe("provider setup commands", () => {
                 EnvironmentSupervisor.EnvironmentSupervisor,
                 supervisor,
               ),
+            followStream: (_environmentId, stream) =>
+              Stream.provideService(
+                stream,
+                EnvironmentSupervisor.EnvironmentSupervisor,
+                supervisor,
+              ),
           } as EnvironmentRegistry.EnvironmentRegistry["Service"]),
+          RpcHttp.layerRemoteHttpClient(async () => Response.json(authSession)),
           Layer.succeed(
             Persistence.EnvironmentCacheStore,
             {} as Persistence.EnvironmentCacheStore["Service"],

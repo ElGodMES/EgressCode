@@ -152,6 +152,49 @@ describe("command permissions", () => {
     }),
   );
 
+  it.effect("requires the destination providers:manage grant to update a provider", () =>
+    Effect.gen(function* () {
+      const registry = yield* setup;
+      registry.mount(sessions(other));
+      const update = createCommandPermissions(runtime, WS_METHODS.serverUpdateProvider);
+      registry.set(sessions(env), AsyncResult.success(grant(true)));
+      expect(registry.get(update.permissionAtom(env))).toBe(false);
+      expect(yield* update.authorize(registry, env).pipe(Effect.flip)).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+        requiredPermission: AuthProvidersManageScope,
+        requiredScope: AuthOrchestrationOperateScope,
+      });
+
+      registry.set(
+        sessions(env),
+        AsyncResult.success({
+          ...grant(false),
+          scopes: [AuthProvidersManageScope],
+          permissions: [AuthProvidersManageScope],
+        }),
+      );
+      expect(registry.get(update.permissionAtom(env))).toBe(true);
+      yield* update.authorize(registry, env);
+
+      registry.set(sessions(other), AsyncResult.success(grant(false)));
+      expect(registry.get(update.permissionAtom(other))).toBe(false);
+      expect((yield* update.authorize(registry, other).pipe(Effect.flip))._tag).toBe(
+        "EnvironmentAuthorizationError",
+      );
+
+      registry.set(sessions(env), AsyncResult.success({ ...grant(true), permissions: [] }));
+      expect(registry.get(update.permissionAtom(env))).toBe(false);
+      expect((yield* update.authorize(registry, env).pipe(Effect.flip))._tag).toBe(
+        "EnvironmentAuthorizationError",
+      );
+
+      const { permissions: _exact, ...legacy } = grant(true);
+      registry.set(sessions(env), AsyncResult.success(legacy));
+      expect(registry.get(update.permissionAtom(env))).toBe(true);
+      yield* update.authorize(registry, env);
+    }),
+  );
+
   it.effect.each([
     { method: WS_METHODS.serverRunStorageCleanup, scope: AuthSettingsWriteScope },
     { method: WS_METHODS.serverReclaimDatabaseSpace, scope: AuthEnvironmentMaintainScope },

@@ -106,13 +106,23 @@ compares against `brew info` since casks trail npm by hours; native installs sha
 train, so the registry stays authoritative for them. A Chocolatey install of Claude stays
 manual-only: its package directory is writable only by administrators, and `claude update` through
 the shim installs a native copy elsewhere. The latest version comes from `choco search`, and the
-card shows `choco upgrade claude-code` without running it.
-See the [resolver](../../apps/server/src/provider/providerMaintenanceRunner.ts).
+card shows `choco upgrade claude-code` without running it. On Windows, a per-user WinGet install of
+Claude is eligible only when the resolved executable's real path matches
+`<LOCALAPPDATA>/Microsoft/WinGet/Packages/anthropic.claudecode_microsoft.winget.source_8wekyb3d8bbwe/claude.exe`
+and the host's `winget.exe` (or a validated `WindowsApps` app-execution alias) is available. Latest
+versions are probed lazily via `winget list --id Anthropic.ClaudeCode --exact --source winget --scope user --upgrade-available --disable-interactivity`
+without falling back to npm, and upgrades run `winget upgrade` with the same exact ID, source, user
+scope, `--silent --disable-interactivity`, and a server-rechecked `--version <semver>` pin.
+Machine-wide or unverified WinGet installs stay manual-only, and agreement prompts fail explicitly
+without forcing upgrades or elevation.
+See the [resolver](../../packages/provider-core/src/server/maintenanceResolver.ts).
 
 Ownership is cached per instance and re-read immediately before an update runs. The
 [runner](../../apps/server/src/provider/providerMaintenanceRunner.ts) refuses when the lock key
 changed since the advisory, and reports success only when the refreshed provider is still installed
-with a readable, current version.
+with a readable, current version. `serverUpdateProvider` is registered under `providers:manage` in
+[clientRpcPermissions.ts](../../packages/contracts/src/clientRpcPermissions.ts) and gated through
+`serverEnvironment.updateProvider.permissionAtom` on web and mobile Settings.
 
 ## Protocol traps
 

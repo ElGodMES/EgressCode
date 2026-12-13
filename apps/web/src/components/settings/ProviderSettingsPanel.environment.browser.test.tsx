@@ -20,6 +20,7 @@ import { act, render } from "../../../test/render";
 
 const state = vi.hoisted(() => ({
   providers: null as unknown as Atom.Writable<ReadonlyArray<ServerProvider>>,
+  canUpdateProviders: null as unknown as Atom.Writable<boolean>,
   providerAuthQuery: null as unknown,
   providerAuth: null as ProviderAuthState | null,
   settings: null as unknown as UnifiedSettings,
@@ -45,6 +46,9 @@ vi.mock(import("../../state/server"), async (original) => {
   const { Atom } = await import("effect/reactivity");
   const providers = Atom.make<ReadonlyArray<ServerProvider>>([]).pipe(Atom.keepAlive);
   state.providers = providers;
+  const canUpdateProviders = Atom.make(true).pipe(Atom.keepAlive);
+  state.canUpdateProviders = canUpdateProviders;
+  const deniedUpdateProviders = Atom.make(false);
   const config = Atom.make(null);
   const providerAuth = Atom.make(null);
   state.providerAuthQuery = providerAuth;
@@ -57,7 +61,16 @@ vi.mock(import("../../state/server"), async (original) => {
   const labelled = Object.fromEntries(
     Object.entries(commandLabels).map(([key, label]) => [
       key,
-      { ...actual.serverEnvironment[key as keyof typeof commandLabels], label },
+      {
+        ...actual.serverEnvironment[key as keyof typeof commandLabels],
+        label,
+        ...(key === "updateProvider"
+          ? {
+              permissionAtom: (id: EnvironmentId) =>
+                id === "remote-device" ? canUpdateProviders : deniedUpdateProviders,
+            }
+          : {}),
+      },
     ]),
   );
   return {
@@ -204,6 +217,8 @@ function provider(): ServerProvider {
 
 const setProviders = (providers: ReadonlyArray<ServerProvider>) =>
   act(async () => appAtomRegistry.set(state.providers, providers));
+const setCanUpdateProviders = (allowed: boolean) =>
+  act(async () => appAtomRegistry.set(state.canUpdateProviders, allowed));
 
 function panel(options?: {
   readonly readOnly?: boolean;
@@ -246,6 +261,7 @@ async function setup() {
   state.updateProvider.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.uninstall.mockReset().mockResolvedValue(AsyncResult.success({}));
   state.acceptUrlAuth.mockReset().mockResolvedValue(AsyncResult.success({ accepted: true }));
+  await setCanUpdateProviders(true);
   await setProviders([]);
 }
 
@@ -692,4 +708,246 @@ it("starts Devin setup at the prefilled ACP Registry search", async () => {
     .element(page.getByRole("searchbox", { name: "Search ACP Registry" }))
     .toHaveValue("devin");
   await expect.element(page.getByRole("radio", { name: /Codex/ })).not.toBeChecked();
+});
+
+describe("EnvironmentProviderSettings provider updates", () => {
+  const claudeId = ProviderInstanceId.make("claudeAgent");
+  const claudeProvider = (overrides?: Partial<ServerProvider>): ServerProvider => ({
+    ...provider(),
+    instanceId: claudeId,
+    driver: ProviderDriverKind.make("claudeAgent"),
+    version: "2.1.332",
+    versionAdvisory: {
+      status: "behind_latest",
+      currentVersion: "2.1.332",
+      latestVersion: "2.1.346",
+      updateCommand:
+        "winget upgrade --id Anthropic.ClaudeCode --exact --source winget --scope user --silent --disable-interactivity --version 2.1.346",
+      canUpdate: true,
+      checkedAt: "2026-07-24T12:00:00.000Z",
+      message: "Update available.",
+    },
+    ...overrides,
+  });
+
+  it("updates an unselected provider row directly without selecting, toggling, or duplicating requests", async () => {
+    await setup();
+    let resolveUpdate!: () => void;
+    state.updateProvider.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveUpdate = () => resolve(AsyncResult.success(undefined));
+        }),
+    );
+    await setProviders([provider(), claudeProvider()]);
+    await using _screen = await render(panel({ targetInstanceId: codexId }));
+
+    const selectClaude = page.getByRole("button", { name: "Select Claude" });
+    const enableClaude = page.getByRole("switch", { name: "Enable Claude" });
+    const claudeRow = page.elementLocator(
+      selectClaude.element().closest('[data-slot="settings-row"]')!,
+    );
+    const updateClaude = claudeRow.getByRole("button", { name: "Update Claude" });
+
+    await expect.element(selectClaude).toHaveAttribute("aria-pressed", "false");
+    await expect.element(enableClaude).toBeChecked();
+    await expect.element(updateClaude).toBeVisible();
+
+    await userEvent.click(updateClaude);
+
+    expect(state.updateProvider).toHaveBeenCalledTimes(1);
+    expect(state.updateProvider).toHaveBeenCalledWith({
+      environmentId,
+      input: {
+        provider: ProviderDriverKind.make("claudeAgent"),
+        instanceId: claudeId,
+      },
+    });
+    await expect.element(selectClaude).toHaveAttribute("aria-pressed", "false");
+    await expect.element(enableClaude).toBeChecked();
+
+    const updatingClaude = page.getByRole("button", { name: "Updating Claude" });
+    await expect.element(updatingClaude).toBeDisabled();
+    await expect.element(updatingClaude).toHaveAttribute("aria-busy", "true");
+    await expect.element(page.getByText("Updating · Starting update")).toBeVisible();
+
+    // Clicking the disabled updating wrapper must not select the row or re-dispatch.
+    await userEvent.click(page.elementLocator(updatingClaude.element().parentElement!));
+    await expect.element(selectClaude).toHaveAttribute("aria-pressed", "false");
+    expect(state.updateProvider).toHaveBeenCalledTimes(1);
+
+    await act(() => resolveUpdate());
+    await expect.element(page.getByRole("button", { name: "Update Claude" })).toBeEnabled();
+
+    const refreshedRow = page.elementLocator(
+      selectClaude.element().closest('[data-slot="settings-row"]')!,
+    );
+    await userEvent.click(
+      refreshedRow.getByRole("button", { name: "Update available, view details" }),
+    );
+    await expect.element(page.getByRole("button", { name: "Copy update command" })).toBeVisible();
+  });
+
+  it("supports editor header keyboard updates, narrow layouts, failures, and retry", async () => {
+    await setup();
+    await page.viewport(390, 844);
+    state.updateProvider
+      .mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("Agreement required"))))
+      .mockResolvedValueOnce(AsyncResult.success(undefined));
+    const claude = claudeProvider();
+    await setProviders([claude]);
+    await using _screen = await render(panel({ targetInstanceId: claudeId }));
+
+    const detail = page.elementLocator(document.querySelector("[data-provider-detail]")!);
+    const updateButton = detail.getByRole("button", { name: "Update Claude" });
+    await expect.element(updateButton).toBeVisible();
+    const rect = updateButton.element().getBoundingClientRect();
+    expect(rect.right).toBeLessThanOrEqual(390);
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
+
+    (updateButton.element() as HTMLButtonElement).focus();
+    await userEvent.keyboard("{Enter}");
+    expect(state.updateProvider).toHaveBeenCalledTimes(1);
+
+    const failureMessage = "WinGet requires source agreement acceptance.";
+    await setProviders([
+      claudeProvider({
+        updateState: {
+          status: "failed",
+          startedAt: "2026-07-24T12:00:30.000Z",
+          finishedAt: "2026-07-24T12:01:00.000Z",
+          message: failureMessage,
+          output: null,
+        },
+      }),
+    ]);
+    await expect.element(detail.getByText(failureMessage)).toBeVisible();
+    await expect.element(updateButton).toBeEnabled();
+
+    await userEvent.click(updateButton);
+    expect(state.updateProvider).toHaveBeenCalledTimes(2);
+    expect(state.updateProvider).toHaveBeenLastCalledWith({
+      environmentId,
+      input: {
+        provider: ProviderDriverKind.make("claudeAgent"),
+        instanceId: claudeId,
+      },
+    });
+  });
+
+  it("gates direct and recommended updates on permission, read-only, manual-only, and compatibility", async () => {
+    await setup();
+    await setCanUpdateProviders(false);
+    await setProviders([claudeProvider()]);
+    await using screen = await render(panel({ targetInstanceId: claudeId }));
+
+    expect(page.getByRole("button", { name: "Update Claude" }).query()).toBeNull();
+    const detail = page.elementLocator(document.querySelector("[data-provider-detail]")!);
+    await userEvent.click(detail.getByRole("button", { name: "Update available, view details" }));
+    await expect.element(page.getByRole("button", { name: "Copy update command" })).toBeVisible();
+    expect(page.getByRole("button", { name: "Update now" }).query()).toBeNull();
+    await userEvent.keyboard("{Escape}");
+
+    await setCanUpdateProviders(true);
+    await screen.rerender(panel({ targetInstanceId: claudeId, readOnly: true }));
+    expect(page.getByRole("button", { name: "Update Claude" }).query()).toBeNull();
+
+    await screen.rerender(panel({ targetInstanceId: claudeId, readOnly: false }));
+    await setProviders([
+      claudeProvider({
+        versionAdvisory: {
+          ...claudeProvider().versionAdvisory!,
+          canUpdate: false,
+        },
+      }),
+    ]);
+    expect(page.getByRole("button", { name: "Update Claude" }).query()).toBeNull();
+
+    await setProviders([
+      claudeProvider({
+        versionAdvisory: {
+          ...claudeProvider().versionAdvisory!,
+          canInstallVersion: true,
+        },
+        compatibilityAdvisory: {
+          status: "broken",
+          message: "Use v2.1.340 for full support.",
+          recommendedVersion: "2.1.340",
+          recommendedRange: null,
+          latestVersionStatus: "broken",
+        },
+      }),
+    ]);
+    expect(page.getByRole("button", { name: "Update Claude" }).query()).toBeNull();
+    await userEvent.click(
+      detail.getByRole("button", { name: "Known broken version, view details" }),
+    );
+    await expect.element(page.getByRole("button", { name: "Install v2.1.340" })).toBeVisible();
+
+    await setCanUpdateProviders(false);
+    expect(page.getByRole("button", { name: "Install v2.1.340" }).query()).toBeNull();
+  });
+
+  it("shows the available release in the actionable details popup without duplicating manual or recommendation copy", async () => {
+    await setup();
+    await page.viewport(390, 844);
+    await setProviders([claudeProvider()]);
+    await using _screen = await render(panel({ targetInstanceId: claudeId }));
+
+    const detail = page.elementLocator(document.querySelector("[data-provider-detail]")!);
+    await userEvent.click(detail.getByRole("button", { name: "Update available, view details" }));
+
+    const popup = page.getByRole("dialog", { name: "Update available" });
+    await expect.element(popup).toBeVisible();
+    const versionSummary = popup.getByText("v2.1.332 → v2.1.346");
+    await expect.element(versionSummary).toBeVisible();
+    await expect.element(popup.getByText("Update available.")).toBeVisible();
+    await expect.element(popup.getByRole("button", { name: "Update now" })).toBeVisible();
+    await expect.element(popup.getByRole("button", { name: "Copy update command" })).toBeVisible();
+    const versionRect = versionSummary.element().getBoundingClientRect();
+    expect(versionRect.left).toBeGreaterThanOrEqual(0);
+    expect(versionRect.right).toBeLessThanOrEqual(390);
+    await userEvent.keyboard("{Escape}");
+
+    const manualMessage =
+      "Version 2.1.346 is out. Egress Code runs C:\\Program Files\\Claude\\claude.exe; update it with the app or tool that installed it.";
+    await setProviders([
+      claudeProvider({
+        versionAdvisory: {
+          ...claudeProvider().versionAdvisory!,
+          canUpdate: false,
+          message: manualMessage,
+        },
+      }),
+    ]);
+    await userEvent.click(detail.getByRole("button", { name: "Update available, view details" }));
+    await expect.element(popup.getByText(manualMessage)).toBeVisible();
+    expect(popup.getByText("v2.1.332 → v2.1.346").query()).toBeNull();
+    await userEvent.keyboard("{Escape}");
+
+    await setProviders([
+      claudeProvider({
+        versionAdvisory: {
+          ...claudeProvider().versionAdvisory!,
+          canInstallVersion: true,
+        },
+        compatibilityAdvisory: {
+          status: "broken",
+          message: "Use v2.1.340 for full support.",
+          recommendedVersion: "2.1.340",
+          recommendedRange: null,
+          latestVersionStatus: "broken",
+        },
+      }),
+    ]);
+    await userEvent.click(
+      detail.getByRole("button", { name: "Known broken version, view details" }),
+    );
+    const brokenPopup = page.getByRole("dialog", { name: "Known broken version" });
+    await expect.element(brokenPopup.getByText("Use v2.1.340 for full support.")).toBeVisible();
+    await expect
+      .element(brokenPopup.getByRole("button", { name: "Install v2.1.340" }))
+      .toBeVisible();
+    expect(brokenPopup.getByText("v2.1.332 → v2.1.346").query()).toBeNull();
+  });
 });

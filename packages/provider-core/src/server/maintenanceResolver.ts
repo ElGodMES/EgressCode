@@ -193,15 +193,29 @@ export function makeTargetedProviderUpdateAction(
   return { ...update, args, command };
 }
 
-// pnpm 11 resolves `@latest` to the newest release older than `minimumReleaseAge`
-// and exits 0, so a release advertised from the npm dist-tag would never install.
-// An exact spec installs it and pnpm records it in `minimumReleaseAgeExclude`.
+// pnpm 11 holds `@latest` behind `minimumReleaseAge`, so pin the exact spec.
+// Verified user WinGet installs also require a server-rechecked `--version` pin.
 export function resolveLatestProviderUpdateAction(
   capabilities: ProviderMaintenanceCapabilities,
   latestVersion: string | null,
 ): ProviderMaintenanceCommandAction | null {
   const update = capabilities.update;
-  if (update?.lockKey !== "pnpm-global" || latestVersion === null) return update;
+  if (!update) return null;
+  if (update.lockKey.startsWith("winget-user:")) {
+    if (
+      latestVersion === null ||
+      !STABLE_SEMVER_PATTERN.test(latestVersion) ||
+      update.args.includes("--version")
+    ) {
+      return null;
+    }
+    return {
+      ...update,
+      args: [...update.args, "--version", latestVersion],
+      command: `${update.command} --version ${latestVersion}`,
+    };
+  }
+  if (update.lockKey !== "pnpm-global" || latestVersion === null) return update;
   return makeTargetedProviderUpdateAction(capabilities, latestVersion) ?? update;
 }
 
@@ -294,12 +308,279 @@ export function isNixStoreCommandPath(commandPath: string): boolean {
   return normalizeCommandPath(commandPath).startsWith("/nix/store/");
 }
 
+const WINGET_CLAUDE_PACKAGE_ID = "Anthropic.ClaudeCode";
+const WINGET_CLAUDE_SOURCE = "winget";
+const WINGET_CLAUDE_PACKAGE_DIR = "anthropic.claudecode_microsoft.winget.source_8wekyb3d8bbwe";
+const WINGET_CLAUDE_SHARED_ARGS = [
+  "--id",
+  WINGET_CLAUDE_PACKAGE_ID,
+  "--exact",
+  "--source",
+  WINGET_CLAUDE_SOURCE,
+  "--scope",
+  "user",
+] as const;
+const STABLE_SEMVER_PATTERN = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
+const ANSI_ESCAPE_PATTERN = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
+const WINGET_CLAUDE_PATH_PATTERN =
+  /\/winget\/(?:links|packages\/anthropic\.claudecode_[^/]+)\/claude\.exe$/;
+const DESKTOP_APP_INSTALLER_WINGET_TARGET =
+  /^[a-z]:\/program files\/windowsapps\/microsoft\.desktopappinstaller_[0-9]+(?:\.[0-9]+){1,3}_[a-z0-9]+_[a-z0-9~-]*_8wekyb3d8bbwe\/winget\.exe$/;
+
+function readEnvCaseInsensitive(env: NodeJS.ProcessEnv, name: string): string | null {
+  const direct = nonEmptyString(env[name]);
+  if (direct) return direct;
+  const lower = name.toLowerCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === lower) {
+      const resolved = nonEmptyString(value);
+      if (resolved) return resolved;
+    }
+  }
+  return null;
+}
+
 const winGetClaudeCommandPath =
   /^[a-z]:\/(?:users\/[^/]+\/appdata\/local\/microsoft|program files(?: \(x86\))?)\/winget\/(?:links|packages\/anthropic\.claudecode_[^/]+)\/claude\.exe$/;
+const winGetClaudePackagePath =
+  /\/microsoft\/winget\/packages\/anthropic\.claudecode_[^/]+\/claude\.exe$/;
 
 function isWinGetClaudeCommandPath(commandPath: string): boolean {
-  return winGetClaudeCommandPath.test(normalizeCommandPath(commandPath));
+  const normalized = normalizeCommandPath(commandPath);
+  return winGetClaudeCommandPath.test(normalized) || winGetClaudePackagePath.test(normalized);
 }
+
+function isWinGetClaudeUnderLocalAppData(commandPath: string, localAppDataPrefix: string): boolean {
+  const normalized = normalizeCommandPath(commandPath);
+  const wingetPrefix = `${localAppDataPrefix}/microsoft/winget/`;
+  if (!normalized.startsWith(wingetPrefix)) return false;
+  const relative = normalized.slice(wingetPrefix.length);
+  return /^(?:links|packages\/anthropic\.claudecode_[^/]+)\/claude\.exe$/.test(relative);
+}
+
+function isDesktopAppInstallerWinGetTarget(target: string): boolean {
+  return DESKTOP_APP_INSTALLER_WINGET_TARGET.test(
+    normalizeCommandPath(target).replace(/^\/\/\?\//, ""),
+  );
+}
+
+function parseWinGetUpgradeRow(
+  line: string,
+  packageId: string,
+  source: string,
+): { readonly installed: string; readonly available: string } | null {
+  const tokens = line.split(/\s+/);
+  // 5-column row: <Name...> <Id> <Installed> <Available> <Source>
+  if (tokens.length >= 5 && tokens.at(-4) === packageId) {
+    if (tokens.at(-1)!.toLowerCase() !== source.toLowerCase()) return null;
+    return { installed: tokens.at(-3)!, available: tokens.at(-2)! };
+  }
+  // 4-column row (Source omitted when --source restricted): <Name...> <Id> <Installed> <Available>
+  if (tokens.length >= 4 && tokens.at(-3) === packageId) {
+    return { installed: tokens.at(-2)!, available: tokens.at(-1)! };
+  }
+  return null;
+}
+
+function isWinGetSingleUpgradeFooter(line: string, packageId: string, source: string): boolean {
+  const lower = line.toLowerCase();
+  if (lower.includes(packageId.toLowerCase())) return false;
+  if (/\d+\.\d+|\d+…|[A-Za-z0-9]\.[A-Za-z0-9]|\s{2,}/.test(line)) return false;
+  if (lower.split(/\s+/).includes(source.toLowerCase())) return false;
+  const numbers = line.match(/\d+/g);
+  return numbers?.length === 1 && numbers[0] === "1";
+}
+
+/**
+ * Parses `winget list --id <id> --exact --source <source> --scope user --upgrade-available`.
+ * Accepts only one unambiguous row with exact package ID, plain stable semver versions
+ * where available > installed, and either matching source or omitted source column.
+ */
+export function parseWinGetUpgradeVersion(
+  output: string,
+  packageId: string,
+  source: string = WINGET_CLAUDE_SOURCE,
+): string | null {
+  const lines = output.split(/\r?\n/).map(
+    (rawLine) =>
+      rawLine
+        .replace(ANSI_ESCAPE_PATTERN, "")
+        .split("\r")
+        .map((segment) => segment.trimEnd())
+        .findLast((segment) => segment.trim().length > 0) ?? "",
+  );
+  const separatorIndices: number[] = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    if (/^-{10,}$/.test(lines[index]!.trim())) {
+      separatorIndices.push(index);
+    }
+  }
+  if (separatorIndices.length !== 1) return null;
+  const separatorIndex = separatorIndices[0]!;
+  if (separatorIndex === 0) return null;
+  if (lines[separatorIndex - 1]!.trim().split(/\s+/).length < 4) return null;
+
+  const trailingLines = lines
+    .slice(separatorIndex + 1)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (trailingLines.length === 0 || trailingLines.length > 2) return null;
+  if (
+    trailingLines.length === 2 &&
+    !isWinGetSingleUpgradeFooter(trailingLines[1]!, packageId, source)
+  ) {
+    return null;
+  }
+
+  const row = parseWinGetUpgradeRow(trailingLines[0]!, packageId, source);
+  if (!row) return null;
+  if (!STABLE_SEMVER_PATTERN.test(row.installed) || !STABLE_SEMVER_PATTERN.test(row.available)) {
+    return null;
+  }
+  return compareSemverVersions(row.installed, row.available) < 0 ? row.available : null;
+}
+
+const resolveHostWinGetExecutable = Effect.fn("resolveHostWinGetExecutable")(function* (
+  hostEnv: NodeJS.ProcessEnv,
+  hostLocalAppData: string,
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const fromPath = yield* resolveCommandPath("winget.exe", { env: hostEnv, fresh: true });
+  if (fromPath && /\.exe$/i.test(fromPath)) {
+    return fromPath;
+  }
+  const windowsAppsCandidate = path.join(
+    hostLocalAppData,
+    "Microsoft",
+    "WindowsApps",
+    "winget.exe",
+  );
+  const fromWindowsApps = yield* resolveCommandPath(windowsAppsCandidate, {
+    env: hostEnv,
+    fresh: true,
+  });
+  if (fromWindowsApps && /\.exe$/i.test(fromWindowsApps)) {
+    return fromWindowsApps;
+  }
+  // Windows App Execution Aliases fail stat with EACCES; validate readLink and keep the alias path.
+  const aliasTarget = yield* fileSystem
+    .readLink(windowsAppsCandidate)
+    .pipe(Effect.orElseSucceed(() => null));
+  return aliasTarget && isDesktopAppInstallerWinGetTarget(aliasTarget)
+    ? windowsAppsCandidate
+    : null;
+});
+
+const resolveWinGetClaudeMaintenance = Effect.fn("resolveWinGetClaudeMaintenance")(function* (
+  owner: { readonly provider: ProviderDriverKind; readonly packageName: string | null },
+  context: ProviderMaintenanceResolutionContext,
+  manual: ProviderMaintenanceCapabilities,
+) {
+  if (
+    ![context.resolvedCommandPath, context.realCommandPath].some((commandPath) =>
+      WINGET_CLAUDE_PATH_PATTERN.test(normalizeCommandPath(commandPath)),
+    )
+  ) {
+    return null;
+  }
+
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const hostEnv = yield* HostProcess.Environment;
+  const hostLocalAppData = readEnvCaseInsensitive(hostEnv, "LOCALAPPDATA");
+  const realPathOrSelf = (target: string) =>
+    fileSystem.realPath(target).pipe(Effect.orElseSucceed(() => target));
+
+  const actualRealCommandPath = yield* realPathOrSelf(context.realCommandPath);
+  const localPrefixes: string[] = [];
+  let expectedPackageExe: string | null = null;
+  if (hostLocalAppData && /^(?:[a-z]:[\\/]|\/)/i.test(hostLocalAppData)) {
+    const realLocalAppData = yield* realPathOrSelf(hostLocalAppData);
+    for (const root of [hostLocalAppData, realLocalAppData]) {
+      localPrefixes.push(normalizeCommandPath(root).replace(/\/+$/, ""));
+    }
+    const packagesDir = path.join(realLocalAppData, "Microsoft", "WinGet", "Packages");
+    const realPackagesDir = yield* realPathOrSelf(packagesDir);
+    expectedPackageExe = `${normalizeCommandPath(realPackagesDir).replace(/\/+$/, "")}/${WINGET_CLAUDE_PACKAGE_DIR}/claude.exe`;
+  }
+  const providerLocalAppData = readEnvCaseInsensitive(context.env, "LOCALAPPDATA");
+  if (providerLocalAppData && /^(?:[a-z]:[\\/]|\/)/i.test(providerLocalAppData)) {
+    const realProviderLocalAppData = yield* realPathOrSelf(providerLocalAppData);
+    for (const root of [providerLocalAppData, realProviderLocalAppData]) {
+      localPrefixes.push(normalizeCommandPath(root).replace(/\/+$/, ""));
+    }
+  }
+
+  const isVerifiedUserPackage =
+    expectedPackageExe !== null &&
+    normalizeCommandPath(actualRealCommandPath) === expectedPackageExe;
+  const commandPaths = [
+    context.resolvedCommandPath,
+    context.realCommandPath,
+    actualRealCommandPath,
+  ];
+  const isKnownWinGetPath =
+    isVerifiedUserPackage ||
+    commandPaths.some(
+      (commandPath) =>
+        isWinGetClaudeCommandPath(commandPath) ||
+        localPrefixes.some((prefix) => isWinGetClaudeUnderLocalAppData(commandPath, prefix)),
+    );
+  if (!isKnownWinGetPath) {
+    return null;
+  }
+  if (!isVerifiedUserPackage || !hostLocalAppData || !expectedPackageExe) {
+    return manual;
+  }
+
+  const wingetPath = yield* resolveHostWinGetExecutable(hostEnv, hostLocalAppData);
+  if (!wingetPath) {
+    return manual;
+  }
+
+  const upgradeArgs = [
+    "upgrade",
+    ...WINGET_CLAUDE_SHARED_ARGS,
+    "--silent",
+    "--disable-interactivity",
+  ];
+  const listArgs = [
+    "list",
+    ...WINGET_CLAUDE_SHARED_ARGS,
+    "--upgrade-available",
+    "--disable-interactivity",
+  ];
+  const services = yield* Effect.context<ProviderMaintenanceResolverServices>();
+  const capabilities = makeProviderMaintenanceCapabilities({
+    provider: owner.provider,
+    packageName: owner.packageName,
+    updateExecutable: wingetPath,
+    updateArgs: upgradeArgs,
+    updateLockKey: `winget-user:${expectedPackageExe}`,
+    updateCommand: ["winget", ...upgradeArgs].join(" "),
+    platform: context.platform,
+    // WinGet releases can lag npm; suppress npm fallback and query WinGet lazily.
+    latestVersion: null,
+    lookupLatestVersion: runProbe(wingetPath, listArgs, {}).pipe(
+      Effect.map((output) =>
+        output
+          ? parseWinGetUpgradeVersion(output, WINGET_CLAUDE_PACKAGE_ID, WINGET_CLAUDE_SOURCE)
+          : null,
+      ),
+      Effect.provideContext(services),
+    ),
+  });
+  return {
+    ...capabilities,
+    latestVersionCacheKey: [
+      "winget-user",
+      normalizeCommandPath(wingetPath),
+      WINGET_CLAUDE_PACKAGE_ID,
+      expectedPackageExe,
+    ].join("\0"),
+  };
+});
 
 const CHOCOLATEY_CLAUDE_PACKAGE_ID = "claude-code";
 
@@ -818,13 +1099,15 @@ export const resolvePackageManagedProviderMaintenance = Effect.fn(
   });
   const commandPaths = [context.resolvedCommandPath, context.realCommandPath];
   const packageName = definition.npmPackageName;
-  // WinGet-managed claude update exits 0 without updating; EC does not run winget upgrade.
-  if (
-    definition.provider === "claudeAgent" &&
-    context.platform === "win32" &&
-    commandPaths.some(isWinGetClaudeCommandPath)
-  ) {
-    return manual;
+  // WinGet-managed claude update exits 0 without updating; only verified per-user
+  // WinGet Claude installs can upgrade through the host's winget.exe.
+  if (definition.provider === "claudeAgent" && context.platform === "win32") {
+    const winGet = yield* resolveWinGetClaudeMaintenance(
+      { provider: definition.provider, packageName },
+      context,
+      manual,
+    );
+    if (winGet) return winGet;
   }
   // Chocolatey's package directory is writable only by administrators, so an
   // unelevated server cannot run `choco upgrade`; `claude update` through the
@@ -1320,6 +1603,7 @@ function deriveVersionAdvisory(input: {
   readonly currentVersion: string | null;
   readonly latestVersion: string | null;
   readonly capabilities: ProviderMaintenanceCapabilities;
+  readonly canUpdate: boolean;
 }): Pick<ServerProviderVersionAdvisory, "status" | "message"> {
   if (!input.currentVersion) {
     return { status: "unknown", message: null };
@@ -1335,10 +1619,9 @@ function deriveVersionAdvisory(input: {
   ) {
     return {
       status: "behind_latest",
-      message:
-        input.capabilities.update === null
-          ? manualUpdateMessage(input.latestVersion, input.capabilities.installPath)
-          : PROVIDER_UPDATE_ACTION_TOAST_MESSAGE,
+      message: !input.canUpdate
+        ? manualUpdateMessage(input.latestVersion, input.capabilities.installPath)
+        : PROVIDER_UPDATE_ACTION_TOAST_MESSAGE,
     };
   }
   return { status: "current", message: null };
@@ -1354,21 +1637,21 @@ export function createProviderVersionAdvisory(input: {
   const capabilities =
     input.maintenanceCapabilities ?? makeManualProviderMaintenanceCapabilities(input.driver);
   const latestVersion = input.latestVersion ?? null;
+  const latestAction = resolveLatestProviderUpdateAction(capabilities, latestVersion);
+  const canUpdate = latestAction !== null;
   const advisory = deriveVersionAdvisory({
     currentVersion: input.currentVersion,
     latestVersion,
     capabilities,
+    canUpdate,
   });
 
   return {
     status: advisory.status,
     currentVersion: input.currentVersion,
     latestVersion,
-    updateCommand:
-      resolveLatestProviderUpdateAction(capabilities, latestVersion)?.command ??
-      capabilities.manualCommand ??
-      null,
-    canUpdate: capabilities.update !== null,
+    updateCommand: latestAction?.command ?? capabilities.manualCommand ?? null,
+    canUpdate,
     canInstallVersion: makeTargetedProviderUpdateAction(capabilities, "0.0.0") !== null,
     checkedAt: input.checkedAt ?? null,
     message: advisory.message,

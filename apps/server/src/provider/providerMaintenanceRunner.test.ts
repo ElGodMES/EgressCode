@@ -1597,3 +1597,241 @@ it.effect("refuses incompatible latest versions and unapproved or unpinnable tar
     ),
   );
 });
+
+it.effect(
+  "executes server-pinned WinGet Claude upgrades and rejects vanished, prerelease, or incompatible offers without spawning",
+  () => {
+    const CLAUDE_DRIVER = ProviderDriverKind.make("claudeAgent");
+    const CLAUDE_INSTANCE_ID = ProviderInstanceId.make("claudeAgent");
+    const wingetExe = "C:\\Users\\dev\\AppData\\Local\\Microsoft\\WindowsApps\\winget.exe";
+    const lockKey =
+      "winget-user:c:/users/dev/appdata/local/microsoft/winget/packages/anthropic.claudecode_microsoft.winget.source_8wekyb3d8bbwe/claude.exe";
+    const spawned: Array<{
+      command: string;
+      args: ReadonlyArray<string>;
+      shell: unknown;
+      env: NodeJS.ProcessEnv | undefined;
+    }> = [];
+    let offer: string | null = null;
+    let commandBehavior: { code?: number; stdout?: string; stderr?: string } = {
+      code: 0,
+      stdout: "Successfully installed",
+    };
+    let installedAfter: string | null = "2.1.346";
+
+    const manifest: ModelManifest.ModelManifestData = {
+      version: 1,
+      currentModels: {},
+      compatibility: [
+        {
+          driver: "claudeAgent",
+          ecCodeRange: ">=0.0.42",
+          recommendedVersion: "2.1.346",
+          ranges: [
+            { range: "<=2.1.346", status: "supported" },
+            { range: ">2.1.346", status: "broken" },
+          ],
+        },
+      ],
+    };
+
+    return Effect.gen(function* () {
+      const claudeBase: ServerProvider = {
+        ...baseProvider,
+        instanceId: CLAUDE_INSTANCE_ID,
+        driver: CLAUDE_DRIVER,
+        version: "2.1.332",
+      };
+      const { registry } = yield* makeRegistry(claudeBase, {
+        installedVersionAfterUpdate: "2.1.332",
+      });
+      const winGetCapabilities = makeProviderMaintenanceCapabilities({
+        provider: CLAUDE_DRIVER,
+        packageName: "@anthropic-ai/claude-code",
+        updateExecutable: wingetExe,
+        updateArgs: [
+          "upgrade",
+          "--id",
+          "Anthropic.ClaudeCode",
+          "--exact",
+          "--source",
+          "winget",
+          "--scope",
+          "user",
+          "--silent",
+          "--disable-interactivity",
+        ],
+        updateCommand:
+          "winget upgrade --id Anthropic.ClaudeCode --exact --source winget --scope user --silent --disable-interactivity",
+        updateLockKey: lockKey,
+        platform: "win32",
+        latestVersion: null,
+        lookupLatestVersion: Effect.sync(() => offer),
+      });
+
+      let freshCapabilities = winGetCapabilities;
+      const updater = yield* makeTestRunner(
+        {
+          ...registry,
+          getProviderMaintenanceCapabilitiesForInstance: (_id, _driver, options) =>
+            Effect.succeed(options?.fresh ? freshCapabilities : winGetCapabilities),
+          refreshAfterUpdate: () =>
+            Effect.gen(function* () {
+              const current = yield* registry.getProviders;
+              return current.map((entry) =>
+                entry.instanceId === CLAUDE_INSTANCE_ID
+                  ? { ...entry, version: installedAfter }
+                  : entry,
+              );
+            }),
+        },
+        manifest,
+      );
+
+      // 1. Vanished / unavailable offer -> rejected cleanly without spawning, distinct from incompatible.
+      offer = null;
+      const missingOffer = yield* updater.updateProvider({
+        provider: CLAUDE_DRIVER,
+        instanceId: CLAUDE_INSTANCE_ID,
+      });
+      assert.strictEqual(missingOffer.providers[0]?.updateState?.status, "failed");
+      assert.notMatch(missingOffer.providers[0]?.updateState?.message ?? "", /incompatible/i);
+      assert.match(
+        missingOffer.providers[0]?.updateState?.message ?? "",
+        /no verified update|not available|refresh/i,
+      );
+      assert.strictEqual(spawned.length, 0);
+
+      // 2. Installation changed to manual-only before execution -> rejected without spawning.
+      offer = "2.1.346";
+      freshCapabilities = { ...winGetCapabilities, update: null };
+      const changedInstall = yield* updater.updateProvider({
+        provider: CLAUDE_DRIVER,
+        instanceId: CLAUDE_INSTANCE_ID,
+      });
+      assert.strictEqual(changedInstall.providers[0]?.updateState?.status, "failed");
+      assert.match(
+        changedInstall.providers[0]?.updateState?.message ?? "",
+        /installation changed/i,
+      );
+      assert.strictEqual(spawned.length, 0);
+      freshCapabilities = winGetCapabilities;
+
+      // 3. Arbitrary targetVersion -> rejected without spawning.
+      offer = "2.1.346";
+      const targeted = yield* updater.updateProvider({
+        provider: CLAUDE_DRIVER,
+        instanceId: CLAUDE_INSTANCE_ID,
+        targetVersion: "2.1.346",
+      });
+      assert.strictEqual(targeted.providers[0]?.updateState?.status, "failed");
+      assert.strictEqual(spawned.length, 0);
+
+      // 4. Prerelease offer -> rejected without spawning.
+      for (const prereleaseOffer of ["2.1.347-beta.1", "2.1.346-rc.1"]) {
+        offer = prereleaseOffer;
+        const prerelease = yield* updater.updateProvider({
+          provider: CLAUDE_DRIVER,
+          instanceId: CLAUDE_INSTANCE_ID,
+        });
+        assert.strictEqual(prerelease.providers[0]?.updateState?.status, "failed");
+        assert.notMatch(prerelease.providers[0]?.updateState?.message ?? "", /incompatible/i);
+        assert.strictEqual(spawned.length, 0);
+      }
+
+      // 5. Incompatible offer -> rejected as incompatible without spawning.
+      offer = "2.2.0";
+      const incompatible = yield* updater.updateProvider({
+        provider: CLAUDE_DRIVER,
+        instanceId: CLAUDE_INSTANCE_ID,
+      });
+      assert.strictEqual(incompatible.providers[0]?.updateState?.status, "failed");
+      assert.match(incompatible.providers[0]?.updateState?.message ?? "", /incompatible/i);
+      assert.strictEqual(spawned.length, 0);
+
+      // 6. Failed winget command -> failed state with output, exact pinned args, no shell or env override.
+      offer = "2.1.346";
+      commandBehavior = { code: 1603, stderr: "Installer failed with error 1603" };
+      const failed = yield* updater.updateProvider({
+        provider: CLAUDE_DRIVER,
+        instanceId: CLAUDE_INSTANCE_ID,
+      });
+      assert.strictEqual(failed.providers[0]?.updateState?.status, "failed");
+      assert.match(failed.providers[0]?.updateState?.message ?? "", /1603/);
+      assert.strictEqual(spawned.length, 1);
+      assert.strictEqual(spawned[0]?.command, wingetExe);
+      assert.strictEqual(spawned[0]?.shell, false);
+      assert.strictEqual(spawned[0]?.env, undefined);
+      assert.deepStrictEqual(spawned[0]?.args, [
+        "upgrade",
+        "--id",
+        "Anthropic.ClaudeCode",
+        "--exact",
+        "--source",
+        "winget",
+        "--scope",
+        "user",
+        "--silent",
+        "--disable-interactivity",
+        "--version",
+        "2.1.346",
+      ]);
+
+      // 7. Exit 0 but installed version unchanged -> unchanged (never false success).
+      commandBehavior = { code: 0, stdout: "No applicable upgrade found." };
+      installedAfter = "2.1.332";
+      const unchanged = yield* updater.updateProvider({
+        provider: CLAUDE_DRIVER,
+        instanceId: CLAUDE_INSTANCE_ID,
+      });
+      assert.strictEqual(unchanged.providers[0]?.updateState?.status, "unchanged");
+      assert.match(unchanged.providers[0]?.updateState?.message ?? "", /outdated/i);
+
+      // 8. Verified success (2.1.332 -> 2.1.346, post-update offer clears to null).
+      commandBehavior = { code: 0, stdout: "Successfully installed" };
+      installedAfter = "2.1.346";
+      const succeeded = yield* updater.updateProvider({
+        provider: CLAUDE_DRIVER,
+        instanceId: CLAUDE_INSTANCE_ID,
+      });
+      assert.strictEqual(succeeded.providers[0]?.updateState?.status, "succeeded");
+      assert.strictEqual(succeeded.providers[0]?.updateState?.message, "Provider updated.");
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.succeed(HostProcess.Platform, "win32"),
+          // Simulate WindowsApps alias statSync EACCES; resolveSpawnCommand must retain the alias path.
+          Layer.succeed(SpawnExecutableResolution, () => undefined),
+          ProviderLatestVersions.layer,
+          Layer.succeed(
+            HttpClient.HttpClient,
+            HttpClient.make(() => Effect.die("WinGet Claude must not query npm")),
+          ),
+          Layer.succeed(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make((command) => {
+              const child = command as unknown as {
+                readonly command: string;
+                readonly args: ReadonlyArray<string>;
+                readonly options: {
+                  readonly shell?: unknown;
+                  readonly env?: NodeJS.ProcessEnv | undefined;
+                };
+              };
+              spawned.push({
+                command: child.command,
+                args: child.args,
+                shell: child.options.shell,
+                env: child.options.env,
+              });
+              if (installedAfter === "2.1.346" && commandBehavior.code === 0) {
+                offer = null;
+              }
+              return Effect.succeed(mockHandle(commandBehavior));
+            }),
+          ),
+        ),
+      ),
+    );
+  },
+);

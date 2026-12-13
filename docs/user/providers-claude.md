@@ -165,3 +165,18 @@ config directory and put the router's endpoint and credential variables in that
 instance's **Environment variables**. The router must run where the environment
 can reach it. Follow the [Claude Code Router instructions](https://github.com/musistudio/claude-code-router)
 for its installation and routing configuration.
+
+## Updating Claude
+
+When a newer Claude Code release is available for a supported installation,
+**Settings → Providers & tools** shows an **Update** button on the Claude row
+and in its detail header. Click **Update** to run the owning installer, or open
+the update icon beside the version for details and manual update instructions or
+a command when available.
+
+On Windows, one-click updates cover per-user WinGet installations of
+`Anthropic.ClaudeCode`. Machine-wide WinGet installations, unverified paths, and
+Chocolatey installations stay manual. Update those on the host machine with
+`winget upgrade --id Anthropic.ClaudeCode --exact` or `choco upgrade claude-code`.
+If WinGet asks you to accept a source or package agreement, accept it once in a
+terminal on that machine and retry from Settings.

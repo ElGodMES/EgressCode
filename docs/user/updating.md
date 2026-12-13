@@ -170,13 +170,20 @@ Machines without npm check the public npm registry directly.
 
 ## Update providers
 
-**Settings → Providers** shows provider updates for the selected environment.
-**Update all** updates every outdated provider on every connected environment
-at once. Hover it to see which providers it will update. A provider is left out
-when any of its enabled, outdated instances offers only a manual update command,
-or when its instances use different update commands, such as two instances that
-run different CLI installs. Update those by hand, or point every instance of the
-provider at the same CLI.
+**Settings → Providers & tools** shows provider updates for the selected
+environment. Each eligible outdated provider shows an **Update** button on its
+row and in its detail header. Open the update icon beside the version for
+details and manual update instructions or a command when available. Updating a
+provider requires permission to manage providers on that environment. On Windows,
+one-click Claude updates support per-user WinGet installs. Machine-wide or
+unverified installs stay manual and show update details instead. See
+[Updating Claude](./providers-claude.md#updating-claude) for Windows WinGet and
+Chocolatey details. **Update all** updates every outdated provider on every
+connected environment at once. Hover it to see which providers it will update. A
+provider is left out when any of its enabled, outdated instances offers only a
+manual update command, or when its instances use different update commands, such
+as two instances that run different CLI installs. Update those by hand, or point
+every instance of the provider at the same CLI.
 
 After a successful provider CLI update, Egress Code refreshes model discovery for
 every enabled instance of that provider using its own configuration. Connected
@@ -196,7 +203,8 @@ reconnects. Hosts that cannot update remotely show instructions for updating on
 the machine instead.
 
 The same page lets you refresh provider status and update supported providers.
-These controls require a connected environment and permission to operate it.
+These controls require a connected environment and permission to manage
+providers on it.
 Provider update checks and restart continuation preferences are in
 **Settings → Maintenance**. If provider update checks are disabled, enable them
 there before refreshing to find newer versions. The same setting controls whether

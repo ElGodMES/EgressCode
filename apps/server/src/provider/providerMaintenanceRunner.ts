@@ -545,7 +545,9 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                   message:
                     targetVersion !== undefined
                       ? "This version is no longer recommended or this installer cannot install a specific version. Refresh provider settings."
-                      : "The latest provider version is incompatible with this Egress Code release. Review provider settings.",
+                      : rejected
+                        ? "The latest provider version is incompatible with this Egress Code release. Review provider settings."
+                        : "No verified update is currently available from this installer. Refresh provider settings and try again.",
                 }),
               );
             }

@@ -5,7 +5,6 @@ import * as Dialog from "../../components/ui/Dialog";
 import { useAtom, useAtomValue } from "@effect/atom-react";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import {
-  AuthProvidersManageScope,
   AuthOrchestrationReadScope,
   type EnvironmentId,
   type ServerProvider,
@@ -94,7 +93,9 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
       (provider) =>
         provider.updateState?.status === "running" || provider.updateState?.status === "queued",
     ) ?? false;
-  const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
+  const canUpdateProviders = useAtomValue(
+    serverEnvironment.updateProvider.permissionAtom(environmentId),
+  );
   const canRead = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
   const busy = !connected || pending !== null || running || providerBusy;
   const disabled = !allowed || busy;
@@ -173,7 +174,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
   function requestProviderUpdate(provider: ServerProvider) {
     if (
       busy ||
-      !readEnvironmentScope(environmentId, AuthProvidersManageScope) ||
+      !appAtomRegistry.get(serverEnvironment.updateProvider.permissionAtom(environmentId)) ||
       !canUpdateEnvironmentProvider(provider)
     )
       return;
@@ -429,7 +430,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                             label={gt("Update {provider}", {
                               provider: provider.displayName ?? provider.driver,
                             })}
-                            disabled={busy || !canManageProviders}
+                            disabled={busy || !canUpdateProviders}
                             loading={pending === provider.instanceId}
                             onPress={() => requestProviderUpdate(provider)}
                           />

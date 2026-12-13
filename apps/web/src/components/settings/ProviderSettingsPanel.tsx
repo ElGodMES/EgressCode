@@ -1,10 +1,6 @@
 import { SettingsGroup } from "./SettingsGroup";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
-import {
-  AuthSettingsWriteScope,
-  AuthProvidersManageScope,
-  AuthOrchestrationReadScope,
-} from "@egresscode/contracts";
+import { AuthSettingsWriteScope, AuthOrchestrationReadScope } from "@egresscode/contracts";
 import { useEnvironmentScope, readEnvironmentScope } from "../../state/session";
 import { useAtomValue } from "@effect/atom-react";
 import { connectionErrorText, connectionStatusTitle } from "@egresscode/client-runtime/connection";
@@ -58,6 +54,7 @@ import { ensureLocalApi } from "../../localApi";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { cn } from "../../lib/utils";
 import { resolveAppModelSelectionState } from "../../modelSelection";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
 import {
   useEnvironments,
   usePrimaryEnvironmentId,
@@ -592,6 +589,9 @@ export function EnvironmentProviderSettings({
     !readOnly && managedPolicy?.limits?.providers?.allowedDrivers?.length !== 0;
   const canWriteSettings = useEnvironmentScope(environmentId, AuthSettingsWriteScope);
   const canRefreshProviders = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
+  const canUpdateProviders = useAtomValue(
+    serverEnvironment.updateProvider.permissionAtom(environmentId),
+  );
   const updateSettings = useUpdateEnvironmentSettings(environmentId);
   const updateModelPreferences = useUpdateEnvironmentModelPreferences(environmentId);
   const toggleModelFavorite = useToggleEnvironmentModelFavorite(environmentId);
@@ -691,7 +691,9 @@ export function EnvironmentProviderSettings({
       candidate: Pick<ProviderSettingsUpdateCandidate, "driver" | "instanceId">,
       targetVersion?: string,
     ) => {
-      if (!readEnvironmentScope(environmentId, AuthProvidersManageScope)) return;
+      if (!appAtomRegistry.get(serverEnvironment.updateProvider.permissionAtom(environmentId))) {
+        return;
+      }
       // Guard re-entry with a ref; deferred state updates cannot gate dispatch.
       if (updatingInstanceIdsRef.current.has(candidate.instanceId)) {
         return;
@@ -1011,6 +1013,7 @@ export function EnvironmentProviderSettings({
         selected={mode === "list" && selectedRow?.instanceId === row.instanceId}
         readOnly={readOnly}
         canWriteSettings={canWriteSettings}
+        canUpdateProviders={canUpdateProviders}
         liveProvider={serverProviders.find((candidate) => candidate.instanceId === row.instanceId)}
         isUpdateDispatching={updatingProviderInstanceIds.has(row.instanceId)}
         showProjectOverride={showProjectOverride}
@@ -1334,6 +1337,7 @@ function ProviderInstanceRow({
   selected,
   readOnly,
   canWriteSettings,
+  canUpdateProviders,
   liveProvider,
   isUpdateDispatching,
   showProjectOverride,
@@ -1354,6 +1358,7 @@ function ProviderInstanceRow({
   readonly selected: boolean;
   readonly readOnly: boolean;
   readonly canWriteSettings: boolean;
+  readonly canUpdateProviders: boolean;
   readonly liveProvider: ServerProvider | undefined;
   readonly isUpdateDispatching: boolean;
   readonly showProjectOverride: boolean;
@@ -1398,6 +1403,7 @@ function ProviderInstanceRow({
   const recommendedVersion = liveProvider?.compatibilityAdvisory?.recommendedVersion;
   const canInstallRecommended =
     !readOnly &&
+    canUpdateProviders &&
     liveProvider !== undefined &&
     Boolean(liveProvider.compatibilityAdvisory?.message) &&
     Boolean(recommendedVersion) &&
@@ -1539,12 +1545,14 @@ function ProviderInstanceRow({
       onInstallRecommended={
         canInstallRecommended
           ? () => {
-              void actions.runProviderUpdate(liveProvider, recommendedVersion ?? undefined);
+              if (!isInstanceUpdateRunning) {
+                void actions.runProviderUpdate(liveProvider, recommendedVersion ?? undefined);
+              }
             }
           : undefined
       }
       onRunUpdate={
-        !readOnly && updateCandidate
+        !readOnly && canUpdateProviders && updateCandidate
           ? () => {
               if (!isInstanceUpdateRunning) void actions.runProviderUpdate(updateCandidate);
             }

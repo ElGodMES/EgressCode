@@ -10,6 +10,7 @@ import * as HostProcess from "@egresscode/shared/HostProcess";
 import {
   enrichProviderSnapshotWithVersionAdvisory,
   invalidateLatestProviderVersion,
+  resolveLatestProviderUpdateAction,
 } from "@egresscode/provider-core/server/maintenanceResolver";
 import * as ProviderLatestVersions from "@egresscode/provider-core/server/ProviderLatestVersions";
 import * as ProviderHost from "@egresscode/provider-core/server/ProviderHost";
@@ -44,30 +45,59 @@ const snapshot: ServerProvider = {
 };
 
 const fixture = Effect.fn("ClaudeMaintenance.test.fixture")(function* (
-  install: "native" | "xdgNative" | "npm" | "wrapper" = "native",
-  platform: NodeJS.Platform = "linux",
+  install: "native" | "xdgNative" | "npm" | "wrapper" | "winget" = "native",
+  requestedPlatform?: NodeJS.Platform,
   programFiles?: string,
 ) {
+  const hostPlatform = yield* HostProcess.Platform;
+  const platform: NodeJS.Platform =
+    requestedPlatform ??
+    (install === "winget" || (install === "npm" && hostPlatform === "win32") ? "win32" : "linux");
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const directory = yield* fs.makeTempDirectoryScoped();
+  const localAppData = path.join(directory, "LocalAppData");
   const binaryPath =
     install === "npm"
-      ? path.join(directory, "lib/node_modules/@anthropic-ai/claude-code/cli.js")
-      : path.join(directory, ".local/bin", platform === "win32" ? "claude.exe" : "claude");
-  // Unix native installs link the launcher to a versioned binary; Windows places a real .exe.
+      ? platform === "win32"
+        ? path.join(directory, "claude.cmd")
+        : path.join(directory, "lib/node_modules/@anthropic-ai/claude-code/cli.js")
+      : install === "winget"
+        ? path.join(localAppData, "Microsoft/WinGet/Links/claude.exe")
+        : path.join(directory, ".local/bin", platform === "win32" ? "claude.exe" : "claude");
+  // Unix native and WinGet link launchers to their targets; Windows native places a real .exe.
   const realBinaryPath =
     install === "native" && platform !== "win32"
       ? path.join(directory, ".local/share/claude/versions/2.1.314")
       : install === "xdgNative"
         ? path.join(directory, "xdg/data/claude/versions/2.1.314")
-        : binaryPath;
+        : install === "winget"
+          ? path.join(
+              localAppData,
+              "Microsoft/WinGet/Packages/Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe/claude.exe",
+            )
+          : binaryPath;
   yield* fs.makeDirectory(path.dirname(realBinaryPath), { recursive: true });
   yield* fs.writeFileString(realBinaryPath, "#!/bin/sh\n");
   yield* fs.chmod(realBinaryPath, 0o755);
+  const simulateLauncherSymlink = hostPlatform === "win32" && realBinaryPath !== binaryPath;
   if (realBinaryPath !== binaryPath) {
     yield* fs.makeDirectory(path.dirname(binaryPath), { recursive: true });
-    yield* fs.symlink(realBinaryPath, binaryPath);
+    if (simulateLauncherSymlink) {
+      // Unprivileged Windows hosts cannot create file symlinks; testFs.realPath resolves the target.
+      yield* fs.writeFileString(binaryPath, "#!/bin/sh\n");
+      yield* fs.chmod(binaryPath, 0o755);
+    } else {
+      yield* fs.symlink(realBinaryPath, binaryPath);
+    }
+  }
+  if (install === "npm" && platform === "win32") {
+    const manifestPath = path.join(
+      directory,
+      "node_modules/@anthropic-ai/claude-code/package.json",
+    );
+    yield* fs.makeDirectory(path.dirname(manifestPath), { recursive: true });
+    yield* fs.writeFileString(manifestPath, '{"name":"@anthropic-ai/claude-code"}\n');
   }
   const configDirectory = path.join(directory, "config");
   yield* fs.makeDirectory(configDirectory);
@@ -79,18 +109,27 @@ const fixture = Effect.fn("ClaudeMaintenance.test.fixture")(function* (
       : platform === "darwin"
         ? "/Library/Application Support/ClaudeCode"
         : "/etc/claude-code";
-  const npmPath = path.join(directory, "bin/npm");
-  if (install === "npm") {
+  const npmPath = path.join(directory, "bin", platform === "win32" ? "npm.EXE" : "npm");
+  if (install === "npm" || install === "winget") {
     yield* fs.makeDirectory(path.dirname(npmPath), { recursive: true });
     yield* fs.writeFileString(npmPath, "#!/bin/sh\n");
     yield* fs.chmod(npmPath, 0o755);
   }
+  const wingetPath = path.join(localAppData, "Microsoft/WindowsApps/winget.exe");
+  if (install === "winget") {
+    yield* fs.makeDirectory(path.dirname(wingetPath), { recursive: true });
+    yield* fs.writeFileString(wingetPath, "");
+  }
   const npmProbes: Array<ReadonlyArray<string>> = [];
+  const wingetProbes: Array<ReadonlyArray<string>> = [];
   let installationReads = 0;
   const testFs = FileSystem.makeNoop({
     ...fs,
     realPath: (file) => {
-      if (file === binaryPath) installationReads++;
+      if (file === binaryPath) {
+        installationReads++;
+        if (simulateLauncherSymlink) return fs.realPath(realBinaryPath);
+      }
       return fs.realPath(file);
     },
     readFileString: (file, ...args) =>
@@ -108,6 +147,20 @@ const fixture = Effect.fn("ClaudeMaintenance.test.fixture")(function* (
           )
         : fs.readDirectory(file),
   });
+  const makeProbeHandle = (exitCode: number, stdout: string) =>
+    ChildProcessSpawner.makeHandle({
+      pid: ChildProcessSpawner.ProcessId(1),
+      exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(exitCode)),
+      isRunning: Effect.succeed(false),
+      kill: () => Effect.void,
+      unref: Effect.succeed(Effect.void),
+      stdin: Sink.drain,
+      stdout: Stream.encodeText(Stream.make(stdout)),
+      stderr: Stream.empty,
+      all: Stream.empty,
+      getInputFd: () => Sink.drain,
+      getOutputFd: () => Stream.empty,
+    });
   return {
     directory,
     fs,
@@ -115,42 +168,55 @@ const fixture = Effect.fn("ClaudeMaintenance.test.fixture")(function* (
     managedDirectory,
     settingsPath,
     npmProbes,
+    wingetPath,
+    wingetProbes,
     installationReads: () => installationReads,
     makeResolution: makeClaudeMaintenanceResolution({
       binaryPath,
-      env: { PATH: install === "npm" ? path.dirname(npmPath) : "" },
+      env: { PATH: install === "npm" || install === "winget" ? path.dirname(npmPath) : "" },
     }).pipe(
       Effect.provideService(
         ChildProcessSpawner.ChildProcessSpawner,
         ChildProcessSpawner.make((command) => {
-          if (!ChildProcess.isStandardCommand(command) || command.command !== npmPath) {
-            return Effect.die("version checks may only ask npm");
+          if (!ChildProcess.isStandardCommand(command)) {
+            return Effect.die("unexpected non-standard command");
           }
-          npmProbes.push(command.args.map(String));
-          return Effect.succeed(
-            ChildProcessSpawner.makeHandle({
-              pid: ChildProcessSpawner.ProcessId(1),
-              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(1)),
-              isRunning: Effect.succeed(false),
-              kill: () => Effect.void,
-              unref: Effect.succeed(Effect.void),
-              stdin: Sink.drain,
-              stdout: Stream.encodeText(
-                Stream.make(JSON.stringify({ "@anthropic-ai/claude-code": { latest: "2.1.316" } })),
+          if (install === "winget" && command.command === wingetPath) {
+            wingetProbes.push(command.args.map(String));
+            return Effect.succeed(
+              makeProbeHandle(
+                0,
+                [
+                  "Name        Id                   Version Available Source",
+                  "---------------------------------------------------------",
+                  "Claude Code Anthropic.ClaudeCode 2.1.314 2.1.316   winget",
+                  "1 upgrades available.",
+                ].join("\n"),
               ),
-              stderr: Stream.empty,
-              all: Stream.empty,
-              getInputFd: () => Sink.drain,
-              getOutputFd: () => Stream.empty,
-            }),
+            );
+          }
+          if (install === "npm" && command.command === npmPath) {
+            npmProbes.push(command.args.map(String));
+            return Effect.succeed(
+              makeProbeHandle(
+                1,
+                JSON.stringify({ "@anthropic-ai/claude-code": { latest: "2.1.316" } }),
+              ),
+            );
+          }
+          return Effect.die(
+            install === "winget"
+              ? "version checks may only ask winget"
+              : "version checks may only ask npm",
           );
         }),
       ),
       Effect.provideService(FileSystem.FileSystem, testFs),
       Effect.provideService(HostProcess.Platform, platform),
       Effect.provideService(HostProcess.Environment, {
-        PATH: "",
+        PATH: install === "winget" ? path.dirname(npmPath) : "",
         CLAUDE_CONFIG_DIR: configDirectory,
+        ...(install === "winget" ? { LOCALAPPDATA: localAppData } : {}),
         ...(programFiles ? { PROGRAMFILES: programFiles } : {}),
       }),
     ),
@@ -475,5 +541,86 @@ it.layer(NodeServices.layer)("ClaudeMaintenance", (it) => {
       expect((yield* Fiber.join(pending)).versionAdvisory?.status).toBe("unknown");
       expect(requests).toBe(1);
     }),
+  );
+
+  it.effect(
+    "resolves verified WinGet Claude through the driver with a pinned offer and no native or npm fallback",
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture("winget");
+        yield* f.fs.writeFileString(f.settingsPath, '{"autoUpdatesChannel":"stable"}');
+        const requests: string[] = [];
+        const client = HttpClient.make((request) => {
+          requests.push(request.url);
+          return Effect.die(`WinGet resolution must not request ${request.url}`);
+        });
+        const resolve = yield* f.makeResolution.pipe(
+          Effect.provideService(HttpClient.HttpClient, client),
+        );
+        const maintenance = yield* resolve();
+        const versions = yield* ProviderLatestVersions.make();
+        const enrich = enrichProviderSnapshotWithVersionAdvisory(snapshot, maintenance).pipe(
+          Effect.provideService(HttpClient.HttpClient, client),
+          Effect.provideService(ProviderLatestVersions.ProviderLatestVersions, versions),
+        );
+
+        const enriched = yield* enrich;
+        expect(maintenance.update?.executable).toBe(f.wingetPath);
+        expect(maintenance.update?.lockKey).toMatch(
+          /^winget-user:.*\/microsoft\/winget\/packages\/anthropic\.claudecode_microsoft\.winget\.source_8wekyb3d8bbwe\/claude\.exe$/,
+        );
+        expect(enriched.versionAdvisory).toMatchObject({
+          status: "behind_latest",
+          currentVersion: "2.1.314",
+          latestVersion: "2.1.316",
+          canUpdate: true,
+          canInstallVersion: false,
+          updateCommand:
+            "winget upgrade --id Anthropic.ClaudeCode --exact --source winget --scope user --silent --disable-interactivity --version 2.1.316",
+        });
+        expect(
+          resolveLatestProviderUpdateAction(
+            maintenance,
+            enriched.versionAdvisory?.latestVersion ?? null,
+          ),
+        ).toMatchObject({
+          executable: f.wingetPath,
+          args: [
+            "upgrade",
+            "--id",
+            "Anthropic.ClaudeCode",
+            "--exact",
+            "--source",
+            "winget",
+            "--scope",
+            "user",
+            "--silent",
+            "--disable-interactivity",
+            "--version",
+            "2.1.316",
+          ],
+        });
+        expect(f.wingetProbes).toEqual([
+          [
+            "list",
+            "--id",
+            "Anthropic.ClaudeCode",
+            "--exact",
+            "--source",
+            "winget",
+            "--scope",
+            "user",
+            "--upgrade-available",
+            "--disable-interactivity",
+          ],
+        ]);
+        expect(f.npmProbes).toEqual([]);
+        expect(requests).toEqual([]);
+
+        yield* enrich;
+        expect(f.wingetProbes).toHaveLength(1);
+        expect(f.npmProbes).toEqual([]);
+        expect(requests).toEqual([]);
+      }),
   );
 });
