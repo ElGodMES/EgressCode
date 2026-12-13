@@ -1,16 +1,18 @@
 import { AuthFilesystemWriteScope, type EnvironmentId } from "@egresscode/contracts";
 import { type AtomCommandResult, runAtomCommand } from "@egresscode/client-runtime/state/runtime";
-import { useEffect } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { projectEnvironment } from "~/state/projects";
 import { environmentSession, readEnvironmentScope, sessionHasScope } from "~/state/session";
 
-import { FileSaveCoordinator } from "./fileSaveCoordinator";
+import { FileSaveCoordinator, type FileSaveStatus } from "./fileSaveCoordinator";
 import {
   confirmProjectFileQueryData,
   getUnsavedProjectFileQueryData,
 } from "./projectFilesQueryState";
+
+export type { FileSaveStatus };
 
 export interface FileSaveTarget {
   readonly environmentId: EnvironmentId;
@@ -51,6 +53,11 @@ interface FileSaveSession {
  */
 export function createFileSaveSessions(deps: FileSaveSessionDeps) {
   const sessions = new Map<string, FileSaveSession>();
+  const statusListeners = new Map<string, Set<() => void>>();
+
+  const notifyStatus = (key: string) => {
+    for (const listener of statusListeners.get(key) ?? []) listener();
+  };
 
   const recover = (target: FileSaveTarget, coordinator: FileSaveCoordinator) => {
     if (!deps.canPersist(target)) return;
@@ -68,6 +75,7 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
       onPendingChange: (pending) => {
         for (const listener of listeners.keys()) listener(target.relativePath, pending);
       },
+      onStatusChange: () => notifyStatus(key),
       persist: (contents) => deps.persist(target, contents),
       onConfirmed: (contents) => deps.confirm(target, contents),
       onSettled: () => {
@@ -76,6 +84,7 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
         if (session.leases === 0) {
           if (sessions.get(key) === session) sessions.delete(key);
           session.unsubscribeWritable();
+          notifyStatus(key);
         } else if (coordinator.unconfirmedContents !== null) {
           // A surface rejoined while the release flush failed; retry it once.
           recover(target, coordinator);
@@ -104,6 +113,7 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
     else if (session.coordinator.unconfirmedContents !== null) {
       onPendingChange(target.relativePath, true);
     }
+    notifyStatus(key);
 
     let released = false;
     return () => {
@@ -128,6 +138,35 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
     change(target: FileSaveTarget, contents: string): void {
       const session = sessions.get(fileSaveKey(target));
       if (session && session.leases > 0) session.coordinator.change(contents);
+    },
+    /** Flushes pending or failed writes on the active session without opening a second queue. */
+    flush(target: FileSaveTarget): void {
+      const session = sessions.get(fileSaveKey(target));
+      if (!session || session.leases === 0) return;
+      if (session.coordinator.unconfirmedContents === null) {
+        recover(target, session.coordinator);
+      }
+      session.coordinator.flush();
+    },
+    getStatus(target: FileSaveTarget): FileSaveStatus {
+      const session = sessions.get(fileSaveKey(target));
+      if (session) return session.coordinator.status;
+      return deps.readUnsaved(target) !== null ? "pending" : "idle";
+    },
+    subscribeStatus(target: FileSaveTarget, listener: () => void): () => void {
+      const key = fileSaveKey(target);
+      let listeners = statusListeners.get(key);
+      if (!listeners) {
+        listeners = new Set();
+        statusListeners.set(key, listeners);
+      }
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+        if (listeners.size === 0 && statusListeners.get(key) === listeners) {
+          statusListeners.delete(key);
+        }
+      };
     },
   };
 }
@@ -175,4 +214,23 @@ export function useFileSaveSession(
 
 export function changeFileSaveSession(target: FileSaveTarget, contents: string): void {
   fileSaveSessions.change(target, contents);
+}
+
+export function flushFileSaveSession(target: FileSaveTarget): void {
+  fileSaveSessions.flush(target);
+}
+
+export function useFileSaveStatus(target: FileSaveTarget | null): FileSaveStatus {
+  const environmentId = target?.environmentId ?? null;
+  const cwd = target?.cwd ?? null;
+  const relativePath = target?.relativePath ?? null;
+  const subscribe = (listener: () => void) =>
+    environmentId !== null && cwd !== null && relativePath !== null
+      ? fileSaveSessions.subscribeStatus({ environmentId, cwd, relativePath }, listener)
+      : () => {};
+  const getSnapshot = () =>
+    environmentId !== null && cwd !== null && relativePath !== null
+      ? fileSaveSessions.getStatus({ environmentId, cwd, relativePath })
+      : "idle";
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }

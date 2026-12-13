@@ -1,5 +1,6 @@
-import { render, fakeTimers } from "../../../test/render";
+import { act, render, fakeTimers } from "../../../test/render";
 import { type AuthSessionState, EnvironmentId } from "@egresscode/contracts";
+import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { StrictMode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -30,7 +31,12 @@ vi.mock(import("./projectFilesQueryState"), async (original) => ({
   getUnsavedProjectFileQueryData: getUnsavedFile,
 }));
 
-import { changeFileSaveSession, useFileSaveSession } from "./fileSaveSessions";
+import {
+  changeFileSaveSession,
+  flushFileSaveSession,
+  useFileSaveSession,
+  useFileSaveStatus,
+} from "./fileSaveSessions";
 
 const target = {
   environmentId: EnvironmentId.make("file-save-sessions-browser"),
@@ -87,5 +93,82 @@ describe("file save sessions in React", () => {
       },
     ]);
     expect(onPendingChange).toHaveBeenLastCalledWith("README.md", false);
+  });
+
+  it("updates sibling status controls through pending, saving, error, and saved without rerendering the editor host", async () => {
+    const statusTarget = {
+      ...target,
+      relativePath: "status.ts",
+    };
+    let finishFirstWrite = () => {};
+    let finishRetryWrite = () => {};
+    runAtomCommand
+      .mockReset()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishFirstWrite = () =>
+              resolve(AsyncResult.failure(Cause.fail(new Error("write failed"))));
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishRetryWrite = () => resolve(AsyncResult.success(undefined));
+          }),
+      );
+    getUnsavedFile.mockReset().mockReturnValue(null);
+
+    const onEditorRender = vi.fn();
+    function IsolatedEditorHost({ onRender }: { readonly onRender: () => void }) {
+      onRender();
+      useFileSaveSession(statusTarget, onPendingChange);
+      return <div data-testid="editor-host">editor</div>;
+    }
+    function IsolatedStatusHost() {
+      const status = useFileSaveStatus(statusTarget);
+      return <div data-testid="save-status">{status}</div>;
+    }
+
+    await using screen = await render(
+      <>
+        <IsolatedStatusHost />
+        <IsolatedEditorHost onRender={onEditorRender} />
+      </>,
+      { router: false }, // bare session and status hosts without routes
+    );
+    using _timers = fakeTimers();
+
+    const statusEl = screen.getByTestId("save-status");
+    await expect.element(statusEl).toHaveTextContent("idle");
+    const rendersAfterMount = onEditorRender.mock.calls.length;
+
+    await act(async () => {
+      getUnsavedFile.mockReturnValue({ contents: "draft" });
+      changeFileSaveSession(statusTarget, "draft");
+    });
+    await expect.element(statusEl).toHaveTextContent("pending");
+
+    await act(async () => {
+      flushFileSaveSession(statusTarget);
+    });
+    await expect.element(statusEl).toHaveTextContent("saving");
+
+    await act(async () => {
+      finishFirstWrite();
+    });
+    await expect.element(statusEl).toHaveTextContent("error");
+
+    await act(async () => {
+      flushFileSaveSession(statusTarget);
+    });
+    await expect.element(statusEl).toHaveTextContent("saving");
+
+    await act(async () => {
+      finishRetryWrite();
+      getUnsavedFile.mockReturnValue(null);
+    });
+    await expect.element(statusEl).toHaveTextContent("saved");
+    expect(onEditorRender).toHaveBeenCalledTimes(rendersAfterMount);
   });
 });

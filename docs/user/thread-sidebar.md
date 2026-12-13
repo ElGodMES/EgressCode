@@ -297,6 +297,22 @@ To choose what the thread details card shows, right-click the card or open
 shortcuts, such as Open in editor and project scripts. **Reset to default** brings
 back the standard rows.
 
+## Edit files in the right panel
+
+On web and desktop, writable workspace text files open ready to edit directly in
+the right panel. Select **Edit** to focus the editor at your current cursor or
+selection, or select **Edit source** from a rendered Markdown, HTML, Mermaid, or
+CSV/TSV preview to switch to editable source in one step.
+
+Edits autosave after a brief pause and flush when you switch or close files.
+While edits are waiting to save, select **Save now** to write them immediately.
+If a save fails, your unsaved changes stay in place across source and rendered
+views so you can select **Retry**.
+`Cmd/Ctrl+F` searches inside the file, undo and redo work inside the editor, and
+`Cmd/Ctrl+S` stays reserved for stashing the composer prompt. Files opened from
+outside the workspace, attachments, truncated previews, media or binary
+documents, and read-only connections remain read-only.
+
 ## Share the right panel with an agent
 
 In web or desktop, choose **Share panel with this thread** to let the agent identify

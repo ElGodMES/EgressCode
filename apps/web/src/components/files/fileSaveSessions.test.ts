@@ -230,6 +230,70 @@ describe("file save sessions", () => {
     expect(h.onPendingChange).toHaveBeenLastCalledWith("file.txt", false);
   });
 
+  it("flushes a pending draft immediately on the existing session without a duplicate write", async () => {
+    using h = setup();
+    const statuses: string[] = [];
+    const unsubscribe = h.sessions.subscribeStatus(target, () => {
+      statuses.push(h.sessions.getStatus(target));
+    });
+    h.sessions.acquire(target, h.onPendingChange);
+    h.sessions.change(target, "manual save");
+    expect(h.sessions.getStatus(target)).toBe("pending");
+
+    h.sessions.flush(target);
+    await vi.runAllTimersAsync();
+
+    expect(h.writes()).toEqual([[target, "manual save"]]);
+    expect(h.sessions.getStatus(target)).toBe("saved");
+    expect(statuses).toEqual(["idle", "pending", "saving", "saved"]);
+    unsubscribe();
+  });
+
+  it("retries a failed save through the existing queue and notifies status subscribers", async () => {
+    using h = setup();
+    h.persist
+      .mockResolvedValueOnce(AsyncResult.failure(Cause.fail("disk full")))
+      .mockResolvedValueOnce(AsyncResult.success(undefined));
+    const statuses: string[] = [];
+    const unsubscribe = h.sessions.subscribeStatus(target, () => {
+      statuses.push(h.sessions.getStatus(target));
+    });
+    h.sessions.acquire(target, h.onPendingChange);
+    h.sessions.change(target, "draft");
+    await vi.advanceTimersByTimeAsync(500);
+    await Promise.resolve();
+
+    expect(h.sessions.getStatus(target)).toBe("error");
+    expect(h.onPendingChange).toHaveBeenLastCalledWith("file.txt", true);
+
+    h.sessions.flush(target);
+    await vi.runAllTimersAsync();
+
+    expect(h.writes()).toEqual([
+      [target, "draft"],
+      [target, "draft"],
+    ]);
+    expect(h.sessions.getStatus(target)).toBe("saved");
+    expect(h.onPendingChange).toHaveBeenLastCalledWith("file.txt", false);
+    expect(statuses).toEqual(["idle", "pending", "saving", "error", "saving", "saved"]);
+    unsubscribe();
+  });
+
+  it("ignores manual flush on a retired session and reports pending for unacquired drafts", async () => {
+    using h = setup();
+    h.state.unsaved = "retained";
+    expect(h.sessions.getStatus(target)).toBe("pending");
+    h.sessions.flush(target);
+    await vi.runAllTimersAsync();
+    expect(h.persist).not.toHaveBeenCalled();
+
+    const release = h.sessions.acquire(target, h.onPendingChange);
+    release();
+    h.sessions.flush(target);
+    await vi.runAllTimersAsync();
+    expect(h.writes()).toEqual([[target, "retained"]]);
+  });
+
   it("keeps edits pending while unwritable and resumes them when access returns", async () => {
     using h = setup();
     h.sessions.acquire(target, h.onPendingChange);

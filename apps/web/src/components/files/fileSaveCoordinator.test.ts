@@ -179,4 +179,99 @@ describe("FileSaveCoordinator", () => {
     expect(persist).not.toHaveBeenCalled();
     expect(onPendingChange).not.toHaveBeenCalled();
   });
+
+  it("tracks idle -> pending -> saving -> saved status and flushes immediately", async () => {
+    vi.useFakeTimers();
+    const write = deferred();
+    const persist = vi
+      .fn<(contents: string) => Promise<AtomCommandResult<void, never>>>()
+      .mockReturnValueOnce(write.promise);
+    const statuses: string[] = [];
+    const coordinator = new FileSaveCoordinator({
+      debounceMs: 500,
+      persist,
+      onPendingChange: vi.fn(),
+      onConfirmed: vi.fn(),
+      onStatusChange: (status) => statuses.push(status),
+    });
+
+    expect(coordinator.status).toBe("idle");
+    coordinator.change("draft");
+    expect(coordinator.status).toBe("pending");
+
+    coordinator.flush();
+    expect(persist).toHaveBeenCalledOnce();
+    expect(coordinator.status).toBe("saving");
+
+    write.resolve(AsyncResult.success(undefined));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(coordinator.status).toBe("saved");
+    expect(statuses).toEqual(["pending", "saving", "saved"]);
+  });
+
+  it("reports error on failed write and recovers through saving -> saved on flush retry", async () => {
+    vi.useFakeTimers();
+    const retryWrite = deferred();
+    const persist = vi
+      .fn()
+      .mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("disk full"))))
+      .mockReturnValueOnce(retryWrite.promise);
+    const statuses: string[] = [];
+    const onPendingChange = vi.fn();
+    const coordinator = new FileSaveCoordinator({
+      debounceMs: 500,
+      persist,
+      onPendingChange,
+      onConfirmed: vi.fn(),
+      onStatusChange: (status) => statuses.push(status),
+    });
+
+    coordinator.change("draft");
+    await vi.advanceTimersByTimeAsync(500);
+    await Promise.resolve();
+    expect(coordinator.status).toBe("error");
+    expect(coordinator.unconfirmedContents).toBe("draft");
+
+    coordinator.flush();
+    expect(persist).toHaveBeenCalledTimes(2);
+    expect(coordinator.status).toBe("saving");
+
+    retryWrite.resolve(AsyncResult.success(undefined));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(coordinator.status).toBe("saved");
+    expect(onPendingChange).toHaveBeenLastCalledWith(false);
+    expect(statuses).toEqual(["pending", "saving", "error", "saving", "saved"]);
+  });
+
+  it("returns to pending when a newer edit arrives mid-write or write access drops", async () => {
+    vi.useFakeTimers();
+    let canWrite = true;
+    const firstWrite = deferred();
+    const persist = vi
+      .fn<(contents: string) => Promise<AtomCommandResult<void, never>>>()
+      .mockReturnValueOnce(firstWrite.promise)
+      .mockResolvedValueOnce(AsyncResult.success(undefined));
+    const statuses: string[] = [];
+    const coordinator = new FileSaveCoordinator({
+      debounceMs: 500,
+      canPersist: () => canWrite,
+      persist,
+      onPendingChange: vi.fn(),
+      onConfirmed: vi.fn(),
+      onStatusChange: (status) => statuses.push(status),
+    });
+
+    coordinator.change("first");
+    coordinator.flush();
+    coordinator.change("second");
+    canWrite = false;
+    firstWrite.resolve(AsyncResult.success(undefined));
+    await vi.runAllTimersAsync();
+
+    expect(persist).toHaveBeenCalledTimes(1);
+    expect(coordinator.status).toBe("pending");
+    expect(statuses).toEqual(["pending", "saving", "pending"]);
+  });
 });

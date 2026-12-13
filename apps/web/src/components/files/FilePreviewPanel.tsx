@@ -1,5 +1,16 @@
 import { thrownErrorMessage } from "@egresscode/client-runtime/errors";
-import { DownloadIcon, CopyIcon, CheckIcon, Code2Icon, EyeIcon, Table2Icon } from "lucide-react";
+import {
+  CheckIcon,
+  CircleAlertIcon,
+  Code2Icon,
+  CopyIcon,
+  DownloadIcon,
+  EyeIcon,
+  PencilIcon,
+  RotateCwIcon,
+  SaveIcon,
+  Table2Icon,
+} from "lucide-react";
 import { useGT } from "gt-react";
 import { m } from "~/i18n/messages";
 import {
@@ -43,6 +54,7 @@ import {
   type EditorChangeEvent,
   type EditorFactory,
   type EditorOptions,
+  type EditorSelection,
 } from "@pierre/diffs/edit";
 import type { WorkerPoolManager } from "@pierre/diffs/worker";
 import { EditProvider, File, Virtualizer, useWorkerPool } from "@pierre/diffs/react";
@@ -97,6 +109,7 @@ import { readLocalApi } from "~/localApi";
 import { resolvePathLinkTarget } from "@egresscode/shared/fileLinks";
 import { ScrollArea } from "~/components/ui/scroll-area";
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import { type DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import {
   buildFileReviewComment,
@@ -155,7 +168,14 @@ import {
   workspaceAssetResource,
 } from "./filePreviewMode";
 import { setMarkdownTaskChecked } from "@egresscode/shared/markdownTaskList";
-import { changeFileSaveSession, useFileSaveSession } from "./fileSaveSessions";
+import {
+  changeFileSaveSession,
+  flushFileSaveSession,
+  type FilePendingListener,
+  type FileSaveTarget,
+  useFileSaveSession,
+  useFileSaveStatus,
+} from "./fileSaveSessions";
 import { revisionedQuery } from "~/state/revisionedQuery";
 import {
   getOptimisticProjectFileQueryData,
@@ -857,8 +877,12 @@ interface EditableFileSurfaceProps {
   revealRequestId: number;
   wordWrap: boolean;
   onPostRender: FilePostRender;
-  onPendingChange: (relativePath: string, pending: boolean) => void;
-  onEditorChange: (editor: FileEditor | null) => void;
+  onEditorChange: (editor: FileEditor | null, getExternalFile?: () => FileContents) => void;
+  onDismissSelections: (
+    editor: FileEditor,
+    selections: EditorSelection[],
+    externalFile: FileContents,
+  ) => void;
   onLineSelectionChange?: (
     selection: { startLine: number; endLine: number; text: string } | null,
   ) => void;
@@ -880,8 +904,8 @@ function EditableFileSurface({
   revealRequestId,
   wordWrap,
   onPostRender,
-  onPendingChange,
   onEditorChange,
+  onDismissSelections,
   onLineSelectionChange,
 }: EditableFileSurfaceProps) {
   const addReviewComment = useComposerDraftStore((store) => store.addReviewComment);
@@ -915,7 +939,6 @@ function EditableFileSurface({
   const surfaceRef = useRef<HTMLDivElement>(null);
   const selectionFrameRef = useRef<number | null>(null);
   const saveTarget = { environmentId, cwd, relativePath };
-  useFileSaveSession(saveTarget, onPendingChange);
   // Retain file identity for echoed editor changes; only external changes replace the editor's draft.
   const [externalFile, setExternalFile] = useState(() =>
     editableFileContents(environmentId, cwd, relativePath, contents),
@@ -927,11 +950,12 @@ function EditableFileSurface({
   }
   const { ready: editable, onPostRender: onEditablePostRender } =
     useEditableAfterHighlight(externalFile);
+  const getExternalFile = useStableCallback(() => externalFile);
   const editorRef = useRef<FileEditor | null>(null);
   const editorOptions: EditorOptions<"file", FileCommentAnnotationGroup, undefined> = {
     onAttach: (editor) => {
       editorRef.current = editor;
-      onEditorChange(editor);
+      onEditorChange(editor, getExternalFile);
     },
     onComplete: () => {
       editorRef.current = null;
@@ -940,9 +964,11 @@ function EditableFileSurface({
   };
 
   const handleEditChange = ({
+    editor,
     file,
     lineAnnotations: nextLineAnnotations,
   }: EditorChangeEvent<"file", FileCommentAnnotationGroup, undefined>) => {
+    if (editorRef.current !== editor) return;
     if (file.contents === getProjectFileContents(environmentId, cwd, relativePath)) return;
     setEditedContents(file.contents);
     setProjectFileQueryData(environmentId, cwd, relativePath, file.contents);
@@ -1061,9 +1087,16 @@ function EditableFileSurface({
       root,
       editor: { setSelections: (selections) => editorRef.current?.setSelections(selections) },
       isBlocked: () => hasOpenCommentForm,
-      onDismiss: () => setSelectedRange(null),
+      onDismiss: () => {
+        setSelectedRange(null);
+        const editor = editorRef.current;
+        const selections = editor?.getViewState().selections;
+        if (editor && selections?.length) {
+          onDismissSelections(editor, selections, getExternalFile());
+        }
+      },
     });
-  }, [hasOpenCommentForm, setSelectedRange]);
+  }, [getExternalFile, hasOpenCommentForm, onDismissSelections, setSelectedRange]);
   const handleLineSelectionEnd = (range: SelectedLineRange | null) => {
     setSelectedRange(range);
     if (range) {
@@ -1185,7 +1218,6 @@ function RenderedMarkdownSurface({
   threadRef,
   workspaceMutationId,
   readOnly,
-  onPendingChange,
 }: Omit<
   EditableFileSurfaceProps,
   | "resolvedTheme"
@@ -1195,13 +1227,13 @@ function RenderedMarkdownSurface({
   | "wordWrap"
   | "onPostRender"
   | "onEditorChange"
+  | "onDismissSelections"
 > & {
   threadRef: ScopedThreadRef;
   readOnly: boolean;
   workspaceMutationId: string | null;
 }) {
   const saveTarget = { environmentId, cwd, relativePath };
-  useFileSaveSession(saveTarget, onPendingChange);
 
   return (
     <ScrollArea className="min-h-0 flex-1" onKeyDown={selectRenderedContentOnSelectAll}>
@@ -1226,6 +1258,125 @@ function RenderedMarkdownSurface({
         }
       />
     </ScrollArea>
+  );
+}
+
+interface DismissedEditorSelectionSnapshot {
+  readonly editor: FileEditor;
+  readonly environmentId: EnvironmentId;
+  readonly cwd: string;
+  readonly relativePath: string;
+  readonly revealRequestId: number;
+  readonly externalFile: FileContents;
+  readonly selections: EditorSelection[];
+}
+
+function FileSaveStatusControls({
+  environmentId,
+  cwd,
+  relativePath,
+  onPendingChange,
+}: FileSaveTarget & {
+  readonly onPendingChange: FilePendingListener;
+}) {
+  const gt = useGT();
+  const stableOnPendingChange = useStableCallback(onPendingChange);
+  useFileSaveSession({ environmentId, cwd, relativePath }, stableOnPendingChange);
+  const status = useFileSaveStatus({ environmentId, cwd, relativePath });
+  const flush = () => flushFileSaveSession({ environmentId, cwd, relativePath });
+  const statusText =
+    status === "pending"
+      ? gt("Unsaved changes")
+      : status === "saving"
+        ? gt("Saving…")
+        : status === "saved"
+          ? gt("Saved")
+          : status === "error"
+            ? gt("Save failed")
+            : "";
+  const saveNowLabel = gt("Save now");
+  const retryLabel = gt("Retry");
+
+  return (
+    <>
+      <span role="status" aria-atomic="true" className="sr-only">
+        {statusText}
+      </span>
+      {status === "pending" ? (
+        <div className="flex shrink-0 items-center gap-1.5" data-file-save-status="pending">
+          <span
+            aria-hidden="true"
+            className="hidden whitespace-nowrap text-2xs text-muted-foreground @[34rem]/file-subheader:inline"
+          >
+            {statusText}
+          </span>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  type="button"
+                  size="compact"
+                  variant="outline"
+                  className="shrink-0"
+                  aria-label={saveNowLabel}
+                  onClick={flush}
+                >
+                  <SaveIcon aria-hidden="true" className="size-3.5 shrink-0" />
+                  <span className="hidden @[28rem]/file-subheader:inline">{saveNowLabel}</span>
+                </Button>
+              }
+            />
+            <TooltipPopup>{saveNowLabel}</TooltipPopup>
+          </Tooltip>
+        </div>
+      ) : status === "saving" ? (
+        <span
+          aria-hidden="true"
+          data-file-save-status="saving"
+          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-2xs text-muted-foreground"
+        >
+          <Spinner size="xs" aria-hidden="true" aria-label={undefined} role={undefined} />
+          <span className="hidden @[28rem]/file-subheader:inline">{statusText}</span>
+        </span>
+      ) : status === "saved" ? (
+        <span
+          aria-hidden="true"
+          data-file-save-status="saved"
+          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-2xs text-muted-foreground"
+        >
+          <CheckIcon aria-hidden="true" className="size-3.5 shrink-0 text-success" />
+          <span className="hidden @[28rem]/file-subheader:inline">{statusText}</span>
+        </span>
+      ) : status === "error" ? (
+        <div className="flex shrink-0 items-center gap-1.5" data-file-save-status="error">
+          <span
+            aria-hidden="true"
+            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-2xs text-destructive"
+          >
+            <CircleAlertIcon aria-hidden="true" className="size-3.5 shrink-0" />
+            <span className="hidden @[34rem]/file-subheader:inline">{statusText}</span>
+          </span>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  type="button"
+                  size="compact"
+                  variant="destructive-outline"
+                  className="shrink-0"
+                  aria-label={retryLabel}
+                  onClick={flush}
+                >
+                  <RotateCwIcon aria-hidden="true" className="size-3.5 shrink-0" />
+                  <span className="hidden @[28rem]/file-subheader:inline">{retryLabel}</span>
+                </Button>
+              }
+            />
+            <TooltipPopup>{gt("Retry save")}</TooltipPopup>
+          </Tooltip>
+        </div>
+      ) : null}
+    </>
   );
 }
 
@@ -1327,6 +1478,7 @@ export default function FilePreviewPanel({
   selectedFilePending,
   workspaceMutationId,
 }: FilePreviewPanelProps) {
+  const gt = useGT();
   const relativePath =
     attachment === undefined ? resolveFilePreviewPath(requestedPath, cwd) : requestedPath;
   const draft = typeof composerDraftTarget === "string";
@@ -1762,35 +1914,134 @@ export default function FilePreviewPanel({
     !(tableDelimiter && renderTable) &&
     !renderBrowserFile &&
     !isDocument;
-  const mayOpenEditor =
+  const canEditTarget =
     previewPath !== null &&
+    attachment === undefined &&
     !isHostFile &&
+    canReadFiles &&
     canWriteFiles &&
-    file.error === null &&
+    !fileAccess.isPending &&
+    file.readError === null &&
     !file.data?.truncated &&
     !isMedia &&
-    !isDocument &&
+    !isPdf &&
+    !isDocument;
+  const canEditFile = canEditTarget && file.data !== null;
+  const mayOpenEditor =
+    canEditTarget &&
+    (file.data !== null || file.error === null) &&
     !renderBrowserFile &&
     !renderMermaid &&
     !(isMarkdown && renderMarkdown) &&
     !(tableDelimiter && renderTable);
   const contentFocusRef = useRef<HTMLDivElement>(null);
+  const editButtonRef = useRef<HTMLButtonElement>(null);
   const fileEditorRef = useRef<FileEditor | null>(null);
+  const externalFileGetterRef = useRef<(() => FileContents) | null>(null);
+  const dismissedSelectionsRef = useRef<DismissedEditorSelectionSnapshot | null>(null);
+  const pendingEditFocusTargetRef = useRef<{
+    readonly environmentId: EnvironmentId;
+    readonly cwd: string;
+    readonly relativePath: string;
+    readonly revealRequestId: number;
+  } | null>(null);
+  const focusEditor = (editor: FileEditor) => {
+    const liveSelections = editor.getViewState().selections;
+    if (liveSelections?.length) {
+      dismissedSelectionsRef.current = null;
+      editor.focus({ preventScroll: true });
+      return;
+    }
+
+    const dismissed = dismissedSelectionsRef.current;
+    dismissedSelectionsRef.current = null;
+    const currentExternalFile = externalFileGetterRef.current?.();
+    if (
+      dismissed !== null &&
+      dismissed.editor === editor &&
+      dismissed.environmentId === environmentId &&
+      dismissed.cwd === cwd &&
+      dismissed.relativePath === relativePath &&
+      dismissed.revealRequestId === revealRequestId &&
+      dismissed.externalFile === currentExternalFile &&
+      dismissed.selections.length > 0
+    ) {
+      const single = dismissed.selections.length === 1 ? dismissed.selections[0] : undefined;
+      if (
+        single !== undefined &&
+        single.start.line === single.end.line &&
+        single.start.character === single.end.character
+      ) {
+        editor.focus({
+          preventScroll: true,
+          lineNumber: single.start.line + 1,
+          character: single.start.character,
+        });
+        return;
+      }
+
+      editor.setViewState({ ...editor.getViewState(), selections: dismissed.selections });
+      editor.focus({ preventScroll: true });
+      return;
+    }
+
+    // Without a caret the editor focuses with no selection, so no caret shows and typing
+    // lands on whatever the browser selection held.
+    editor.focus({ preventScroll: true, lineNumber: revealLine ?? "first-visible" });
+  };
   const focusEditorFromContent = () => {
     const editor = fileEditorRef.current;
     if (!editor || document.activeElement !== contentFocusRef.current) return;
-    // Without a caret the editor focuses with no selection, so no caret shows and typing
-    // lands on whatever the browser selection held.
-    const hasCaret = Boolean(editor.getViewState().selections?.length);
-    editor.focus(
-      hasCaret
-        ? { preventScroll: true }
-        : { preventScroll: true, lineNumber: revealLine ?? "first-visible" },
-    );
+    pendingEditFocusTargetRef.current = null;
+    focusEditor(editor);
   };
-  const handleEditorChange = (editor: FileEditor | null) => {
+  const handleDismissSelections = (
+    editor: FileEditor,
+    selections: EditorSelection[],
+    externalFile: FileContents,
+  ) => {
+    if (relativePath === null || selections.length === 0) return;
+    dismissedSelectionsRef.current = {
+      editor,
+      environmentId,
+      cwd,
+      relativePath,
+      revealRequestId,
+      externalFile,
+      selections,
+    };
+  };
+  const handleDismissSelectionsStable = useStableCallback(handleDismissSelections);
+  const handleEditorChange = (editor: FileEditor | null, getExternalFile?: () => FileContents) => {
+    if (dismissedSelectionsRef.current && dismissedSelectionsRef.current.editor !== editor) {
+      dismissedSelectionsRef.current = null;
+    }
     fileEditorRef.current = editor;
-    focusEditorFromContent();
+    externalFileGetterRef.current = editor ? (getExternalFile ?? null) : null;
+    if (!editor) return;
+    if (document.activeElement === contentFocusRef.current) {
+      focusEditorFromContent();
+      return;
+    }
+    const pendingTarget = pendingEditFocusTargetRef.current;
+    if (
+      pendingTarget !== null &&
+      pendingTarget.environmentId === environmentId &&
+      pendingTarget.cwd === cwd &&
+      pendingTarget.relativePath === relativePath &&
+      pendingTarget.revealRequestId === revealRequestId
+    ) {
+      pendingEditFocusTargetRef.current = null;
+      const active = document.activeElement;
+      if (
+        active === null ||
+        active === document.body ||
+        active === contentFocusRef.current ||
+        active === editButtonRef.current
+      ) {
+        focusEditor(editor);
+      }
+    }
   };
   const handleEditorChangeStable = useStableCallback(handleEditorChange);
   const focusEditorOnTreeRowClickOrEnter = (event: {
@@ -1825,6 +2076,26 @@ export default function FilePreviewPanel({
       : tableDelimiter
         ? setRenderTablePreferred
         : setRenderBrowserFilePreferred;
+  const editActionLabel = rendered ? gt("Edit source") : gt("Edit");
+  const handleEditAction = () => {
+    if (!canEditFile || relativePath === null) return;
+    if (rendered && canToggleRendered && renderedMode) {
+      onSurfaceLines?.(null);
+      setRenderedPreferred(false);
+      setHandledReveal(null);
+    } else if (fileEditorRef.current !== null) {
+      pendingEditFocusTargetRef.current = null;
+      focusEditor(fileEditorRef.current);
+      return;
+    }
+    pendingEditFocusTargetRef.current = {
+      environmentId,
+      cwd,
+      relativePath,
+      revealRequestId,
+    };
+    requestWorkspaceFocus({ area: "panel", selector: "[data-file-content-focus]" });
+  };
   const canOpenInBrowser =
     canOperatePreview &&
     previewPath !== null &&
@@ -1946,7 +2217,10 @@ export default function FilePreviewPanel({
         </div>
       ) : null}
       {breadcrumbPath !== null && breadcrumbTrail !== null ? (
-        <div className={FILE_SURFACE_SUBHEADER_CLASS} data-surface-subheader>
+        <div
+          className={cn(FILE_SURFACE_SUBHEADER_CLASS, "@container/file-subheader")}
+          data-surface-subheader
+        >
           <ScrollArea
             radius="none"
             ref={breadcrumbRef}
@@ -1968,6 +2242,35 @@ export default function FilePreviewPanel({
               />
             </div>
           </ScrollArea>
+          {canEditFile && relativePath !== null ? (
+            <FileSaveStatusControls
+              environmentId={environmentId}
+              cwd={cwd}
+              relativePath={relativePath}
+              onPendingChange={onPendingChange}
+            />
+          ) : null}
+          {canEditFile ? (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    ref={editButtonRef}
+                    type="button"
+                    size="compact"
+                    variant="ghost"
+                    className="shrink-0"
+                    aria-label={editActionLabel}
+                    onClick={handleEditAction}
+                  >
+                    <PencilIcon aria-hidden="true" className="size-3.5 shrink-0" />
+                    <span className="hidden @[28rem]/file-subheader:inline">{editActionLabel}</span>
+                  </Button>
+                }
+              />
+              <TooltipPopup>{editActionLabel}</TooltipPopup>
+            </Tooltip>
+          ) : null}
           {absolutePath &&
           (environmentId === primaryEnvironmentId ||
             environmentId === hostEnvironmentId ||
@@ -1983,7 +2286,7 @@ export default function FilePreviewPanel({
               revealFileManager={revealsInFileManager}
             />
           ) : null}
-          {canToggleRendered && renderedMode ? (
+          {canToggleRendered && renderedMode && !(canEditFile && rendered) ? (
             <FileSurfaceAction
               label={renderedToggleLabel(renderedMode, rendered)}
               pressed={rendered}
@@ -2208,8 +2511,7 @@ export default function FilePreviewPanel({
                 threadRef={threadRef}
                 contents={file.data.contents}
                 workspaceMutationId={workspaceMutationId}
-                readOnly={file.data.truncated || isHostFile || !canWriteFiles}
-                onPendingChange={onPendingChange}
+                readOnly={!canEditFile}
               />
             ) : tableDelimiter && renderTable ? (
               <DelimitedTablePreview
@@ -2218,7 +2520,7 @@ export default function FilePreviewPanel({
                 text={file.data.contents}
                 delimiter={tableDelimiter}
               />
-            ) : file.data.truncated || isHostFile || !canWriteFiles ? (
+            ) : !canEditFile ? (
               <SourceFilePreview
                 name={relativePath}
                 text={file.data.contents}
@@ -2241,8 +2543,8 @@ export default function FilePreviewPanel({
                   revealRequestId={revealRequestId}
                   wordWrap={wordWrap}
                   onPostRender={onFilePostRender}
-                  onPendingChange={onPendingChange}
                   onEditorChange={handleEditorChangeStable}
+                  onDismissSelections={handleDismissSelectionsStable}
                   onLineSelectionChange={handlePanelSelectionChange}
                 />
               </DiffWorkerPoolProvider>
