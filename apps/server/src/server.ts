@@ -685,10 +685,7 @@ const layerProviderInstallationRefresh = Layer.effectDiscard(
         Stream.changesWith((a, b) => a.installedVersion === b.installedVersion),
         Stream.drop(1),
       ),
-      codex.changes.pipe(
-        Stream.changesWith((a, b) => a.installedVersion === b.installedVersion),
-        Stream.drop(1),
-      ),
+      CodexInstallation.installationRefreshChanges(codex.changes),
     ).pipe(
       Stream.runForEach((state) =>
         instances.listInstances.pipe(

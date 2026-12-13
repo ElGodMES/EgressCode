@@ -129,6 +129,27 @@ const installationError = (operation: string, detail: string, cause?: unknown) =
   new CodexInstallationError({ operation, detail, ...(cause === undefined ? {} : { cause }) });
 const wrapFailure = (operation: string, detail: string) => (cause: unknown) =>
   isInstallationError(cause) ? cause : installationError(operation, detail, cause);
+export const installationRefreshChanges = (changes: Stream.Stream<ProviderInstallState>) =>
+  changes.pipe(
+    Stream.zipWithPrevious,
+    Stream.filter(([previous, current]) => {
+      if (Option.isNone(previous)) return false;
+      const before = previous.value;
+      const executableChanged =
+        before.installedVersion !== current.installedVersion ||
+        before.executablePath !== current.executablePath ||
+        before.source !== current.source;
+      if (current.phase === "idle") return executableChanged;
+      return (
+        current.phase === "succeeded" &&
+        (executableChanged ||
+          before.phase !== "succeeded" ||
+          before.operationId !== current.operationId)
+      );
+    }),
+    Stream.map(([, current]) => current),
+  );
+
 export interface CodexExecutable {
   readonly executablePath: string;
   readonly source: "managed" | "local";
@@ -478,8 +499,8 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
   );
   const localCache = new Map<string, { fingerprint: string; executable: CodexExecutable | null }>();
   const resolveLocal = Effect.fn("CodexInstallation.resolveLocal")(
-    function* () {
-      const executablePath = yield* resolveCommandPath("codex", { env: environment }).pipe(
+    function* (fresh: boolean) {
+      const executablePath = yield* resolveCommandPath("codex", { env: environment, fresh }).pipe(
         Effect.provideService(HostProcess.Platform, platform),
         Effect.provideService(FileSystem.FileSystem, fs),
         Effect.provideService(Path.Path, path),
@@ -497,7 +518,8 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
       if (!(yield* hasCodeModeHost(realExecutablePath))) return null;
       const info = yield* fs.stat(executablePath);
       const fingerprint = `${realExecutablePath}:${info.size}:${Option.getOrUndefined(info.mtime)?.getTime()}:${Option.getOrUndefined(info.ino)}`;
-      const cached = localCache.get(executablePath);
+      // A launcher can keep its fingerprint when its package manager replaces the payload.
+      const cached = fresh ? undefined : localCache.get(executablePath);
       const executable =
         cached?.fingerprint === fingerprint
           ? cached.executable
@@ -524,11 +546,11 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
     Effect.orElseSucceed(() => null),
   );
   const resolve = Effect.fn("CodexInstallation.resolve")(function* () {
-    const local = yield* resolveLocal();
+    const local = yield* resolveLocal(false);
     return local ?? (yield* resolveManaged());
   });
   const reuseLocal = Effect.fn("CodexInstallation.reuseLocal")(function* () {
-    const local = yield* resolveLocal();
+    const local = yield* resolveLocal(true);
     if (!local) return false;
     yield* SubscriptionRef.update(
       state,

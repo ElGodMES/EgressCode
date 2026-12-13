@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Exit from "effect/Exit";
 import * as Queue from "effect/Queue";
@@ -38,6 +39,7 @@ const makeHarness = Effect.fn("test.makeCodexInstallation")(function* (
     downloadStatus?: number;
     baseDir?: string;
     local?: { version: string; appServerFails?: boolean; versionFails?: boolean };
+    lateLocal?: boolean;
     platform?: NodeJS.Platform;
     spawner?: ChildProcessSpawner.ChildProcessSpawner["Service"];
     runtimeRenameFailures?: number;
@@ -48,11 +50,15 @@ const makeHarness = Effect.fn("test.makeCodexInstallation")(function* (
   const fs = yield* FileSystem.FileSystem;
   const baseDir =
     input.baseDir ?? (yield* fs.makeTempDirectoryScoped({ prefix: "eccodex-install-test-" }));
-  const localDirectory = `${baseDir}/local`;
-  const localBinaryPath = `${localDirectory}/codex${input.platform === "win32" ? ".exe" : ""}`;
+  const path = yield* Path.Path;
+  const localDirectory = path.join(baseDir, "local");
+  const localExtension = input.platform === "win32" ? (input.lateLocal ? ".CMD" : ".exe") : "";
+  const localBinaryPath = path.join(localDirectory, `codex${localExtension}`);
   const probeLog = `${baseDir}/local-probes.txt`;
-  if (input.local) {
+  if (input.local || input.lateLocal) {
     yield* fs.makeDirectory(localDirectory, { recursive: true });
+  }
+  if (input.local) {
     yield* fs.writeFileString(
       localBinaryPath,
       `#!/bin/sh\nprintf '%s\\n' "$*" >> '${probeLog}'\ncase "$1" in\n--version) ${input.local.versionFails ? "exit 1" : `printf '%s\\n' 'codex-cli ${input.local.version}'`};;\napp-server) exit ${input.local.appServerFails ? "1" : "0"};;\nesac\n`,
@@ -102,7 +108,7 @@ const makeHarness = Effect.fn("test.makeCodexInstallation")(function* (
     Effect.provideService(HostProcess.Platform, input.platform ?? "darwin"),
     Effect.provideService(HostProcess.Architecture, "arm64"),
     Effect.provideService(HostProcess.Environment, {
-      PATH: input.local ? localDirectory : "",
+      PATH: input.local || input.lateLocal ? localDirectory : "",
       SystemRoot: "C:\\Windows",
     }),
     Effect.provideService(FileSystem.FileSystem, lockingFs),
@@ -169,6 +175,8 @@ it.effect.each(["0.156.0", "0.156.1", "0.156.2", "0.157.0"])(
       expect((yield* h.fs.readFileString(h.probeLog)).trim().split("\n")).toEqual([
         "--version",
         "app-server --help",
+        "--version",
+        "app-server --help",
       ]);
       yield* h.installation.remove();
       expect(yield* h.fs.exists(h.localBinaryPath)).toBe(true);
@@ -214,6 +222,110 @@ const compileNative = Effect.fn("test.compileNative")(function* (
   expect(yield* compiler.exitCode).toBe(0);
 }, Effect.scoped);
 
+it.effect.each(["resolve", "acquire"] as const)(
+  "reuses a local Codex installed after a PATH miss via %s before setup",
+  (lookup) =>
+    Effect.gen(function* () {
+      const windows = HostProcess.Platform.defaultValue() === "win32";
+      const h = yield* makeHarness({ lateLocal: true, platform: windows ? "win32" : "darwin" });
+      yield* h.fs.writeFileString(
+        h.localBinaryPath,
+        windows
+          ? '@echo off\r\nif "%~1"=="--version" echo codex-cli 0.156.1\r\nexit /b 0\r\n'
+          : "#!/bin/sh\ncase \"$1\" in --version) printf 'codex-cli 0.156.1\\n';; esac\n",
+        { mode: 0o755 },
+      );
+      expect(yield* h.installation[lookup]().pipe(Effect.scoped, Effect.option)).toEqual(
+        Option.some({
+          source: "local",
+          executablePath: h.localBinaryPath,
+          managedVersionDirectory: null,
+          version: "0.156.1",
+        }),
+      );
+      expect(yield* h.installation.start).toMatchObject({
+        phase: "succeeded",
+        source: "local",
+        executablePath: h.localBinaryPath,
+      });
+      expect(h.downloads()).toBe(0);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("refreshes Codex after activation, same-version reverification, and removal", () =>
+  Effect.gen(function* () {
+    const h = yield* makeHarness();
+    const idle = yield* h.installation.state;
+    const local = {
+      ...idle,
+      phase: "succeeded",
+      source: "local",
+      installedVersion: "0.156.1",
+      executablePath: "/local/codex",
+    } as const;
+    const managed = {
+      ...local,
+      source: "managed",
+      executablePath: "/managed/codex",
+      operationId: "install",
+    } as const;
+    const reverified = { ...managed, operationId: "reverify" };
+    const updated = { ...managed, operationId: "update", installedVersion: "0.156.2" };
+    const refreshes = yield* CodexInstallation.installationRefreshChanges(
+      Stream.make(
+        idle,
+        local,
+        { ...local, message: "Duplicate success" },
+        { ...local, phase: "downloading", operationId: "install" },
+        { ...local, phase: "extracting", operationId: "install" },
+        managed,
+        { ...managed, phase: "verifying", operationId: "failed" },
+        { ...managed, phase: "failed", operationId: "failed" },
+        { ...reverified, phase: "verifying" },
+        reverified,
+        { ...reverified, message: "Duplicate success" },
+        { ...reverified, phase: "cancelled", operationId: "cancelled" },
+        updated,
+        idle,
+        idle,
+      ),
+    ).pipe(Stream.runCollect);
+    expect(refreshes).toEqual([local, managed, reverified, updated, idle]);
+
+    const hydrated = { ...managed, phase: "idle", operationId: null } as const;
+    const afterBoot = yield* CodexInstallation.installationRefreshChanges(
+      Stream.make(hydrated, { ...reverified, phase: "verifying" }, reverified),
+    ).pipe(Stream.runCollect);
+    expect(afterBoot).toEqual([reverified]);
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("reprobes local Codex when its launcher is unchanged but its payload was updated", () =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    const windows = HostProcess.Platform.defaultValue() === "win32";
+    const h = yield* makeHarness({ lateLocal: true, platform: windows ? "win32" : "darwin" });
+    const versionFile = path.join(path.dirname(h.localBinaryPath), "version.txt");
+    yield* h.fs.writeFileString(versionFile, "codex-cli 0.156.1\n");
+    yield* h.fs.writeFileString(
+      h.localBinaryPath,
+      windows
+        ? '@echo off\r\nif "%~1"=="--version" type "%~dp0version.txt"\r\nexit /b 0\r\n'
+        : `#!/bin/sh\nif [ "$1" = --version ]; then read -r version < "${versionFile}"; printf '%s\\n' "$version"; fi\n`,
+      { mode: 0o755 },
+    );
+    expect(yield* h.installation.start).toMatchObject({ installedVersion: "0.156.1" });
+    yield* h.fs.writeFileString(versionFile, "codex-cli 0.156.2\n");
+    expect(yield* h.installation.start).toMatchObject({
+      phase: "succeeded",
+      source: "local",
+      installedVersion: "0.156.2",
+    });
+    expect((yield* h.installation.resolve()).version).toBe("0.156.2");
+    expect(h.downloads()).toBe(0);
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
 it.effect("rechecks compatibility after the local executable is replaced", () =>
   Effect.gen(function* () {
     const h = yield* makeHarness({ local: { version: "0.156.1" } });
@@ -250,11 +362,14 @@ it.effect("rechecks a cached local executable when the shared manifest policy ch
         },
       ],
     };
+    expect(Exit.isFailure(yield* Effect.exit(h.installation.resolve()))).toBe(true);
     yield* h.installation.start;
     expect((yield* terminalState(h.installation)).phase).toBe("succeeded");
     expect((yield* h.installation.resolve()).source).toBe("managed");
     expect(h.downloads()).toBe(1);
     expect((yield* h.fs.readFileString(h.probeLog)).trim().split("\n")).toEqual([
+      "--version",
+      "app-server --help",
       "--version",
       "app-server --help",
     ]);

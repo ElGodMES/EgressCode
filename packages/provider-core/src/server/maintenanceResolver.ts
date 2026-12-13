@@ -790,7 +790,7 @@ const followVitePlusSystemFirstShim = Effect.fn("followVitePlusSystemFirstShim")
     ]),
   );
   const command = path.basename(context.resolvedCommandPath).replace(/\.(?:exe|cmd|bat|ps1)$/i, "");
-  const resolvedCommandPath = yield* resolveCommandPath(command, { env });
+  const resolvedCommandPath = yield* resolveCommandPath(command, { env, fresh: true });
   if (!resolvedCommandPath) return context;
   const realCommandPath = yield* fileSystem
     .realPath(resolvedCommandPath)
@@ -1276,7 +1276,7 @@ export const resolveProviderMaintenanceCapabilitiesEffect = Effect.fn(
   }
 
   const env = options?.env ?? (yield* readCommandLookupEnv);
-  const resolvedCommandPath = yield* resolveCommandPath(binaryPath, { env });
+  const resolvedCommandPath = yield* resolveCommandPath(binaryPath, { env, fresh: true });
   if (!resolvedCommandPath) {
     return yield* resolver.resolve(null);
   }

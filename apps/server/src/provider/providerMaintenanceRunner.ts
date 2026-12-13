@@ -7,6 +7,7 @@ import {
   type ServerProviderUpdatedPayload,
   type ServerProviderUpdateState,
 } from "@egresscode/contracts";
+import { compareSemverVersions } from "@egresscode/shared/semver";
 import { resolveSpawnCommand } from "@egresscode/shared/shell";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -293,8 +294,8 @@ function failureMessage(result: ProviderMaintenanceCommandResult): string {
   return reason ? `${summary}: ${reason}` : `${summary}.`;
 }
 
-function isOutdatedProvider(provider: ServerProvider | undefined): boolean {
-  return provider?.versionAdvisory?.status === "behind_latest";
+function activeVersion(provider: ServerProvider): string | null {
+  return provider.installedVersion === undefined ? provider.version : provider.installedVersion;
 }
 
 function isStillInstalled(provider: ServerProvider): boolean {
@@ -515,6 +516,9 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                   latestVersions,
                 ),
               ));
+            const compareVersions = fresh.compareVersions ?? compareSemverVersions;
+            const isBelowCandidate = (version: string) =>
+              candidateVersion !== null && compareVersions(version, candidateVersion) < 0;
             const advisory =
               resolveProviderCompatibility(manifest.compatibility, provider, candidateVersion) ??
               resolveProviderCompatibility(
@@ -561,13 +565,17 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                 precheck.advisoryEnriched &&
                 prior !== undefined &&
                 precheck.verifiedProviders.length > 0 &&
-                precheck.verifiedProviders.every(
-                  (verified) =>
+                precheck.verifiedProviders.every((verified) => {
+                  const version = activeVersion(verified);
+                  return (
                     verified.checkedAt !== prior.checkedAt &&
                     verified.installed &&
                     verified.status !== "error" &&
-                    verified.versionAdvisory?.status === "current",
-                );
+                    verified.versionAdvisory?.status === "current" &&
+                    version !== null &&
+                    !isBelowCandidate(version)
+                  );
+                });
               if (alreadyCurrent) {
                 return yield* finish(
                   makeUpdateState({
@@ -634,22 +642,26 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
             const couldNotVerify =
               verifiedProviders.length === 0 ||
               verifiedProviders.some((verifiedProvider) => {
-                const installedVersion =
-                  verifiedProvider.installedVersion !== undefined
-                    ? verifiedProvider.installedVersion
-                    : verifiedProvider.version;
+                const installedVersion = activeVersion(verifiedProvider);
                 return (
                   !isStillInstalled(verifiedProvider) ||
                   (verifiedProvider.status === "error" &&
                     (verifiedProvider.auth.status !== "unauthenticated" ||
                       !verifiedProvider.version)) ||
+                  (candidateVersion !== null && !installedVersion) ||
                   (targetVersion !== undefined &&
                     installedVersion?.replace(/^v/, "") !== targetVersion)
                 );
               });
             const stillOutdated =
               targetVersion === undefined &&
-              verifiedProviders.some((verifiedProvider) => isOutdatedProvider(verifiedProvider));
+              verifiedProviders.some((verifiedProvider) => {
+                const version = activeVersion(verifiedProvider);
+                return (
+                  verifiedProvider.versionAdvisory?.status === "behind_latest" ||
+                  (version !== null && isBelowCandidate(version))
+                );
+              });
             return yield* finish(
               makeUpdateState({
                 status: couldNotVerify || stillOutdated ? "unchanged" : "succeeded",

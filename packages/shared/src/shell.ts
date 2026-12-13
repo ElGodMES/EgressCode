@@ -663,6 +663,23 @@ const isExecutableFile = Effect.fnUntraced(function* (
   return canExecuteFile(filePath);
 });
 
+function spawnCommandCacheKey(
+  resolveExecutable: SpawnExecutableResolver,
+  command: string,
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+): string {
+  return [
+    "spawn",
+    String(spawnResolverCacheId(resolveExecutable)),
+    platform,
+    resolvePathEnvironmentVariable(env),
+    resolveWindowsPathExtensions(env).join(";"),
+    env.MSYSTEM ? "msystem" : "",
+    command,
+  ].join(COMMAND_RESOLUTION_CACHE_KEY_SEPARATOR);
+}
+
 // Called within the traced command resolvers.
 const findOnPath = Effect.fnUntraced(function* (
   pathValue: string,
@@ -670,6 +687,7 @@ const findOnPath = Effect.fnUntraced(function* (
   platform: NodeJS.Platform,
   windowsPathExtensions: ReadonlyArray<string>,
   isLast: (match: string) => boolean,
+  fresh = false,
 ): Effect.fn.Return<ReadonlyArray<string>, never, FileSystem.FileSystem | Path.Path> {
   const path = yield* Path.Path;
   // Keep case variants: Windows can make PATH directories case-sensitive.
@@ -683,7 +701,7 @@ const findOnPath = Effect.fnUntraced(function* (
     pathEntries.push(pathEntry);
   }
 
-  const listings = yield* PathDirectoryListings;
+  const listings = fresh ? undefined : yield* PathDirectoryListings;
   const matches: string[] = [];
   for (const pathEntry of pathEntries) {
     let listing = listings && (yield* Cache.get(listings, pathEntry));
@@ -704,9 +722,13 @@ const findOnPath = Effect.fnUntraced(function* (
   return matches;
 });
 
+interface CommandPathOptions extends CommandAvailabilityOptions {
+  readonly fresh?: boolean;
+}
+
 const resolveCommandPathForPlatform = Effect.fn("shell.resolveCommandPathForPlatform")(function* (
   command: string,
-  options: CommandAvailabilityOptions & { readonly platform: NodeJS.Platform },
+  options: CommandPathOptions & { readonly platform: NodeJS.Platform },
 ): Effect.fn.Return<string | null, never, FileSystem.FileSystem | Path.Path> {
   const path = yield* Path.Path;
   const platform = options.platform;
@@ -738,7 +760,7 @@ const resolveCommandPathForPlatform = Effect.fn("shell.resolveCommandPathForPlat
   );
   const cache = yield* CommandResolutionCache;
   const nowNanos = yield* Clock.monotonicTimeNanos;
-  const cached = cache.get(cacheKey);
+  const cached = options.fresh ? undefined : cache.get(cacheKey);
   if (cached !== undefined && cached.expiresAtNanos > nowNanos) {
     return cached.resolvedPath;
   }
@@ -749,16 +771,26 @@ const resolveCommandPathForPlatform = Effect.fn("shell.resolveCommandPathForPlat
     platform,
     windowsPathExtensions,
     () => true,
+    options.fresh,
   );
-  cacheCommandResolution(cache, cacheKey, resolvedPath, nowNanos);
+  if (resolvedPath === null) {
+    cache.delete(cacheKey);
+  } else {
+    cacheCommandResolution(cache, cacheKey, resolvedPath, nowNanos);
+  }
+  if (options.fresh && platform === "win32") {
+    const resolveExecutable = yield* SpawnExecutableResolution;
+    cache.delete(spawnCommandCacheKey(resolveExecutable, command, platform, env));
+  }
   return resolvedPath;
 });
 
 export const resolveCommandPath = Effect.fn("shell.resolveCommandPath")(function* (
   command: string,
-  options: CommandAvailabilityOptions = {},
+  options: CommandPathOptions = {},
 ) {
   return yield* resolveCommandPathForPlatform(command, {
+    ...options,
     env: options.env ?? (yield* HostProcess.Environment),
     platform: yield* HostProcess.Platform,
   });
@@ -1044,15 +1076,7 @@ export const resolveSpawnCommand = Effect.fnUntraced(function* (
   // and that has to clear the moment the binary appears.
   const explicitPath = command.includes("/") || command.includes("\\");
   const cache = yield* CommandResolutionCache;
-  const cacheKey = [
-    "spawn",
-    String(spawnResolverCacheId(resolveExecutable)),
-    platform,
-    resolvePathEnvironmentVariable(env),
-    resolveWindowsPathExtensions(env).join(";"),
-    env.MSYSTEM ? "msystem" : "",
-    command,
-  ].join(COMMAND_RESOLUTION_CACHE_KEY_SEPARATOR);
+  const cacheKey = spawnCommandCacheKey(resolveExecutable, command, platform, env);
   const nowNanos = yield* Clock.currentTimeNanos;
   const cached = explicitPath ? undefined : cache.get(cacheKey);
   let resolvedExecutable: string | null;

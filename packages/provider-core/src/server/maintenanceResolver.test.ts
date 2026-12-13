@@ -2583,6 +2583,40 @@ it.layer(
     }),
   );
 
+  it.effect("rediscovers the active executable after a cached PATH miss or hit", () =>
+    Effect.gen(function* () {
+      const tempDir = yield* makeTempDir("ec-maintenance-discovery");
+      const first = NodePath.join(tempDir, ".local", "bin");
+      const second = NodePath.join(tempDir, ".local", "bin", "second");
+      const name = windowsHost ? "native-package-tool.EXE" : "native-package-tool";
+      yield* Effect.acquireRelease(
+        Effect.sync(() => NodeFS.mkdirSync(second, { recursive: true })),
+        () => Effect.sync(() => NodeFS.rmSync(tempDir, { recursive: true, force: true })),
+      );
+
+      const resolve = yield* makeCachedProviderMaintenanceResolution(
+        resolveProviderMaintenanceCapabilitiesEffect(nativePackageToolUpdate, {
+          binaryPath: "native-package-tool",
+          env: { PATH: [first, second].join(NodePath.delimiter) },
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, windowsHost ? "win32" : "darwin"),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+          Effect.provide(NodeServices.layer),
+        ),
+      );
+      expect((yield* resolve()).update).toBeNull();
+
+      const later = NodePath.join(second, name);
+      writeExecutable(later);
+      expect((yield* resolve({ fresh: true })).update?.executable).toBe(later);
+
+      const earlier = NodePath.join(first, name);
+      writeExecutable(earlier);
+      expect((yield* resolve()).update?.executable).toBe(later);
+      expect((yield* resolve({ fresh: true })).update?.executable).toBe(earlier);
+    }),
+  );
+
   it.effect("starts a fresh read instead of joining the resolution already running", () =>
     Effect.gen(function* () {
       const releaseStale = yield* Deferred.make<void>();

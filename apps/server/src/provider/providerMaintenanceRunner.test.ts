@@ -165,7 +165,7 @@ function layerMockSpawner(
 function makeRegistry(
   initialProviders: ServerProvider | ReadonlyArray<ServerProvider> = baseProvider,
   options?: {
-    readonly installedVersionAfterUpdate?: string;
+    readonly installedVersionAfterUpdate?: string | null;
   },
 ) {
   return Effect.gen(function* () {
@@ -1421,11 +1421,24 @@ it.effect.each([
   },
 );
 
-it.effect(
-  "uses fresh installer versions for post-update verification and compatibility checks",
-  () => {
+it.effect.each([
+  { latestAfter: "2.0.0", installedAfter: "1.0.0", status: "unchanged", message: /outdated/ },
+  { latestAfter: null, installedAfter: "1.0.0", status: "unchanged", message: /outdated/ },
+  { latestAfter: null, installedAfter: null, status: "unchanged", message: /could not verify/ },
+  { latestAfter: null, installedAfter: "2.0.0", status: "succeeded", message: /Provider updated/ },
+  {
+    latestAfter: null,
+    installedAfter: "1.5.0",
+    status: "succeeded",
+    message: /Provider updated/,
+    compareVersions: (current: string, target: string) =>
+      ["1.0.0", "2.0.0", "1.5.0"].indexOf(current) - ["1.0.0", "2.0.0", "1.5.0"].indexOf(target),
+  },
+])(
+  "verifies active version $installedAfter against the update target when latest is $latestAfter",
+  ({ latestAfter, installedAfter, status, message, compareVersions }) => {
     const calls: string[] = [];
-    let latest = "2.0.0";
+    let latest: string | null = "2.0.0";
     const manifest: ModelManifest.ModelManifestData = {
       version: 1,
       currentModels: {},
@@ -1441,7 +1454,10 @@ it.effect(
       ],
     };
     return Effect.gen(function* () {
-      const { registry } = yield* makeRegistry({ ...baseProvider, version: "1.0.0" });
+      const { registry } = yield* makeRegistry(
+        { ...baseProvider, version: "1.0.0" },
+        { installedVersionAfterUpdate: installedAfter },
+      );
       const capabilities = makeProviderMaintenanceCapabilities({
         provider: CODEX_DRIVER,
         packageName: "@openai/codex",
@@ -1454,14 +1470,19 @@ it.effect(
       const updater = yield* makeTestRunner(
         {
           ...registry,
-          getProviderMaintenanceCapabilitiesForInstance: () => Effect.succeed(capabilities),
+          getProviderMaintenanceCapabilitiesForInstance: () =>
+            Effect.succeed(
+              compareVersions && latest !== null
+                ? { ...capabilities, compareVersions }
+                : capabilities,
+            ),
         },
         manifest,
       );
 
-      const unchanged = yield* updater.updateProvider(CODEX_DRIVER);
-      assert.strictEqual(unchanged.providers[0]?.updateState?.status, "unchanged");
-      assert.match(unchanged.providers[0]?.updateState?.message ?? "", /outdated provider version/);
+      const result = yield* updater.updateProvider(CODEX_DRIVER);
+      assert.strictEqual(result.providers[0]?.updateState?.status, status);
+      assert.match(result.providers[0]?.updateState?.message ?? "", message);
       assert.deepStrictEqual(calls, ["upgrade --cask codex"]);
 
       latest = "3.0.0";
@@ -1479,7 +1500,7 @@ it.effect(
           ),
           layerMockSpawner((_command, args) => {
             calls.push(args.join(" "));
-            latest = "2.0.0";
+            latest = latestAfter;
             return { stdout: "upgraded" };
           }),
         ),

@@ -630,6 +630,55 @@ effectIt.layer(NodeServices.layer)("resolveCommandPath", (it) => {
       }),
   );
 
+  it.effect.skipIf(HostProcess.Platform.defaultValue() !== "win32")(
+    "refreshes a Windows launcher after an earlier PATH entry gains it",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const first = yield* fs.makeTempDirectoryScoped({ prefix: "first launcher " });
+        const second = yield* fs.makeTempDirectoryScoped();
+        const previous = path.join(second, "cli.CMD");
+        const current = path.join(first, "cli.CMD");
+        const env = { PATH: `${first};${second}`, PATHEXT: ".CMD" };
+        yield* fs.writeFileString(previous, "");
+        expect(yield* resolveCommandPath("cli", { env })).toBe(previous);
+        const before = yield* resolveSpawnCommand("cli", ["--version"], { env });
+        yield* fs.writeFileString(current, "");
+        expect(yield* resolveCommandPath("cli", { env, fresh: true })).toBe(current);
+        expect(yield* resolveCommandPath("cli", { env })).toBe(current);
+        const after = yield* resolveSpawnCommand("cli", ["--version"], { env });
+        expect(after).toEqual(yield* resolveSpawnCommand(current, ["--version"], { env }));
+        expect(after).not.toEqual(before);
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provideService(CommandResolutionCache, new Map()),
+      ),
+  );
+
+  it.effect("rediscovers a launcher after a PATH miss or a fresh lookup after removal", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped();
+      const executable = path.join(directory, "late.CMD");
+      const env = { PATH: directory, PATHEXT: ".CMD" };
+      expect(yield* resolveCommandPath("late", { env })).toBeNull();
+      yield* fs.writeFileString(executable, "");
+      expect(yield* resolveCommandPath("late", { env })).toBe(executable);
+
+      yield* fs.remove(executable);
+      expect(yield* resolveCommandPath("late", { env })).toBe(executable);
+      expect(yield* resolveCommandPath("late", { env, fresh: true })).toBeNull();
+      expect(yield* resolveCommandPath("late", { env })).toBeNull();
+      yield* fs.writeFileString(executable, "");
+      expect(yield* resolveCommandPath("late", { env })).toBe(executable);
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, "win32"),
+      Effect.provideService(CommandResolutionCache, new Map()),
+    ),
+  );
+
   it.effect("probes only listed PATH names and relists a directory that changes", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
