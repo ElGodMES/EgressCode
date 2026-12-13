@@ -7,18 +7,25 @@ import type {
 } from "@egresscode/contracts";
 import {
   collectProviderUsageLimits,
-  formatDuration,
   type LimitPace,
-  limitsNotice,
   paceOf,
   paceRemainingPercent,
+  parseUsageLimitResetAtMs,
   remainingPercent,
+  usageLimitProviderKind,
 } from "@egresscode/shared/usageLimits";
+import {
+  devinLimitsPresentation,
+  devinSourcesNoticeSanitizer,
+  devinUsageWindowDetails,
+  formatResetsIn,
+  limitsNotice,
+} from "@egresscode/shared/usageLimitsCopy";
 import { Link } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { useAtomValue } from "@effect/atom-react";
 import { AsyncResult } from "effect/reactivity";
-import { useGT, useLocale, useMessages } from "gt-react";
+import { msg, useGT, useLocale, useMessages } from "gt-react";
 import { createThreadUsageAtom } from "@egresscode/client-runtime/state/orchestration";
 import { formatDuration as formatTurnDuration } from "@egresscode/shared/orchestrationTimingCopy";
 
@@ -32,13 +39,14 @@ import { environmentThreadDetails } from "../../state/threads";
 import { cn } from "../../lib/utils";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { useDevinStopEvaluationNow } from "../usage/UsageLimits";
 import { formatContextWindowCompactionMessage } from "./compaction.logic";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 
 const PACE_LABEL: Record<LimitPace, string> = {
-  ahead: "Ahead of pace",
-  on: "On pace",
-  under: "Under pace",
+  ahead: msg("Ahead of pace"),
+  on: msg("On pace"),
+  under: msg("Under pace"),
 };
 
 export interface ThreadDetailsUsageInput {
@@ -58,37 +66,112 @@ export function ThreadDetailsUsage({
 }: Omit<ThreadDetailsUsageInput, "contextWindow">) {
   const nowMinute = useNowMinute();
   const now = Date.parse(`${nowMinute}:00Z`);
+  const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
+  const gt = useGT();
+  const m = useMessages();
   const report =
     providerInstanceId !== null
       ? collectProviderUsageLimits(providerInstanceId, providers, sources, now)
       : null;
+  const selectedProvider =
+    providerInstanceId !== null
+      ? providers.find((provider) => provider.instanceId === providerInstanceId)
+      : undefined;
+  const reportAccount = report?.accounts.find((entry) => entry.instanceId === providerInstanceId);
   // Only this instance's data: the report keeps one instance per login, and any other entry may be
   // a different login or workspace, so fall back to the instance's own snapshot.
-  const limits =
-    report?.accounts.find((entry) => entry.instanceId === providerInstanceId)?.limits ??
-    providers.find((provider) => provider.instanceId === providerInstanceId)?.usageLimits;
+  const limits = reportAccount?.limits ?? selectedProvider?.usageLimits ?? null;
+  const resolvedKind =
+    limits === null
+      ? null
+      : selectedProvider
+        ? usageLimitProviderKind(
+            selectedProvider.driver,
+            limits.windows,
+            selectedProvider.instanceId,
+            reportAccount?.usageProviderKind ?? selectedProvider.usageProviderKind,
+          )
+        : reportAccount
+          ? usageLimitProviderKind(
+              reportAccount.driver,
+              limits.windows,
+              reportAccount.instanceId,
+              reportAccount.usageProviderKind,
+            )
+          : null;
+  const isDevin = resolvedKind === "devin";
+  const devinNow = useDevinStopEvaluationNow(isDevin && limits ? limits.windows : null, now);
   if (!limits) return null;
-  const notice = limitsNotice(limits);
+  const devin = isDevin
+    ? devinLimitsPresentation(limits, devinNow, m, devinSourcesNoticeSanitizer(sources, report))
+    : null;
+  const rawNotice = devin ? null : limitsNotice(limits, m);
+  const notice = devin
+    ? devin.notice
+    : rawNotice
+      ? devinSourcesNoticeSanitizer(sources, report)(rawNotice)
+      : null;
+  const windows = devin ? devin.windows : notice ? [] : limits.windows;
+  const status = devin?.status ?? null;
+  const statusResetsAtMs = parseUsageLimitResetAtMs(status?.resetsAt);
+  const statusResetsAt =
+    status?.resetsAt && statusResetsAtMs !== null && statusResetsAtMs > devinNow
+      ? formatUpcomingTimestamp(status.resetsAt, timestampFormat, devinNow, undefined, m)
+      : null;
 
   return (
     <ThreadDetailsSection
       headingId="thread-details-usage-heading"
-      title="Usage limits"
+      title={gt("Usage limits")}
       showHeading={false}
     >
       <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
         {notice ? (
           <UsageRow
-            label="Limits"
+            label={gt("Limits")}
             fill={null}
             tone={null}
-            value="Unavailable"
+            value={gt("Unavailable")}
+            ariaValue={notice}
             tooltip={<span className="text-foreground">{notice}</span>}
             opensUsage
           />
-        ) : (
-          limits.windows.map((window) => <LimitRow key={window.id} window={window} now={now} />)
-        )}
+        ) : null}
+        {windows.map((window) => (
+          <LimitRow
+            key={window.id}
+            window={window}
+            now={isDevin ? devinNow : now}
+            isDevin={isDevin}
+          />
+        ))}
+        {status ? (
+          <UsageRow
+            label={status.label}
+            fill={null}
+            tone="error"
+            value={status.resetsIn ?? gt("Blocked")}
+            ariaValue={
+              status.resetsIn ? `${status.description}, ${status.resetsIn}` : status.description
+            }
+            tooltip={
+              <>
+                <span className="text-foreground">{status.description}</span>
+                {statusResetsAt ? (
+                  <span className="text-muted-foreground">
+                    {status.resetsIn
+                      ? gt("Resets {resetsAt} · {resetsIn}", {
+                          resetsAt: statusResetsAt,
+                          resetsIn: status.resetsIn,
+                        })
+                      : gt("Resets {resetsAt}", { resetsAt: statusResetsAt })}
+                  </span>
+                ) : null}
+              </>
+            }
+            opensUsage
+          />
+        ) : null}
       </div>
     </ThreadDetailsSection>
   );
@@ -277,38 +360,52 @@ export function ThreadDetailsTokenUsage({ threadRef }: { readonly threadRef: Sco
 function LimitRow({
   window,
   now,
+  isDevin = false,
 }: {
   readonly window: ServerProviderUsageWindow;
   readonly now: number;
+  readonly isDevin?: boolean;
 }) {
   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
+  const gt = useGT();
+  const m = useMessages();
+  const label = isDevin
+    ? (devinUsageWindowDetails(window, m)?.label ?? window.label)
+    : window.label;
   const left = remainingPercent(window);
   const pace = paceOf(window, now);
   const timeLeft = paceRemainingPercent(window, now);
-  const resetsAt = window.resetsAt ? Date.parse(window.resetsAt) : Number.NaN;
+  const resetsAtMs = parseUsageLimitResetAtMs(window.resetsAt);
+  const hasFutureReset = resetsAtMs !== null && resetsAtMs > now;
+  const resetsIn = hasFutureReset ? formatResetsIn(window, now, m) : null;
+  const resetsAt =
+    hasFutureReset && window.resetsAt
+      ? formatUpcomingTimestamp(window.resetsAt, timestampFormat, now, undefined, m)
+      : null;
   return (
     <UsageRow
-      label={window.label}
+      label={label}
       fill={left}
       tone={left <= 10 ? "error" : left <= 20 ? "warning" : null}
       tick={timeLeft}
       value={`${left}%`}
-      ariaValue={`${left}% left`}
+      ariaValue={gt("{remaining}% left", { remaining: left })}
       opensUsage
       tooltip={
         <>
           <span className="text-foreground">
-            {window.label}: {left}% left
+            {gt("{label}: {remaining}% left", { label, remaining: left })}
           </span>
           {pace && timeLeft !== null ? (
             <span className="text-muted-foreground">
-              {PACE_LABEL[pace]} · {timeLeft}% of the window left
+              {m(PACE_LABEL[pace])} · {gt("{timeLeft}% of the window left", { timeLeft })}
             </span>
           ) : null}
-          {window.resetsAt && resetsAt > now ? (
+          {resetsAt ? (
             <span className="text-muted-foreground">
-              Resets in {formatDuration(resetsAt - now)} ·{" "}
-              {formatUpcomingTimestamp(window.resetsAt, timestampFormat, now)}
+              {resetsIn
+                ? gt("Resets {resetsAt} · {resetsIn}", { resetsAt, resetsIn })
+                : gt("Resets {resetsAt}", { resetsAt })}
             </span>
           ) : null}
         </>
@@ -341,6 +438,7 @@ function UsageRow({
   readonly muted?: boolean;
   readonly opensUsage?: boolean;
 }) {
+  const gt = useGT();
   const rowProps = {
     "aria-label": `${label}: ${ariaValue}`,
     className: cn(
@@ -407,7 +505,7 @@ function UsageRow({
       <TooltipPopup side="left" sideOffset={16}>
         <div className="flex flex-col gap-0.5">
           {tooltip}
-          {opensUsage ? <span className="text-muted-foreground">Open usage</span> : null}
+          {opensUsage ? <span className="text-muted-foreground">{gt("Open usage")}</span> : null}
         </div>
       </TooltipPopup>
     </Tooltip>

@@ -1,4 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   AcpRegistryOperationError,
@@ -9,10 +10,12 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "@egresscode/contracts";
+import * as AcpSessionRuntime from "@egresscode/provider-acp/server/AcpSessionRuntime";
 import * as IdAllocator from "@egresscode/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@egresscode/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@egresscode/provider-core/server/ProviderEventLoggers";
 import * as TestProviderHost from "@egresscode/provider-testing/TestProviderHost";
+import * as HostProcess from "@egresscode/shared/HostProcess";
 import { toCustomModelSetting } from "@egresscode/shared/model";
 import {
   createUsageLimitCircuitBreaker,
@@ -20,18 +23,32 @@ import {
 } from "@egresscode/shared/usageLimits";
 import { AcpRegistrySettings } from "../settings.ts";
 import { describe, expect, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientError from "effect/http/HttpClientError";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as AcpRegistryRuntimeCoordinator from "./AcpRegistryRuntimeCoordinator.ts";
 import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
+import * as AcpRegistryAuth from "./auth.ts";
+import {
+  DEVIN_DAILY_QUOTA_WINDOW_ID,
+  DEVIN_PLAN_USAGE_URL,
+  DEVIN_WEEKLY_QUOTA_WINDOW_ID,
+} from "./devinPlanUsage.ts";
 import {
   AcpRegistryDriver,
   applyAcpRegistryAvailableCommands,
@@ -42,11 +59,13 @@ import {
   isAcpRegistryCacheValid,
   updateAcpRegistryEnrichmentCache,
 } from "./driver.ts";
-import {
+import * as AcpRegistryProbe from "./probe.ts";
+
+const {
   acpRegistryAdvertisesModelCatalog,
   acpRegistryProbeResult,
   normalizeAcpRegistryLiveConfiguration,
-} from "./probe.ts";
+} = AcpRegistryProbe;
 
 const decodeSettings = Schema.decodeSync(AcpRegistrySettings);
 const identity = {
@@ -1080,10 +1099,52 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 });
 `;
 
+const strictNoNetworkHttpClientLayer = Layer.succeed(
+  HttpClient.HttpClient,
+  HttpClient.make((request) =>
+    Effect.die(new Error(`Unexpected HTTP request in driver.test.ts: ${request.url}`)),
+  ),
+);
+
+const isolatedDevinHostEnvLayer = Layer.effectContext(
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const isolatedHome = yield* fileSystem
+      .makeTempDirectoryScoped({ prefix: "acp-driver-home-" })
+      .pipe(Effect.orDie);
+    const sanitizedEnv: NodeJS.ProcessEnv = {};
+    for (const [key, value] of Object.entries(process.env)) {
+      const upper = key.toUpperCase();
+      if (
+        upper === "WINDSURF_API_KEY" ||
+        upper === "CODEIUM_API_SERVER_URL" ||
+        upper === "CODEIUM_SERVER_URL" ||
+        upper === "WINDSURF_API_SERVER_URL" ||
+        upper === "WINDSURF_SERVER_URL"
+      ) {
+        continue;
+      }
+      sanitizedEnv[key] = value;
+    }
+    sanitizedEnv.HOME = isolatedHome;
+    sanitizedEnv.USERPROFILE = isolatedHome;
+    sanitizedEnv.APPDATA = isolatedHome;
+    sanitizedEnv.XDG_DATA_HOME = isolatedHome;
+    return Layer.build(
+      Layer.mergeAll(
+        Layer.succeed(HostProcess.Environment, sanitizedEnv),
+        Layer.succeed(HostProcess.HomeDirectory, isolatedHome),
+      ),
+    );
+  }).pipe(Effect.flatten),
+);
+
 const driverLayer = TestProviderHost.layer({ runBackgroundWork: false }).pipe(
   Layer.provideMerge(AcpRegistryRuntimeCoordinator.layer),
   Layer.provideMerge(IdAllocator.layer),
   Layer.provideMerge(McpProviderSessions.layer),
+  Layer.provideMerge(strictNoNetworkHttpClientLayer),
+  Layer.provideMerge(isolatedDevinHostEnvLayer),
   Layer.provideMerge(
     Layer.succeed(
       ProviderEventLoggers.ProviderEventLoggers,
@@ -1779,34 +1840,465 @@ describe("normalizeDevinToolCall", () => {
   });
 });
 
+const DEVIN_SYNTHETIC_HOME = "/synthetic-home";
+const DEVIN_SYNTHETIC_CREDENTIALS = `${DEVIN_SYNTHETIC_HOME}/.local/share/devin/credentials.toml`;
+const DEVIN_DAILY_RESET_UNIX = 1_795_392_000; // 2026-11-23T00:00:00.000Z
+const DEVIN_WEEKLY_RESET_UNIX = 1_795_910_400; // 2026-11-29T00:00:00.000Z
+
+function makeSyntheticFileStat(sizeBytes: number): FileSystem.File.Info {
+  return {
+    type: "File",
+    mtime: Option.none(),
+    atime: Option.none(),
+    birthtime: Option.none(),
+    dev: 0n,
+    ino: Option.none(),
+    mode: 0o600,
+    nlink: Option.none(),
+    uid: Option.none(),
+    gid: Option.none(),
+    rdev: Option.none(),
+    size: BigInt(sizeBytes) as FileSystem.File.Info["size"],
+    blksize: Option.none(),
+    blocks: Option.none(),
+  };
+}
+
+function makeSyntheticFs(
+  files: Map<string, string>,
+  options?: {
+    readonly onAfterPersist?: (filePath: string, data: string) => Effect.Effect<void>;
+  },
+) {
+  let tempCounter = 0;
+  const textDecoder = new TextDecoder();
+  const notFound = (method: string, filePath: string) =>
+    Effect.fail(
+      PlatformError.systemError({
+        _tag: "NotFound",
+        module: "FileSystem",
+        method,
+        pathOrDescriptor: filePath,
+      }),
+    );
+  return FileSystem.makeNoop({
+    stat: (filePath) => {
+      const content = files.get(filePath);
+      return content === undefined
+        ? notFound("stat", filePath)
+        : Effect.succeed(makeSyntheticFileStat(Buffer.byteLength(content, "utf8")));
+    },
+    readFileString: (filePath) => {
+      const content = files.get(filePath);
+      return content === undefined ? notFound("readFileString", filePath) : Effect.succeed(content);
+    },
+    writeFileString: (filePath, data) =>
+      Effect.sync(() => {
+        files.set(filePath, data);
+      }),
+    exists: (filePath) => Effect.sync(() => files.has(filePath)),
+    remove: (filePath) =>
+      Effect.sync(() => {
+        files.delete(filePath);
+      }),
+    readLink: (filePath) => notFound("readLink", filePath),
+    makeDirectory: () => Effect.void,
+    makeTempDirectory: (opts) =>
+      Effect.sync(
+        () => `${opts?.directory ?? "/synthetic-tmp"}/${opts?.prefix ?? "tmp"}${++tempCounter}`,
+      ),
+    makeTempDirectoryScoped: (opts) =>
+      Effect.sync(
+        () => `${opts?.directory ?? "/synthetic-tmp"}/${opts?.prefix ?? "tmp"}${++tempCounter}`,
+      ),
+    open: (filePath, opts) => {
+      if (opts?.flag === "w" || opts?.flag === "r") {
+        let chunks = "";
+        return Effect.succeed({
+          [FileSystem.FileTypeId]: FileSystem.FileTypeId,
+          stat: Effect.succeed(makeSyntheticFileStat(0)),
+          seek: () => Effect.succeed(0n),
+          sync: Effect.void,
+          read: () => Effect.succeed(0),
+          readAlloc: () => Effect.succeedNone,
+          truncate: () => Effect.void,
+          write: (buffer) =>
+            Effect.sync(() => {
+              chunks += textDecoder.decode(buffer);
+              files.set(filePath, chunks);
+              return buffer.byteLength;
+            }),
+          writeAll: (buffer) =>
+            Effect.sync(() => {
+              chunks += textDecoder.decode(buffer);
+              files.set(filePath, chunks);
+            }),
+        } satisfies FileSystem.File);
+      }
+      return notFound("open", filePath);
+    },
+    rename: (oldPath, newPath) =>
+      Effect.gen(function* () {
+        const value = files.get(oldPath);
+        files.delete(oldPath);
+        if (value !== undefined) {
+          files.set(newPath, value);
+          if (options?.onAfterPersist) {
+            yield* options.onAfterPersist(newPath, value);
+          }
+        }
+      }),
+    chmod: () => Effect.void,
+  });
+}
+
+function devinCredentialsToml(apiKey: string): string {
+  return [
+    `windsurf_api_key = "${apiKey}"`,
+    'api_server_url = "https://server.codeium.com/"',
+    'devin_webapp_host = "https://app.devin.ai/"',
+    'devin_api_url = "https://api.devin.ai/"',
+    "",
+  ].join("\n");
+}
+
+function devinQuotaBody(input: {
+  readonly dailyRemaining: number;
+  readonly weeklyRemaining: number;
+}): string {
+  return JSON.stringify({
+    userStatus: {
+      planStatus: {
+        dailyQuotaRemainingPercent: input.dailyRemaining,
+        dailyQuotaResetAtUnix: DEVIN_DAILY_RESET_UNIX,
+        weeklyQuotaRemainingPercent: input.weeklyRemaining,
+        weeklyQuotaResetAtUnix: DEVIN_WEEKLY_RESET_UNIX,
+      },
+    },
+  });
+}
+
+function jsonHttpResponse(
+  request: Parameters<Parameters<typeof HttpClient.make>[0]>[0],
+  status: number,
+  body: string,
+): HttpClientResponse.HttpClientResponse {
+  return HttpClientResponse.fromWeb(
+    request,
+    new Response(body, {
+      status,
+      headers: { "content-type": "application/json" },
+    }),
+  );
+}
+
+function readyNoProbeCatalog(
+  inspection: AcpRegistrySupport.AcpRegistryInspection,
+): AcpRegistrySupport.AcpRegistryCatalog["Service"] {
+  return {
+    ...catalogWithInspection(inspection),
+    resolve: () =>
+      Effect.fail(
+        new AcpRegistrySupport.AcpRegistryError({
+          reason: "probe_failed",
+          detail: "probe skipped in test",
+        }),
+      ),
+  };
+}
+
+function makeDevinQuotaLayer(options: {
+  readonly files: Map<string, string>;
+  readonly httpHandler: (
+    request: Parameters<Parameters<typeof HttpClient.make>[0]>[0],
+  ) => Effect.Effect<HttpClientResponse.HttpClientResponse, HttpClientError.HttpClientError>;
+  readonly runBackgroundWork?: boolean;
+  readonly onAfterPersist?: (filePath: string, data: string) => Effect.Effect<void>;
+}) {
+  const syntheticFsLayer = Layer.succeed(
+    FileSystem.FileSystem,
+    makeSyntheticFs(
+      options.files,
+      options.onAfterPersist ? { onAfterPersist: options.onAfterPersist } : undefined,
+    ),
+  );
+  const syntheticEnvLayer = Layer.mergeAll(
+    syntheticFsLayer,
+    NodePath.layerPosix,
+    NodeCrypto.layer,
+    Layer.succeed(HostProcess.Platform, "linux"),
+    Layer.succeed(HostProcess.HomeDirectory, DEVIN_SYNTHETIC_HOME),
+    Layer.succeed(HostProcess.Environment, { HOME: DEVIN_SYNTHETIC_HOME }),
+    Layer.succeed(HttpClient.HttpClient, HttpClient.make(options.httpHandler)),
+    Layer.succeed(
+      ProviderEventLoggers.ProviderEventLoggers,
+      ProviderEventLoggers.NoOpProviderEventLoggers,
+    ),
+    Layer.succeed(
+      ChildProcessSpawner.ChildProcessSpawner,
+      ChildProcessSpawner.make(() =>
+        Effect.die(new Error("Unexpected child process spawn in Devin quota test")),
+      ),
+    ),
+  );
+  return TestProviderHost.layer({
+    cwd: "/synthetic-cwd",
+    runBackgroundWork: options.runBackgroundWork ?? false,
+  }).pipe(
+    Layer.provideMerge(AcpRegistryRuntimeCoordinator.layer),
+    Layer.provideMerge(IdAllocator.layer),
+    Layer.provideMerge(McpProviderSessions.layer),
+    Layer.provideMerge(syntheticEnvLayer),
+  );
+}
+
 describe("AcpRegistryDriver Devin usage limits", () => {
   it.effect(
-    "populates Devin usageLimits with active and rate-limited windows and reverts on resetAt expiry",
-    () =>
-      Effect.scoped(
+    "probes once per eligible registry and local Devin check, permits unknown auth, and skips placeholder/getSnapshot/refreshUsage/non-Devin",
+    () => {
+      const files = new Map([[DEVIN_SYNTHETIC_CREDENTIALS, devinCredentialsToml("sk-ws-acct-a")]]);
+      const requests: Array<{ readonly url: string; readonly body: string }> = [];
+      const layer = makeDevinQuotaLayer({
+        files,
+        httpHandler: (request) =>
+          Effect.sync(() => {
+            const body =
+              request.body._tag === "Uint8Array" ? new TextDecoder().decode(request.body.body) : "";
+            requests.push({ url: request.url, body });
+            return jsonHttpResponse(
+              request,
+              200,
+              devinQuotaBody({ dailyRemaining: 75, weeklyRemaining: 40 }),
+            );
+          }),
+      });
+
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const startMs = Date.parse("2026-11-22T03:09:00.000Z");
+          yield* TestClock.setTime(startMs);
+          const registryId = ProviderInstanceId.make("acpRegistry_devin");
+          const localId = ProviderInstanceId.make("acpRegistry_local_devin");
+          const otherId = ProviderInstanceId.make("acpRegistry_other");
+
+          const devinRegistry = yield* AcpRegistryDriver.create({
+            instanceId: registryId,
+            displayName: "Devin",
+            enabled: true,
+            environment: [],
+            config: decodeSettings({ agentId: "devin" }),
+          }).pipe(
+            Effect.provideService(
+              AcpRegistrySupport.AcpRegistryCatalog,
+              readyNoProbeCatalog({
+                status: "ready",
+                agentId: "devin",
+                version: "1.2.3",
+                distribution: "binary",
+              }),
+            ),
+          );
+
+          // Placeholder creation must not trigger a quota probe.
+          const placeholder = yield* devinRegistry.snapshot.getSnapshot;
+          expect(placeholder.installed).toBe(false);
+          expect(placeholder.usageLimits).toBeUndefined();
+          expect(requests).toHaveLength(0);
+
+          const initialRegistryFiber = yield* devinRegistry.snapshot.streamChanges.pipe(
+            Stream.filter((s) => s.installed && s.usageLimits !== undefined),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          const initialRegistry = Option.getOrThrow(yield* Fiber.join(initialRegistryFiber));
+          expect(requests).toHaveLength(1);
+          expect(requests[0]?.url).toBe(DEVIN_PLAN_USAGE_URL);
+          expect(initialRegistry.auth.status).toBe("unknown");
+          expect(initialRegistry.usageLimits?.credentialFingerprint).toBeTypeOf("string");
+          expect(initialRegistry.usageLimits?.windows).toEqual([
+            {
+              id: DEVIN_DAILY_QUOTA_WINDOW_ID,
+              kind: "session",
+              label: "Daily",
+              usedPercent: 25,
+              resetsAt: "2026-11-23T00:00:00.000Z",
+              windowDurationMins: 1440,
+            },
+            {
+              id: DEVIN_WEEKLY_QUOTA_WINDOW_ID,
+              kind: "weekly",
+              label: "Weekly",
+              usedPercent: 60,
+              resetsAt: "2026-11-29T00:00:00.000Z",
+              windowDurationMins: 10_080,
+            },
+          ]);
+
+          // Reading snapshot, receiving live runtime updates, or invoking refreshUsage makes 0 extra HTTP requests.
+          const coordinator = yield* AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator;
+          yield* coordinator.publishAvailableCommands(registryId, {
+            slashCommands: [{ name: "status" }],
+            skills: [],
+          });
+          expect((yield* devinRegistry.snapshot.getSnapshot).usageLimits).toEqual(
+            initialRegistry.usageLimits,
+          );
+          yield* devinRegistry.snapshot.refreshUsage ?? Effect.void;
+          expect(requests).toHaveLength(1);
+
+          // Local Devin binary with instance-scoped WINDSURF_API_KEY uses the instance env and probes once.
+          const devinLocal = yield* AcpRegistryDriver.create({
+            instanceId: localId,
+            displayName: "Local Devin",
+            enabled: true,
+            environment: [
+              { name: "WINDSURF_API_KEY", value: "sk-ws-local-override", sensitive: true },
+            ],
+            config: decodeSettings({ source: "local", commandPath: "/usr/local/bin/devin" }),
+          }).pipe(
+            Effect.provideService(
+              AcpRegistrySupport.AcpRegistryCatalog,
+              readyNoProbeCatalog({
+                status: "ready",
+                agentId: "devin",
+                version: null,
+                distribution: "local",
+              }),
+            ),
+          );
+          const initialLocalFiber = yield* devinLocal.snapshot.streamChanges.pipe(
+            Stream.filter((s) => s.installed && s.usageLimits !== undefined),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          const initialLocal = Option.getOrThrow(yield* Fiber.join(initialLocalFiber));
+          expect(requests).toHaveLength(2);
+          expect(requests[1]?.body).toContain("sk-ws-local-override");
+          expect(initialLocal.usageLimits?.windows.map((w) => w.id)).toEqual([
+            DEVIN_DAILY_QUOTA_WINDOW_ID,
+            DEVIN_WEEKLY_QUOTA_WINDOW_ID,
+          ]);
+          expect(initialLocal.usageLimits?.credentialFingerprint).not.toBe(
+            initialRegistry.usageLimits?.credentialFingerprint,
+          );
+
+          // Non-Devin ACP makes 0 quota requests and has no usageLimits.
+          const other = yield* AcpRegistryDriver.create({
+            instanceId: otherId,
+            displayName: "Other ACP",
+            enabled: true,
+            environment: [],
+            config: decodeSettings({ agentId: "other-agent" }),
+          }).pipe(
+            Effect.provideService(
+              AcpRegistrySupport.AcpRegistryCatalog,
+              readyNoProbeCatalog({
+                status: "ready",
+                agentId: "other-agent",
+                version: "1.0.0",
+                distribution: "binary",
+              }),
+            ),
+          );
+          const otherSnapshot = yield* other.snapshot.refresh;
+          expect(otherSnapshot.usageLimits).toBeUndefined();
+          expect(requests).toHaveLength(2);
+        }),
+      ).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "updates plan windows on manual refresh and automatic interval refresh with one request per pass",
+    () => {
+      const files = new Map([[DEVIN_SYNTHETIC_CREDENTIALS, devinCredentialsToml("sk-ws-acct-a")]]);
+      const responses = [
+        devinQuotaBody({ dailyRemaining: 80, weeklyRemaining: 70 }),
+        devinQuotaBody({ dailyRemaining: 65, weeklyRemaining: 60 }),
+        devinQuotaBody({ dailyRemaining: 50, weeklyRemaining: 55 }),
+      ];
+      let callCount = 0;
+      const layer = makeDevinQuotaLayer({
+        files,
+        runBackgroundWork: true,
+        httpHandler: (request) =>
+          Effect.sync(() => {
+            const body = responses[callCount] ?? responses[responses.length - 1]!;
+            callCount += 1;
+            return jsonHttpResponse(request, 200, body);
+          }),
+      });
+
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const startMs = Date.parse("2026-11-22T03:00:00.000Z");
+          yield* TestClock.setTime(startMs);
+          const devin = yield* AcpRegistryDriver.create({
+            instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+            displayName: "Devin",
+            enabled: true,
+            environment: [],
+            config: decodeSettings({ agentId: "devin" }),
+          }).pipe(
+            Effect.provideService(
+              AcpRegistrySupport.AcpRegistryCatalog,
+              readyNoProbeCatalog({
+                status: "ready",
+                agentId: "devin",
+                version: "1.0.0",
+                distribution: "binary",
+              }),
+            ),
+          );
+
+          const firstFiber = yield* devin.snapshot.streamChanges.pipe(
+            Stream.filter((s) => s.usageLimits?.windows[0]?.usedPercent === 20),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          Option.getOrThrow(yield* Fiber.join(firstFiber));
+          expect(callCount).toBe(1);
+
+          yield* TestClock.adjust("1 minute");
+          const manual = yield* devin.snapshot.refresh;
+          expect(callCount).toBe(2);
+          expect(manual.usageLimits?.windows.map((w) => w.usedPercent)).toEqual([35, 40]);
+
+          const autoFiber = yield* devin.snapshot.streamChanges.pipe(
+            Stream.filter((s) => s.usageLimits?.windows[0]?.usedPercent === 50),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* TestClock.adjust("5 minutes");
+          const automatic = Option.getOrThrow(yield* Fiber.join(autoFiber));
+          expect(callCount).toBe(3);
+          expect(automatic.usageLimits?.windows.map((w) => w.usedPercent)).toEqual([50, 45]);
+        }),
+      ).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "fails honestly without fabricated 0% when credentials are missing, and restores unavailable status after rate-limit expiry",
+    () => {
+      const files = new Map<string, string>();
+      let httpCalls = 0;
+      const layer = makeDevinQuotaLayer({
+        files,
+        httpHandler: (request) =>
+          Effect.sync(() => {
+            httpCalls += 1;
+            return jsonHttpResponse(request, 500, "{}");
+          }),
+      });
+
+      return Effect.scoped(
         Effect.gen(function* () {
           const startMs = Date.parse("2026-11-22T03:09:00.000Z");
           const resetAt = "2026-11-22T03:16:00.000Z";
           yield* TestClock.setTime(startMs);
           const coordinator = yield* AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator;
           const devinId = ProviderInstanceId.make("acpRegistry_devin");
-          const otherId = ProviderInstanceId.make("acpRegistry_other");
-
-          const readyCatalog = (agentId: string) => ({
-            ...catalogWithInspection({
-              status: "ready",
-              agentId,
-              version: "1.0.0",
-              distribution: "binary",
-            }),
-            resolve: () =>
-              Effect.fail(
-                new AcpRegistrySupport.AcpRegistryError({
-                  reason: "probe_failed",
-                  detail: "probe skipped in test",
-                }),
-              ),
-          });
 
           const devin = yield* AcpRegistryDriver.create({
             instanceId: devinId,
@@ -1815,47 +2307,39 @@ describe("AcpRegistryDriver Devin usage limits", () => {
             environment: [],
             config: decodeSettings({ agentId: "devin" }),
           }).pipe(
-            Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, readyCatalog("devin")),
-          );
-
-          const other = yield* AcpRegistryDriver.create({
-            instanceId: otherId,
-            displayName: "Other",
-            enabled: true,
-            environment: [],
-            config: decodeSettings({ agentId: "other-agent" }),
-          }).pipe(
             Effect.provideService(
               AcpRegistrySupport.AcpRegistryCatalog,
-              readyCatalog("other-agent"),
+              readyNoProbeCatalog({
+                status: "ready",
+                agentId: "devin",
+                version: "1.0.0",
+                distribution: "binary",
+              }),
             ),
           );
 
-          const readyDevin = yield* devin.snapshot.refresh;
-          const readyOther = yield* other.snapshot.refresh;
-          expect(readyOther.usageLimits).toBeUndefined();
-          expect(readyDevin.usageLimits?.windows).toEqual([
-            {
-              id: DEVIN_RATE_LIMIT_WINDOW_ID,
-              kind: "session",
-              label: "Rate limit",
-              usedPercent: 0,
-            },
-          ]);
+          const initialFiber = yield* devin.snapshot.streamChanges.pipe(
+            Stream.filter((s) => s.installed),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          const ready = Option.getOrThrow(yield* Fiber.join(initialFiber));
+          expect(httpCalls).toBe(0);
+          expect(ready.usageLimits).toEqual({
+            checkedAt: "2026-11-22T03:09:00.000Z",
+            windows: [],
+            unavailable: { reason: "unsupported" },
+          });
 
-          const waitForPercent = (expectedPercent: number) =>
-            devin.snapshot.streamChanges.pipe(
-              Stream.filter(
-                (snapshot) => snapshot.usageLimits?.windows[0]?.usedPercent === expectedPercent,
-              ),
-              Stream.runHead,
-            );
-
-          // Live update from an attached server-side breaker (e.g. UsageLimitRecoveryWorker).
           const externalBreaker = createUsageLimitCircuitBreaker();
           yield* coordinator.attachUsageLimitBreaker(externalBreaker);
 
-          const limitedFiber = yield* waitForPercent(100).pipe(
+          const limitedFiber = yield* devin.snapshot.streamChanges.pipe(
+            Stream.filter(
+              (s) =>
+                s.usageLimits?.windows.some((w) => w.id === DEVIN_RATE_LIMIT_WINDOW_ID) === true,
+            ),
+            Stream.runHead,
             Effect.forkScoped({ startImmediately: true }),
           );
           externalBreaker.recordFailure({
@@ -1864,33 +2348,1794 @@ describe("AcpRegistryDriver Devin usage limits", () => {
             resetAt,
             nowMs: startMs,
           });
-          const limitedSnapshot = Option.getOrThrow(yield* Fiber.join(limitedFiber));
-          expect(limitedSnapshot.usageLimits?.windows).toEqual([
-            {
-              id: DEVIN_RATE_LIMIT_WINDOW_ID,
-              kind: "session",
-              label: "Rate limit",
-              usedPercent: 100,
-              resetsAt: resetAt,
-              modelIds: ["swe-2-high"],
-            },
-          ]);
+          const limited = Option.getOrThrow(yield* Fiber.join(limitedFiber));
+          expect(httpCalls).toBe(0);
+          expect(limited.usageLimits).toEqual({
+            checkedAt: "2026-11-22T03:09:00.000Z",
+            windows: [
+              {
+                id: DEVIN_RATE_LIMIT_WINDOW_ID,
+                kind: "session",
+                label: "Rate limit",
+                usedPercent: 100,
+                resetsAt: resetAt,
+                modelIds: ["swe-2-high"],
+              },
+            ],
+          });
 
-          // Advancing TestClock past resetAt clears the failure and reverts the snapshot to active.
-          const recoveredFiber = yield* waitForPercent(0).pipe(
+          const recoveredFiber = yield* devin.snapshot.streamChanges.pipe(
+            Stream.filter((s) => s.usageLimits?.unavailable?.reason === "unsupported"),
+            Stream.runHead,
             Effect.forkScoped({ startImmediately: true }),
           );
           yield* TestClock.adjust("7 minutes");
-          const recoveredSnapshot = Option.getOrThrow(yield* Fiber.join(recoveredFiber));
-          expect(recoveredSnapshot.usageLimits?.windows).toEqual([
-            {
-              id: DEVIN_RATE_LIMIT_WINDOW_ID,
-              kind: "session",
-              label: "Rate limit",
-              usedPercent: 0,
-            },
+          const recovered = Option.getOrThrow(yield* Fiber.join(recoveredFiber));
+          expect(httpCalls).toBe(0);
+          expect(recovered.usageLimits).toEqual({
+            checkedAt: "2026-11-22T03:09:00.000Z",
+            windows: [],
+            unavailable: { reason: "unsupported" },
+          });
+        }),
+      ).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "retains previous plan on same-account transient failure, clears on account change or 401 rejection, and prevents generic stale resurrection",
+    () => {
+      const files = new Map([[DEVIN_SYNTHETIC_CREDENTIALS, devinCredentialsToml("sk-ws-acct-a")]]);
+      let nextStatus = 200;
+      let nextBody = devinQuotaBody({ dailyRemaining: 70, weeklyRemaining: 30 });
+      const layer = makeDevinQuotaLayer({
+        files,
+        httpHandler: (request) =>
+          Effect.sync(() => jsonHttpResponse(request, nextStatus, nextBody)),
+      });
+
+      return Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-11-22T03:00:00.000Z"));
+          const devin = yield* AcpRegistryDriver.create({
+            instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+            displayName: "Devin",
+            enabled: true,
+            environment: [],
+            config: decodeSettings({ agentId: "devin" }),
+          }).pipe(
+            Effect.provideService(
+              AcpRegistrySupport.AcpRegistryCatalog,
+              readyNoProbeCatalog({
+                status: "ready",
+                agentId: "devin",
+                version: "1.0.0",
+                distribution: "binary",
+              }),
+            ),
+          );
+
+          const initialFiber = yield* devin.snapshot.streamChanges.pipe(
+            Stream.filter((s) => s.usageLimits?.windows.length === 2),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          const initial = Option.getOrThrow(yield* Fiber.join(initialFiber));
+          const acctAFingerprint = initial.usageLimits?.credentialFingerprint;
+          expect(acctAFingerprint).toBeTypeOf("string");
+          expect(initial.usageLimits?.checkedAt).toBe("2026-11-22T03:00:00.000Z");
+
+          // Same-account transient 500 preserves previous windows, fingerprint, and original timestamp.
+          yield* TestClock.adjust("2 minutes");
+          nextStatus = 500;
+          nextBody = '{"message":"transient outage"}';
+          const afterTransient = yield* devin.snapshot.refresh;
+          expect(afterTransient.usageLimits).toEqual(initial.usageLimits);
+
+          // Switching to Account B whose probe fails transiently clears Account A (no stale resurrection).
+          yield* TestClock.adjust("1 minute");
+          files.set(DEVIN_SYNTHETIC_CREDENTIALS, devinCredentialsToml("sk-ws-acct-b"));
+          const afterAccountBFailure = yield* devin.snapshot.refresh;
+          expect(afterAccountBFailure.usageLimits?.windows).toEqual([]);
+          expect(afterAccountBFailure.usageLimits?.unavailable?.reason).toBe("probeFailed");
+          expect(afterAccountBFailure.usageLimits?.credentialFingerprint).not.toBe(
+            acctAFingerprint,
+          );
+
+          // Account B succeeds, then is rejected with 401: clears Account B windows honestly.
+          yield* TestClock.adjust("1 minute");
+          nextStatus = 200;
+          nextBody = devinQuotaBody({ dailyRemaining: 90, weeklyRemaining: 85 });
+          const acctBOk = yield* devin.snapshot.refresh;
+          expect(acctBOk.usageLimits?.windows.map((w) => w.usedPercent)).toEqual([10, 15]);
+
+          yield* TestClock.adjust("1 minute");
+          nextStatus = 401;
+          nextBody = '{"code":"unauthenticated"}';
+          const acctBUnauthorized = yield* devin.snapshot.refresh;
+          expect(acctBUnauthorized.usageLimits?.windows).toEqual([]);
+          expect(acctBUnauthorized.usageLimits?.unavailable).toEqual({
+            reason: "probeFailed",
+            message: "Devin CLI login was rejected. Sign in again to read plan quota.",
+          });
+        }),
+      ).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "discards late quota results after auth invalidation and suppresses quota probes during invalidation",
+    () => {
+      const files = new Map([[DEVIN_SYNTHETIC_CREDENTIALS, devinCredentialsToml("sk-ws-acct-a")]]);
+      let httpCalls = 0;
+      const started = Deferred.makeUnsafe<void>();
+      const release = Deferred.makeUnsafe<void>();
+      const layer = makeDevinQuotaLayer({
+        files,
+        httpHandler: (request) =>
+          Effect.gen(function* () {
+            httpCalls += 1;
+            yield* Deferred.succeed(started, undefined);
+            yield* Deferred.await(release);
+            return jsonHttpResponse(
+              request,
+              200,
+              devinQuotaBody({ dailyRemaining: 20, weeklyRemaining: 10 }),
+            );
+          }),
+      });
+
+      return Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-11-22T03:00:00.000Z"));
+          const devin = yield* AcpRegistryDriver.create({
+            instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+            displayName: "Devin",
+            enabled: true,
+            environment: [],
+            config: decodeSettings({ agentId: "devin" }),
+          }).pipe(
+            Effect.provideService(
+              AcpRegistrySupport.AcpRegistryCatalog,
+              readyNoProbeCatalog({
+                status: "ready",
+                agentId: "devin",
+                version: "1.0.0",
+                distribution: "binary",
+              }),
+            ),
+          );
+
+          // Wait until the initial readiness check has sent its HTTP request and is suspended.
+          yield* Deferred.await(started);
+          expect(httpCalls).toBe(1);
+
+          // Start auth.invalidate while that request is still in flight.
+          const invalidateFiber = yield* (devin.auth?.invalidate ?? Effect.void).pipe(
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          // Now let the stale in-flight response resolve.
+          yield* Deferred.succeed(release, undefined);
+          yield* Fiber.join(invalidateFiber);
+
+          // Invalidation suppressed its own refresh probe (still 1 HTTP call) and discarded the stale response.
+          expect(httpCalls).toBe(1);
+          expect((yield* devin.snapshot.getSnapshot).usageLimits).toBeUndefined();
+
+          // A subsequent manual refresh loads the current plan, and logout clears it with 0 quota requests.
+          const refreshed = yield* devin.snapshot.refresh;
+          expect(httpCalls).toBe(2);
+          expect(refreshed.usageLimits?.windows.map((w) => w.id)).toEqual([
+            DEVIN_DAILY_QUOTA_WINDOW_ID,
+            DEVIN_WEEKLY_QUOTA_WINDOW_ID,
+          ]);
+          const logoutResult = yield* Effect.result(
+            devin.auth?.logout(Effect.void) ?? Effect.die("missing auth"),
+          );
+          expect(logoutResult._tag).toBe("Failure");
+          expect(httpCalls).toBe(2);
+          expect((yield* devin.snapshot.getSnapshot).usageLimits).toBeUndefined();
+        }),
+      ).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "preserves plan fingerprint, percentages, and timestamp across live rate-limit failures, refreshes, and expiry",
+    () => {
+      const files = new Map([[DEVIN_SYNTHETIC_CREDENTIALS, devinCredentialsToml("sk-ws-acct-a")]]);
+      let httpCalls = 0;
+      const layer = makeDevinQuotaLayer({
+        files,
+        httpHandler: (request) =>
+          Effect.sync(() => {
+            httpCalls += 1;
+            const dailyRemaining = httpCalls === 1 ? 75 : 60;
+            const weeklyRemaining = httpCalls === 1 ? 0 : 0;
+            return jsonHttpResponse(
+              request,
+              200,
+              devinQuotaBody({ dailyRemaining, weeklyRemaining }),
+            );
+          }),
+      });
+
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const startMs = Date.parse("2026-11-22T03:00:00.000Z");
+          const resetAt = "2026-11-22T03:10:00.000Z";
+          yield* TestClock.setTime(startMs);
+          const coordinator = yield* AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator;
+          const devinId = ProviderInstanceId.make("acpRegistry_devin");
+
+          const devin = yield* AcpRegistryDriver.create({
+            instanceId: devinId,
+            displayName: "Devin",
+            enabled: true,
+            environment: [],
+            config: decodeSettings({ agentId: "devin" }),
+          }).pipe(
+            Effect.provideService(
+              AcpRegistrySupport.AcpRegistryCatalog,
+              readyNoProbeCatalog({
+                status: "ready",
+                agentId: "devin",
+                version: "1.0.0",
+                distribution: "binary",
+              }),
+            ),
+          );
+
+          const initialFiber = yield* devin.snapshot.streamChanges.pipe(
+            Stream.filter((s) => s.usageLimits?.windows.length === 2),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          const initial = Option.getOrThrow(yield* Fiber.join(initialFiber));
+          const fingerprint = initial.usageLimits?.credentialFingerprint;
+          expect(httpCalls).toBe(1);
+
+          const externalBreaker = createUsageLimitCircuitBreaker();
+          yield* coordinator.attachUsageLimitBreaker(externalBreaker);
+
+          // Advance 2 minutes and record a model-scoped failure: 0 HTTP requests, plan timestamp preserved.
+          yield* TestClock.adjust("2 minutes");
+          const limitedFiber = yield* devin.snapshot.streamChanges.pipe(
+            Stream.filter((s) => s.usageLimits?.windows.length === 3),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          externalBreaker.recordFailure({
+            instanceId: devinId,
+            model: "claude-opus",
+            resetAt,
+            nowMs: startMs + 2 * 60_000,
+          });
+          const limited = Option.getOrThrow(yield* Fiber.join(limitedFiber));
+          expect(httpCalls).toBe(1);
+          expect(limited.usageLimits?.checkedAt).toBe("2026-11-22T03:00:00.000Z");
+          expect(limited.usageLimits?.credentialFingerprint).toBe(fingerprint);
+          expect(
+            limited.usageLimits?.windows.map((w) => [w.id, w.usedPercent, w.modelIds]),
+          ).toEqual([
+            [DEVIN_DAILY_QUOTA_WINDOW_ID, 25, undefined],
+            [DEVIN_RATE_LIMIT_WINDOW_ID, 100, ["claude-opus"]],
+            [DEVIN_WEEKLY_QUOTA_WINDOW_ID, 100, undefined],
+          ]);
+
+          // Manual refresh during active failure updates plan windows while keeping active rate limit.
+          yield* TestClock.adjust("2 minutes");
+          const refreshedWhileLimited = yield* devin.snapshot.refresh;
+          expect(httpCalls).toBe(2);
+          expect(refreshedWhileLimited.usageLimits?.checkedAt).toBe("2026-11-22T03:04:00.000Z");
+          expect(refreshedWhileLimited.usageLimits?.credentialFingerprint).toBe(fingerprint);
+          expect(
+            refreshedWhileLimited.usageLimits?.windows.map((w) => [w.id, w.usedPercent]),
+          ).toEqual([
+            [DEVIN_DAILY_QUOTA_WINDOW_ID, 40],
+            [DEVIN_RATE_LIMIT_WINDOW_ID, 100],
+            [DEVIN_WEEKLY_QUOTA_WINDOW_ID, 100],
+          ]);
+
+          // Expiry removes only devin-rate-limit with 0 HTTP requests and keeps plan timestamp/fingerprint.
+          const expiredFiber = yield* devin.snapshot.streamChanges.pipe(
+            Stream.filter((s) => s.usageLimits?.windows.length === 2),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* TestClock.adjust("6 minutes");
+          const afterExpiry = Option.getOrThrow(yield* Fiber.join(expiredFiber));
+          expect(httpCalls).toBe(2);
+          expect(afterExpiry.usageLimits?.checkedAt).toBe("2026-11-22T03:04:00.000Z");
+          expect(afterExpiry.usageLimits?.credentialFingerprint).toBe(fingerprint);
+          expect(afterExpiry.usageLimits?.windows.map((w) => [w.id, w.usedPercent])).toEqual([
+            [DEVIN_DAILY_QUOTA_WINDOW_ID, 40],
+            [DEVIN_WEEKLY_QUOTA_WINDOW_ID, 100],
           ]);
         }),
-      ).pipe(Effect.provide(driverLayer)),
+      ).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "prevents an in-flight 401 from overwriting a confirmed login while still clearing on a current-generation 401",
+    () => {
+      const files = new Map([[DEVIN_SYNTHETIC_CREDENTIALS, devinCredentialsToml("sk-ws-acct-a")]]);
+      let httpCalls = 0;
+      let nextStatus = 200;
+      let pauseFirstConfirm = true;
+      const oldRequestStarted = Deferred.makeUnsafe<void>();
+      const releaseOld401 = Deferred.makeUnsafe<void>();
+      const authPersisted = Deferred.makeUnsafe<void>();
+      const releaseAuthPersist = Deferred.makeUnsafe<void>();
+
+      const layer = makeDevinQuotaLayer({
+        files,
+        onAfterPersist: (filePath, data) =>
+          Effect.gen(function* () {
+            if (!pauseFirstConfirm || !filePath.includes("acp-auth-")) return;
+            const parsed = JSON.parse(data) as { readonly authenticated?: boolean };
+            if (parsed.authenticated !== true) return;
+            pauseFirstConfirm = false;
+            yield* Deferred.succeed(authPersisted, undefined);
+            yield* Deferred.await(releaseAuthPersist);
+          }),
+        httpHandler: (request) =>
+          Effect.gen(function* () {
+            httpCalls += 1;
+            if (httpCalls === 1) {
+              yield* Deferred.succeed(oldRequestStarted, undefined);
+              yield* Deferred.await(releaseOld401);
+              return jsonHttpResponse(request, 401, '{"code":"unauthenticated"}');
+            }
+            if (nextStatus === 401) {
+              return jsonHttpResponse(request, 401, '{"code":"unauthenticated"}');
+            }
+            return jsonHttpResponse(
+              request,
+              200,
+              devinQuotaBody({ dailyRemaining: 88, weeklyRemaining: 66 }),
+            );
+          }),
+      });
+
+      const readPersistedAuth = () => {
+        const entry = [...files.entries()].find(([filePath]) => filePath.includes("acp-auth-"));
+        return entry
+          ? (JSON.parse(entry[1]) as { readonly authenticated?: boolean }).authenticated
+          : undefined;
+      };
+
+      return Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-11-22T03:00:00.000Z"));
+          let capturedOnChanged: ((authenticated: boolean) => Effect.Effect<void>) | undefined;
+          const originalMakeAuth = AcpRegistryAuth.makeAcpRegistryAuth;
+          yield* Effect.acquireRelease(
+            Effect.sync(() =>
+              vi.spyOn(AcpRegistryAuth, "makeAcpRegistryAuth").mockImplementation((options) => {
+                if (capturedOnChanged === undefined) {
+                  capturedOnChanged = options.onChanged;
+                }
+                return originalMakeAuth(options);
+              }),
+            ),
+            (spy) =>
+              Effect.sync(() => {
+                spy.mockRestore();
+              }),
+          );
+
+          const createDevin = () =>
+            AcpRegistryDriver.create({
+              instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+              displayName: "Devin",
+              enabled: true,
+              environment: [],
+              config: decodeSettings({ agentId: "devin" }),
+            }).pipe(
+              Effect.provideService(
+                AcpRegistrySupport.AcpRegistryCatalog,
+                readyNoProbeCatalog({
+                  status: "ready",
+                  agentId: "devin",
+                  version: "1.0.0",
+                  distribution: "binary",
+                }),
+              ),
+            );
+
+          const devin = yield* createDevin();
+          yield* Deferred.await(oldRequestStarted);
+          expect(capturedOnChanged).toBeDefined();
+
+          files.set(DEVIN_SYNTHETIC_CREDENTIALS, devinCredentialsToml("sk-ws-acct-b"));
+          const loginFiber = yield* capturedOnChanged!(true).pipe(
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* Deferred.await(authPersisted);
+
+          // Release the stale in-flight 401 while confirmation persistence is paused.
+          yield* Deferred.succeed(releaseOld401, undefined);
+          yield* TestClock.adjust(0);
+          yield* Deferred.succeed(releaseAuthPersist, undefined);
+          yield* Fiber.join(loginFiber);
+          yield* TestClock.adjust(0);
+
+          const live = yield* devin.snapshot.getSnapshot;
+          expect(live.auth.status).toBe("authenticated");
+          expect(readPersistedAuth()).toBe(true);
+          expect(live.usageLimits?.windows.map((w) => [w.id, w.usedPercent])).toEqual([
+            [DEVIN_DAILY_QUOTA_WINDOW_ID, 12],
+            [DEVIN_WEEKLY_QUOTA_WINDOW_ID, 34],
+          ]);
+
+          // Persisted confirmation survives recreating the driver instance.
+          const recreated = yield* createDevin();
+          const recreatedSnapshot = yield* recreated.snapshot.refresh;
+          expect(recreatedSnapshot.auth.status).toBe("authenticated");
+
+          // A current-generation 401 must still clear confirmation live and on disk.
+          nextStatus = 401;
+          const afterCurrent401 = yield* devin.snapshot.refresh;
+          expect(afterCurrent401.usageLimits?.windows).toEqual([]);
+          expect(afterCurrent401.usageLimits?.unavailable?.reason).toBe("probeFailed");
+          expect(afterCurrent401.auth.status).toBe("unknown");
+          expect(readPersistedAuth()).toBe(false);
+
+          const afterClearRecreated = yield* createDevin();
+          const afterClearSnapshot = yield* afterClearRecreated.snapshot.refresh;
+          expect(afterClearSnapshot.auth.status).toBe("unknown");
+        }),
+      ).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "fences stale background ACP discovery across confirmed login and reversed persistence while retaining current rejections and ordinary probe failures",
+    () => {
+      const files = new Map([[DEVIN_SYNTHETIC_CREDENTIALS, devinCredentialsToml("sk-ws-acct-a")]]);
+      let pauseAuthValue: boolean | null = true;
+      let nextQuota = { dailyRemaining: 88, weeklyRemaining: 66 };
+      const oldDiscoveryStarted = Deferred.makeUnsafe<void>();
+      const releaseOldDiscovery = Deferred.makeUnsafe<void>();
+      const trueAuthPersisted = Deferred.makeUnsafe<void>();
+      const releaseTrueAuthPersist = Deferred.makeUnsafe<void>();
+      const falseAuthPersisted = Deferred.makeUnsafe<void>();
+      const releaseFalseAuthPersist = Deferred.makeUnsafe<void>();
+
+      let probeCallCount = 0;
+      let armedProbe:
+        | {
+            readonly outcome: "authentication_failed" | "probe_failed";
+            readonly message: string;
+            readonly completed?: Deferred.Deferred<void>;
+          }
+        | undefined;
+
+      const layer = makeDevinQuotaLayer({
+        files,
+        onAfterPersist: (filePath, data) =>
+          Effect.gen(function* () {
+            if (!filePath.includes("acp-auth-")) return;
+            const parsed = JSON.parse(data) as { readonly authenticated?: boolean };
+            if (pauseAuthValue === true && parsed.authenticated === true) {
+              pauseAuthValue = null;
+              yield* Deferred.succeed(trueAuthPersisted, undefined);
+              yield* Deferred.await(releaseTrueAuthPersist);
+            } else if (pauseAuthValue === false && parsed.authenticated === false) {
+              pauseAuthValue = null;
+              yield* Deferred.succeed(falseAuthPersisted, undefined);
+              yield* Deferred.await(releaseFalseAuthPersist);
+            }
+          }),
+        httpHandler: (request) =>
+          Effect.sync(() => jsonHttpResponse(request, 200, devinQuotaBody(nextQuota))),
+      });
+
+      const readPersistedAuth = () => {
+        const entry = [...files.entries()].find(([filePath]) => filePath.includes("acp-auth-"));
+        return entry
+          ? (JSON.parse(entry[1]) as { readonly authenticated?: boolean }).authenticated
+          : undefined;
+      };
+
+      return Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-11-22T03:00:00.000Z"));
+          let capturedOnChanged: ((authenticated: boolean) => Effect.Effect<void>) | undefined;
+          const originalMakeAuth = AcpRegistryAuth.makeAcpRegistryAuth;
+          yield* Effect.acquireRelease(
+            Effect.sync(() =>
+              vi.spyOn(AcpRegistryAuth, "makeAcpRegistryAuth").mockImplementation((options) => {
+                if (capturedOnChanged === undefined) {
+                  capturedOnChanged = options.onChanged;
+                }
+                return originalMakeAuth(options);
+              }),
+            ),
+            (spy) =>
+              Effect.sync(() => {
+                spy.mockRestore();
+              }),
+          );
+          yield* Effect.acquireRelease(
+            Effect.sync(() =>
+              vi.spyOn(AcpRegistryProbe, "probeAcpRegistryConfiguration").mockImplementation(() =>
+                Effect.gen(function* () {
+                  probeCallCount += 1;
+                  if (probeCallCount === 1) {
+                    yield* Deferred.succeed(oldDiscoveryStarted, undefined);
+                    yield* Deferred.await(releaseOldDiscovery);
+                    return yield* new AcpRegistryOperationError({
+                      reason: "authentication_failed",
+                      message: "Stale login expired",
+                    });
+                  }
+                  const armed = armedProbe;
+                  armedProbe = undefined;
+                  if (armed) {
+                    if (armed.completed) {
+                      yield* Deferred.succeed(armed.completed, undefined);
+                    }
+                    return yield* new AcpRegistryOperationError({
+                      reason: armed.outcome,
+                      message: armed.message,
+                    });
+                  }
+                  return yield* new AcpRegistryOperationError({
+                    reason: "probe_failed",
+                    message: "probe skipped in test",
+                  });
+                }),
+              ),
+            ),
+            (spy) =>
+              Effect.sync(() => {
+                spy.mockRestore();
+              }),
+          );
+
+          const createDevin = () =>
+            AcpRegistryDriver.create({
+              instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+              displayName: "Devin",
+              enabled: true,
+              environment: [],
+              config: decodeSettings({ agentId: "devin" }),
+            }).pipe(
+              Effect.provideService(
+                AcpRegistrySupport.AcpRegistryCatalog,
+                readyNoProbeCatalog({
+                  status: "ready",
+                  agentId: "devin",
+                  version: "1.0.0",
+                  distribution: "binary",
+                }),
+              ),
+            );
+
+          const checkRecreatedAuth = () =>
+            Effect.scoped(
+              Effect.gen(function* () {
+                const recreated = yield* createDevin();
+                return (yield* recreated.snapshot.refresh).auth.status;
+              }),
+            );
+
+          const devin = yield* createDevin();
+          yield* Deferred.await(oldDiscoveryStarted);
+          expect(capturedOnChanged).toBeDefined();
+
+          // Track published snapshots to ensure no stale unauthenticated state is broadcast after login begins.
+          const publishedAfterLogin: Array<ServerProvider> = [];
+          let recordPublished = false;
+          yield* Stream.runForEach(devin.snapshot.streamChanges, (snap) =>
+            Effect.sync(() => {
+              if (recordPublished) publishedAfterLogin.push(snap);
+            }),
+          ).pipe(Effect.forkScoped({ startImmediately: true }));
+
+          // 1) Stale discovery authentication_failed lands while confirmed login persistence is paused.
+          files.set(DEVIN_SYNTHETIC_CREDENTIALS, devinCredentialsToml("sk-ws-acct-b"));
+          nextQuota = { dailyRemaining: 88, weeklyRemaining: 66 };
+          recordPublished = true;
+          const loginFiber = yield* capturedOnChanged!(true).pipe(
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* Deferred.await(trueAuthPersisted);
+
+          yield* Deferred.succeed(releaseOldDiscovery, undefined);
+          yield* TestClock.adjust(0);
+          yield* Deferred.succeed(releaseTrueAuthPersist, undefined);
+          yield* Fiber.join(loginFiber);
+          yield* TestClock.adjust(0);
+
+          expect(publishedAfterLogin.some((s) => s.auth.status === "unauthenticated")).toBe(false);
+          const liveAfterLogin = yield* devin.snapshot.getSnapshot;
+          expect(liveAfterLogin.auth.status).toBe("authenticated");
+          expect(readPersistedAuth()).toBe(true);
+          expect(liveAfterLogin.usageLimits?.windows.map((w) => [w.id, w.usedPercent])).toEqual([
+            [DEVIN_DAILY_QUOTA_WINDOW_ID, 12],
+            [DEVIN_WEEKLY_QUOTA_WINDOW_ID, 34],
+          ]);
+          expect(yield* checkRecreatedAuth()).toBe("authenticated");
+
+          // 2) Reversed order: an accepted false persistence is paused before a new login starts.
+          pauseAuthValue = false;
+          armedProbe = {
+            outcome: "authentication_failed",
+            message: "Prior session expired",
+          };
+          yield* devin.snapshot.refresh;
+          yield* Deferred.await(falseAuthPersisted);
+
+          publishedAfterLogin.length = 0;
+          files.set(DEVIN_SYNTHETIC_CREDENTIALS, devinCredentialsToml("sk-ws-acct-c"));
+          nextQuota = { dailyRemaining: 80, weeklyRemaining: 60 };
+          const reversedLoginFiber = yield* capturedOnChanged!(true).pipe(
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* TestClock.adjust(0);
+          yield* Deferred.succeed(releaseFalseAuthPersist, undefined);
+          yield* Fiber.join(reversedLoginFiber);
+          yield* TestClock.adjust(0);
+
+          expect(publishedAfterLogin.some((s) => s.auth.status === "unauthenticated")).toBe(false);
+          const liveAfterReversedLogin = yield* devin.snapshot.getSnapshot;
+          expect(liveAfterReversedLogin.auth.status).toBe("authenticated");
+          expect(readPersistedAuth()).toBe(true);
+          expect(
+            liveAfterReversedLogin.usageLimits?.windows.map((w) => [w.id, w.usedPercent]),
+          ).toEqual([
+            [DEVIN_DAILY_QUOTA_WINDOW_ID, 20],
+            [DEVIN_WEEKLY_QUOTA_WINDOW_ID, 40],
+          ]);
+          expect(yield* checkRecreatedAuth()).toBe("authenticated");
+
+          // 3) A current-generation discovery authentication_failed still clears auth, persistence, and plan.
+          const currentRejectFiber = yield* devin.snapshot.streamChanges.pipe(
+            Stream.filter((s) => s.auth.status === "unauthenticated"),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          armedProbe = {
+            outcome: "authentication_failed",
+            message: "Current session revoked",
+          };
+          yield* devin.snapshot.refresh;
+          const rejectedSnapshot = Option.getOrThrow(yield* Fiber.join(currentRejectFiber));
+          expect(rejectedSnapshot.auth.status).toBe("unauthenticated");
+          expect(rejectedSnapshot.usageLimits).toBeUndefined();
+          expect((yield* devin.snapshot.getSnapshot).auth.status).toBe("unauthenticated");
+          expect((yield* devin.snapshot.getSnapshot).usageLimits).toBeUndefined();
+          expect(readPersistedAuth()).toBe(false);
+          expect(yield* checkRecreatedAuth()).toBe("unknown");
+
+          // 4) Ordinary probe_failed preserves confirmed authentication and plan windows.
+          files.set(DEVIN_SYNTHETIC_CREDENTIALS, devinCredentialsToml("sk-ws-acct-d"));
+          nextQuota = { dailyRemaining: 75, weeklyRemaining: 55 };
+          yield* capturedOnChanged!(true);
+          yield* TestClock.adjust(0);
+          expect(readPersistedAuth()).toBe(true);
+
+          const ordinaryProbeCompleted = Deferred.makeUnsafe<void>();
+          armedProbe = {
+            outcome: "probe_failed",
+            message: "Transient probe timeout",
+            completed: ordinaryProbeCompleted,
+          };
+          yield* devin.snapshot.refresh;
+          yield* Deferred.await(ordinaryProbeCompleted);
+          yield* TestClock.adjust(0);
+
+          const liveAfterProbeFailure = yield* devin.snapshot.getSnapshot;
+          expect(liveAfterProbeFailure.auth.status).toBe("authenticated");
+          expect(readPersistedAuth()).toBe(true);
+          expect(
+            liveAfterProbeFailure.usageLimits?.windows.map((w) => [w.id, w.usedPercent]),
+          ).toEqual([
+            [DEVIN_DAILY_QUOTA_WINDOW_ID, 25],
+            [DEVIN_WEEKLY_QUOTA_WINDOW_ID, 45],
+          ]);
+          expect(yield* checkRecreatedAuth()).toBe("authenticated");
+        }),
+      ).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "publishes cleared usageLimits on streamChanges when auth or session-management logout fails while preserving the failure",
+    () => {
+      const files = new Map([[DEVIN_SYNTHETIC_CREDENTIALS, devinCredentialsToml("sk-ws-acct-a")]]);
+      let httpCalls = 0;
+      const layer = makeDevinQuotaLayer({
+        files,
+        httpHandler: (request) =>
+          Effect.sync(() => {
+            httpCalls += 1;
+            return jsonHttpResponse(
+              request,
+              200,
+              devinQuotaBody({ dailyRemaining: 70, weeklyRemaining: 50 }),
+            );
+          }),
+      });
+
+      return Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-11-22T03:00:00.000Z"));
+          const devin = yield* AcpRegistryDriver.create({
+            instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+            displayName: "Devin",
+            enabled: true,
+            environment: [],
+            config: decodeSettings({ agentId: "devin" }),
+          }).pipe(
+            Effect.provideService(
+              AcpRegistrySupport.AcpRegistryCatalog,
+              readyNoProbeCatalog({
+                status: "ready",
+                agentId: "devin",
+                version: "1.0.0",
+                distribution: "binary",
+              }),
+            ),
+          );
+
+          const initialFiber = yield* devin.snapshot.streamChanges.pipe(
+            Stream.filter((s) => s.usageLimits?.windows.length === 2),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          Option.getOrThrow(yield* Fiber.join(initialFiber));
+          expect(httpCalls).toBe(1);
+
+          // Failed auth.logout must broadcast cleared usageLimits and preserve the failure.
+          const clearedByAuthLogoutFiber = yield* devin.snapshot.streamChanges.pipe(
+            Stream.filter((s) => s.usageLimits === undefined),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          const authLogoutResult = yield* Effect.result(
+            devin.auth?.logout(Effect.void) ?? Effect.die("missing auth"),
+          );
+          expect(authLogoutResult._tag).toBe("Failure");
+          const clearedByAuthLogout = Option.getOrThrow(
+            yield* Fiber.join(clearedByAuthLogoutFiber),
+          );
+          expect(clearedByAuthLogout.usageLimits).toBeUndefined();
+          expect(httpCalls).toBe(1);
+
+          // Reload plan windows, then verify failed acpSessionManagement.logout also broadcasts cleared usageLimits.
+          const reloaded = yield* devin.snapshot.refresh;
+          expect(reloaded.usageLimits?.windows.length).toBe(2);
+          expect(httpCalls).toBe(2);
+
+          const clearedBySessionLogoutFiber = yield* devin.snapshot.streamChanges.pipe(
+            Stream.filter((s) => s.usageLimits === undefined),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          const sessionLogoutResult = yield* Effect.result(
+            devin.acpSessionManagement?.logout("/synthetic-cwd") ??
+              Effect.die("missing acpSessionManagement"),
+          );
+          expect(sessionLogoutResult._tag).toBe("Failure");
+          const clearedBySessionLogout = Option.getOrThrow(
+            yield* Fiber.join(clearedBySessionLogoutFiber),
+          );
+          expect(clearedBySessionLogout.usageLimits).toBeUndefined();
+          expect(httpCalls).toBe(2);
+        }),
+      ).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "refreshes cleared auth and usageLimits under quota suppression on successful auth and session-management logout",
+    () => {
+      const files = new Map([[DEVIN_SYNTHETIC_CREDENTIALS, devinCredentialsToml("sk-ws-acct-a")]]);
+      let httpCalls = 0;
+      let logoutCalls = 0;
+      let allowLogoutResolve = false;
+      const layer = makeDevinQuotaLayer({
+        files,
+        httpHandler: (request) =>
+          Effect.sync(() => {
+            httpCalls += 1;
+            return jsonHttpResponse(
+              request,
+              200,
+              devinQuotaBody({ dailyRemaining: 70, weeklyRemaining: 50 }),
+            );
+          }),
+      });
+
+      const readPersistedAuth = () => {
+        const entry = [...files.entries()].find(([filePath]) => filePath.includes("acp-auth-"));
+        return entry
+          ? (JSON.parse(entry[1]) as { readonly authenticated?: boolean }).authenticated
+          : undefined;
+      };
+
+      return Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-11-22T03:00:00.000Z"));
+          let capturedOnChanged: ((authenticated: boolean) => Effect.Effect<void>) | undefined;
+          const originalMakeAuth = AcpRegistryAuth.makeAcpRegistryAuth;
+          yield* Effect.acquireRelease(
+            Effect.sync(() =>
+              vi.spyOn(AcpRegistryAuth, "makeAcpRegistryAuth").mockImplementation((options) => {
+                if (capturedOnChanged === undefined) {
+                  capturedOnChanged = options.onChanged;
+                }
+                return originalMakeAuth(options);
+              }),
+            ),
+            (spy) =>
+              Effect.sync(() => {
+                spy.mockRestore();
+              }),
+          );
+          const syntheticRuntime = {
+            handleElicitation: () => Effect.void,
+            logout: Effect.sync(() => {
+              logoutCalls += 1;
+              return {};
+            }),
+          } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+          yield* Effect.acquireRelease(
+            Effect.sync(() =>
+              vi
+                .spyOn(AcpSessionRuntime, "layer")
+                .mockImplementation(() =>
+                  Layer.succeed(AcpSessionRuntime.AcpSessionRuntime, syntheticRuntime),
+                ),
+            ),
+            (spy) =>
+              Effect.sync(() => {
+                spy.mockRestore();
+              }),
+          );
+
+          const baseCatalog = readyNoProbeCatalog({
+            status: "ready",
+            agentId: "devin",
+            version: "1.0.0",
+            distribution: "binary",
+          });
+          const catalog: AcpRegistrySupport.AcpRegistryCatalog["Service"] = {
+            ...baseCatalog,
+            resolve: (settings, cwd, environment) =>
+              Effect.suspend(() =>
+                allowLogoutResolve
+                  ? Effect.succeed({
+                      distribution: "binary" as const,
+                      spawn: {
+                        command: "/synthetic/devin",
+                        args: [],
+                        env: {},
+                      },
+                    })
+                  : baseCatalog.resolve(settings, cwd, environment),
+              ),
+          };
+
+          const devin = yield* AcpRegistryDriver.create({
+            instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+            displayName: "Devin",
+            enabled: true,
+            environment: [],
+            config: decodeSettings({ agentId: "devin" }),
+          }).pipe(Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog));
+
+          const initialFiber = yield* devin.snapshot.streamChanges.pipe(
+            Stream.filter((s) => s.usageLimits?.windows.length === 2),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          Option.getOrThrow(yield* Fiber.join(initialFiber));
+          expect(httpCalls).toBe(1);
+          expect(capturedOnChanged).toBeDefined();
+
+          const emitted: ServerProvider[] = [];
+          yield* devin.snapshot.streamChanges.pipe(
+            Stream.runForEach((next) =>
+              Effect.sync(() => {
+                emitted.push(next);
+              }),
+            ),
+            Effect.forkScoped({ startImmediately: true }),
+          );
+
+          yield* capturedOnChanged!(true);
+          yield* TestClock.adjust(0);
+          const confirmedBeforeAuthLogout = yield* devin.snapshot.getSnapshot;
+          expect(confirmedBeforeAuthLogout.auth.status).toBe("authenticated");
+          expect(confirmedBeforeAuthLogout.usageLimits?.windows.length).toBe(2);
+          expect(readPersistedAuth()).toBe(true);
+          const callsBeforeAuthLogout = httpCalls;
+          emitted.length = 0;
+
+          // Successful auth.logout clears auth and plan with zero extra quota requests.
+          allowLogoutResolve = true;
+          yield* devin.auth?.logout(Effect.void) ?? Effect.die("missing auth");
+          allowLogoutResolve = false;
+          yield* TestClock.adjust(0);
+          expect(emitted.length).toBeGreaterThan(0);
+          const authLogoutLast = emitted.at(-1)!;
+          expect(authLogoutLast.auth.status).toBe("unknown");
+          expect(authLogoutLast.usageLimits).toBeUndefined();
+          const currentAfterAuthLogout = yield* devin.snapshot.getSnapshot;
+          expect(currentAfterAuthLogout.auth.status).toBe("unknown");
+          expect(currentAfterAuthLogout.usageLimits).toBeUndefined();
+          expect(readPersistedAuth()).toBe(false);
+          expect(httpCalls).toBe(callsBeforeAuthLogout);
+          expect(logoutCalls).toBe(1);
+
+          // Re-confirm login, then verify successful acpSessionManagement.logout refreshes cleared auth and plan.
+          yield* capturedOnChanged!(true);
+          yield* TestClock.adjust(0);
+          const confirmedBeforeSessionLogout = yield* devin.snapshot.getSnapshot;
+          expect(confirmedBeforeSessionLogout.auth.status).toBe("authenticated");
+          expect(confirmedBeforeSessionLogout.usageLimits?.windows.length).toBe(2);
+          expect(readPersistedAuth()).toBe(true);
+          const callsBeforeSessionLogout = httpCalls;
+          emitted.length = 0;
+
+          allowLogoutResolve = true;
+          yield* (
+            devin.acpSessionManagement?.logout("/synthetic-cwd") ??
+              Effect.die("missing acpSessionManagement")
+          );
+          allowLogoutResolve = false;
+          yield* TestClock.adjust(0);
+          expect(emitted.length).toBeGreaterThan(0);
+          const sessionLogoutLast = emitted.at(-1)!;
+          expect(sessionLogoutLast.auth.status).toBe("unknown");
+          expect(sessionLogoutLast.usageLimits).toBeUndefined();
+          const currentAfterSessionLogout = yield* devin.snapshot.getSnapshot;
+          expect(currentAfterSessionLogout.auth.status).toBe("unknown");
+          expect(currentAfterSessionLogout.usageLimits).toBeUndefined();
+          expect(readPersistedAuth()).toBe(false);
+          expect(httpCalls).toBe(callsBeforeSessionLogout);
+          expect(logoutCalls).toBe(2);
+        }),
+      ).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "sets explicit usageProviderKind on registry Devin, arbitrary local windowless Devin, and generic ACP snapshots",
+    () => {
+      const files = new Map<string, string>();
+      const layer = makeDevinQuotaLayer({
+        files,
+        httpHandler: (request) =>
+          Effect.die(new Error(`Unexpected quota HTTP call: ${request.url}`)),
+      });
+
+      return Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-11-22T03:00:00.000Z"));
+          const registryDevin = yield* AcpRegistryDriver.create({
+            instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+            displayName: "Devin",
+            enabled: true,
+            environment: [],
+            config: decodeSettings({ agentId: "devin" }),
+          }).pipe(
+            Effect.provideService(
+              AcpRegistrySupport.AcpRegistryCatalog,
+              readyNoProbeCatalog({
+                status: "ready",
+                agentId: "devin",
+                version: "1.0.0",
+                distribution: "binary",
+              }),
+            ),
+          );
+          const localDevin = yield* AcpRegistryDriver.create({
+            instanceId: ProviderInstanceId.make("acpRegistry_custom_box"),
+            displayName: "My Local Agent",
+            enabled: true,
+            environment: [],
+            config: decodeSettings({
+              source: "local",
+              agentId: "custom-local",
+              commandPath: "/opt/devin/bin/devin",
+            }),
+          }).pipe(
+            Effect.provideService(
+              AcpRegistrySupport.AcpRegistryCatalog,
+              readyNoProbeCatalog({
+                status: "ready",
+                agentId: "custom-local",
+                version: null,
+                distribution: "local",
+              }),
+            ),
+          );
+          const genericAcp = yield* AcpRegistryDriver.create({
+            instanceId: ProviderInstanceId.make("acpRegistry_other"),
+            displayName: "Other ACP",
+            enabled: true,
+            environment: [],
+            config: decodeSettings({ agentId: "other-acp" }),
+          }).pipe(
+            Effect.provideService(
+              AcpRegistrySupport.AcpRegistryCatalog,
+              readyNoProbeCatalog({
+                status: "ready",
+                agentId: "other-acp",
+                version: "2.0.0",
+                distribution: "binary",
+              }),
+            ),
+          );
+
+          const registrySnapshot = yield* registryDevin.snapshot.refresh;
+          expect(registrySnapshot.driver).toBe("acpRegistry");
+          expect(registrySnapshot.usageProviderKind).toBe("devin");
+
+          const localSnapshot = yield* localDevin.snapshot.refresh;
+          expect(localSnapshot.driver).toBe("acpRegistry");
+          expect(localSnapshot.usageProviderKind).toBe("devin");
+          expect(localSnapshot.usageLimits).toEqual({
+            checkedAt: "2026-11-22T03:00:00.000Z",
+            windows: [],
+            unavailable: { reason: "unsupported" },
+          });
+
+          const genericSnapshot = yield* genericAcp.snapshot.refresh;
+          expect(genericSnapshot.driver).toBe("acpRegistry");
+          expect(genericSnapshot.usageProviderKind).toBe("acpRegistry");
+          expect(genericSnapshot.usageLimits).toBeUndefined();
+        }),
+      ).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "fences delayed failure-store lookups across failed and successful auth and session-management logout without extra quota probes",
+    () => {
+      const files = new Map([[DEVIN_SYNTHETIC_CREDENTIALS, devinCredentialsToml("sk-ws-acct-a")]]);
+      let httpCalls = 0;
+      let allowLogoutResolve = false;
+      const layer = makeDevinQuotaLayer({
+        files,
+        httpHandler: (request) =>
+          Effect.sync(() => {
+            httpCalls += 1;
+            return jsonHttpResponse(
+              request,
+              200,
+              devinQuotaBody({ dailyRemaining: 70, weeklyRemaining: 50 }),
+            );
+          }),
+      });
+
+      const collectUntil = (
+        queue: Queue.Queue<ServerProvider>,
+        predicate: (snapshot: ServerProvider) => boolean,
+      ) =>
+        Effect.gen(function* () {
+          const seen: Array<ServerProvider> = [];
+          while (true) {
+            const next = yield* Queue.take(queue);
+            seen.push(next);
+            if (predicate(next)) {
+              return seen;
+            }
+          }
+        });
+
+      const hasCommand = (snapshot: ServerProvider, name: string) =>
+        snapshot.slashCommands?.some((command) => command.name === name) === true;
+
+      return Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-11-22T03:00:00.000Z"));
+          let capturedOnChanged: ((authenticated: boolean) => Effect.Effect<void>) | undefined;
+          const originalMakeAuth = AcpRegistryAuth.makeAcpRegistryAuth;
+          yield* Effect.acquireRelease(
+            Effect.sync(() =>
+              vi.spyOn(AcpRegistryAuth, "makeAcpRegistryAuth").mockImplementation((options) => {
+                if (capturedOnChanged === undefined) {
+                  capturedOnChanged = options.onChanged;
+                }
+                return originalMakeAuth(options);
+              }),
+            ),
+            (spy) =>
+              Effect.sync(() => {
+                spy.mockRestore();
+              }),
+          );
+          const syntheticRuntime = {
+            handleElicitation: () => Effect.void,
+            logout: Effect.succeed({}),
+          } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+          yield* Effect.acquireRelease(
+            Effect.sync(() =>
+              vi
+                .spyOn(AcpSessionRuntime, "layer")
+                .mockImplementation(() =>
+                  Layer.succeed(AcpSessionRuntime.AcpSessionRuntime, syntheticRuntime),
+                ),
+            ),
+            (spy) =>
+              Effect.sync(() => {
+                spy.mockRestore();
+              }),
+          );
+
+          const baseCoordinator =
+            yield* AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator;
+          let armedPause:
+            | {
+                readonly started: Deferred.Deferred<void>;
+                readonly release: Deferred.Deferred<void>;
+              }
+            | undefined;
+          const coordinator: AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator["Service"] =
+            {
+              ...baseCoordinator,
+              getUsageLimitFailures: (instanceId, nowMs) =>
+                Effect.gen(function* () {
+                  const pause = armedPause;
+                  if (pause !== undefined) {
+                    armedPause = undefined;
+                    yield* Deferred.succeed(pause.started, undefined);
+                    yield* Deferred.await(pause.release);
+                  }
+                  return yield* baseCoordinator.getUsageLimitFailures(instanceId, nowMs);
+                }),
+            };
+
+          const baseCatalog = readyNoProbeCatalog({
+            status: "ready",
+            agentId: "devin",
+            version: "1.0.0",
+            distribution: "binary",
+          });
+          const catalog: AcpRegistrySupport.AcpRegistryCatalog["Service"] = {
+            ...baseCatalog,
+            resolve: (settings, cwd, environment) =>
+              Effect.suspend(() => {
+                if (!allowLogoutResolve) {
+                  return baseCatalog.resolve(settings, cwd, environment);
+                }
+                allowLogoutResolve = false;
+                return Effect.succeed({
+                  distribution: "binary" as const,
+                  spawn: {
+                    command: "/synthetic/devin",
+                    args: [],
+                    env: {},
+                  },
+                });
+              }),
+          };
+
+          const devinId = ProviderInstanceId.make("acpRegistry_devin");
+          const devin = yield* AcpRegistryDriver.create({
+            instanceId: devinId,
+            displayName: "Devin",
+            enabled: true,
+            environment: [],
+            config: decodeSettings({ agentId: "devin" }),
+          }).pipe(
+            Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
+            Effect.provideService(
+              AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator,
+              coordinator,
+            ),
+          );
+
+          const emissions = yield* Queue.unbounded<ServerProvider>();
+          yield* devin.snapshot.streamChanges.pipe(
+            Stream.runForEach((next) => Queue.offer(emissions, next).pipe(Effect.asVoid)),
+            Effect.forkScoped({ startImmediately: true }),
+          );
+
+          yield* collectUntil(
+            emissions,
+            (s) => s.status === "warning" && s.usageLimits?.windows.length === 2,
+          );
+          expect(httpCalls).toBe(1);
+          expect(capturedOnChanged).toBeDefined();
+
+          const assertDelayedLookupFencedAfterLogout = <E>(input: {
+            readonly label: string;
+            readonly beforeCommand: string;
+            readonly afterCommand: string;
+            readonly runLogout: Effect.Effect<void, E>;
+            readonly expectFailure: boolean;
+            readonly expectedAuthStatus?: ServerProvider["auth"]["status"];
+          }) =>
+            Effect.gen(function* () {
+              const callsBefore = httpCalls;
+              const started = yield* Deferred.make<void>();
+              const release = yield* Deferred.make<void>();
+              armedPause = { started, release };
+
+              yield* coordinator.publishAvailableCommands(devinId, {
+                slashCommands: [{ name: input.beforeCommand }],
+                skills: [],
+              });
+              yield* Deferred.await(started);
+
+              const logoutResult = yield* Effect.result(input.runLogout);
+              expect(logoutResult._tag, input.label).toBe(
+                input.expectFailure ? "Failure" : "Success",
+              );
+
+              const cleared = yield* collectUntil(emissions, (s) => s.usageLimits === undefined);
+              expect(cleared.at(-1)?.usageLimits, input.label).toBeUndefined();
+              if (input.expectedAuthStatus !== undefined) {
+                expect(cleared.at(-1)?.auth.status, input.label).toBe(input.expectedAuthStatus);
+              }
+
+              yield* Deferred.succeed(release, undefined);
+              yield* coordinator.publishAvailableCommands(devinId, {
+                slashCommands: [{ name: input.afterCommand }],
+                skills: [],
+              });
+              const postClear = yield* collectUntil(emissions, (s) =>
+                hasCommand(s, input.afterCommand),
+              );
+              for (const emission of postClear) {
+                expect(emission.usageLimits, input.label).toBeUndefined();
+                if (input.expectedAuthStatus !== undefined) {
+                  expect(emission.auth.status, input.label).toBe(input.expectedAuthStatus);
+                }
+              }
+
+              const current = yield* devin.snapshot.getSnapshot;
+              expect(current.usageLimits, input.label).toBeUndefined();
+              expect(hasCommand(current, input.afterCommand), input.label).toBe(true);
+              if (input.expectedAuthStatus !== undefined) {
+                expect(current.auth.status, input.label).toBe(input.expectedAuthStatus);
+              }
+              expect(httpCalls, input.label).toBe(callsBefore);
+            });
+
+          // 1) Failed auth.logout must clear while delayed lookup is paused and fence its late completion.
+          yield* assertDelayedLookupFencedAfterLogout({
+            label: "failed auth.logout",
+            beforeCommand: "before-failed-auth-logout",
+            afterCommand: "after-failed-auth-logout",
+            runLogout: devin.auth?.logout(Effect.void) ?? Effect.die("missing auth"),
+            expectFailure: true,
+          });
+
+          // Current-generation recovery restores plan windows before testing session-management logout.
+          const recoveredAfterFailedAuth = yield* devin.snapshot.refresh;
+          expect(recoveredAfterFailedAuth.usageLimits?.windows.length).toBe(2);
+          yield* collectUntil(
+            emissions,
+            (s) => s.status === "warning" && s.usageLimits?.windows.length === 2,
+          );
+
+          // 2) Failed acpSessionManagement.logout must clear and fence its late completion.
+          yield* assertDelayedLookupFencedAfterLogout({
+            label: "failed acpSessionManagement.logout",
+            beforeCommand: "before-failed-session-logout",
+            afterCommand: "after-failed-session-logout",
+            runLogout:
+              devin.acpSessionManagement?.logout("/synthetic-cwd") ??
+              Effect.die("missing acpSessionManagement"),
+            expectFailure: true,
+          });
+
+          // 3) Successful auth.logout while a delayed lookup is paused.
+          yield* capturedOnChanged!(true);
+          yield* collectUntil(
+            emissions,
+            (s) =>
+              s.status === "warning" &&
+              s.auth.status === "authenticated" &&
+              s.usageLimits?.windows.length === 2,
+          );
+          allowLogoutResolve = true;
+          yield* assertDelayedLookupFencedAfterLogout({
+            label: "successful auth.logout",
+            beforeCommand: "before-ok-auth-logout",
+            afterCommand: "after-ok-auth-logout",
+            runLogout: devin.auth?.logout(Effect.void) ?? Effect.die("missing auth"),
+            expectFailure: false,
+            expectedAuthStatus: "unknown",
+          });
+          allowLogoutResolve = false;
+
+          // 4) Successful acpSessionManagement.logout while a delayed lookup is paused.
+          yield* capturedOnChanged!(true);
+          yield* collectUntil(
+            emissions,
+            (s) =>
+              s.status === "warning" &&
+              s.auth.status === "authenticated" &&
+              s.usageLimits?.windows.length === 2,
+          );
+          allowLogoutResolve = true;
+          yield* assertDelayedLookupFencedAfterLogout({
+            label: "successful acpSessionManagement.logout",
+            beforeCommand: "before-ok-session-logout",
+            afterCommand: "after-ok-session-logout",
+            runLogout:
+              devin.acpSessionManagement?.logout("/synthetic-cwd") ??
+              Effect.die("missing acpSessionManagement"),
+            expectFailure: false,
+            expectedAuthStatus: "unknown",
+          });
+          allowLogoutResolve = false;
+
+          // Final current-generation recovery still works after fenced clears.
+          const finalRecovered = yield* devin.snapshot.refresh;
+          expect(finalRecovered.usageLimits?.windows.map((w) => w.usedPercent)).toEqual([30, 50]);
+        }),
+      ).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "keeps direct getSnapshot and refresh results fresh when logout clears plan during delayed failure-store lookups",
+    () => {
+      const files = new Map([[DEVIN_SYNTHETIC_CREDENTIALS, devinCredentialsToml("sk-ws-acct-a")]]);
+      let httpCalls = 0;
+      const layer = makeDevinQuotaLayer({
+        files,
+        httpHandler: (request) =>
+          Effect.sync(() => {
+            httpCalls += 1;
+            return jsonHttpResponse(
+              request,
+              200,
+              devinQuotaBody({ dailyRemaining: 70, weeklyRemaining: 50 }),
+            );
+          }),
+      });
+
+      const collectUntil = (
+        queue: Queue.Queue<ServerProvider>,
+        predicate: (snapshot: ServerProvider) => boolean,
+      ) =>
+        Effect.gen(function* () {
+          const seen: Array<ServerProvider> = [];
+          while (true) {
+            const next = yield* Queue.take(queue);
+            seen.push(next);
+            if (predicate(next)) {
+              return seen;
+            }
+          }
+        });
+
+      const hasCommand = (snapshot: ServerProvider, name: string) =>
+        snapshot.slashCommands?.some((command) => command.name === name) === true;
+
+      return Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-11-22T03:00:00.000Z"));
+          const baseCoordinator =
+            yield* AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator;
+          let pauseGate:
+            | {
+                readonly requiredCount: number;
+                count: number;
+                readonly started: Deferred.Deferred<void>;
+                readonly release: Deferred.Deferred<void>;
+              }
+            | undefined;
+          const coordinator: AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator["Service"] =
+            {
+              ...baseCoordinator,
+              getUsageLimitFailures: (instanceId, nowMs) =>
+                Effect.gen(function* () {
+                  const gate = pauseGate;
+                  if (gate !== undefined) {
+                    gate.count += 1;
+                    if (gate.count >= gate.requiredCount) {
+                      yield* Deferred.succeed(gate.started, undefined);
+                    }
+                    yield* Deferred.await(gate.release);
+                  }
+                  return yield* baseCoordinator.getUsageLimitFailures(instanceId, nowMs);
+                }),
+            };
+
+          const devinId = ProviderInstanceId.make("acpRegistry_devin");
+          const devin = yield* AcpRegistryDriver.create({
+            instanceId: devinId,
+            displayName: "Devin",
+            enabled: true,
+            environment: [],
+            config: decodeSettings({ agentId: "devin" }),
+          }).pipe(
+            Effect.provideService(
+              AcpRegistrySupport.AcpRegistryCatalog,
+              readyNoProbeCatalog({
+                status: "ready",
+                agentId: "devin",
+                version: "1.0.0",
+                distribution: "binary",
+              }),
+            ),
+            Effect.provideService(
+              AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator,
+              coordinator,
+            ),
+          );
+
+          const emissions = yield* Queue.unbounded<ServerProvider>();
+          yield* devin.snapshot.streamChanges.pipe(
+            Stream.runForEach((next) => Queue.offer(emissions, next).pipe(Effect.asVoid)),
+            Effect.forkScoped({ startImmediately: true }),
+          );
+
+          yield* collectUntil(
+            emissions,
+            (s) => s.status === "warning" && s.usageLimits?.windows.length === 2,
+          );
+          expect(httpCalls).toBe(1);
+
+          // 1) Direct getSnapshot paused in getUsageLimitFailures must not return obsolete plan after auth.logout.
+          const getStarted = yield* Deferred.make<void>();
+          const releaseGet = yield* Deferred.make<void>();
+          pauseGate = { requiredCount: 1, count: 0, started: getStarted, release: releaseGet };
+          const getSnapshotFiber = yield* devin.snapshot.getSnapshot.pipe(
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* Deferred.await(getStarted);
+
+          pauseGate = undefined;
+          const authLogoutResult = yield* Effect.result(
+            devin.auth?.logout(Effect.void) ?? Effect.die("missing auth"),
+          );
+          expect(authLogoutResult._tag).toBe("Failure");
+          yield* collectUntil(emissions, (s) => s.usageLimits === undefined);
+
+          yield* Deferred.succeed(releaseGet, undefined);
+          const directRead = yield* Fiber.join(getSnapshotFiber);
+          expect(directRead.usageLimits).toBeUndefined();
+          expect(httpCalls).toBe(1);
+
+          // 2) refresh paused in getUsageLimitFailures must not return or emit obsolete plan after session logout.
+          const refreshStarted = yield* Deferred.make<void>();
+          const releaseRefresh = yield* Deferred.make<void>();
+          pauseGate = {
+            requiredCount: 2,
+            count: 0,
+            started: refreshStarted,
+            release: releaseRefresh,
+          };
+          const refreshFiber = yield* devin.snapshot.refresh.pipe(
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* Deferred.await(refreshStarted);
+          expect(httpCalls).toBe(2);
+
+          pauseGate = undefined;
+          const sessionLogoutResult = yield* Effect.result(
+            devin.acpSessionManagement?.logout("/synthetic-cwd") ??
+              Effect.die("missing acpSessionManagement"),
+          );
+          expect(sessionLogoutResult._tag).toBe("Failure");
+          yield* collectUntil(emissions, (s) => s.usageLimits === undefined);
+
+          yield* Deferred.succeed(releaseRefresh, undefined);
+          const refreshed = yield* Fiber.join(refreshFiber);
+          expect(refreshed.usageLimits).toBeUndefined();
+
+          yield* coordinator.publishAvailableCommands(devinId, {
+            slashCommands: [{ name: "after-refresh-logout" }],
+            skills: [],
+          });
+          const postClear = yield* collectUntil(emissions, (s) =>
+            hasCommand(s, "after-refresh-logout"),
+          );
+          for (const emission of postClear) {
+            expect(emission.usageLimits).toBeUndefined();
+          }
+          expect((yield* devin.snapshot.getSnapshot).usageLimits).toBeUndefined();
+          expect(httpCalls).toBe(2);
+        }),
+      ).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "discards in-flight plan refresh readings when provider status changes to unauthenticated or uninstalled during quota lookup",
+    () => {
+      const files = new Map([[DEVIN_SYNTHETIC_CREDENTIALS, devinCredentialsToml("sk-ws-acct-a")]]);
+      let httpCalls = 0;
+      let nextQuota = { dailyRemaining: 70, weeklyRemaining: 50 };
+      let armedQuotaPause:
+        | {
+            readonly started: Deferred.Deferred<void>;
+            readonly release: Deferred.Deferred<void>;
+          }
+        | undefined;
+      const layer = makeDevinQuotaLayer({
+        files,
+        httpHandler: (request) =>
+          Effect.gen(function* () {
+            httpCalls += 1;
+            const pause = armedQuotaPause;
+            if (pause !== undefined) {
+              armedQuotaPause = undefined;
+              yield* Deferred.succeed(pause.started, undefined);
+              yield* Deferred.await(pause.release);
+            }
+            return jsonHttpResponse(request, 200, devinQuotaBody(nextQuota));
+          }),
+      });
+
+      const collectUntil = (
+        queue: Queue.Queue<ServerProvider>,
+        predicate: (snapshot: ServerProvider) => boolean,
+      ) =>
+        Effect.gen(function* () {
+          const seen: Array<ServerProvider> = [];
+          while (true) {
+            const next = yield* Queue.take(queue);
+            seen.push(next);
+            if (predicate(next)) {
+              return seen;
+            }
+          }
+        });
+
+      const hasCommand = (snapshot: ServerProvider, name: string) =>
+        snapshot.slashCommands?.some((command) => command.name === name) === true;
+
+      return Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-11-22T03:00:00.000Z"));
+          let capturedOnChanged: ((authenticated: boolean) => Effect.Effect<void>) | undefined;
+          const originalMakeAuth = AcpRegistryAuth.makeAcpRegistryAuth;
+          yield* Effect.acquireRelease(
+            Effect.sync(() =>
+              vi.spyOn(AcpRegistryAuth, "makeAcpRegistryAuth").mockImplementation((options) => {
+                if (capturedOnChanged === undefined) {
+                  capturedOnChanged = options.onChanged;
+                }
+                return originalMakeAuth(options);
+              }),
+            ),
+            (spy) =>
+              Effect.sync(() => {
+                spy.mockRestore();
+              }),
+          );
+
+          let armedProbePause:
+            | {
+                readonly started: Deferred.Deferred<void>;
+                readonly release: Deferred.Deferred<void>;
+                readonly reason: "authentication_failed" | "probe_failed";
+                readonly message: string;
+              }
+            | undefined;
+          yield* Effect.acquireRelease(
+            Effect.sync(() =>
+              vi.spyOn(AcpRegistryProbe, "probeAcpRegistryConfiguration").mockImplementation(() =>
+                Effect.gen(function* () {
+                  const pause = armedProbePause;
+                  if (pause !== undefined) {
+                    armedProbePause = undefined;
+                    yield* Deferred.succeed(pause.started, undefined);
+                    yield* Deferred.await(pause.release);
+                    return yield* new AcpRegistryOperationError({
+                      reason: pause.reason,
+                      message: pause.message,
+                    });
+                  }
+                  return yield* new AcpRegistryOperationError({
+                    reason: "probe_failed",
+                    message: "probe skipped in test",
+                  });
+                }),
+              ),
+            ),
+            (spy) =>
+              Effect.sync(() => {
+                spy.mockRestore();
+              }),
+          );
+
+          const readyInspection: AcpRegistrySupport.AcpRegistryInspection = {
+            status: "ready",
+            agentId: "devin",
+            version: "1.0.0",
+            distribution: "binary",
+          };
+          const missingInspection: AcpRegistrySupport.AcpRegistryInspection = {
+            status: "missing_runner",
+            agentId: "devin",
+            version: "1.0.0",
+            distribution: "binary",
+            runner: "devin",
+          };
+          let armedInspectPause:
+            | {
+                readonly started: Deferred.Deferred<void>;
+                readonly release: Deferred.Deferred<void>;
+                readonly result: AcpRegistrySupport.AcpRegistryInspection;
+              }
+            | undefined;
+          let pendingInspectPauseAfterResolve:
+            | {
+                readonly started: Deferred.Deferred<void>;
+                readonly release: Deferred.Deferred<void>;
+                readonly result: AcpRegistrySupport.AcpRegistryInspection;
+              }
+            | undefined;
+          let defaultInspection: AcpRegistrySupport.AcpRegistryInspection = readyInspection;
+          const baseCatalog = readyNoProbeCatalog(readyInspection);
+          const catalog: AcpRegistrySupport.AcpRegistryCatalog["Service"] = {
+            ...baseCatalog,
+            resolve: (settings, cwd, environment) =>
+              Effect.suspend(() => {
+                if (pendingInspectPauseAfterResolve !== undefined) {
+                  armedInspectPause = pendingInspectPauseAfterResolve;
+                  pendingInspectPauseAfterResolve = undefined;
+                }
+                return baseCatalog.resolve(settings, cwd, environment);
+              }),
+            inspect: () =>
+              Effect.gen(function* () {
+                const pause = armedInspectPause;
+                if (pause !== undefined) {
+                  armedInspectPause = undefined;
+                  yield* Deferred.succeed(pause.started, undefined);
+                  yield* Deferred.await(pause.release);
+                  return pause.result;
+                }
+                return defaultInspection;
+              }),
+          };
+
+          const coordinator = yield* AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator;
+          const devinId = ProviderInstanceId.make("acpRegistry_devin");
+          const devin = yield* AcpRegistryDriver.create({
+            instanceId: devinId,
+            displayName: "Devin",
+            enabled: true,
+            environment: [],
+            config: decodeSettings({ agentId: "devin" }),
+          }).pipe(Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog));
+
+          const emissions = yield* Queue.unbounded<ServerProvider>();
+          yield* devin.snapshot.streamChanges.pipe(
+            Stream.runForEach((next) => Queue.offer(emissions, next).pipe(Effect.asVoid)),
+            Effect.forkScoped({ startImmediately: true }),
+          );
+
+          yield* collectUntil(
+            emissions,
+            (s) => s.status === "warning" && s.usageLimits?.windows.length === 2,
+          );
+          expect(capturedOnChanged).toBeDefined();
+
+          // 1) Status becomes unauthenticated while a quota lookup is in flight during refresh.
+          const unauthProbeStarted = yield* Deferred.make<void>();
+          const releaseUnauthProbe = yield* Deferred.make<void>();
+          armedProbePause = {
+            started: unauthProbeStarted,
+            release: releaseUnauthProbe,
+            reason: "authentication_failed",
+            message: "Devin session revoked",
+          };
+          yield* capturedOnChanged!(true);
+          yield* Deferred.await(unauthProbeStarted);
+          yield* collectUntil(
+            emissions,
+            (s) => s.auth.status === "authenticated" && s.usageLimits?.windows.length === 2,
+          );
+
+          const quotaDuringUnauthStarted = yield* Deferred.make<void>();
+          const releaseQuotaDuringUnauth = yield* Deferred.make<void>();
+          nextQuota = { dailyRemaining: 90, weeklyRemaining: 85 };
+          armedQuotaPause = {
+            started: quotaDuringUnauthStarted,
+            release: releaseQuotaDuringUnauth,
+          };
+          const refreshDuringUnauthFiber = yield* devin.snapshot.refresh.pipe(
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* Deferred.await(quotaDuringUnauthStarted);
+          const callsBeforeUnauth = httpCalls;
+
+          yield* Deferred.succeed(releaseUnauthProbe, undefined);
+          const unauthBatch = yield* collectUntil(
+            emissions,
+            (s) => s.auth.status === "unauthenticated",
+          );
+          expect(unauthBatch.at(-1)?.usageLimits).toBeUndefined();
+
+          yield* Deferred.succeed(releaseQuotaDuringUnauth, undefined);
+          const refreshedDuringUnauth = yield* Fiber.join(refreshDuringUnauthFiber);
+          expect(refreshedDuringUnauth.auth.status).not.toBe("authenticated");
+          expect(refreshedDuringUnauth.usageLimits).toBeUndefined();
+
+          yield* coordinator.publishAvailableCommands(devinId, {
+            slashCommands: [{ name: "after-unauth-during-refresh" }],
+            skills: [],
+          });
+          const postUnauth = yield* collectUntil(emissions, (s) =>
+            hasCommand(s, "after-unauth-during-refresh"),
+          );
+          for (const emission of postUnauth) {
+            expect(emission.auth.status).not.toBe("authenticated");
+            expect(emission.usageLimits).toBeUndefined();
+          }
+          const currentAfterUnauth = yield* devin.snapshot.getSnapshot;
+          expect(currentAfterUnauth.auth.status).not.toBe("authenticated");
+          expect(currentAfterUnauth.usageLimits).toBeUndefined();
+          expect(httpCalls).toBe(callsBeforeUnauth);
+
+          // 2) Provider becomes uninstalled via enrichment while a quota lookup is in flight during refresh.
+          nextQuota = { dailyRemaining: 65, weeklyRemaining: 55 };
+          const inspectUnavailableStarted = yield* Deferred.make<void>();
+          const releaseInspectUnavailable = yield* Deferred.make<void>();
+          const quotaDuringMissingStarted = yield* Deferred.make<void>();
+          const releaseQuotaDuringMissing = yield* Deferred.make<void>();
+          pendingInspectPauseAfterResolve = {
+            started: inspectUnavailableStarted,
+            release: releaseInspectUnavailable,
+            result: missingInspection,
+          };
+          const recoveredBeforeMissing = yield* devin.snapshot.refresh;
+          expect(recoveredBeforeMissing.usageLimits?.windows.map((w) => w.usedPercent)).toEqual([
+            35, 45,
+          ]);
+          yield* Deferred.await(inspectUnavailableStarted);
+          yield* collectUntil(emissions, (s) => s.usageLimits?.windows.length === 2);
+
+          nextQuota = { dailyRemaining: 95, weeklyRemaining: 90 };
+          armedQuotaPause = {
+            started: quotaDuringMissingStarted,
+            release: releaseQuotaDuringMissing,
+          };
+          const refreshDuringMissingFiber = yield* devin.snapshot.refresh.pipe(
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* Deferred.await(quotaDuringMissingStarted);
+          const callsBeforeMissing = httpCalls;
+
+          yield* Deferred.succeed(releaseInspectUnavailable, undefined);
+          const missingBatch = yield* collectUntil(emissions, (s) => !s.installed);
+          expect(missingBatch.at(-1)?.usageLimits).toBeUndefined();
+
+          yield* Deferred.succeed(releaseQuotaDuringMissing, undefined);
+          const refreshedDuringMissing = yield* Fiber.join(refreshDuringMissingFiber);
+          expect(refreshedDuringMissing.usageLimits).toBeUndefined();
+
+          yield* coordinator.publishAvailableCommands(devinId, {
+            slashCommands: [{ name: "after-missing-during-refresh" }],
+            skills: [],
+          });
+          const postMissing = yield* collectUntil(emissions, (s) =>
+            hasCommand(s, "after-missing-during-refresh"),
+          );
+          for (const emission of postMissing) {
+            expect(emission.usageLimits).toBeUndefined();
+          }
+          expect((yield* devin.snapshot.getSnapshot).usageLimits).toBeUndefined();
+          expect(httpCalls).toBe(callsBeforeMissing);
+
+          // Current-generation recovery restores plan windows once ready again.
+          defaultInspection = readyInspection;
+          nextQuota = { dailyRemaining: 80, weeklyRemaining: 75 };
+          const recoveredAfterMissing = yield* devin.snapshot.refresh;
+          expect(recoveredAfterMissing.usageLimits?.windows.map((w) => w.usedPercent)).toEqual([
+            20, 25,
+          ]);
+        }),
+      ).pipe(Effect.provide(layer));
+    },
   );
 });

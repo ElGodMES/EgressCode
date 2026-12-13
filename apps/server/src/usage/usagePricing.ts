@@ -293,7 +293,7 @@ const UNPRICEABLE_MODELS = new Set([
   "fable",
 ]);
 
-// Immutable tables permit caching rates across twice-per-record pricing lookups.
+// Immutable tables permit caching resolved rate lookups for reuse across records.
 const resolvedRates = new WeakMap<RateTable, Map<string, ModelRate | null>>();
 
 export function lookupRate(table: RateTable, model: string): ModelRate | null {
@@ -340,6 +340,21 @@ export interface PricedUsage {
   readonly costSource: UsageCostSource;
   readonly categoryCostUsd: UsageCategoryCost | null;
   readonly speedPremiumUsd: number;
+  readonly cacheSavingsUsd: number;
+}
+
+function unsplitUsage(
+  costUsd: number,
+  costSource: UsageCostSource,
+  cacheSavingsUsd = 0,
+): PricedUsage {
+  return {
+    costUsd,
+    costSource,
+    categoryCostUsd: null,
+    speedPremiumUsd: 0,
+    cacheSavingsUsd,
+  };
 }
 
 function costByCategory(record: PricedRecord, rates: TokenRates): UsageCategoryCost {
@@ -371,20 +386,21 @@ export function priceUsage(
     override === undefined && reportedCostUsd !== null && Number.isFinite(reportedCostUsd)
       ? reportedCostUsd
       : null;
-  const unsplit = (costUsd: number, costSource: UsageCostSource): PricedUsage => ({
-    costUsd,
-    costSource,
-    categoryCostUsd: null,
-    speedPremiumUsd: 0,
-  });
   const rate = override ?? recordRate(table, record);
   if (rate === null) {
-    return reported === null ? unsplit(0, "unpriced") : unsplit(reported, "providerReported");
+    return reported === null
+      ? unsplitUsage(0, "unpriced")
+      : unsplitUsage(reported, "providerReported");
   }
 
-  const listCost = costByCategory(record, ratesAt(rate, record.speed, totals));
+  const rates = ratesAt(rate, record.speed, totals);
+  const cacheSavingsUsd =
+    totals.cachedInputTokens * (rates.inputCostPerToken - rates.cacheReadCostPerToken);
+  const listCost = costByCategory(record, rates);
   const listCostUsd = sumCategories(listCost);
-  if (reported !== null && listCostUsd <= 0) return unsplit(reported, "providerReported");
+  if (reported !== null && listCostUsd <= 0) {
+    return unsplitUsage(reported, "providerReported", cacheSavingsUsd);
+  }
   const premiumUsd =
     record.speed === "standard"
       ? 0
@@ -400,16 +416,6 @@ export function priceUsage(
       output: listCost.output * scale,
     },
     speedPremiumUsd: premiumUsd * scale,
+    cacheSavingsUsd,
   };
-}
-
-export function cacheSavingsUsd(
-  table: RateTable,
-  record: PricedRecord,
-  overrides?: RateTable,
-): number {
-  const rate = overrides?.get(record.model.trim()) ?? recordRate(table, record);
-  if (rate === null) return 0;
-  const rates = ratesAt(rate, record.speed, record.totals);
-  return record.totals.cachedInputTokens * (rates.inputCostPerToken - rates.cacheReadCostPerToken);
 }

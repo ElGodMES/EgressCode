@@ -4443,4 +4443,797 @@ describe("UsageService", () => {
       );
     }),
   );
+
+  it.effect(
+    "reuses the latest settled nonempty daily summary for matching provisional reads and invalidates on changes",
+    () =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        const t1 = Date.parse("2026-08-02T12:00:00Z");
+        yield* TestClock.setTime(t1);
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+
+        let antigravityScans = 0;
+        const antigravityDir = NodePath.join(home, "antigravity");
+        const fakeAntigravity = AntigravityUsage.AntigravityUsage.of({
+          scan: () =>
+            Effect.sync(() => {
+              antigravityScans += 1;
+              return [
+                {
+                  dir: antigravityDir,
+                  volumeId: "ag-vol",
+                  status: "ok" as const,
+                  files: [
+                    {
+                      path: NodePath.join(antigravityDir, "session.db"),
+                      records: [
+                        {
+                          provider: "antigravity" as const,
+                          model: "claude-fable-5",
+                          sessionId: "ag-1",
+                          timestampMs: Date.parse("2026-08-01T11:00:00Z"),
+                          totals: {
+                            uncachedInputTokens: 10,
+                            cachedInputTokens: 0,
+                            cacheCreationTokens: 0,
+                            outputTokens: 4,
+                            reasoningTokens: 0,
+                          },
+                          reportedCostUsd: null,
+                          speed: "standard" as const,
+                          dedupeKey: "ag:1",
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ];
+            }),
+        });
+
+        let currentRatesDoc: Record<string, unknown> = COPY_RATES;
+        const providerOf = (summary: UsageSummary, provider: string) =>
+          summary.sources.find((source) => source.fingerprint.provider === provider);
+
+        yield* Effect.gen(function* () {
+          const service = yield* UsageService.make.pipe(
+            Effect.provideService(AntigravityUsage.AntigravityUsage, fakeAntigravity),
+          );
+          const settingsService = yield* ServerSettings.ServerSettingsService;
+
+          const settled = yield* service.readSummary(WINDOW);
+          assert.strictEqual(antigravityScans, 1);
+          assert.strictEqual(totalOutputTokens(settled), 9);
+          assert.isUndefined(providerOf(settled, "claude")?.refreshing);
+          assert.isUndefined(providerOf(settled, "antigravity")?.refreshing);
+
+          yield* TestClock.adjust(Duration.minutes(5));
+          yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(2, 7)));
+
+          // Matching provisional read reuses settled summary without rescanning.
+          const reused = yield* service.readSummary({ ...WINDOW, provisional: true });
+          assert.strictEqual(antigravityScans, 1);
+          assert.strictEqual(reused.readAt, settled.readAt);
+          assert.deepStrictEqual(reused.buckets, settled.buckets);
+          assert.deepStrictEqual(reused.pricing, settled.pricing);
+          assert.isTrue(providerOf(reused, "claude")?.refreshing);
+          assert.isTrue(providerOf(reused, "antigravity")?.refreshing);
+          assert.isUndefined(providerOf(reused, "codex")?.refreshing);
+
+          // Exact and awaited reads bypass reuse and see appended usage.
+          const exact = yield* service.readSummary(WINDOW);
+          assert.strictEqual(antigravityScans, 2);
+          assert.strictEqual(totalOutputTokens(exact), 16);
+          assert.notStrictEqual(exact.readAt, settled.readAt);
+          assert.isUndefined(providerOf(exact, "claude")?.refreshing);
+
+          const awaited = yield* service.readSummary({ ...WINDOW, awaitRefresh: true });
+          assert.strictEqual(antigravityScans, 3);
+          assert.strictEqual(totalOutputTokens(awaited), 16);
+
+          // Different modelFilter and hourly resolution bypass daily reuse.
+          const filtered = yield* service.readSummary({
+            ...WINDOW,
+            provisional: true,
+            modelFilter: { include: [{ provider: "claude", model: "claude-fable-5" }] },
+          });
+          assert.strictEqual(antigravityScans, 4);
+          assert.strictEqual(totalOutputTokens(filtered), 12);
+
+          const hourly = yield* service.readSummary({
+            ...WINDOW,
+            provisional: true,
+            resolution: "hour",
+            sinceTime: "2026-08-01T00:00:00Z",
+            untilTime: "2026-08-02T00:00:00Z",
+          });
+          assert.strictEqual(antigravityScans, 5);
+          assert.strictEqual(totalOutputTokens(hourly), 16);
+
+          // Re-settle, then settings change invalidates reuse.
+          yield* service.readSummary(WINDOW);
+          assert.strictEqual(antigravityScans, 6);
+          yield* service.readSummary({ ...WINDOW, provisional: true });
+          assert.strictEqual(antigravityScans, 6);
+
+          yield* settingsService.updateSettings({
+            usagePriceOverrides: {
+              "claude-fable-5": {
+                inputCostPerMillionTokens: 100,
+                outputCostPerMillionTokens: 200,
+                cacheReadCostPerMillionTokens: 10,
+                cacheWriteCostPerMillionTokens: 100,
+              },
+            },
+          });
+          const afterOverride = yield* service.readSummary({ ...WINDOW, provisional: true });
+          assert.strictEqual(antigravityScans, 7);
+          assert.isAbove(
+            afterOverride.buckets.reduce((sum, bucket) => sum + bucket.costUsd, 0),
+            exact.buckets.reduce((sum, bucket) => sum + bucket.costUsd, 0),
+          );
+          yield* settingsService.updateSettings({
+            usagePriceOverrides: { "claude-fable-5": null },
+          });
+
+          // Rate refresh invalidates reuse.
+          const beforeRates = yield* service.readSummary(WINDOW);
+          assert.strictEqual(antigravityScans, 8);
+          currentRatesDoc = {
+            "claude-fable-5": {
+              input_cost_per_token: 2e-5,
+              output_cost_per_token: 1e-4,
+            },
+          };
+          yield* TestClock.adjust(Duration.minutes(2));
+          yield* service.refreshRates;
+          const afterRates = yield* service.readSummary({ ...WINDOW, provisional: true });
+          assert.strictEqual(antigravityScans, 9);
+          assert.isAbove(
+            afterRates.buckets.reduce((sum, bucket) => sum + bucket.costUsd, 0),
+            beforeRates.buckets.reduce((sum, bucket) => sum + bucket.costUsd, 0),
+          );
+
+          // Partial scan invalidates cached summary and is not stored.
+          yield* service.readSummary(WINDOW);
+          assert.strictEqual(antigravityScans, 10);
+          const loop = NodePath.join(NodePath.dirname(transcript), "loop.jsonl");
+          yield* Effect.promise(() => NodeFSP.symlink(loop, loop, "junction"));
+          const partial = yield* service.readSummary(WINDOW);
+          assert.strictEqual(providerOf(partial, "claude")?.status, "partial");
+          assert.strictEqual(antigravityScans, 11);
+          yield* Effect.promise(() => NodeFSP.rm(loop));
+          const afterPartial = yield* service.readSummary({ ...WINDOW, provisional: true });
+          assert.strictEqual(antigravityScans, 12);
+          assert.strictEqual(providerOf(afterPartial, "claude")?.status, "ok");
+
+          // Advancing retention cutoff into the window invalidates reuse.
+          yield* settingsService.updateSettings({ usageHistoryRetentionDays: 2 });
+          yield* service.readSummary(WINDOW);
+          const scansAtRetention = antigravityScans;
+          yield* TestClock.adjust(Duration.hours(1));
+          yield* service.readSummary({ ...WINDOW, provisional: true });
+          assert.strictEqual(antigravityScans, scansAtRetention + 1);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({
+              prefix: "usage-service-provisional-reuse",
+              home,
+              settings,
+              ratesResponse: () => Effect.succeed(Response.json(currentRatesDoc)),
+            }),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "revalidates Cursor account identity before reusing a settled summary for provisional reads",
+    () =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        yield* TestClock.setTime(CURSOR_NOW);
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+
+        let activeApiKey: string | null = "first-account-key";
+        const signIn = () =>
+          activeApiKey === null
+            ? Option.none()
+            : Option.some(
+                new TextEncoder().encode(
+                  encodeUnknownJsonString({
+                    version: 1,
+                    backendUrl: "https://api2.cursor.sh",
+                    apiKey: activeApiKey,
+                    createdAtMs: 0,
+                  }),
+                ),
+              );
+
+        const cursor = makeFakeCursor();
+        cursor.state.accountKey = "account-a";
+        cursor.state.events = [{ timestampMs: CURSOR_NOW - 3 * HOUR_MS, outputTokens: 7 }];
+
+        yield* Effect.gen(function* () {
+          const service = yield* makeWithCursor(cursor.read);
+
+          const settled = yield* service.readSummary({ ...WINDOW, awaitRefresh: true });
+          assert.strictEqual(totalOutputTokens(settled), 12);
+          assert.strictEqual(cursorSource(settled)?.fingerprint.volumeId, "account-a");
+          const callsAfterSettle = cursor.state.calls.length;
+
+          // Same account with fresh cache reuses settled summary without refetching Cursor.
+          yield* TestClock.adjust(Duration.seconds(30));
+          const reused = yield* service.readSummary({ ...WINDOW, provisional: true });
+          assert.strictEqual(reused.readAt, settled.readAt);
+          assert.strictEqual(totalOutputTokens(reused), 12);
+          assert.isTrue(cursorSource(reused)?.refreshing);
+          assert.strictEqual(cursor.state.calls.length, callsAfterSettle);
+
+          // Switching API key to an uncached failing account must never emit previous account data.
+          activeApiKey = "second-account-key";
+          cursor.state.accountKey = "account-b";
+          cursor.state.error = "Cursor account usage could not be read.";
+          const afterKeySwitch = yield* service.readSummary({ ...WINDOW, provisional: true });
+          assert.isFalse(afterKeySwitch.buckets.some((bucket) => bucket.provider === "cursor"));
+          assert.notStrictEqual(cursorSource(afterKeySwitch)?.fingerprint.volumeId, "account-a");
+
+          // Pre-warm account-b so both accounts are cached, re-settle account-a, then switch to account-b.
+          yield* TestClock.adjust(Duration.minutes(6));
+          cursor.state.error = null;
+          cursor.state.events = [{ timestampMs: CURSOR_NOW - 3 * HOUR_MS, outputTokens: 13 }];
+          const settledB = yield* service.readSummary({ ...WINDOW, awaitRefresh: true });
+          assert.strictEqual(cursorSource(settledB)?.fingerprint.volumeId, "account-b");
+
+          activeApiKey = "first-account-key";
+          cursor.state.accountKey = "account-a";
+          cursor.state.events = [{ timestampMs: CURSOR_NOW - 3 * HOUR_MS, outputTokens: 7 }];
+          const resettledA = yield* service.readSummary({ ...WINDOW, awaitRefresh: true });
+          assert.strictEqual(cursorSource(resettledA)?.fingerprint.volumeId, "account-a");
+
+          activeApiKey = "second-account-key";
+          const switchedToCachedB = yield* service.readSummary({ ...WINDOW, provisional: true });
+          assert.strictEqual(cursorSource(switchedToCachedB)?.fingerprint.volumeId, "account-b");
+          assert.strictEqual(
+            switchedToCachedB.buckets
+              .filter((bucket) => bucket.provider === "cursor")
+              .reduce((sum, bucket) => sum + bucket.totals.outputTokens, 0),
+            13,
+          );
+
+          // Signing out without changing settings must not expose previous account data.
+          activeApiKey = null;
+          const signedOut = yield* service.readSummary({ ...WINDOW, provisional: true });
+          assert.isUndefined(cursorSource(signedOut));
+          assert.isFalse(signedOut.buckets.some((bucket) => bucket.provider === "cursor"));
+
+          // Settle a signed-out summary, confirm reuse while signed out, then sign in without settings changes.
+          const settledSignedOut = yield* service.readSummary({ ...WINDOW, awaitRefresh: true });
+          assert.isUndefined(cursorSource(settledSignedOut));
+          assert.strictEqual(totalOutputTokens(settledSignedOut), 5);
+
+          yield* TestClock.adjust(Duration.seconds(10));
+          const reusedSignedOut = yield* service.readSummary({ ...WINDOW, provisional: true });
+          assert.strictEqual(reusedSignedOut.readAt, settledSignedOut.readAt);
+          assert.isUndefined(cursorSource(reusedSignedOut));
+
+          yield* TestClock.adjust(Duration.seconds(10));
+          activeApiKey = "second-account-key";
+          const signedInAgain = yield* service.readSummary({ ...WINDOW, provisional: true });
+          assert.notStrictEqual(signedInAgain.readAt, settledSignedOut.readAt);
+          assert.strictEqual(cursorSource(signedInAgain)?.fingerprint.volumeId, "account-b");
+          assert.strictEqual(totalOutputTokens(signedInAgain), 18);
+
+          // Unreusable Cursor status (uncached failing account) must not be stored as reusable.
+          activeApiKey = "third-account-key";
+          cursor.state.accountKey = "account-c";
+          cursor.state.error = "Cursor account usage could not be read.";
+          const settledFailedCursor = yield* service.readSummary({
+            ...WINDOW,
+            awaitRefresh: true,
+          });
+          assert.strictEqual(cursorSource(settledFailedCursor)?.status, "missing");
+          yield* TestClock.adjust(Duration.seconds(10));
+          const afterFailedCursor = yield* service.readSummary({ ...WINDOW, provisional: true });
+          assert.notStrictEqual(afterFailedCursor.readAt, settledFailedCursor.readAt);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({
+              prefix: "usage-service-provisional-cursor-revalidation",
+              home,
+              settings,
+              platform: "darwin",
+              environment: {},
+              secretStore: { get: () => Effect.sync(signIn) },
+            }),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "returns nonempty uncovered provisional tokens while network rates are pending and settles via one shared fetch",
+    () =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        yield* TestClock.setTime(Date.parse("2026-08-02T12:00:00Z"));
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+
+        const claude = (summary: UsageSummary) =>
+          summary.sources.find((source) => source.fingerprint.provider === "claude");
+
+        // 1. Cold uncovered provisional overlaps HTTP and returns early while rates stay pending.
+        const coldRequests: string[] = [];
+        const coldGate = yield* Deferred.make<Response>();
+        const coldExactScanned = yield* Deferred.make<void>();
+        let coldScans = 0;
+        const coldAntigravity = AntigravityUsage.AntigravityUsage.of({
+          scan: () =>
+            Effect.gen(function* () {
+              coldScans += 1;
+              if (coldScans === 2) yield* Deferred.succeed(coldExactScanned, undefined);
+              return [];
+            }),
+        });
+        const coldLayer = layerService({
+          prefix: "usage-service-slow-rates-cold",
+          home,
+          settings,
+          onRatesFetch: (request) => coldRequests.push(request.url),
+          ratesResponse: () => Deferred.await(coldGate),
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* UsageService.make.pipe(
+            Effect.provideService(AntigravityUsage.AntigravityUsage, coldAntigravity),
+          );
+          const provisional = yield* service.readSummary({ ...WINDOW, provisional: true });
+          assert.strictEqual(totalOutputTokens(provisional), 5);
+          assert.strictEqual(provisional.pricing.status, "unavailable");
+          assert.strictEqual(provisional.buckets[0]?.costUsd, 0);
+          assert.isTrue(claude(provisional)?.refreshing);
+          assert.strictEqual(coldRequests.length, 1);
+
+          // Exact follow-up shares the single in-flight fetch and settles once it resolves.
+          const exactFiber = yield* service.readSummary(WINDOW).pipe(Effect.forkChild);
+          yield* Deferred.await(coldExactScanned);
+
+          yield* Deferred.succeed(coldGate, Response.json(COPY_RATES));
+          const exact = yield* Fiber.join(exactFiber);
+          assert.strictEqual(exact.pricing.status, "fresh");
+          assert.closeTo(exact.buckets[0]?.costUsd ?? -1, 10 * 1e-5 + 5 * 5e-5, 1e-12);
+          assert.isUndefined(claude(exact)?.refreshing);
+          assert.strictEqual(coldRequests.length, 1);
+        }).pipe(Effect.scoped, Effect.provide(coldLayer));
+
+        // 2. Unlisted model on uncovered provisional with saved rates returns cached prices early and settles on one fetch.
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(
+            transcript,
+            claudeLine(1, 5, "claude-fable-5") + claudeLine(2, 5, "claude-new-model"),
+          ),
+        );
+        const unlistedRequests: string[] = [];
+        const unlistedGate = yield* Deferred.make<Response>();
+        let holdUnlisted = false;
+        const unlistedLayer = layerService({
+          prefix: "usage-service-slow-rates-unlisted",
+          home,
+          settings,
+          onRatesFetch: (request) => unlistedRequests.push(request.url),
+          ratesResponse: () =>
+            holdUnlisted ? Deferred.await(unlistedGate) : Effect.succeed(Response.json(COPY_RATES)),
+        });
+        // Seed saved rates on disk with only claude-fable-5, then restart 1 hour later.
+        yield* (yield* UsageService.make.pipe(Effect.provide(unlistedLayer))).readSummary(WINDOW);
+        assert.strictEqual(unlistedRequests.length, 1);
+        yield* TestClock.adjust(Duration.hours(1));
+        holdUnlisted = true;
+
+        const unlistedExactScanned = yield* Deferred.make<void>();
+        let unlistedScans = 0;
+        const unlistedAntigravity = AntigravityUsage.AntigravityUsage.of({
+          scan: () =>
+            Effect.gen(function* () {
+              unlistedScans += 1;
+              if (unlistedScans === 2) yield* Deferred.succeed(unlistedExactScanned, undefined);
+              return [];
+            }),
+        });
+        yield* Effect.gen(function* () {
+          const restarted = yield* UsageService.make.pipe(
+            Effect.provideService(AntigravityUsage.AntigravityUsage, unlistedAntigravity),
+          );
+          const provisional = yield* restarted.readSummary({
+            ...WINDOW,
+            sinceDay: UsageDay.make("2026-07-01"),
+            provisional: true,
+          });
+          assert.strictEqual(totalOutputTokens(provisional), 10);
+          assert.strictEqual(provisional.pricing.status, "cached");
+          assert.closeTo(
+            provisional.buckets.find((bucket) => bucket.model === "claude-fable-5")?.costUsd ?? -1,
+            10 * 1e-5 + 5 * 5e-5,
+            1e-12,
+          );
+          assert.strictEqual(
+            provisional.buckets.find((bucket) => bucket.model === "claude-new-model")?.costUsd,
+            0,
+          );
+          assert.isTrue(claude(provisional)?.refreshing);
+          assert.strictEqual(unlistedRequests.length, 2);
+
+          const exactFiber = yield* restarted
+            .readSummary({ ...WINDOW, sinceDay: UsageDay.make("2026-07-01") })
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(unlistedExactScanned);
+
+          yield* Deferred.succeed(
+            unlistedGate,
+            Response.json({
+              ...COPY_RATES,
+              "claude-new-model": { input_cost_per_token: 2e-5, output_cost_per_token: 1e-4 },
+            }),
+          );
+          const exact = yield* Fiber.join(exactFiber);
+          assert.strictEqual(exact.pricing.status, "fresh");
+          assert.closeTo(
+            exact.buckets.find((bucket) => bucket.model === "claude-new-model")?.costUsd ?? -1,
+            10 * 2e-5 + 5 * 1e-4,
+            1e-12,
+          );
+          assert.isUndefined(claude(exact)?.refreshing);
+          assert.strictEqual(unlistedRequests.length, 2);
+        }).pipe(Effect.scoped, Effect.provide(unlistedLayer));
+
+        // 3. Empty uncovered provisional does not settle with stale unavailable pricing while rates remain pending.
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, ""));
+        const emptyGate = yield* Deferred.make<Response>();
+        const emptyFetchStarted = yield* Deferred.make<void>();
+        const emptyLayer = layerService({
+          prefix: "usage-service-slow-rates-empty",
+          home,
+          settings,
+          onRatesFetch: () => {
+            Deferred.doneUnsafe(emptyFetchStarted, Exit.void);
+          },
+          ratesResponse: () => Deferred.await(emptyGate),
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* UsageService.make;
+          const emptyFiber = yield* service
+            .readSummary({ ...WINDOW, provisional: true })
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(emptyFetchStarted);
+          yield* Deferred.succeed(emptyGate, Response.json(COPY_RATES));
+          const empty = yield* Fiber.join(emptyFiber);
+          assert.strictEqual(empty.buckets.length, 0);
+          assert.strictEqual(empty.pricing.status, "fresh");
+          assert.strictEqual(empty.pricing.knownModels, 1);
+        }).pipe(Effect.scoped, Effect.provide(emptyLayer));
+
+        // 4. Closing the service scope interrupts pending rates fetches so they cannot write after shutdown.
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+        const scopedGate = yield* Deferred.make<Response>();
+        const scopedRequests: string[] = [];
+        const scopedPrefix = "usage-service-slow-rates-scope-close";
+        const scopedLayer = layerService({
+          prefix: scopedPrefix,
+          home,
+          settings,
+          onRatesFetch: (request) => scopedRequests.push(request.url),
+          ratesResponse: () => Deferred.await(scopedGate),
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* UsageService.make;
+          const provisional = yield* service.readSummary({ ...WINDOW, provisional: true });
+          assert.strictEqual(totalOutputTokens(provisional), 5);
+          assert.strictEqual(provisional.pricing.status, "unavailable");
+          assert.strictEqual(scopedRequests.length, 1);
+        }).pipe(Effect.scoped, Effect.provide(scopedLayer));
+        yield* Deferred.succeed(scopedGate, Response.json(COPY_RATES));
+        assert.strictEqual(scopedRequests.length, 1);
+        const wroteAfterClose = yield* Effect.promise(() =>
+          NodeFSP.access(NodePath.join(home, scopedPrefix, "usage-model-rates.json")).then(
+            () => true,
+            () => false,
+          ),
+        );
+        assert.isFalse(wroteAfterClose);
+      }),
+  );
+
+  it.effect("does not let a slower older scan overwrite a newer settled provisional summary", () =>
+    Effect.gen(function* () {
+      const { transcript, settings, home } = yield* setup;
+      yield* TestClock.setTime(Date.parse("2026-08-02T12:00:00Z"));
+      yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+
+      const scan1Started = yield* Deferred.make<void>();
+      const scan1Gate = yield* Deferred.make<void>();
+      let calls = 0;
+      const gatedAntigravity = AntigravityUsage.AntigravityUsage.of({
+        scan: () =>
+          Effect.gen(function* () {
+            calls += 1;
+            const call = calls;
+            if (call === 1) {
+              yield* Deferred.succeed(scan1Started, undefined);
+              yield* Deferred.await(scan1Gate);
+            }
+            return [];
+          }),
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* UsageService.make.pipe(
+          Effect.provideService(AntigravityUsage.AntigravityUsage, gatedAntigravity),
+        );
+        // Start older exact scan (1), pause it inside Antigravity.
+        const older = yield* service.readSummary(WINDOW).pipe(Effect.forkChild);
+        yield* Deferred.await(scan1Started);
+
+        // Append newer usage and run a newer exact scan (different awaitRefresh key so it does not coalesce).
+        yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(2, 7)));
+        const newer = yield* service.readSummary({ ...WINDOW, awaitRefresh: true });
+        assert.strictEqual(totalOutputTokens(newer), 12);
+
+        // Now let the older scan finish; it must not overwrite the newer settled summary.
+        yield* Deferred.succeed(scan1Gate, undefined);
+        yield* Fiber.join(older);
+
+        const reused = yield* service.readSummary({ ...WINDOW, provisional: true });
+        assert.strictEqual(totalOutputTokens(reused), 12);
+        assert.strictEqual(calls, 2);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          layerService({
+            prefix: "usage-service-stale-settled-order",
+            home,
+            settings,
+            ratesDocument: COPY_RATES,
+          }),
+        ),
+      );
+    }),
+  );
+
+  it.effect(
+    "keeps single-day provisional requests compatible with no-followup callers (no summary reuse or early pricing)",
+    () =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        yield* TestClock.setTime(Date.parse("2026-08-01T12:00:00Z"));
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+
+        const singleDay: UsageSummaryInput = {
+          timeZone: "UTC",
+          sinceDay: UsageDay.make("2026-08-01"),
+          untilDay: UsageDay.make("2026-08-01"),
+        };
+
+        const ratesStarted = yield* Deferred.make<void>();
+        const ratesGate = yield* Deferred.make<Response>();
+        let antigravityScans = 0;
+        let antigravityTokens = 4;
+        const antigravityDir = NodePath.join(home, "antigravity");
+        const fakeAntigravity = AntigravityUsage.AntigravityUsage.of({
+          scan: () =>
+            Effect.sync(() => {
+              antigravityScans += 1;
+              return [
+                {
+                  dir: antigravityDir,
+                  volumeId: "ag-vol",
+                  status: "ok" as const,
+                  files: [
+                    {
+                      path: NodePath.join(antigravityDir, "session.db"),
+                      records: [
+                        {
+                          provider: "antigravity" as const,
+                          model: "claude-fable-5",
+                          sessionId: "ag-1",
+                          timestampMs: Date.parse("2026-08-01T11:00:00Z"),
+                          totals: {
+                            uncachedInputTokens: 10,
+                            cachedInputTokens: 0,
+                            cacheCreationTokens: 0,
+                            outputTokens: antigravityTokens,
+                            reasoningTokens: 0,
+                          },
+                          reportedCostUsd: null,
+                          speed: "standard" as const,
+                          dedupeKey: `ag:${antigravityScans}`,
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ];
+            }),
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* UsageService.make.pipe(
+            Effect.provideService(AntigravityUsage.AntigravityUsage, fakeAntigravity),
+          );
+
+          // Cold single-day provisional waits for rates instead of returning early with $0 pricing.
+          const coldFiber = yield* service
+            .readSummary({ ...singleDay, provisional: true })
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(ratesStarted);
+          yield* Deferred.succeed(ratesGate, Response.json(COPY_RATES));
+          const cold = yield* Fiber.join(coldFiber);
+          assert.strictEqual(cold.pricing.status, "fresh");
+          assert.strictEqual(totalOutputTokens(cold), 9);
+          assert.isAbove(
+            cold.buckets.reduce((sum, bucket) => sum + bucket.costUsd, 0),
+            0,
+          );
+          assert.strictEqual(antigravityScans, 1);
+
+          // Even after an exact single-day scan, later single-day provisional reads rescan scan readers.
+          yield* service.readSummary(singleDay);
+          assert.strictEqual(antigravityScans, 2);
+
+          antigravityTokens = 11;
+          const next = yield* service.readSummary({ ...singleDay, provisional: true });
+          assert.strictEqual(antigravityScans, 3);
+          assert.strictEqual(totalOutputTokens(next), 16);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({
+              prefix: "usage-service-single-day-bot",
+              home,
+              settings,
+              onRatesFetch: () => {
+                Deferred.doneUnsafe(ratesStarted, Exit.void);
+              },
+              ratesResponse: () => Deferred.await(ratesGate),
+            }),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "rechecks rate changes after async cursor revalidation and avoids stamping stale scans after concurrent cache changes",
+    () =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        yield* TestClock.setTime(Date.parse("2026-08-02T12:00:00Z"));
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+
+        // 1. Rate refresh while async Cursor revalidation is in-flight prevents stale candidate reuse.
+        let ratesDoc: Record<string, unknown> = COPY_RATES;
+        const revalidationStarted = yield* Deferred.make<void>();
+        const revalidationGate = yield* Deferred.make<void>();
+        let secretLookups = 0;
+        let pauseNextSecretLookup = false;
+
+        yield* Effect.gen(function* () {
+          const service = yield* UsageService.make;
+          const settled = yield* service.readSummary(WINDOW);
+          const initialCost = settled.buckets.reduce((sum, bucket) => sum + bucket.costUsd, 0);
+
+          pauseNextSecretLookup = true;
+          const provisionalFiber = yield* service
+            .readSummary({ ...WINDOW, provisional: true })
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(revalidationStarted);
+
+          ratesDoc = {
+            "claude-fable-5": {
+              input_cost_per_token: 2e-5,
+              output_cost_per_token: 1e-4,
+            },
+          };
+          yield* TestClock.adjust(Duration.minutes(2));
+          yield* service.refreshRates;
+
+          yield* Deferred.succeed(revalidationGate, undefined);
+          const provisional = yield* Fiber.join(provisionalFiber);
+          assert.isAbove(
+            provisional.buckets.reduce((sum, bucket) => sum + bucket.costUsd, 0),
+            initialCost,
+          );
+          assert.notStrictEqual(provisional.readAt, settled.readAt);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({
+              prefix: "usage-service-post-async-recheck",
+              home,
+              settings,
+              platform: "darwin",
+              environment: {},
+              ratesResponse: () => Effect.succeed(Response.json(ratesDoc)),
+              secretStore: {
+                get: () =>
+                  Effect.gen(function* () {
+                    secretLookups += 1;
+                    if (pauseNextSecretLookup && secretLookups > 1) {
+                      pauseNextSecretLookup = false;
+                      yield* Deferred.succeed(revalidationStarted, undefined);
+                      yield* Deferred.await(revalidationGate);
+                    }
+                    return Option.none();
+                  }),
+              },
+            }),
+          ),
+        );
+
+        // 2. Concurrent cache mutation before an older scan returns prevents stamping stale totals as valid.
+        const scan1PruneStarted = yield* Deferred.make<void>();
+        const scan1PruneGate = yield* Deferred.make<void>();
+        const scan2PruneStarted = yield* Deferred.make<void>();
+        const scan2PruneGate = yield* Deferred.make<void>();
+        let pruneCalls = 0;
+
+        yield* Effect.gen(function* () {
+          const baseSettings = yield* ServerSettings.ServerSettingsService;
+          const gatedSettings = ServerSettings.ServerSettingsService.of({
+            ...baseSettings,
+            withSettingsSnapshot: (fn) =>
+              Effect.gen(function* () {
+                pruneCalls += 1;
+                const call = pruneCalls;
+                if (call === 1) {
+                  yield* Deferred.succeed(scan1PruneStarted, undefined);
+                  yield* Deferred.await(scan1PruneGate);
+                } else if (call === 2) {
+                  yield* Deferred.succeed(scan2PruneStarted, undefined);
+                  yield* Deferred.await(scan2PruneGate);
+                }
+                return yield* baseSettings.withSettingsSnapshot(fn);
+              }),
+          });
+          const service = yield* UsageService.make.pipe(
+            Effect.provideService(ServerSettings.ServerSettingsService, gatedSettings),
+          );
+
+          const older = yield* service.readSummary(WINDOW).pipe(Effect.forkChild);
+          yield* Deferred.await(scan1PruneStarted);
+
+          // Append new usage and start a concurrent single-day scan that updates fileCache before finishing.
+          yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(2, 7)));
+          const concurrent = yield* service
+            .readSummary({
+              timeZone: "UTC",
+              sinceDay: UsageDay.make("2026-08-01"),
+              untilDay: UsageDay.make("2026-08-01"),
+            })
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(scan2PruneStarted);
+
+          // Let the older scan finish first (scanSeq 1 > latestCompletedScanSeq 0); it must not cache stale 5 tokens.
+          yield* Deferred.succeed(scan1PruneGate, undefined);
+          const olderSummary = yield* Fiber.join(older);
+          assert.strictEqual(totalOutputTokens(olderSummary), 5);
+
+          yield* Deferred.succeed(scan2PruneGate, undefined);
+          yield* Fiber.join(concurrent);
+
+          const provisional = yield* service.readSummary({ ...WINDOW, provisional: true });
+          assert.strictEqual(totalOutputTokens(provisional), 12);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({
+              prefix: "usage-service-concurrent-cache-version",
+              home,
+              settings,
+              ratesDocument: COPY_RATES,
+            }),
+          ),
+        );
+      }),
+  );
 });

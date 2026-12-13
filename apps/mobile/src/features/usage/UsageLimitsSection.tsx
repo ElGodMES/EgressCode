@@ -10,6 +10,7 @@ import {
   type ServerProvider,
   type ServerProviderResetCredits,
   type ServerProviderUsageWindow,
+  type UsageProviderKind,
 } from "@egresscode/contracts";
 import {
   type ResetCreditChoice,
@@ -17,12 +18,17 @@ import {
   paceRemainingPercent,
   remainingPercent,
   resetCountdown,
+  usageLimitProviderKind,
 } from "@egresscode/shared/usageLimits";
 import {
+  devinLimitsPresentation,
+  devinPlanWindowForDisplay,
   devinUsageWindowDetails,
   formatDuration,
   limitsNotice,
+  nextDevinLimitDeadlineMs,
   resetCreditChoices,
+  sanitizeDevinLabelPart,
 } from "@egresscode/shared/usageLimitsCopy";
 import { msg, T, useGT, useMessages, Var } from "gt-react-native";
 import { type ReactNode, useContext, useRef, useState } from "react";
@@ -36,14 +42,14 @@ import { environmentPresentations } from "../../state/presentation";
 import { serverEnvironment } from "../../state/server";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { useNowMinuteMs } from "../../lib/clock";
+import { useDeadlinePassed, useNowMinuteMs } from "../../lib/clock";
 import {
   environmentIdsKey,
   limitsAutoRefreshSetAtom,
   limitsRefreshFailuresAtom,
   refreshEnvironmentLimits,
 } from "./usageLimitsRefresh";
-import { usageProviderKind, useProviderColors } from "./usageProviders";
+import { useProviderColors } from "./usageProviders";
 
 const PACE_LABEL = {
   ahead: msg("ahead of pace"),
@@ -53,9 +59,9 @@ const PACE_LABEL = {
 
 type Driver = ServerProvider["driver"];
 
-function useBarColor(driver: Driver): string | null {
+function useBarColor(driver: Driver, kindOverride?: UsageProviderKind | null): string | null {
   const colors = useProviderColors();
-  const kind = usageProviderKind(driver);
+  const kind = usageLimitProviderKind(driver, undefined, undefined, kindOverride);
   return kind ? colors[kind] : null;
 }
 
@@ -63,14 +69,16 @@ function WindowRow(props: {
   readonly window: ServerProviderUsageWindow;
   readonly color: string | null;
   readonly now: number;
+  readonly isDevin?: boolean;
 }) {
-  const { window, now } = props;
+  const { now, isDevin = false } = props;
+  const window = isDevin ? devinPlanWindowForDisplay(props.window, now) : props.window;
   const remaining = remainingPercent(window);
   const timeLeft = paceRemainingPercent(window, now);
   const pace = paceOf(window, now);
   const m = useMessages();
   const resetsIn = resetLabels(window, now, m)?.full;
-  const details = devinUsageWindowDetails(window, m);
+  const details = isDevin ? devinUsageWindowDetails(window, m) : undefined;
   const [barWidth, setBarWidth] = useState(0);
   const tickX =
     timeLeft === null || barWidth < 6
@@ -154,10 +162,17 @@ function WindowRow(props: {
   );
 }
 
-function AccountInstanceLabel({ value }: { readonly value: string }) {
+function AccountInstanceLabel({
+  value,
+  redacted,
+}: {
+  readonly value: string;
+  readonly redacted?: boolean;
+}) {
+  const shouldRedact = redacted ?? value.includes("@");
   const [revealed, setRevealed] = useState(false);
   const gt = useGT();
-  if (!value.includes("@")) {
+  if (!shouldRedact) {
     return (
       <Text className="shrink text-xs text-foreground-tertiary" numberOfLines={1}>
         · {value}
@@ -178,26 +193,77 @@ function AccountInstanceLabel({ value }: { readonly value: string }) {
   );
 }
 
+export function useDevinDeadlineNow(
+  nextDeadlineFrom: (currentNow: number) => number | null,
+  baseNow: number,
+): number {
+  const [lastPassedAt, setLastPassedAt] = useState<number | null>(null);
+  const currentNow = lastPassedAt !== null ? Math.max(baseNow, lastPassedAt) : baseNow;
+  const nextDeadline = nextDeadlineFrom(currentNow);
+  const passed = useDeadlinePassed(nextDeadline);
+  if (passed && nextDeadline !== null) {
+    const nextNow = Math.max(currentNow, nextDeadline);
+    if (lastPassedAt !== nextNow) setLastPassedAt(nextNow);
+    return nextNow;
+  }
+  return currentNow;
+}
+
+export function useDevinStopEvaluationNow(
+  windows: ReadonlyArray<ServerProviderUsageWindow> | null,
+  baseNow: number,
+): number {
+  return useDevinDeadlineNow(
+    (currentNow) => (windows ? nextDevinLimitDeadlineMs(windows, currentNow) : null),
+    baseNow,
+  );
+}
+
 export function AccountLimits(props: {
   readonly driver: Driver;
+  readonly usageProviderKind?: UsageProviderKind | null | undefined;
   readonly iconUrl?: string | null | undefined;
   readonly accentColor?: string | undefined;
   readonly label: string;
   readonly instanceLabel: string;
+  readonly instanceSegments?: ReadonlyArray<{
+    readonly key: string;
+    readonly text: string;
+    readonly redacted: boolean;
+  }>;
+  readonly instanceSuffix?: string | null | undefined;
   readonly detail: string | undefined;
   readonly limits: ServerProvider["usageLimits"];
   readonly now: number;
   readonly first: boolean;
   readonly dense?: boolean;
+  readonly sanitizeNotice?: ((text: string) => string) | undefined;
   readonly trailing?: ReactNode;
   readonly footer?: ReactNode;
 }) {
   const { limits, now, dense = false } = props;
-  const providerColor = useBarColor(props.driver);
+  const resolvedKind = usageLimitProviderKind(
+    props.driver,
+    limits?.windows,
+    undefined,
+    props.usageProviderKind,
+  );
+  const isDevin = resolvedKind === "devin";
+  const providerColor = useBarColor(props.driver, resolvedKind);
   const color = normalizeProviderAccentColor(props.accentColor) ?? providerColor;
   const m = useMessages();
+  const devinNow = useDevinStopEvaluationNow(isDevin && limits ? limits.windows : null, now);
   if (!limits) return null;
-  const notice = limitsNotice(limits, m);
+  const devin = isDevin ? devinLimitsPresentation(limits, devinNow, m, props.sanitizeNotice) : null;
+  const rawGenericNotice = devin ? null : limitsNotice(limits, m);
+  const notice = devin
+    ? devin.notice
+    : rawGenericNotice !== null && props.sanitizeNotice
+      ? props.sanitizeNotice(rawGenericNotice)
+      : rawGenericNotice;
+  const windows = devin ? devin.windows : notice ? [] : limits.windows;
+  const status = devin?.status ?? null;
+  const statusResetsIn = status ? resetLabels(status.window, devinNow, m)?.full : null;
   const externalUsage = limits.externalUsage;
   const padding = dense ? "px-4 py-3" : "p-4";
   return (
@@ -210,8 +276,21 @@ export function AccountLimits(props: {
         <ProviderIcon provider={props.driver} iconUrl={props.iconUrl} size={16} />
         <View className="min-w-0 flex-1 flex-row items-baseline gap-2">
           <Text className="text-base font-ec-medium text-foreground">{props.label}</Text>
-          {props.instanceLabel !== props.label ? (
+          {props.instanceSegments !== undefined ? (
+            props.instanceSegments.map((segment) => (
+              <AccountInstanceLabel
+                key={segment.key}
+                value={segment.text}
+                redacted={segment.redacted}
+              />
+            ))
+          ) : props.instanceLabel !== props.label ? (
             <AccountInstanceLabel key={props.instanceLabel} value={props.instanceLabel} />
+          ) : null}
+          {props.instanceSuffix ? (
+            <Text className="shrink-0 text-xs tabular-nums text-foreground-tertiary">
+              {props.instanceSuffix}
+            </Text>
           ) : null}
           {props.detail ? (
             <Text className="shrink text-sm text-foreground-muted" numberOfLines={1}>
@@ -221,15 +300,29 @@ export function AccountLimits(props: {
         </View>
         {props.trailing}
       </View>
-      {notice ? (
-        <Text className="text-sm text-foreground-muted">{notice}</Text>
-      ) : (
+      {notice ? <Text className="text-sm text-foreground-muted">{notice}</Text> : null}
+      {windows.length > 0 ? (
         <View className="gap-3">
-          {limits.windows.map((window) => (
-            <WindowRow key={window.id} window={window} color={color} now={now} />
+          {windows.map((window) => (
+            <WindowRow
+              key={window.id}
+              window={window}
+              color={color}
+              now={isDevin ? devinNow : now}
+              isDevin={isDevin}
+            />
           ))}
         </View>
-      )}
+      ) : null}
+      {status ? (
+        <View className="gap-0.5">
+          <Text className="text-xs font-ec-medium text-foreground">{status.label}</Text>
+          <Text className="text-xs text-foreground-muted">{status.description}</Text>
+          {statusResetsIn ? (
+            <Text className="text-xs tabular-nums text-foreground-tertiary">{statusResetsIn}</Text>
+          ) : null}
+        </View>
+      ) : null}
       {externalUsage ? (
         <Pressable
           accessibilityRole="link"
@@ -363,7 +456,9 @@ export function useRefreshLimits(
   );
   const failedLabels = selected
     .filter(([environmentId]) => failedIds.has(environmentId))
-    .map(([, presentation]) => presentation.entry.target.label);
+    .map(([, presentation]) =>
+      sanitizeDevinLabelPart(presentation.entry.target.label, presentation.entry.target.label),
+    );
 
   const refresh = () =>
     Promise.all(

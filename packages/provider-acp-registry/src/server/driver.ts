@@ -8,21 +8,28 @@ import {
   type CustomModelSetting,
   type ServerProvider,
   type ServerProviderModel,
+  type ServerProviderUsageLimits,
 } from "@egresscode/contracts";
 import { AcpRegistrySettings } from "../settings.ts";
 import * as HostProcess from "@egresscode/shared/HostProcess";
 import { createModelCapabilities } from "@egresscode/shared/model";
+import type { UsageLimitBreakerEntry } from "@egresscode/shared/usageLimits";
 import * as Clock from "effect/Clock";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
+import * as FileSystem from "effect/FileSystem";
+import * as HttpClient from "effect/http/HttpClient";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProviderHost from "@egresscode/provider-core/server/ProviderHost";
@@ -68,7 +75,8 @@ import {
   isDevinAcpRegistrySettings,
   type DevinUsageReaderEnv,
 } from "./devinUsage.ts";
-import { devinUsageLimitsFromFailures } from "./devinUsageLimits.ts";
+import { readDevinPlanUsage, resolveDevinPlanUsageLimits } from "./devinPlanUsage.ts";
+import { composeDevinUsageLimits } from "./devinUsageLimits.ts";
 
 const DRIVER_KIND = ProviderDriverKind.make("acpRegistry");
 const decodeSettings = Schema.decodeSync(AcpRegistrySettings);
@@ -86,6 +94,7 @@ interface AcpRegistryEnrichmentCache {
   readonly entry: {
     readonly provider: ServerProvider;
     readonly expiresAt: number;
+    readonly authGeneration?: number;
   } | null;
 }
 
@@ -303,6 +312,7 @@ function baseSnapshot(
   return {
     instanceId: input.instanceId,
     driver: DRIVER_KIND,
+    usageProviderKind: isDevinAcpRegistrySettings(input.settings) ? "devin" : "acpRegistry",
     ...(input.displayName ? { displayName: input.displayName } : {}),
     ...(input.accentColor ? { accentColor: input.accentColor } : {}),
     ...(iconUrl ? { iconUrl } : {}),
@@ -604,9 +614,24 @@ export const checkAcpRegistryProviderReadiness = Effect.fn(
     : snapshot;
 });
 
+interface DevinPlanUsageState {
+  readonly authGeneration: number;
+  readonly planGeneration: number;
+  readonly suppressQuotaProbeCount: number;
+  readonly plan: ServerProviderUsageLimits | undefined;
+}
+
+interface DevinPublishState {
+  readonly publishEpoch: number;
+  readonly failureWatchEpoch: number;
+}
+
+const MAX_DEVIN_SNAPSHOT_READ_ATTEMPTS = 8;
+
 export type AcpRegistryDriverEnv =
   | AcpRegistryAdapterV2DriverEnv
   | Digest.Digest
+  | HttpClient.HttpClient
   | ProviderHost.ProviderHost;
 
 export const AcpRegistryDriver: ProviderDriver<
@@ -646,6 +671,12 @@ export const AcpRegistryDriver: ProviderDriver<
     }
     const random = yield* SecureRandom.SecureRandom;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const httpClient = yield* HttpClient.HttpClient;
+    const digest = yield* Digest.Digest;
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const hostPlatform = yield* HostProcess.Platform;
+    const hostHomeDirectory = yield* HostProcess.HomeDirectory;
     const hostEnvironment = yield* HostProcess.Environment;
     const host = yield* ProviderHost.ProviderHost;
     const continuationIdentity = defaultProviderContinuationIdentity({
@@ -712,34 +743,154 @@ export const AcpRegistryDriver: ProviderDriver<
       });
     const clearLearnedModels = Ref.set(learnedModels, []);
     const isDevin = isDevinAcpRegistrySettings(effectiveConfig);
-    const readDevinUsageLimits = Effect.fn("AcpRegistryDriver.readDevinUsageLimits")(function* () {
-      const now = yield* DateTime.now;
-      const nowMs = DateTime.toEpochMillis(now);
-      const failures = Option.isSome(runtimeCoordinator)
-        ? yield* runtimeCoordinator.value.getUsageLimitFailures(instanceId, nowMs)
-        : [];
-      return devinUsageLimitsFromFailures({
+    const authUpdateSemaphore = yield* Semaphore.make(1);
+    const devinPlanState = yield* Ref.make<DevinPlanUsageState>({
+      authGeneration: 0,
+      planGeneration: 0,
+      suppressQuotaProbeCount: 0,
+      plan: undefined,
+    });
+    const bumpAuthGeneration = Ref.update(devinPlanState, (current) => ({
+      ...current,
+      authGeneration: current.authGeneration + 1,
+      planGeneration: current.planGeneration + 1,
+    }));
+    const withAuthTransition = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+      isDevin
+        ? Effect.acquireUseRelease(
+            Ref.update(devinPlanState, (current) => ({
+              ...current,
+              authGeneration: current.authGeneration + 1,
+              planGeneration: current.planGeneration + 1,
+              suppressQuotaProbeCount: current.suppressQuotaProbeCount + 1,
+              plan: undefined,
+            })),
+            () => effect,
+            () =>
+              Ref.update(devinPlanState, (current) => ({
+                ...current,
+                suppressQuotaProbeCount: Math.max(0, current.suppressQuotaProbeCount - 1),
+              })),
+          )
+        : bumpAuthGeneration.pipe(Effect.andThen(effect));
+    const stripUsageLimits = (provider: ServerProvider): ServerProvider => {
+      if (provider.usageLimits === undefined) return provider;
+      const { usageLimits: _dropped, ...withoutLimits } = provider;
+      return withoutLimits;
+    };
+    const isDevinUsageEligible = (provider: ServerProvider): boolean =>
+      provider.enabled && provider.installed && provider.auth.status !== "unauthenticated";
+    const composeDevinSnapshot = (
+      provider: ServerProvider,
+      plan: ServerProviderUsageLimits | undefined,
+      failures: ReadonlyArray<UsageLimitBreakerEntry>,
+      nowMs: number,
+    ): ServerProvider => {
+      if (!isDevin || !isDevinUsageEligible(provider)) {
+        return stripUsageLimits(provider);
+      }
+      const usageLimits = composeDevinUsageLimits({
+        plan,
         failures,
-        checkedAt: DateTime.formatIso(now),
+        checkedAt: provider.checkedAt,
         nowMs,
       });
-    });
-    const withDevinUsageLimits = Effect.fn("AcpRegistryDriver.withDevinUsageLimits")(function* (
+      return usageLimits === undefined ? stripUsageLimits(provider) : { ...provider, usageLimits };
+    };
+    const syncDevinPlanUsage = Effect.fn("AcpRegistryDriver.syncDevinPlanUsage")(function* (
       provider: ServerProvider,
     ): Effect.fn.Return<ServerProvider> {
-      if (!isDevin) return provider;
-      if (!provider.enabled || !provider.installed || provider.auth.status === "unauthenticated") {
-        if (provider.usageLimits === undefined) return provider;
-        const { usageLimits: _dropped, ...withoutLimits } = provider;
-        return withoutLimits;
+      if (!isDevin || !isDevinUsageEligible(provider)) {
+        return provider;
       }
-      const usageLimits = yield* readDevinUsageLimits();
-      return { ...provider, usageLimits };
+      const startState = yield* Ref.get(devinPlanState);
+      if (startState.suppressQuotaProbeCount > 0) return provider;
+      const startAuthGeneration = startState.authGeneration;
+      const startPlanGeneration = startState.planGeneration;
+      const result = yield* readDevinPlanUsage({
+        environment: processEnvironment,
+        clientVersion: provider.version ?? undefined,
+      }).pipe(
+        Effect.provideService(HttpClient.HttpClient, httpClient),
+        Effect.provideService(Digest.Digest, digest),
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+        Effect.provideService(HostProcess.Platform, hostPlatform),
+        Effect.provideService(HostProcess.HomeDirectory, hostHomeDirectory),
+      );
+      const beforePermit = yield* Ref.get(devinPlanState);
+      if (
+        beforePermit.authGeneration !== startAuthGeneration ||
+        beforePermit.planGeneration !== startPlanGeneration ||
+        beforePermit.suppressQuotaProbeCount > 0
+      ) {
+        return provider;
+      }
+      if (result.status === "unauthorized") {
+        const authRejected = yield* authUpdateSemaphore.withPermit(
+          Effect.gen(function* () {
+            const rejected = yield* Ref.modify(devinPlanState, (current) => {
+              if (
+                current.authGeneration !== startAuthGeneration ||
+                current.planGeneration !== startPlanGeneration ||
+                current.suppressQuotaProbeCount > 0
+              ) {
+                return [false, current] as const;
+              }
+              const resolved = resolveDevinPlanUsageLimits({
+                previous: current.plan,
+                result,
+              });
+              const planChanged = resolved.authChanged || resolved.usageLimits !== current.plan;
+              return [
+                true,
+                {
+                  ...current,
+                  authGeneration: resolved.authChanged
+                    ? current.authGeneration + 1
+                    : current.authGeneration,
+                  planGeneration: planChanged ? current.planGeneration + 1 : current.planGeneration,
+                  plan: resolved.usageLimits,
+                },
+              ] as const;
+            });
+            if (rejected) {
+              yield* confirmedAuthentication.set(false);
+            }
+            return rejected;
+          }),
+        );
+        return authRejected && provider.auth.status === "authenticated"
+          ? { ...provider, auth: { ...provider.auth, status: "unknown" as const } }
+          : provider;
+      }
+      yield* Ref.update(devinPlanState, (current) => {
+        if (
+          current.authGeneration !== startAuthGeneration ||
+          current.planGeneration !== startPlanGeneration ||
+          current.suppressQuotaProbeCount > 0
+        ) {
+          return current;
+        }
+        const resolved = resolveDevinPlanUsageLimits({
+          previous: current.plan,
+          result,
+        });
+        const planChanged = resolved.authChanged || resolved.usageLimits !== current.plan;
+        return {
+          ...current,
+          authGeneration: resolved.authChanged
+            ? current.authGeneration + 1
+            : current.authGeneration,
+          planGeneration: planChanged ? current.planGeneration + 1 : current.planGeneration,
+          plan: resolved.usageLimits,
+        };
+      });
+      return provider;
     });
     const withLiveRuntimeState = Effect.fn("AcpRegistryDriver.withLiveRuntimeState")(function* (
       input: ServerProvider,
     ) {
-      if (input.auth.status === "unauthenticated") yield* confirmedAuthentication.set(false);
       const provider =
         input.enabled &&
         input.installed &&
@@ -747,7 +898,7 @@ export const AcpRegistryDriver: ProviderDriver<
         (yield* confirmedAuthentication.get)
           ? { ...input, auth: { ...input.auth, status: "authenticated" as const } }
           : input;
-      const withRuntime = yield* Option.isNone(runtimeCoordinator)
+      return yield* Option.isNone(runtimeCoordinator)
         ? Effect.succeed(provider)
         : Effect.all({
             commands: runtimeCoordinator.value.getAvailableCommands(instanceId),
@@ -767,7 +918,6 @@ export const AcpRegistryDriver: ProviderDriver<
               );
             }),
           );
-      return yield* withDevinUsageLimits(withRuntime);
     });
     // A local executable's version comes only from probing it, so readiness checks reuse the last report.
     const reportedLocalVersion = yield* Ref.make<string | null>(null);
@@ -782,6 +932,7 @@ export const AcpRegistryDriver: ProviderDriver<
           ),
         ),
       ),
+      Effect.flatMap(syncDevinPlanUsage),
       Effect.flatMap(withLiveRuntimeState),
     );
     const enrichProvider = checkAcpRegistryProviderStatus(
@@ -808,10 +959,12 @@ export const AcpRegistryDriver: ProviderDriver<
       baseSnapshot: ServerProvider,
     ) {
       const now = yield* Clock.currentTimeMillis;
+      const startAuthGeneration = (yield* Ref.get(devinPlanState)).authGeneration;
       const cacheState = yield* Ref.get(enrichmentCache);
       const cached = cacheState.entry;
       if (
         cached !== null &&
+        (cached.authGeneration === undefined || cached.authGeneration === startAuthGeneration) &&
         isAcpRegistryCacheValid(
           cached,
           baseSnapshot.version,
@@ -822,27 +975,40 @@ export const AcpRegistryDriver: ProviderDriver<
         return {
           provider: { ...cached.provider, checkedAt: baseSnapshot.checkedAt },
           generation: cacheState.generation,
+          authGeneration: startAuthGeneration,
         };
       }
       const enriched = yield* enrichProvider;
-      if (effectiveConfig.source === "local" && enriched.status === "ready") {
-        yield* Ref.set(reportedLocalVersion, enriched.version);
-      }
       if (enriched.status === "ready") {
         const completedAt = yield* Clock.currentTimeMillis;
-        yield* Ref.update(enrichmentCache, (current) =>
-          current.generation === cacheState.generation
-            ? {
-                ...current,
-                entry: {
-                  provider: enriched,
-                  expiresAt: completedAt + acpRegistryProbeTtlMs(enriched),
-                },
-              }
-            : current,
-        );
+        const currentAuthGeneration = (yield* Ref.get(devinPlanState)).authGeneration;
+        const currentCacheGeneration = (yield* Ref.get(enrichmentCache)).generation;
+        if (
+          currentAuthGeneration === startAuthGeneration &&
+          currentCacheGeneration === cacheState.generation
+        ) {
+          if (effectiveConfig.source === "local") {
+            yield* Ref.set(reportedLocalVersion, enriched.version);
+          }
+          yield* Ref.update(enrichmentCache, (current) =>
+            current.generation === cacheState.generation
+              ? {
+                  ...current,
+                  entry: {
+                    provider: enriched,
+                    expiresAt: completedAt + acpRegistryProbeTtlMs(enriched),
+                    authGeneration: startAuthGeneration,
+                  },
+                }
+              : current,
+          );
+        }
       }
-      return { provider: enriched, generation: cacheState.generation };
+      return {
+        provider: enriched,
+        generation: cacheState.generation,
+        authGeneration: startAuthGeneration,
+      };
     });
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
     const snapshot = yield* makeManagedServerProvider<
@@ -855,7 +1021,6 @@ export const AcpRegistryDriver: ProviderDriver<
       // Inspection may fetch the registry when its disk cache is missing; creation must not wait on that.
       initialSnapshot: () => buildInitialAcpRegistrySnapshot(readinessInput),
       checkProvider,
-      ...(isDevin ? { checkUsageLimits: readDevinUsageLimits() } : {}),
       enrichSnapshot: Effect.fn("enrichSnapshot")(function ({
         snapshot,
         getSnapshot,
@@ -875,15 +1040,86 @@ export const AcpRegistryDriver: ProviderDriver<
           Effect.flatMap(
             Option.match({
               onNone: () => Effect.void,
-              onSome: ({ provider, generation }) =>
+              onSome: ({ provider, generation, authGeneration }) =>
                 liveSnapshotSemaphore.withPermit(
-                  Ref.get(enrichmentCache).pipe(
-                    Effect.flatMap((current) =>
-                      current.generation === generation
-                        ? withLiveRuntimeState(provider).pipe(Effect.flatMap(publishSnapshot))
-                        : Effect.void,
-                    ),
-                  ),
+                  Effect.gen(function* () {
+                    const isCurrentGeneration = (expectedAuthGeneration: number) =>
+                      Effect.all({
+                        cache: Ref.get(enrichmentCache),
+                        auth: Ref.get(devinPlanState),
+                      }).pipe(
+                        Effect.map(
+                          ({ cache, auth }) =>
+                            cache.generation === generation &&
+                            auth.authGeneration === expectedAuthGeneration,
+                        ),
+                      );
+                    if (!(yield* isCurrentGeneration(authGeneration))) {
+                      return;
+                    }
+                    let acceptedAuthGeneration = authGeneration;
+                    if (provider.auth.status === "unauthenticated") {
+                      const claimedAuthGeneration = yield* authUpdateSemaphore.withPermit(
+                        Effect.gen(function* () {
+                          const currentCache = yield* Ref.get(enrichmentCache);
+                          if (currentCache.generation !== generation) {
+                            return null;
+                          }
+                          const nextAuthGeneration = yield* Ref.modify(
+                            devinPlanState,
+                            (current) => {
+                              if (current.authGeneration !== authGeneration) {
+                                return [null, current] as const;
+                              }
+                              const nextGeneration = current.authGeneration + 1;
+                              return [
+                                nextGeneration,
+                                {
+                                  ...current,
+                                  authGeneration: nextGeneration,
+                                  planGeneration: current.planGeneration + 1,
+                                  ...(isDevin ? { plan: undefined } : {}),
+                                },
+                              ] as const;
+                            },
+                          );
+                          if (nextAuthGeneration === null) {
+                            return null;
+                          }
+                          yield* confirmedAuthentication.set(false);
+                          return nextAuthGeneration;
+                        }),
+                      );
+                      if (claimedAuthGeneration === null) {
+                        return;
+                      }
+                      acceptedAuthGeneration = claimedAuthGeneration;
+                      // Persistence yielded; discard publication if auth or cache advanced meanwhile.
+                      if (!(yield* isCurrentGeneration(acceptedAuthGeneration))) {
+                        return;
+                      }
+                    }
+                    const enriched = yield* withLiveRuntimeState(provider);
+                    if (!(yield* isCurrentGeneration(acceptedAuthGeneration))) {
+                      return;
+                    }
+                    if (
+                      isDevin &&
+                      provider.auth.status !== "unauthenticated" &&
+                      !isDevinUsageEligible(enriched)
+                    ) {
+                      yield* Ref.update(devinPlanState, (current) =>
+                        current.authGeneration === acceptedAuthGeneration
+                          ? {
+                              ...current,
+                              planGeneration: current.planGeneration + 1,
+                              plan: undefined,
+                            }
+                          : current,
+                      );
+                    }
+                    yield* publishSnapshot(enriched);
+                  }),
                 ),
             }),
           ),
@@ -961,32 +1197,134 @@ export const AcpRegistryDriver: ProviderDriver<
           }),
       ),
     );
-    if (isDevin && Option.isSome(runtimeCoordinator)) {
-      yield* runtimeCoordinator.value
-        .watchUsageLimits(instanceId, (failures) =>
+    const devinChangesPubSub = isDevin
+      ? yield* Effect.acquireRelease(PubSub.unbounded<ServerProvider>(), PubSub.shutdown)
+      : null;
+    const devinPublishSemaphore = yield* Semaphore.make(1);
+    const devinPublishState = yield* Ref.make<DevinPublishState>({
+      publishEpoch: 0,
+      failureWatchEpoch: 0,
+    });
+    const lookupDevinUsageLimitFailures = Effect.fn(
+      "AcpRegistryDriver.lookupDevinUsageLimitFailures",
+    )(function* (provider: ServerProvider) {
+      if (!isDevinUsageEligible(provider) || Option.isNone(runtimeCoordinator)) {
+        return [] as ReadonlyArray<UsageLimitBreakerEntry>;
+      }
+      const nowMs = yield* Clock.currentTimeMillis;
+      return yield* runtimeCoordinator.value.getUsageLimitFailures(instanceId, nowMs);
+    });
+    // Failure-store lookups run outside devinPublishSemaphore so clears commit immediately;
+    // final commits revalidate plan, auth generation, managed snapshot, and publish epoch.
+    const publishDevinSnapshot = Effect.fn("AcpRegistryDriver.publishDevinSnapshot")(function* (
+      provider: ServerProvider,
+    ) {
+      if (devinChangesPubSub === null) return;
+      if ((yield* snapshot.getSnapshot) !== provider) return;
+      const startState = yield* Ref.get(devinPlanState);
+      const startPublishEpoch = (yield* Ref.get(devinPublishState)).publishEpoch;
+      const failures = yield* lookupDevinUsageLimitFailures(provider);
+      yield* devinPublishSemaphore.withPermit(
+        Effect.gen(function* () {
+          const currentState = yield* Ref.get(devinPlanState);
+          const currentManaged = yield* snapshot.getSnapshot;
+          const currentPublishEpoch = (yield* Ref.get(devinPublishState)).publishEpoch;
+          if (
+            currentState.authGeneration !== startState.authGeneration ||
+            currentState.planGeneration !== startState.planGeneration ||
+            currentManaged !== provider ||
+            currentPublishEpoch !== startPublishEpoch
+          ) {
+            return;
+          }
+          const nowMs = yield* Clock.currentTimeMillis;
+          const composed = composeDevinSnapshot(currentManaged, currentState.plan, failures, nowMs);
+          yield* Ref.update(devinPublishState, (current) => ({
+            ...current,
+            publishEpoch: current.publishEpoch + 1,
+          }));
+          yield* PubSub.publish(devinChangesPubSub, composed);
+        }),
+      );
+    });
+    const publishDevinFailureUpdate = Effect.fn("AcpRegistryDriver.publishDevinFailureUpdate")(
+      function* (failures: ReadonlyArray<UsageLimitBreakerEntry>) {
+        if (devinChangesPubSub === null) return;
+        yield* devinPublishSemaphore.withPermit(
           Effect.gen(function* () {
-            const current = yield* snapshot.getSnapshot;
-            if (
-              !current.enabled ||
-              !current.installed ||
-              current.auth.status === "unauthenticated"
-            ) {
-              return;
-            }
-            const now = yield* DateTime.now;
-            const limits = devinUsageLimitsFromFailures({
+            const currentManaged = yield* snapshot.getSnapshot;
+            if (!isDevinUsageEligible(currentManaged)) return;
+            const currentState = yield* Ref.get(devinPlanState);
+            const nowMs = yield* Clock.currentTimeMillis;
+            const composed = composeDevinSnapshot(
+              currentManaged,
+              currentState.plan,
               failures,
-              checkedAt: DateTime.formatIso(now),
-              nowMs: DateTime.toEpochMillis(now),
-            });
-            yield* snapshot.applyUsageLimits({
-              checkedAt: limits.checkedAt,
-              windows: limits.windows,
-              complete: true,
-            });
+              nowMs,
+            );
+            yield* Ref.update(devinPublishState, (current) => ({
+              publishEpoch: current.publishEpoch + 1,
+              failureWatchEpoch: current.failureWatchEpoch + 1,
+            }));
+            yield* PubSub.publish(devinChangesPubSub, composed);
           }),
-        )
-        .pipe(Effect.ignoreCause({ log: true }), Effect.forkScoped);
+        );
+      },
+    );
+    const readCurrentDevinSnapshot = Effect.fn("AcpRegistryDriver.readCurrentDevinSnapshot")(
+      function* (): Effect.fn.Return<ServerProvider> {
+        for (let attempt = 0; attempt < MAX_DEVIN_SNAPSHOT_READ_ATTEMPTS; attempt += 1) {
+          const startManaged = yield* snapshot.getSnapshot;
+          const startState = yield* Ref.get(devinPlanState);
+          const startFailureWatchEpoch = (yield* Ref.get(devinPublishState)).failureWatchEpoch;
+          const failures = yield* lookupDevinUsageLimitFailures(startManaged);
+          const resolved = yield* devinPublishSemaphore.withPermit(
+            Effect.gen(function* () {
+              const currentManaged = yield* snapshot.getSnapshot;
+              const currentState = yield* Ref.get(devinPlanState);
+              const currentFailureWatchEpoch = (yield* Ref.get(devinPublishState))
+                .failureWatchEpoch;
+              const isFresh =
+                currentManaged === startManaged &&
+                currentState.authGeneration === startState.authGeneration &&
+                currentState.planGeneration === startState.planGeneration &&
+                currentFailureWatchEpoch === startFailureWatchEpoch;
+              if (!isFresh && attempt + 1 < MAX_DEVIN_SNAPSHOT_READ_ATTEMPTS) {
+                return null;
+              }
+              const nowMs = yield* Clock.currentTimeMillis;
+              return composeDevinSnapshot(
+                currentManaged,
+                currentState.plan,
+                isDevinUsageEligible(currentManaged) ? failures : [],
+                nowMs,
+              );
+            }),
+          );
+          if (resolved !== null) {
+            return resolved;
+          }
+        }
+        return stripUsageLimits(yield* snapshot.getSnapshot);
+      },
+    );
+    const publishCurrentDevinSnapshot =
+      devinChangesPubSub === null
+        ? Effect.void
+        : snapshot.getSnapshot.pipe(
+            Effect.flatMap((current) => publishDevinSnapshot(current)),
+            Effect.ignoreCause({ log: true }),
+          );
+    if (devinChangesPubSub !== null) {
+      yield* Stream.runForEach(snapshot.streamChanges, (next) => publishDevinSnapshot(next)).pipe(
+        Effect.ignoreCause({ log: true }),
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      if (Option.isSome(runtimeCoordinator)) {
+        yield* runtimeCoordinator.value
+          .watchUsageLimits(instanceId, publishDevinFailureUpdate)
+          .pipe(Effect.ignoreCause({ log: true }), Effect.forkScoped);
+      }
     }
 
     const provideAcpManagementServices = <A, E>(
@@ -1026,14 +1364,24 @@ export const AcpRegistryDriver: ProviderDriver<
       cwd: host.paths.cwd,
       environment: processEnvironment,
       onChanged: (authenticated) =>
-        confirmedAuthentication
-          .set(authenticated)
-          .pipe(
-            Effect.andThen(authenticated ? Effect.void : clearLiveState),
-            Effect.andThen(liveSnapshotSemaphore.withPermit(invalidateEnrichmentCache)),
-            Effect.andThen(snapshot.refresh),
-            Effect.asVoid,
-          ),
+        authenticated
+          ? withAuthTransition(
+              authUpdateSemaphore
+                .withPermit(
+                  confirmedAuthentication.set(true).pipe(Effect.andThen(bumpAuthGeneration)),
+                )
+                .pipe(Effect.andThen(liveSnapshotSemaphore.withPermit(invalidateEnrichmentCache))),
+            ).pipe(Effect.andThen(snapshot.refresh), Effect.asVoid)
+          : withAuthTransition(
+              authUpdateSemaphore
+                .withPermit(confirmedAuthentication.set(false))
+                .pipe(
+                  Effect.andThen(clearLiveState),
+                  Effect.andThen(liveSnapshotSemaphore.withPermit(invalidateEnrichmentCache)),
+                  Effect.andThen(snapshot.refresh),
+                  Effect.asVoid,
+                ),
+            ),
     }).pipe(
       Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -1041,14 +1389,41 @@ export const AcpRegistryDriver: ProviderDriver<
     );
     const auth = {
       ...controller,
-      invalidate: (controller.invalidate ?? Effect.void).pipe(
-        Effect.andThen(confirmedAuthentication.set(false)),
-        Effect.andThen(clearLiveState),
-        Effect.andThen(liveSnapshotSemaphore.withPermit(invalidateEnrichmentCache)),
-        Effect.andThen(snapshot.refresh),
-        Effect.asVoid,
+      logout: ((stopSessions) =>
+        withAuthTransition(
+          controller.logout(stopSessions).pipe(Effect.ensuring(publishCurrentDevinSnapshot)),
+        )) satisfies typeof controller.logout,
+      invalidate: withAuthTransition(
+        (controller.invalidate ?? Effect.void).pipe(
+          Effect.andThen(authUpdateSemaphore.withPermit(confirmedAuthentication.set(false))),
+          Effect.andThen(clearLiveState),
+          Effect.andThen(liveSnapshotSemaphore.withPermit(invalidateEnrichmentCache)),
+          Effect.andThen(snapshot.refresh),
+          Effect.asVoid,
+          Effect.ensuring(publishCurrentDevinSnapshot),
+        ),
       ),
     };
+    const exposedSnapshot =
+      devinChangesPubSub === null
+        ? {
+            ...snapshot,
+            refresh: snapshot.refresh.pipe(
+              Effect.tap(() => controller.refreshMethods ?? Effect.void),
+            ),
+          }
+        : {
+            ...snapshot,
+            getSnapshot: readCurrentDevinSnapshot(),
+            refresh: snapshot.refresh.pipe(
+              Effect.tap(() => controller.refreshMethods ?? Effect.void),
+              Effect.andThen(readCurrentDevinSnapshot()),
+            ),
+            refreshUsage: Effect.void,
+            get streamChanges() {
+              return Stream.fromPubSub(devinChangesPubSub);
+            },
+          };
 
     return {
       instanceId,
@@ -1058,10 +1433,7 @@ export const AcpRegistryDriver: ProviderDriver<
       accentColor,
       enabled,
       auth,
-      snapshot: {
-        ...snapshot,
-        refresh: snapshot.refresh.pipe(Effect.tap(() => controller.refreshMethods ?? Effect.void)),
-      },
+      snapshot: exposedSnapshot,
       invalidateCaches: (Option.isSome(runtimeCoordinator)
         ? runtimeCoordinator.value.clearLiveConfiguration(instanceId)
         : Effect.void
@@ -1125,32 +1497,36 @@ export const AcpRegistryDriver: ProviderDriver<
             }),
           ).pipe(Effect.tap(() => liveSnapshotSemaphore.withPermit(invalidateEnrichmentCache))),
         logout: (cwd) => {
-          const logout = logoutAcpRegistry({
-            instanceId,
-            settings: effectiveConfig,
-            cwd,
-            environment: processEnvironment,
-          }).pipe(
-            Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
-            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-            Effect.provideService(SecureRandom.SecureRandom, random),
-            Effect.tap(() => confirmedAuthentication.set(false)),
-            Effect.tap(() =>
-              liveSnapshotSemaphore.withPermit(
-                invalidateEnrichmentCache.pipe(
-                  Effect.andThen(
-                    Option.isSome(runtimeCoordinator)
-                      ? Effect.all(
-                          [
-                            runtimeCoordinator.value.clearAvailableCommands(instanceId),
-                            runtimeCoordinator.value.clearLiveConfiguration(instanceId),
-                          ],
-                          { concurrency: "unbounded", discard: true },
-                        )
-                      : Effect.void,
+          const logout = withAuthTransition(
+            logoutAcpRegistry({
+              instanceId,
+              settings: effectiveConfig,
+              cwd,
+              environment: processEnvironment,
+            }).pipe(
+              Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
+              Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+              Effect.provideService(SecureRandom.SecureRandom, random),
+              Effect.tap(() => authUpdateSemaphore.withPermit(confirmedAuthentication.set(false))),
+              Effect.tap(() =>
+                liveSnapshotSemaphore.withPermit(
+                  invalidateEnrichmentCache.pipe(
+                    Effect.andThen(
+                      Option.isSome(runtimeCoordinator)
+                        ? Effect.all(
+                            [
+                              runtimeCoordinator.value.clearAvailableCommands(instanceId),
+                              runtimeCoordinator.value.clearLiveConfiguration(instanceId),
+                            ],
+                            { concurrency: "unbounded", discard: true },
+                          )
+                        : Effect.void,
+                    ),
                   ),
                 ),
               ),
+              Effect.tap(() => (isDevin ? snapshot.refresh.pipe(Effect.asVoid) : Effect.void)),
+              Effect.ensuring(publishCurrentDevinSnapshot),
             ),
           );
           return Option.isSome(runtimeCoordinator)

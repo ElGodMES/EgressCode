@@ -17,11 +17,6 @@ export const PROVIDER_ORDER: readonly UsageProviderKind[] = [
   "acpRegistry",
 ];
 
-export function usageProviderKind(driver: string): UsageProviderKind | null {
-  if (driver === "claudeAgent") return "claude";
-  return PROVIDER_ORDER.find((kind) => kind === driver) ?? null;
-}
-
 export const PROVIDER_LABEL: Record<UsageProviderKind, string> = {
   claude: "Claude Code",
   codex: "Codex",

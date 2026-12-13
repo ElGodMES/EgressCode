@@ -9,6 +9,7 @@ import {
   UsageProviderKind,
 } from "@egresscode/contracts";
 import { useAtomValue } from "@effect/atom-react";
+import { minuteTick } from "@egresscode/client-runtime/clock";
 import { normalizeProviderAccentColor } from "@egresscode/client-runtime/state/provider-instance-display";
 import {
   type LimitPace,
@@ -16,11 +17,13 @@ import {
   paceRemainingPercent,
   remainingPercent,
   type ResetCreditChoice,
+  usageLimitProviderKind,
 } from "@egresscode/shared/usageLimits";
 import { GaugeIcon, TrendingDownIcon, TrendingUpIcon } from "lucide-react";
 import { msg, T, useGT, useMessages } from "gt-react";
-import { Fragment, useLayoutEffect, useState } from "react";
+import { Fragment, useLayoutEffect, useState, useSyncExternalStore } from "react";
 
+import { useDeadlinePassed } from "../../hooks/useDeadline";
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { observeResize } from "../../lib/observeResize";
 import { environmentPresentations } from "../../state/presentation";
@@ -41,11 +44,63 @@ import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { UsageLimitsPooled } from "./UsageLimitsPooled";
 import {
+  devinPlanWindowForDisplay,
+  devinPresentationNoticeSanitizer,
   devinUsageWindowDetails,
   formatResetsIn,
+  nextDevinLimitDeadlineMs,
   resetCreditChoices,
 } from "@egresscode/shared/usageLimitsCopy";
 import { PROVIDER_PRESENTATION } from "./usageProviders";
+
+const noopMinuteSubscribe = () => () => {};
+const nullMinuteSnapshot = (): number | null => null;
+const getUtcMinuteTickMs = (): number => Date.parse(`${minuteTick.getSnapshot()}:00Z`);
+
+export function useDevinDeadlineNow(
+  nextDeadlineFrom: (currentNow: number) => number | null,
+  baseNow: number,
+  tickMinutes = false,
+): number {
+  const [lastAdvancedAt, setLastAdvancedAt] = useState<number | null>(null);
+  const baseFloor = lastAdvancedAt !== null ? Math.max(baseNow, lastAdvancedAt) : baseNow;
+  const hasPendingDeadline = tickMinutes && nextDeadlineFrom(baseFloor) !== null;
+  const minuteNow = useSyncExternalStore(
+    hasPendingDeadline ? minuteTick.subscribe : noopMinuteSubscribe,
+    hasPendingDeadline ? getUtcMinuteTickMs : nullMinuteSnapshot,
+    hasPendingDeadline ? getUtcMinuteTickMs : nullMinuteSnapshot,
+  );
+  const currentNow =
+    minuteNow !== null && Number.isFinite(minuteNow) ? Math.max(baseFloor, minuteNow) : baseFloor;
+  const nextDeadline = nextDeadlineFrom(currentNow);
+  const passed = useDeadlinePassed(nextDeadline);
+  if (passed && nextDeadline !== null) {
+    const nextNow = Math.max(currentNow, nextDeadline);
+    if (lastAdvancedAt !== nextNow) setLastAdvancedAt(nextNow);
+    return nextNow;
+  }
+  // Latch when a minute tick crosses the final deadline so minuteTick unsubscribes
+  // and stale snapshots cannot reverse time.
+  if (
+    hasPendingDeadline &&
+    nextDeadline === null &&
+    currentNow > baseFloor &&
+    lastAdvancedAt !== currentNow
+  ) {
+    setLastAdvancedAt(currentNow);
+  }
+  return currentNow;
+}
+
+export function useDevinStopEvaluationNow(
+  windows: ReadonlyArray<ServerProviderUsageWindow> | null,
+  baseNow: number,
+): number {
+  return useDevinDeadlineNow(
+    (currentNow) => (windows ? nextDevinLimitDeadlineMs(windows, currentNow) : null),
+    baseNow,
+  );
+}
 
 const PACE: Record<LimitPace, { readonly label: string; readonly icon: typeof GaugeIcon }> = {
   ahead: {
@@ -59,7 +114,12 @@ const PACE: Record<LimitPace, { readonly label: string; readonly icon: typeof Ga
   },
 };
 
-export function barColor(driver: ServerProvider["driver"]): string {
+export function barColor(
+  driver: ServerProvider["driver"],
+  usageProviderKind?: UsageProviderKind | null,
+): string {
+  const kind = usageLimitProviderKind(driver, undefined, undefined, usageProviderKind);
+  if (kind) return PROVIDER_PRESENTATION[kind].color;
   const presentation = Object.values(PROVIDER_PRESENTATION).find(
     (entry) => entry.driverKind === driver,
   );
@@ -223,18 +283,22 @@ function WindowBar({
 
 export function LimitWindows({
   driver,
+  usageProviderKind,
   accentColor,
   windows,
   now,
   compact = false,
 }: {
   readonly driver: ServerProvider["driver"];
+  readonly usageProviderKind?: UsageProviderKind | null | undefined;
   readonly accentColor?: string | undefined;
   readonly windows: ReadonlyArray<ServerProviderUsageWindow>;
   readonly now: number;
   readonly compact?: boolean;
 }) {
-  const color = normalizeProviderAccentColor(accentColor) ?? barColor(driver);
+  const resolvedKind = usageLimitProviderKind(driver, windows, undefined, usageProviderKind);
+  const color = normalizeProviderAccentColor(accentColor) ?? barColor(driver, resolvedKind);
+  const isDevin = resolvedKind === "devin";
   const gt = useGT();
   const m = useMessages();
   return (
@@ -246,20 +310,21 @@ export function LimitWindows({
       }
     >
       {windows.map((window) => {
-        const pace = paceOf(window, now);
-        const resetsIn = formatResetsIn(window, now, m);
-        const details = devinUsageWindowDetails(window, m);
+        const displayWindow = isDevin ? devinPlanWindowForDisplay(window, now) : window;
+        const pace = paceOf(displayWindow, now);
+        const resetsIn = formatResetsIn(displayWindow, now, m);
+        const details = isDevin ? devinUsageWindowDetails(displayWindow, m) : undefined;
         return (
           <Fragment key={window.id}>
             <span className="flex min-w-0 items-center gap-2 text-xs">
               <span className="truncate text-muted-foreground">
-                {details?.label ?? window.label}
+                {details?.label ?? displayWindow.label}
               </span>
               <span className="ms-auto shrink-0 font-medium text-foreground tabular-nums">
-                {gt("{remaining}% left", { remaining: remainingPercent(window) })}
+                {gt("{remaining}% left", { remaining: remainingPercent(displayWindow) })}
               </span>
             </span>
-            <WindowBar color={color} window={window} label={details?.label} now={now} />
+            <WindowBar color={color} window={displayWindow} label={details?.label} now={now} />
             <span className="flex items-center gap-2 text-xs whitespace-nowrap text-muted-foreground tabular-nums">
               {pace ? <PaceIcon pace={pace} /> : null}
               <span className="ms-auto shrink-0">{resetsIn ?? ""}</span>
@@ -413,34 +478,55 @@ export function UsageLimitsSection({
   readonly now: number;
 }) {
   const presentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
-  const hiddenDrivers = new Set<ServerProvider["driver"]>(
-    [...hiddenProviders].map((provider) => PROVIDER_PRESENTATION[provider].driverKind),
-  );
-  const isVisible = (driver: ServerProvider["driver"]) => !hiddenDrivers.has(driver);
-  const selected = new Map(
-    [...presentations].flatMap(([id, presentation]) => {
-      if (selectedEnvironmentIds !== null && !selectedEnvironmentIds.has(id)) return [];
-      const config = presentation.serverConfig;
-      if (hiddenDrivers.size === 0 || config === null) return [[id, presentation] as const];
-      return [
-        [
-          id,
-          {
-            ...presentation,
-            serverConfig: {
-              ...config,
-              providers: config.providers.filter((provider) => isVisible(provider.driver)),
-              usageLimitSources: config.usageLimitSources?.flatMap((source) => {
-                const accounts = source.accounts.filter((account) => isVisible(account.driver));
-                return accounts.length === 0 && source.accounts.length > 0
-                  ? []
-                  : [{ ...source, accounts }];
-              }),
-            },
-          },
-        ] as const,
-      ];
-    }),
-  );
-  return <UsageLimitsPooled presentations={selected} now={now} />;
+  const isKindVisible = (kind: UsageProviderKind | null) =>
+    kind === null || !hiddenProviders.has(kind);
+  const selectedEnvironments =
+    selectedEnvironmentIds === null
+      ? presentations
+      : new Map([...presentations].filter(([id]) => selectedEnvironmentIds.has(id)));
+  const sanitizeNotice = devinPresentationNoticeSanitizer(selectedEnvironments);
+  const selected =
+    hiddenProviders.size === 0
+      ? selectedEnvironments
+      : new Map(
+          [...selectedEnvironments].map(([id, presentation]) => {
+            const config = presentation.serverConfig;
+            if (config === null) return [id, presentation] as const;
+            return [
+              id,
+              {
+                ...presentation,
+                serverConfig: {
+                  ...config,
+                  providers: config.providers.filter((provider) =>
+                    isKindVisible(
+                      usageLimitProviderKind(
+                        provider.driver,
+                        provider.usageLimits?.windows,
+                        provider.instanceId,
+                        provider.usageProviderKind,
+                      ),
+                    ),
+                  ),
+                  usageLimitSources: config.usageLimitSources?.flatMap((source) => {
+                    const accounts = source.accounts.filter((account) =>
+                      isKindVisible(
+                        usageLimitProviderKind(
+                          account.driver,
+                          account.usageLimits.windows,
+                          undefined,
+                          account.usageProviderKind,
+                        ),
+                      ),
+                    );
+                    return accounts.length === 0 && source.accounts.length > 0
+                      ? []
+                      : [{ ...source, accounts }];
+                  }),
+                },
+              },
+            ] as const;
+          }),
+        );
+  return <UsageLimitsPooled presentations={selected} now={now} sanitizeNotice={sanitizeNotice} />;
 }

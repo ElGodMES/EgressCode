@@ -6,8 +6,10 @@ import {
   ProviderInstanceId,
   type ServerProvider,
   UsageLimitSourceId,
+  UsageLimitSourceSnapshots,
 } from "@egresscode/contracts";
-import { describe, expect, it } from "vite-plus/test";
+import * as Schema from "effect/Schema";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   type LimitAccount,
@@ -16,6 +18,7 @@ import {
   displayLimitWindows,
   cursorUsageWindowDetails,
   collectProviderUsageLimits,
+  hasProviderUsageLimits,
   sameUsageLimitCommandCoverage,
   USAGE_LIMIT_INSTANCE_SCOPE,
   withUsageLimitsCommands,
@@ -29,10 +32,14 @@ import {
   paceOf,
   paceRemainingPercent,
   usesChatGptSharing,
+  resolveDevinUsageLimitVisibility,
   resolveNewThreadModelSelection,
   usageLimitAlternateSelections,
+  usageLimitProviderKind,
 } from "./usageLimits.ts";
 import { collectLimitNotices, devinUsageWindowDetails } from "./usageLimitsCopy.ts";
+
+const decodeUsageLimitSources = Schema.decodeSync(UsageLimitSourceSnapshots);
 
 const now = Date.parse("2026-09-03T12:00:00.000Z");
 
@@ -1745,6 +1752,253 @@ describe("/usage-limits", () => {
       creditId: "hub-credit",
     });
     expect(report?.accounts[0]?.limits.resetCredits?.availableCount).toBe(3);
+
+    // Newer zero or missing-ID hub balance invalidates older hub targets across Codex and generic ACP in all 6 hub orders.
+    const permutations3 = <T>(items: readonly [T, T, T]): ReadonlyArray<readonly [T, T, T]> => [
+      [items[0], items[1], items[2]],
+      [items[0], items[2], items[1]],
+      [items[1], items[0], items[2]],
+      [items[1], items[2], items[0]],
+      [items[2], items[0], items[1]],
+      [items[2], items[1], items[0]],
+    ];
+    for (const providerSpec of [
+      {
+        driver: ProviderDriverKind.make("codex"),
+        instanceId: ProviderInstanceId.make("codex"),
+        usageProviderKind: undefined,
+      },
+      {
+        driver: ProviderDriverKind.make("acpRegistry"),
+        instanceId: ProviderInstanceId.make("acpRegistry_other"),
+        usageProviderKind: "acpRegistry" as const,
+      },
+    ]) {
+      for (const nativeCheckedAt of ["2026-09-03T11:40:00.000Z", "2026-09-03T11:55:00.000Z"]) {
+        const nativeAcct = provider({
+          driver: providerSpec.driver,
+          instanceId: providerSpec.instanceId,
+          ...(providerSpec.usageProviderKind
+            ? { usageProviderKind: providerSpec.usageProviderKind }
+            : {}),
+          auth: { status: "authenticated", email: "same@example.com" },
+          usageLimits: {
+            checkedAt: nativeCheckedAt,
+            windows: [window],
+            resetCredits: { availableCount: 2 },
+          },
+        });
+        const olderHub = {
+          id: UsageLimitSourceId.make("hub-old"),
+          kind: "cliproxy" as const,
+          label: "Hub Old",
+          checkedAt: "2026-09-03T11:30:00.000Z",
+          accounts: [
+            {
+              id: "acct-old",
+              driver: providerSpec.driver,
+              ...(providerSpec.usageProviderKind
+                ? { usageProviderKind: providerSpec.usageProviderKind }
+                : {}),
+              email: "same@example.com",
+              usageLimits: {
+                checkedAt: "2026-09-03T11:30:00.000Z",
+                windows: [window],
+                resetCredits: { availableCount: 1, nextCreditId: "old-hub-credit" },
+              },
+            },
+          ],
+        };
+        const omittedHub = {
+          id: UsageLimitSourceId.make("hub-omitted"),
+          kind: "cliproxy" as const,
+          label: "Hub Omitted",
+          checkedAt: "2026-09-03T11:59:00.000Z",
+          accounts: [
+            {
+              id: "acct-omitted",
+              driver: providerSpec.driver,
+              ...(providerSpec.usageProviderKind
+                ? { usageProviderKind: providerSpec.usageProviderKind }
+                : {}),
+              email: "same@example.com",
+              usageLimits: {
+                checkedAt: "2026-09-03T11:59:00.000Z",
+                windows: [window],
+              },
+            },
+          ],
+        };
+
+        for (const newerBalance of [
+          { availableCount: 0 },
+          { availableCount: 0, nextCreditId: "zero-hub-credit" },
+          { availableCount: 2 },
+        ]) {
+          const newerHub = {
+            id: UsageLimitSourceId.make("hub-new"),
+            kind: "cliproxy" as const,
+            label: "Hub New",
+            checkedAt: "2026-09-03T11:50:00.000Z",
+            accounts: [
+              {
+                id: "acct-new",
+                driver: providerSpec.driver,
+                ...(providerSpec.usageProviderKind
+                  ? { usageProviderKind: providerSpec.usageProviderKind }
+                  : {}),
+                email: "same@example.com",
+                usageLimits: {
+                  checkedAt: "2026-09-03T11:50:00.000Z",
+                  windows: [window],
+                  resetCredits: newerBalance,
+                },
+              },
+            ],
+          };
+          for (const orderedSources of permutations3([olderHub, newerHub, omittedHub])) {
+            const nonDevinReport = collectProviderUsageLimits(
+              nativeAcct.instanceId,
+              [nativeAcct],
+              orderedSources,
+              now,
+            );
+            expect(nonDevinReport?.accounts[0]?.resetCreditInput).toEqual({
+              instanceId: nativeAcct.instanceId,
+            });
+            const pooled = collectLimitAccounts(
+              new Map([
+                [
+                  EnvironmentId.make("env-a"),
+                  {
+                    entry: { target: { label: "Local" } },
+                    serverConfig: { providers: [nativeAcct], usageLimitSources: orderedSources },
+                  },
+                ],
+              ]),
+              now,
+            );
+            expect(pooled).toHaveLength(1);
+            expect(pooled[0]?.redeem?.input).toEqual({ instanceId: nativeAcct.instanceId });
+          }
+        }
+
+        // Omitted balance on a newer hub alone does not invalidate a positive redeemable hub target.
+        const positiveNewerHub = {
+          id: UsageLimitSourceId.make("hub-pos"),
+          kind: "cliproxy" as const,
+          label: "Hub Pos",
+          checkedAt: "2026-09-03T11:50:00.000Z",
+          accounts: [
+            {
+              id: "acct-pos",
+              driver: providerSpec.driver,
+              ...(providerSpec.usageProviderKind
+                ? { usageProviderKind: providerSpec.usageProviderKind }
+                : {}),
+              email: "same@example.com",
+              usageLimits: {
+                checkedAt: "2026-09-03T11:50:00.000Z",
+                windows: [window],
+                resetCredits: { availableCount: 3, nextCreditId: "pos-hub-credit" },
+              },
+            },
+          ],
+        };
+        for (const orderedSources of permutations3([olderHub, positiveNewerHub, omittedHub])) {
+          const posReport = collectProviderUsageLimits(
+            nativeAcct.instanceId,
+            [nativeAcct],
+            orderedSources,
+            now,
+          );
+          expect(posReport?.accounts[0]?.resetCreditInput).toEqual({
+            sourceId: "hub-pos",
+            accountId: "acct-pos",
+            creditId: "pos-hub-credit",
+          });
+          const pooledPos = collectLimitAccounts(
+            new Map([
+              [
+                EnvironmentId.make("env-a"),
+                {
+                  entry: { target: { label: "Local" } },
+                  serverConfig: { providers: [nativeAcct], usageLimitSources: orderedSources },
+                },
+              ],
+            ]),
+            now,
+          );
+          expect(pooledPos[0]?.redeem?.input).toEqual({
+            sourceId: "hub-pos",
+            accountId: "acct-pos",
+            creditId: "pos-hub-credit",
+          });
+        }
+      }
+
+      // Fresher native explicit zero overrides displayed balance to 0 and does not redeem an older hub target.
+      const nativeZero = provider({
+        driver: providerSpec.driver,
+        instanceId: providerSpec.instanceId,
+        ...(providerSpec.usageProviderKind
+          ? { usageProviderKind: providerSpec.usageProviderKind }
+          : {}),
+        auth: { status: "authenticated", email: "same@example.com" },
+        usageLimits: {
+          checkedAt: "2026-09-03T11:55:00.000Z",
+          windows: [window],
+          resetCredits: { availableCount: 0 },
+        },
+      });
+      const olderPositiveHub = [
+        {
+          id: UsageLimitSourceId.make("hub-old"),
+          kind: "cliproxy" as const,
+          label: "Hub Old",
+          checkedAt: "2026-09-03T11:30:00.000Z",
+          accounts: [
+            {
+              id: "acct-old",
+              driver: providerSpec.driver,
+              ...(providerSpec.usageProviderKind
+                ? { usageProviderKind: providerSpec.usageProviderKind }
+                : {}),
+              email: "same@example.com",
+              usageLimits: {
+                checkedAt: "2026-09-03T11:30:00.000Z",
+                windows: [window],
+                resetCredits: { availableCount: 1, nextCreditId: "old-hub-credit" },
+              },
+            },
+          ],
+        },
+      ];
+      const zeroNativeReport = collectProviderUsageLimits(
+        nativeZero.instanceId,
+        [nativeZero],
+        olderPositiveHub,
+        now,
+      );
+      expect(zeroNativeReport?.accounts[0]?.limits.resetCredits?.availableCount).toBe(0);
+      expect(zeroNativeReport?.accounts[0]?.resetCreditInput).toEqual({
+        instanceId: nativeZero.instanceId,
+      });
+      const zeroNativePool = collectLimitAccounts(
+        new Map([
+          [
+            EnvironmentId.make("env-a"),
+            {
+              entry: { target: { label: "Local" } },
+              serverConfig: { providers: [nativeZero], usageLimitSources: olderPositiveHub },
+            },
+          ],
+        ]),
+        now,
+      );
+      expect(zeroNativePool[0]?.limits.resetCredits?.availableCount).toBe(0);
+      expect(zeroNativePool[0]?.redeem?.input).toEqual({ instanceId: nativeZero.instanceId });
+    }
   });
 
   it("labels hub rows by account id without .json", () => {
@@ -2211,5 +2465,5695 @@ describe("devinUsageWindowDetails", () => {
       description: "Requests are blocked until the limit resets.",
     });
     expect(devinUsageWindowDetails({ id: "five_hour", usedPercent: 100 })).toBeUndefined();
+  });
+});
+
+describe("Devin advisory plan windows and usage provider kind", () => {
+  const dailyReset = "2026-09-04T00:00:00.000Z";
+  const weeklyReset = "2026-09-10T00:00:00.000Z";
+  const rateReset = "2026-09-03T13:00:00.000Z";
+  const dailyWindow = {
+    id: "devin-daily",
+    kind: "session" as const,
+    label: "Daily",
+    usedPercent: 25,
+    resetsAt: dailyReset,
+    windowDurationMins: 1440,
+  };
+  const weeklyExhausted = {
+    id: "devin-weekly",
+    kind: "weekly" as const,
+    label: "Weekly",
+    usedPercent: 100,
+    resetsAt: weeklyReset,
+    windowDurationMins: 10_080,
+  };
+  const rateLimitOpus = {
+    id: DEVIN_RATE_LIMIT_WINDOW_ID,
+    kind: "session" as const,
+    label: "Rate limit",
+    usedPercent: 100,
+    resetsAt: rateReset,
+    modelIds: ["claude-opus"],
+  };
+
+  it("exempts ACP Devin daily and weekly plan windows from exhaustion while preserving real rate limits", () => {
+    const devinPlanOnly = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageLimits: {
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        windows: [{ ...dailyWindow, usedPercent: 100 }, weeklyExhausted],
+      },
+    });
+    expect(exhaustedUsageWindow(devinPlanOnly, now, "swe-2-high")).toBeUndefined();
+    expect(exhaustedUsageWindow(devinPlanOnly, now, "claude-opus")).toBeUndefined();
+    expect(exhaustedUsageWindow(devinPlanOnly, now)).toBeUndefined();
+
+    const devinWithModelFailure = provider({
+      ...devinPlanOnly,
+      usageLimits: {
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        windows: [dailyWindow, rateLimitOpus, weeklyExhausted],
+      },
+    });
+    expect(exhaustedUsageWindow(devinWithModelFailure, now, "swe-2-high")).toBeUndefined();
+    expect(exhaustedUsageWindow(devinWithModelFailure, now, "claude-opus")).toEqual(rateLimitOpus);
+    expect(exhaustedUsageWindow(devinWithModelFailure, now)).toEqual(rateLimitOpus);
+    // Once the operational rate limit expires, exhausted weekly quota still must not block.
+    expect(
+      exhaustedUsageWindow(devinWithModelFailure, Date.parse(rateReset), "claude-opus"),
+    ).toBeUndefined();
+
+    // Explicit generic ACP identity honors exhaustion even when window ids match Devin names.
+    const explicitGenericAcp = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_other"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "acpRegistry",
+      usageLimits: {
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        windows: [{ ...dailyWindow, usedPercent: 100 }, weeklyExhausted],
+      },
+    });
+    expect(exhaustedUsageWindow(explicitGenericAcp, now, "any-model")).toEqual({
+      ...dailyWindow,
+      usedPercent: 100,
+    });
+    expect(exhaustedUsageWindow(explicitGenericAcp, now)).toEqual({
+      ...dailyWindow,
+      usedPercent: 100,
+    });
+
+    // Other drivers remain unchanged even if a window shares a Devin id.
+    const nonAcp = provider({
+      driver: ProviderDriverKind.make("codex"),
+      usageLimits: {
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        windows: [weeklyExhausted],
+      },
+    });
+    expect(exhaustedUsageWindow(nonAcp, now, "gpt-6.1-sol")).toEqual(weeklyExhausted);
+  });
+
+  it("excludes ACP Devin plan windows from implicit circuit-breaker bucket lookup while honoring explicit buckets", () => {
+    const breaker = createUsageLimitCircuitBreaker();
+    const devinId = ProviderInstanceId.make("acpRegistry_devin");
+    const devinProvider = provider({
+      instanceId: devinId,
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageLimits: {
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        windows: [dailyWindow, weeklyExhausted],
+      },
+    });
+    breaker.recordFailure({
+      instanceId: devinId,
+      quotaBucket: "devin-weekly",
+      resetAt: weeklyReset,
+      nowMs: now,
+    });
+    expect(
+      breaker.getActiveFailure({
+        instanceId: devinId,
+        model: "swe-2-high",
+        provider: devinProvider,
+        nowMs: now,
+      }),
+    ).toBeUndefined();
+    expect(
+      breaker.getActiveFailure({
+        instanceId: devinId,
+        quotaBucket: "devin-weekly",
+        provider: devinProvider,
+        nowMs: now,
+      }),
+    ).toMatchObject({ scopeKey: "bucket:devin-weekly", resetAt: weeklyReset });
+
+    // Explicit generic ACP identity keeps implicit bucket lookup even for Devin-named windows.
+    const genericAcpId = ProviderInstanceId.make("acpRegistry_other");
+    const genericAcpProvider = provider({
+      instanceId: genericAcpId,
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "acpRegistry",
+      usageLimits: {
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        windows: [weeklyExhausted],
+      },
+    });
+    breaker.recordFailure({
+      instanceId: genericAcpId,
+      quotaBucket: "devin-weekly",
+      resetAt: weeklyReset,
+      nowMs: now,
+    });
+    expect(
+      breaker.getActiveFailure({
+        instanceId: genericAcpId,
+        model: "any-model",
+        provider: genericAcpProvider,
+        nowMs: now,
+      }),
+    ).toMatchObject({ scopeKey: "bucket:devin-weekly", resetAt: weeklyReset });
+
+    // Non-ACP drivers still perform implicit bucket selection as before.
+    const codexId = ProviderInstanceId.make("codex");
+    const codexProvider = provider({
+      instanceId: codexId,
+      driver: ProviderDriverKind.make("codex"),
+      usageLimits: {
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        windows: [weeklyExhausted],
+      },
+    });
+    breaker.recordFailure({
+      instanceId: codexId,
+      quotaBucket: "devin-weekly",
+      resetAt: weeklyReset,
+      nowMs: now,
+    });
+    expect(
+      breaker.getActiveFailure({
+        instanceId: codexId,
+        model: "gpt-6.1-sol",
+        provider: codexProvider,
+        nowMs: now,
+      }),
+    ).toMatchObject({ scopeKey: "bucket:devin-weekly" });
+  });
+
+  it("resolves shared usage provider kind by driver and exact Devin windows without rewriting drivers", () => {
+    expect(usageLimitProviderKind("acpRegistry", [dailyWindow], "acpRegistry_local_1")).toBe(
+      "devin",
+    );
+    expect(usageLimitProviderKind("acpRegistry", [weeklyExhausted])).toBe("devin");
+    expect(usageLimitProviderKind("acpRegistry", [rateLimitOpus])).toBe("devin");
+    expect(usageLimitProviderKind("acpRegistry", [], "acpRegistry_devin")).toBe("devin");
+    expect(usageLimitProviderKind("acpRegistry", undefined, "acpRegistry_devin_work")).toBe(
+      "devin",
+    );
+    expect(
+      usageLimitProviderKind("acpRegistry", [{ id: "devin-daily-extra" }], "acpRegistry_devinish"),
+    ).toBe("acpRegistry");
+    expect(usageLimitProviderKind("acpRegistry", [window], "acpRegistry_other")).toBe(
+      "acpRegistry",
+    );
+    expect(usageLimitProviderKind("claudeAgent", [dailyWindow])).toBe("claude");
+    expect(usageLimitProviderKind("codex", [dailyWindow])).toBe("codex");
+    expect(usageLimitProviderKind("devin")).toBe("devin");
+    expect(usageLimitProviderKind("not-a-driver")).toBeNull();
+  });
+
+  it("keeps Devin and generic ACP accounts, pools, and commands separate while deduplicating same Devin account and preserving independent daily reading", () => {
+    const devinRegistry = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      displayName: "Devin",
+      auth: { status: "authenticated", email: "shared@example.com", label: "Core" },
+      usageLimits: {
+        checkedAt: "2026-09-03T11:50:00.000Z",
+        credentialFingerprint: "fp-shared",
+        windows: [dailyWindow, weeklyExhausted],
+      },
+    });
+    const devinLocalDuplicate = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_local_devin"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      displayName: "Devin Local",
+      auth: { status: "unknown" },
+      usageLimits: {
+        checkedAt: "2026-09-03T11:58:00.000Z",
+        credentialFingerprint: "fp-shared",
+        windows: [dailyWindow, weeklyExhausted],
+      },
+    });
+    const genericAcp = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_other"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      displayName: "Other ACP",
+      auth: { status: "authenticated", email: "shared@example.com" },
+      usageLimits: {
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        credentialFingerprint: "fp-shared",
+        windows: [{ ...window, id: "acp-session", usedPercent: 10 }],
+      },
+    });
+    const presentations = new Map([
+      [
+        EnvironmentId.make("env-a"),
+        {
+          entry: { target: { label: "Local" } },
+          serverConfig: { providers: [devinRegistry, genericAcp] },
+        },
+      ],
+    ]);
+    const accounts = collectLimitAccounts(presentations);
+    expect(accounts).toHaveLength(2);
+    expect(accounts.every((account) => account.driver === "acpRegistry")).toBe(true);
+    expect(
+      accounts.map((account) => usageLimitProviderKind(account.driver, account.limits.windows)),
+    ).toEqual(["devin", "acpRegistry"]);
+
+    const pools = collectLimitPools(accounts, now);
+    expect(pools).toHaveLength(2);
+    expect(pools.every((pool) => pool.driver === "acpRegistry")).toBe(true);
+    const devinPool = pools.find(
+      (pool) => usageLimitProviderKind(pool.driver, pool.windows) === "devin",
+    );
+    const acpPool = pools.find(
+      (pool) => usageLimitProviderKind(pool.driver, pool.windows) === "acpRegistry",
+    );
+    expect(devinPool?.accounts).toHaveLength(1);
+    expect(acpPool?.accounts).toHaveLength(1);
+    // Independent daily reading (25% used -> 75% remaining) is preserved even when weekly is 100%.
+    expect(devinPool?.windows.find((w) => w.id === "devin-daily")?.remainingPercent).toBe(75);
+    expect(devinPool?.windows.find((w) => w.id === "devin-weekly")?.remainingPercent).toBe(0);
+
+    // Same Devin credential fingerprint deduplicates across registry (with email/plan) and local (without email/plan) in both orders.
+    for (const pair of [
+      [devinRegistry, devinLocalDuplicate],
+      [devinLocalDuplicate, devinRegistry],
+    ]) {
+      const dedupPresentations = new Map([
+        [
+          EnvironmentId.make("env-a"),
+          {
+            entry: { target: { label: "Local" } },
+            serverConfig: { providers: pair },
+          },
+        ],
+      ]);
+      const deduped = collectLimitAccounts(dedupPresentations, now);
+      expect(deduped).toHaveLength(1);
+      expect(deduped[0]).toMatchObject({
+        key: "env-a:acpRegistry_local_devin",
+        email: "shared@example.com",
+        plan: "Core",
+      });
+      expect(deduped[0]?.limits.checkedAt).toBe("2026-09-03T11:58:00.000Z");
+
+      const dedupReport = collectProviderUsageLimits(pair[0]!.instanceId, pair, [], now);
+      expect(dedupReport?.accounts).toHaveLength(1);
+      expect(dedupReport?.accounts[0]).toMatchObject({
+        id: "acpRegistry_local_devin",
+        email: "shared@example.com",
+        plan: "Core",
+      });
+      expect(dedupReport?.accounts[0]?.limits.checkedAt).toBe("2026-09-03T11:58:00.000Z");
+    }
+
+    // Equal timestamps on native Devin duplicates pick a deterministic winner in both orders.
+    const tiedRegistry = provider({
+      ...devinRegistry,
+      usageLimits: {
+        ...devinRegistry.usageLimits!,
+        checkedAt: "2026-09-03T11:58:00.000Z",
+        windows: [{ ...dailyWindow, usedPercent: 15 }, weeklyExhausted],
+      },
+    });
+    const tiedLocal = provider({
+      ...devinLocalDuplicate,
+      auth: { status: "authenticated", label: "Team" },
+      usageLimits: {
+        ...devinLocalDuplicate.usageLimits!,
+        checkedAt: "2026-09-03T11:58:00.000Z",
+        windows: [{ ...dailyWindow, usedPercent: 40 }, weeklyExhausted],
+      },
+    });
+    for (const pair of [
+      [tiedRegistry, tiedLocal],
+      [tiedLocal, tiedRegistry],
+    ]) {
+      const tiedAccounts = collectLimitAccounts(
+        new Map([
+          [
+            EnvironmentId.make("env-a"),
+            { entry: { target: { label: "Local" } }, serverConfig: { providers: pair } },
+          ],
+        ]),
+        now,
+      );
+      expect(tiedAccounts).toHaveLength(1);
+      expect(tiedAccounts[0]).toMatchObject({
+        key: "env-a:acpRegistry_devin",
+        email: "shared@example.com",
+        plan: "Core",
+      });
+      expect(tiedAccounts[0]?.limits.windows[0]?.usedPercent).toBe(15);
+
+      const tiedReport = collectProviderUsageLimits(pair[0]!.instanceId, pair, [], now);
+      expect(tiedReport?.accounts).toHaveLength(1);
+      expect(tiedReport?.accounts[0]).toMatchObject({
+        id: "acpRegistry_devin",
+        email: "shared@example.com",
+        plan: "Core",
+      });
+      expect(tiedReport?.accounts[0]?.limits.windows[0]?.usedPercent).toBe(15);
+    }
+
+    // Unnamed/blank winning native inherits freshest nonblank native presentation fields across all 6 permutations.
+    const permute3 = <T>(items: readonly [T, T, T]): ReadonlyArray<readonly [T, T, T]> => [
+      [items[0], items[1], items[2]],
+      [items[0], items[2], items[1]],
+      [items[1], items[0], items[2]],
+      [items[1], items[2], items[0]],
+      [items[2], items[0], items[1]],
+      [items[2], items[1], items[0]],
+    ];
+    for (const blankName of [undefined, "", "   "] as const) {
+      const unnamedWinner = provider({
+        ...devinLocalDuplicate,
+        instanceId: ProviderInstanceId.make("acpRegistry_devin_z"),
+        displayName: blankName,
+        accentColor: undefined,
+        iconUrl: undefined,
+        usageLimits: {
+          ...devinLocalDuplicate.usageLimits!,
+          checkedAt: "2026-09-03T11:59:00.000Z",
+          windows: [{ ...dailyWindow, usedPercent: 10 }],
+        },
+      });
+      const newerAlias = provider({
+        ...devinRegistry,
+        instanceId: ProviderInstanceId.make("acpRegistry_devin_b"),
+        displayName: "Work",
+        accentColor: "#111111",
+        iconUrl: "https://work.example/icon.png",
+        usageLimits: {
+          ...devinRegistry.usageLimits!,
+          checkedAt: "2026-09-03T11:55:00.000Z",
+          windows: [{ ...dailyWindow, usedPercent: 25 }],
+        },
+      });
+      const olderAlias = provider({
+        ...devinRegistry,
+        instanceId: ProviderInstanceId.make("acpRegistry_devin_a"),
+        displayName: "Home",
+        accentColor: "#222222",
+        iconUrl: "https://home.example/icon.png",
+        usageLimits: {
+          ...devinRegistry.usageLimits!,
+          checkedAt: "2026-09-03T11:50:00.000Z",
+          windows: [{ ...dailyWindow, usedPercent: 30 }],
+        },
+      });
+      for (const order of permute3([unnamedWinner, newerAlias, olderAlias])) {
+        const pooled = collectLimitAccounts(
+          new Map([
+            [
+              EnvironmentId.make("env-a"),
+              { entry: { target: { label: "Local" } }, serverConfig: { providers: order } },
+            ],
+          ]),
+          now,
+        );
+        expect(pooled).toHaveLength(1);
+        expect(pooled[0]).toMatchObject({
+          key: "env-a:acpRegistry_devin_z",
+          displayName: "Work",
+          accentColor: "#111111",
+          iconUrl: "https://work.example/icon.png",
+        });
+
+        const chat = collectProviderUsageLimits(order[0]!.instanceId, order, [], now);
+        expect(chat?.accounts).toHaveLength(1);
+        expect(chat?.accounts[0]).toMatchObject({
+          id: "acpRegistry_devin_z",
+          instanceId: unnamedWinner.instanceId,
+          displayName: "Work",
+          label: "Work [acpRegistry_devin_z]",
+          accentColor: "#111111",
+        });
+      }
+
+      // Tied alias timestamps break deterministically by stable environment/instance ID across all 6 permutations.
+      const tiedAliasA = provider({
+        ...olderAlias,
+        usageLimits: { ...olderAlias.usageLimits!, checkedAt: "2026-09-03T11:55:00.000Z" },
+      });
+      for (const order of permute3([unnamedWinner, newerAlias, tiedAliasA])) {
+        const pooledTied = collectLimitAccounts(
+          new Map([
+            [
+              EnvironmentId.make("env-a"),
+              { entry: { target: { label: "Local" } }, serverConfig: { providers: order } },
+            ],
+          ]),
+          now,
+        );
+        expect(pooledTied[0]).toMatchObject({
+          key: "env-a:acpRegistry_devin_z",
+          displayName: "Home",
+          accentColor: "#222222",
+          iconUrl: "https://home.example/icon.png",
+        });
+
+        const chatTied = collectProviderUsageLimits(order[0]!.instanceId, order, [], now);
+        expect(chatTied?.accounts[0]).toMatchObject({
+          id: "acpRegistry_devin_z",
+          displayName: "Home",
+          label: "Home [acpRegistry_devin_z]",
+          accentColor: "#222222",
+        });
+      }
+    }
+
+    // Winning native with a nonblank displayName preserves its own name while independently inheriting missing accent/icon.
+    const namedWinner = provider({
+      ...devinLocalDuplicate,
+      instanceId: ProviderInstanceId.make("acpRegistry_devin_named"),
+      displayName: "Primary",
+      accentColor: undefined,
+      iconUrl: undefined,
+      usageLimits: {
+        ...devinLocalDuplicate.usageLimits!,
+        checkedAt: "2026-09-03T11:59:00.000Z",
+        windows: [{ ...dailyWindow, usedPercent: 10 }],
+      },
+    });
+    const olderStyledAlias = provider({
+      ...devinRegistry,
+      instanceId: ProviderInstanceId.make("acpRegistry_devin_styled"),
+      displayName: "Secondary",
+      accentColor: "#333333",
+      iconUrl: "https://styled.example/icon.png",
+      usageLimits: {
+        ...devinRegistry.usageLimits!,
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        windows: [{ ...dailyWindow, usedPercent: 20 }],
+      },
+    });
+    for (const pair of [
+      [namedWinner, olderStyledAlias],
+      [olderStyledAlias, namedWinner],
+    ]) {
+      const pooledNamed = collectLimitAccounts(
+        new Map([
+          [
+            EnvironmentId.make("env-a"),
+            { entry: { target: { label: "Local" } }, serverConfig: { providers: pair } },
+          ],
+        ]),
+        now,
+      );
+      expect(pooledNamed[0]).toMatchObject({
+        key: "env-a:acpRegistry_devin_named",
+        displayName: "Primary",
+        accentColor: "#333333",
+        iconUrl: "https://styled.example/icon.png",
+      });
+      const chatNamed = collectProviderUsageLimits(pair[0]!.instanceId, pair, [], now);
+      expect(chatNamed?.accounts[0]).toMatchObject({
+        id: "acpRegistry_devin_named",
+        displayName: "Primary",
+        label: "Primary [acpRegistry_devin_named]",
+        accentColor: "#333333",
+      });
+    }
+
+    // /usage-limits report and command advertisement keep Devin and generic ACP separate.
+    const devinReport = collectProviderUsageLimits(
+      devinRegistry.instanceId,
+      [devinRegistry, genericAcp],
+      [],
+      now,
+    );
+    expect(devinReport?.accounts.map((account) => account.id)).toEqual(["acpRegistry_devin"]);
+    const acpReport = collectProviderUsageLimits(
+      genericAcp.instanceId,
+      [devinRegistry, genericAcp],
+      [],
+      now,
+    );
+    expect(acpReport?.accounts.map((account) => account.id)).toEqual(["acpRegistry_other"]);
+
+    const genericWithoutLimits = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_other"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+    });
+    const commanded = withUsageLimitsCommands([devinRegistry, genericWithoutLimits], []);
+    expect(commanded[0]?.slashCommands.map((c) => c.name)).toEqual(["usage-limits"]);
+    expect(commanded[1]?.slashCommands).toEqual([]);
+  });
+
+  it("prefers explicit usageProviderKind for unavailable windowless local Devin and gates commands and reports per instance", () => {
+    expect(usageLimitProviderKind("acpRegistry", [], "acpRegistry_custom_box", "devin")).toBe(
+      "devin",
+    );
+    expect(
+      usageLimitProviderKind("acpRegistry", undefined, "acpRegistry_custom_box", "acpRegistry"),
+    ).toBe("acpRegistry");
+    // Legacy snapshots without usageProviderKind still fall back to exact windows and canonical IDs.
+    expect(usageLimitProviderKind("acpRegistry", [dailyWindow], "acpRegistry_custom_box")).toBe(
+      "devin",
+    );
+    expect(usageLimitProviderKind("acpRegistry", [], "acpRegistry_devin")).toBe("devin");
+
+    const localDevinUnavailable = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_local_box"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin",
+      displayName: "My Local Agent",
+      auth: { status: "unknown" },
+      usageLimits: {
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        windows: [],
+        unavailable: { reason: "unsupported" },
+      },
+    });
+    const genericAcpWithOwnCommand = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_other"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "acpRegistry",
+      displayName: "Other ACP",
+      slashCommands: [{ name: "usage-limits", description: "Provider's own" }],
+      workspaceSnapshots: [
+        {
+          cwd: "/tmp/project",
+          checkedAt: "2026-09-03T11:55:00.000Z",
+          slashCommands: [{ name: "usage-limits", description: "Provider's own" }],
+          skills: [],
+        },
+      ],
+    });
+    const providers = [localDevinUnavailable, genericAcpWithOwnCommand];
+
+    expect(hasProviderUsageLimits(localDevinUnavailable.instanceId, providers, [])).toBe(true);
+    expect(hasProviderUsageLimits(genericAcpWithOwnCommand.instanceId, providers, [])).toBe(false);
+    expect(
+      hasProviderUsageLimits(ProviderInstanceId.make("acpRegistry_missing"), providers, []),
+    ).toBe(false);
+
+    const commanded = withUsageLimitsCommands(providers, []);
+    expect(commanded[0]?.slashCommands.map((c) => c.name)).toEqual(["usage-limits"]);
+    expect(commanded[1]).toBe(genericAcpWithOwnCommand);
+    expect(commanded[1]?.slashCommands).toEqual([
+      { name: "usage-limits", description: "Provider's own" },
+    ]);
+    expect(commanded[1]?.workspaceSnapshots?.[0]?.slashCommands).toEqual([
+      { name: "usage-limits", description: "Provider's own" },
+    ]);
+
+    const devinReport = collectProviderUsageLimits(
+      localDevinUnavailable.instanceId,
+      providers,
+      [],
+      now,
+    );
+    expect(devinReport?.accounts).toHaveLength(1);
+    expect(devinReport?.accounts[0]?.id).toBe("acpRegistry_local_box");
+    expect(devinReport?.accounts[0]?.driver).toBe("acpRegistry");
+    expect(devinReport?.accounts[0]?.usageProviderKind).toBe("devin");
+    expect(
+      collectProviderUsageLimits(genericAcpWithOwnCommand.instanceId, providers, [], now),
+    ).toBeNull();
+
+    // Unreadable source still surfaces notice and offers the command to generic ACP.
+    const unreadableSource = [
+      {
+        id: UsageLimitSourceId.make("hub"),
+        kind: "cliproxy" as const,
+        label: "Accounts",
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        accounts: [],
+        error: "token expired",
+      },
+    ];
+    expect(
+      hasProviderUsageLimits(genericAcpWithOwnCommand.instanceId, providers, unreadableSource),
+    ).toBe(true);
+    expect(
+      collectProviderUsageLimits(
+        genericAcpWithOwnCommand.instanceId,
+        providers,
+        unreadableSource,
+        now,
+      )?.notices,
+    ).toEqual(["Accounts: token expired"]);
+
+    // Mixed ACP source transitions change coverage so command catalogs refresh.
+    const acpGenericSource = [
+      {
+        id: UsageLimitSourceId.make("hub"),
+        kind: "cliproxy" as const,
+        label: "Accounts",
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        accounts: [
+          {
+            id: "generic-1",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "acpRegistry" as const,
+            usageLimits: { checkedAt: "2026-09-03T11:55:00.000Z", windows: [] },
+          },
+        ],
+      },
+    ];
+    const acpDevinSource = [
+      {
+        ...acpGenericSource[0]!,
+        accounts: [
+          {
+            id: "devin-1",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin" as const,
+            usageLimits: { checkedAt: "2026-09-03T11:55:00.000Z", windows: [] },
+          },
+        ],
+      },
+    ];
+    expect(sameUsageLimitCommandCoverage(acpGenericSource, acpDevinSource)).toBe(false);
+    expect(sameUsageLimitCommandCoverage(acpDevinSource, acpDevinSource)).toBe(true);
+  });
+
+  it("merges duplicate Devin accounts keeping freshest usable plan and combining active operational failures independently in both orders", () => {
+    const olderWithOpusFailure = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin",
+      displayName: "Devin",
+      auth: { status: "unknown" },
+      usageLimits: {
+        checkedAt: "2026-09-03T11:50:00.000Z",
+        credentialFingerprint: "fp-shared",
+        windows: [
+          { ...dailyWindow, usedPercent: 10 },
+          { ...weeklyExhausted, usedPercent: 20 },
+          {
+            ...rateLimitOpus,
+            resetsAt: "2026-09-03T12:30:00.000Z",
+            modelIds: ["claude-opus"],
+          },
+        ],
+      },
+    });
+    const newerCleanPlan = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_local_box"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin",
+      displayName: "My Local Agent",
+      auth: { status: "unknown" },
+      usageLimits: {
+        checkedAt: "2026-09-03T11:58:00.000Z",
+        credentialFingerprint: "fp-shared",
+        windows: [
+          { ...dailyWindow, usedPercent: 79 },
+          { ...weeklyExhausted, usedPercent: 78 },
+        ],
+      },
+    });
+
+    for (const pair of [
+      [olderWithOpusFailure, newerCleanPlan],
+      [newerCleanPlan, olderWithOpusFailure],
+    ]) {
+      const presentations = new Map([
+        [
+          EnvironmentId.make("env-a"),
+          { entry: { target: { label: "Local" } }, serverConfig: { providers: pair } },
+        ],
+      ]);
+      const accounts = collectLimitAccounts(presentations, now);
+      expect(accounts).toHaveLength(1);
+      expect(accounts[0]?.usageProviderKind).toBe("devin");
+      expect(accounts[0]?.limits.checkedAt).toBe("2026-09-03T11:58:00.000Z");
+      expect(
+        accounts[0]?.limits.windows.map((w) => [w.id, w.usedPercent, w.resetsAt, w.modelIds]),
+      ).toEqual([
+        ["devin-daily", 79, dailyReset, undefined],
+        ["devin-rate-limit", 100, "2026-09-03T12:30:00.000Z", ["claude-opus"]],
+        ["devin-weekly", 78, weeklyReset, undefined],
+      ]);
+
+      const pools = collectLimitPools(accounts, now);
+      expect(pools).toHaveLength(1);
+      expect(pools[0]?.usageProviderKind).toBe("devin");
+      expect(pools[0]?.windows.map((w) => w.id)).toContain("devin-rate-limit");
+
+      // After operational failure expiry, pooled view drops only devin-rate-limit.
+      const expiredPools = collectLimitPools(accounts, Date.parse("2026-09-03T12:31:00.000Z"));
+      expect(expiredPools[0]?.windows.map((w) => w.id)).toEqual(["devin-daily", "devin-weekly"]);
+
+      const report = collectProviderUsageLimits(pair[0]!.instanceId, pair, [], now);
+      expect(report?.accounts).toHaveLength(1);
+      expect(report?.accounts[0]?.usageProviderKind).toBe("devin");
+      expect(report?.accounts[0]?.limits.checkedAt).toBe("2026-09-03T11:58:00.000Z");
+      expect(
+        report?.accounts[0]?.limits.windows.map((w) => [
+          w.id,
+          w.usedPercent,
+          w.resetsAt,
+          w.modelIds,
+        ]),
+      ).toEqual([
+        ["devin-daily", 79, dailyReset, undefined],
+        ["devin-rate-limit", 100, "2026-09-03T12:30:00.000Z", ["claude-opus"]],
+        ["devin-weekly", 78, weeklyReset, undefined],
+      ]);
+
+      // Report at expired time drops the expired operational failure.
+      const expiredReport = collectProviderUsageLimits(
+        pair[0]!.instanceId,
+        pair,
+        [],
+        Date.parse("2026-09-03T12:31:00.000Z"),
+      );
+      expect(expiredReport?.accounts[0]?.limits.windows.map((w) => w.id)).toEqual([
+        "devin-daily",
+        "devin-weekly",
+      ]);
+    }
+
+    // Multiple active model-scoped failures produce sorted model union and latest reset.
+    const withSweFailure = provider({
+      ...newerCleanPlan,
+      usageLimits: {
+        ...newerCleanPlan.usageLimits!,
+        windows: [
+          ...newerCleanPlan.usageLimits!.windows,
+          {
+            ...rateLimitOpus,
+            resetsAt: "2026-09-03T12:45:00.000Z",
+            modelIds: ["swe-2"],
+          },
+        ],
+      },
+    });
+    for (const pair of [
+      [olderWithOpusFailure, withSweFailure],
+      [withSweFailure, olderWithOpusFailure],
+    ]) {
+      const report = collectProviderUsageLimits(pair[0]!.instanceId, pair, [], now);
+      const failure = report?.accounts[0]?.limits.windows.find(
+        (w) => w.id === DEVIN_RATE_LIMIT_WINDOW_ID,
+      );
+      expect(failure?.resetsAt).toBe("2026-09-03T12:45:00.000Z");
+      expect(failure?.modelIds).toEqual(["claude-opus", "swe-2"]);
+    }
+
+    // Whole-instance failure takes precedence over model-scoped failure while keeping latest reset.
+    const withWholeInstanceFailure = provider({
+      ...olderWithOpusFailure,
+      usageLimits: {
+        ...olderWithOpusFailure.usageLimits!,
+        windows: [
+          { ...dailyWindow, usedPercent: 10 },
+          {
+            id: DEVIN_RATE_LIMIT_WINDOW_ID,
+            kind: "session",
+            label: "Rate limit",
+            usedPercent: 100,
+            resetsAt: "2026-09-03T12:20:00.000Z",
+          },
+        ],
+      },
+    });
+    for (const pair of [
+      [withWholeInstanceFailure, withSweFailure],
+      [withSweFailure, withWholeInstanceFailure],
+    ]) {
+      const report = collectProviderUsageLimits(pair[0]!.instanceId, pair, [], now);
+      const failure = report?.accounts[0]?.limits.windows.find(
+        (w) => w.id === DEVIN_RATE_LIMIT_WINDOW_ID,
+      );
+      expect(failure?.resetsAt).toBe("2026-09-03T12:45:00.000Z");
+      expect(failure?.modelIds).toBeUndefined();
+    }
+
+    // Expired failure attached to an older report is NOT resurrected onto a newer clean plan.
+    const olderWithExpiredFailure = provider({
+      ...olderWithOpusFailure,
+      usageLimits: {
+        ...olderWithOpusFailure.usageLimits!,
+        windows: [
+          { ...dailyWindow, usedPercent: 10 },
+          { ...rateLimitOpus, resetsAt: "2026-09-03T11:55:00.000Z" },
+        ],
+      },
+    });
+    for (const pair of [
+      [olderWithExpiredFailure, newerCleanPlan],
+      [newerCleanPlan, olderWithExpiredFailure],
+    ]) {
+      const presentations = new Map([
+        [
+          EnvironmentId.make("env-a"),
+          { entry: { target: { label: "Local" } }, serverConfig: { providers: pair } },
+        ],
+      ]);
+      const accounts = collectLimitAccounts(presentations, now);
+      expect(accounts[0]?.limits.windows.map((w) => w.id)).toEqual(["devin-daily", "devin-weekly"]);
+    }
+  });
+
+  it("resolves mixed Devin email, fingerprint, and workspace identities without collapsing conflicts", () => {
+    const devinWithEmail = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_devin_corp"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin",
+      displayName: "Devin Corp",
+      auth: { status: "authenticated", email: "Shared@Example.com", label: "Core" },
+      usageLimits: {
+        checkedAt: "2026-09-03T11:50:00.000Z",
+        credentialFingerprint: "fp-same",
+        windows: [{ ...dailyWindow, usedPercent: 30 }],
+      },
+    });
+    const devinWithoutEmail = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_devin_home"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin",
+      displayName: "Devin Home",
+      auth: { status: "unknown" },
+      usageLimits: {
+        checkedAt: "2026-09-03T11:58:00.000Z",
+        credentialFingerprint: "fp-same",
+        windows: [{ ...dailyWindow, usedPercent: 45 }],
+      },
+    });
+    const devinSourceWithEmail = [
+      {
+        id: UsageLimitSourceId.make("hub"),
+        kind: "cliproxy" as const,
+        label: "Accounts",
+        checkedAt: "2026-09-03T11:59:00.000Z",
+        accounts: [
+          {
+            id: "devin-hub",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin" as const,
+            email: "shared@example.com",
+            plan: "Team",
+            usageLimits: {
+              checkedAt: "2026-09-03T11:59:00.000Z",
+              credentialFingerprint: "fp-same",
+              windows: [{ ...dailyWindow, usedPercent: 52 }],
+            },
+          },
+        ],
+      },
+    ];
+    const devinSourceWithoutEmail = [
+      {
+        ...devinSourceWithEmail[0]!,
+        accounts: [
+          {
+            id: "devin-hub-no-email",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin" as const,
+            plan: "Team",
+            usageLimits: {
+              checkedAt: "2026-09-03T11:59:00.000Z",
+              credentialFingerprint: "fp-same",
+              windows: [{ ...dailyWindow, usedPercent: 52 }],
+            },
+          },
+        ],
+      },
+    ];
+
+    // Native + source with email/plan on only one side deduplicates and preserves metadata in either direction.
+    for (const [nativeList, sourceList, expectedEmail] of [
+      [[devinWithoutEmail], devinSourceWithEmail, "shared@example.com"],
+      [[devinWithEmail], devinSourceWithoutEmail, "Shared@Example.com"],
+    ] as const) {
+      const presentations = new Map([
+        [
+          EnvironmentId.make("env-a"),
+          {
+            entry: { target: { label: "Local" } },
+            serverConfig: { providers: nativeList, usageLimitSources: sourceList },
+          },
+        ],
+      ]);
+      const accounts = collectLimitAccounts(presentations, now);
+      expect(accounts).toHaveLength(1);
+      expect(accounts[0]).toMatchObject({ email: expectedEmail, plan: "Team" });
+      expect(accounts[0]?.limits.checkedAt).toBe("2026-09-03T11:59:00.000Z");
+      const pools = collectLimitPools(accounts, now);
+      expect(pools).toHaveLength(1);
+      expect(pools[0]?.accounts).toHaveLength(1);
+
+      const report = collectProviderUsageLimits(
+        nativeList[0]!.instanceId,
+        nativeList,
+        sourceList,
+        now,
+      );
+      expect(report?.accounts).toHaveLength(1);
+      expect(report?.accounts[0]).toMatchObject({
+        id: nativeList[0]!.instanceId,
+        instanceId: nativeList[0]!.instanceId,
+        email: expectedEmail,
+        plan: "Team",
+      });
+      expect(report?.accounts[0]?.limits.checkedAt).toBe("2026-09-03T11:59:00.000Z");
+    }
+
+    // Fresher native without email/plan retains older linked email and plan while keeping native windows and routing.
+    const fresherNativeWithoutMetadata = provider({
+      ...devinWithoutEmail,
+      usageLimits: {
+        checkedAt: "2026-09-03T12:00:00.000Z",
+        credentialFingerprint: "fp-same",
+        windows: [{ ...dailyWindow, usedPercent: 61 }],
+      },
+    });
+    const olderSourceWithMetadata = decodeUsageLimitSources([
+      {
+        ...devinSourceWithEmail[0]!,
+        checkedAt: "2026-09-03T11:50:00.000Z",
+        accounts: [
+          {
+            ...devinSourceWithEmail[0]!.accounts[0]!,
+            usageLimits: {
+              ...devinSourceWithEmail[0]!.accounts[0]!.usageLimits,
+              checkedAt: "2026-09-03T11:50:00.000Z",
+            },
+          },
+        ],
+      },
+    ]);
+    const fresherNativeAccounts = collectLimitAccounts(
+      new Map([
+        [
+          EnvironmentId.make("env-a"),
+          {
+            entry: { target: { label: "Local" } },
+            serverConfig: {
+              providers: [fresherNativeWithoutMetadata],
+              usageLimitSources: olderSourceWithMetadata,
+            },
+          },
+        ],
+      ]),
+      now,
+    );
+    expect(fresherNativeAccounts).toHaveLength(1);
+    expect(fresherNativeAccounts[0]).toMatchObject({
+      email: "shared@example.com",
+      plan: "Team",
+    });
+    expect(fresherNativeAccounts[0]?.limits.windows[0]?.usedPercent).toBe(61);
+    const fresherNativeReport = collectProviderUsageLimits(
+      fresherNativeWithoutMetadata.instanceId,
+      [fresherNativeWithoutMetadata],
+      olderSourceWithMetadata,
+      now,
+    );
+    expect(fresherNativeReport?.accounts).toHaveLength(1);
+    expect(fresherNativeReport?.accounts[0]).toMatchObject({
+      id: fresherNativeWithoutMetadata.instanceId,
+      instanceId: fresherNativeWithoutMetadata.instanceId,
+      email: "shared@example.com",
+      plan: "Team",
+    });
+    expect(fresherNativeReport?.accounts[0]?.limits.windows[0]?.usedPercent).toBe(61);
+
+    // Same email with conflicting fingerprints must remain separate accounts, and an email-only report stays separate.
+    const sameEmailOtherFp = provider({
+      ...devinWithEmail,
+      instanceId: ProviderInstanceId.make("acpRegistry_devin_other_fp"),
+      usageLimits: {
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        credentialFingerprint: "fp-different",
+        windows: [{ ...dailyWindow, usedPercent: 60 }],
+      },
+    });
+    const emailOnlyAmbiguous = provider({
+      ...devinWithEmail,
+      instanceId: ProviderInstanceId.make("acpRegistry_devin_email_only"),
+      usageLimits: {
+        checkedAt: "2026-09-03T11:56:00.000Z",
+        windows: [{ ...dailyWindow, usedPercent: 65 }],
+      },
+    });
+    const fpConflictProviders = [devinWithEmail, sameEmailOtherFp, emailOnlyAmbiguous];
+    const fpConflictAccounts = collectLimitAccounts(
+      new Map([
+        [
+          EnvironmentId.make("env-a"),
+          {
+            entry: { target: { label: "Local" } },
+            serverConfig: { providers: fpConflictProviders },
+          },
+        ],
+      ]),
+      now,
+    );
+    expect(fpConflictAccounts).toHaveLength(3);
+    expect(collectLimitPools(fpConflictAccounts, now)[0]?.accounts).toHaveLength(3);
+    expect(
+      collectProviderUsageLimits(devinWithEmail.instanceId, fpConflictProviders, [], now)?.accounts,
+    ).toHaveLength(3);
+
+    // Same fingerprint with conflicting emails stays separate, and a fingerprint-only report stays separate.
+    const sameFpOtherEmail = provider({
+      ...devinWithEmail,
+      instanceId: ProviderInstanceId.make("acpRegistry_devin_other_email"),
+      auth: { status: "authenticated", email: "other@example.com" },
+    });
+    const emailConflictProviders = [devinWithEmail, sameFpOtherEmail, devinWithoutEmail];
+    expect(
+      collectLimitAccounts(
+        new Map([
+          [
+            EnvironmentId.make("env-a"),
+            {
+              entry: { target: { label: "Local" } },
+              serverConfig: { providers: emailConflictProviders },
+            },
+          ],
+        ]),
+        now,
+      ),
+    ).toHaveLength(3);
+    expect(
+      collectProviderUsageLimits(devinWithEmail.instanceId, emailConflictProviders, [], now)
+        ?.accounts,
+    ).toHaveLength(3);
+
+    // Unambiguous single workspace merges with workspace-less mixed-email duplicate, while an unreadable second workspace blocks collapsing.
+    const wsA = provider({
+      ...devinWithEmail,
+      instanceId: ProviderInstanceId.make("acpRegistry_devin_ws_a"),
+      auth: { status: "authenticated", email: "shared@example.com", workspaceId: "ws-a" },
+    });
+    const singleWsProviders = [wsA, devinWithoutEmail];
+    expect(
+      collectLimitAccounts(
+        new Map([
+          [
+            EnvironmentId.make("env-a"),
+            {
+              entry: { target: { label: "Local" } },
+              serverConfig: { providers: singleWsProviders },
+            },
+          ],
+        ]),
+        now,
+      ),
+    ).toHaveLength(1);
+    expect(
+      collectProviderUsageLimits(wsA.instanceId, singleWsProviders, [], now)?.accounts,
+    ).toHaveLength(1);
+
+    const unreadableWsB = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_devin_ws_b_unreadable"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin",
+      auth: { status: "authenticated", email: "shared@example.com", workspaceId: "ws-b" },
+    });
+    const ambiguousWsProviders = [wsA, devinWithoutEmail, unreadableWsB];
+    expect(
+      collectLimitAccounts(
+        new Map([
+          [
+            EnvironmentId.make("env-a"),
+            {
+              entry: { target: { label: "Local" } },
+              serverConfig: { providers: ambiguousWsProviders },
+            },
+          ],
+        ]),
+        now,
+      ),
+    ).toHaveLength(2);
+    expect(
+      collectProviderUsageLimits(wsA.instanceId, ambiguousWsProviders, [], now)?.accounts,
+    ).toHaveLength(2);
+
+    // Distinct workspaces with same email and fingerprint stay separate even when readable.
+    const readableWsB = provider({
+      ...wsA,
+      instanceId: ProviderInstanceId.make("acpRegistry_devin_ws_b"),
+      auth: { status: "authenticated", email: "shared@example.com", workspaceId: "ws-b" },
+    });
+    expect(
+      collectProviderUsageLimits(wsA.instanceId, [wsA, readableWsB, devinWithoutEmail], [], now)
+        ?.accounts,
+    ).toHaveLength(3);
+  });
+
+  it("evaluates overlapping expired failures against the default clock and excludes idle 0% rate-limit windows", () => {
+    const withWholeInstanceFailure = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin",
+      auth: { status: "authenticated", email: "shared@example.com" },
+      usageLimits: {
+        checkedAt: "2026-09-03T11:50:00.000Z",
+        credentialFingerprint: "fp-shared",
+        windows: [
+          { ...dailyWindow, usedPercent: 10 },
+          {
+            id: DEVIN_RATE_LIMIT_WINDOW_ID,
+            kind: "session",
+            label: "Rate limit",
+            usedPercent: 100,
+            resetsAt: "2026-09-03T12:20:00.000Z",
+          },
+        ],
+      },
+    });
+    const withSweFailure = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_local_box"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin",
+      auth: { status: "unknown" },
+      usageLimits: {
+        checkedAt: "2026-09-03T11:58:00.000Z",
+        credentialFingerprint: "fp-shared",
+        windows: [
+          { ...dailyWindow, usedPercent: 79 },
+          { ...weeklyExhausted, usedPercent: 78 },
+          {
+            ...rateLimitOpus,
+            resetsAt: "2026-09-03T12:45:00.000Z",
+            modelIds: ["swe-2"],
+          },
+        ],
+      },
+    });
+
+    vi.useFakeTimers();
+    try {
+      for (const timestamp of ["2026-09-03T12:20:00.000Z", "2026-09-03T12:31:00.000Z"]) {
+        const evalMs = Date.parse(timestamp);
+        vi.setSystemTime(evalMs);
+        for (const pair of [
+          [withWholeInstanceFailure, withSweFailure],
+          [withSweFailure, withWholeInstanceFailure],
+        ]) {
+          const presentations = new Map([
+            [
+              EnvironmentId.make("env-a"),
+              { entry: { target: { label: "Local" } }, serverConfig: { providers: pair } },
+            ],
+          ]);
+          // Omitting `now` must evaluate failure expiry against current time, not probe checkedAt.
+          const accounts = collectLimitAccounts(presentations);
+          expect(accounts).toHaveLength(1);
+          const accountFailure = accounts[0]?.limits.windows.find(
+            (w) => w.id === DEVIN_RATE_LIMIT_WINDOW_ID,
+          );
+          expect(accountFailure?.resetsAt).toBe("2026-09-03T12:45:00.000Z");
+          expect(accountFailure?.modelIds).toEqual(["swe-2"]);
+
+          const report = collectProviderUsageLimits(pair[0]!.instanceId, pair, [], evalMs);
+          const reportFailure = report?.accounts[0]?.limits.windows.find(
+            (w) => w.id === DEVIN_RATE_LIMIT_WINDOW_ID,
+          );
+          expect(reportFailure?.resetsAt).toBe("2026-09-03T12:45:00.000Z");
+          expect(reportFailure?.modelIds).toEqual(["swe-2"]);
+        }
+      }
+
+      vi.setSystemTime(Date.parse("2026-09-03T12:45:00.000Z"));
+      const afterAllExpired = collectLimitAccounts(
+        new Map([
+          [
+            EnvironmentId.make("env-a"),
+            {
+              entry: { target: { label: "Local" } },
+              serverConfig: { providers: [withWholeInstanceFailure, withSweFailure] },
+            },
+          ],
+        ]),
+      );
+      expect(afterAllExpired[0]?.limits.windows.map((w) => w.id)).toEqual([
+        "devin-daily",
+        "devin-weekly",
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // Legacy idle 0% devin-rate-limit window is excluded alone and never widens an active model-scoped failure.
+    const withIdleZero = provider({
+      ...withWholeInstanceFailure,
+      usageLimits: {
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        credentialFingerprint: "fp-shared",
+        windows: [
+          { ...dailyWindow, usedPercent: 10 },
+          {
+            id: DEVIN_RATE_LIMIT_WINDOW_ID,
+            kind: "session",
+            label: "Rate limit",
+            usedPercent: 0,
+            resetsAt: "2026-09-03T12:45:00.000Z",
+          },
+        ],
+      },
+    });
+    const idleAlone = collectProviderUsageLimits(withIdleZero.instanceId, [withIdleZero], [], now);
+    expect(idleAlone?.accounts[0]?.limits.windows.map((w) => w.id)).toEqual(["devin-daily"]);
+
+    for (const pair of [
+      [withIdleZero, withSweFailure],
+      [withSweFailure, withIdleZero],
+    ]) {
+      const accounts = collectLimitAccounts(
+        new Map([
+          [
+            EnvironmentId.make("env-a"),
+            { entry: { target: { label: "Local" } }, serverConfig: { providers: pair } },
+          ],
+        ]),
+        now,
+      );
+      const failure = accounts[0]?.limits.windows.find((w) => w.id === DEVIN_RATE_LIMIT_WINDOW_ID);
+      expect(failure?.modelIds).toEqual(["swe-2"]);
+      expect(failure?.usedPercent).toBe(100);
+
+      const report = collectProviderUsageLimits(pair[0]!.instanceId, pair, [], now);
+      const reportFailure = report?.accounts[0]?.limits.windows.find(
+        (w) => w.id === DEVIN_RATE_LIMIT_WINDOW_ID,
+      );
+      expect(reportFailure?.modelIds).toEqual(["swe-2"]);
+      expect(reportFailure?.usedPercent).toBe(100);
+    }
+  });
+
+  it("preserves legacy Devin identity through pruning for expired-only native and source reports", () => {
+    const expiredAt = Date.parse("2026-09-03T12:31:00.000Z");
+    const legacyLocalDevin = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_custom_local"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      displayName: "Local Box",
+      auth: { status: "unknown" },
+      usageLimits: {
+        checkedAt: "2026-09-03T11:50:00.000Z",
+        windows: [
+          {
+            id: DEVIN_RATE_LIMIT_WINDOW_ID,
+            kind: "session",
+            label: "Rate limit",
+            usedPercent: 100,
+            resetsAt: "2026-09-03T12:20:00.000Z",
+          },
+        ],
+      },
+    });
+    const legacySourceDevin = [
+      {
+        id: UsageLimitSourceId.make("hub"),
+        kind: "cliproxy" as const,
+        label: "Accounts",
+        checkedAt: "2026-09-03T11:50:00.000Z",
+        accounts: [
+          {
+            id: "legacy-devin",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageLimits: {
+              checkedAt: "2026-09-03T11:50:00.000Z",
+              windows: [
+                {
+                  id: DEVIN_RATE_LIMIT_WINDOW_ID,
+                  kind: "session" as const,
+                  label: "Rate limit",
+                  usedPercent: 100,
+                  resetsAt: "2026-09-03T12:20:00.000Z",
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ];
+
+    const report = collectProviderUsageLimits(
+      legacyLocalDevin.instanceId,
+      [legacyLocalDevin],
+      legacySourceDevin,
+      expiredAt,
+    );
+    expect(report?.accounts).toHaveLength(2);
+    expect(report?.accounts[0]).toMatchObject({
+      id: "acpRegistry_custom_local",
+      driver: "acpRegistry",
+      usageProviderKind: "devin",
+    });
+    expect(report?.accounts[0]?.limits.windows).toEqual([]);
+    expect(report?.accounts[1]).toMatchObject({
+      id: "hub:legacy-devin",
+      driver: "acpRegistry",
+      usageProviderKind: "devin",
+    });
+    expect(report?.accounts[1]?.limits.windows).toEqual([]);
+
+    // Pair a readable Devin sibling with active, exact-expiry, expired and idle-only readings across source and native orders.
+    const exactExpiryAt = Date.parse("2026-09-03T12:20:00.000Z");
+    const readableSourceAccount = {
+      id: "devin-live.json",
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin" as const,
+      email: "shared@example.com",
+      plan: "Team",
+      usageLimits: {
+        checkedAt: "2026-09-03T11:58:00.000Z",
+        credentialFingerprint: "fp-legacy",
+        windows: [dailyWindow, weeklyExhausted],
+      },
+    };
+    const rateLimitOnlySource = {
+      id: "devin-rl.json",
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageLimits: {
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        credentialFingerprint: "fp-legacy",
+        windows: [
+          {
+            ...rateLimitOpus,
+            resetsAt: "2026-09-03T12:20:00.000Z",
+            modelIds: ["claude-opus"],
+          },
+        ],
+      },
+    };
+    const idleOnlySource = {
+      id: "devin-idle.json",
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageLimits: {
+        checkedAt: "2026-09-03T11:59:00.000Z",
+        credentialFingerprint: "fp-legacy",
+        windows: [
+          {
+            id: DEVIN_RATE_LIMIT_WINDOW_ID,
+            kind: "session" as const,
+            label: "Rate limit",
+            usedPercent: 0,
+            resetsAt: "2026-09-03T12:45:00.000Z",
+          },
+        ],
+      },
+    };
+    const sourceOnlyDevin = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin",
+      displayName: "Devin",
+    });
+
+    for (const pair of [
+      [readableSourceAccount, rateLimitOnlySource],
+      [rateLimitOnlySource, readableSourceAccount],
+    ]) {
+      const decoded = decodeUsageLimitSources([
+        {
+          id: UsageLimitSourceId.make("hub"),
+          kind: "cliproxy" as const,
+          label: "Accounts",
+          checkedAt: "2026-09-03T11:58:00.000Z",
+          accounts: pair,
+        },
+      ]);
+      const activeReport = collectProviderUsageLimits(
+        sourceOnlyDevin.instanceId,
+        [sourceOnlyDevin],
+        decoded,
+        now,
+      );
+      expect(activeReport?.accounts).toHaveLength(1);
+      expect(activeReport?.accounts[0]?.limits.windows.map((w) => [w.id, w.modelIds])).toEqual([
+        ["devin-daily", undefined],
+        ["devin-rate-limit", ["claude-opus"]],
+        ["devin-weekly", undefined],
+      ]);
+
+      for (const evalAt of [exactExpiryAt, expiredAt]) {
+        const prunedReport = collectProviderUsageLimits(
+          sourceOnlyDevin.instanceId,
+          [sourceOnlyDevin],
+          decoded,
+          evalAt,
+        );
+        expect(prunedReport?.accounts).toHaveLength(1);
+        expect(prunedReport?.accounts[0]?.limits.windows.map((w) => w.id)).toEqual([
+          "devin-daily",
+          "devin-weekly",
+        ]);
+      }
+    }
+
+    for (const pair of [
+      [readableSourceAccount, idleOnlySource],
+      [idleOnlySource, readableSourceAccount],
+    ]) {
+      const decoded = decodeUsageLimitSources([
+        {
+          id: UsageLimitSourceId.make("hub"),
+          kind: "cliproxy" as const,
+          label: "Accounts",
+          checkedAt: "2026-09-03T11:59:00.000Z",
+          accounts: pair,
+        },
+      ]);
+      const reportWithIdle = collectProviderUsageLimits(
+        sourceOnlyDevin.instanceId,
+        [sourceOnlyDevin],
+        decoded,
+        now,
+      );
+      expect(reportWithIdle?.accounts).toHaveLength(1);
+      expect(reportWithIdle?.accounts[0]?.limits.windows.map((w) => w.id)).toEqual([
+        "devin-daily",
+        "devin-weekly",
+      ]);
+    }
+
+    // Two pruned-only siblings with no readable sibling collapse into one empty fallback regardless of order.
+    for (const pair of [
+      [rateLimitOnlySource, idleOnlySource],
+      [idleOnlySource, rateLimitOnlySource],
+    ]) {
+      const decoded = decodeUsageLimitSources([
+        {
+          id: UsageLimitSourceId.make("hub"),
+          kind: "cliproxy" as const,
+          label: "Accounts",
+          checkedAt: "2026-09-03T11:59:00.000Z",
+          accounts: pair,
+        },
+      ]);
+      const emptyFallback = collectProviderUsageLimits(
+        sourceOnlyDevin.instanceId,
+        [sourceOnlyDevin],
+        decoded,
+        exactExpiryAt,
+      );
+      expect(emptyFallback?.accounts).toHaveLength(1);
+      expect(emptyFallback?.accounts[0]).toMatchObject({
+        id: "hub:devin-idle.json",
+        usageProviderKind: "devin",
+      });
+      expect(emptyFallback?.accounts[0]?.limits.windows).toEqual([]);
+    }
+
+    // Pruned-only native beside readable source emits only the readable source (no duplicate empty native row).
+    const staleNativeDevin = provider({
+      ...legacyLocalDevin,
+      usageLimits: {
+        ...legacyLocalDevin.usageLimits!,
+        credentialFingerprint: "fp-legacy",
+      },
+    });
+    const staleNativeWithReadableSource = collectProviderUsageLimits(
+      staleNativeDevin.instanceId,
+      [staleNativeDevin],
+      decodeUsageLimitSources([
+        {
+          id: UsageLimitSourceId.make("hub"),
+          kind: "cliproxy" as const,
+          label: "Accounts",
+          checkedAt: "2026-09-03T11:58:00.000Z",
+          accounts: [readableSourceAccount],
+        },
+      ]),
+      exactExpiryAt,
+    );
+    expect(staleNativeWithReadableSource?.accounts).toHaveLength(1);
+    expect(staleNativeWithReadableSource?.accounts[0]).toMatchObject({
+      id: "hub:devin-live.json",
+      usageProviderKind: "devin",
+      plan: "Team",
+      email: "shared@example.com",
+    });
+    expect(staleNativeWithReadableSource?.accounts[0]?.limits.windows.map((w) => w.id)).toEqual([
+      "devin-daily",
+      "devin-weekly",
+    ]);
+
+    // Retain the only email, plan and resetCredits from a stop-only or idle-only sibling across expiry in native, source and mixed placements.
+    const evalTimes = [now, exactExpiryAt, expiredAt] as const;
+    const stopWindow = {
+      ...rateLimitOpus,
+      resetsAt: "2026-09-03T12:20:00.000Z",
+      modelIds: ["claude-opus"],
+    };
+    const idleWindow = {
+      id: DEVIN_RATE_LIMIT_WINDOW_ID,
+      kind: "session" as const,
+      label: "Rate limit",
+      usedPercent: 0,
+      resetsAt: "2026-09-03T12:45:00.000Z",
+    };
+
+    for (const [labelCase, transientWindow, times] of [
+      ["stop-only", stopWindow, evalTimes],
+      ["idle-only", idleWindow, [now]],
+    ] as const) {
+      // 1) Native + Native (newer plan-only native paired with older metadata-bearing stop/idle native)
+      const planOnlyNative = provider({
+        instanceId: ProviderInstanceId.make("acpRegistry_devin_plan"),
+        driver: ProviderDriverKind.make("acpRegistry"),
+        usageProviderKind: "devin",
+        displayName: "Devin Plan",
+        auth: { status: "authenticated" },
+        usageLimits: {
+          checkedAt: "2026-09-03T11:58:00.000Z",
+          credentialFingerprint: "fp-meta-expiry",
+          windows: [dailyWindow],
+        },
+      });
+      const metaTransientNative = provider({
+        instanceId: ProviderInstanceId.make("acpRegistry_devin_meta"),
+        driver: ProviderDriverKind.make("acpRegistry"),
+        usageProviderKind: "devin",
+        displayName: "Devin Meta",
+        auth: { status: "authenticated", email: "meta@example.com", label: "Core" },
+        usageLimits: {
+          checkedAt: "2026-09-03T11:55:00.000Z",
+          credentialFingerprint: "fp-meta-expiry",
+          windows: [transientWindow],
+          resetCredits: { availableCount: 3 },
+        },
+      });
+      for (const pair of [
+        [planOnlyNative, metaTransientNative],
+        [metaTransientNative, planOnlyNative],
+      ]) {
+        for (const evalAt of times) {
+          const pooled = collectLimitAccounts(
+            new Map([
+              [
+                EnvironmentId.make("env-a"),
+                { entry: { target: { label: "Local" } }, serverConfig: { providers: pair } },
+              ],
+            ]),
+            evalAt,
+          );
+          expect(pooled, `${labelCase} native pooled @${evalAt}`).toHaveLength(1);
+          expect(pooled[0]).toMatchObject({
+            key: "env-a:acpRegistry_devin_plan",
+            email: "meta@example.com",
+            plan: "Core",
+            redeem: {
+              environmentId: "env-a",
+              input: { instanceId: metaTransientNative.instanceId },
+            },
+          });
+          expect(pooled[0]?.limits.resetCredits?.availableCount).toBe(3);
+
+          const chat = collectProviderUsageLimits(pair[0]!.instanceId, pair, [], evalAt);
+          expect(chat?.accounts, `${labelCase} native chat @${evalAt}`).toHaveLength(1);
+          expect(chat?.accounts[0]).toMatchObject({
+            id: "acpRegistry_devin_plan",
+            email: "meta@example.com",
+            plan: "Core",
+            resetCreditInput: { instanceId: metaTransientNative.instanceId },
+          });
+          expect(chat?.accounts[0]?.limits.resetCredits?.availableCount).toBe(3);
+        }
+      }
+
+      // 2) Source + Source (newer plan-only source paired with older metadata-bearing stop/idle source)
+      const planOnlySource = {
+        id: "devin-plan.json",
+        driver: ProviderDriverKind.make("acpRegistry"),
+        usageProviderKind: "devin" as const,
+        usageLimits: {
+          checkedAt: "2026-09-03T11:58:00.000Z",
+          credentialFingerprint: "fp-meta-expiry",
+          windows: [dailyWindow],
+        },
+      };
+      const metaTransientSource = {
+        id: "devin-meta.json",
+        driver: ProviderDriverKind.make("acpRegistry"),
+        usageProviderKind: "devin" as const,
+        email: "meta@example.com",
+        plan: "Core",
+        usageLimits: {
+          checkedAt: "2026-09-03T11:55:00.000Z",
+          credentialFingerprint: "fp-meta-expiry",
+          windows: [transientWindow],
+          resetCredits: { availableCount: 3, nextCreditId: "meta-hub-credit" },
+        },
+      };
+      for (const pair of [
+        [planOnlySource, metaTransientSource],
+        [metaTransientSource, planOnlySource],
+      ]) {
+        const decoded = decodeUsageLimitSources([
+          {
+            id: UsageLimitSourceId.make("hub"),
+            kind: "cliproxy" as const,
+            label: "Accounts",
+            checkedAt: "2026-09-03T11:58:00.000Z",
+            accounts: pair,
+          },
+        ]);
+        for (const evalAt of times) {
+          const pooled = collectLimitAccounts(
+            new Map([
+              [
+                EnvironmentId.make("env-a"),
+                {
+                  entry: { target: { label: "Local" } },
+                  serverConfig: { providers: [sourceOnlyDevin], usageLimitSources: decoded },
+                },
+              ],
+            ]),
+            evalAt,
+          );
+          expect(pooled, `${labelCase} source pooled @${evalAt}`).toHaveLength(1);
+          expect(pooled[0]).toMatchObject({
+            key: "devin:env-a:hub:devin-plan.json",
+            email: "meta@example.com",
+            plan: "Core",
+            redeem: {
+              environmentId: "env-a",
+              input: {
+                sourceId: "hub",
+                accountId: "devin-meta.json",
+                creditId: "meta-hub-credit",
+              },
+            },
+          });
+          expect(pooled[0]?.limits.resetCredits?.availableCount).toBe(3);
+
+          const chat = collectProviderUsageLimits(
+            sourceOnlyDevin.instanceId,
+            [sourceOnlyDevin],
+            decoded,
+            evalAt,
+          );
+          expect(chat?.accounts, `${labelCase} source chat @${evalAt}`).toHaveLength(1);
+          expect(chat?.accounts[0]).toMatchObject({
+            id: "hub:devin-plan.json",
+            email: "meta@example.com",
+            plan: "Core",
+            resetCreditInput: {
+              sourceId: "hub",
+              accountId: "devin-meta.json",
+              creditId: "meta-hub-credit",
+            },
+          });
+          expect(chat?.accounts[0]?.limits.resetCredits?.availableCount).toBe(3);
+        }
+      }
+
+      // 3) Mixed: readable native + stop/idle metadata source, AND stop/idle metadata native + readable source
+      const decodedMetaSource = decodeUsageLimitSources([
+        {
+          id: UsageLimitSourceId.make("hub"),
+          kind: "cliproxy" as const,
+          label: "Accounts",
+          checkedAt: "2026-09-03T11:55:00.000Z",
+          accounts: [metaTransientSource],
+        },
+      ]);
+      const decodedPlanSource = decodeUsageLimitSources([
+        {
+          id: UsageLimitSourceId.make("hub"),
+          kind: "cliproxy" as const,
+          label: "Accounts",
+          checkedAt: "2026-09-03T11:58:00.000Z",
+          accounts: [planOnlySource],
+        },
+      ]);
+      for (const evalAt of times) {
+        const mixedNativePlanPool = collectLimitAccounts(
+          new Map([
+            [
+              EnvironmentId.make("env-a"),
+              {
+                entry: { target: { label: "Local" } },
+                serverConfig: {
+                  providers: [planOnlyNative],
+                  usageLimitSources: decodedMetaSource,
+                },
+              },
+            ],
+          ]),
+          evalAt,
+        );
+        expect(mixedNativePlanPool).toHaveLength(1);
+        expect(mixedNativePlanPool[0]).toMatchObject({
+          key: "env-a:acpRegistry_devin_plan",
+          email: "meta@example.com",
+          plan: "Core",
+          redeem: {
+            environmentId: "env-a",
+            input: {
+              sourceId: "hub",
+              accountId: "devin-meta.json",
+              creditId: "meta-hub-credit",
+            },
+          },
+        });
+        expect(mixedNativePlanPool[0]?.limits.resetCredits?.availableCount).toBe(3);
+
+        const mixedNativePlanChat = collectProviderUsageLimits(
+          planOnlyNative.instanceId,
+          [planOnlyNative],
+          decodedMetaSource,
+          evalAt,
+        );
+        expect(mixedNativePlanChat?.accounts).toHaveLength(1);
+        expect(mixedNativePlanChat?.accounts[0]).toMatchObject({
+          id: "acpRegistry_devin_plan",
+          email: "meta@example.com",
+          plan: "Core",
+          resetCreditInput: {
+            sourceId: "hub",
+            accountId: "devin-meta.json",
+            creditId: "meta-hub-credit",
+          },
+        });
+        expect(mixedNativePlanChat?.accounts[0]?.limits.resetCredits?.availableCount).toBe(3);
+
+        const mixedSourcePlanPool = collectLimitAccounts(
+          new Map([
+            [
+              EnvironmentId.make("env-a"),
+              {
+                entry: { target: { label: "Local" } },
+                serverConfig: {
+                  providers: [metaTransientNative],
+                  usageLimitSources: decodedPlanSource,
+                },
+              },
+            ],
+          ]),
+          evalAt,
+        );
+        expect(mixedSourcePlanPool).toHaveLength(1);
+        expect(mixedSourcePlanPool[0]).toMatchObject({
+          email: "meta@example.com",
+          plan: "Core",
+          redeem: {
+            environmentId: "env-a",
+            input: { instanceId: metaTransientNative.instanceId },
+          },
+        });
+        expect(mixedSourcePlanPool[0]?.limits.resetCredits?.availableCount).toBe(3);
+
+        const mixedSourcePlanChat = collectProviderUsageLimits(
+          metaTransientNative.instanceId,
+          [metaTransientNative],
+          decodedPlanSource,
+          evalAt,
+        );
+        expect(mixedSourcePlanChat?.accounts).toHaveLength(1);
+        expect(mixedSourcePlanChat?.accounts[0]).toMatchObject({
+          email: "meta@example.com",
+          plan: "Core",
+          resetCreditInput: { instanceId: metaTransientNative.instanceId },
+        });
+        expect(mixedSourcePlanChat?.accounts[0]?.limits.resetCredits?.availableCount).toBe(3);
+      }
+    }
+
+    // Shared UI visibility helper suppresses pruned-only placeholders beside readable siblings without hiding diagnostics or other workspaces.
+    const envId = EnvironmentId.make("env-a");
+    const readableNativeDevin = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_devin_live"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin",
+      usageLimits: {
+        checkedAt: "2026-09-03T11:58:00.000Z",
+        credentialFingerprint: "fp-legacy",
+        windows: [dailyWindow, weeklyExhausted],
+      },
+    });
+    const failedSourceAccount = {
+      id: "devin-failed.json",
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin" as const,
+      usageLimits: {
+        checkedAt: "2026-09-03T11:59:00.000Z",
+        credentialFingerprint: "fp-legacy",
+        windows: [],
+        unavailable: { reason: "probeFailed" as const, message: "502" },
+      },
+    };
+    const originallyEmptySourceAccount = {
+      id: "devin-empty.json",
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin" as const,
+      usageLimits: {
+        checkedAt: "2026-09-03T11:59:00.000Z",
+        credentialFingerprint: "fp-legacy",
+        windows: [],
+      },
+    };
+    const distinctWorkspacePruned = {
+      id: "devin-ws2.json",
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin" as const,
+      workspaceId: "ws-2",
+      usageLimits: {
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        credentialFingerprint: "fp-other-ws",
+        windows: [
+          {
+            ...rateLimitOpus,
+            resetsAt: "2026-09-03T12:20:00.000Z",
+          },
+        ],
+      },
+    };
+    const distinctWorkspaceLive = {
+      id: "devin-ws1.json",
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin" as const,
+      workspaceId: "ws-1",
+      usageLimits: {
+        checkedAt: "2026-09-03T11:58:00.000Z",
+        credentialFingerprint: "fp-other-ws",
+        windows: [dailyWindow],
+      },
+    };
+    const genericAcpProvider = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_other"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "acpRegistry",
+      usageLimits: { checkedAt: "2026-09-03T11:58:00.000Z", windows: [] },
+    });
+    const visibilitySources = decodeUsageLimitSources([
+      {
+        id: UsageLimitSourceId.make("hub"),
+        kind: "cliproxy" as const,
+        label: "Accounts",
+        checkedAt: "2026-09-03T11:59:00.000Z",
+        accounts: [
+          readableSourceAccount,
+          rateLimitOnlySource,
+          idleOnlySource,
+          failedSourceAccount,
+          originallyEmptySourceAccount,
+          distinctWorkspaceLive,
+          distinctWorkspacePruned,
+        ],
+      },
+    ]);
+    const visibilitySource = visibilitySources[0]!;
+    const visibility = resolveDevinUsageLimitVisibility(
+      new Map([
+        [
+          envId,
+          {
+            entry: { target: { label: "Local" } },
+            serverConfig: {
+              providers: [staleNativeDevin, readableNativeDevin, genericAcpProvider],
+              usageLimitSources: visibilitySources,
+            },
+          },
+        ],
+      ]),
+      exactExpiryAt,
+    );
+    expect(visibility.nativeState(envId, staleNativeDevin)).toEqual({
+      state: "prunedEmpty",
+      hasReadableSibling: true,
+      suppressed: true,
+    });
+    expect(visibility.nativeState(envId, readableNativeDevin)).toEqual({
+      state: "readable",
+      hasReadableSibling: true,
+      suppressed: false,
+    });
+    expect(visibility.nativeState(envId, genericAcpProvider)).toBeNull();
+    expect(visibility.sourceState(envId, visibilitySource, visibilitySource.accounts[1]!)).toEqual({
+      state: "prunedEmpty",
+      hasReadableSibling: true,
+      suppressed: true,
+    });
+    expect(visibility.sourceState(envId, visibilitySource, visibilitySource.accounts[2]!)).toEqual({
+      state: "prunedEmpty",
+      hasReadableSibling: true,
+      suppressed: true,
+    });
+    expect(visibility.sourceState(envId, visibilitySource, visibilitySource.accounts[3]!)).toEqual({
+      state: "diagnostic",
+      hasReadableSibling: true,
+      suppressed: false,
+    });
+    expect(visibility.sourceState(envId, visibilitySource, visibilitySource.accounts[4]!)).toEqual({
+      state: "diagnostic",
+      hasReadableSibling: true,
+      suppressed: false,
+    });
+    // Separate workspace keeps its own visibility rather than being suppressed by ws-1.
+    expect(visibility.sourceState(envId, visibilitySource, visibilitySource.accounts[6]!)).toEqual({
+      state: "prunedEmpty",
+      hasReadableSibling: false,
+      suppressed: false,
+    });
+
+    // When only pruned-empty siblings exist for an identity, exactly one fallback stays visible.
+    const aloneSources = decodeUsageLimitSources([
+      {
+        id: UsageLimitSourceId.make("hub"),
+        kind: "cliproxy" as const,
+        label: "Accounts",
+        checkedAt: "2026-09-03T11:59:00.000Z",
+        accounts: [rateLimitOnlySource, idleOnlySource],
+      },
+    ]);
+    const aloneVisibility = resolveDevinUsageLimitVisibility(
+      new Map([
+        [
+          envId,
+          {
+            entry: { target: { label: "Local" } },
+            serverConfig: { providers: [], usageLimitSources: aloneSources },
+          },
+        ],
+      ]),
+      exactExpiryAt,
+    );
+    expect(
+      aloneVisibility.sourceState(envId, aloneSources[0]!, aloneSources[0]!.accounts[0]!),
+    ).toEqual({
+      state: "prunedEmpty",
+      hasReadableSibling: false,
+      suppressed: true,
+    });
+    expect(
+      aloneVisibility.sourceState(envId, aloneSources[0]!, aloneSources[0]!.accounts[1]!),
+    ).toEqual({
+      state: "prunedEmpty",
+      hasReadableSibling: false,
+      suppressed: false,
+    });
+  });
+
+  it("merges matching readable Devin source plans and active failures into native reports before suppression", () => {
+    const olderNativeDevin = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin",
+      displayName: "Devin",
+      auth: { status: "authenticated", email: "shared@example.com" },
+      usageLimits: {
+        checkedAt: "2026-09-03T11:50:00.000Z",
+        credentialFingerprint: "fp-shared",
+        windows: [
+          { ...dailyWindow, usedPercent: 85 },
+          { ...weeklyExhausted, usedPercent: 81 },
+        ],
+        resetCredits: { availableCount: 3, nextCreditId: "native-credit" },
+      },
+    });
+    const fresherDevinSource = [
+      {
+        id: UsageLimitSourceId.make("hub"),
+        kind: "cliproxy" as const,
+        label: "Accounts",
+        checkedAt: "2026-09-03T11:58:00.000Z",
+        error: "partial sync warning",
+        accounts: [
+          {
+            id: "devin-hub",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin" as const,
+            usageLimits: {
+              checkedAt: "2026-09-03T11:58:00.000Z",
+              credentialFingerprint: "fp-shared",
+              windows: [
+                { ...dailyWindow, usedPercent: 56 },
+                { ...weeklyExhausted, usedPercent: 50 },
+                {
+                  ...rateLimitOpus,
+                  resetsAt: "2026-09-03T12:45:00.000Z",
+                  modelIds: ["swe-2"],
+                },
+              ],
+              resetCredits: { availableCount: 2, nextCreditId: "hub-credit" },
+            },
+          },
+        ],
+      },
+    ];
+
+    const report = collectProviderUsageLimits(
+      olderNativeDevin.instanceId,
+      [olderNativeDevin],
+      fresherDevinSource,
+      now,
+    );
+    expect(report?.accounts).toHaveLength(1);
+    expect(report?.accounts[0]).toMatchObject({
+      id: "acpRegistry_devin",
+      instanceId: olderNativeDevin.instanceId,
+      driver: "acpRegistry",
+      usageProviderKind: "devin",
+      resetCreditInput: {
+        sourceId: "hub",
+        accountId: "devin-hub",
+        creditId: "hub-credit",
+      },
+    });
+    expect(report?.accounts[0]?.limits.checkedAt).toBe("2026-09-03T11:58:00.000Z");
+    expect(report?.accounts[0]?.limits.resetCredits?.availableCount).toBe(2);
+    expect(
+      report?.accounts[0]?.limits.windows.map((w) => [w.id, w.usedPercent, w.modelIds]),
+    ).toEqual([
+      ["devin-daily", 56, undefined],
+      ["devin-rate-limit", 100, ["swe-2"]],
+      ["devin-weekly", 50, undefined],
+    ]);
+    expect(report?.notices).toEqual(["Accounts: partial sync warning"]);
+
+    // Failed native does not suppress a matching readable Devin source.
+    const failedNativeDevin = provider({
+      ...olderNativeDevin,
+      usageLimits: {
+        checkedAt: "2026-09-03T11:59:00.000Z",
+        credentialFingerprint: "fp-shared",
+        windows: [],
+        unavailable: { reason: "probeFailed" },
+      },
+    });
+    const failedNativeReport = collectProviderUsageLimits(
+      failedNativeDevin.instanceId,
+      [failedNativeDevin],
+      fresherDevinSource,
+      now,
+    );
+    expect(failedNativeReport?.accounts.map((a) => a.id)).toEqual([
+      "acpRegistry_devin",
+      "hub:devin-hub",
+    ]);
+  });
+
+  it("consolidates readable Devin sources sharing a fingerprint across hubs and single hubs in both orders", () => {
+    const olderAccount = {
+      id: "devin-hub-a.json",
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin" as const,
+      email: "shared@example.com",
+      plan: "Core",
+      usageLimits: {
+        checkedAt: "2026-09-03T11:50:00.000Z",
+        credentialFingerprint: "fp-shared",
+        windows: [
+          { ...dailyWindow, usedPercent: 85 },
+          { ...weeklyExhausted, usedPercent: 81 },
+          {
+            ...rateLimitOpus,
+            resetsAt: "2026-09-03T12:30:00.000Z",
+            modelIds: ["claude-opus"],
+          },
+        ],
+        resetCredits: { availableCount: 4, nextCreditId: "hub-a-credit" },
+      },
+    };
+    const fresherAccount = {
+      id: "devin-hub-b.json",
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin" as const,
+      plan: "Team",
+      usageLimits: {
+        checkedAt: "2026-09-03T11:58:00.000Z",
+        credentialFingerprint: "fp-shared",
+        windows: [
+          { ...dailyWindow, usedPercent: 56 },
+          { ...weeklyExhausted, usedPercent: 50 },
+          {
+            ...rateLimitOpus,
+            resetsAt: "2026-09-03T12:45:00.000Z",
+            modelIds: ["swe-2"],
+          },
+        ],
+      },
+    };
+
+    const separateHubs = [
+      {
+        id: UsageLimitSourceId.make("hub-a"),
+        kind: "cliproxy" as const,
+        label: "Hub A",
+        checkedAt: "2026-09-03T11:50:00.000Z",
+        error: "hub-a sync warning",
+        accounts: [olderAccount],
+      },
+      {
+        id: UsageLimitSourceId.make("hub-b"),
+        kind: "cliproxy" as const,
+        label: "Hub B",
+        checkedAt: "2026-09-03T11:58:00.000Z",
+        accounts: [fresherAccount],
+      },
+    ];
+    const singleHubOrders = [
+      [
+        {
+          id: UsageLimitSourceId.make("hub-single"),
+          kind: "cliproxy" as const,
+          label: "Single Hub",
+          checkedAt: "2026-09-03T11:58:00.000Z",
+          accounts: [olderAccount, fresherAccount],
+        },
+      ],
+      [
+        {
+          id: UsageLimitSourceId.make("hub-single"),
+          kind: "cliproxy" as const,
+          label: "Single Hub",
+          checkedAt: "2026-09-03T11:58:00.000Z",
+          accounts: [fresherAccount, olderAccount],
+        },
+      ],
+    ];
+    const sourceOnlyDevin = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin",
+      displayName: "Devin",
+      auth: { status: "authenticated", email: "shared@example.com" },
+    });
+    const failedNativeDevin = provider({
+      ...sourceOnlyDevin,
+      usageLimits: {
+        checkedAt: "2026-09-03T11:59:00.000Z",
+        credentialFingerprint: "fp-shared",
+        windows: [],
+        unavailable: { reason: "probeFailed", message: "Auth expired" },
+      },
+    });
+    const readableNativeDevin = provider({
+      ...sourceOnlyDevin,
+      usageLimits: {
+        checkedAt: "2026-09-03T11:45:00.000Z",
+        credentialFingerprint: "fp-shared",
+        windows: [{ ...dailyWindow, usedPercent: 90 }],
+        resetCredits: { availableCount: 1, nextCreditId: "native-credit" },
+      },
+    });
+
+    const sourceFixtures = [
+      {
+        expectedHubId: "hub-b",
+        expectedSourceLabel: "Hub B",
+        expectedCreditSourceId: "hub-a",
+        expectedNotices: ["Hub A: hub-a sync warning"],
+        sources: separateHubs,
+      },
+      {
+        expectedHubId: "hub-b",
+        expectedSourceLabel: "Hub B",
+        expectedCreditSourceId: "hub-a",
+        expectedNotices: ["Hub A: hub-a sync warning"],
+        sources: separateHubs.toReversed(),
+      },
+      {
+        expectedHubId: "hub-single",
+        expectedSourceLabel: "Single Hub",
+        expectedCreditSourceId: "hub-single",
+        expectedNotices: [],
+        sources: singleHubOrders[0]!,
+      },
+      {
+        expectedHubId: "hub-single",
+        expectedSourceLabel: "Single Hub",
+        expectedCreditSourceId: "hub-single",
+        expectedNotices: [],
+        sources: singleHubOrders[1]!,
+      },
+    ];
+
+    for (const {
+      expectedHubId,
+      expectedSourceLabel,
+      expectedCreditSourceId,
+      expectedNotices,
+      sources: rawSources,
+    } of sourceFixtures) {
+      const decodedSources = decodeUsageLimitSources(rawSources);
+      const presentations = new Map([
+        [
+          EnvironmentId.make("env-a"),
+          {
+            entry: { target: { label: "Local" } },
+            serverConfig: { providers: [sourceOnlyDevin], usageLimitSources: decodedSources },
+          },
+        ],
+      ]);
+
+      const accounts = collectLimitAccounts(presentations, now);
+      expect(accounts).toHaveLength(1);
+      expect(accounts[0]).toMatchObject({
+        key: `devin:env-a:${expectedHubId}:devin-hub-b.json`,
+        sourceLabel: expectedSourceLabel,
+        driver: "acpRegistry",
+        usageProviderKind: "devin",
+        email: "shared@example.com",
+        plan: "Team",
+        redeem: {
+          environmentId: "env-a",
+          input: {
+            sourceId: expectedCreditSourceId,
+            accountId: "devin-hub-a.json",
+            creditId: "hub-a-credit",
+          },
+        },
+      });
+      expect(accounts[0]?.limits.checkedAt).toBe("2026-09-03T11:58:00.000Z");
+      expect(accounts[0]?.limits.resetCredits?.availableCount).toBe(4);
+      expect(
+        accounts[0]?.limits.windows.map((w) => [w.id, w.usedPercent, w.modelIds, w.resetsAt]),
+      ).toEqual([
+        ["devin-daily", 56, undefined, dailyWindow.resetsAt],
+        ["devin-rate-limit", 100, ["claude-opus", "swe-2"], "2026-09-03T12:45:00.000Z"],
+        ["devin-weekly", 50, undefined, weeklyExhausted.resetsAt],
+      ]);
+
+      const pools = collectLimitPools(accounts, now);
+      expect(pools).toHaveLength(1);
+      expect(pools[0]).toMatchObject({ driver: "acpRegistry", usageProviderKind: "devin" });
+      expect(pools[0]?.accounts).toHaveLength(1);
+      expect(pools[0]?.windows.map((w) => [w.id, w.usedPercent])).toEqual([
+        ["devin-daily", 56],
+        ["devin-rate-limit", 100],
+        ["devin-weekly", 50],
+      ]);
+
+      const sourceOnlyReport = collectProviderUsageLimits(
+        sourceOnlyDevin.instanceId,
+        [sourceOnlyDevin],
+        decodedSources,
+        now,
+      );
+      expect(sourceOnlyReport?.accounts).toHaveLength(1);
+      expect(sourceOnlyReport?.accounts[0]).toMatchObject({
+        id: `${expectedHubId}:devin-hub-b.json`,
+        driver: "acpRegistry",
+        usageProviderKind: "devin",
+        email: "shared@example.com",
+        plan: "Team",
+        resetCreditInput: {
+          sourceId: expectedCreditSourceId,
+          accountId: "devin-hub-a.json",
+          creditId: "hub-a-credit",
+        },
+      });
+      expect(sourceOnlyReport?.accounts[0]?.limits.checkedAt).toBe("2026-09-03T11:58:00.000Z");
+      expect(sourceOnlyReport?.accounts[0]?.limits.resetCredits?.availableCount).toBe(4);
+      expect(
+        sourceOnlyReport?.accounts[0]?.limits.windows.map((w) => [
+          w.id,
+          w.usedPercent,
+          w.modelIds,
+          w.resetsAt,
+        ]),
+      ).toEqual([
+        ["devin-daily", 56, undefined, dailyWindow.resetsAt],
+        ["devin-rate-limit", 100, ["claude-opus", "swe-2"], "2026-09-03T12:45:00.000Z"],
+        ["devin-weekly", 50, undefined, weeklyExhausted.resetsAt],
+      ]);
+      expect(sourceOnlyReport?.notices).toEqual(expectedNotices);
+
+      // Failed native probe remains visible beside the single consolidated readable source.
+      const failedNativePresentations = new Map([
+        [
+          EnvironmentId.make("env-a"),
+          {
+            entry: { target: { label: "Local" } },
+            serverConfig: { providers: [failedNativeDevin], usageLimitSources: decodedSources },
+          },
+        ],
+      ]);
+      expect(collectLimitAccounts(failedNativePresentations, now)).toHaveLength(1);
+      const failedNativeReport = collectProviderUsageLimits(
+        failedNativeDevin.instanceId,
+        [failedNativeDevin],
+        decodedSources,
+        now,
+      );
+      expect(failedNativeReport?.accounts.map((a) => a.id)).toEqual([
+        "acpRegistry_devin",
+        `${expectedHubId}:devin-hub-b.json`,
+      ]);
+      expect(failedNativeReport?.accounts[0]?.limits.unavailable).toEqual({
+        reason: "probeFailed",
+        message: "Auth expired",
+      });
+      expect(failedNativeReport?.accounts[0]?.resetCreditInput).toEqual({
+        instanceId: failedNativeDevin.instanceId,
+      });
+      expect(failedNativeReport?.accounts[1]?.limits.resetCredits?.availableCount).toBe(4);
+      expect(
+        failedNativeReport?.accounts[1]?.limits.windows.map((w) => [
+          w.id,
+          w.usedPercent,
+          w.modelIds,
+        ]),
+      ).toEqual([
+        ["devin-daily", 56, undefined],
+        ["devin-rate-limit", 100, ["claude-opus", "swe-2"]],
+        ["devin-weekly", 50, undefined],
+      ]);
+
+      // Readable native preserves native routing while absorbing freshest source plan, email, failures and hub credits.
+      const readableNativeWithoutEmail = provider({
+        ...readableNativeDevin,
+        auth: { status: "unknown" },
+      });
+      const readableNativeReport = collectProviderUsageLimits(
+        readableNativeWithoutEmail.instanceId,
+        [readableNativeWithoutEmail],
+        decodedSources,
+        now,
+      );
+      expect(readableNativeReport?.accounts).toHaveLength(1);
+      expect(readableNativeReport?.accounts[0]).toMatchObject({
+        id: "acpRegistry_devin",
+        instanceId: readableNativeWithoutEmail.instanceId,
+        driver: "acpRegistry",
+        usageProviderKind: "devin",
+        email: "shared@example.com",
+        plan: "Team",
+        resetCreditInput: {
+          sourceId: expectedCreditSourceId,
+          accountId: "devin-hub-a.json",
+          creditId: "hub-a-credit",
+        },
+      });
+      expect(readableNativeReport?.accounts[0]?.limits.checkedAt).toBe("2026-09-03T11:58:00.000Z");
+      expect(readableNativeReport?.accounts[0]?.limits.resetCredits?.availableCount).toBe(4);
+      expect(
+        readableNativeReport?.accounts[0]?.limits.windows.map((w) => [
+          w.id,
+          w.usedPercent,
+          w.modelIds,
+        ]),
+      ).toEqual([
+        ["devin-daily", 56, undefined],
+        ["devin-rate-limit", 100, ["claude-opus", "swe-2"]],
+        ["devin-weekly", 50, undefined],
+      ]);
+    }
+
+    // Equal timestamps across hubs resolve deterministically in both input orders.
+    const tiedHubs = [
+      {
+        ...separateHubs[0]!,
+        checkedAt: "2026-09-03T11:58:00.000Z",
+        accounts: [
+          {
+            ...olderAccount,
+            usageLimits: {
+              ...olderAccount.usageLimits,
+              checkedAt: "2026-09-03T11:58:00.000Z",
+            },
+          },
+        ],
+      },
+      separateHubs[1]!,
+    ];
+    for (const rawTied of [tiedHubs, tiedHubs.toReversed()]) {
+      const decodedTied = decodeUsageLimitSources(rawTied);
+      const tiedAccounts = collectLimitAccounts(
+        new Map([
+          [
+            EnvironmentId.make("env-a"),
+            {
+              entry: { target: { label: "Local" } },
+              serverConfig: { providers: [sourceOnlyDevin], usageLimitSources: decodedTied },
+            },
+          ],
+        ]),
+        now,
+      );
+      expect(tiedAccounts).toHaveLength(1);
+      expect(tiedAccounts[0]).toMatchObject({
+        key: "devin:env-a:hub-a:devin-hub-a.json",
+        sourceLabel: "Hub A",
+        plan: "Core",
+        email: "shared@example.com",
+      });
+      expect(tiedAccounts[0]?.limits.windows.find((w) => w.id === "devin-daily")?.usedPercent).toBe(
+        85,
+      );
+
+      const tiedReport = collectProviderUsageLimits(
+        sourceOnlyDevin.instanceId,
+        [sourceOnlyDevin],
+        decodedTied,
+        now,
+      );
+      expect(tiedReport?.accounts).toHaveLength(1);
+      expect(tiedReport?.accounts[0]).toMatchObject({
+        id: "hub-a:devin-hub-a.json",
+        plan: "Core",
+        email: "shared@example.com",
+      });
+      expect(
+        tiedReport?.accounts[0]?.limits.windows.find((w) => w.id === "devin-daily")?.usedPercent,
+      ).toBe(85);
+    }
+
+    // Genuine diagnostic sources (probeFailed, unsupported, originally empty) remain visible beside a readable native.
+    for (const diagnosticLimits of [
+      {
+        checkedAt: "2026-09-03T11:59:00.000Z",
+        credentialFingerprint: "fp-shared",
+        windows: [],
+        unavailable: { reason: "probeFailed" as const, message: "Hub 502" },
+      },
+      {
+        checkedAt: "2026-09-03T11:59:00.000Z",
+        credentialFingerprint: "fp-shared",
+        windows: [],
+        unavailable: { reason: "unsupported" as const },
+      },
+      {
+        checkedAt: "2026-09-03T11:59:00.000Z",
+        credentialFingerprint: "fp-shared",
+        windows: [],
+      },
+    ]) {
+      const diagnosticSources = decodeUsageLimitSources([
+        {
+          id: UsageLimitSourceId.make("hub-diag"),
+          kind: "cliproxy" as const,
+          label: "Hub Diag",
+          checkedAt: "2026-09-03T11:59:00.000Z",
+          accounts: [
+            {
+              id: "devin-diag.json",
+              driver: ProviderDriverKind.make("acpRegistry"),
+              usageProviderKind: "devin" as const,
+              email: "shared@example.com",
+              usageLimits: diagnosticLimits,
+            },
+          ],
+        },
+      ]);
+      const diagReport = collectProviderUsageLimits(
+        readableNativeDevin.instanceId,
+        [readableNativeDevin],
+        diagnosticSources,
+        now,
+      );
+      expect(diagReport?.accounts.map((a) => a.id)).toEqual([
+        "acpRegistry_devin",
+        "hub-diag:devin-diag.json",
+      ]);
+      expect(diagReport?.accounts[1]?.limits.unavailable).toEqual(diagnosticLimits.unavailable);
+
+      // Diagnostic source beside readable source also remains visible in both input orders.
+      for (const pair of [
+        [fresherAccount, diagnosticSources[0]!.accounts[0]!],
+        [diagnosticSources[0]!.accounts[0]!, fresherAccount],
+      ]) {
+        const paired = decodeUsageLimitSources([
+          {
+            id: UsageLimitSourceId.make("hub-diag"),
+            kind: "cliproxy" as const,
+            label: "Hub Diag",
+            checkedAt: "2026-09-03T11:59:00.000Z",
+            accounts: pair,
+          },
+        ]);
+        const pairedReport = collectProviderUsageLimits(
+          sourceOnlyDevin.instanceId,
+          [sourceOnlyDevin],
+          paired,
+          now,
+        );
+        expect(pairedReport?.accounts.map((a) => a.id)).toEqual([
+          "hub-diag:devin-hub-b.json",
+          "hub-diag:devin-diag.json",
+        ]);
+      }
+    }
+
+    // Genuine failed native stays visible beside a readable native duplicate in both input orders.
+    for (const pair of [
+      [readableNativeDevin, failedNativeDevin],
+      [failedNativeDevin, readableNativeDevin],
+    ]) {
+      const pairWithDistinctIds = [
+        pair[0]!,
+        provider({
+          ...pair[1]!,
+          instanceId: ProviderInstanceId.make("acpRegistry_devin_secondary"),
+        }),
+      ];
+      const nativeDiagReport = collectProviderUsageLimits(
+        pairWithDistinctIds[0]!.instanceId,
+        pairWithDistinctIds,
+        [],
+        now,
+      );
+      expect(nativeDiagReport?.accounts).toHaveLength(2);
+      expect(nativeDiagReport?.accounts[0]?.limits.unavailable).toBeUndefined();
+      expect(nativeDiagReport?.accounts[1]?.limits.unavailable).toEqual({
+        reason: "probeFailed",
+        message: "Auth expired",
+      });
+    }
+
+    // Permute 3 Devin sources (positive, zero/missing-ID, omitted) across native-backed and source-only groups.
+    const permuteSources = <T>(items: readonly [T, T, T]): ReadonlyArray<readonly [T, T, T]> => [
+      [items[0], items[1], items[2]],
+      [items[0], items[2], items[1]],
+      [items[1], items[0], items[2]],
+      [items[1], items[2], items[0]],
+      [items[2], items[0], items[1]],
+      [items[2], items[1], items[0]],
+    ];
+    const devinHubOldPos = {
+      id: UsageLimitSourceId.make("hub-old"),
+      kind: "cliproxy" as const,
+      label: "Hub Old",
+      checkedAt: "2026-09-03T11:30:00.000Z",
+      accounts: [
+        {
+          id: "devin-old.json",
+          driver: ProviderDriverKind.make("acpRegistry"),
+          usageProviderKind: "devin" as const,
+          email: "shared@example.com",
+          plan: "Core",
+          usageLimits: {
+            checkedAt: "2026-09-03T11:30:00.000Z",
+            credentialFingerprint: "fp-shared",
+            windows: [{ ...dailyWindow, usedPercent: 35 }],
+            resetCredits: { availableCount: 1, nextCreditId: "old-devin-hub-credit" },
+          },
+        },
+      ],
+    };
+    const devinHubOmitted = {
+      id: UsageLimitSourceId.make("hub-omitted"),
+      kind: "cliproxy" as const,
+      label: "Hub Omitted",
+      checkedAt: "2026-09-03T11:59:00.000Z",
+      accounts: [
+        {
+          id: "devin-omitted.json",
+          driver: ProviderDriverKind.make("acpRegistry"),
+          usageProviderKind: "devin" as const,
+          usageLimits: {
+            checkedAt: "2026-09-03T11:59:00.000Z",
+            credentialFingerprint: "fp-shared",
+            windows: [{ ...dailyWindow, usedPercent: 40 }],
+          },
+        },
+      ],
+    };
+    for (const [newerBalance, expectedCount] of [
+      [{ availableCount: 0 }, 0],
+      [{ availableCount: 0, nextCreditId: "zero-devin-id" }, 0],
+      [{ availableCount: 2 }, 2],
+    ] as const) {
+      const devinHubNewer = {
+        id: UsageLimitSourceId.make("hub-new"),
+        kind: "cliproxy" as const,
+        label: "Hub New",
+        checkedAt: "2026-09-03T11:50:00.000Z",
+        accounts: [
+          {
+            id: "devin-new.json",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin" as const,
+            usageLimits: {
+              checkedAt: "2026-09-03T11:50:00.000Z",
+              credentialFingerprint: "fp-shared",
+              windows: [{ ...dailyWindow, usedPercent: 45 }],
+              resetCredits: newerBalance,
+            },
+          },
+        ],
+      };
+      for (const ordered of permuteSources([devinHubOldPos, devinHubNewer, devinHubOmitted])) {
+        const decoded = decodeUsageLimitSources(ordered);
+        // Native-backed: falls back to native instance, never resurrects older hub credit ID.
+        const nativeBacked = provider({
+          ...readableNativeDevin,
+          usageLimits: {
+            ...readableNativeDevin.usageLimits!,
+            checkedAt: "2026-09-03T11:45:00.000Z",
+            resetCredits: { availableCount: 2 },
+          },
+        });
+        const pooledNative = collectLimitAccounts(
+          new Map([
+            [
+              EnvironmentId.make("env-a"),
+              {
+                entry: { target: { label: "Local" } },
+                serverConfig: { providers: [nativeBacked], usageLimitSources: decoded },
+              },
+            ],
+          ]),
+          now,
+        );
+        expect(pooledNative).toHaveLength(1);
+        expect(pooledNative[0]?.limits.resetCredits?.availableCount).toBe(expectedCount);
+        expect(pooledNative[0]?.redeem?.input).toEqual({ instanceId: nativeBacked.instanceId });
+
+        const reportNative = collectProviderUsageLimits(
+          nativeBacked.instanceId,
+          [nativeBacked],
+          decoded,
+          now,
+        );
+        expect(reportNative?.accounts).toHaveLength(1);
+        expect(reportNative?.accounts[0]?.limits.resetCredits?.availableCount).toBe(expectedCount);
+        expect(reportNative?.accounts[0]?.resetCreditInput).toEqual({
+          instanceId: nativeBacked.instanceId,
+        });
+
+        // Source-only: preserves balance and omits redemption (no stale hub target).
+        const pooledSource = collectLimitAccounts(
+          new Map([
+            [
+              EnvironmentId.make("env-a"),
+              {
+                entry: { target: { label: "Local" } },
+                serverConfig: { providers: [sourceOnlyDevin], usageLimitSources: decoded },
+              },
+            ],
+          ]),
+          now,
+        );
+        expect(pooledSource).toHaveLength(1);
+        expect(pooledSource[0]?.limits.resetCredits?.availableCount).toBe(expectedCount);
+        expect(pooledSource[0]?.redeem).toBeNull();
+
+        const reportSource = collectProviderUsageLimits(
+          sourceOnlyDevin.instanceId,
+          [sourceOnlyDevin],
+          decoded,
+          now,
+        );
+        expect(reportSource?.accounts).toHaveLength(1);
+        expect(reportSource?.accounts[0]?.limits.resetCredits?.availableCount).toBe(expectedCount);
+        expect(reportSource?.accounts[0]?.resetCreditInput).toBeUndefined();
+      }
+    }
+
+    // Genuine diagnostic containing an active scoped stop contributes ONLY the active stop to pools while retaining diagnostic visibility and excluding unavailable plan windows.
+    const diagStopResetAt = "2026-09-03T12:20:00.000Z";
+    const diagStopExpiredAt = Date.parse(diagStopResetAt);
+    const diagActiveStopLimits = {
+      checkedAt: "2026-09-03T11:59:00.000Z",
+      credentialFingerprint: "fp-shared",
+      windows: [
+        { ...dailyWindow, usedPercent: 99 },
+        {
+          ...rateLimitOpus,
+          resetsAt: diagStopResetAt,
+          modelIds: ["claude-opus"],
+        },
+      ],
+      unavailable: { reason: "probeFailed" as const, message: "Upstream 503" },
+    };
+    const diagNativeWithStop = provider({
+      ...sourceOnlyDevin,
+      instanceId: ProviderInstanceId.make("acpRegistry_devin_diag_stop"),
+      usageLimits: diagActiveStopLimits,
+    });
+    const diagSourceWithStop = decodeUsageLimitSources([
+      {
+        id: UsageLimitSourceId.make("hub-diag-stop"),
+        kind: "cliproxy" as const,
+        label: "Hub Diag Stop",
+        checkedAt: "2026-09-03T11:59:00.000Z",
+        accounts: [
+          {
+            id: "devin-diag-stop.json",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin" as const,
+            email: "shared@example.com",
+            usageLimits: diagActiveStopLimits,
+          },
+        ],
+      },
+    ]);
+
+    // Standalone diagnostic with active stop (native and source): active stop appears in pool without unavailable plan quota; disappears at expiry.
+    for (const [providersArg, sourcesArg] of [
+      [[diagNativeWithStop], []],
+      [[sourceOnlyDevin], diagSourceWithStop],
+    ] as const) {
+      const activePool = collectLimitAccounts(
+        new Map([
+          [
+            EnvironmentId.make("env-a"),
+            {
+              entry: { target: { label: "Local" } },
+              serverConfig: { providers: providersArg, usageLimitSources: sourcesArg },
+            },
+          ],
+        ]),
+        now,
+      );
+      expect(activePool).toHaveLength(1);
+      expect(activePool[0]?.limits.unavailable).toBeUndefined();
+      expect(activePool[0]?.limits.windows.map((w) => [w.id, w.modelIds])).toEqual([
+        ["devin-rate-limit", ["claude-opus"]],
+      ]);
+
+      const vis = resolveDevinUsageLimitVisibility(
+        new Map([
+          [
+            EnvironmentId.make("env-a"),
+            {
+              entry: { target: { label: "Local" } },
+              serverConfig: { providers: providersArg, usageLimitSources: sourcesArg },
+            },
+          ],
+        ]),
+        now,
+      );
+      if (sourcesArg.length === 0) {
+        expect(vis.nativeState(EnvironmentId.make("env-a"), diagNativeWithStop)).toEqual({
+          state: "diagnostic",
+          hasReadableSibling: false,
+          suppressed: false,
+        });
+      } else {
+        expect(
+          vis.sourceState(
+            EnvironmentId.make("env-a"),
+            diagSourceWithStop[0]!,
+            diagSourceWithStop[0]!.accounts[0]!,
+          ),
+        ).toEqual({
+          state: "diagnostic",
+          hasReadableSibling: false,
+          suppressed: false,
+        });
+      }
+
+      const expiredPool = collectLimitAccounts(
+        new Map([
+          [
+            EnvironmentId.make("env-a"),
+            {
+              entry: { target: { label: "Local" } },
+              serverConfig: { providers: providersArg, usageLimitSources: sourcesArg },
+            },
+          ],
+        ]),
+        diagStopExpiredAt,
+      );
+      expect(expiredPool).toHaveLength(0);
+
+      const chatDiag = collectProviderUsageLimits(
+        providersArg[0]!.instanceId,
+        providersArg,
+        sourcesArg,
+        now,
+      );
+      expect(chatDiag?.accounts).toHaveLength(1);
+      expect(chatDiag?.accounts[0]?.limits.unavailable).toEqual({
+        reason: "probeFailed",
+        message: "Upstream 503",
+      });
+      expect(chatDiag?.accounts[0]?.limits.windows.map((w) => [w.id, w.modelIds])).toEqual([
+        ["devin-rate-limit", ["claude-opus"]],
+      ]);
+    }
+
+    // Readable sibling + diagnostic sibling with active stop (mixed placements): pool merges active stop without unavailable 99% plan window; expiry removes only the stop.
+    const readablePlanOnlySource = decodeUsageLimitSources([
+      {
+        id: UsageLimitSourceId.make("hub-live"),
+        kind: "cliproxy" as const,
+        label: "Hub Live",
+        checkedAt: "2026-09-03T11:58:00.000Z",
+        accounts: [
+          {
+            id: "devin-live.json",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin" as const,
+            email: "shared@example.com",
+            usageLimits: {
+              checkedAt: "2026-09-03T11:58:00.000Z",
+              credentialFingerprint: "fp-shared",
+              windows: [{ ...dailyWindow, usedPercent: 25 }],
+            },
+          },
+        ],
+      },
+    ]);
+    for (const [providersArg, sourcesArg, expectedKey] of [
+      [[readableNativeDevin], diagSourceWithStop, "env-a:acpRegistry_devin"],
+      [[diagNativeWithStop], readablePlanOnlySource, "devin:env-a:hub-live:devin-live.json"],
+    ] as const) {
+      const mergedActivePool = collectLimitAccounts(
+        new Map([
+          [
+            EnvironmentId.make("env-a"),
+            {
+              entry: { target: { label: "Local" } },
+              serverConfig: { providers: providersArg, usageLimitSources: sourcesArg },
+            },
+          ],
+        ]),
+        now,
+      );
+      expect(mergedActivePool).toHaveLength(1);
+      expect(mergedActivePool[0]?.key).toBe(expectedKey);
+      expect(mergedActivePool[0]?.limits.unavailable).toBeUndefined();
+      expect(
+        mergedActivePool[0]?.limits.windows.map((w) => [w.id, w.usedPercent, w.modelIds]),
+      ).toEqual([
+        ["devin-daily", expectedKey.startsWith("env-a:") ? 90 : 25, undefined],
+        ["devin-rate-limit", 100, ["claude-opus"]],
+      ]);
+
+      const mergedExpiredPool = collectLimitAccounts(
+        new Map([
+          [
+            EnvironmentId.make("env-a"),
+            {
+              entry: { target: { label: "Local" } },
+              serverConfig: { providers: providersArg, usageLimitSources: sourcesArg },
+            },
+          ],
+        ]),
+        diagStopExpiredAt,
+      );
+      expect(mergedExpiredPool).toHaveLength(1);
+      expect(mergedExpiredPool[0]?.limits.windows.map((w) => [w.id, w.usedPercent])).toEqual([
+        ["devin-daily", expectedKey.startsWith("env-a:") ? 90 : 25],
+      ]);
+
+      const mergedChat = collectProviderUsageLimits(
+        providersArg[0]!.instanceId,
+        providersArg,
+        sourcesArg,
+        now,
+      );
+      expect(mergedChat?.accounts).toHaveLength(2);
+      const diagChatRow = mergedChat?.accounts.find(
+        (a) => a.limits.unavailable?.reason === "probeFailed",
+      );
+      expect(diagChatRow?.limits.unavailable).toEqual({
+        reason: "probeFailed",
+        message: "Upstream 503",
+      });
+      expect(diagChatRow?.limits.windows).toEqual([]);
+      const readableChatRow = mergedChat?.accounts.find((a) => a.limits.unavailable === undefined);
+      expect(readableChatRow?.limits.windows.map((w) => [w.id, w.usedPercent, w.modelIds])).toEqual(
+        [
+          ["devin-daily", expectedKey.startsWith("env-a:") ? 90 : 25, undefined],
+          ["devin-rate-limit", 100, ["claude-opus"]],
+        ],
+      );
+    }
+
+    // Same-side readable + diagnostic-with-stop (native+native and source+source) in both orders.
+    for (const pair of [
+      [readableNativeDevin, diagNativeWithStop],
+      [diagNativeWithStop, readableNativeDevin],
+    ]) {
+      const sameNativePool = collectLimitAccounts(
+        new Map([
+          [
+            EnvironmentId.make("env-a"),
+            { entry: { target: { label: "Local" } }, serverConfig: { providers: pair } },
+          ],
+        ]),
+        now,
+      );
+      expect(sameNativePool).toHaveLength(1);
+      expect(sameNativePool[0]?.limits.unavailable).toBeUndefined();
+      expect(
+        sameNativePool[0]?.limits.windows.map((w) => [w.id, w.usedPercent, w.modelIds]),
+      ).toEqual([
+        ["devin-daily", 90, undefined],
+        ["devin-rate-limit", 100, ["claude-opus"]],
+      ]);
+      const sameNativeExpiredPool = collectLimitAccounts(
+        new Map([
+          [
+            EnvironmentId.make("env-a"),
+            { entry: { target: { label: "Local" } }, serverConfig: { providers: pair } },
+          ],
+        ]),
+        diagStopExpiredAt,
+      );
+      expect(sameNativeExpiredPool[0]?.limits.windows.map((w) => [w.id, w.usedPercent])).toEqual([
+        ["devin-daily", 90],
+      ]);
+    }
+    for (const pair of [
+      [readablePlanOnlySource[0]!, diagSourceWithStop[0]!],
+      [diagSourceWithStop[0]!, readablePlanOnlySource[0]!],
+    ]) {
+      const sameSourcePool = collectLimitAccounts(
+        new Map([
+          [
+            EnvironmentId.make("env-a"),
+            {
+              entry: { target: { label: "Local" } },
+              serverConfig: { providers: [sourceOnlyDevin], usageLimitSources: pair },
+            },
+          ],
+        ]),
+        now,
+      );
+      expect(sameSourcePool).toHaveLength(1);
+      expect(sameSourcePool[0]?.limits.unavailable).toBeUndefined();
+      expect(
+        sameSourcePool[0]?.limits.windows.map((w) => [w.id, w.usedPercent, w.modelIds]),
+      ).toEqual([
+        ["devin-daily", 25, undefined],
+        ["devin-rate-limit", 100, ["claude-opus"]],
+      ]);
+    }
+  });
+
+  it("preserves explicit generic ACP devin-rate-limit windows and metadata while Devin still prunes idle and expired failures", () => {
+    for (const percent of [0, 25, 75, 100] as const) {
+      const genericWindow = {
+        id: DEVIN_RATE_LIMIT_WINDOW_ID,
+        kind: "weekly" as const,
+        label: "Partner Rate Limit",
+        usedPercent: percent,
+        resetsAt: "2026-09-03T11:30:00.000Z",
+        windowDurationMins: 10080,
+        modelIds: ["partner-model"],
+        providerIds: ["partner"],
+      };
+      const genericNative = provider({
+        instanceId: ProviderInstanceId.make("acpRegistry_generic"),
+        driver: ProviderDriverKind.make("acpRegistry"),
+        usageProviderKind: "acpRegistry",
+        displayName: "Generic ACP",
+        auth: { status: "authenticated", email: "generic@example.com" },
+        usageLimits: {
+          checkedAt: "2026-09-03T11:55:00.000Z",
+          windows: [genericWindow],
+        },
+      });
+      const genericSource = decodeUsageLimitSources([
+        {
+          id: UsageLimitSourceId.make("hub"),
+          kind: "cliproxy" as const,
+          label: "Hub",
+          checkedAt: "2026-09-03T11:55:00.000Z",
+          accounts: [
+            {
+              id: "generic-hub.json",
+              driver: ProviderDriverKind.make("acpRegistry"),
+              usageProviderKind: "acpRegistry" as const,
+              email: "generic-hub@example.com",
+              usageLimits: {
+                checkedAt: "2026-09-03T11:55:00.000Z",
+                windows: [genericWindow],
+              },
+            },
+          ],
+        },
+      ]);
+
+      const presentations = new Map([
+        [
+          EnvironmentId.make("env-a"),
+          {
+            entry: { target: { label: "Local" } },
+            serverConfig: { providers: [genericNative], usageLimitSources: genericSource },
+          },
+        ],
+      ]);
+      const accounts = collectLimitAccounts(presentations, now);
+      expect(accounts).toHaveLength(2);
+      for (const account of accounts) {
+        expect(account.usageProviderKind).toBe("acpRegistry");
+        expect(account.limits.windows).toEqual([genericWindow]);
+      }
+
+      const pools = collectLimitPools(accounts, now);
+      expect(pools).toHaveLength(1);
+      expect(pools[0]).toMatchObject({ driver: "acpRegistry", usageProviderKind: "acpRegistry" });
+      expect(pools[0]?.windows).toHaveLength(1);
+      expect(pools[0]?.windows[0]).toMatchObject({
+        id: DEVIN_RATE_LIMIT_WINDOW_ID,
+        kind: "weekly",
+        label: "Partner Rate Limit",
+        usedPercent: percent,
+        remainingPercent: 100 - percent,
+      });
+
+      const report = collectProviderUsageLimits(
+        genericNative.instanceId,
+        [genericNative],
+        genericSource,
+        now,
+      );
+      expect(report?.accounts).toHaveLength(2);
+      for (const row of report?.accounts ?? []) {
+        expect(row.usageProviderKind).toBe("acpRegistry");
+        expect(row.limits.windows).toEqual([genericWindow]);
+      }
+    }
+
+    // Duplicate explicit generic ACP readings keep the fresher ordinary window and metadata in both orders.
+    const olderGeneric = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_generic_old"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "acpRegistry",
+      auth: { status: "authenticated", email: "dup-generic@example.com" },
+      usageLimits: {
+        checkedAt: "2026-09-03T11:50:00.000Z",
+        windows: [
+          {
+            id: DEVIN_RATE_LIMIT_WINDOW_ID,
+            kind: "weekly",
+            label: "Partner Rate Limit",
+            usedPercent: 75,
+            windowDurationMins: 10080,
+            providerIds: ["partner"],
+          },
+        ],
+      },
+    });
+    const fresherGeneric = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_generic_new"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "acpRegistry",
+      auth: { status: "authenticated", email: "dup-generic@example.com" },
+      usageLimits: {
+        checkedAt: "2026-09-03T11:58:00.000Z",
+        windows: [
+          {
+            id: DEVIN_RATE_LIMIT_WINDOW_ID,
+            kind: "weekly",
+            label: "Partner Rate Limit",
+            usedPercent: 25,
+            windowDurationMins: 10080,
+            providerIds: ["partner"],
+          },
+        ],
+      },
+    });
+    for (const pair of [
+      [olderGeneric, fresherGeneric],
+      [fresherGeneric, olderGeneric],
+    ]) {
+      const presentations = new Map([
+        [
+          EnvironmentId.make("env-a"),
+          { entry: { target: { label: "Local" } }, serverConfig: { providers: pair } },
+        ],
+      ]);
+      const accounts = collectLimitAccounts(presentations, now);
+      expect(accounts).toHaveLength(1);
+      expect(accounts[0]?.limits.windows).toEqual(fresherGeneric.usageLimits?.windows);
+      const pools = collectLimitPools(accounts, now);
+      expect(pools[0]?.windows[0]).toMatchObject({
+        id: DEVIN_RATE_LIMIT_WINDOW_ID,
+        kind: "weekly",
+        usedPercent: 25,
+      });
+      const report = collectProviderUsageLimits(pair[0]!.instanceId, pair, [], now);
+      expect(report?.accounts).toHaveLength(1);
+      expect(report?.accounts[0]?.limits.windows).toEqual(fresherGeneric.usageLimits?.windows);
+    }
+
+    // Resolved Devin still discards idle (<100%) and expired devin-rate-limit windows in all three layers.
+    const devinWithIdleAndExpired = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin",
+      usageLimits: {
+        checkedAt: "2026-09-03T11:58:00.000Z",
+        windows: [
+          dailyWindow,
+          {
+            id: DEVIN_RATE_LIMIT_WINDOW_ID,
+            kind: "session",
+            label: "Rate limit",
+            usedPercent: 25,
+            resetsAt: "2026-09-03T12:45:00.000Z",
+          },
+        ],
+      },
+    });
+    const devinExpired = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_devin_expired"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin",
+      usageLimits: {
+        checkedAt: "2026-09-03T11:58:00.000Z",
+        windows: [
+          dailyWindow,
+          {
+            id: DEVIN_RATE_LIMIT_WINDOW_ID,
+            kind: "session",
+            label: "Rate limit",
+            usedPercent: 100,
+            resetsAt: "2026-09-03T11:30:00.000Z",
+          },
+        ],
+      },
+    });
+    for (const devin of [devinWithIdleAndExpired, devinExpired]) {
+      const presentations = new Map([
+        [
+          EnvironmentId.make("env-a"),
+          { entry: { target: { label: "Local" } }, serverConfig: { providers: [devin] } },
+        ],
+      ]);
+      const accounts = collectLimitAccounts(presentations, now);
+      expect(accounts[0]?.limits.windows.map((w) => w.id)).toEqual(["devin-daily"]);
+      expect(collectLimitPools(accounts, now)[0]?.windows.map((w) => w.id)).toEqual([
+        "devin-daily",
+      ]);
+      expect(
+        collectProviderUsageLimits(
+          devin.instanceId,
+          [devin],
+          [],
+          now,
+        )?.accounts[0]?.limits.windows.map((w) => w.id),
+      ).toEqual(["devin-daily"]);
+    }
+  });
+
+  it("keeps anonymous Devin and generic ACP distinct on a shared remote hub while preserving same-kind dedup, local isolation and workspaces", () => {
+    const devinAnon = {
+      id: "login.json",
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin" as const,
+      usageLimits: {
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        windows: [{ ...dailyWindow, usedPercent: 30 }],
+      },
+    };
+    const genericAnon = {
+      id: "login.json",
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "acpRegistry" as const,
+      usageLimits: {
+        checkedAt: "2026-09-03T11:56:00.000Z",
+        windows: [{ ...window, id: "acp-session", usedPercent: 60 }],
+      },
+    };
+    const devinInstance = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin",
+    });
+    const genericInstance = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_generic"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "acpRegistry",
+    });
+
+    for (const pair of [
+      [devinAnon, genericAnon],
+      [genericAnon, devinAnon],
+    ]) {
+      const remoteSources = decodeUsageLimitSources([
+        {
+          id: UsageLimitSourceId.make("shared-hub"),
+          kind: "cliproxy" as const,
+          label: "Shared Hub",
+          origin: "https://hub.example",
+          endpoint: "https://hub.example",
+          checkedAt: "2026-09-03T11:56:00.000Z",
+          accounts: pair,
+        },
+      ]);
+      const presentations = new Map([
+        [
+          EnvironmentId.make("env-a"),
+          {
+            entry: { target: { label: "Laptop" } },
+            serverConfig: {
+              providers: [devinInstance, genericInstance],
+              usageLimitSources: remoteSources,
+            },
+          },
+        ],
+      ]);
+
+      const accounts = collectLimitAccounts(presentations, now);
+      expect(accounts).toHaveLength(2);
+      expect(new Set(accounts.map((a) => a.key)).size).toBe(2);
+      expect(accounts.find((a) => a.usageProviderKind === "devin")?.key).toBe(
+        "devin:https://hub.example:login.json",
+      );
+      expect(accounts.find((a) => a.usageProviderKind === "acpRegistry")?.key).toBe(
+        "https://hub.example:login.json",
+      );
+
+      const pools = collectLimitPools(accounts, now);
+      expect(pools).toHaveLength(2);
+      expect(pools.map((p) => p.usageProviderKind).sort()).toEqual(["acpRegistry", "devin"]);
+      expect(pools.find((p) => p.usageProviderKind === "devin")?.accounts).toHaveLength(1);
+      expect(pools.find((p) => p.usageProviderKind === "acpRegistry")?.accounts).toHaveLength(1);
+
+      const devinReport = collectProviderUsageLimits(
+        devinInstance.instanceId,
+        [devinInstance, genericInstance],
+        remoteSources,
+        now,
+      );
+      expect(devinReport?.accounts).toHaveLength(1);
+      expect(devinReport?.accounts[0]).toMatchObject({
+        id: "shared-hub:login.json",
+        usageProviderKind: "devin",
+      });
+
+      const genericReport = collectProviderUsageLimits(
+        genericInstance.instanceId,
+        [devinInstance, genericInstance],
+        remoteSources,
+        now,
+      );
+      expect(genericReport?.accounts).toHaveLength(1);
+      expect(genericReport?.accounts[0]).toMatchObject({
+        id: "shared-hub:login.json",
+        usageProviderKind: "acpRegistry",
+      });
+    }
+
+    // Same-kind remote duplicates still merge across environments, while local hubs stay isolated and workspaces stay distinct.
+    const devinFresher = {
+      ...devinAnon,
+      usageLimits: {
+        checkedAt: "2026-09-03T11:59:00.000Z",
+        windows: [{ ...dailyWindow, usedPercent: 45 }],
+      },
+    };
+    for (const [first, second] of [
+      [devinAnon, devinFresher],
+      [devinFresher, devinAnon],
+    ] as const) {
+      const remoteDedup = new Map([
+        [
+          EnvironmentId.make("env-a"),
+          {
+            entry: { target: { label: "Laptop" } },
+            serverConfig: {
+              providers: [],
+              usageLimitSources: decodeUsageLimitSources([
+                {
+                  id: UsageLimitSourceId.make("hub-a"),
+                  kind: "cliproxy" as const,
+                  label: "Hub A",
+                  origin: "https://hub.example",
+                  endpoint: "https://hub.example",
+                  checkedAt: "2026-09-03T11:55:00.000Z",
+                  accounts: [first],
+                },
+              ]),
+            },
+          },
+        ],
+        [
+          EnvironmentId.make("env-b"),
+          {
+            entry: { target: { label: "Desktop" } },
+            serverConfig: {
+              providers: [],
+              usageLimitSources: decodeUsageLimitSources([
+                {
+                  id: UsageLimitSourceId.make("hub-b"),
+                  kind: "cliproxy" as const,
+                  label: "Hub B",
+                  origin: "https://hub.example",
+                  endpoint: "https://hub.example",
+                  checkedAt: "2026-09-03T11:59:00.000Z",
+                  accounts: [second],
+                },
+              ]),
+            },
+          },
+        ],
+      ]);
+      const deduped = collectLimitAccounts(remoteDedup, now);
+      expect(deduped).toHaveLength(1);
+      expect(deduped[0]?.key).toBe("devin:https://hub.example:login.json");
+      expect(deduped[0]?.limits.windows[0]?.usedPercent).toBe(45);
+      expect(collectLimitPools(deduped, now)[0]?.accounts).toHaveLength(1);
+
+      const sameEnvRemoteSources = decodeUsageLimitSources([
+        {
+          id: UsageLimitSourceId.make("hub-a"),
+          kind: "cliproxy" as const,
+          label: "Hub A",
+          origin: "https://hub.example",
+          endpoint: "https://hub.example",
+          checkedAt: "2026-09-03T11:55:00.000Z",
+          accounts: [first],
+        },
+        {
+          id: UsageLimitSourceId.make("hub-b"),
+          kind: "cliproxy" as const,
+          label: "Hub B",
+          origin: "https://hub.example",
+          endpoint: "https://hub.example",
+          checkedAt: "2026-09-03T11:59:00.000Z",
+          accounts: [second],
+        },
+      ]);
+      const dedupReport = collectProviderUsageLimits(
+        devinInstance.instanceId,
+        [devinInstance],
+        sameEnvRemoteSources,
+        now,
+      );
+      expect(dedupReport?.accounts).toHaveLength(1);
+      expect(dedupReport?.accounts[0]?.limits.windows[0]?.usedPercent).toBe(45);
+    }
+
+    const localIsolation = new Map([
+      [
+        EnvironmentId.make("env-a"),
+        {
+          entry: { target: { label: "Laptop" } },
+          serverConfig: {
+            providers: [],
+            usageLimitSources: decodeUsageLimitSources([
+              {
+                id: UsageLimitSourceId.make("hub"),
+                kind: "cliproxy" as const,
+                label: "Local Hub",
+                origin: "http://localhost:8317",
+                endpoint: "http://localhost:8317",
+                checkedAt: "2026-09-03T11:55:00.000Z",
+                accounts: [devinAnon],
+              },
+            ]),
+          },
+        },
+      ],
+      [
+        EnvironmentId.make("env-b"),
+        {
+          entry: { target: { label: "Desktop" } },
+          serverConfig: {
+            providers: [],
+            usageLimitSources: decodeUsageLimitSources([
+              {
+                id: UsageLimitSourceId.make("hub"),
+                kind: "cliproxy" as const,
+                label: "Local Hub",
+                origin: "http://localhost:8317",
+                endpoint: "http://localhost:8317",
+                checkedAt: "2026-09-03T11:59:00.000Z",
+                accounts: [devinFresher],
+              },
+            ]),
+          },
+        },
+      ],
+    ]);
+    expect(collectLimitAccounts(localIsolation, now).map((a) => a.key)).toEqual([
+      "devin:env-a:hub:login.json",
+      "devin:env-b:hub:login.json",
+    ]);
+
+    // Anonymous remote hub pruned-only sibling collapses beside readable sibling in both orders.
+    const devinAnonExpired = {
+      ...devinAnon,
+      usageLimits: {
+        checkedAt: "2026-09-03T11:54:00.000Z",
+        windows: [
+          {
+            id: DEVIN_RATE_LIMIT_WINDOW_ID,
+            kind: "session" as const,
+            label: "Rate limit",
+            usedPercent: 100,
+            resetsAt: "2026-09-03T11:30:00.000Z",
+          },
+        ],
+      },
+    };
+    for (const [first, second] of [
+      [devinAnon, devinAnonExpired],
+      [devinAnonExpired, devinAnon],
+    ] as const) {
+      const pairedRemote = decodeUsageLimitSources([
+        {
+          id: UsageLimitSourceId.make("hub-a"),
+          kind: "cliproxy" as const,
+          label: "Hub A",
+          origin: "https://hub.example",
+          endpoint: "https://hub.example",
+          checkedAt: "2026-09-03T11:55:00.000Z",
+          accounts: [first],
+        },
+        {
+          id: UsageLimitSourceId.make("hub-b"),
+          kind: "cliproxy" as const,
+          label: "Hub B",
+          origin: "https://hub.example",
+          endpoint: "https://hub.example",
+          checkedAt: "2026-09-03T11:55:00.000Z",
+          accounts: [second],
+        },
+      ]);
+      const anonReport = collectProviderUsageLimits(
+        devinInstance.instanceId,
+        [devinInstance],
+        pairedRemote,
+        now,
+      );
+      expect(anonReport?.accounts).toHaveLength(1);
+      expect(anonReport?.accounts[0]?.limits.windows.map((w) => w.id)).toEqual(["devin-daily"]);
+    }
+
+    const distinctWorkspaces = decodeUsageLimitSources([
+      {
+        id: UsageLimitSourceId.make("shared-hub"),
+        kind: "cliproxy" as const,
+        label: "Shared Hub",
+        origin: "https://hub.example",
+        endpoint: "https://hub.example",
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        accounts: [
+          {
+            ...devinAnon,
+            workspaceId: "ws-1",
+            usageLimits: {
+              ...devinAnon.usageLimits,
+              resetCredits: { availableCount: 2, nextCreditId: "ws-1-credit" },
+            },
+          },
+          {
+            ...devinAnon,
+            workspaceId: "ws-2",
+            usageLimits: {
+              ...devinAnon.usageLimits,
+              resetCredits: { availableCount: 3, nextCreditId: "ws-2-credit" },
+            },
+          },
+        ],
+      },
+    ]);
+    const workspaceAccounts = collectLimitAccounts(
+      new Map([
+        [
+          EnvironmentId.make("env-a"),
+          {
+            entry: { target: { label: "Laptop" } },
+            serverConfig: { providers: [devinInstance], usageLimitSources: distinctWorkspaces },
+          },
+        ],
+      ]),
+      now,
+    );
+    expect(workspaceAccounts.map((a) => a.key)).toEqual([
+      "devin:https://hub.example:login.json:ws-1",
+      "devin:https://hub.example:login.json:ws-2",
+    ]);
+    const workspaceReport = collectProviderUsageLimits(
+      devinInstance.instanceId,
+      [devinInstance],
+      distinctWorkspaces,
+      now,
+    );
+    expect(workspaceReport?.accounts.map((a) => a.id)).toEqual([
+      "shared-hub:login.json:ws-1",
+      "shared-hub:login.json:ws-2",
+    ]);
+    expect(workspaceReport?.accounts.map((a) => a.resetCreditInput)).toEqual([
+      { sourceId: "shared-hub", accountId: "login.json", creditId: "ws-1-credit" },
+      { sourceId: "shared-hub", accountId: "login.json", creditId: "ws-2-credit" },
+    ]);
+
+    // Unreadable/expired workspace rows sharing a hub and account filename also receive distinct report IDs.
+    for (const workspaceLimits of [
+      {
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        windows: [
+          {
+            id: DEVIN_RATE_LIMIT_WINDOW_ID,
+            kind: "session" as const,
+            label: "Rate limit",
+            usedPercent: 100,
+            resetsAt: "2026-09-03T11:30:00.000Z",
+          },
+        ],
+      },
+      {
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        windows: [],
+        unavailable: { reason: "probeFailed" as const, message: "Workspace timeout" },
+      },
+    ]) {
+      const unreadableWorkspaces = decodeUsageLimitSources([
+        {
+          id: UsageLimitSourceId.make("shared-hub"),
+          kind: "cliproxy" as const,
+          label: "Shared Hub",
+          origin: "https://hub.example",
+          endpoint: "https://hub.example",
+          checkedAt: "2026-09-03T11:55:00.000Z",
+          accounts: [
+            { ...devinAnon, workspaceId: "ws-1", usageLimits: workspaceLimits },
+            { ...devinAnon, workspaceId: "ws-2", usageLimits: workspaceLimits },
+          ],
+        },
+      ]);
+      const unreadableReport = collectProviderUsageLimits(
+        devinInstance.instanceId,
+        [devinInstance],
+        unreadableWorkspaces,
+        now,
+      );
+      expect(unreadableReport?.accounts.map((a) => a.id)).toEqual([
+        "shared-hub:login.json:ws-1",
+        "shared-hub:login.json:ws-2",
+      ]);
+    }
+
+    // Embedded colons and literal %3A across environment, source, account and workspace never collide and preserve raw redemption inputs.
+    const ambiguousPairs = [
+      {
+        label: "login+ws vs login:ws",
+        first: {
+          ...devinAnon,
+          id: "login",
+          workspaceId: "ws",
+          usageLimits: {
+            checkedAt: "2026-09-03T11:55:00.000Z",
+            windows: [{ ...dailyWindow, usedPercent: 25 }],
+            resetCredits: { availableCount: 2, nextCreditId: "c-first" },
+          },
+        },
+        second: {
+          ...devinAnon,
+          id: "login:ws",
+          usageLimits: {
+            checkedAt: "2026-09-03T11:56:00.000Z",
+            windows: [{ ...dailyWindow, usedPercent: 84 }],
+            resetCredits: { availableCount: 3, nextCreditId: "c-second" },
+          },
+        },
+      },
+      {
+        label: "login:personal+ws vs login+personal:ws",
+        first: {
+          ...devinAnon,
+          id: "login:personal",
+          workspaceId: "ws",
+          usageLimits: {
+            checkedAt: "2026-09-03T11:55:00.000Z",
+            windows: [{ ...dailyWindow, usedPercent: 25 }],
+            resetCredits: { availableCount: 2, nextCreditId: "c-first" },
+          },
+        },
+        second: {
+          ...devinAnon,
+          id: "login",
+          workspaceId: "personal:ws",
+          usageLimits: {
+            checkedAt: "2026-09-03T11:56:00.000Z",
+            windows: [{ ...dailyWindow, usedPercent: 84 }],
+            resetCredits: { availableCount: 3, nextCreditId: "c-second" },
+          },
+        },
+      },
+      {
+        label: "literal %3A vs colon",
+        first: {
+          ...devinAnon,
+          id: "login%3Aws",
+          usageLimits: {
+            checkedAt: "2026-09-03T11:55:00.000Z",
+            windows: [{ ...dailyWindow, usedPercent: 25 }],
+            resetCredits: { availableCount: 2, nextCreditId: "c-first" },
+          },
+        },
+        second: {
+          ...devinAnon,
+          id: "login:ws",
+          usageLimits: {
+            checkedAt: "2026-09-03T11:56:00.000Z",
+            windows: [{ ...dailyWindow, usedPercent: 84 }],
+            resetCredits: { availableCount: 3, nextCreditId: "c-second" },
+          },
+        },
+      },
+    ];
+    for (const { label, first, second } of ambiguousPairs) {
+      const decodedPair = decodeUsageLimitSources([
+        {
+          id: UsageLimitSourceId.make("hub"),
+          kind: "cliproxy" as const,
+          label: "Hub",
+          checkedAt: "2026-09-03T11:56:00.000Z",
+          accounts: [first, second],
+        },
+      ]);
+      const pairAccounts = collectLimitAccounts(
+        new Map([
+          [
+            EnvironmentId.make("env-a"),
+            {
+              entry: { target: { label: "Local" } },
+              serverConfig: { providers: [devinInstance], usageLimitSources: decodedPair },
+            },
+          ],
+        ]),
+        now,
+      );
+      expect(pairAccounts, label).toHaveLength(2);
+      expect(new Set(pairAccounts.map((a) => a.key)).size, label).toBe(2);
+      expect(pairAccounts.map((a) => a.redeem?.input)).toEqual([
+        { sourceId: "hub", accountId: first.id, creditId: "c-first" },
+        { sourceId: "hub", accountId: second.id, creditId: "c-second" },
+      ]);
+
+      const [pool] = collectLimitPools(pairAccounts, now);
+      const dailyColumns = pool?.windows
+        .find((w) => w.id === "devin-daily")
+        ?.columns.map((c) => c.window?.usedPercent)
+        .sort((a, b) => (a ?? 0) - (b ?? 0));
+      expect(dailyColumns, label).toEqual([25, 84]);
+
+      const pairReport = collectProviderUsageLimits(
+        devinInstance.instanceId,
+        [devinInstance],
+        decodedPair,
+        now,
+      );
+      expect(pairReport?.accounts, label).toHaveLength(2);
+      expect(new Set(pairReport?.accounts.map((a) => a.id)).size, label).toBe(2);
+      expect(pairReport?.accounts.map((a) => a.resetCreditInput)).toEqual([
+        { sourceId: "hub", accountId: first.id, creditId: "c-first" },
+        { sourceId: "hub", accountId: second.id, creditId: "c-second" },
+      ]);
+    }
+
+    // Embedded colons across environmentId and source.id stay distinct without mangling raw redemption sourceId.
+    const envSourceCollision = collectLimitAccounts(
+      new Map([
+        [
+          EnvironmentId.make("env:a"),
+          {
+            entry: { target: { label: "Env A" } },
+            serverConfig: {
+              providers: [],
+              usageLimitSources: decodeUsageLimitSources([
+                {
+                  id: UsageLimitSourceId.make("hub"),
+                  kind: "cliproxy" as const,
+                  label: "Hub 1",
+                  checkedAt: "2026-09-03T11:55:00.000Z",
+                  accounts: [
+                    {
+                      ...devinAnon,
+                      id: "login",
+                      usageLimits: {
+                        checkedAt: "2026-09-03T11:55:00.000Z",
+                        windows: [{ ...dailyWindow, usedPercent: 25 }],
+                        resetCredits: { availableCount: 1, nextCreditId: "c1" },
+                      },
+                    },
+                  ],
+                },
+              ]),
+            },
+          },
+        ],
+        [
+          EnvironmentId.make("env"),
+          {
+            entry: { target: { label: "Env B" } },
+            serverConfig: {
+              providers: [],
+              usageLimitSources: decodeUsageLimitSources([
+                {
+                  id: UsageLimitSourceId.make("a:hub"),
+                  kind: "cliproxy" as const,
+                  label: "Hub 2",
+                  checkedAt: "2026-09-03T11:56:00.000Z",
+                  accounts: [
+                    {
+                      ...devinAnon,
+                      id: "login",
+                      usageLimits: {
+                        checkedAt: "2026-09-03T11:56:00.000Z",
+                        windows: [{ ...dailyWindow, usedPercent: 84 }],
+                        resetCredits: { availableCount: 1, nextCreditId: "c2" },
+                      },
+                    },
+                  ],
+                },
+              ]),
+            },
+          },
+        ],
+      ]),
+      now,
+    );
+    expect(envSourceCollision).toHaveLength(2);
+    expect(new Set(envSourceCollision.map((a) => a.key)).size).toBe(2);
+    expect(envSourceCollision.map((a) => a.redeem?.input)).toEqual([
+      { sourceId: "hub", accountId: "login", creditId: "c1" },
+      { sourceId: "a:hub", accountId: "login", creditId: "c2" },
+    ]);
+    const [envPool] = collectLimitPools(envSourceCollision, now);
+    expect(
+      envPool?.windows
+        .find((w) => w.id === "devin-daily")
+        ?.columns.map((c) => c.window?.usedPercent)
+        .sort((a, b) => (a ?? 0) - (b ?? 0)),
+    ).toEqual([25, 84]);
+  });
+
+  it("reconciles windowless explicit credit balances and equal-time ties across Codex, generic ACP, and Devin", () => {
+    const now = Date.parse("2026-09-03T12:00:00.000Z");
+    const envId = EnvironmentId.make("env-a");
+    const permutations3 = <T>(items: readonly [T, T, T]): ReadonlyArray<readonly [T, T, T]> => [
+      [items[0], items[1], items[2]],
+      [items[0], items[2], items[1]],
+      [items[1], items[0], items[2]],
+      [items[1], items[2], items[0]],
+      [items[2], items[0], items[1]],
+      [items[2], items[1], items[0]],
+    ];
+
+    const providerSpecs = [
+      {
+        label: "codex",
+        driver: ProviderDriverKind.make("codex"),
+        instanceId: ProviderInstanceId.make("codex"),
+        usageProviderKind: undefined,
+        window: {
+          id: "primary",
+          kind: "session" as const,
+          label: "5h",
+          usedPercent: 30,
+          resetsAt: "2026-09-03T15:00:00.000Z",
+        },
+      },
+      {
+        label: "generic-acp",
+        driver: ProviderDriverKind.make("acpRegistry"),
+        instanceId: ProviderInstanceId.make("acpRegistry_other"),
+        usageProviderKind: "acpRegistry" as const,
+        window: {
+          id: "primary",
+          kind: "session" as const,
+          label: "5h",
+          usedPercent: 30,
+          resetsAt: "2026-09-03T15:00:00.000Z",
+        },
+      },
+      {
+        label: "devin",
+        driver: ProviderDriverKind.make("acpRegistry"),
+        instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+        usageProviderKind: "devin" as const,
+        window: {
+          id: "devin-daily",
+          kind: "session" as const,
+          label: "Daily",
+          usedPercent: 30,
+          resetsAt: "2026-09-04T00:00:00.000Z",
+          windowDurationMins: 1440,
+        },
+      },
+    ] as const;
+
+    for (const spec of providerSpecs) {
+      const makeSource = (
+        id: string,
+        accountId: string,
+        checkedAt: string,
+        windows: ReadonlyArray<typeof spec.window>,
+        extra: {
+          readonly resetCredits?: {
+            readonly availableCount: number;
+            readonly nextCreditId?: string;
+          };
+          readonly unavailable?: { readonly reason: "probeFailed"; readonly message: string };
+          readonly workspaceId?: string;
+        },
+        skipDecode = false,
+      ) => {
+        const raw = [
+          {
+            id: UsageLimitSourceId.make(id),
+            kind: "cliproxy" as const,
+            label: id,
+            checkedAt,
+            accounts: [
+              {
+                id: accountId,
+                driver: spec.driver,
+                ...(spec.usageProviderKind ? { usageProviderKind: spec.usageProviderKind } : {}),
+                email: "same@example.com",
+                ...(extra.workspaceId ? { workspaceId: extra.workspaceId } : {}),
+                usageLimits: {
+                  checkedAt,
+                  windows: [...windows],
+                  ...(extra.resetCredits ? { resetCredits: extra.resetCredits } : {}),
+                  ...(extra.unavailable ? { unavailable: extra.unavailable } : {}),
+                },
+              },
+            ],
+          },
+        ];
+        return (skipDecode ? raw : decodeUsageLimitSources(raw))[0]!;
+      };
+
+      const olderPositive = makeSource(
+        "hub-old",
+        "acct-old",
+        "2026-09-03T11:30:00.000Z",
+        [spec.window],
+        { resetCredits: { availableCount: 1, nextCreditId: "old-hub-credit" } },
+      );
+      const omittedEmpty = makeSource(
+        "hub-omitted",
+        "acct-omitted",
+        "2026-09-03T11:59:00.000Z",
+        [],
+        {},
+      );
+      const failedZero = makeSource("hub-failed", "acct-failed", "2026-09-03T11:59:00.000Z", [], {
+        resetCredits: { availableCount: 0 },
+        unavailable: { reason: "probeFailed", message: "Upstream 502" },
+      });
+
+      const readableNative = provider({
+        driver: spec.driver,
+        instanceId: spec.instanceId,
+        ...(spec.usageProviderKind ? { usageProviderKind: spec.usageProviderKind } : {}),
+        auth: { status: "authenticated", email: "same@example.com" },
+        usageLimits: {
+          checkedAt: "2026-09-03T11:40:00.000Z",
+          windows: [spec.window],
+          resetCredits: { availableCount: 2 },
+        },
+      });
+      const sourceOnlyNative = provider({
+        driver: spec.driver,
+        instanceId: spec.instanceId,
+        ...(spec.usageProviderKind ? { usageProviderKind: spec.usageProviderKind } : {}),
+        auth: { status: "authenticated" },
+      });
+      const failedNative = provider({
+        driver: spec.driver,
+        instanceId: spec.instanceId,
+        ...(spec.usageProviderKind ? { usageProviderKind: spec.usageProviderKind } : {}),
+        auth: { status: "authenticated", email: "same@example.com" },
+        usageLimits: {
+          checkedAt: "2026-09-03T11:59:00.000Z",
+          windows: [],
+          unavailable: { reason: "probeFailed", message: "Native 503" },
+        },
+      });
+      const windowlessCreditNative = provider({
+        driver: spec.driver,
+        instanceId: spec.instanceId,
+        ...(spec.usageProviderKind ? { usageProviderKind: spec.usageProviderKind } : {}),
+        auth: { status: "authenticated", email: "same@example.com" },
+        usageLimits: {
+          checkedAt: "2026-09-03T11:40:00.000Z",
+          windows: [],
+          resetCredits: { availableCount: 2 },
+        },
+      });
+      const duplicateOmittedNative = provider({
+        driver: spec.driver,
+        instanceId: ProviderInstanceId.make(`${spec.instanceId}_dup`),
+        ...(spec.usageProviderKind ? { usageProviderKind: spec.usageProviderKind } : {}),
+        auth: { status: "authenticated", email: "same@example.com" },
+        usageLimits: {
+          checkedAt: "2026-09-03T11:45:00.000Z",
+          windows: [],
+        },
+      });
+
+      // A credit-only windowless source alone never creates a pool meter.
+      const standaloneCreditOnly = makeSource(
+        "hub-credit-only",
+        "acct-credit-only",
+        "2026-09-03T11:50:00.000Z",
+        [],
+        { resetCredits: { availableCount: 0 } },
+      );
+      expect(
+        collectLimitAccounts(
+          new Map([
+            [
+              envId,
+              {
+                entry: { target: { label: "Local" } },
+                serverConfig: {
+                  providers: [sourceOnlyNative],
+                  usageLimitSources: [standaloneCreditOnly],
+                },
+              },
+            ],
+          ]),
+          now,
+        ),
+        `${spec.label} credit-only must not create meter`,
+      ).toHaveLength(0);
+
+      // Newer windowless explicit balances invalidate older hub targets (zero, zero+id, missing id, whitespace id).
+      const invalidatingCases = [
+        { label: "zero", resetCredits: { availableCount: 0 }, skipDecode: false },
+        {
+          label: "zero-with-id",
+          resetCredits: { availableCount: 0, nextCreditId: "zero-id" },
+          skipDecode: false,
+        },
+        { label: "missing-id", resetCredits: { availableCount: 2 }, skipDecode: false },
+        {
+          label: "blank-id",
+          resetCredits: { availableCount: 2, nextCreditId: "   " },
+          skipDecode: true,
+        },
+      ] as const;
+
+      for (const testCase of invalidatingCases) {
+        const newerWindowless = makeSource(
+          "hub-new",
+          "acct-new",
+          "2026-09-03T11:50:00.000Z",
+          [],
+          { resetCredits: testCase.resetCredits },
+          testCase.skipDecode,
+        );
+
+        for (const orderedSources of permutations3([
+          olderPositive,
+          newerWindowless,
+          omittedEmpty,
+        ])) {
+          // 1) Native-backed: invalidates older hub target and keeps native fallback.
+          const nativePool = collectLimitAccounts(
+            new Map([
+              [
+                envId,
+                {
+                  entry: { target: { label: "Local" } },
+                  serverConfig: {
+                    providers: [readableNative],
+                    usageLimitSources: orderedSources,
+                  },
+                },
+              ],
+            ]),
+            now,
+          );
+          expect(nativePool, `${spec.label} ${testCase.label} native pool`).toHaveLength(1);
+          expect(nativePool[0]?.limits.resetCredits?.availableCount).toBe(
+            testCase.resetCredits.availableCount,
+          );
+          expect(nativePool[0]?.redeem).toEqual({
+            environmentId: envId,
+            input: { instanceId: spec.instanceId },
+          });
+
+          const nativeReport = collectProviderUsageLimits(
+            spec.instanceId,
+            [readableNative],
+            orderedSources,
+            now,
+          );
+          expect(nativeReport?.accounts[0]?.limits.resetCredits?.availableCount).toBe(
+            testCase.resetCredits.availableCount,
+          );
+          expect(nativeReport?.accounts[0]?.resetCreditInput).toEqual({
+            instanceId: spec.instanceId,
+          });
+
+          // 2) Source-only and failed-native: invalidates older hub target with NO stale positive action on any row.
+          for (const nonReadableNative of [sourceOnlyNative, failedNative]) {
+            const sourcePool = collectLimitAccounts(
+              new Map([
+                [
+                  envId,
+                  {
+                    entry: { target: { label: "Local" } },
+                    serverConfig: {
+                      providers: [nonReadableNative],
+                      usageLimitSources: orderedSources,
+                    },
+                  },
+                ],
+              ]),
+              now,
+            );
+            expect(sourcePool, `${spec.label} ${testCase.label} source pool`).toHaveLength(1);
+            expect(sourcePool[0]?.limits.resetCredits?.availableCount).toBe(
+              testCase.resetCredits.availableCount,
+            );
+            expect(sourcePool[0]?.redeem).toBeNull();
+
+            const sourceReport = collectProviderUsageLimits(
+              spec.instanceId,
+              [nonReadableNative],
+              orderedSources,
+              now,
+            );
+            const oldRow = sourceReport?.accounts.find((a) => a.id === "hub-old:acct-old");
+            expect(oldRow?.limits.resetCredits?.availableCount).toBe(
+              testCase.resetCredits.availableCount,
+            );
+            expect(oldRow?.resetCreditInput).toBeUndefined();
+          }
+        }
+      }
+
+      // Controls: omitted or genuinely failed readings preserve the older positive hub target.
+      for (const orderedSources of permutations3([olderPositive, omittedEmpty, failedZero])) {
+        const controlPool = collectLimitAccounts(
+          new Map([
+            [
+              envId,
+              {
+                entry: { target: { label: "Local" } },
+                serverConfig: {
+                  providers: [readableNative],
+                  usageLimitSources: orderedSources,
+                },
+              },
+            ],
+          ]),
+          now,
+        );
+        expect(controlPool[0]?.redeem).toEqual({
+          environmentId: envId,
+          input: {
+            sourceId: "hub-old",
+            accountId: "acct-old",
+            creditId: "old-hub-credit",
+          },
+        });
+        const controlReport = collectProviderUsageLimits(
+          spec.instanceId,
+          [sourceOnlyNative],
+          orderedSources,
+          now,
+        );
+        const oldRow = controlReport?.accounts.find((a) => a.id === "hub-old:acct-old");
+        expect(oldRow?.resetCreditInput).toEqual({
+          sourceId: "hub-old",
+          accountId: "acct-old",
+          creditId: "old-hub-credit",
+        });
+        expect(
+          controlReport?.accounts.some((a) => a.limits.unavailable?.message === "Upstream 502"),
+        ).toBe(true);
+      }
+
+      // Successful windowless native readings (including fresher duplicates omitting credits)
+      // reconcile against newer hub balances without inventing a pool meter.
+      const nativeVariants = [
+        { label: "windowless-single", providers: [windowlessCreditNative] },
+        {
+          label: "windowless-dup-forward",
+          providers: [windowlessCreditNative, duplicateOmittedNative],
+        },
+        {
+          label: "windowless-dup-reverse",
+          providers: [duplicateOmittedNative, windowlessCreditNative],
+        },
+      ] as const;
+
+      const isDiagnosticEmptyRow = (rowId: string) =>
+        rowId === "hub-omitted:acct-omitted" ||
+        rowId === "hub-failed:acct-failed" ||
+        (spec.label === "devin" && rowId === `${spec.instanceId}_dup`);
+
+      for (const variant of nativeVariants) {
+        // Windowless native + windowless hub never invents a pool meter.
+        expect(
+          collectLimitAccounts(
+            new Map([
+              [
+                envId,
+                {
+                  entry: { target: { label: "Local" } },
+                  serverConfig: {
+                    providers: [...variant.providers],
+                    usageLimitSources: [standaloneCreditOnly],
+                  },
+                },
+              ],
+            ]),
+            now,
+          ),
+          `${spec.label} ${variant.label} windowless must not invent meter`,
+        ).toHaveLength(0);
+
+        for (const newerWindows of [[], [spec.window]] as const) {
+          const windowLabel = newerWindows.length === 0 ? "windowless-hub" : "windowed-hub";
+
+          // Invalidating newer hubs (zero, zero-with-id, missing-id, blank-id) update all eligible rows and fall back to native.
+          for (const testCase of invalidatingCases) {
+            const newerHub = makeSource(
+              "hub-new",
+              "acct-new",
+              "2026-09-03T11:50:00.000Z",
+              newerWindows,
+              { resetCredits: testCase.resetCredits },
+              testCase.skipDecode,
+            );
+            for (const orderedSources of permutations3([olderPositive, newerHub, omittedEmpty])) {
+              const pool = collectLimitAccounts(
+                new Map([
+                  [
+                    envId,
+                    {
+                      entry: { target: { label: "Local" } },
+                      serverConfig: {
+                        providers: [...variant.providers],
+                        usageLimitSources: orderedSources,
+                      },
+                    },
+                  ],
+                ]),
+                now,
+              );
+              expect(
+                pool,
+                `${spec.label} ${variant.label} ${windowLabel} ${testCase.label} pool`,
+              ).toHaveLength(1);
+              expect(pool[0]?.limits.resetCredits?.availableCount).toBe(
+                testCase.resetCredits.availableCount,
+              );
+              expect(pool[0]?.redeem).toEqual({
+                environmentId: envId,
+                input: { instanceId: spec.instanceId },
+              });
+
+              const report = collectProviderUsageLimits(
+                spec.instanceId,
+                [...variant.providers],
+                orderedSources,
+                now,
+              );
+              const eligibleRows = (report?.accounts ?? []).filter(
+                (a) => !isDiagnosticEmptyRow(a.id),
+              );
+              expect(
+                eligibleRows.length,
+                `${spec.label} ${variant.label} ${windowLabel} ${testCase.label} report rows`,
+              ).toBeGreaterThan(0);
+              for (const row of eligibleRows) {
+                expect(
+                  row.limits.resetCredits?.availableCount,
+                  `${spec.label} ${variant.label} ${windowLabel} ${testCase.label} row ${row.id} balance`,
+                ).toBe(testCase.resetCredits.availableCount);
+                expect(
+                  row.resetCreditInput,
+                  `${spec.label} ${variant.label} ${windowLabel} ${testCase.label} row ${row.id} redeem`,
+                ).toEqual({ instanceId: spec.instanceId });
+              }
+            }
+          }
+
+          // Positive newer hub with a valid ID updates all eligible rows and routes redemption to the hub.
+          const newerPositiveHub = makeSource(
+            "hub-new",
+            "acct-new",
+            "2026-09-03T11:50:00.000Z",
+            newerWindows,
+            { resetCredits: { availableCount: 3, nextCreditId: "new-hub-credit" } },
+          );
+          for (const orderedSources of permutations3([
+            olderPositive,
+            newerPositiveHub,
+            omittedEmpty,
+          ])) {
+            const pool = collectLimitAccounts(
+              new Map([
+                [
+                  envId,
+                  {
+                    entry: { target: { label: "Local" } },
+                    serverConfig: {
+                      providers: [...variant.providers],
+                      usageLimitSources: orderedSources,
+                    },
+                  },
+                ],
+              ]),
+              now,
+            );
+            expect(
+              pool,
+              `${spec.label} ${variant.label} ${windowLabel} positive pool`,
+            ).toHaveLength(1);
+            expect(pool[0]?.limits.resetCredits?.availableCount).toBe(3);
+            expect(pool[0]?.redeem).toEqual({
+              environmentId: envId,
+              input: {
+                sourceId: "hub-new",
+                accountId: "acct-new",
+                creditId: "new-hub-credit",
+              },
+            });
+
+            const report = collectProviderUsageLimits(
+              spec.instanceId,
+              [...variant.providers],
+              orderedSources,
+              now,
+            );
+            const eligibleRows = (report?.accounts ?? []).filter(
+              (a) => !isDiagnosticEmptyRow(a.id),
+            );
+            expect(eligibleRows.length).toBeGreaterThan(0);
+            for (const row of eligibleRows) {
+              expect(
+                row.limits.resetCredits?.availableCount,
+                `${spec.label} ${variant.label} ${windowLabel} positive row ${row.id} balance`,
+              ).toBe(3);
+              expect(
+                row.resetCreditInput,
+                `${spec.label} ${variant.label} ${windowLabel} positive row ${row.id} redeem`,
+              ).toEqual({
+                sourceId: "hub-new",
+                accountId: "acct-new",
+                creditId: "new-hub-credit",
+              });
+            }
+          }
+        }
+
+        // Omitted or failed newer readings preserve the windowless native balance (2) and older positive hub route.
+        for (const orderedSources of permutations3([olderPositive, omittedEmpty, failedZero])) {
+          const controlPool = collectLimitAccounts(
+            new Map([
+              [
+                envId,
+                {
+                  entry: { target: { label: "Local" } },
+                  serverConfig: {
+                    providers: [...variant.providers],
+                    usageLimitSources: orderedSources,
+                  },
+                },
+              ],
+            ]),
+            now,
+          );
+          expect(controlPool[0]?.limits.resetCredits?.availableCount).toBe(2);
+          expect(controlPool[0]?.redeem).toEqual({
+            environmentId: envId,
+            input: {
+              sourceId: "hub-old",
+              accountId: "acct-old",
+              creditId: "old-hub-credit",
+            },
+          });
+
+          const controlReport = collectProviderUsageLimits(
+            spec.instanceId,
+            [...variant.providers],
+            orderedSources,
+            now,
+          );
+          const eligibleRows = (controlReport?.accounts ?? []).filter(
+            (a) => !isDiagnosticEmptyRow(a.id),
+          );
+          expect(eligibleRows.length).toBeGreaterThan(0);
+          for (const row of eligibleRows) {
+            expect(row.limits.resetCredits?.availableCount).toBe(2);
+            expect(row.resetCreditInput).toEqual({
+              sourceId: "hub-old",
+              accountId: "acct-old",
+              creditId: "old-hub-credit",
+            });
+          }
+          expect(
+            controlReport?.accounts.some((a) => a.limits.unavailable?.message === "Upstream 502"),
+          ).toBe(true);
+        }
+      }
+
+      // Ambiguous workspaces isolate the windowless native credit balance from hub readings.
+      const wsAHub = makeSource(
+        "hub-ws-a",
+        "acct-ws-a",
+        "2026-09-03T11:50:00.000Z",
+        [spec.window],
+        {
+          workspaceId: "ws-a",
+          resetCredits: { availableCount: 0 },
+        },
+      );
+      const wsBHub = makeSource(
+        "hub-ws-b",
+        "acct-ws-b",
+        "2026-09-03T11:50:00.000Z",
+        [spec.window],
+        {
+          workspaceId: "ws-b",
+          resetCredits: { availableCount: 0 },
+        },
+      );
+      const ambiguousReport = collectProviderUsageLimits(
+        spec.instanceId,
+        [windowlessCreditNative],
+        [wsAHub, wsBHub],
+        now,
+      );
+      const nativeAmbiguousRow = ambiguousReport?.accounts.find((a) => a.id === spec.instanceId);
+      expect(
+        nativeAmbiguousRow?.limits.resetCredits?.availableCount,
+        `${spec.label} ambiguous workspace native stays isolated`,
+      ).toBe(2);
+      expect(nativeAmbiguousRow?.resetCreditInput).toEqual({ instanceId: spec.instanceId });
+
+      // Equal-timestamp conflicting explicit hub balances resolve deterministically regardless of input order.
+      const tieA = makeSource("hub-a", "acct-a", "2026-09-03T11:50:00.000Z", [spec.window], {
+        resetCredits: { availableCount: 0 },
+      });
+      const tieB = makeSource("hub-b", "acct-b", "2026-09-03T11:50:00.000Z", [], {
+        resetCredits: { availableCount: 3, nextCreditId: "tie-b-credit" },
+      });
+      const forwardPool = collectLimitAccounts(
+        new Map([
+          [
+            envId,
+            {
+              entry: { target: { label: "Local" } },
+              serverConfig: { providers: [sourceOnlyNative], usageLimitSources: [tieA, tieB] },
+            },
+          ],
+        ]),
+        now,
+      );
+      const reversePool = collectLimitAccounts(
+        new Map([
+          [
+            envId,
+            {
+              entry: { target: { label: "Local" } },
+              serverConfig: { providers: [sourceOnlyNative], usageLimitSources: [tieB, tieA] },
+            },
+          ],
+        ]),
+        now,
+      );
+      expect(forwardPool[0]?.limits.resetCredits, `${spec.label} equal-time pool`).toEqual(
+        reversePool[0]?.limits.resetCredits,
+      );
+      expect(forwardPool[0]?.redeem, `${spec.label} equal-time pool redeem`).toEqual(
+        reversePool[0]?.redeem,
+      );
+
+      const forwardReport = collectProviderUsageLimits(
+        spec.instanceId,
+        [readableNative],
+        [tieA, tieB],
+        now,
+      );
+      const reverseReport = collectProviderUsageLimits(
+        spec.instanceId,
+        [readableNative],
+        [tieB, tieA],
+        now,
+      );
+      expect(
+        forwardReport?.accounts[0]?.limits.resetCredits,
+        `${spec.label} equal-time report`,
+      ).toEqual(reverseReport?.accounts[0]?.limits.resetCredits);
+      expect(
+        forwardReport?.accounts[0]?.resetCreditInput,
+        `${spec.label} equal-time report redeem`,
+      ).toEqual(reverseReport?.accounts[0]?.resetCreditInput);
+
+      // Devin visibility helper suppresses credit-only readings beside readable siblings while preserving originally empty and failed diagnostics.
+      if (spec.label === "devin") {
+        const creditOnlySibling = makeSource(
+          "hub-credit-only-vis",
+          "acct-credit-only-vis",
+          "2026-09-03T11:50:00.000Z",
+          [],
+          { resetCredits: { availableCount: 0 } },
+        );
+        const vis = resolveDevinUsageLimitVisibility(
+          new Map([
+            [
+              envId,
+              {
+                entry: { target: { label: "Local" } },
+                serverConfig: {
+                  providers: [sourceOnlyNative],
+                  usageLimitSources: [olderPositive, creditOnlySibling, omittedEmpty, failedZero],
+                },
+              },
+            ],
+          ]),
+          now,
+        );
+        expect(vis.sourceState(envId, creditOnlySibling, creditOnlySibling.accounts[0]!)).toEqual({
+          state: "prunedEmpty",
+          hasReadableSibling: true,
+          suppressed: true,
+        });
+        expect(vis.sourceState(envId, omittedEmpty, omittedEmpty.accounts[0]!)).toEqual({
+          state: "diagnostic",
+          hasReadableSibling: true,
+          suppressed: false,
+        });
+        expect(vis.sourceState(envId, failedZero, failedZero.accounts[0]!)).toEqual({
+          state: "diagnostic",
+          hasReadableSibling: true,
+          suppressed: false,
+        });
+      }
+    }
+  });
+
+  it("preserves native Devin ownership, presentation, and credit fallback through stop expiry without native credits", () => {
+    const resetAt = "2026-09-03T12:20:00.000Z";
+    const beforeExpiry = Date.parse("2026-09-03T12:00:00.000Z");
+    const exactExpiry = Date.parse(resetAt);
+    const afterExpiry = Date.parse("2026-09-03T12:25:00.000Z");
+    const envId = EnvironmentId.make("env-a");
+
+    const dailyWindow = {
+      id: "devin-daily",
+      kind: "session" as const,
+      label: "Daily",
+      usedPercent: 25,
+      resetsAt: "2026-09-04T00:00:00.000Z",
+      windowDurationMins: 1440,
+    };
+    const nativeWork = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_devin_work"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin",
+      displayName: "Work",
+      accentColor: "#1177cc",
+      iconUrl: "https://example.com/work.png",
+      auth: { status: "authenticated", email: "work@example.com", label: "Core" },
+      usageLimits: {
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        credentialFingerprint: "fp-work-expiry",
+        windows: [
+          {
+            id: DEVIN_RATE_LIMIT_WINDOW_ID,
+            kind: "session",
+            label: "Rate limit",
+            usedPercent: 100,
+            resetsAt: resetAt,
+            modelIds: ["claude-opus"],
+          },
+        ],
+      },
+    });
+    const linkedSource = decodeUsageLimitSources([
+      {
+        id: UsageLimitSourceId.make("hub"),
+        kind: "cliproxy" as const,
+        label: "Accounts",
+        checkedAt: "2026-09-03T11:58:00.000Z",
+        accounts: [
+          {
+            id: "devin-plan.json",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin" as const,
+            email: "work@example.com",
+            usageLimits: {
+              checkedAt: "2026-09-03T11:58:00.000Z",
+              credentialFingerprint: "fp-work-expiry",
+              windows: [dailyWindow],
+              resetCredits: { availableCount: 3 },
+            },
+          },
+        ],
+      },
+    ]);
+
+    for (const [phase, evalAt] of [
+      ["before", beforeExpiry],
+      ["exact", exactExpiry],
+      ["after", afterExpiry],
+    ] as const) {
+      const pooled = collectLimitAccounts(
+        new Map([
+          [
+            envId,
+            {
+              entry: { target: { label: "Local" } },
+              serverConfig: { providers: [nativeWork], usageLimitSources: linkedSource },
+            },
+          ],
+        ]),
+        evalAt,
+      );
+      expect(pooled, `pool ${phase}`).toHaveLength(1);
+      expect(pooled[0], `pool ${phase}`).toMatchObject({
+        key: "env-a:acpRegistry_devin_work",
+        displayName: "Work",
+        accentColor: "#1177cc",
+        iconUrl: "https://example.com/work.png",
+        email: "work@example.com",
+        plan: "Core",
+        environments: [{ environmentId: envId, label: "Local" }],
+        sourceLabel: null,
+        redeem: {
+          environmentId: envId,
+          input: { instanceId: nativeWork.instanceId },
+        },
+      });
+      expect(pooled[0]?.limits.resetCredits?.availableCount).toBe(3);
+      expect(pooled[0]?.limits.windows.map((w) => w.id)).toEqual(
+        phase === "before" ? ["devin-daily", DEVIN_RATE_LIMIT_WINDOW_ID] : ["devin-daily"],
+      );
+
+      const chat = collectProviderUsageLimits(
+        nativeWork.instanceId,
+        [nativeWork],
+        linkedSource,
+        evalAt,
+      );
+      expect(chat?.accounts, `chat ${phase}`).toHaveLength(1);
+      expect(chat?.accounts[0], `chat ${phase}`).toMatchObject({
+        id: phase === "before" ? "acpRegistry_devin_work" : "hub:devin-plan.json",
+        ...(phase === "before" ? {} : { sourceLabel: "CLI Proxy" }),
+        displayName: "Work",
+        accentColor: "#1177cc",
+        email: "work@example.com",
+        plan: "Core",
+        resetCreditInput: { instanceId: nativeWork.instanceId },
+      });
+      expect(chat?.accounts[0]?.limits.resetCredits?.availableCount).toBe(3);
+      expect(chat?.accounts[0]?.limits.windows.map((w) => w.id)).toEqual(
+        phase === "before" ? ["devin-daily", DEVIN_RATE_LIMIT_WINDOW_ID] : ["devin-daily"],
+      );
+    }
+
+    // Failed native must NOT become the fallback owner when only a linked source is readable.
+    const failedNative = provider({
+      ...nativeWork,
+      instanceId: ProviderInstanceId.make("acpRegistry_devin_failed"),
+      displayName: "Broken Work",
+      usageLimits: {
+        checkedAt: "2026-09-03T11:59:00.000Z",
+        credentialFingerprint: "fp-work-expiry",
+        windows: [],
+        unavailable: { reason: "probeFailed", message: "Auth expired" },
+      },
+    });
+    const failedPool = collectLimitAccounts(
+      new Map([
+        [
+          envId,
+          {
+            entry: { target: { label: "Local" } },
+            serverConfig: { providers: [failedNative], usageLimitSources: linkedSource },
+          },
+        ],
+      ]),
+      afterExpiry,
+    );
+    expect(failedPool).toHaveLength(1);
+    expect(failedPool[0]?.key).toBe("devin:env-a:hub:devin-plan.json");
+    expect(failedPool[0]?.displayName).toBeNull();
+    expect(failedPool[0]?.redeem).toBeNull();
+    expect(failedPool[0]?.environments).toEqual([]);
+  });
+
+  it("disambiguates remote endpoint paths, percent escapes, and port-like account boundaries across pools and visibility", () => {
+    const now = Date.parse("2026-09-03T12:00:00.000Z");
+    const envId = EnvironmentId.make("env-a");
+    const dailyWindow = {
+      id: "devin-daily",
+      kind: "session" as const,
+      label: "Daily",
+      usedPercent: 25,
+      resetsAt: "2026-09-04T00:00:00.000Z",
+      windowDurationMins: 1440,
+    };
+
+    const collisionPairs = [
+      {
+        label: "path colon vs account+workspace",
+        first: {
+          endpoint: "https://hub.example/base",
+          accountId: "login.json",
+          workspaceId: "ws",
+        },
+        second: {
+          endpoint: "https://hub.example/base:login.json",
+          accountId: "ws",
+          workspaceId: undefined,
+        },
+      },
+      {
+        label: "path colon vs literal %3A",
+        first: {
+          endpoint: "https://hub.example/base:login.json",
+          accountId: "ws",
+          workspaceId: undefined,
+        },
+        second: {
+          endpoint: "https://hub.example/base%3Alogin.json",
+          accountId: "ws",
+          workspaceId: undefined,
+        },
+      },
+      {
+        label: "numeric account+workspace vs port on hostname",
+        first: {
+          endpoint: "https://hub.example",
+          accountId: "8443",
+          workspaceId: "ws",
+        },
+        second: {
+          endpoint: "https://hub.example:8443",
+          accountId: "ws",
+          workspaceId: undefined,
+        },
+      },
+      {
+        label: "numeric account+workspace vs port on IPv6",
+        first: {
+          endpoint: "http://[2001:db8::1]",
+          accountId: "8443",
+          workspaceId: "ws",
+        },
+        second: {
+          endpoint: "http://[2001:db8::1]:8443",
+          accountId: "ws",
+          workspaceId: undefined,
+        },
+      },
+      {
+        label: "numeric/path account+workspace vs port+path on hostname",
+        first: {
+          endpoint: "https://hub.example",
+          accountId: "8443/base",
+          workspaceId: "login",
+        },
+        second: {
+          endpoint: "https://hub.example:8443/base",
+          accountId: "login",
+          workspaceId: undefined,
+        },
+      },
+      {
+        label: "numeric/path account+workspace vs port+path on IPv6",
+        first: {
+          endpoint: "http://[2001:db8::1]",
+          accountId: "8443/base",
+          workspaceId: "login",
+        },
+        second: {
+          endpoint: "http://[2001:db8::1]:8443/base",
+          accountId: "login",
+          workspaceId: undefined,
+        },
+      },
+    ] as const;
+
+    for (const pair of collisionPairs) {
+      for (const mode of ["devin", "codex"] as const) {
+        const driver = ProviderDriverKind.make(mode === "devin" ? "acpRegistry" : "codex");
+        const baseWindow =
+          mode === "devin"
+            ? dailyWindow
+            : {
+                id: "primary",
+                kind: "session" as const,
+                label: "5h",
+                usedPercent: 25,
+                resetsAt: "2026-09-03T15:00:00.000Z",
+              };
+        const sources = decodeUsageLimitSources([
+          {
+            id: UsageLimitSourceId.make("hub-1"),
+            kind: "cliproxy" as const,
+            label: "Hub 1",
+            origin: new URL(pair.first.endpoint).origin,
+            endpoint: pair.first.endpoint,
+            checkedAt: "2026-09-03T11:55:00.000Z",
+            accounts: [
+              {
+                id: pair.first.accountId,
+                ...(pair.first.workspaceId ? { workspaceId: pair.first.workspaceId } : {}),
+                driver,
+                ...(mode === "devin" ? { usageProviderKind: "devin" as const } : {}),
+                usageLimits: {
+                  checkedAt: "2026-09-03T11:55:00.000Z",
+                  windows: [{ ...baseWindow, usedPercent: 25 }],
+                  resetCredits: { availableCount: 1, nextCreditId: "c-first" },
+                },
+              },
+            ],
+          },
+          {
+            id: UsageLimitSourceId.make("hub-2"),
+            kind: "cliproxy" as const,
+            label: "Hub 2",
+            origin: new URL(pair.second.endpoint).origin,
+            endpoint: pair.second.endpoint,
+            checkedAt: "2026-09-03T11:56:00.000Z",
+            accounts: [
+              {
+                id: pair.second.accountId,
+                ...(pair.second.workspaceId ? { workspaceId: pair.second.workspaceId } : {}),
+                driver,
+                ...(mode === "devin" ? { usageProviderKind: "devin" as const } : {}),
+                usageLimits: {
+                  checkedAt: "2026-09-03T11:56:00.000Z",
+                  windows: [{ ...baseWindow, usedPercent: 84 }],
+                  resetCredits: { availableCount: 1, nextCreditId: "c-second" },
+                },
+              },
+            ],
+          },
+        ]);
+
+        const accounts = collectLimitAccounts(
+          new Map([
+            [
+              envId,
+              {
+                entry: { target: { label: "Local" } },
+                serverConfig: { providers: [], usageLimitSources: sources },
+              },
+            ],
+          ]),
+          now,
+        );
+        expect(accounts, `${mode} ${pair.label}`).toHaveLength(2);
+        expect(new Set(accounts.map((a) => a.key)).size, `${mode} ${pair.label} unique keys`).toBe(
+          2,
+        );
+        expect(
+          accounts.map((a) => a.redeem?.input),
+          `${mode} ${pair.label} raw redemption tuples`,
+        ).toEqual([
+          { sourceId: "hub-1", accountId: pair.first.accountId, creditId: "c-first" },
+          { sourceId: "hub-2", accountId: pair.second.accountId, creditId: "c-second" },
+        ]);
+
+        const [pool] = collectLimitPools(accounts, now);
+        const columns = pool?.windows[0]?.columns
+          .map((c) => c.window?.usedPercent)
+          .sort((a, b) => (a ?? 0) - (b ?? 0));
+        expect(columns, `${mode} ${pair.label} meter columns`).toEqual([25, 84]);
+      }
+    }
+
+    // Ordinary remote public keys stay unchanged.
+    const ordinarySources = decodeUsageLimitSources([
+      {
+        id: UsageLimitSourceId.make("hub-ord"),
+        kind: "cliproxy" as const,
+        label: "Hub Ord",
+        origin: "https://hub.example",
+        endpoint: "https://hub.example/base",
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        accounts: [
+          {
+            id: "login.json",
+            workspaceId: "ws",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin" as const,
+            usageLimits: {
+              checkedAt: "2026-09-03T11:55:00.000Z",
+              windows: [dailyWindow],
+            },
+          },
+        ],
+      },
+      {
+        id: UsageLimitSourceId.make("hub-v6"),
+        kind: "cliproxy" as const,
+        label: "Hub V6",
+        origin: "http://[2001:db8::1]:8443",
+        endpoint: "http://[2001:db8::1]:8443",
+        checkedAt: "2026-09-03T11:55:00.000Z",
+        accounts: [
+          {
+            id: "login.json",
+            driver: ProviderDriverKind.make("acpRegistry"),
+            usageProviderKind: "devin" as const,
+            usageLimits: {
+              checkedAt: "2026-09-03T11:55:00.000Z",
+              windows: [dailyWindow],
+            },
+          },
+        ],
+      },
+    ]);
+    const ordinaryAccounts = collectLimitAccounts(
+      new Map([
+        [
+          envId,
+          {
+            entry: { target: { label: "Local" } },
+            serverConfig: { providers: [], usageLimitSources: ordinarySources },
+          },
+        ],
+      ]),
+      now,
+    );
+    expect(ordinaryAccounts.map((a) => a.key)).toEqual([
+      "devin:https://hub.example/base:login.json:ws",
+      "devin:http://[2001:db8::1]:8443:login.json",
+    ]);
+  });
+
+  it("preserves windowless native credit evidence and eligible routing when a fresher duplicate diagnostic wins", () => {
+    const now = Date.parse("2026-09-03T12:00:00.000Z");
+    const envId = EnvironmentId.make("env-a");
+    const permutations = <T>(items: readonly T[]): ReadonlyArray<readonly T[]> => {
+      if (items.length <= 1) return [items];
+      const result: Array<readonly T[]> = [];
+      for (let i = 0; i < items.length; i++) {
+        const rest = [...items.slice(0, i), ...items.slice(i + 1)];
+        for (const tail of permutations(rest)) {
+          result.push([items[i]!, ...tail]);
+        }
+      }
+      return result;
+    };
+
+    const providerSpecs = [
+      {
+        label: "codex",
+        driver: ProviderDriverKind.make("codex"),
+        instanceId: ProviderInstanceId.make("codex_ok"),
+        failedId: ProviderInstanceId.make("codex_diag"),
+        omittedId: ProviderInstanceId.make("codex_empty"),
+        usageProviderKind: undefined,
+        window: {
+          id: "primary",
+          kind: "session" as const,
+          label: "5h",
+          usedPercent: 30,
+          resetsAt: "2026-09-03T15:00:00.000Z",
+        },
+      },
+      {
+        label: "generic-acp",
+        driver: ProviderDriverKind.make("acpRegistry"),
+        instanceId: ProviderInstanceId.make("acpRegistry_other_ok"),
+        failedId: ProviderInstanceId.make("acpRegistry_other_diag"),
+        omittedId: ProviderInstanceId.make("acpRegistry_other_empty"),
+        usageProviderKind: "acpRegistry" as const,
+        window: {
+          id: "primary",
+          kind: "session" as const,
+          label: "5h",
+          usedPercent: 30,
+          resetsAt: "2026-09-03T15:00:00.000Z",
+        },
+      },
+    ] as const;
+
+    for (const spec of providerSpecs) {
+      const makeSource = (
+        id: string,
+        accountId: string,
+        checkedAt: string,
+        windows: ReadonlyArray<typeof spec.window>,
+        extra: {
+          readonly resetCredits?: {
+            readonly availableCount: number;
+            readonly nextCreditId?: string;
+          };
+          readonly unavailable?: { readonly reason: "probeFailed"; readonly message: string };
+        },
+      ) =>
+        decodeUsageLimitSources([
+          {
+            id: UsageLimitSourceId.make(id),
+            kind: "cliproxy" as const,
+            label: id,
+            checkedAt,
+            accounts: [
+              {
+                id: accountId,
+                driver: spec.driver,
+                ...(spec.usageProviderKind ? { usageProviderKind: spec.usageProviderKind } : {}),
+                email: "same@example.com",
+                usageLimits: {
+                  checkedAt,
+                  windows: [...windows],
+                  ...(extra.resetCredits ? { resetCredits: extra.resetCredits } : {}),
+                  ...(extra.unavailable ? { unavailable: extra.unavailable } : {}),
+                },
+              },
+            ],
+          },
+        ])[0]!;
+
+      const omittedHub = makeSource(
+        "hub-omitted",
+        "acct-omitted",
+        "2026-09-03T11:58:00.000Z",
+        [],
+        {},
+      );
+      const failedHub = makeSource("hub-failed", "acct-failed", "2026-09-03T11:58:00.000Z", [], {
+        resetCredits: { availableCount: 0 },
+        unavailable: { reason: "probeFailed", message: "Hub 502" },
+      });
+      const olderPositiveHub = makeSource(
+        "hub-old",
+        "acct-old",
+        "2026-09-03T11:30:00.000Z",
+        [spec.window],
+        { resetCredits: { availableCount: 1, nextCreditId: "old-hub-credit" } },
+      );
+      const newerZeroHub = makeSource("hub-zero", "acct-zero", "2026-09-03T11:50:00.000Z", [], {
+        resetCredits: { availableCount: 0 },
+      });
+      const newerMissingIdHub = makeSource(
+        "hub-noid",
+        "acct-noid",
+        "2026-09-03T11:50:00.000Z",
+        [],
+        { resetCredits: { availableCount: 4 } },
+      );
+      const newerPositiveHub = makeSource("hub-pos", "acct-pos", "2026-09-03T11:50:00.000Z", [], {
+        resetCredits: { availableCount: 3, nextCreditId: "new-hub-credit" },
+      });
+
+      for (const unavailable of [
+        { reason: "probeFailed" as const, message: "Native 503" },
+        { reason: "unsupported" as const, message: "No sub limits" },
+      ]) {
+        const failedDuplicate = provider({
+          driver: spec.driver,
+          instanceId: spec.failedId,
+          ...(spec.usageProviderKind ? { usageProviderKind: spec.usageProviderKind } : {}),
+          auth: { status: "authenticated", email: "same@example.com" },
+          usageLimits: {
+            checkedAt: "2026-09-03T11:59:00.000Z",
+            windows: [],
+            unavailable,
+          },
+        });
+        const omittedDuplicate = provider({
+          driver: spec.driver,
+          instanceId: spec.omittedId,
+          ...(spec.usageProviderKind ? { usageProviderKind: spec.usageProviderKind } : {}),
+          auth: { status: "authenticated", email: "same@example.com" },
+          usageLimits: {
+            checkedAt: "2026-09-03T11:45:00.000Z",
+            windows: [],
+          },
+        });
+
+        for (const nativeBalance of [2, 0] as const) {
+          const successfulNative = provider({
+            driver: spec.driver,
+            instanceId: spec.instanceId,
+            ...(spec.usageProviderKind ? { usageProviderKind: spec.usageProviderKind } : {}),
+            auth: { status: "authenticated", email: "same@example.com" },
+            usageLimits: {
+              checkedAt: "2026-09-03T11:40:00.000Z",
+              windows: [],
+              resetCredits: { availableCount: nativeBalance },
+            },
+          });
+
+          const nativeSets = [
+            ...permutations([successfulNative, failedDuplicate]),
+            ...permutations([successfulNative, omittedDuplicate, failedDuplicate]),
+          ];
+          const hubStates = [
+            {
+              label: "no-hub",
+              sources: [] as const,
+              expectedCount: nativeBalance,
+              expectedInput: { instanceId: spec.instanceId },
+              expectPoolMeters: 0,
+            },
+            {
+              label: "omitted-hub",
+              sources: [omittedHub] as const,
+              expectedCount: nativeBalance,
+              expectedInput: { instanceId: spec.instanceId },
+              expectPoolMeters: 0,
+            },
+            {
+              label: "failed-hub",
+              sources: [failedHub] as const,
+              expectedCount: nativeBalance,
+              expectedInput: { instanceId: spec.instanceId },
+              expectPoolMeters: 0,
+            },
+            {
+              label: "older-positive-hub",
+              sources: [olderPositiveHub] as const,
+              expectedCount: nativeBalance,
+              expectedInput:
+                nativeBalance > 0
+                  ? {
+                      sourceId: UsageLimitSourceId.make("hub-old"),
+                      accountId: "acct-old",
+                      creditId: "old-hub-credit",
+                    }
+                  : { instanceId: spec.instanceId },
+              expectPoolMeters: 1,
+            },
+            {
+              label: "newer-zero-hub",
+              sources: [olderPositiveHub, newerZeroHub] as const,
+              expectedCount: 0,
+              expectedInput: { instanceId: spec.instanceId },
+              expectPoolMeters: 1,
+            },
+            {
+              label: "newer-missing-id-hub",
+              sources: [olderPositiveHub, newerMissingIdHub] as const,
+              expectedCount: 4,
+              expectedInput: { instanceId: spec.instanceId },
+              expectPoolMeters: 1,
+            },
+            {
+              label: "newer-positive-hub",
+              sources: [olderPositiveHub, newerPositiveHub] as const,
+              expectedCount: 3,
+              expectedInput: {
+                sourceId: UsageLimitSourceId.make("hub-pos"),
+                accountId: "acct-pos",
+                creditId: "new-hub-credit",
+              },
+              expectPoolMeters: 1,
+            },
+          ];
+
+          for (const orderedNatives of nativeSets) {
+            for (const hubState of hubStates) {
+              const ctx = `${spec.label} ${unavailable.reason} bal=${nativeBalance} n=${orderedNatives.length} ${hubState.label}`;
+              const pool = collectLimitAccounts(
+                new Map([
+                  [
+                    envId,
+                    {
+                      entry: { target: { label: "Local" } },
+                      serverConfig: {
+                        providers: [...orderedNatives],
+                        usageLimitSources: [...hubState.sources],
+                      },
+                    },
+                  ],
+                ]),
+                now,
+              );
+              expect(pool, `${ctx} pool count`).toHaveLength(hubState.expectPoolMeters);
+              if (hubState.expectPoolMeters === 1) {
+                expect(pool[0]?.limits.resetCredits?.availableCount, `${ctx} pool credits`).toBe(
+                  hubState.expectedCount,
+                );
+                expect(pool[0]?.redeem, `${ctx} pool redeem`).toEqual({
+                  environmentId: envId,
+                  input: hubState.expectedInput,
+                });
+              }
+
+              const report = collectProviderUsageLimits(
+                orderedNatives[0]!.instanceId,
+                [...orderedNatives],
+                [...hubState.sources],
+                now,
+              );
+              const nativeRow = report?.accounts.find((a) => a.id === spec.failedId);
+              expect(nativeRow, `${ctx} diagnostic winner row`).toBeDefined();
+              expect(nativeRow?.limits.unavailable, `${ctx} retains diagnostic`).toEqual(
+                unavailable,
+              );
+              expect(nativeRow?.limits.windows, `${ctx} no invented meters`).toEqual([]);
+              expect(
+                nativeRow?.limits.resetCredits?.availableCount,
+                `${ctx} preserves credit balance`,
+              ).toBe(hubState.expectedCount);
+              expect(nativeRow?.resetCreditInput, `${ctx} routes via eligible owner`).toEqual(
+                hubState.expectedInput,
+              );
+              const eligibleStandaloneRows = (report?.accounts ?? []).filter(
+                (a) =>
+                  a.id !== spec.failedId &&
+                  a.id !== "hub-omitted:acct-omitted" &&
+                  a.id !== "hub-failed:acct-failed",
+              );
+              for (const row of eligibleStandaloneRows) {
+                expect(
+                  row.limits.resetCredits?.availableCount,
+                  `${ctx} standalone ${row.id} balance`,
+                ).toBe(hubState.expectedCount);
+                expect(row.resetCreditInput, `${ctx} standalone ${row.id} redeem`).toEqual(
+                  hubState.expectedInput,
+                );
+              }
+            }
+          }
+        }
+
+        // Control: failed-only native remains ineligible and does not inherit hub credits or expose stale failed credits.
+        const failedWithStaleCredits = provider({
+          ...failedDuplicate,
+          usageLimits: {
+            ...failedDuplicate.usageLimits!,
+            resetCredits: { availableCount: 9 },
+          },
+        });
+        const failedOnlyReport = collectProviderUsageLimits(
+          failedWithStaleCredits.instanceId,
+          [failedWithStaleCredits],
+          [newerPositiveHub],
+          now,
+        );
+        const failedOnlyRow = failedOnlyReport?.accounts.find((a) => a.id === spec.failedId);
+        expect(failedOnlyRow?.limits.unavailable).toEqual(unavailable);
+        expect(failedOnlyRow?.limits.resetCredits).toBeUndefined();
+      }
+    }
+  });
+
+  it("excludes failed Devin native stops from redemption fallback for linked windowless credits", () => {
+    const now = Date.parse("2026-09-03T12:00:00.000Z");
+    const stopResetAt = "2026-09-03T12:20:00.000Z";
+    const exactExpiry = Date.parse(stopResetAt);
+    const afterExpiry = Date.parse("2026-09-03T12:25:00.000Z");
+    const envId = EnvironmentId.make("env-a");
+
+    const failedStopNative = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_devin_diag_stop"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin",
+      displayName: "Devin Stop",
+      auth: { status: "authenticated", email: "shared@example.com" },
+      usageLimits: {
+        checkedAt: "2026-09-03T11:59:00.000Z",
+        credentialFingerprint: "fp-devin-stop",
+        windows: [
+          {
+            id: "devin-daily",
+            kind: "session",
+            label: "Daily",
+            usedPercent: 99,
+            resetsAt: "2026-09-04T00:00:00.000Z",
+            windowDurationMins: 1440,
+          },
+          {
+            id: DEVIN_RATE_LIMIT_WINDOW_ID,
+            kind: "session",
+            label: "Rate limit",
+            usedPercent: 100,
+            resetsAt: stopResetAt,
+            modelIds: ["claude-opus"],
+          },
+        ],
+        unavailable: { reason: "probeFailed", message: "Upstream 503" },
+      },
+    });
+
+    const successfulFallbackNative = provider({
+      instanceId: ProviderInstanceId.make("acpRegistry_devin_ok_fallback"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin",
+      displayName: "Devin Healthy",
+      auth: { status: "authenticated", email: "shared@example.com" },
+      usageLimits: {
+        checkedAt: "2026-09-03T11:50:00.000Z",
+        credentialFingerprint: "fp-devin-stop",
+        windows: [
+          {
+            id: DEVIN_RATE_LIMIT_WINDOW_ID,
+            kind: "session",
+            label: "Rate limit",
+            usedPercent: 100,
+            resetsAt: "2026-09-03T11:55:00.000Z",
+            modelIds: ["claude-opus"],
+          },
+        ],
+      },
+    });
+
+    const makeLinkedCreditsSource = (nextCreditId?: string) =>
+      decodeUsageLimitSources([
+        {
+          id: UsageLimitSourceId.make("hub-devin-credits"),
+          kind: "cliproxy" as const,
+          label: "Accounts",
+          checkedAt: "2026-09-03T11:58:00.000Z",
+          accounts: [
+            {
+              id: "devin-credits.json",
+              driver: ProviderDriverKind.make("acpRegistry"),
+              usageProviderKind: "devin" as const,
+              email: "shared@example.com",
+              usageLimits: {
+                checkedAt: "2026-09-03T11:58:00.000Z",
+                credentialFingerprint: "fp-devin-stop",
+                windows: [],
+                resetCredits: {
+                  availableCount: 3,
+                  ...(nextCreditId !== undefined ? { nextCreditId } : {}),
+                },
+              },
+            },
+          ],
+        },
+      ]);
+
+    const linkedNoId = makeLinkedCreditsSource();
+    const linkedWithId = makeLinkedCreditsSource("hub-credit-3");
+
+    // 1) Failed-only native + active stop + linked 3 credits without ID in both presentation orders: retain stop and credits, redeem is null.
+    const envB = EnvironmentId.make("env-b");
+    for (const presentations of [
+      new Map([
+        [
+          envId,
+          {
+            entry: { target: { label: "Local" } },
+            serverConfig: { providers: [failedStopNative], usageLimitSources: linkedNoId },
+          },
+        ],
+      ]),
+      new Map([
+        [
+          envId,
+          {
+            entry: { target: { label: "Local" } },
+            serverConfig: { providers: [], usageLimitSources: linkedNoId },
+          },
+        ],
+        [
+          envB,
+          {
+            entry: { target: { label: "Remote" } },
+            serverConfig: { providers: [failedStopNative] },
+          },
+        ],
+      ]),
+    ]) {
+      const activePoolNoId = collectLimitAccounts(presentations, now);
+      expect(activePoolNoId).toHaveLength(1);
+      expect(activePoolNoId[0]?.limits.unavailable).toBeUndefined();
+      expect(activePoolNoId[0]?.limits.windows.map((w) => [w.id, w.modelIds])).toEqual([
+        [DEVIN_RATE_LIMIT_WINDOW_ID, ["claude-opus"]],
+      ]);
+      expect(activePoolNoId[0]?.limits.resetCredits?.availableCount).toBe(3);
+      expect(activePoolNoId[0]?.redeem).toBeNull();
+    }
+
+    const activeReportNoId = collectProviderUsageLimits(
+      failedStopNative.instanceId,
+      [failedStopNative],
+      linkedNoId,
+      now,
+    );
+    const linkedRowNoId = activeReportNoId?.accounts.find(
+      (a) => a.id === "hub-devin-credits:devin-credits.json",
+    );
+    const diagRowNoId = activeReportNoId?.accounts.find(
+      (a) => a.id === failedStopNative.instanceId,
+    );
+    expect(linkedRowNoId?.limits.resetCredits?.availableCount).toBe(3);
+    expect(linkedRowNoId?.resetCreditInput).toBeUndefined();
+    expect(diagRowNoId?.limits.unavailable).toEqual({
+      reason: "probeFailed",
+      message: "Upstream 503",
+    });
+    expect(diagRowNoId?.limits.windows.map((w) => w.id)).toEqual([DEVIN_RATE_LIMIT_WINDOW_ID]);
+
+    // 2) Control: positive valid linked target routes to hub in both pool and report.
+    const activePoolWithId = collectLimitAccounts(
+      new Map([
+        [
+          envId,
+          {
+            entry: { target: { label: "Local" } },
+            serverConfig: { providers: [failedStopNative], usageLimitSources: linkedWithId },
+          },
+        ],
+      ]),
+      now,
+    );
+    expect(activePoolWithId).toHaveLength(1);
+    expect(activePoolWithId[0]?.limits.resetCredits?.availableCount).toBe(3);
+    expect(activePoolWithId[0]?.redeem).toEqual({
+      environmentId: envId,
+      input: {
+        sourceId: UsageLimitSourceId.make("hub-devin-credits"),
+        accountId: "devin-credits.json",
+        creditId: "hub-credit-3",
+      },
+    });
+
+    const activeReportWithId = collectProviderUsageLimits(
+      failedStopNative.instanceId,
+      [failedStopNative],
+      linkedWithId,
+      now,
+    );
+    expect(
+      activeReportWithId?.accounts.find((a) => a.id === "hub-devin-credits:devin-credits.json")
+        ?.resetCreditInput,
+    ).toEqual({
+      sourceId: UsageLimitSourceId.make("hub-devin-credits"),
+      accountId: "devin-credits.json",
+      creditId: "hub-credit-3",
+    });
+
+    // 3) Control: inactive / expired stop removes pool row and clears stop from report while retaining credits.
+    for (const evalAt of [exactExpiry, afterExpiry]) {
+      expect(
+        collectLimitAccounts(
+          new Map([
+            [
+              envId,
+              {
+                entry: { target: { label: "Local" } },
+                serverConfig: { providers: [failedStopNative], usageLimitSources: linkedNoId },
+              },
+            ],
+          ]),
+          evalAt,
+        ),
+      ).toHaveLength(0);
+
+      const expiredReport = collectProviderUsageLimits(
+        failedStopNative.instanceId,
+        [failedStopNative],
+        linkedNoId,
+        evalAt,
+      );
+      expect(
+        expiredReport?.accounts.find((a) => a.id === failedStopNative.instanceId)?.limits.windows,
+      ).toEqual([]);
+      const expiredLinked = expiredReport?.accounts.find(
+        (a) => a.id === "hub-devin-credits:devin-credits.json",
+      );
+      expect(expiredLinked?.limits.resetCredits?.availableCount).toBe(3);
+      expect(expiredLinked?.resetCreditInput).toBeUndefined();
+    }
+
+    // 4) Control: a successful sibling native becomes the redemption fallback in both input orders.
+    for (const providersOrder of [
+      [failedStopNative, successfulFallbackNative],
+      [successfulFallbackNative, failedStopNative],
+    ]) {
+      const fallbackPool = collectLimitAccounts(
+        new Map([
+          [
+            envId,
+            {
+              entry: { target: { label: "Local" } },
+              serverConfig: { providers: providersOrder, usageLimitSources: linkedNoId },
+            },
+          ],
+        ]),
+        now,
+      );
+      expect(fallbackPool).toHaveLength(1);
+      expect(fallbackPool[0]?.limits.resetCredits?.availableCount).toBe(3);
+      expect(fallbackPool[0]?.redeem).toEqual({
+        environmentId: envId,
+        input: { instanceId: successfulFallbackNative.instanceId },
+      });
+
+      const fallbackReport = collectProviderUsageLimits(
+        providersOrder[0]!.instanceId,
+        providersOrder,
+        linkedNoId,
+        now,
+      );
+      const healthyRow = fallbackReport?.accounts.find(
+        (a) => a.id === successfulFallbackNative.instanceId,
+      );
+      expect(healthyRow?.limits.resetCredits?.availableCount).toBe(3);
+      expect(healthyRow?.resetCreditInput).toEqual({
+        instanceId: successfulFallbackNative.instanceId,
+      });
+    }
+  });
+
+  it("preserves routing-driver and usage-kind boundaries between claudeAgent and claude while keeping public labels and built-in merging", () => {
+    const now = Date.parse("2026-09-03T12:00:00.000Z");
+    const envA = EnvironmentId.make("env-a");
+    const envB = EnvironmentId.make("env-b");
+    const claudeAgentDriver = ProviderDriverKind.make("claudeAgent");
+    const claudeDriver = ProviderDriverKind.make("claude");
+    const sessionWindow = {
+      id: "five_hour",
+      kind: "session" as const,
+      label: "5-hour",
+      windowDurationMins: 300,
+      resetsAt: "2026-09-03T14:00:00.000Z",
+    };
+
+    // Public usage provider kind remains "claude" for both routing drivers.
+    expect(usageLimitProviderKind(claudeAgentDriver)).toBe("claude");
+    expect(usageLimitProviderKind(claudeDriver)).toBe("claude");
+
+    for (const identityMode of ["email", "fingerprint"] as const) {
+      const sharedEmail = identityMode === "email" ? "same@example.com" : undefined;
+      const sharedFp = identityMode === "fingerprint" ? "fp-claude-shared" : undefined;
+
+      const nativeClaudeAgent = provider({
+        driver: claudeAgentDriver,
+        instanceId: ProviderInstanceId.make("claude"),
+        auth: {
+          status: "authenticated",
+          ...(sharedEmail !== undefined ? { email: "Same@example.com" } : {}),
+        },
+        usageLimits: {
+          checkedAt: "2026-09-03T11:00:00.000Z",
+          ...(sharedFp !== undefined ? { credentialFingerprint: sharedFp } : {}),
+          windows: [{ ...sessionWindow, usedPercent: 40 }],
+        },
+      });
+      const nativeClaudeOther = provider({
+        driver: claudeDriver,
+        instanceId: ProviderInstanceId.make("claude_custom"),
+        auth: {
+          status: "authenticated",
+          ...(sharedEmail !== undefined ? { email: "same@example.com" } : {}),
+        },
+        usageLimits: {
+          checkedAt: "2026-09-03T11:30:00.000Z",
+          ...(sharedFp !== undefined ? { credentialFingerprint: sharedFp } : {}),
+          windows: [{ ...sessionWindow, usedPercent: 85 }],
+        },
+      });
+      const claudeSource = decodeUsageLimitSources([
+        {
+          id: UsageLimitSourceId.make("hub"),
+          kind: "cliproxy" as const,
+          label: "hub",
+          checkedAt: "2026-09-03T11:30:00.000Z",
+          accounts: [
+            {
+              id: "claude-same@example.com.json",
+              driver: claudeDriver,
+              ...(sharedEmail !== undefined ? { email: sharedEmail } : {}),
+              plan: "Claude Subscription",
+              usageLimits: {
+                checkedAt: "2026-09-03T11:30:00.000Z",
+                ...(sharedFp !== undefined ? { credentialFingerprint: sharedFp } : {}),
+                windows: [{ ...sessionWindow, usedPercent: 85 }],
+              },
+            },
+          ],
+        },
+      ]);
+
+      // Native claudeAgent + fresher claude source in both environment orders stay separate in accounts, pools, and reports.
+      for (const presentations of [
+        new Map([
+          [
+            envA,
+            {
+              entry: { target: { label: "Laptop" } },
+              serverConfig: { providers: [nativeClaudeAgent], usageLimitSources: claudeSource },
+            },
+          ],
+        ]),
+        new Map([
+          [
+            envA,
+            {
+              entry: { target: { label: "Laptop" } },
+              serverConfig: { providers: [], usageLimitSources: claudeSource },
+            },
+          ],
+          [
+            envB,
+            {
+              entry: { target: { label: "Desktop" } },
+              serverConfig: { providers: [nativeClaudeAgent] },
+            },
+          ],
+        ]),
+      ]) {
+        const accounts = collectLimitAccounts(presentations, now);
+        expect(accounts, `${identityMode} accounts stay distinct`).toHaveLength(2);
+        expect(
+          accounts
+            .map((a) => [a.driver, a.usageProviderKind, a.limits.windows[0]?.usedPercent])
+            .sort(),
+        ).toEqual([
+          ["claude", "claude", 85],
+          ["claudeAgent", "claude", 40],
+        ]);
+        const agentAccount = accounts.find((a) => a.driver === claudeAgentDriver);
+        const claudeAccount = accounts.find((a) => a.driver === claudeDriver);
+        expect(agentAccount?.redeem?.input).toEqual({ instanceId: "claude" });
+        expect(claudeAccount?.key).toContain("hub:claude-same@example.com.json");
+
+        const pools = collectLimitPools(accounts, now);
+        expect(pools, `${identityMode} pools stay partitioned by routing driver`).toHaveLength(2);
+        expect(pools.map((p) => [p.driver, p.usageProviderKind, p.accounts.length]).sort()).toEqual(
+          [
+            ["claude", "claude", 1],
+            ["claudeAgent", "claude", 1],
+          ],
+        );
+      }
+
+      // Native claudeAgent + native claude in both orders stay separate in accounts, pools, and selected reports.
+      for (const orderedProviders of [
+        [nativeClaudeAgent, nativeClaudeOther],
+        [nativeClaudeOther, nativeClaudeAgent],
+      ]) {
+        const accounts = collectLimitAccounts(
+          new Map([
+            [
+              envA,
+              {
+                entry: { target: { label: "Laptop" } },
+                serverConfig: { providers: orderedProviders },
+              },
+            ],
+          ]),
+          now,
+        );
+        expect(accounts).toHaveLength(2);
+        expect(collectLimitPools(accounts, now)).toHaveLength(2);
+
+        const agentReport = collectProviderUsageLimits(
+          nativeClaudeAgent.instanceId,
+          orderedProviders,
+          claudeSource,
+          now,
+        );
+        expect(agentReport?.accounts.map((a) => [a.id, a.driver])).toEqual([
+          ["claude", "claudeAgent"],
+        ]);
+
+        const claudeReport = collectProviderUsageLimits(
+          nativeClaudeOther.instanceId,
+          orderedProviders,
+          claudeSource,
+          now,
+        );
+        expect(claudeReport?.accounts.map((a) => [a.id, a.driver])).toEqual([
+          ["claude_custom", "claude"],
+        ]);
+      }
+    }
+
+    // Same-driver built-in Claude (claudeAgent native + claudeAgent hub, including equal timestamps) still merges.
+    const builtInNative = provider({
+      driver: claudeAgentDriver,
+      instanceId: ProviderInstanceId.make("claude"),
+      auth: { status: "authenticated", email: "same@example.com" },
+      usageLimits: {
+        checkedAt: "2026-09-03T11:30:00.000Z",
+        windows: [{ ...sessionWindow, usedPercent: 40 }],
+      },
+    });
+    const builtInHub = decodeUsageLimitSources([
+      {
+        id: UsageLimitSourceId.make("hub"),
+        kind: "cliproxy" as const,
+        label: "hub",
+        checkedAt: "2026-09-03T11:30:00.000Z",
+        accounts: [
+          {
+            id: "claude-same@example.com.json",
+            driver: claudeAgentDriver,
+            email: "same@example.com",
+            usageLimits: {
+              checkedAt: "2026-09-03T11:30:00.000Z",
+              windows: [{ ...sessionWindow, usedPercent: 10 }],
+            },
+          },
+        ],
+      },
+    ]);
+    const builtInAccounts = collectLimitAccounts(
+      new Map([
+        [
+          envA,
+          {
+            entry: { target: { label: "Laptop" } },
+            serverConfig: { providers: [builtInNative], usageLimitSources: builtInHub },
+          },
+        ],
+      ]),
+      now,
+    );
+    expect(builtInAccounts).toHaveLength(1);
+    expect(builtInAccounts[0]).toMatchObject({
+      key: "env-a:claude",
+      driver: "claudeAgent",
+      usageProviderKind: "claude",
+      redeem: { environmentId: envA, input: { instanceId: "claude" } },
+    });
+    expect(builtInAccounts[0]?.limits.windows[0]?.usedPercent).toBe(40);
+    expect(collectLimitPools(builtInAccounts, now)).toHaveLength(1);
+
+    // Devin vs generic ACP (same driver, different usageProviderKind) and distinct Devin drivers stay separate in both orders.
+    const devinAcp = provider({
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "devin",
+      instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+      auth: { status: "authenticated", email: "shared@example.com" },
+      usageLimits: {
+        checkedAt: "2026-09-03T11:30:00.000Z",
+        windows: [{ ...sessionWindow, id: "devin-daily", usedPercent: 25 }],
+      },
+    });
+    const genericAcp = provider({
+      driver: ProviderDriverKind.make("acpRegistry"),
+      usageProviderKind: "acpRegistry",
+      instanceId: ProviderInstanceId.make("acpRegistry_generic"),
+      auth: { status: "authenticated", email: "shared@example.com" },
+      usageLimits: {
+        checkedAt: "2026-09-03T11:35:00.000Z",
+        windows: [{ ...sessionWindow, id: "primary", usedPercent: 60 }],
+      },
+    });
+    const directDevinDriver = provider({
+      driver: ProviderDriverKind.make("devin"),
+      usageProviderKind: "devin",
+      instanceId: ProviderInstanceId.make("devin_direct"),
+      auth: { status: "authenticated", email: "shared@example.com" },
+      usageLimits: {
+        checkedAt: "2026-09-03T11:40:00.000Z",
+        windows: [{ ...sessionWindow, id: "devin-daily", usedPercent: 75 }],
+      },
+    });
+    for (const ordered of [
+      [devinAcp, genericAcp, directDevinDriver],
+      [directDevinDriver, genericAcp, devinAcp],
+    ]) {
+      const acpAccounts = collectLimitAccounts(
+        new Map([
+          [
+            envA,
+            {
+              entry: { target: { label: "Laptop" } },
+              serverConfig: { providers: ordered },
+            },
+          ],
+        ]),
+        now,
+      );
+      expect(acpAccounts).toHaveLength(3);
+      expect(collectLimitPools(acpAccounts, now)).toHaveLength(3);
+    }
   });
 });

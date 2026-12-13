@@ -1019,12 +1019,13 @@ function ThreadDetailBody(
   if (usageLimitsPanel !== null && usageLimitsPanel.key !== usageLimitsKey) {
     setUsageLimitsPanel(null);
   }
+  const usageLimitSources = props.serverConfig?.usageLimitSources ?? [];
   const usageLimitsReport =
     usageLimitsPanel !== null && usageLimitsPanel.key === usageLimitsKey
       ? collectProviderUsageLimits(
           props.selectedThread.modelSelection.instanceId,
           props.serverConfig?.providers ?? [],
-          props.serverConfig?.usageLimitSources ?? [],
+          usageLimitSources,
           usageLimitsPanel.now,
         )
       : null;
@@ -1761,6 +1762,7 @@ function ThreadDetailBody(
                       >
                         <ComposerUsageLimits
                           report={usageLimitsReport}
+                          sources={usageLimitSources}
                           environmentId={props.environmentId}
                           maxHeight={usageLimitsMaxHeight}
                           onClose={dismissUsageLimits}

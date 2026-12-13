@@ -15,6 +15,7 @@ import {
   type ServerProviderUsageWindow,
   type UsageLimitSourceSnapshot,
   type UsageLimitSourceSnapshots,
+  UsageProviderKind,
 } from "@egresscode/contracts";
 
 import * as DateTime from "effect/DateTime";
@@ -36,6 +37,7 @@ export function exhaustedUsageWindow(
 ) {
   const windows = provider?.usageLimits?.windows ?? [];
   const exhausted = windows.filter((window) => {
+    if (isAdvisoryDevinPlanWindow(provider, window.id)) return false;
     if (!((window.usedPercent ?? 0) >= 100)) return false;
     if (model !== undefined && window.modelIds && !window.modelIds.includes(model)) return false;
     if (
@@ -94,6 +96,62 @@ export interface UsageLimitBreakerEntry {
 export const USAGE_LIMIT_INSTANCE_SCOPE = "instance";
 export const DEVIN_RATE_LIMIT_WINDOW_ID = "devin-rate-limit";
 
+const DEVIN_DAILY_WINDOW_ID = "devin-daily";
+const DEVIN_WEEKLY_WINDOW_ID = "devin-weekly";
+const DEVIN_USAGE_WINDOW_IDS: ReadonlySet<string> = new Set([
+  DEVIN_DAILY_WINDOW_ID,
+  DEVIN_WEEKLY_WINDOW_ID,
+  DEVIN_RATE_LIMIT_WINDOW_ID,
+]);
+const USAGE_PROVIDER_KINDS: ReadonlySet<string> = new Set(UsageProviderKind.literals);
+
+function isAdvisoryDevinPlanWindow(
+  provider: ServerProvider | undefined,
+  windowId: string,
+): boolean {
+  if (
+    provider?.driver !== "acpRegistry" ||
+    (windowId !== DEVIN_DAILY_WINDOW_ID && windowId !== DEVIN_WEEKLY_WINDOW_ID)
+  ) {
+    return false;
+  }
+  return (
+    usageLimitProviderKind(
+      provider.driver,
+      provider.usageLimits?.windows,
+      provider.instanceId,
+      provider.usageProviderKind,
+    ) === "devin"
+  );
+}
+
+/** Resolves the Usage provider kind while keeping actual routing drivers intact. */
+export function usageLimitProviderKind(
+  driver: ServerProvider["driver"] | string,
+  windows?: ReadonlyArray<Pick<ServerProviderUsageWindow, "id">> | null,
+  instanceId?: ProviderInstanceId | string | null,
+  usageProviderKind?: UsageProviderKind | null,
+): UsageProviderKind | null {
+  if (driver === "claudeAgent") return "claude";
+  if (driver === "acpRegistry") {
+    if (usageProviderKind !== undefined && usageProviderKind !== null) {
+      return usageProviderKind;
+    }
+    if (windows?.some((window) => DEVIN_USAGE_WINDOW_IDS.has(window.id))) {
+      return "devin";
+    }
+    if (
+      instanceId !== undefined &&
+      instanceId !== null &&
+      (instanceId === "acpRegistry_devin" || instanceId.startsWith("acpRegistry_devin_"))
+    ) {
+      return "devin";
+    }
+    return "acpRegistry";
+  }
+  return USAGE_PROVIDER_KINDS.has(driver) ? (driver as UsageProviderKind) : null;
+}
+
 export interface UsageLimitCircuitBreaker {
   recordFailure(input: {
     readonly instanceId: ProviderInstanceId;
@@ -123,6 +181,7 @@ function applicableProviderBucketIds(
   if (!provider?.usageLimits?.windows.length) return [];
   return provider.usageLimits.windows
     .filter((window) => {
+      if (isAdvisoryDevinPlanWindow(provider, window.id)) return false;
       if (model && window.modelIds && !window.modelIds.includes(model)) return false;
       if (model && window.providerIds && !window.providerIds.includes(model.split("/")[0] ?? "")) {
         return false;
@@ -472,20 +531,34 @@ export function collectExternalUsageLinks(
   return [...links.values()];
 }
 
+function encodeIdentityComponent(value: string): string {
+  return value.replaceAll("%", "%25").replaceAll(":", "%3A");
+}
+
+function encodeTupleKey(tag: string, ...parts: readonly string[]): string {
+  return JSON.stringify([tag, ...parts]);
+}
+
 function accountKey(
   driver: ServerProvider["driver"],
   email: string | undefined,
   limits?: ServerProviderUsageLimits,
+  instanceId?: ProviderInstanceId,
+  usageProviderKind?: UsageProviderKind,
 ): string | null {
+  const kind =
+    usageLimitProviderKind(driver, limits?.windows, instanceId, usageProviderKind) ?? driver;
   const normalizedEmail = email?.trim().toLowerCase();
-  if (normalizedEmail) return `${driver}:${normalizedEmail}`;
+  if (normalizedEmail) return encodeTupleKey("acct-email", driver, kind, normalizedEmail);
   return limits?.credentialFingerprint
-    ? `${driver}:credential:${limits.credentialFingerprint}`
+    ? encodeTupleKey("acct-cred", driver, kind, limits.credentialFingerprint)
     : null;
 }
 
 interface AccountReport {
   readonly driver: ServerProvider["driver"];
+  readonly usageProviderKind?: UsageProviderKind | undefined;
+  readonly instanceId?: ProviderInstanceId | undefined;
   readonly email?: string | undefined;
   readonly workspaceId?: string | undefined;
   readonly usageLimits?: ServerProviderUsageLimits | undefined;
@@ -493,49 +566,599 @@ interface AccountReport {
 
 const nativeReport = (provider: ServerProvider): AccountReport => ({
   driver: provider.driver,
+  usageProviderKind: provider.usageProviderKind,
+  instanceId: provider.instanceId,
   email: provider.auth.email,
   workspaceId: provider.auth.workspaceId,
   usageLimits: provider.usageLimits,
 });
 
+interface DevinIdentityEntry {
+  readonly email: string | undefined;
+  readonly fingerprint: string | undefined;
+  readonly workspaceId: string | undefined;
+}
+
+function devinIdentityEntry(report: AccountReport): DevinIdentityEntry {
+  return {
+    email: report.email?.trim().toLowerCase() || undefined,
+    fingerprint: report.usageLimits?.credentialFingerprint || undefined,
+    workspaceId: report.workspaceId || undefined,
+  };
+}
+
 // Include every enabled login, even unreadable workspaces.
 function accountKeyResolver(reports: Iterable<AccountReport>) {
   const workspaces = new Map<string, Set<string>>();
+  const devinByEmail = new Map<string, DevinIdentityEntry[]>();
+  const devinByFingerprint = new Map<string, DevinIdentityEntry[]>();
   for (const report of reports) {
-    const key = accountKey(report.driver, report.email, report.usageLimits);
+    const scope =
+      usageLimitProviderKind(
+        report.driver,
+        report.usageLimits?.windows,
+        report.instanceId,
+        report.usageProviderKind,
+      ) ?? report.driver;
+    if (scope === "devin") {
+      const entry = devinIdentityEntry(report);
+      if (entry.email) {
+        const emailKey = encodeTupleKey(report.driver, entry.email);
+        const list = devinByEmail.get(emailKey);
+        if (list) list.push(entry);
+        else devinByEmail.set(emailKey, [entry]);
+      }
+      if (entry.fingerprint) {
+        const fingerprintKey = encodeTupleKey(report.driver, entry.fingerprint);
+        const list = devinByFingerprint.get(fingerprintKey);
+        if (list) list.push(entry);
+        else devinByFingerprint.set(fingerprintKey, [entry]);
+      }
+      continue;
+    }
+    const key = accountKey(
+      report.driver,
+      report.email,
+      report.usageLimits,
+      report.instanceId,
+      report.usageProviderKind,
+    );
     if (key && report.workspaceId) {
       workspaces.set(key, (workspaces.get(key) ?? new Set()).add(report.workspaceId));
     }
   }
   return (report: AccountReport): string | null => {
-    const key = accountKey(report.driver, report.email, report.usageLimits);
+    const scope =
+      usageLimitProviderKind(
+        report.driver,
+        report.usageLimits?.windows,
+        report.instanceId,
+        report.usageProviderKind,
+      ) ?? report.driver;
+    if (scope === "devin") {
+      const entry = devinIdentityEntry(report);
+      if (!entry.email && !entry.fingerprint) return null;
+      let email = entry.email;
+      let fingerprint = entry.fingerprint;
+      let workspaceId = entry.workspaceId;
+
+      if (email === undefined && fingerprint !== undefined) {
+        const emails = new Set<string>();
+        for (const candidate of devinByFingerprint.get(
+          encodeTupleKey(report.driver, fingerprint),
+        ) ?? []) {
+          if (
+            workspaceId !== undefined &&
+            candidate.workspaceId !== undefined &&
+            candidate.workspaceId !== workspaceId
+          ) {
+            continue;
+          }
+          if (candidate.email !== undefined) emails.add(candidate.email);
+        }
+        if (emails.size > 1) return null;
+        if (emails.size === 1) email = [...emails][0];
+      } else if (fingerprint === undefined && email !== undefined) {
+        const fingerprints = new Set<string>();
+        for (const candidate of devinByEmail.get(encodeTupleKey(report.driver, email)) ?? []) {
+          if (
+            workspaceId !== undefined &&
+            candidate.workspaceId !== undefined &&
+            candidate.workspaceId !== workspaceId
+          ) {
+            continue;
+          }
+          if (candidate.fingerprint !== undefined) fingerprints.add(candidate.fingerprint);
+        }
+        if (fingerprints.size > 1) return null;
+        if (fingerprints.size === 1) fingerprint = [...fingerprints][0];
+      }
+
+      if (workspaceId === undefined) {
+        const knownWorkspaces = new Set<string>();
+        const candidates = [
+          ...(email !== undefined
+            ? (devinByEmail.get(encodeTupleKey(report.driver, email)) ?? [])
+            : []),
+          ...(fingerprint !== undefined
+            ? (devinByFingerprint.get(encodeTupleKey(report.driver, fingerprint)) ?? [])
+            : []),
+        ];
+        for (const candidate of candidates) {
+          if (email !== undefined && candidate.email !== undefined && candidate.email !== email) {
+            continue;
+          }
+          if (
+            fingerprint !== undefined &&
+            candidate.fingerprint !== undefined &&
+            candidate.fingerprint !== fingerprint
+          ) {
+            continue;
+          }
+          if (candidate.workspaceId !== undefined) knownWorkspaces.add(candidate.workspaceId);
+        }
+        if (knownWorkspaces.size > 1) return null;
+        if (knownWorkspaces.size === 1) workspaceId = [...knownWorkspaces][0];
+      }
+
+      return encodeTupleKey(
+        "devin",
+        report.driver,
+        email ?? "",
+        fingerprint ?? "",
+        workspaceId ?? "",
+      );
+    }
+    const key = accountKey(
+      report.driver,
+      report.email,
+      report.usageLimits,
+      report.instanceId,
+      report.usageProviderKind,
+    );
     if (!key) return null;
-    if (report.workspaceId) return `${key}:${report.workspaceId}`;
+    if (report.workspaceId) return encodeTupleKey("acct-ws", key, report.workspaceId);
     const known = workspaces.get(key);
     if (!known) return key;
-    return known.size === 1 ? `${key}:${[...known][0]}` : null;
+    return known.size === 1 ? encodeTupleKey("acct-ws", key, [...known][0]!) : null;
   };
 }
 
 const hubAccountName = (account: { readonly id: string }) => account.id.replace(/\.json$/i, "");
 
+type HubIdentity =
+  | { readonly kind: "remote"; readonly endpoint: string }
+  | {
+      readonly kind: "local";
+      readonly environmentId: EnvironmentId | undefined;
+      readonly sourceId: string;
+    };
+
+const REMOTE_ENDPOINT_PARTS_RE = /^(https?:\/\/(?:\[[\da-f:.]+\]|[^:/?#@]+)(?::\d+)?)(\/.*)?$/i;
+
 // Source ids are environment-local, so only a remote endpoint names the same hub across environments.
-function hubIdentity(environmentId: EnvironmentId, source: UsageLimitSourceSnapshot): string {
+function resolveHubIdentity(
+  environmentId: EnvironmentId | undefined,
+  source: UsageLimitSourceSnapshot,
+): HubIdentity {
   // The server supplies canonical endpoints; native URL polyfills can misparse IPv6 hosts.
   const endpoint = source.endpoint;
-  const host = endpoint?.match(/^https?:\/\/(\[[\da-f:.]+\]|[^:/?#@]+)(?::\d+)?(?:\/|$)/)?.[1];
+  const host = endpoint?.match(/^https?:\/\/(\[[\da-f:.]+\]|[^:/?#@]+)(?::\d+)?(?:\/|$)/i)?.[1];
   const local =
     !host ||
     isLocalLoopbackHost(host) ||
     isWildcardHost(host) ||
     // Each machine resolves these to itself too; shared host classification leaves them out.
     /\.localhost\.*$|^\[::ffff:(?:127\.|7f[\da-f]{2}:)/i.test(host);
-  return endpoint && !local ? endpoint : `${environmentId}:${source.id}`;
+  if (endpoint && !local) return { kind: "remote", endpoint };
+  return { kind: "local", environmentId, sourceId: String(source.id) };
+}
+
+function formatRemoteHubAccountPublicId(
+  endpoint: string,
+  account: Pick<UsageLimitSourceSnapshot["accounts"][number], "id" | "workspaceId">,
+): string {
+  const match = endpoint.match(REMOTE_ENDPOINT_PARTS_RE);
+  const origin = match?.[1];
+  const path = match?.[2] ?? "";
+  const prefix =
+    origin !== undefined
+      ? path.length > 0
+        ? `${origin}${encodeIdentityComponent(path)}`
+        : origin
+      : encodeIdentityComponent(endpoint);
+  const accountPart = encodeIdentityComponent(account.id);
+  const workspacePart = account.workspaceId
+    ? `:${encodeIdentityComponent(account.workspaceId)}`
+    : "";
+  // Bare origins without a port/path can collide with `:port` or `:port/path` when a workspace follows.
+  const disambiguatePort =
+    origin !== undefined &&
+    path.length === 0 &&
+    !/:\d+$/.test(origin) &&
+    Boolean(account.workspaceId) &&
+    /^\d+(?:\/|$)/.test(accountPart);
+  return `${prefix}:${disambiguatePort ? ":" : ""}${accountPart}${workspacePart}`;
+}
+
+function hubPublicPrefix(hub: Extract<HubIdentity, { readonly kind: "local" }>): string {
+  return hub.environmentId !== undefined
+    ? `${encodeIdentityComponent(String(hub.environmentId))}:${encodeIdentityComponent(hub.sourceId)}`
+    : encodeIdentityComponent(hub.sourceId);
+}
+
+function nativePoolPublicKey(environmentId: EnvironmentId, instanceId: ProviderInstanceId): string {
+  return `${encodeIdentityComponent(String(environmentId))}:${encodeIdentityComponent(String(instanceId))}`;
+}
+
+function nativeFallbackGroupKey(
+  driver: ServerProvider["driver"],
+  resolvedKind: UsageProviderKind | null,
+  environmentId: EnvironmentId | undefined,
+  instanceId: ProviderInstanceId,
+): string {
+  return encodeTupleKey(
+    "native",
+    driver,
+    resolvedKind ?? driver,
+    environmentId === undefined ? "" : String(environmentId),
+    String(instanceId),
+  );
+}
+
+function sourceFallbackGroupKey(
+  driver: ServerProvider["driver"],
+  resolvedKind: UsageProviderKind | null,
+  environmentId: EnvironmentId | undefined,
+  source: UsageLimitSourceSnapshot,
+  account: Pick<UsageLimitSourceSnapshot["accounts"][number], "id" | "workspaceId">,
+): string {
+  const hub = resolveHubIdentity(environmentId, source);
+  const kind = resolvedKind ?? driver;
+  if (hub.kind === "remote") {
+    return encodeTupleKey(
+      "source-remote",
+      driver,
+      kind,
+      hub.endpoint,
+      account.id,
+      account.workspaceId ?? "",
+    );
+  }
+  return encodeTupleKey(
+    "source-local",
+    driver,
+    kind,
+    environmentId === undefined ? "" : String(environmentId),
+    String(source.id),
+    account.id,
+    account.workspaceId ?? "",
+  );
+}
+
+function sourceAccountPublicId(
+  scopePrefix: string,
+  account: Pick<UsageLimitSourceSnapshot["accounts"][number], "id" | "workspaceId">,
+): string {
+  const accountPart = encodeIdentityComponent(account.id);
+  const workspacePart = account.workspaceId
+    ? `:${encodeIdentityComponent(account.workspaceId)}`
+    : "";
+  return `${scopePrefix}:${accountPart}${workspacePart}`;
+}
+
+function sourceReportAccountPublicId(
+  sourceId: UsageLimitSourceSnapshot["id"] | string,
+  account: Pick<UsageLimitSourceSnapshot["accounts"][number], "id" | "workspaceId">,
+): string {
+  return sourceAccountPublicId(encodeIdentityComponent(String(sourceId)), account);
+}
+
+function sourcePoolPublicKey(
+  resolvedKind: UsageProviderKind | null,
+  resolvedIdentity: string | null,
+  environmentId: EnvironmentId,
+  source: UsageLimitSourceSnapshot,
+  account: UsageLimitSourceSnapshot["accounts"][number],
+): string {
+  // A resolved account already has an identity; its public key must stay distinct from others'.
+  let base: string;
+  if (resolvedIdentity !== null) {
+    base = sourceAccountPublicId(
+      `${encodeIdentityComponent(String(environmentId))}:${encodeIdentityComponent(String(source.id))}`,
+      account,
+    );
+  } else {
+    const hub = resolveHubIdentity(environmentId, source);
+    base =
+      hub.kind === "remote"
+        ? formatRemoteHubAccountPublicId(hub.endpoint, account)
+        : sourceAccountPublicId(hubPublicPrefix(hub), account);
+  }
+  return resolvedKind === "devin" ? `devin:${base}` : base;
+}
+
+export type UsageLimitReadingState = "readable" | "prunedEmpty" | "diagnostic";
+
+function classifyUsageLimitReading(
+  rawLimits: ServerProviderUsageLimits,
+  prunedLimits: ServerProviderUsageLimits,
+): UsageLimitReadingState {
+  if (limitsNotice(prunedLimits) === null) return "readable";
+  if (
+    rawLimits.unavailable === undefined &&
+    prunedLimits.windows.length === 0 &&
+    (rawLimits.windows.length > 0 || rawLimits.resetCredits !== undefined)
+  ) {
+    return "prunedEmpty";
+  }
+  return "diagnostic";
+}
+
+function nonEmptyText(value: string | undefined): string | undefined {
+  return value !== undefined && value.trim().length > 0 ? value : undefined;
+}
+
+function nonBlankTrimmed(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed && trimmed.length > 0 ? trimmed : undefined;
+}
+
+function redeemableHubCreditId(
+  resetCredits: ServerProviderUsageLimits["resetCredits"],
+): string | undefined {
+  return resetCredits !== undefined && resetCredits.availableCount > 0
+    ? nonEmptyText(resetCredits.nextCreditId)
+    : undefined;
+}
+
+function checkedAtMillis(checkedAt: string): number {
+  const ms = Date.parse(checkedAt);
+  return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
+}
+
+interface DevinTieBreak {
+  readonly isNative: boolean;
+  readonly stableParts: readonly string[];
+}
+
+function compareDevinTieBreak(left: DevinTieBreak, right: DevinTieBreak): number {
+  if (left.isNative !== right.isNative) return left.isNative ? -1 : 1;
+  const minLen = Math.min(left.stableParts.length, right.stableParts.length);
+  for (let i = 0; i < minLen; i++) {
+    if (left.stableParts[i]! < right.stableParts[i]!) return -1;
+    if (left.stableParts[i]! > right.stableParts[i]!) return 1;
+  }
+  return left.stableParts.length - right.stableParts.length;
+}
+
+function nativeDevinTieBreak(
+  instanceId: ProviderInstanceId,
+  environmentId?: EnvironmentId,
+): DevinTieBreak {
+  return {
+    isNative: true,
+    stableParts:
+      environmentId === undefined
+        ? [String(instanceId)]
+        : [String(environmentId), String(instanceId)],
+  };
+}
+
+function sourceDevinTieBreak(
+  source: Pick<UsageLimitSourceSnapshot, "id">,
+  account: Pick<UsageLimitSourceSnapshot["accounts"][number], "id" | "workspaceId">,
+  environmentId?: EnvironmentId,
+): DevinTieBreak {
+  const base = [String(source.id), account.id, account.workspaceId ?? ""];
+  return {
+    isNative: false,
+    stableParts: environmentId === undefined ? base : [String(environmentId), ...base],
+  };
+}
+
+interface DatedDevinCandidate<T> {
+  readonly value: T;
+  readonly checkedAtMs: number;
+  readonly tieBreak: DevinTieBreak;
+}
+
+function pickFresherDevinCandidate<T>(
+  previous: DatedDevinCandidate<T> | null,
+  next: DatedDevinCandidate<T> | null,
+): DatedDevinCandidate<T> | null {
+  if (next === null) return previous;
+  if (previous === null) return next;
+  if (next.checkedAtMs !== previous.checkedAtMs) {
+    return next.checkedAtMs > previous.checkedAtMs ? next : previous;
+  }
+  return compareDevinTieBreak(next.tieBreak, previous.tieBreak) < 0 ? next : previous;
+}
+
+function resolveEvaluationTimeMs(now: number | undefined): number {
+  return now !== undefined && Number.isFinite(now)
+    ? now
+    : DateTime.toEpochMillis(DateTime.nowUnsafe());
+}
+
+function isOperationalFailureWindow(
+  window: Pick<ServerProviderUsageWindow, "id">,
+  usageProviderKind: UsageProviderKind | null,
+): boolean {
+  return usageProviderKind === "devin" && window.id === DEVIN_RATE_LIMIT_WINDOW_ID;
+}
+
+function isOperationalFailureActive(
+  window: ServerProviderUsageWindow,
+  evaluationMs: number,
+): boolean {
+  if (!(window.usedPercent >= 100)) return false;
+  const resetsAt = resetMillis(window);
+  return resetsAt === null || resetsAt > evaluationMs;
+}
+
+function sortUsageWindows(
+  windows: Iterable<ServerProviderUsageWindow>,
+): ReadonlyArray<ServerProviderUsageWindow> {
+  return [...windows].sort(
+    (left, right) =>
+      WINDOW_KIND_ORDER[left.kind] - WINDOW_KIND_ORDER[right.kind] ||
+      left.id.localeCompare(right.id),
+  );
+}
+
+function combineActiveOperationalFailures(
+  windows: ReadonlyArray<ServerProviderUsageWindow>,
+  evaluationMs: number,
+  usageProviderKind: UsageProviderKind | null,
+): ServerProviderUsageWindow | undefined {
+  const active = windows.filter(
+    (window) =>
+      isOperationalFailureWindow(window, usageProviderKind) &&
+      isOperationalFailureActive(window, evaluationMs),
+  );
+  if (active.length === 0) return undefined;
+
+  let latest = active[0]!;
+  let latestResetMs = resetMillis(latest);
+  let appliesToWholeInstance = false;
+  const modelIds = new Set<string>();
+
+  for (const entry of active) {
+    const entryResetMs = resetMillis(entry);
+    if (entryResetMs !== null && (latestResetMs === null || entryResetMs > latestResetMs)) {
+      latest = entry;
+      latestResetMs = entryResetMs;
+    } else if (
+      entryResetMs === latestResetMs &&
+      (entry.label < latest.label ||
+        (entry.label === latest.label && (entry.resetsAt ?? "") < (latest.resetsAt ?? "")))
+    ) {
+      latest = entry;
+    }
+    if (entry.modelIds === undefined || entry.modelIds.length === 0) {
+      appliesToWholeInstance = true;
+      continue;
+    }
+    for (const rawModelId of entry.modelIds) {
+      const modelId = rawModelId.trim();
+      if (modelId.length === 0) {
+        appliesToWholeInstance = true;
+      } else {
+        modelIds.add(modelId);
+      }
+    }
+  }
+
+  const scopedModelIds =
+    !appliesToWholeInstance && modelIds.size > 0 ? [...modelIds].sort() : undefined;
+
+  return {
+    id: DEVIN_RATE_LIMIT_WINDOW_ID,
+    kind: "session",
+    label: latest.label,
+    usedPercent: Math.max(...active.map((entry) => entry.usedPercent)),
+    ...(latest.resetsAt === undefined ? {} : { resetsAt: latest.resetsAt }),
+    ...(scopedModelIds === undefined ? {} : { modelIds: scopedModelIds }),
+  };
+}
+
+function pruneExpiredOperationalFailures(
+  limits: ServerProviderUsageLimits,
+  evaluationMs: number,
+  usageProviderKind: UsageProviderKind | null,
+): ServerProviderUsageLimits {
+  if (!limits.windows.some((window) => isOperationalFailureWindow(window, usageProviderKind))) {
+    return limits;
+  }
+  const planWindows = limits.windows.filter(
+    (window) => !isOperationalFailureWindow(window, usageProviderKind),
+  );
+  const mergedFailure = combineActiveOperationalFailures(
+    limits.windows,
+    evaluationMs,
+    usageProviderKind,
+  );
+  const nextWindows =
+    mergedFailure === undefined ? planWindows : sortUsageWindows([...planWindows, mergedFailure]);
+  if (
+    nextWindows.length === limits.windows.length &&
+    nextWindows.every((window, index) => window === limits.windows[index])
+  ) {
+    return limits;
+  }
+  return { ...limits, windows: nextWindows };
+}
+
+function mergeDuplicateUsageLimits(
+  previous: ServerProviderUsageLimits,
+  next: ServerProviderUsageLimits,
+  evaluationMs: number,
+  usageProviderKind: UsageProviderKind | null,
+  tieBreak?: {
+    readonly previous: DevinTieBreak;
+    readonly next: DevinTieBreak;
+  },
+): {
+  readonly winnerIsNext: boolean;
+  readonly limits: ServerProviderUsageLimits;
+} {
+  const prevCheckedAt = checkedAtMillis(previous.checkedAt);
+  const nextCheckedAt = checkedAtMillis(next.checkedAt);
+
+  const prevUsable = limitsNotice(previous) === null;
+  const nextUsable = limitsNotice(next) === null;
+  const prevHasUsablePlan =
+    prevUsable &&
+    previous.windows.some((window) => !isOperationalFailureWindow(window, usageProviderKind));
+  const nextHasUsablePlan =
+    nextUsable &&
+    next.windows.some((window) => !isOperationalFailureWindow(window, usageProviderKind));
+
+  let winnerIsNext: boolean;
+  if (nextHasUsablePlan !== prevHasUsablePlan) {
+    winnerIsNext = nextHasUsablePlan;
+  } else if (nextUsable !== prevUsable) {
+    winnerIsNext = nextUsable;
+  } else if (nextCheckedAt !== prevCheckedAt) {
+    winnerIsNext = nextCheckedAt > prevCheckedAt;
+  } else if (usageProviderKind === "devin" && tieBreak !== undefined) {
+    winnerIsNext = compareDevinTieBreak(tieBreak.next, tieBreak.previous) < 0;
+  } else {
+    winnerIsNext = false;
+  }
+  const planWinner = winnerIsNext ? next : previous;
+
+  const hasAnyOperationalFailure =
+    previous.windows.some((window) => isOperationalFailureWindow(window, usageProviderKind)) ||
+    next.windows.some((window) => isOperationalFailureWindow(window, usageProviderKind));
+  if (!hasAnyOperationalFailure) {
+    return { winnerIsNext, limits: planWinner };
+  }
+
+  const basePlanWindows = planWinner.windows.filter(
+    (window) => !isOperationalFailureWindow(window, usageProviderKind),
+  );
+  const mergedFailure = combineActiveOperationalFailures(
+    [...previous.windows, ...next.windows],
+    evaluationMs,
+    usageProviderKind,
+  );
+  const windows =
+    mergedFailure === undefined
+      ? basePlanWindows
+      : sortUsageWindows([...basePlanWindows, mergedFailure]);
+  if (mergedFailure !== undefined && planWinner.unavailable !== undefined) {
+    const { unavailable: _dropped, ...withoutUnavailable } = planWinner;
+    return { winnerIsNext, limits: { ...withoutUnavailable, windows } };
+  }
+  return { winnerIsNext, limits: { ...planWinner, windows } };
 }
 
 export interface LimitAccount {
   readonly key: string;
   readonly driver: ServerProvider["driver"];
+  readonly usageProviderKind?: UsageProviderKind | null;
   readonly displayName: string | null;
   readonly email: string | undefined;
   readonly plan: string | undefined;
@@ -553,80 +1176,33 @@ export interface LimitAccount {
   readonly limits: ServerProviderUsageLimits;
 }
 
-export function collectLimitAccounts(presentations: LimitPresentations): readonly LimitAccount[] {
-  const accounts = new Map<string, LimitAccount>();
-  const creditSources = new Map<string, LimitAccount>();
-  const hubRedeems = new Map<string, LimitAccount>();
-  const planSources = new Map<string, LimitAccount>();
-  const merge = (key: string, next: LimitAccount) => {
-    // Prefer hub redemption to clear its routing cooldown too; displayed balance still follows the freshest read.
-    const previousHub = hubRedeems.get(key);
-    if (
-      next.redeem &&
-      "sourceId" in next.redeem.input &&
-      (!previousHub || Date.parse(next.limits.checkedAt) > Date.parse(previousHub.limits.checkedAt))
-    ) {
-      hubRedeems.set(key, next);
-    }
-    const previousCredit = creditSources.get(key);
-    if (
-      next.limits.resetCredits &&
-      (!previousCredit ||
-        Date.parse(next.limits.checkedAt) > Date.parse(previousCredit.limits.checkedAt))
-    ) {
-      creditSources.set(key, next);
-    }
-    const previousPlan = planSources.get(key);
-    if (
-      next.plan &&
-      (!previousPlan ||
-        Date.parse(next.limits.checkedAt) > Date.parse(previousPlan.limits.checkedAt))
-    ) {
-      planSources.set(key, next);
-    }
-    const previous = accounts.get(key);
-    if (!previous) {
-      accounts.set(key, next);
-      return;
-    }
-    const fresher = Date.parse(next.limits.checkedAt) > Date.parse(previous.limits.checkedAt);
-    const environments = [
-      ...previous.environments,
-      ...next.environments.filter(
-        (candidate) =>
-          !previous.environments.some((seen) => seen.environmentId === candidate.environmentId),
-      ),
-    ];
-    const winner = fresher ? next : previous;
-    const creditSource = creditSources.get(key);
-    // A hub e-mail names the account better than the driver's default instance name.
-    const hubEmail = [previous, next].some(
-      (account) => account.environments.length === 0 && account.email,
-    );
-    const displayName = previous.displayName ?? next.displayName;
-    accounts.set(key, {
-      ...previous,
-      displayName:
-        hubEmail &&
-        displayName?.toLowerCase() === PROVIDER_DISPLAY_NAMES[previous.driver]?.toLowerCase()
-          ? null
-          : displayName,
-      plan: planSources.get(key)?.plan ?? previous.plan ?? next.plan,
-      accentColor: previous.accentColor ?? next.accentColor,
-      iconUrl: previous.iconUrl ?? next.iconUrl,
-      environments,
-      sourceLabel: environments.length > 0 ? null : (previous.sourceLabel ?? next.sourceLabel),
-      redeem:
-        hubRedeems.get(key)?.redeem ??
-        (creditSource ? creditSource.redeem : (winner.redeem ?? previous.redeem ?? next.redeem)),
-      limits: {
-        ...winner.limits,
-        ...(creditSource?.limits.resetCredits
-          ? { resetCredits: creditSource.limits.resetCredits }
-          : { resetCredits: undefined }),
-      },
-    });
-  };
+export interface DevinUsageLimitReadingVisibility {
+  readonly state: UsageLimitReadingState;
+  readonly hasReadableSibling: boolean;
+  readonly suppressed: boolean;
+}
+
+export interface DevinUsageLimitVisibility {
+  readonly nativeState: (
+    environmentId: EnvironmentId,
+    provider: ServerProvider,
+  ) => DevinUsageLimitReadingVisibility | null;
+  readonly sourceState: (
+    environmentId: EnvironmentId,
+    source: UsageLimitSourceSnapshot,
+    account: UsageLimitSourceSnapshot["accounts"][number],
+  ) => DevinUsageLimitReadingVisibility | null;
+}
+
+/**
+ * Classifies Devin readings across environments using the shared identity resolver so UI notice
+ * collection suppresses pruned-only placeholders beside readable siblings without hiding real diagnostics.
+ */
+export function resolveDevinUsageLimitVisibility(
+  presentations: LimitPresentations,
+  now?: number,
+): DevinUsageLimitVisibility {
+  const evaluationMs = resolveEvaluationTimeMs(now);
   const resolveKey = accountKeyResolver(
     [...presentations.values()].flatMap((presentation) => [
       ...(presentation.serverConfig?.providers ?? [])
@@ -635,13 +1211,943 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
       ...(presentation.serverConfig?.usageLimitSources ?? []).flatMap((source) => source.accounts),
     ]),
   );
+
+  type Entry =
+    | {
+        readonly kind: "native";
+        readonly environmentId: EnvironmentId;
+        readonly provider: ServerProvider;
+        readonly state: UsageLimitReadingState;
+        readonly checkedAtMs: number;
+        readonly tieBreak: DevinTieBreak;
+      }
+    | {
+        readonly kind: "source";
+        readonly environmentId: EnvironmentId;
+        readonly source: UsageLimitSourceSnapshot;
+        readonly account: UsageLimitSourceSnapshot["accounts"][number];
+        readonly state: UsageLimitReadingState;
+        readonly checkedAtMs: number;
+        readonly tieBreak: DevinTieBreak;
+      };
+
+  const groups = new Map<string, Entry[]>();
+  const addEntry = (groupKey: string, entry: Entry) => {
+    const list = groups.get(groupKey);
+    if (list) list.push(entry);
+    else groups.set(groupKey, [entry]);
+  };
+
+  for (const [environmentId, presentation] of presentations) {
+    for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
+      if (!provider.usageLimits) continue;
+      const resolvedKind = usageLimitProviderKind(
+        provider.driver,
+        provider.usageLimits.windows,
+        provider.instanceId,
+        provider.usageProviderKind,
+      );
+      if (resolvedKind !== "devin") continue;
+      const prunedLimits = pruneExpiredOperationalFailures(
+        provider.usageLimits,
+        evaluationMs,
+        resolvedKind,
+      );
+      const state = classifyUsageLimitReading(provider.usageLimits, prunedLimits);
+      const groupKey =
+        resolveKey(nativeReport(provider)) ??
+        nativeFallbackGroupKey(provider.driver, resolvedKind, environmentId, provider.instanceId);
+      addEntry(groupKey, {
+        kind: "native",
+        environmentId,
+        provider,
+        state,
+        checkedAtMs: checkedAtMillis(prunedLimits.checkedAt),
+        tieBreak: nativeDevinTieBreak(provider.instanceId, environmentId),
+      });
+    }
+    for (const source of presentation.serverConfig?.usageLimitSources ?? []) {
+      for (const account of source.accounts) {
+        const resolvedKind = usageLimitProviderKind(
+          account.driver,
+          account.usageLimits.windows,
+          undefined,
+          account.usageProviderKind,
+        );
+        if (resolvedKind !== "devin") continue;
+        const prunedLimits = pruneExpiredOperationalFailures(
+          account.usageLimits,
+          evaluationMs,
+          resolvedKind,
+        );
+        const state = classifyUsageLimitReading(account.usageLimits, prunedLimits);
+        const groupKey =
+          resolveKey(account) ??
+          sourceFallbackGroupKey(account.driver, resolvedKind, environmentId, source, account);
+        addEntry(groupKey, {
+          kind: "source",
+          environmentId,
+          source,
+          account,
+          state,
+          checkedAtMs: checkedAtMillis(prunedLimits.checkedAt),
+          tieBreak: sourceDevinTieBreak(source, account, environmentId),
+        });
+      }
+    }
+  }
+
+  const nativeStates = new Map<
+    EnvironmentId,
+    Map<ServerProvider, DevinUsageLimitReadingVisibility>
+  >();
+  const sourceStates = new Map<
+    EnvironmentId,
+    Map<
+      UsageLimitSourceSnapshot,
+      Map<UsageLimitSourceSnapshot["accounts"][number], DevinUsageLimitReadingVisibility>
+    >
+  >();
+
+  for (const entries of groups.values()) {
+    const hasReadableSibling = entries.some((entry) => entry.state === "readable");
+    let fallbackWinner: Entry | null = null;
+    if (!hasReadableSibling) {
+      const pruned = entries.filter((entry) => entry.state === "prunedEmpty");
+      const prunedNatives = pruned.filter((entry) => entry.kind === "native");
+      const pool = prunedNatives.length > 0 ? prunedNatives : pruned;
+      let best: DatedDevinCandidate<Entry> | null = null;
+      for (const candidate of pool) {
+        best = pickFresherDevinCandidate(best, {
+          value: candidate,
+          checkedAtMs: candidate.checkedAtMs,
+          tieBreak: candidate.tieBreak,
+        });
+      }
+      fallbackWinner = best?.value ?? null;
+    }
+
+    for (const entry of entries) {
+      const visibility: DevinUsageLimitReadingVisibility = {
+        state: entry.state,
+        hasReadableSibling,
+        suppressed:
+          entry.state === "prunedEmpty" && (hasReadableSibling || entry !== fallbackWinner),
+      };
+      if (entry.kind === "native") {
+        let byProvider = nativeStates.get(entry.environmentId);
+        if (!byProvider) {
+          byProvider = new Map();
+          nativeStates.set(entry.environmentId, byProvider);
+        }
+        byProvider.set(entry.provider, visibility);
+      } else {
+        let bySource = sourceStates.get(entry.environmentId);
+        if (!bySource) {
+          bySource = new Map();
+          sourceStates.set(entry.environmentId, bySource);
+        }
+        let byAccount = bySource.get(entry.source);
+        if (!byAccount) {
+          byAccount = new Map();
+          bySource.set(entry.source, byAccount);
+        }
+        byAccount.set(entry.account, visibility);
+      }
+    }
+  }
+
+  return {
+    nativeState: (environmentId, provider) =>
+      nativeStates.get(environmentId)?.get(provider) ?? null,
+    sourceState: (environmentId, source, account) =>
+      sourceStates.get(environmentId)?.get(source)?.get(account) ?? null,
+  };
+}
+
+function attachActiveOperationalFailure(
+  limits: ServerProviderUsageLimits,
+  mergedActiveStop: ServerProviderUsageWindow | undefined,
+  usageProviderKind: UsageProviderKind | null,
+): ServerProviderUsageLimits {
+  const planWindows = limits.windows.filter(
+    (window) => !isOperationalFailureWindow(window, usageProviderKind),
+  );
+  const windows =
+    mergedActiveStop === undefined
+      ? planWindows
+      : sortUsageWindows([...planWindows, mergedActiveStop]);
+  if (
+    windows.length === limits.windows.length &&
+    windows.every((window, index) => window === limits.windows[index])
+  ) {
+    return limits;
+  }
+  return { ...limits, windows };
+}
+
+interface DevinNativeRecord {
+  readonly kind: "native";
+  readonly environmentId: EnvironmentId | undefined;
+  readonly environmentLabel: string | undefined;
+  readonly provider: ServerProvider;
+  readonly resolvedKind: UsageProviderKind | null;
+  readonly rawLimits: ServerProviderUsageLimits;
+  readonly prunedLimits: ServerProviderUsageLimits;
+  readonly state: UsageLimitReadingState;
+  readonly activeStop: ServerProviderUsageWindow | undefined;
+  readonly tieBreak: DevinTieBreak;
+}
+
+interface DevinSourceRecord {
+  readonly kind: "source";
+  readonly environmentId: EnvironmentId | undefined;
+  readonly source: UsageLimitSourceSnapshot;
+  readonly sourceLabel: string;
+  readonly account: UsageLimitSourceSnapshot["accounts"][number];
+  readonly resolvedKind: UsageProviderKind | null;
+  readonly resolvedIdentity: string | null;
+  readonly rawLimits: ServerProviderUsageLimits;
+  readonly prunedLimits: ServerProviderUsageLimits;
+  readonly state: UsageLimitReadingState;
+  readonly activeStop: ServerProviderUsageWindow | undefined;
+  readonly tieBreak: DevinTieBreak;
+}
+
+interface DevinGroupBucket {
+  readonly readableNatives: DevinNativeRecord[];
+  readonly prunedEmptyNatives: DevinNativeRecord[];
+  readonly diagnosticNatives: DevinNativeRecord[];
+  readonly readableSources: DevinSourceRecord[];
+  readonly prunedEmptySources: DevinSourceRecord[];
+  readonly diagnosticSources: DevinSourceRecord[];
+}
+
+function createDevinGroupBucket(): DevinGroupBucket {
+  return {
+    readableNatives: [],
+    prunedEmptyNatives: [],
+    diagnosticNatives: [],
+    readableSources: [],
+    prunedEmptySources: [],
+    diagnosticSources: [],
+  };
+}
+
+function addDevinNativeRecord(group: DevinGroupBucket, record: DevinNativeRecord): void {
+  if (record.state === "readable") group.readableNatives.push(record);
+  else if (record.state === "prunedEmpty") group.prunedEmptyNatives.push(record);
+  else group.diagnosticNatives.push(record);
+}
+
+function addDevinSourceRecord(group: DevinGroupBucket, record: DevinSourceRecord): void {
+  if (record.state === "readable") group.readableSources.push(record);
+  else if (record.state === "prunedEmpty") group.prunedEmptySources.push(record);
+  else group.diagnosticSources.push(record);
+}
+
+function collectGroupActiveStop(
+  group: DevinGroupBucket,
+  evaluationMs: number,
+): ServerProviderUsageWindow | undefined {
+  const activeStops: ServerProviderUsageWindow[] = [];
+  for (const record of [
+    ...group.readableNatives,
+    ...group.readableSources,
+    ...group.diagnosticNatives,
+    ...group.diagnosticSources,
+  ]) {
+    if (record.activeStop !== undefined) {
+      activeStops.push(record.activeStop);
+    }
+  }
+  return combineActiveOperationalFailures(activeStops, evaluationMs, "devin");
+}
+
+type DevinRedeemTarget =
+  | { readonly kind: "native"; readonly record: DevinNativeRecord }
+  | {
+      readonly kind: "hub";
+      readonly record: DevinSourceRecord;
+      readonly creditId: string;
+    };
+
+interface DevinConsolidatedSelection {
+  readonly winningNative: DevinNativeRecord | null;
+  readonly nativeFallback: DevinNativeRecord | null;
+  readonly winningSource: DevinSourceRecord | null;
+  readonly driver: ServerProvider["driver"];
+  readonly resolvedKind: UsageProviderKind | null;
+  readonly displayName: string | undefined;
+  readonly accentColor: string | undefined;
+  readonly iconUrl: string | undefined;
+  readonly email: string | undefined;
+  readonly plan: string | undefined;
+  readonly hasHubEmail: boolean;
+  readonly environments: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly label: string;
+  }>;
+  readonly redeemTarget: DevinRedeemTarget | null;
+  readonly limits: ServerProviderUsageLimits;
+}
+
+function consolidateDevinSelection(
+  routingNatives: readonly DevinNativeRecord[],
+  routingSources: readonly DevinSourceRecord[],
+  metaNatives: readonly DevinNativeRecord[],
+  metaSources: readonly DevinSourceRecord[],
+  mergedActiveStop: ServerProviderUsageWindow | undefined,
+  evaluationMs: number,
+  activeStopOnlyDiagnostic: boolean,
+): DevinConsolidatedSelection {
+  let winningNative: DevinNativeRecord | null = null;
+  let winningSource: DevinSourceRecord | null = null;
+  let combinedLimits: ServerProviderUsageLimits;
+
+  if (activeStopOnlyDiagnostic) {
+    if (routingNatives.length > 0) {
+      let best: DatedDevinCandidate<DevinNativeRecord> | null = null;
+      for (const record of routingNatives) {
+        best = pickFresherDevinCandidate(best, {
+          value: record,
+          checkedAtMs: checkedAtMillis(record.rawLimits.checkedAt),
+          tieBreak: record.tieBreak,
+        });
+      }
+      winningNative = best!.value;
+      const { unavailable: _dropped, ...withoutUnavailable } = winningNative.rawLimits;
+      combinedLimits = {
+        ...withoutUnavailable,
+        windows: mergedActiveStop ? [mergedActiveStop] : [],
+      };
+    } else {
+      let best: DatedDevinCandidate<DevinSourceRecord> | null = null;
+      for (const record of routingSources) {
+        best = pickFresherDevinCandidate(best, {
+          value: record,
+          checkedAtMs: checkedAtMillis(record.rawLimits.checkedAt),
+          tieBreak: record.tieBreak,
+        });
+      }
+      winningSource = best!.value;
+      const { unavailable: _dropped, ...withoutUnavailable } = winningSource.rawLimits;
+      combinedLimits = {
+        ...withoutUnavailable,
+        windows: mergedActiveStop ? [mergedActiveStop] : [],
+      };
+    }
+  } else if (routingNatives.length > 0) {
+    winningNative = routingNatives[0]!;
+    combinedLimits = winningNative.prunedLimits;
+    let combinedTieBreak = winningNative.tieBreak;
+    for (const record of routingNatives.slice(1)) {
+      const merged = mergeDuplicateUsageLimits(
+        combinedLimits,
+        record.prunedLimits,
+        evaluationMs,
+        record.resolvedKind ?? winningNative.resolvedKind,
+        { previous: combinedTieBreak, next: record.tieBreak },
+      );
+      if (merged.winnerIsNext) {
+        winningNative = record;
+        combinedTieBreak = record.tieBreak;
+      }
+      combinedLimits = merged.limits;
+    }
+    for (const record of routingSources) {
+      const merged = mergeDuplicateUsageLimits(
+        combinedLimits,
+        record.prunedLimits,
+        evaluationMs,
+        record.resolvedKind ?? winningNative.resolvedKind,
+        { previous: combinedTieBreak, next: record.tieBreak },
+      );
+      if (merged.winnerIsNext) {
+        combinedTieBreak = record.tieBreak;
+      }
+      combinedLimits = merged.limits;
+    }
+    if (mergedActiveStop !== undefined) {
+      combinedLimits = attachActiveOperationalFailure(combinedLimits, mergedActiveStop, "devin");
+    }
+  } else {
+    winningSource = routingSources[0]!;
+    combinedLimits = winningSource.prunedLimits;
+    let combinedTieBreak = winningSource.tieBreak;
+    for (const record of routingSources.slice(1)) {
+      const merged = mergeDuplicateUsageLimits(
+        combinedLimits,
+        record.prunedLimits,
+        evaluationMs,
+        record.resolvedKind ?? winningSource.resolvedKind,
+        { previous: combinedTieBreak, next: record.tieBreak },
+      );
+      if (merged.winnerIsNext) {
+        winningSource = record;
+        combinedTieBreak = record.tieBreak;
+      }
+      combinedLimits = merged.limits;
+    }
+    if (mergedActiveStop !== undefined) {
+      combinedLimits = attachActiveOperationalFailure(combinedLimits, mergedActiveStop, "devin");
+    }
+  }
+
+  let planCandidate: DatedDevinCandidate<string> | null = null;
+  let emailCandidate: DatedDevinCandidate<string> | null = null;
+  let creditBalanceCandidate: DatedDevinCandidate<
+    NonNullable<ServerProviderUsageLimits["resetCredits"]>
+  > | null = null;
+  let latestHubCreditCandidate: DatedDevinCandidate<DevinSourceRecord> | null = null;
+  let nativeCreditCandidate: DatedDevinCandidate<DevinNativeRecord> | null = null;
+  let nativeFallbackCandidate: DatedDevinCandidate<DevinNativeRecord> | null = null;
+  let aliasDisplayNameCandidate: DatedDevinCandidate<string> | null = null;
+  let aliasAccentCandidate: DatedDevinCandidate<string> | null = null;
+  let aliasIconCandidate: DatedDevinCandidate<string> | null = null;
+
+  for (const record of metaNatives) {
+    const checkedAtMs = checkedAtMillis(record.rawLimits.checkedAt);
+    if (record.rawLimits.unavailable === undefined) {
+      nativeFallbackCandidate = pickFresherDevinCandidate(nativeFallbackCandidate, {
+        value: record,
+        checkedAtMs,
+        tieBreak: record.tieBreak,
+      });
+    }
+    const plan = nonEmptyText(record.provider.auth.label);
+    if (plan !== undefined) {
+      planCandidate = pickFresherDevinCandidate(planCandidate, {
+        value: plan,
+        checkedAtMs,
+        tieBreak: record.tieBreak,
+      });
+    }
+    const email = nonEmptyText(record.provider.auth.email);
+    if (email !== undefined) {
+      emailCandidate = pickFresherDevinCandidate(emailCandidate, {
+        value: email,
+        checkedAtMs,
+        tieBreak: record.tieBreak,
+      });
+    }
+    const displayName = nonBlankTrimmed(record.provider.displayName);
+    if (displayName !== undefined) {
+      aliasDisplayNameCandidate = pickFresherDevinCandidate(aliasDisplayNameCandidate, {
+        value: displayName,
+        checkedAtMs,
+        tieBreak: record.tieBreak,
+      });
+    }
+    const accentColor = nonEmptyText(record.provider.accentColor);
+    if (accentColor !== undefined) {
+      aliasAccentCandidate = pickFresherDevinCandidate(aliasAccentCandidate, {
+        value: accentColor,
+        checkedAtMs,
+        tieBreak: record.tieBreak,
+      });
+    }
+    const iconUrl = nonEmptyText(record.provider.iconUrl);
+    if (iconUrl !== undefined) {
+      aliasIconCandidate = pickFresherDevinCandidate(aliasIconCandidate, {
+        value: iconUrl,
+        checkedAtMs,
+        tieBreak: record.tieBreak,
+      });
+    }
+    if (record.rawLimits.unavailable === undefined && record.prunedLimits.resetCredits) {
+      creditBalanceCandidate = pickFresherDevinCandidate(creditBalanceCandidate, {
+        value: record.prunedLimits.resetCredits,
+        checkedAtMs,
+        tieBreak: record.tieBreak,
+      });
+      nativeCreditCandidate = pickFresherDevinCandidate(nativeCreditCandidate, {
+        value: record,
+        checkedAtMs,
+        tieBreak: record.tieBreak,
+      });
+    }
+  }
+
+  let hasHubEmail = false;
+  for (const record of metaSources) {
+    const checkedAtMs = checkedAtMillis(record.rawLimits.checkedAt);
+    const plan = nonEmptyText(record.account.plan);
+    if (plan !== undefined) {
+      planCandidate = pickFresherDevinCandidate(planCandidate, {
+        value: plan,
+        checkedAtMs,
+        tieBreak: record.tieBreak,
+      });
+    }
+    const email = nonEmptyText(record.account.email);
+    if (email !== undefined) {
+      hasHubEmail = true;
+      emailCandidate = pickFresherDevinCandidate(emailCandidate, {
+        value: email,
+        checkedAtMs,
+        tieBreak: record.tieBreak,
+      });
+    }
+    if (record.rawLimits.unavailable === undefined && record.prunedLimits.resetCredits) {
+      creditBalanceCandidate = pickFresherDevinCandidate(creditBalanceCandidate, {
+        value: record.prunedLimits.resetCredits,
+        checkedAtMs,
+        tieBreak: record.tieBreak,
+      });
+      latestHubCreditCandidate = pickFresherDevinCandidate(latestHubCreditCandidate, {
+        value: record,
+        checkedAtMs,
+        tieBreak: record.tieBreak,
+      });
+    }
+  }
+
+  const nativeFallback = winningNative ?? nativeFallbackCandidate?.value ?? null;
+  const eligibleNativeRedeem =
+    (winningNative !== null && winningNative.rawLimits.unavailable === undefined
+      ? winningNative
+      : null) ??
+    nativeFallbackCandidate?.value ??
+    null;
+  const shownCredits = creditBalanceCandidate?.value;
+  const latestHubRecord = latestHubCreditCandidate?.value ?? null;
+  const latestHubCreditId =
+    shownCredits && shownCredits.availableCount > 0 && latestHubRecord
+      ? redeemableHubCreditId(latestHubRecord.prunedLimits.resetCredits)
+      : undefined;
+
+  let redeemTarget: DevinRedeemTarget | null = null;
+  if (latestHubCreditId !== undefined && latestHubRecord !== null) {
+    redeemTarget = { kind: "hub", record: latestHubRecord, creditId: latestHubCreditId };
+  } else if (nativeCreditCandidate !== null) {
+    redeemTarget = { kind: "native", record: nativeCreditCandidate.value };
+  } else if (eligibleNativeRedeem !== null) {
+    redeemTarget = { kind: "native", record: eligibleNativeRedeem };
+  }
+
+  const limits = shownCredits
+    ? { ...combinedLimits, resetCredits: shownCredits }
+    : combinedLimits.resetCredits === undefined
+      ? combinedLimits
+      : { ...combinedLimits, resetCredits: undefined };
+
+  const envMap = new Map<EnvironmentId, string>();
+  if (nativeFallback !== null) {
+    for (const record of routingNatives) {
+      if (record.environmentId !== undefined && !envMap.has(record.environmentId)) {
+        envMap.set(record.environmentId, record.environmentLabel ?? "");
+      }
+    }
+    for (const record of metaNatives) {
+      if (
+        record.rawLimits.unavailable === undefined &&
+        record.environmentId !== undefined &&
+        !envMap.has(record.environmentId)
+      ) {
+        envMap.set(record.environmentId, record.environmentLabel ?? "");
+      }
+    }
+  }
+  const environments = [...envMap.entries()]
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+    .map(([environmentId, label]) => ({ environmentId, label }));
+
+  const resolvedKind =
+    winningNative?.resolvedKind ??
+    winningSource?.resolvedKind ??
+    routingNatives.find((entry) => entry.resolvedKind !== null)?.resolvedKind ??
+    routingSources.find((entry) => entry.resolvedKind !== null)?.resolvedKind ??
+    null;
+
+  return {
+    winningNative,
+    nativeFallback,
+    winningSource,
+    driver: nativeFallback ? nativeFallback.provider.driver : winningSource!.account.driver,
+    resolvedKind,
+    displayName:
+      nativeFallback !== null
+        ? (nonBlankTrimmed(nativeFallback.provider.displayName) ?? aliasDisplayNameCandidate?.value)
+        : undefined,
+    accentColor:
+      nativeFallback !== null
+        ? (nonEmptyText(nativeFallback.provider.accentColor) ?? aliasAccentCandidate?.value)
+        : undefined,
+    iconUrl:
+      nativeFallback !== null
+        ? (nonEmptyText(nativeFallback.provider.iconUrl) ?? aliasIconCandidate?.value)
+        : undefined,
+    email: emailCandidate?.value,
+    plan: planCandidate?.value,
+    hasHubEmail,
+    environments,
+    redeemTarget,
+    limits,
+  };
+}
+
+function selectDevinPoolAccount(
+  group: DevinGroupBucket,
+  evaluationMs: number,
+): LimitAccount | null {
+  const mergedActiveStop = collectGroupActiveStop(group, evaluationMs);
+  const hasReadable = group.readableNatives.length > 0 || group.readableSources.length > 0;
+  let selection: DevinConsolidatedSelection | null = null;
+  if (hasReadable) {
+    selection = consolidateDevinSelection(
+      group.readableNatives,
+      group.readableSources,
+      [...group.readableNatives, ...group.prunedEmptyNatives],
+      [...group.readableSources, ...group.prunedEmptySources],
+      mergedActiveStop,
+      evaluationMs,
+      false,
+    );
+  } else if (mergedActiveStop !== undefined) {
+    const activeDiagNatives = group.diagnosticNatives.filter((r) => r.activeStop !== undefined);
+    const activeDiagSources = group.diagnosticSources.filter((r) => r.activeStop !== undefined);
+    if (activeDiagNatives.length > 0 || activeDiagSources.length > 0) {
+      selection = consolidateDevinSelection(
+        activeDiagNatives,
+        activeDiagSources,
+        [...group.prunedEmptyNatives, ...activeDiagNatives],
+        [...group.prunedEmptySources, ...activeDiagSources],
+        mergedActiveStop,
+        evaluationMs,
+        true,
+      );
+    }
+  }
+  if (selection === null) return null;
+
+  const { winningNative, nativeFallback, winningSource, driver } = selection;
+  const poolNative = winningNative ?? nativeFallback;
+  const key =
+    poolNative !== null
+      ? nativePoolPublicKey(poolNative.environmentId!, poolNative.provider.instanceId)
+      : sourcePoolPublicKey(
+          selection.resolvedKind,
+          winningSource!.resolvedIdentity,
+          winningSource!.environmentId!,
+          winningSource!.source,
+          winningSource!.account,
+        );
+  const rawDisplayName =
+    poolNative !== null
+      ? (selection.displayName ?? null)
+      : selection.email !== undefined
+        ? null
+        : hubAccountName(winningSource!.account);
+  const displayName =
+    selection.hasHubEmail &&
+    rawDisplayName?.toLowerCase() === PROVIDER_DISPLAY_NAMES[driver]?.toLowerCase()
+      ? null
+      : rawDisplayName;
+
+  const redeem =
+    selection.redeemTarget === null
+      ? null
+      : selection.redeemTarget.kind === "hub"
+        ? {
+            environmentId: selection.redeemTarget.record.environmentId!,
+            input: {
+              sourceId: selection.redeemTarget.record.source.id,
+              accountId: selection.redeemTarget.record.account.id,
+              creditId: selection.redeemTarget.creditId,
+            },
+          }
+        : {
+            environmentId: selection.redeemTarget.record.environmentId!,
+            input: { instanceId: selection.redeemTarget.record.provider.instanceId },
+          };
+
+  return {
+    key,
+    driver,
+    usageProviderKind: selection.resolvedKind,
+    displayName,
+    email: selection.email,
+    plan: selection.plan,
+    accentColor: selection.accentColor,
+    iconUrl: selection.iconUrl,
+    environments: selection.environments,
+    sourceLabel: poolNative !== null ? null : winningSource!.sourceLabel,
+    redeem,
+    limits: selection.limits,
+  };
+}
+
+function formatDevinReportSelection(
+  selection: DevinConsolidatedSelection,
+): UsageLimitsReport["accounts"][number] {
+  const { winningNative, winningSource } = selection;
+  if (winningNative !== null) {
+    const provider = winningNative.provider;
+    const resetCreditInput: ProviderConsumeResetCreditInput =
+      selection.redeemTarget?.kind === "hub"
+        ? {
+            sourceId: selection.redeemTarget.record.source.id,
+            accountId: selection.redeemTarget.record.account.id,
+            creditId: selection.redeemTarget.creditId,
+          }
+        : {
+            instanceId:
+              selection.redeemTarget?.kind === "native"
+                ? selection.redeemTarget.record.provider.instanceId
+                : provider.instanceId,
+          };
+    return {
+      id: provider.instanceId,
+      driver: provider.driver,
+      ...(selection.resolvedKind ? { usageProviderKind: selection.resolvedKind } : {}),
+      label: `${selection.displayName ?? String(provider.driver)} [${provider.instanceId}]`,
+      ...(selection.plan !== undefined ? { plan: selection.plan } : {}),
+      instanceId: provider.instanceId,
+      resetCreditInput,
+      ...(selection.displayName !== undefined ? { displayName: selection.displayName } : {}),
+      ...(selection.accentColor !== undefined ? { accentColor: selection.accentColor } : {}),
+      ...(selection.email !== undefined ? { email: selection.email } : {}),
+      limits: selection.limits,
+    };
+  }
+
+  const source = winningSource!.source;
+  const account = winningSource!.account;
+  const resetCreditInput: ProviderConsumeResetCreditInput | undefined =
+    selection.redeemTarget?.kind === "hub"
+      ? {
+          sourceId: selection.redeemTarget.record.source.id,
+          accountId: selection.redeemTarget.record.account.id,
+          creditId: selection.redeemTarget.creditId,
+        }
+      : selection.redeemTarget?.kind === "native"
+        ? { instanceId: selection.redeemTarget.record.provider.instanceId }
+        : undefined;
+  return {
+    id: sourceReportAccountPublicId(source.id, account),
+    driver: account.driver,
+    ...(selection.resolvedKind ? { usageProviderKind: selection.resolvedKind } : {}),
+    label: `${source.label} · ${hubAccountName(account)}`,
+    sourceLabel: "CLI Proxy",
+    ...(resetCreditInput !== undefined ? { resetCreditInput } : {}),
+    ...(selection.displayName !== undefined ? { displayName: selection.displayName } : {}),
+    ...(selection.accentColor !== undefined ? { accentColor: selection.accentColor } : {}),
+    ...(selection.plan !== undefined ? { plan: selection.plan } : {}),
+    ...(selection.email !== undefined ? { email: selection.email } : {}),
+    limits: selection.limits,
+  };
+}
+
+export function collectLimitAccounts(
+  presentations: LimitPresentations,
+  now?: number,
+): readonly LimitAccount[] {
+  interface NonDevinCreditCandidate {
+    readonly resetCredits: NonNullable<ServerProviderUsageLimits["resetCredits"]>;
+    readonly redeem: LimitAccount["redeem"];
+  }
+  const accounts = new Map<string, LimitAccount>();
+  const creditSources = new Map<string, DatedDevinCandidate<NonDevinCreditCandidate>>();
+  const nativeCreditSources = new Map<string, DatedDevinCandidate<NonDevinCreditCandidate>>();
+  const hubCreditSources = new Map<string, DatedDevinCandidate<NonDevinCreditCandidate>>();
+  const nativeUsageWinners = new Map<string, LimitAccount>();
+  const planSources = new Map<string, LimitAccount>();
+  const devinGroups = new Map<string, DevinGroupBucket>();
+  const slotOrder: Array<
+    | { readonly kind: "nonDevin"; readonly key: string }
+    | { readonly kind: "devin"; readonly key: string }
+  > = [];
+  const seenNonDevinSlots = new Set<string>();
+  const seenDevinSlots = new Set<string>();
+  const evaluationMs = resolveEvaluationTimeMs(now);
+
+  const getDevinGroup = (groupKey: string): DevinGroupBucket => {
+    let group = devinGroups.get(groupKey);
+    if (!group) {
+      group = createDevinGroupBucket();
+      devinGroups.set(groupKey, group);
+    }
+    return group;
+  };
+  const registerDevinSlot = (groupKey: string) => {
+    if (!seenDevinSlots.has(groupKey)) {
+      seenDevinSlots.add(groupKey);
+      slotOrder.push({ kind: "devin", key: groupKey });
+    }
+  };
+  const recordNonDevinCreditEvidence = (
+    mergeKey: string,
+    limits: ServerProviderUsageLimits,
+    tieBreak: DevinTieBreak,
+    redeem: LimitAccount["redeem"],
+  ) => {
+    if (limits.unavailable !== undefined || limits.resetCredits === undefined) return;
+    const candidate: DatedDevinCandidate<NonDevinCreditCandidate> = {
+      value: { resetCredits: limits.resetCredits, redeem },
+      checkedAtMs: checkedAtMillis(limits.checkedAt),
+      tieBreak,
+    };
+    creditSources.set(
+      mergeKey,
+      pickFresherDevinCandidate(creditSources.get(mergeKey) ?? null, candidate)!,
+    );
+    const sideMap = tieBreak.isNative ? nativeCreditSources : hubCreditSources;
+    sideMap.set(mergeKey, pickFresherDevinCandidate(sideMap.get(mergeKey) ?? null, candidate)!);
+  };
+
+  const mergeNonDevin = (key: string, next: LimitAccount) => {
+    const previous = accounts.get(key);
+    const mergedKind = next.usageProviderKind ?? previous?.usageProviderKind ?? null;
+    const isNative = next.environments.length > 0;
+    const nextCheckedAtMs = checkedAtMillis(next.limits.checkedAt);
+
+    if (isNative) {
+      const prevNativeWinner = nativeUsageWinners.get(key);
+      if (!prevNativeWinner) {
+        nativeUsageWinners.set(key, next);
+      } else {
+        const nativeMerged = mergeDuplicateUsageLimits(
+          prevNativeWinner.limits,
+          next.limits,
+          evaluationMs,
+          mergedKind,
+        );
+        if (nativeMerged.winnerIsNext) {
+          nativeUsageWinners.set(key, next);
+        }
+      }
+    }
+
+    const nextPlan = nonEmptyText(next.plan);
+    if (nextPlan !== undefined) {
+      const previousPlan = planSources.get(key);
+      if (!previousPlan || nextCheckedAtMs > checkedAtMillis(previousPlan.limits.checkedAt)) {
+        planSources.set(key, next);
+      }
+    }
+
+    if (!previous) {
+      if (!seenNonDevinSlots.has(key)) {
+        seenNonDevinSlots.add(key);
+        slotOrder.push({ kind: "nonDevin", key });
+      }
+      accounts.set(key, {
+        ...next,
+        limits: pruneExpiredOperationalFailures(
+          next.limits,
+          evaluationMs,
+          next.usageProviderKind ?? null,
+        ),
+      });
+      return;
+    }
+
+    const mergedLimits = mergeDuplicateUsageLimits(
+      previous.limits,
+      next.limits,
+      evaluationMs,
+      mergedKind,
+    );
+    const environments = [
+      ...previous.environments,
+      ...next.environments.filter(
+        (candidate) =>
+          !previous.environments.some((seen) => seen.environmentId === candidate.environmentId),
+      ),
+    ];
+    const winner = mergedLimits.winnerIsNext ? next : previous;
+    // A hub e-mail names the account better than the driver's default instance name.
+    const hubEmail = [previous, next].some(
+      (account) => account.environments.length === 0 && nonEmptyText(account.email) !== undefined,
+    );
+    const displayName = previous.displayName ?? next.displayName;
+    accounts.set(key, {
+      ...previous,
+      usageProviderKind:
+        winner.usageProviderKind ?? previous.usageProviderKind ?? next.usageProviderKind ?? null,
+      displayName:
+        hubEmail &&
+        displayName?.toLowerCase() === PROVIDER_DISPLAY_NAMES[previous.driver]?.toLowerCase()
+          ? null
+          : displayName,
+      email: previous.email ?? next.email,
+      plan: planSources.get(key)?.plan ?? previous.plan ?? next.plan,
+      accentColor: previous.accentColor ?? next.accentColor,
+      iconUrl: previous.iconUrl ?? next.iconUrl,
+      environments,
+      sourceLabel: environments.length > 0 ? null : (previous.sourceLabel ?? next.sourceLabel),
+      redeem: previous.redeem,
+      limits: mergedLimits.limits,
+    });
+  };
+
+  const resolveKey = accountKeyResolver(
+    [...presentations.values()].flatMap((presentation) => [
+      ...(presentation.serverConfig?.providers ?? [])
+        .filter((provider) => provider.enabled)
+        .map(nativeReport),
+      ...(presentation.serverConfig?.usageLimitSources ?? []).flatMap((source) => source.accounts),
+    ]),
+  );
+
   for (const [environmentId, presentation] of presentations) {
     const label = presentation.entry.target.label;
     for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
-      if (!provider.usageLimits || limitsNotice(provider.usageLimits) !== null) continue;
-      merge(resolveKey(nativeReport(provider)) ?? `${environmentId}:${provider.instanceId}`, {
-        key: `${environmentId}:${provider.instanceId}`,
+      if (!provider.usageLimits) continue;
+      const resolvedKind = usageLimitProviderKind(
+        provider.driver,
+        provider.usageLimits.windows,
+        provider.instanceId,
+        provider.usageProviderKind,
+      );
+      const prunedLimits = pruneExpiredOperationalFailures(
+        provider.usageLimits,
+        evaluationMs,
+        resolvedKind,
+      );
+      if (resolvedKind === "devin") {
+        const state = classifyUsageLimitReading(provider.usageLimits, prunedLimits);
+        const activeStop = combineActiveOperationalFailures(
+          provider.usageLimits.windows,
+          evaluationMs,
+          resolvedKind,
+        );
+        const groupKey =
+          resolveKey(nativeReport(provider)) ??
+          nativeFallbackGroupKey(provider.driver, resolvedKind, environmentId, provider.instanceId);
+        addDevinNativeRecord(getDevinGroup(groupKey), {
+          kind: "native",
+          environmentId,
+          environmentLabel: label,
+          provider,
+          resolvedKind,
+          rawLimits: provider.usageLimits,
+          prunedLimits,
+          state,
+          activeStop,
+          tieBreak: nativeDevinTieBreak(provider.instanceId, environmentId),
+        });
+        if (state === "readable" || activeStop !== undefined) {
+          registerDevinSlot(groupKey);
+        }
+        continue;
+      }
+      const mergeKey =
+        resolveKey(nativeReport(provider)) ??
+        nativeFallbackGroupKey(provider.driver, resolvedKind, environmentId, provider.instanceId);
+      const nativeRedeem = { environmentId, input: { instanceId: provider.instanceId } };
+      recordNonDevinCreditEvidence(
+        mergeKey,
+        prunedLimits,
+        nativeDevinTieBreak(provider.instanceId, environmentId),
+        nativeRedeem,
+      );
+      if (limitsNotice(prunedLimits) !== null) continue;
+      mergeNonDevin(mergeKey, {
+        key: nativePoolPublicKey(environmentId, provider.instanceId),
         driver: provider.driver,
+        usageProviderKind: resolvedKind,
         displayName: provider.displayName?.trim() || null,
         email: provider.auth.email,
         plan: provider.auth.label,
@@ -649,11 +2155,12 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
         iconUrl: provider.iconUrl,
         environments: [{ environmentId, label }],
         sourceLabel: null,
-        redeem: { environmentId, input: { instanceId: provider.instanceId } },
-        limits: provider.usageLimits,
+        redeem: nativeRedeem,
+        limits: prunedLimits,
       });
     }
   }
+
   const labelEnvironment = presentations.size > 1;
   for (const [environmentId, presentation] of presentations) {
     for (const source of presentation.serverConfig?.usageLimitSources ?? []) {
@@ -661,14 +2168,74 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
         ? `${presentation.entry.target.label} · ${source.label}`
         : source.label;
       for (const account of source.accounts) {
-        if (limitsNotice(account.usageLimits) !== null) continue;
+        const resolvedKind = usageLimitProviderKind(
+          account.driver,
+          account.usageLimits.windows,
+          undefined,
+          account.usageProviderKind,
+        );
+        const prunedLimits = pruneExpiredOperationalFailures(
+          account.usageLimits,
+          evaluationMs,
+          resolvedKind,
+        );
         const resolved = resolveKey(account);
-        // A resolved account already has an identity; its public key must stay distinct from others'.
-        const hub = resolved ? `${environmentId}:${source.id}` : hubIdentity(environmentId, source);
-        const key = `${hub}:${account.id}${account.workspaceId ? `:${account.workspaceId}` : ""}`;
-        merge(resolved ?? key, {
+        if (resolvedKind === "devin") {
+          const state = classifyUsageLimitReading(account.usageLimits, prunedLimits);
+          const activeStop = combineActiveOperationalFailures(
+            account.usageLimits.windows,
+            evaluationMs,
+            resolvedKind,
+          );
+          const groupKey =
+            resolved ??
+            sourceFallbackGroupKey(account.driver, resolvedKind, environmentId, source, account);
+          addDevinSourceRecord(getDevinGroup(groupKey), {
+            kind: "source",
+            environmentId,
+            source,
+            sourceLabel,
+            account,
+            resolvedKind,
+            resolvedIdentity: resolved,
+            rawLimits: account.usageLimits,
+            prunedLimits,
+            state,
+            activeStop,
+            tieBreak: sourceDevinTieBreak(source, account, environmentId),
+          });
+          if (state === "readable" || activeStop !== undefined) {
+            registerDevinSlot(groupKey);
+          }
+          continue;
+        }
+        const mergeKey =
+          resolved ??
+          sourceFallbackGroupKey(account.driver, resolvedKind, environmentId, source, account);
+        const hubCreditId = redeemableHubCreditId(prunedLimits.resetCredits);
+        const hubRedeem =
+          hubCreditId !== undefined
+            ? {
+                environmentId,
+                input: {
+                  sourceId: source.id,
+                  accountId: account.id,
+                  creditId: hubCreditId,
+                },
+              }
+            : null;
+        recordNonDevinCreditEvidence(
+          mergeKey,
+          prunedLimits,
+          sourceDevinTieBreak(source, account, environmentId),
+          hubRedeem,
+        );
+        if (limitsNotice(prunedLimits) !== null) continue;
+        const key = sourcePoolPublicKey(resolvedKind, resolved, environmentId, source, account);
+        mergeNonDevin(mergeKey, {
           key,
           driver: account.driver,
+          usageProviderKind: resolvedKind,
           displayName: account.email ? null : hubAccountName(account),
           email: account.email,
           plan: account.plan,
@@ -676,22 +2243,49 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
           iconUrl: undefined,
           environments: [],
           sourceLabel,
-          redeem: account.usageLimits.resetCredits?.nextCreditId
-            ? {
-                environmentId,
-                input: {
-                  sourceId: source.id,
-                  accountId: account.id,
-                  creditId: account.usageLimits.resetCredits.nextCreditId,
-                },
-              }
-            : null,
-          limits: account.usageLimits,
+          redeem: hubRedeem,
+          limits: prunedLimits,
         });
       }
     }
   }
-  return [...accounts.values()];
+
+  const result: LimitAccount[] = [];
+  for (const slot of slotOrder) {
+    if (slot.kind === "nonDevin") {
+      const account = accounts.get(slot.key);
+      if (!account) continue;
+      const shownCredits = creditSources.get(slot.key)?.value.resetCredits;
+      const latestHub = hubCreditSources.get(slot.key)?.value;
+      const latestHubRedeem =
+        shownCredits &&
+        shownCredits.availableCount > 0 &&
+        latestHub &&
+        redeemableHubCreditId(latestHub.resetCredits) !== undefined
+          ? latestHub.redeem
+          : null;
+      const nativeFallbackRedeem =
+        nativeCreditSources.get(slot.key)?.value.redeem ??
+        nativeUsageWinners.get(slot.key)?.redeem ??
+        null;
+      const nextLimits =
+        shownCredits !== undefined
+          ? { ...account.limits, resetCredits: shownCredits }
+          : account.limits.resetCredits === undefined
+            ? account.limits
+            : { ...account.limits, resetCredits: undefined };
+      result.push({
+        ...account,
+        redeem: latestHubRedeem ?? nativeFallbackRedeem,
+        limits: nextLimits,
+      });
+    } else {
+      const group = devinGroups.get(slot.key);
+      const account = group ? selectDevinPoolAccount(group, evaluationMs) : null;
+      if (account) result.push(account);
+    }
+  }
+  return result;
 }
 
 export interface LimitPoolMember {
@@ -720,6 +2314,7 @@ export interface LimitPoolWindow {
 
 export interface LimitPool {
   readonly driver: ServerProvider["driver"];
+  readonly usageProviderKind: UsageProviderKind | null;
   readonly accounts: readonly LimitAccount[];
   readonly windows: readonly LimitPoolWindow[];
 }
@@ -771,22 +2366,53 @@ const WINDOW_KIND_ORDER: Record<ServerProviderUsageWindow["kind"], number> = {
   other: 3,
 };
 
+function activeAccountWindows(
+  account: LimitAccount,
+  now: number,
+  usageProviderKind: UsageProviderKind | null,
+): ReadonlyArray<ServerProviderUsageWindow> {
+  return account.limits.windows.filter(
+    (window) =>
+      !isOperationalFailureWindow(window, usageProviderKind) ||
+      isOperationalFailureActive(window, now),
+  );
+}
+
 export function collectLimitPools(
   accounts: readonly LimitAccount[],
   now: number,
 ): readonly LimitPool[] {
-  const byDriver = new Map<ServerProvider["driver"], LimitAccount[]>();
+  const byPool = new Map<
+    string,
+    {
+      readonly driver: ServerProvider["driver"];
+      readonly usageProviderKind: UsageProviderKind | null;
+      readonly members: LimitAccount[];
+    }
+  >();
   for (const account of accounts) {
-    const list = byDriver.get(account.driver);
-    if (list) list.push(account);
-    else byDriver.set(account.driver, [account]);
+    const resolvedKind = usageLimitProviderKind(
+      account.driver,
+      account.limits.windows,
+      undefined,
+      account.usageProviderKind,
+    );
+    const group = encodeTupleKey("pool", account.driver, resolvedKind ?? account.driver);
+    const entry = byPool.get(group);
+    if (entry) entry.members.push(account);
+    else
+      byPool.set(group, {
+        driver: account.driver,
+        usageProviderKind: resolvedKind,
+        members: [account],
+      });
   }
-  return [...byDriver].map(([driver, members]) => {
+  return [...byPool.values()].map(({ driver, usageProviderKind, members }) => {
     const orderWindow = members
-      .flatMap((account) => account.limits.windows)
+      .flatMap((account) => activeAccountWindows(account, now, usageProviderKind))
       .sort((left, right) => WINDOW_KIND_ORDER[left.kind] - WINDOW_KIND_ORDER[right.kind])[0];
     const orderReset = (account: LimitAccount) => {
-      const window = account.limits.windows.find(
+      const window = activeAccountWindows(account, now, usageProviderKind).find(
         (window) => orderWindow && poolKey(driver, window) === poolKey(driver, orderWindow),
       );
       return (
@@ -800,7 +2426,12 @@ export function collectLimitPools(
         accountSortName(left).localeCompare(accountSortName(right)) ||
         left.key.localeCompare(right.key),
     );
-    return { driver, accounts: sorted, windows: poolWindows(sorted, now) };
+    return {
+      driver,
+      usageProviderKind,
+      accounts: sorted,
+      windows: poolWindows(sorted, now, usageProviderKind),
+    };
   });
 }
 
@@ -876,10 +2507,14 @@ function poolMember(account: LimitAccount, reported: ServerProviderUsageWindow, 
   };
 }
 
-function poolWindows(accounts: readonly LimitAccount[], now: number): readonly LimitPoolWindow[] {
+function poolWindows(
+  accounts: readonly LimitAccount[],
+  now: number,
+  usageProviderKind: UsageProviderKind | null,
+): readonly LimitPoolWindow[] {
   const byKey = new Map<string, LimitPoolMember[]>();
   for (const account of accounts) {
-    for (const reported of account.limits.windows) {
+    for (const reported of activeAccountWindows(account, now, usageProviderKind)) {
       const member = poolMember(account, reported, now);
       const { window } = member;
       const pooled = poolKey(account.driver, window);
@@ -1036,17 +2671,79 @@ export function isUsageLimitsCommand(prompt: string): boolean {
   return prompt.trim().toLowerCase() === "/usage-limits";
 }
 
-export function hasProviderUsageLimits(
+function usageLimitCoverageKey(
   driver: ServerProvider["driver"],
+  windows?: ReadonlyArray<Pick<ServerProviderUsageWindow, "id">> | null,
+  instanceId?: ProviderInstanceId | null,
+  usageProviderKind?: UsageProviderKind | null,
+): string {
+  const kind = usageLimitProviderKind(driver, windows, instanceId, usageProviderKind);
+  return `${driver}:${kind ?? driver}`;
+}
+
+function usageLimitSourceCoverage(sources: UsageLimitSourceSnapshots): {
+  readonly keys: ReadonlySet<string>;
+  readonly unreadable: boolean;
+} {
+  const keys = new Set<string>();
+  let unreadable = false;
+  for (const source of sources) {
+    if (source.error !== undefined && source.accounts.length === 0) {
+      unreadable = true;
+    }
+    for (const account of source.accounts) {
+      keys.add(
+        usageLimitCoverageKey(
+          account.driver,
+          account.usageLimits.windows,
+          undefined,
+          account.usageProviderKind,
+        ),
+      );
+    }
+  }
+  return { keys, unreadable };
+}
+
+function usageLimitCommandCoverage(
+  providers: readonly ServerProvider[],
+  sources: UsageLimitSourceSnapshots,
+): {
+  readonly keys: ReadonlySet<string>;
+  readonly unreadable: boolean;
+} {
+  const sourceCoverage = usageLimitSourceCoverage(sources);
+  const keys = new Set(sourceCoverage.keys);
+  for (const provider of providersWithLimits(providers)) {
+    keys.add(
+      usageLimitCoverageKey(
+        provider.driver,
+        provider.usageLimits?.windows,
+        provider.instanceId,
+        provider.usageProviderKind,
+      ),
+    );
+  }
+  return { keys, unreadable: sourceCoverage.unreadable };
+}
+
+export function hasProviderUsageLimits(
+  instanceId: ProviderInstanceId,
   providers: readonly ServerProvider[],
   sources: UsageLimitSourceSnapshots,
 ): boolean {
+  const selected = providers.find((provider) => provider.instanceId === instanceId);
+  if (!selected) return false;
+  const coverage = usageLimitCommandCoverage(providers, sources);
   return (
-    providersWithLimits(providers).some((provider) => provider.driver === driver) ||
-    sources.some(
-      (source) =>
-        source.accounts.some((account) => account.driver === driver) ||
-        (source.error !== undefined && source.accounts.length === 0),
+    coverage.unreadable ||
+    coverage.keys.has(
+      usageLimitCoverageKey(
+        selected.driver,
+        selected.usageLimits?.windows,
+        selected.instanceId,
+        selected.usageProviderKind,
+      ),
     )
   );
 }
@@ -1055,17 +2752,13 @@ export function sameUsageLimitCommandCoverage(
   previous: UsageLimitSourceSnapshots,
   next: UsageLimitSourceSnapshots,
 ): boolean {
-  const coverage = (sources: UsageLimitSourceSnapshots) =>
-    new Set(
-      sources.flatMap((source) =>
-        source.error !== undefined && source.accounts.length === 0
-          ? ["*"]
-          : source.accounts.map((account) => String(account.driver)),
-      ),
-    );
-  const before = coverage(previous);
-  const after = coverage(next);
-  return before.size === after.size && [...before].every((driver) => after.has(driver));
+  const before = usageLimitSourceCoverage(previous);
+  const after = usageLimitSourceCoverage(next);
+  return (
+    before.unreadable === after.unreadable &&
+    before.keys.size === after.keys.size &&
+    [...before.keys].every((key) => after.keys.has(key))
+  );
 }
 
 /** Advertise on workspace catalogs too, which replace the global command list. */
@@ -1073,15 +2766,15 @@ export function withUsageLimitsCommands(
   providers: readonly ServerProvider[],
   sources: UsageLimitSourceSnapshots,
 ): ServerProvider[] {
-  const supportedDrivers = new Set([
-    ...providersWithLimits(providers).map((provider) => provider.driver),
-    ...sources.flatMap((source) => source.accounts.map((account) => account.driver)),
-  ]);
-  const unreadableSource = sources.some(
-    (source) => source.error !== undefined && source.accounts.length === 0,
-  );
+  const coverage = usageLimitCommandCoverage(providers, sources);
   return providers.map((provider) => {
-    if (!unreadableSource && !supportedDrivers.has(provider.driver)) return provider;
+    const key = usageLimitCoverageKey(
+      provider.driver,
+      provider.usageLimits?.windows,
+      provider.instanceId,
+      provider.usageProviderKind,
+    );
+    if (!coverage.unreadable && !coverage.keys.has(key)) return provider;
     const commands = (items: readonly ServerProviderSlashCommand[]) => [
       ...items.filter((command) => command.name !== USAGE_LIMITS_COMMAND.name),
       USAGE_LIMITS_COMMAND,
@@ -1101,131 +2794,561 @@ export function withUsageLimitsCommands(
   });
 }
 
+function diagnosticDevinReportLimits(
+  prunedLimits: ServerProviderUsageLimits,
+  activeStop: ServerProviderUsageWindow | undefined,
+): ServerProviderUsageLimits {
+  const nextWindows = activeStop ? [activeStop] : [];
+  if (
+    nextWindows.length === prunedLimits.windows.length &&
+    nextWindows.every((window, index) => window === prunedLimits.windows[index])
+  ) {
+    return prunedLimits;
+  }
+  return { ...prunedLimits, windows: nextWindows };
+}
+
+function formatDevinNativeDiagnosticRow(
+  record: DevinNativeRecord,
+  limits: ServerProviderUsageLimits = record.prunedLimits,
+): UsageLimitsReport["accounts"][number] {
+  const { provider, resolvedKind } = record;
+  const plan = nonEmptyText(provider.auth.label);
+  const email = nonEmptyText(provider.auth.email);
+  const displayName = nonBlankTrimmed(provider.displayName);
+  const accentColor = nonEmptyText(provider.accentColor);
+  return {
+    id: provider.instanceId,
+    driver: provider.driver,
+    ...(resolvedKind ? { usageProviderKind: resolvedKind } : {}),
+    label: `${displayName ?? String(provider.driver)} [${provider.instanceId}]`,
+    ...(plan !== undefined ? { plan } : {}),
+    instanceId: provider.instanceId,
+    resetCreditInput: { instanceId: provider.instanceId },
+    ...(displayName !== undefined ? { displayName } : {}),
+    ...(accentColor !== undefined ? { accentColor } : {}),
+    ...(email !== undefined ? { email } : {}),
+    limits,
+  };
+}
+
+function formatSourceReportRow(
+  source: UsageLimitSourceSnapshot,
+  account: UsageLimitSourceSnapshot["accounts"][number],
+  resolvedKind: UsageProviderKind | null,
+  limits: ServerProviderUsageLimits,
+  redeemOverride?: ProviderConsumeResetCreditInput | null,
+): UsageLimitsReport["accounts"][number] {
+  const plan = nonEmptyText(account.plan);
+  const email = nonEmptyText(account.email);
+  const hubCreditId =
+    redeemOverride === undefined && limits.unavailable === undefined
+      ? redeemableHubCreditId(limits.resetCredits)
+      : undefined;
+  const resetCreditInput: ProviderConsumeResetCreditInput | undefined =
+    redeemOverride !== undefined
+      ? (redeemOverride ?? undefined)
+      : hubCreditId !== undefined
+        ? {
+            sourceId: source.id,
+            accountId: account.id,
+            creditId: hubCreditId,
+          }
+        : undefined;
+  return {
+    id: sourceReportAccountPublicId(source.id, account),
+    driver: account.driver,
+    ...(resolvedKind ? { usageProviderKind: resolvedKind } : {}),
+    label: `${source.label} · ${hubAccountName(account)}`,
+    sourceLabel: "CLI Proxy",
+    ...(resetCreditInput !== undefined ? { resetCreditInput } : {}),
+    ...(plan !== undefined ? { plan } : {}),
+    ...(email !== undefined ? { email } : {}),
+    limits,
+  };
+}
+
+function collectDevinProviderUsageLimits(
+  selectedKey: string,
+  providers: readonly ServerProvider[],
+  sources: UsageLimitSourceSnapshots,
+  evaluationMs: number,
+  now: number,
+): UsageLimitsReport | null {
+  const resolveKey = accountKeyResolver([
+    ...providers.filter((provider) => provider.enabled).map(nativeReport),
+    ...sources.flatMap((source) => source.accounts),
+  ]);
+
+  const groups = new Map<string, DevinGroupBucket>();
+  const getGroup = (groupKey: string): DevinGroupBucket => {
+    let group = groups.get(groupKey);
+    if (!group) {
+      group = createDevinGroupBucket();
+      groups.set(groupKey, group);
+    }
+    return group;
+  };
+
+  for (const provider of providersWithLimits(providers)) {
+    if (
+      !provider.usageLimits ||
+      usageLimitCoverageKey(
+        provider.driver,
+        provider.usageLimits.windows,
+        provider.instanceId,
+        provider.usageProviderKind,
+      ) !== selectedKey
+    ) {
+      continue;
+    }
+    const resolvedKind = usageLimitProviderKind(
+      provider.driver,
+      provider.usageLimits.windows,
+      provider.instanceId,
+      provider.usageProviderKind,
+    );
+    const prunedLimits = pruneExpiredOperationalFailures(
+      provider.usageLimits,
+      evaluationMs,
+      resolvedKind,
+    );
+    const state = classifyUsageLimitReading(provider.usageLimits, prunedLimits);
+    const activeStop = combineActiveOperationalFailures(
+      provider.usageLimits.windows,
+      evaluationMs,
+      resolvedKind,
+    );
+    const groupKey =
+      resolveKey(nativeReport(provider)) ??
+      nativeFallbackGroupKey(provider.driver, resolvedKind, undefined, provider.instanceId);
+    addDevinNativeRecord(getGroup(groupKey), {
+      kind: "native",
+      environmentId: undefined,
+      environmentLabel: undefined,
+      provider,
+      resolvedKind,
+      rawLimits: provider.usageLimits,
+      prunedLimits,
+      state,
+      activeStop,
+      tieBreak: nativeDevinTieBreak(provider.instanceId),
+    });
+  }
+
+  const notices: string[] = [];
+  for (const source of sources) {
+    const matching = source.accounts.filter(
+      (account) =>
+        usageLimitCoverageKey(
+          account.driver,
+          account.usageLimits.windows,
+          undefined,
+          account.usageProviderKind,
+        ) === selectedKey,
+    );
+    if (source.error && (matching.length > 0 || source.accounts.length === 0)) {
+      notices.push(`${source.label}: ${source.error}`);
+    }
+    for (const account of matching) {
+      const resolvedKind = usageLimitProviderKind(
+        account.driver,
+        account.usageLimits.windows,
+        undefined,
+        account.usageProviderKind,
+      );
+      const prunedLimits = pruneExpiredOperationalFailures(
+        account.usageLimits,
+        evaluationMs,
+        resolvedKind,
+      );
+      const state = classifyUsageLimitReading(account.usageLimits, prunedLimits);
+      const activeStop = combineActiveOperationalFailures(
+        account.usageLimits.windows,
+        evaluationMs,
+        resolvedKind,
+      );
+      const resolved = resolveKey(account);
+      const groupKey =
+        resolved ??
+        sourceFallbackGroupKey(account.driver, resolvedKind, undefined, source, account);
+      addDevinSourceRecord(getGroup(groupKey), {
+        kind: "source",
+        environmentId: undefined,
+        source,
+        sourceLabel: source.label,
+        account,
+        resolvedKind,
+        resolvedIdentity: resolved,
+        rawLimits: account.usageLimits,
+        prunedLimits,
+        state,
+        activeStop,
+        tieBreak: sourceDevinTieBreak(source, account),
+      });
+    }
+  }
+
+  const nativeRows: Array<UsageLimitsReport["accounts"][number]> = [];
+  const diagnosticNativeRows: Array<UsageLimitsReport["accounts"][number]> = [];
+  const sourceRows: Array<UsageLimitsReport["accounts"][number]> = [];
+  const diagnosticSourceRows: Array<UsageLimitsReport["accounts"][number]> = [];
+
+  for (const group of groups.values()) {
+    const hasReadable = group.readableNatives.length > 0 || group.readableSources.length > 0;
+    const mergedActiveStop = collectGroupActiveStop(group, evaluationMs);
+    let diagnosticStopOwner: DevinNativeRecord | DevinSourceRecord | null = null;
+    if (hasReadable) {
+      const selection = consolidateDevinSelection(
+        group.readableNatives,
+        group.readableSources,
+        [...group.readableNatives, ...group.prunedEmptyNatives],
+        [...group.readableSources, ...group.prunedEmptySources],
+        mergedActiveStop,
+        evaluationMs,
+        false,
+      );
+      const row = formatDevinReportSelection(selection);
+      if (selection.winningNative !== null) nativeRows.push(row);
+      else sourceRows.push(row);
+    } else {
+      if (group.prunedEmptyNatives.length > 0 || group.prunedEmptySources.length > 0) {
+        const selection = consolidateDevinSelection(
+          group.prunedEmptyNatives,
+          group.prunedEmptySources,
+          group.prunedEmptyNatives,
+          group.prunedEmptySources,
+          undefined,
+          evaluationMs,
+          false,
+        );
+        const row = formatDevinReportSelection(selection);
+        if (selection.winningNative !== null) nativeRows.push(row);
+        else sourceRows.push(row);
+      }
+      if (mergedActiveStop !== undefined) {
+        let bestOwner: DatedDevinCandidate<DevinNativeRecord | DevinSourceRecord> | null = null;
+        for (const diag of [...group.diagnosticNatives, ...group.diagnosticSources]) {
+          if (diag.activeStop === undefined) continue;
+          bestOwner = pickFresherDevinCandidate(bestOwner, {
+            value: diag,
+            checkedAtMs: checkedAtMillis(diag.rawLimits.checkedAt),
+            tieBreak: diag.tieBreak,
+          });
+        }
+        diagnosticStopOwner = bestOwner?.value ?? null;
+      }
+    }
+    for (const diag of group.diagnosticNatives) {
+      const diagLimits = diagnosticDevinReportLimits(
+        diag.prunedLimits,
+        diag === diagnosticStopOwner ? mergedActiveStop : undefined,
+      );
+      diagnosticNativeRows.push(formatDevinNativeDiagnosticRow(diag, diagLimits));
+    }
+    for (const diag of group.diagnosticSources) {
+      const diagLimits = diagnosticDevinReportLimits(
+        diag.prunedLimits,
+        diag === diagnosticStopOwner ? mergedActiveStop : undefined,
+      );
+      diagnosticSourceRows.push(
+        formatSourceReportRow(diag.source, diag.account, diag.resolvedKind, diagLimits),
+      );
+    }
+  }
+
+  const accounts = [...nativeRows, ...diagnosticNativeRows, ...sourceRows, ...diagnosticSourceRows];
+  if (accounts.length === 0 && notices.length === 0) return null;
+  return { createdAt: DateTime.formatIso(DateTime.makeUnsafe(now)), accounts, notices };
+}
+
 export function collectProviderUsageLimits(
   instanceId: ProviderInstanceId,
   providers: readonly ServerProvider[],
   sources: UsageLimitSourceSnapshots,
   now: number,
 ): UsageLimitsReport | null {
+  const evaluationMs = resolveEvaluationTimeMs(now);
   const selected = providers.find((provider) => provider.instanceId === instanceId);
-  if (!selected || !hasProviderUsageLimits(selected.driver, providers, sources)) return null;
+  if (!selected || !hasProviderUsageLimits(instanceId, providers, sources)) return null;
+  const selectedKind = usageLimitProviderKind(
+    selected.driver,
+    selected.usageLimits?.windows,
+    selected.instanceId,
+    selected.usageProviderKind,
+  );
+  const selectedKey = usageLimitCoverageKey(
+    selected.driver,
+    selected.usageLimits?.windows,
+    selected.instanceId,
+    selected.usageProviderKind,
+  );
+  if (selectedKind === "devin") {
+    return collectDevinProviderUsageLimits(selectedKey, providers, sources, evaluationMs, now);
+  }
   const resolveKey = accountKeyResolver([
     ...providers.filter((provider) => provider.enabled).map(nativeReport),
     ...sources.flatMap((source) => source.accounts),
   ]);
-  type NativeSnapshot = { provider: ServerProvider; limits: ServerProviderUsageLimits };
-  const nativeByAccount = new Map<
-    string,
-    { usage: NativeSnapshot; credits: NativeSnapshot | null }
-  >();
+  type NativeSnapshot = {
+    provider: ServerProvider;
+    limits: ServerProviderUsageLimits;
+    resolvedKind: UsageProviderKind | null;
+  };
+  type SourceRecord = {
+    readonly source: UsageLimitSourceSnapshot;
+    readonly account: UsageLimitSourceSnapshot["accounts"][number];
+    readonly resolvedKind: UsageProviderKind | null;
+    readonly limits: ServerProviderUsageLimits;
+    readonly creditKey: string;
+  };
+  type ReportCreditEvidence = {
+    latestExplicit: DatedDevinCandidate<
+      NonNullable<ServerProviderUsageLimits["resetCredits"]>
+    > | null;
+    latestHub: DatedDevinCandidate<SourceRecord> | null;
+    latestNative: DatedDevinCandidate<NativeSnapshot> | null;
+  };
+  const creditEvidenceByKey = new Map<string, ReportCreditEvidence>();
+  const getCreditEvidence = (creditKey: string): ReportCreditEvidence => {
+    let entry = creditEvidenceByKey.get(creditKey);
+    if (!entry) {
+      entry = { latestExplicit: null, latestHub: null, latestNative: null };
+      creditEvidenceByKey.set(creditKey, entry);
+    }
+    return entry;
+  };
+  const recordNativeCreditEvidence = (creditKey: string, snapshot: NativeSnapshot) => {
+    if (snapshot.limits.unavailable !== undefined || snapshot.limits.resetCredits === undefined) {
+      return;
+    }
+    const evidence = getCreditEvidence(creditKey);
+    const checkedAtMs = checkedAtMillis(snapshot.limits.checkedAt);
+    const tieBreak = nativeDevinTieBreak(snapshot.provider.instanceId);
+    evidence.latestExplicit = pickFresherDevinCandidate(evidence.latestExplicit, {
+      value: snapshot.limits.resetCredits,
+      checkedAtMs,
+      tieBreak,
+    });
+    evidence.latestNative = pickFresherDevinCandidate(evidence.latestNative, {
+      value: snapshot,
+      checkedAtMs,
+      tieBreak,
+    });
+  };
+  const recordHubCreditEvidence = (creditKey: string, record: SourceRecord) => {
+    if (record.limits.unavailable !== undefined || record.limits.resetCredits === undefined) {
+      return;
+    }
+    const evidence = getCreditEvidence(creditKey);
+    const checkedAtMs = checkedAtMillis(record.limits.checkedAt);
+    const tieBreak = sourceDevinTieBreak(record.source, record.account);
+    evidence.latestExplicit = pickFresherDevinCandidate(evidence.latestExplicit, {
+      value: record.limits.resetCredits,
+      checkedAtMs,
+      tieBreak,
+    });
+    evidence.latestHub = pickFresherDevinCandidate(evidence.latestHub, {
+      value: record,
+      checkedAtMs,
+      tieBreak,
+    });
+  };
+
+  const nativeByAccount = new Map<string, { usage: NativeSnapshot; creditKey: string }>();
   for (const provider of providersWithLimits(providers)) {
-    if (provider.driver !== selected.driver || !provider.usageLimits) continue;
-    const snapshot = { provider, limits: provider.usageLimits };
-    const key = resolveKey(nativeReport(provider)) ?? `instance:${provider.instanceId}`;
+    if (
+      !provider.usageLimits ||
+      usageLimitCoverageKey(
+        provider.driver,
+        provider.usageLimits.windows,
+        provider.instanceId,
+        provider.usageProviderKind,
+      ) !== selectedKey
+    ) {
+      continue;
+    }
+    const resolvedKind = usageLimitProviderKind(
+      provider.driver,
+      provider.usageLimits.windows,
+      provider.instanceId,
+      provider.usageProviderKind,
+    );
+    const snapshot: NativeSnapshot = {
+      provider,
+      resolvedKind,
+      limits: pruneExpiredOperationalFailures(provider.usageLimits, evaluationMs, resolvedKind),
+    };
+    const key =
+      resolveKey(nativeReport(provider)) ??
+      nativeFallbackGroupKey(provider.driver, resolvedKind, undefined, provider.instanceId);
+    recordNativeCreditEvidence(key, snapshot);
     const previous = nativeByAccount.get(key);
-    const previousUsable = previous ? limitsNotice(previous.usage.limits) === null : false;
-    const usable = limitsNotice(snapshot.limits) === null;
-    const providerWins =
-      !previous ||
-      (usable && !previousUsable) ||
-      (usable === previousUsable &&
-        Date.parse(snapshot.limits.checkedAt) > Date.parse(previous.usage.limits.checkedAt));
-    const previousCredit = previous?.credits;
-    const credits =
-      snapshot.limits.resetCredits &&
-      (!previousCredit ||
-        Date.parse(snapshot.limits.checkedAt) > Date.parse(previousCredit.limits.checkedAt))
-        ? snapshot
-        : (previousCredit ?? null);
+    if (!previous) {
+      nativeByAccount.set(key, { usage: snapshot, creditKey: key });
+      continue;
+    }
+    const merged = mergeDuplicateUsageLimits(
+      previous.usage.limits,
+      snapshot.limits,
+      evaluationMs,
+      resolvedKind,
+    );
+    const winningProvider = merged.winnerIsNext ? snapshot.provider : previous.usage.provider;
+    const winningKind = merged.winnerIsNext
+      ? (snapshot.resolvedKind ?? previous.usage.resolvedKind)
+      : (previous.usage.resolvedKind ?? snapshot.resolvedKind);
     nativeByAccount.set(key, {
-      usage: providerWins ? snapshot : previous.usage,
-      credits,
+      usage: { provider: winningProvider, resolvedKind: winningKind, limits: merged.limits },
+      creditKey: key,
     });
   }
-  const native = [...nativeByAccount.values()];
   const nativeAccountKeys = new Set(
-    native.flatMap(({ usage: { provider, limits } }) => {
+    [...nativeByAccount.values()].flatMap(({ usage: { provider, limits } }) => {
       const key = resolveKey(nativeReport(provider));
-      return key && limits.windows.length && !limits.unavailable ? [key] : [];
+      return key && limitsNotice(limits) === null ? [key] : [];
     }),
   );
-  const accounts: Array<UsageLimitsReport["accounts"][number]> = [];
+  const standaloneSources: SourceRecord[] = [];
   const notices: string[] = [];
+
+  for (const source of sources) {
+    const matching = source.accounts.filter(
+      (account) =>
+        usageLimitCoverageKey(
+          account.driver,
+          account.usageLimits.windows,
+          undefined,
+          account.usageProviderKind,
+        ) === selectedKey,
+    );
+    if (source.error && (matching.length > 0 || source.accounts.length === 0)) {
+      notices.push(`${source.label}: ${source.error}`);
+    }
+    for (const account of matching) {
+      const resolvedKind = usageLimitProviderKind(
+        account.driver,
+        account.usageLimits.windows,
+        undefined,
+        account.usageProviderKind,
+      );
+      const prunedLimits = pruneExpiredOperationalFailures(
+        account.usageLimits,
+        evaluationMs,
+        resolvedKind,
+      );
+      const key = resolveKey(account);
+      const creditKey =
+        key ?? sourceFallbackGroupKey(account.driver, resolvedKind, undefined, source, account);
+      const record: SourceRecord = {
+        source,
+        account,
+        resolvedKind,
+        limits: prunedLimits,
+        creditKey,
+      };
+      recordHubCreditEvidence(creditKey, record);
+      if (key && nativeAccountKeys.has(key)) {
+        continue;
+      }
+      standaloneSources.push(record);
+    }
+  }
+
+  const accounts: Array<UsageLimitsReport["accounts"][number]> = [];
   for (const {
-    usage: { provider, limits },
-    credits,
-  } of native) {
+    usage: { provider, limits, resolvedKind },
+    creditKey,
+  } of nativeByAccount.values()) {
     const key = resolveKey(nativeReport(provider));
-    const hubCredits = sources
-      .flatMap((source) => source.accounts.map((account) => ({ source, account })))
-      .filter(
-        ({ account }) =>
-          key !== null &&
-          resolveKey(account) === key &&
-          account.usageLimits.resetCredits &&
-          !limitsNotice(account.usageLimits),
-      )
-      .sort(
-        (a, b) =>
-          Date.parse(b.account.usageLimits.checkedAt) - Date.parse(a.account.usageLimits.checkedAt),
-      )[0];
-    const hubCreditId = hubCredits?.account.usageLimits.resetCredits?.nextCreditId;
-    const showHubCredits =
-      hubCredits &&
-      (!credits ||
-        Date.parse(hubCredits.account.usageLimits.checkedAt) >
-          Date.parse(credits.limits.checkedAt));
-    const shownCredits = showHubCredits
-      ? hubCredits.account.usageLimits.resetCredits
-      : credits?.limits.resetCredits;
+    const evidence = creditEvidenceByKey.get(creditKey);
+    const nativeCredits = evidence?.latestNative?.value ?? null;
+    const canReconcileCredits =
+      key !== null &&
+      ((limits.unavailable === undefined && nativeAccountKeys.has(key)) || nativeCredits !== null);
+    const shownCredits = canReconcileCredits
+      ? evidence?.latestExplicit?.value
+      : nativeCredits?.limits.resetCredits;
+    const latestHub = canReconcileCredits ? (evidence?.latestHub?.value ?? null) : null;
+    const hubCreditId =
+      shownCredits && shownCredits.availableCount > 0 && latestHub
+        ? redeemableHubCreditId(latestHub.limits.resetCredits)
+        : undefined;
+    let nextLimits = limits;
+    if (shownCredits !== undefined) {
+      nextLimits = { ...limits, resetCredits: shownCredits };
+    } else if (limits.unavailable !== undefined && limits.resetCredits !== undefined) {
+      const { resetCredits: _dropped, ...withoutResetCredits } = limits;
+      nextLimits = withoutResetCredits;
+    }
     accounts.push({
       id: provider.instanceId,
       driver: provider.driver,
+      ...(resolvedKind ? { usageProviderKind: resolvedKind } : {}),
       label: `${provider.displayName?.trim() || String(provider.driver)} [${provider.instanceId}]`,
       ...(provider.auth.label ? { plan: provider.auth.label } : {}),
       instanceId: provider.instanceId,
       resetCreditInput:
-        hubCreditId && hubCredits
+        hubCreditId !== undefined && latestHub
           ? {
-              sourceId: hubCredits.source.id,
-              accountId: hubCredits.account.id,
+              sourceId: latestHub.source.id,
+              accountId: latestHub.account.id,
               creditId: hubCreditId,
             }
-          : { instanceId: credits?.provider.instanceId ?? provider.instanceId },
+          : { instanceId: nativeCredits?.provider.instanceId ?? provider.instanceId },
       ...(provider.displayName ? { displayName: provider.displayName } : {}),
       ...(provider.accentColor ? { accentColor: provider.accentColor } : {}),
       ...(provider.auth.email ? { email: provider.auth.email } : {}),
-      limits: shownCredits ? { ...limits, resetCredits: shownCredits } : limits,
+      limits: nextLimits,
     });
   }
-  for (const source of sources) {
-    const matching = source.accounts.filter((account) => account.driver === selected.driver);
-    for (const account of matching) {
-      const key = resolveKey(account);
-      if (key && nativeAccountKeys.has(key)) continue;
-      accounts.push({
-        id: `${source.id}:${account.id}`,
-        driver: account.driver,
-        label: `${source.label} · ${hubAccountName(account)}`,
-        sourceLabel: "CLI Proxy",
-        ...(account.usageLimits.resetCredits?.nextCreditId
-          ? {
-              resetCreditInput: {
-                sourceId: source.id,
-                accountId: account.id,
-                creditId: account.usageLimits.resetCredits.nextCreditId,
-              },
-            }
-          : {}),
-        ...(account.plan ? { plan: account.plan } : {}),
-        ...(account.email ? { email: account.email } : {}),
-        limits: account.usageLimits,
-      });
+  for (const record of standaloneSources) {
+    const shouldReconcileCredits =
+      record.limits.unavailable === undefined &&
+      (limitsNotice(record.limits) === null || record.limits.resetCredits !== undefined);
+    if (!shouldReconcileCredits) {
+      accounts.push(
+        formatSourceReportRow(
+          record.source,
+          record.account,
+          record.resolvedKind,
+          record.limits,
+          null,
+        ),
+      );
+      continue;
     }
-    if (source.error && (matching.length > 0 || source.accounts.length === 0)) {
-      notices.push(`${source.label}: ${source.error}`);
-    }
+    const evidence = creditEvidenceByKey.get(record.creditKey);
+    const shownCredits = evidence?.latestExplicit?.value;
+    const latestHub = evidence?.latestHub?.value ?? null;
+    const latestNative = evidence?.latestNative?.value ?? null;
+    const hubCreditId =
+      shownCredits && shownCredits.availableCount > 0 && latestHub
+        ? redeemableHubCreditId(latestHub.limits.resetCredits)
+        : undefined;
+    const redeemOverride: ProviderConsumeResetCreditInput | null =
+      hubCreditId !== undefined && latestHub
+        ? {
+            sourceId: latestHub.source.id,
+            accountId: latestHub.account.id,
+            creditId: hubCreditId,
+          }
+        : latestNative !== null
+          ? { instanceId: latestNative.provider.instanceId }
+          : null;
+    const rowLimits =
+      shownCredits !== undefined ? { ...record.limits, resetCredits: shownCredits } : record.limits;
+    accounts.push(
+      formatSourceReportRow(
+        record.source,
+        record.account,
+        record.resolvedKind,
+        rowLimits,
+        redeemOverride,
+      ),
+    );
   }
+  if (accounts.length === 0 && notices.length === 0) return null;
   return { createdAt: DateTime.formatIso(DateTime.makeUnsafe(now)), accounts, notices };
 }
 

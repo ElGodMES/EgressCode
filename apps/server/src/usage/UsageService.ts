@@ -14,6 +14,7 @@ import * as HostProcess from "@egresscode/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -78,6 +79,8 @@ const MTIME_SLACK_MS = 36 * 60 * 60 * 1000;
 const MAX_HOURLY_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 const STALE_TEMP_DIRECTORY_MS = 60 * 60 * 1000;
+
+const textEncoder = new TextEncoder();
 
 const TRANSCRIPT_READ_CONCURRENCY = 4;
 
@@ -165,6 +168,10 @@ export class UsageService extends Context.Service<
 >()("ec/usage/UsageService") {}
 
 export const make = Effect.gen(function* () {
+  const serviceScope = yield* Effect.scope;
+  const digest =
+    Option.getOrUndefined(yield* Effect.serviceOption(Digest.Digest)) ??
+    (yield* Digest.Digest.pipe(Effect.provide(Digest.layerWebCrypto)));
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const config = yield* ServerConfig.ServerConfig;
@@ -203,6 +210,12 @@ export const make = Effect.gen(function* () {
   const coveredSince = new Map<string, number>();
   const coverageKey = (source: TranscriptSource) => `${source.provider}\0${source.dir}`;
   let cacheDirty = false;
+  let cacheVersion = 0;
+  const markCacheChanged = (onCacheChange?: () => void) => {
+    cacheDirty = true;
+    cacheVersion += 1;
+    onCacheChange?.();
+  };
   const cover = (source: TranscriptSource, windowStartMs: number) => {
     if ((coveredSince.get(coverageKey(source)) ?? Infinity) <= windowStartMs) return;
     coveredSince.set(coverageKey(source), windowStartMs);
@@ -251,18 +264,31 @@ export const make = Effect.gen(function* () {
       Effect.map((value) => value.trim() || hostname),
       Effect.orElseSucceed(() => hostname),
     ));
-  let rates: RateTable = new Map();
-  let ratesFetchedAtMs: number | null = null;
+  interface RateSnapshot {
+    readonly rates: RateTable;
+    readonly fetchedAtMs: number | null;
+    readonly status: UsagePricing["status"];
+  }
+  interface InflightRatesFetch {
+    readonly loaded: Deferred.Deferred<void>;
+    readonly done: Deferred.Deferred<void>;
+  }
+  let currentRates: RateSnapshot = {
+    rates: new Map(),
+    fetchedAtMs: null,
+    status: "unavailable",
+  };
   let ratesLastFailedAtMs: number | null = null;
-  let ratesStatus: UsagePricing["status"] = "unavailable";
-  const ratesLock = yield* Semaphore.make(1);
+  let inflightRatesFetch: InflightRatesFetch | null = null;
 
-  const pricing = (): UsagePricing => ({
-    status: ratesStatus,
+  const pricingOf = (snapshot: RateSnapshot): UsagePricing => ({
+    status: snapshot.status,
     source: LITELLM_RATES_URL,
     fetchedAt:
-      ratesFetchedAtMs === null ? null : DateTime.formatIso(DateTime.makeUnsafe(ratesFetchedAtMs)),
-    knownModels: rates.size,
+      snapshot.fetchedAtMs === null
+        ? null
+        : DateTime.formatIso(DateTime.makeUnsafe(snapshot.fetchedAtMs)),
+    knownModels: snapshot.rates.size,
   });
 
   const fetchRates = (url: string, accept = "application/json") =>
@@ -274,30 +300,45 @@ export const make = Effect.gen(function* () {
         return parsed.size > 0 ? { document, parsed } : null;
       }),
       Effect.timeout(10_000),
-      Effect.catchCause(() => Effect.succeed(null)),
+      Effect.catchCause((cause) =>
+        Cause.hasInterrupts(cause) ? Effect.interrupt : Effect.succeed(null),
+      ),
     );
 
-  // Outside ratesLock, which a slow fetch holds: a provisional answer prices with these.
+  // Loaded independently of network fetches so a provisional answer can price with saved rates.
   const loadSavedRates = yield* Effect.cached(
     fileSystem.readFileString(ratesCachePath).pipe(
       Effect.flatMap((raw) => decodeRatesCache(raw)),
       Effect.map((saved) => {
         const parsed = parseRateTable(saved.document);
         if (parsed.size === 0) return;
-        rates = parsed;
-        ratesFetchedAtMs = saved.fetchedAtMs;
-        ratesStatus = "cached";
+        currentRates = { rates: parsed, fetchedAtMs: saved.fetchedAtMs, status: "cached" };
       }),
       Effect.ignoreCause,
     ),
   );
 
-  const loadRates = Effect.fn("UsageService.loadRates")(function* (force: boolean) {
-    const now = yield* Clock.currentTimeMillis;
+  const needsRatesFetch = (now: number, force: boolean): boolean => {
     const maxAgeMs = force ? RATES_REFRESH_FLOOR_MS : RATES_TTL_MS;
+    if (currentRates.fetchedAtMs !== null && now - currentRates.fetchedAtMs < maxAgeMs) {
+      return false;
+    }
+    if (ratesLastFailedAtMs !== null && now - ratesLastFailedAtMs < RATES_REFRESH_FLOOR_MS) {
+      return false;
+    }
+    return true;
+  };
+
+  const loadRates = Effect.fn("UsageService.loadRates")(function* (
+    force: boolean,
+    loaded?: Deferred.Deferred<void>,
+  ) {
+    const now = yield* Clock.currentTimeMillis;
     yield* loadSavedRates;
-    if (ratesFetchedAtMs !== null && now - ratesFetchedAtMs < maxAgeMs) return;
-    if (ratesLastFailedAtMs !== null && now - ratesLastFailedAtMs < RATES_REFRESH_FLOOR_MS) return;
+    if (!needsRatesFetch(now, force)) {
+      if (loaded !== undefined) yield* Deferred.succeed(loaded, undefined);
+      return;
+    }
 
     let fetched = yield* fetchRates(LITELLM_RATES_URL);
     if (fetched === null) {
@@ -305,14 +346,20 @@ export const make = Effect.gen(function* () {
     }
     if (fetched === null) {
       ratesLastFailedAtMs = yield* Clock.currentTimeMillis;
-      if (rates.size > 0) ratesStatus = "cached";
+      if (currentRates.rates.size > 0 && currentRates.status !== "cached") {
+        currentRates = { ...currentRates, status: "cached" };
+      }
+      if (loaded !== undefined) yield* Deferred.succeed(loaded, undefined);
       return;
     }
 
-    rates = fetched.parsed;
-    ratesFetchedAtMs = now;
+    currentRates = {
+      rates: fetched.parsed,
+      fetchedAtMs: now,
+      status: "fresh",
+    };
     ratesLastFailedAtMs = null;
-    ratesStatus = "fresh";
+    if (loaded !== undefined) yield* Deferred.succeed(loaded, undefined);
 
     yield* encodeRatesCache({ fetchedAtMs: now, document: fetched.document }).pipe(
       Effect.flatMap((contents) => writeCacheFile(ratesCachePath, contents)),
@@ -320,7 +367,44 @@ export const make = Effect.gen(function* () {
     );
   });
 
-  const ensureRates = (force: boolean) => ratesLock.withPermit(loadRates(force));
+  const startRatesLoad = Effect.fn("UsageService.startRatesLoad")(function* (force: boolean) {
+    yield* loadSavedRates;
+    const now = yield* Clock.currentTimeMillis;
+    const started = yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        if (inflightRatesFetch !== null) {
+          return { fetch: inflightRatesFetch, created: false } as const;
+        }
+        if (!needsRatesFetch(now, force)) return null;
+        const fetch: InflightRatesFetch = {
+          loaded: Deferred.makeUnsafe<void>(),
+          done: Deferred.makeUnsafe<void>(),
+        };
+        inflightRatesFetch = fetch;
+        // Scope to the service so caller departure cannot cancel the shared fetch, while shutdown stops late writes.
+        yield* restore(loadRates(force, fetch.loaded)).pipe(
+          Effect.ensuring(
+            Effect.suspend(() => {
+              if (inflightRatesFetch === fetch) inflightRatesFetch = null;
+              return Deferred.succeed(fetch.loaded, undefined).pipe(
+                Effect.andThen(Deferred.succeed(fetch.done, undefined)),
+              );
+            }),
+          ),
+          Effect.forkIn(serviceScope),
+        );
+        return { fetch, created: true } as const;
+      }),
+    );
+    if (started === null) return null;
+    if (started.created) yield* Effect.yieldNow;
+    return started.fetch;
+  });
+
+  const ensureRates = Effect.fn("UsageService.ensureRates")(function* (force: boolean) {
+    const fetch = yield* startRatesLoad(force);
+    if (fetch !== null) yield* Deferred.await(fetch.done);
+  });
 
   // Rates are kept for RATES_TTL_MS, so a model released after the table was fetched would stay unpriced
   // that long. A scan that meets a model the table does not list refetches early: once per model against
@@ -328,20 +412,34 @@ export const make = Effect.gen(function* () {
   const checkedUnlistedModels = new Set<string>();
   const refreshForUnlistedModels = Effect.fn("UsageService.refreshForUnlistedModels")(function* (
     models: ReadonlySet<string>,
+    wait: boolean,
   ) {
     const unlisted = [...models].filter(
-      (model) => !checkedUnlistedModels.has(model) && isUnlistedModel(rates, model),
+      (model) => !checkedUnlistedModels.has(model) && isUnlistedModel(currentRates.rates, model),
     );
-    if (unlisted.length === 0) return;
-    yield* ensureRates(true);
+    if (unlisted.length === 0) return null;
+    const fetch = yield* startRatesLoad(true);
+    if (fetch !== null) {
+      if (wait) {
+        yield* Deferred.await(fetch.done);
+      } else if (!(yield* Deferred.isDone(fetch.loaded))) {
+        return fetch;
+      }
+    }
     const now = yield* Clock.currentTimeMillis;
     // A failed fetch leaves the models unchecked, so a later scan tries again.
-    if (ratesFetchedAtMs === null || now - ratesFetchedAtMs >= RATES_REFRESH_FLOOR_MS) return;
+    if (
+      currentRates.fetchedAtMs === null ||
+      now - currentRates.fetchedAtMs >= RATES_REFRESH_FLOOR_MS
+    ) {
+      return null;
+    }
     for (const model of unlisted) checkedUnlistedModels.add(model);
+    return null;
   });
 
   const refreshRates = ensureRates(true).pipe(
-    Effect.map(pricing),
+    Effect.map(() => pricingOf(currentRates)),
     Effect.withSpan("UsageService.refreshRates"),
   );
 
@@ -428,7 +526,7 @@ export const make = Effect.gen(function* () {
             : currentVolumeId;
         if (previous?.dir !== dir || previous.volumeId !== volumeId) {
           sourceCache.set(sourceKey, { dir, volumeId });
-          cacheDirty = true;
+          markCacheChanged();
         }
         const key = `${provider}\0${dir}`;
         if (seen.has(key)) continue;
@@ -743,7 +841,7 @@ export const make = Effect.gen(function* () {
           records: correctedBatch(update.entry.records),
           tailRecords: correctedBatch(update.entry.tailRecords),
         });
-        cacheDirty = true;
+        markCacheChanged();
       }
       return { path, records, malformedRecords };
     });
@@ -752,7 +850,7 @@ export const make = Effect.gen(function* () {
       if (file.failed || !file.path.endsWith(".jsonl.zst")) continue;
       const originalPath = file.path.slice(0, -4);
       // A successfully read archive replaces the original's saved records and diagnostics.
-      if (!livePaths.has(originalPath) && fileCache.delete(originalPath)) cacheDirty = true;
+      if (!livePaths.has(originalPath) && fileCache.delete(originalPath)) markCacheChanged();
     }
     const unread = failedPaths + read.filter((file) => file.failed).length;
     if (unread === 0) cover(source, windowStartMs);
@@ -814,12 +912,106 @@ export const make = Effect.gen(function* () {
     );
 
     // Scan independent sources together, directories sequentially to bound open files; keep order, since the first copy decides a duplicate's bucket.
-    const [transcripts, scanDirs] = yield* Effect.all(
-      [Effect.forEach(dirs, (dir) => scanTranscriptDir(dir, windowStartMs, fromMemory)), scans],
+    const [[transcripts, transcriptCacheVersion], scanDirs] = yield* Effect.all(
+      [
+        Effect.forEach(dirs, (dir) => scanTranscriptDir(dir, windowStartMs, fromMemory)).pipe(
+          Effect.map((result) => [result, cacheVersion] as const),
+        ),
+        scans,
+      ],
       { concurrency: "unbounded" },
     );
     const scanned: readonly ScannedDir[] = [...transcripts, ...pending, ...scanDirs.flat()];
-    return scanned;
+    return { scanned, transcriptCacheVersion };
+  });
+
+  interface SettledDailySummary {
+    readonly matchKey: string;
+    readonly retainedSinceMs: number;
+    readonly rateSnapshot: RateSnapshot;
+    readonly cacheVersion: number;
+    readonly transcriptIdentity: string;
+    readonly cursorSourceIdentities: readonly string[];
+    readonly contributingSourceIndices: ReadonlySet<number>;
+    readonly summary: UsageSummary;
+  }
+  let settledDailySummary: SettledDailySummary | null = null;
+  let nextScanSeq = 0;
+  let latestCompletedScanSeq = 0;
+
+  const dailySummaryKey = (
+    input: UsageSummaryInput,
+    settings: ServerSettingsValue,
+  ): Effect.Effect<string> =>
+    digest
+      .digestHex(
+        Digest.sha256,
+        textEncoder.encode(
+          JSON.stringify([
+            input.timeZone,
+            input.sinceDay,
+            input.untilDay,
+            input.modelFilter ?? null,
+            settings,
+          ]),
+        ),
+      )
+      .pipe(Effect.orDie);
+
+  const transcriptIdentityOf = (
+    resolved: Effect.Success<ReturnType<typeof resolveTranscriptDirs>>,
+  ): string =>
+    JSON.stringify(
+      resolved.dirs.map(({ provider, dir, volumeId, physicalSourceId, fileName }) => [
+        provider,
+        dir,
+        volumeId,
+        physicalSourceId ?? null,
+        fileName ?? null,
+      ]),
+    );
+
+  const cursorScanReader = scanReaders.find(({ reader }) => reader.provider === "cursor");
+  const revalidateCursorSources = Effect.fn("UsageService.revalidateCursorSources")(function* (
+    expected: readonly string[],
+    windowStartMs: number,
+    settings: ServerSettingsValue,
+    retentionCutoffMs: number,
+  ) {
+    const refreshingDirs = new Set<string>();
+    if (cursorScanReader === undefined) {
+      return { valid: expected.length === 0, refreshingDirs } as const;
+    }
+    const { driver, reader } = cursorScanReader;
+    const sources = yield* usageInstances(driver, settings).pipe(
+      Effect.flatMap((instances) =>
+        reader.scan({
+          instances,
+          settings,
+          windowStartMs,
+          retentionCutoffMs,
+          awaitRefresh: false,
+        }),
+      ),
+      Effect.provideContext(readerContext),
+      Effect.catchCause(() => Effect.succeed(null)),
+    );
+    if (sources === null || sources.length !== expected.length) {
+      return { valid: false, refreshingDirs } as const;
+    }
+    for (let index = 0; index < sources.length; index += 1) {
+      const source = sources[index]!;
+      if (
+        source.volumeId === undefined ||
+        source.volumeId.length === 0 ||
+        (source.status !== undefined && source.status !== "ok") ||
+        `${source.dir}\0${source.volumeId}` !== expected[index]
+      ) {
+        return { valid: false, refreshingDirs } as const;
+      }
+      if (source.refreshing) refreshingDirs.add(source.dir);
+    }
+    return { valid: true, refreshingDirs } as const;
   });
 
   const scanSummary = Effect.fn("UsageService.scanSummary")(function* (
@@ -875,48 +1067,100 @@ export const make = Effect.gen(function* () {
       settings.usageHistoryRetentionDays === "unlimited"
         ? 0
         : Math.max(0, startedAtMs - settings.usageHistoryRetentionDays * 24 * 60 * 60 * 1000);
+    const retainedSinceMs = Math.max(windowStartMs, retentionCutoffMs);
 
     const awaitRefresh = input.awaitRefresh === true;
-    const collect = Effect.gen(function* () {
-      const resolved = yield* resolveTranscriptDirs(settings, retentionCutoffMs, awaitRefresh).pipe(
-        Effect.provideContext(readerContext),
+    const isDaily = (input.resolution ?? "day") === "day";
+    // Multi-day windows follow up on refreshing sources; single-day provisional callers (e.g. botHttp) do not.
+    const isMultiDayDaily = isDaily && input.sinceDay < input.untilDay;
+    const allowMultiDayProvisional = provisional && isMultiDayDaily;
+    const resolved = yield* resolveTranscriptDirs(settings, retentionCutoffMs, awaitRefresh).pipe(
+      Effect.provideContext(readerContext),
+    );
+    const uniqueDirs =
+      new Set(resolved.dirs.map((source) => source.dir)).size === resolved.dirs.length;
+    const areDirsCovered = () =>
+      uniqueDirs &&
+      resolved.dirs.every(
+        (source) => (coveredSince.get(coverageKey(source)) ?? Infinity) <= windowStartMs,
       );
-      // A window no complete scan has read would show partial totals, so every directory must cover it.
-      // Saved files are keyed by path, so two providers reading one directory keep only one parse.
-      const fromMemory =
-        provisional &&
-        resolved.dirs.length > 0 &&
-        new Set(resolved.dirs.map((source) => source.dir)).size === resolved.dirs.length &&
-        resolved.dirs.every(
-          (source) => (coveredSince.get(coverageKey(source)) ?? Infinity) <= windowStartMs,
+
+    // Reuse the latest settled nonempty multi-day summary for matching provisional reads only.
+    let matchKey: string | null = null;
+    if (allowMultiDayProvisional && settledDailySummary !== null) {
+      matchKey = yield* dailySummaryKey(input, settings);
+      const candidate = settledDailySummary;
+      if (
+        candidate !== null &&
+        resolved.pending.length === 0 &&
+        areDirsCovered() &&
+        candidate.matchKey === matchKey &&
+        candidate.retainedSinceMs === retainedSinceMs &&
+        candidate.rateSnapshot === currentRates &&
+        candidate.cacheVersion === cacheVersion &&
+        candidate.transcriptIdentity === transcriptIdentityOf(resolved)
+      ) {
+        const cursorCheck = yield* revalidateCursorSources(
+          candidate.cursorSourceIdentities,
+          windowStartMs,
+          settings,
+          retentionCutoffMs,
         );
-      const [, scanned] = yield* Effect.all(
-        [
-          fromMemory ? loadSavedRates : provisional ? ensureRates(false) : Effect.void,
-          collectDirs(
-            resolved,
-            windowStartMs,
-            settings,
-            retentionCutoffMs,
-            awaitRefresh,
-            fromMemory,
-          ),
-        ],
-        { concurrency: 2 },
-      );
-      return { scannedDirs: scanned, fromMemory };
-    });
-    const [{ scannedDirs, fromMemory }] = yield* Effect.all(
-      [collect, provisional ? Effect.void : ensureRates(false)],
+        if (
+          cursorCheck.valid &&
+          settledDailySummary === candidate &&
+          candidate.rateSnapshot === currentRates &&
+          candidate.cacheVersion === cacheVersion
+        ) {
+          const finishedAtMs = yield* Clock.currentTimeMillis;
+          const summary: UsageSummary = {
+            ...candidate.summary,
+            sources: candidate.summary.sources.map((source, index): UsageSource =>
+              candidate.contributingSourceIndices.has(index) ||
+              (source.fingerprint.provider === "cursor" &&
+                cursorCheck.refreshingDirs.has(source.fingerprint.resolvedHomePath))
+                ? { ...source, refreshing: true }
+                : source,
+            ),
+            scanDurationMs: Math.max(0, finishedAtMs - startedAtMs),
+          };
+          return { summary, fromMemory: true };
+        }
+        if (settledDailySummary === candidate) settledDailySummary = null;
+      }
+    }
+
+    // A window no complete scan has read would show partial totals, so every directory must cover it.
+    // Saved files are keyed by path, so two providers reading one directory keep only one parse.
+    const fromMemory = provisional && resolved.dirs.length > 0 && areDirsCovered();
+    const scanSeq = fromMemory ? 0 : ++nextScanSeq;
+    let ownCacheChanges = 0;
+    const recordCacheChange = () => {
+      ownCacheChanges += 1;
+    };
+    let ratesPending = false;
+
+    const [{ scanned: scannedDirs, transcriptCacheVersion }, startedRatesFetch] = yield* Effect.all(
+      [
+        collectDirs(resolved, windowStartMs, settings, retentionCutoffMs, awaitRefresh, fromMemory),
+        fromMemory
+          ? loadSavedRates.pipe(Effect.as(null))
+          : allowMultiDayProvisional
+            ? startRatesLoad(false)
+            : ensureRates(false).pipe(Effect.as(null)),
+      ],
       { concurrency: 2 },
     );
+    let pendingRatesFetch: InflightRatesFetch | null = startedRatesFetch;
+    if (allowMultiDayProvisional && !fromMemory && pendingRatesFetch !== null) {
+      ratesPending = !(yield* Deferred.isDone(pendingRatesFetch.loaded));
+    }
 
     const priceOverrides = createOverrideRateTable(settings.usagePriceOverrides);
     const modelAliases = resolveModelAliases(settings.usageModelAliases);
     const sources: UsageSource[] = [];
 
     // Deleted transcripts' saved usage still aggregates and deduplicates normally.
-    const retainedSinceMs = Math.max(windowStartMs, retentionCutoffMs);
     // Saved paths are files below a scanned root, so their folder decides; folders repeat thousands of times.
     const withinDir = (dir: string) => {
       const foldersWithin = new Map<string, boolean>();
@@ -976,25 +1220,32 @@ export const make = Effect.gen(function* () {
       const entries = new Map(fileCache);
       fileCache.clear();
       for (const filePath of ordered) fileCache.set(filePath, entries.get(filePath)!);
-      cacheDirty = true;
+      markCacheChanged(recordCacheChange);
     }
 
-    // The models priced below, as UsageAggregator resolves them: an alias replaces rateModel.
-    const rateModels = new Set<string>();
-    for (const files of filesByDir) {
-      for (const file of files) {
-        for (const record of file.records) {
-          const alias = modelAliases.get(record.model);
-          const model = alias ?? record.model;
-          if (priceOverrides.has(model.trim())) continue;
-          rateModels.add(alias === undefined ? (record.rateModel ?? model) : model);
+    // A saved answer prices with saved rates and the full scan after it refetches.
+    if (!fromMemory && !ratesPending) {
+      // The models priced below, as UsageAggregator resolves them: an alias replaces rateModel.
+      const rateModels = new Set<string>();
+      for (const files of filesByDir) {
+        for (const file of files) {
+          for (const record of file.records) {
+            const alias = modelAliases.get(record.model);
+            const model = alias ?? record.model;
+            if (priceOverrides.has(model.trim())) continue;
+            rateModels.add(alias === undefined ? (record.rateModel ?? model) : model);
+          }
         }
       }
+      const unlistedFetch = yield* refreshForUnlistedModels(rateModels, !allowMultiDayProvisional);
+      if (unlistedFetch !== null) {
+        pendingRatesFetch = unlistedFetch;
+        ratesPending = true;
+      }
     }
-    // A saved answer prices with saved rates and the full scan after it refetches.
-    if (!fromMemory) yield* refreshForUnlistedModels(rateModels);
 
-    const summaryPricing = pricing();
+    const rateSnapshot = currentRates;
+    let summaryPricing = pricingOf(rateSnapshot);
 
     const aggregator = new UsageAggregator({
       timeZone: input.timeZone,
@@ -1002,7 +1253,7 @@ export const make = Effect.gen(function* () {
       untilDay: input.untilDay,
       resolution: input.resolution ?? "day",
       ...hourlyWindow,
-      rates,
+      rates: rateSnapshot.rates,
       priceOverrides,
       modelAliases,
       rateModel: (provider, model) => providerRateModels.get(provider)?.(model),
@@ -1049,10 +1300,11 @@ export const make = Effect.gen(function* () {
         if (records === entry.records && tailRecords === entry.tailRecords) continue;
         // Update the current entry by identity; a slow resolver cannot restore an older file.
         fileCache.set(filePath, { ...entry, records, tailRecords });
-        cacheDirty = true;
+        markCacheChanged(recordCacheChange);
       }
     }
     const crossFileSessions = sharedSessions(filesByDir.flat());
+    const contributingSourceIndices = new Set<number>();
 
     for (const [
       index,
@@ -1110,6 +1362,8 @@ export const make = Effect.gen(function* () {
         }
       }
 
+      if (counted) contributingSourceIndices.add(index);
+
       const sourceMessage =
         message ?? (files === null ? "No transcript directory on this environment." : null);
       sources.push({
@@ -1138,12 +1392,26 @@ export const make = Effect.gen(function* () {
                 .filter(Boolean)
                 .join(" ")
             : sourceMessage,
-        // A saved answer misses what changed since its scan, so the client must ask again. An
+        // A saved answer or pending rate fetch misses updates, so the client must ask again. An
         // empty source stays unmarked: it would only flash a loading row.
-        ...(refreshing || (fromMemory && counted && transcriptFormats.has(provider))
+        ...(refreshing ||
+        (counted && ((fromMemory && transcriptFormats.has(provider)) || ratesPending))
           ? { refreshing: true }
           : {}),
       });
+    }
+
+    // With nothing marked refreshing the client would keep pending pricing as final.
+    let finalRateSnapshot = rateSnapshot;
+    if (
+      ratesPending &&
+      pendingRatesFetch !== null &&
+      !sources.some((source) => source.refreshing === true)
+    ) {
+      yield* Deferred.await(pendingRatesFetch.done);
+      finalRateSnapshot = currentRates;
+      summaryPricing = pricingOf(finalRateSnapshot);
+      ratesPending = false;
     }
 
     yield* settingsService
@@ -1152,7 +1420,7 @@ export const make = Effect.gen(function* () {
           if (settings.usageHistoryRetentionDays === currentSettings.usageHistoryRetentionDays) {
             const pruned = pruneScanCache(fileCache, retentionCutoffMs);
             if (pruned > 0) {
-              cacheDirty = true;
+              markCacheChanged(recordCacheChange);
               // Pruned files are no longer saved, so nothing before the cutoff stays covered.
               for (const [key, since] of coveredSince) {
                 if (since < retentionCutoffMs) coveredSince.set(key, retentionCutoffMs);
@@ -1183,6 +1451,55 @@ export const make = Effect.gen(function* () {
       scanDurationMs: Math.max(0, finishedAtMs - startedAtMs),
       ...(input.modelFilter === undefined ? {} : { modelFilter: input.modelFilter }),
     } satisfies UsageSummary;
+
+    if (!fromMemory && scanSeq > latestCompletedScanSeq) {
+      const settled =
+        !ratesPending &&
+        !summary.sources.some(
+          (source) => source.refreshing === true || source.status === "partial",
+        );
+      const cursorReusable = summary.sources.every(
+        (source) =>
+          source.fingerprint.provider !== "cursor" ||
+          (source.status === "ok" && source.fingerprint.volumeId.length > 0),
+      );
+      const eligible =
+        isMultiDayDaily &&
+        settled &&
+        cursorReusable &&
+        summary.buckets.length > 0 &&
+        contributingSourceIndices.size > 0 &&
+        resolved.pending.length === 0 &&
+        areDirsCovered();
+      const computedMatchKey = eligible
+        ? (matchKey ?? (yield* dailySummaryKey(input, settings)))
+        : null;
+      if (scanSeq > latestCompletedScanSeq) {
+        latestCompletedScanSeq = scanSeq;
+        const cacheConsistent = cacheVersion === transcriptCacheVersion + ownCacheChanges;
+        const ratesConsistent = finalRateSnapshot === currentRates;
+        if (eligible && computedMatchKey !== null && cacheConsistent && ratesConsistent) {
+          settledDailySummary = {
+            matchKey: computedMatchKey,
+            retainedSinceMs,
+            rateSnapshot: finalRateSnapshot,
+            cacheVersion,
+            transcriptIdentity: transcriptIdentityOf(resolved),
+            cursorSourceIdentities: summary.sources
+              .filter((source) => source.fingerprint.provider === "cursor")
+              .map(
+                (source) =>
+                  `${source.fingerprint.resolvedHomePath}\0${source.fingerprint.volumeId}`,
+              ),
+            contributingSourceIndices,
+            summary,
+          };
+        } else if (isMultiDayDaily || !settled) {
+          settledDailySummary = null;
+        }
+      }
+    }
+
     return { summary, fromMemory };
   });
 

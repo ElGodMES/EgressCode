@@ -2,6 +2,7 @@ import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import { ExecutionEnvironmentDescriptor } from "./environment.ts";
+import { UsageLimitSourceAccount, UsageLimitsReport } from "./providerUsageLimits.ts";
 import {
   applyServerProviderDeltas,
   OtlpEndpointCheckInput,
@@ -40,6 +41,90 @@ describe("ServerProvider", () => {
         Object.hasOwn(installation, "installedVersion"),
       );
       expect(decodeServerProvider(wire)).toEqual(decoded);
+    }
+  });
+
+  it("round-trips explicit usageProviderKind and preserves legacy absence across snapshots, deltas, and usage accounts", () => {
+    const encodeProvider = Schema.encodeSync(ServerProvider);
+    for (const metadata of [
+      {},
+      { usageProviderKind: "devin" as const },
+      { usageProviderKind: "acpRegistry" as const },
+    ]) {
+      const decoded = decodeServerProvider({
+        ...baseProviderSnapshot,
+        instanceId: "acpRegistry_custom_box",
+        driver: "acpRegistry",
+        ...metadata,
+      });
+      const wire = JSON.parse(JSON.stringify(encodeProvider(decoded)));
+      expect(wire.driver).toBe("acpRegistry");
+      expect(Object.hasOwn(wire, "usageProviderKind")).toBe(
+        Object.hasOwn(metadata, "usageProviderKind"),
+      );
+      if ("usageProviderKind" in metadata) {
+        expect(wire.usageProviderKind).toBe(metadata.usageProviderKind);
+      }
+      expect(decodeServerProvider(wire)).toEqual(decoded);
+    }
+
+    const previous = [
+      decodeServerProvider({
+        ...baseProviderSnapshot,
+        instanceId: "acpRegistry_custom_box",
+        driver: "acpRegistry",
+        usageProviderKind: "devin",
+        models: [{ slug: "swe-1", name: "SWE-1", isCustom: false, capabilities: null }],
+      }),
+    ];
+    const next = [{ ...previous[0]!, checkedAt: "2026-04-10T00:05:00.000Z" }];
+    const deltaCodec = Schema.toCodecJson(ServerConfigProviderStatusDeltasPayload);
+    const wireDeltas = JSON.parse(
+      JSON.stringify(
+        Schema.encodeSync(deltaCodec)({ providers: serverProviderDeltas(previous, next) }),
+      ),
+    );
+    const received = Schema.decodeUnknownSync(deltaCodec)(wireDeltas).providers;
+    expect(received[0]?.usageProviderKind).toBe("devin");
+    expect(applyServerProviderDeltas(previous, received)).toEqual(next);
+
+    const decodeSourceAccount = Schema.decodeUnknownSync(UsageLimitSourceAccount);
+    const encodeSourceAccount = Schema.encodeSync(UsageLimitSourceAccount);
+    const decodeReport = Schema.decodeUnknownSync(UsageLimitsReport);
+    const encodeReport = Schema.encodeSync(UsageLimitsReport);
+    const baseLimits = { checkedAt: "2026-04-10T00:00:00.000Z", windows: [] };
+
+    for (const metadata of [{}, { usageProviderKind: "devin" as const }]) {
+      const sourceAccount = decodeSourceAccount({
+        id: "acct-1",
+        driver: "acpRegistry",
+        ...metadata,
+        usageLimits: baseLimits,
+      });
+      const sourceWire = JSON.parse(JSON.stringify(encodeSourceAccount(sourceAccount)));
+      expect(Object.hasOwn(sourceWire, "usageProviderKind")).toBe(
+        Object.hasOwn(metadata, "usageProviderKind"),
+      );
+      expect(decodeSourceAccount(sourceWire)).toEqual(sourceAccount);
+
+      const report = decodeReport({
+        createdAt: "2026-04-10T00:00:00.000Z",
+        accounts: [
+          {
+            id: "acpRegistry_custom_box",
+            driver: "acpRegistry",
+            ...metadata,
+            label: "Devin",
+            limits: baseLimits,
+          },
+        ],
+        notices: [],
+      });
+      const reportWire = JSON.parse(JSON.stringify(encodeReport(report)));
+      expect(Object.hasOwn(reportWire.accounts[0], "usageProviderKind")).toBe(
+        Object.hasOwn(metadata, "usageProviderKind"),
+      );
+      expect(decodeReport(reportWire)).toEqual(report);
     }
   });
 });

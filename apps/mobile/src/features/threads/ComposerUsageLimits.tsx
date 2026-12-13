@@ -2,39 +2,52 @@ import { providerClients } from "@egresscode/client-runtime/provider-clients";
 import {
   officialAcpRegistryIconUrlForAgentId,
   type EnvironmentId,
+  type UsageLimitSourceSnapshots,
   type UsageLimitsReport,
 } from "@egresscode/contracts";
-import { DEVIN_RATE_LIMIT_WINDOW_ID } from "@egresscode/shared/usageLimits";
+import { usageLimitProviderKind } from "@egresscode/shared/usageLimits";
+import {
+  devinComposerSummaries,
+  devinReportNoticeSanitizer,
+  keyedUsageLimitNotices,
+} from "@egresscode/shared/usageLimitsCopy";
 import { T, useGT } from "gt-react-native";
 import { Pressable, ScrollView, View } from "react-native";
 
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
+import { useNowMinuteMs } from "../../lib/clock";
 import { AccountLimits, ResetCredits } from "../usage/UsageLimitsSection";
 import { PROVIDER_LABEL } from "../usage/usageProviders";
 
-function isDevinReportAccount(account: UsageLimitsReport["accounts"][number]): boolean {
-  return (
-    account.driver === "acpRegistry" &&
-    (account.limits.windows.some((window) => window.id === DEVIN_RATE_LIMIT_WINDOW_ID) ||
-      account.instanceId === "acpRegistry_devin" ||
-      Boolean(account.instanceId?.startsWith("acpRegistry_devin_")))
+function accountUsageKind(account: UsageLimitsReport["accounts"][number]) {
+  return usageLimitProviderKind(
+    account.driver,
+    account.limits.windows,
+    account.instanceId,
+    account.usageProviderKind,
   );
 }
 
 export function ComposerUsageLimits({
   report,
+  sources,
   environmentId,
   maxHeight,
   onClose,
 }: {
   readonly report: UsageLimitsReport;
+  readonly sources?: UsageLimitSourceSnapshots | undefined;
   readonly environmentId: EnvironmentId;
   readonly maxHeight: number;
   readonly onClose: () => void;
 }) {
   const gt = useGT();
-  const now = Date.parse(report.createdAt);
+  const minuteNow = useNowMinuteMs();
+  const reportNow = Date.parse(report.createdAt);
+  const now = Number.isFinite(reportNow) ? Math.max(reportNow, minuteNow) : minuteNow;
+  const devinNoticeSanitizer = devinReportNoticeSanitizer(report, sources);
+  const devinSummaries = devinComposerSummaries(report);
   const close = (
     <Pressable
       accessibilityLabel={gt("Dismiss usage limits")}
@@ -53,19 +66,20 @@ export function ComposerUsageLimits({
           const resetCreditInput =
             account.resetCreditInput ??
             (account.instanceId ? { instanceId: account.instanceId } : undefined);
-          const isDevin = isDevinReportAccount(account);
+          const resolvedKind = accountUsageKind(account);
+          const isDevin = resolvedKind === "devin";
+          const devinSummary = isDevin ? devinSummaries.get(account.id) : undefined;
           const driverLabel = isDevin
             ? PROVIDER_LABEL.devin
             : (providerClients.get(account.driver)?.label ?? account.driver);
-          const isDefaultInstance =
-            String(account.instanceId) === String(account.driver) ||
-            (isDevin && String(account.instanceId) === "acpRegistry_devin");
+          const isDefaultInstance = String(account.instanceId) === String(account.driver);
           return (
             <AccountLimits
               key={account.id}
               dense
               first={index === 0}
               driver={account.driver}
+              usageProviderKind={resolvedKind}
               iconUrl={isDevin ? officialAcpRegistryIconUrlForAgentId("devin") : undefined}
               accentColor={account.accentColor}
               label={driverLabel}
@@ -75,9 +89,12 @@ export function ComposerUsageLimits({
                     (isDefaultInstance ? driverLabel : account.instanceId)
                   : account.label
               }
+              instanceSegments={devinSummary?.segments}
+              instanceSuffix={devinSummary?.suffix}
               detail={account.plan}
               limits={account.limits}
               now={now}
+              sanitizeNotice={devinNoticeSanitizer}
               trailing={index === 0 ? close : undefined}
               footer={
                 resetCreditInput && account.limits.resetCredits ? (
@@ -101,16 +118,16 @@ export function ComposerUsageLimits({
             {close}
           </View>
         ) : null}
-        {report.notices.map((notice) => (
+        {keyedUsageLimitNotices(report.notices, devinNoticeSanitizer).map((notice) => (
           <Text
-            key={notice}
+            key={notice.key}
             className={
               report.accounts.length === 0
                 ? "px-4 py-3 text-xs text-foreground-muted"
                 : "border-t border-border-subtle px-4 py-3 text-xs text-foreground-muted"
             }
           >
-            {notice}
+            {notice.text}
           </Text>
         ))}
       </ScrollView>

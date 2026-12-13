@@ -10,15 +10,25 @@ import {
   displayLimitWindows,
   paceRemainingPercent,
   remainingPercent,
+  usageLimitProviderKind,
   type LimitAccount,
   type LimitPool,
   type LimitPoolWindow,
 } from "@egresscode/shared/usageLimits";
 import {
+  collectDevinDisplayIdentities,
   collectExternalUsageLinks,
-  collectLimitNotices,
   cursorUsageWindowDetails,
+  devinAccountsForDisplay,
+  devinLimitsPresentation,
+  devinPlanWindowForDisplay,
+  devinPresentationNoticeSanitizer,
   devinUsageWindowDetails,
+  emailInitials,
+  keyedUsageLimitNotices,
+  nextDevinPresentationsDeadlineMs,
+  sanitizeDevinContextLabel,
+  sanitizeDevinLabelPart,
 } from "@egresscode/shared/usageLimitsCopy";
 import { msg, T, useGT, useMessages, Var } from "gt-react-native";
 import { Fragment, type ReactNode, useId, useState } from "react";
@@ -32,9 +42,16 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { ProviderIcon } from "../../components/ProviderIcon";
 import type { MessageResolver } from "../../i18n/messages";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
+import { useNowMinuteMs } from "../../lib/clock";
 import { environmentPresentations } from "../../state/presentation";
-import { refillLabel, ResetCredits, resetLabels } from "./UsageLimitsSection";
-import { PROVIDER_LABEL, usageProviderKind, useProviderColors } from "./usageProviders";
+import {
+  refillLabel,
+  ResetCredits,
+  resetLabels,
+  useDevinDeadlineNow,
+  useDevinStopEvaluationNow,
+} from "./UsageLimitsSection";
+import { PROVIDER_LABEL, useProviderColors } from "./usageProviders";
 
 const PACE_LABEL = {
   ahead: msg("Ahead of pace"),
@@ -42,18 +59,21 @@ const PACE_LABEL = {
   under: msg("Under pace"),
 } as const;
 
-function isDevinAccount(account: LimitAccount): boolean {
-  return (
-    account.driver === "acpRegistry" &&
-    account.limits.windows.some((window) => window.id === DEVIN_RATE_LIMIT_WINDOW_ID)
+function accountUsageKind(account: LimitAccount) {
+  return usageLimitProviderKind(
+    account.driver,
+    account.limits.windows,
+    undefined,
+    account.usageProviderKind,
   );
 }
 
-function isDevinPool(pool: LimitPool): boolean {
-  return (
-    pool.driver === "acpRegistry" &&
-    pool.windows.some((window) => window.id === DEVIN_RATE_LIMIT_WINDOW_ID)
-  );
+function isDevinAccount(account: LimitAccount): boolean {
+  return accountUsageKind(account) === "devin";
+}
+
+function poolUsageKind(pool: LimitPool) {
+  return pool.usageProviderKind ?? usageLimitProviderKind(pool.driver, pool.windows);
 }
 
 function accountDriverLabel(account: LimitAccount): string {
@@ -68,17 +88,48 @@ function accountIconUrl(account: LimitAccount): string | null | undefined {
   );
 }
 
-function accountName(account: LimitAccount, resolve: MessageResolver) {
-  if (account.displayName) return account.displayName;
-  if (!account.email) return accountDriverLabel(account);
-  return (
-    emailInitials(account.email) || resolve(msg("Account", { $context: "fallback account name" }))
-  );
+function accountEmail(account: LimitAccount): string | undefined {
+  if (account.email) return account.email;
+  const displayName = account.displayName?.trim();
+  return displayName && displayName.includes("@") ? displayName : undefined;
 }
 
-function emailInitials(email: string) {
-  const [local = "", domain = ""] = email.split("@");
-  return `${local[0] ?? ""}${domain[0] ?? ""}`.toUpperCase();
+function accountDisplayName(account: LimitAccount): string | null {
+  const displayName = account.displayName?.trim();
+  if (!displayName || displayName.includes("@")) return null;
+  if (isDevinAccount(account)) {
+    if (account.environments.length === 0) return null;
+    if (
+      account.redeem &&
+      "instanceId" in account.redeem.input &&
+      displayName === String(account.redeem.input.instanceId)
+    ) {
+      return null;
+    }
+  }
+  return displayName;
+}
+
+function accountName(account: LimitAccount, resolve: MessageResolver) {
+  const displayName = accountDisplayName(account);
+  if (displayName) return displayName;
+  const email = accountEmail(account);
+  if (!email) return accountDriverLabel(account);
+  return emailInitials(email) || resolve(msg("Account", { $context: "fallback account name" }));
+}
+
+function accountLabelParts(
+  account: LimitAccount,
+  resolve: MessageResolver,
+  labelOverride?: string,
+): { readonly base: string; readonly suffix: string | null; readonly full: string } {
+  const base = accountName(account, resolve);
+  if (labelOverride && labelOverride !== base && labelOverride.startsWith(`${base} (`)) {
+    const suffix = labelOverride.slice(base.length + 1);
+    return { base, suffix, full: labelOverride };
+  }
+  const full = labelOverride ?? base;
+  return { base: full, suffix: null, full };
 }
 
 function accountHue(email: string) {
@@ -200,17 +251,21 @@ function PoolWindowCard({
   pool,
   color,
   now,
+  routeNow = now,
   environmentIds,
   label,
   description,
+  accountLabels,
   wide,
 }: {
   readonly pool: LimitPoolWindow;
   readonly color: string;
   readonly now: number;
+  readonly routeNow?: number;
   readonly environmentIds: readonly string[] | null;
   readonly label?: string | null;
   readonly description?: string;
+  readonly accountLabels?: ReadonlyMap<string, string> | undefined;
   readonly wide: boolean;
 }) {
   const navigation = useNavigation();
@@ -229,7 +284,7 @@ function PoolWindowCard({
       windowId: pool.id,
       windowKind: pool.kind,
       environmentIds,
-      now,
+      now: routeNow,
     });
   const summary = (
     <View className={wide ? "w-44 gap-0.5" : "gap-0.5"}>
@@ -271,29 +326,32 @@ function PoolWindowCard({
       {pool.columns.map((member, index) => {
         if (!member.window) return <View key={member.account.key} className="min-w-0 flex-1" />;
         const { account, window } = member;
+        const labelParts = accountLabelParts(account, m, accountLabels?.get(account.key));
         const timeLeft = paceRemainingPercent(window, now);
         const credits = account.limits.resetCredits?.availableCount ?? 0;
         const resetsIn = resetLabels(window, now, m)?.compact;
+        const devinWindowLabel = isDevinAccount(account)
+          ? devinUsageWindowDetails(window, m)?.label
+          : undefined;
+        const baseSegmentLabel =
+          timeLeft === null
+            ? gt("Segment {index}, {account}, {remaining}% left", {
+                index: index + 1,
+                account: labelParts.full,
+                remaining: remainingPercent(window),
+              })
+            : gt("Segment {index}, {account}, {remaining}% left, {timeLeft}% of the window left", {
+                index: index + 1,
+                account: labelParts.full,
+                remaining: remainingPercent(window),
+                timeLeft,
+              });
         return (
           <Pressable
             key={account.key}
             accessibilityRole="button"
             accessibilityLabel={
-              timeLeft === null
-                ? gt("Segment {index}, {account}, {remaining}% left", {
-                    index: index + 1,
-                    account: accountName(account, m),
-                    remaining: remainingPercent(window),
-                  })
-                : gt(
-                    "Segment {index}, {account}, {remaining}% left, {timeLeft}% of the window left",
-                    {
-                      index: index + 1,
-                      account: accountName(account, m),
-                      remaining: remainingPercent(window),
-                      timeLeft,
-                    },
-                  )
+              devinWindowLabel ? `${baseSegmentLabel}, ${devinWindowLabel}` : baseSegmentLabel
             }
             accessibilityHint={gt("Show account details")}
             onPress={() => openAccount(account)}
@@ -316,13 +374,33 @@ function PoolWindowCard({
                 className="absolute inset-0 flex-row items-center justify-between gap-2 overflow-hidden rounded-md px-2"
               >
                 <View className="min-w-0 shrink flex-row items-center gap-1.5">
-                  {account.email ? <AccountChip email={account.email} /> : null}
-                  {account.email && !(account.displayName && inlineName) ? null : (
+                  {accountEmail(account) ? <AccountChip email={accountEmail(account)!} /> : null}
+                  {accountEmail(account) && !(accountDisplayName(account) && inlineName) ? (
+                    labelParts.suffix ? (
+                      <Text className="shrink-0 text-xs font-ec-medium tabular-nums text-foreground">
+                        {" "}
+                        {labelParts.suffix}
+                      </Text>
+                    ) : null
+                  ) : labelParts.suffix ? (
+                    <View className="min-w-0 shrink flex-row items-baseline">
+                      <Text
+                        numberOfLines={1}
+                        className="min-w-0 shrink text-xs font-ec-medium text-foreground"
+                      >
+                        {labelParts.base}
+                      </Text>
+                      <Text className="shrink-0 text-xs font-ec-medium tabular-nums text-foreground">
+                        {" "}
+                        {labelParts.suffix}
+                      </Text>
+                    </View>
+                  ) : (
                     <Text
                       numberOfLines={1}
                       className="min-w-0 shrink text-xs font-ec-medium text-foreground"
                     >
-                      {accountName(account, m)}
+                      {labelParts.base}
                     </Text>
                   )}
                   <Text className="text-sm font-ec-bold tabular-nums text-foreground">
@@ -377,48 +455,54 @@ function PoolWindowCard({
     <View className={twoColumnLegend ? "flex-row flex-wrap" : undefined}>
       {pool.columns.map(({ account, window }, index) => {
         if (!window) return null;
+        const labelParts = accountLabelParts(account, m, accountLabels?.get(account.key));
         const segmentColor = normalizeProviderAccentColor(account.accentColor) ?? color;
         const credits = account.limits.resetCredits?.availableCount ?? 0;
         const reset = resetLabels(window, now, m);
         const resetsIn = reset?.full;
+        const devinWindowLabel = isDevinAccount(account)
+          ? devinUsageWindowDetails(window, m)?.label
+          : undefined;
+        const baseLegendLabel =
+          resetsIn && credits
+            ? gt(
+                "Segment {index}, {account}, {remaining}% left, {resetsIn}, {credits, plural, other {{credits} reset credits banked}}",
+                {
+                  index: index + 1,
+                  account: labelParts.full,
+                  remaining: remainingPercent(window),
+                  resetsIn,
+                  credits,
+                },
+              )
+            : resetsIn
+              ? gt("Segment {index}, {account}, {remaining}% left, {resetsIn}", {
+                  index: index + 1,
+                  account: labelParts.full,
+                  remaining: remainingPercent(window),
+                  resetsIn,
+                })
+              : credits
+                ? gt(
+                    "Segment {index}, {account}, {remaining}% left, {credits, plural, other {{credits} reset credits banked}}",
+                    {
+                      index: index + 1,
+                      account: labelParts.full,
+                      remaining: remainingPercent(window),
+                      credits,
+                    },
+                  )
+                : gt("Segment {index}, {account}, {remaining}% left", {
+                    index: index + 1,
+                    account: labelParts.full,
+                    remaining: remainingPercent(window),
+                  });
         return (
           <Pressable
             key={account.key}
             accessibilityRole="button"
             accessibilityLabel={
-              resetsIn && credits
-                ? gt(
-                    "Segment {index}, {account}, {remaining}% left, {resetsIn}, {credits, plural, other {{credits} reset credits banked}}",
-                    {
-                      index: index + 1,
-                      account: accountName(account, m),
-                      remaining: remainingPercent(window),
-                      resetsIn,
-                      credits,
-                    },
-                  )
-                : resetsIn
-                  ? gt("Segment {index}, {account}, {remaining}% left, {resetsIn}", {
-                      index: index + 1,
-                      account: accountName(account, m),
-                      remaining: remainingPercent(window),
-                      resetsIn,
-                    })
-                  : credits
-                    ? gt(
-                        "Segment {index}, {account}, {remaining}% left, {credits, plural, other {{credits} reset credits banked}}",
-                        {
-                          index: index + 1,
-                          account: accountName(account, m),
-                          remaining: remainingPercent(window),
-                          credits,
-                        },
-                      )
-                    : gt("Segment {index}, {account}, {remaining}% left", {
-                        index: index + 1,
-                        account: accountName(account, m),
-                        remaining: remainingPercent(window),
-                      })
+              devinWindowLabel ? `${baseLegendLabel}, ${devinWindowLabel}` : baseLegendLabel
             }
             accessibilityHint={gt("Show account details")}
             onPress={() => openAccount(account)}
@@ -434,12 +518,27 @@ function PoolWindowCard({
                 {index + 1}
               </Text>
             </View>
-            <Text
-              numberOfLines={1}
-              className="min-w-0 flex-1 text-sm font-ec-medium text-foreground"
-            >
-              {accountName(account, m)}
-            </Text>
+            {labelParts.suffix ? (
+              <View className="min-w-0 flex-1 flex-row items-baseline">
+                <Text
+                  numberOfLines={1}
+                  className="min-w-0 shrink text-sm font-ec-medium text-foreground"
+                >
+                  {labelParts.base}
+                </Text>
+                <Text className="shrink-0 text-sm font-ec-medium tabular-nums text-foreground">
+                  {" "}
+                  {labelParts.suffix}
+                </Text>
+              </View>
+            ) : (
+              <Text
+                numberOfLines={1}
+                className="min-w-0 flex-1 text-sm font-ec-medium text-foreground"
+              >
+                {labelParts.base}
+              </Text>
+            )}
             <Text className="text-sm font-ec-medium tabular-nums text-foreground">
               {remainingPercent(window)}%
             </Text>
@@ -494,6 +593,48 @@ function PoolWindowCard({
   );
 }
 
+function DevinPoolAccountStatus({
+  account,
+  accountLabel,
+  now,
+  showAccountName,
+  sanitizeNotice,
+}: {
+  readonly account: LimitAccount;
+  readonly accountLabel?: string | undefined;
+  readonly now: number;
+  readonly showAccountName: boolean;
+  readonly sanitizeNotice: (text: string) => string;
+}) {
+  const m = useMessages();
+  const devinNow = useDevinStopEvaluationNow(account.limits.windows, now);
+  const { notice, status } = devinLimitsPresentation(account.limits, devinNow, m, sanitizeNotice);
+  if (!notice && !status) return null;
+  const label = accountLabel ?? accountName(account, m);
+  const prefix = showAccountName ? (
+    <Text className="font-ec-medium text-foreground">{label} · </Text>
+  ) : null;
+  const statusResetsIn = status ? resetLabels(status.window, devinNow, m)?.full : null;
+  return (
+    <View className="gap-0.5 px-1">
+      {notice ? (
+        <Text className="text-xs text-foreground-muted">
+          {prefix}
+          {notice}
+        </Text>
+      ) : null}
+      {status ? (
+        <Text className="text-xs text-foreground-muted">
+          {prefix}
+          <Text className="font-ec-medium text-foreground">{status.label}</Text>{" "}
+          {status.description}
+          {statusResetsIn ? ` · ${statusResetsIn}` : ""}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
 export function UsageLimitsSection({
   now,
   failedLabels,
@@ -510,9 +651,24 @@ export function UsageLimitsSection({
     selectedEnvironmentIds === null
       ? presentations
       : new Map([...presentations].filter(([id]) => selectedEnvironmentIds.has(id)));
-  const pools = collectLimitPools(collectLimitAccounts(selected), now);
+  const devinNow = useDevinDeadlineNow(
+    (currentNow) => nextDevinPresentationsDeadlineMs(selected, currentNow),
+    now,
+  );
+  const accounts = devinAccountsForDisplay(collectLimitAccounts(selected, devinNow), devinNow);
+  const pools = collectLimitPools(accounts, now).map((pool) =>
+    poolUsageKind(pool) === "devin"
+      ? (collectLimitPools(pool.accounts, devinNow)[0] ?? pool)
+      : pool,
+  );
   const m = useMessages();
-  const notices = collectLimitNotices(selected, m);
+  const devinNoticeSanitizer = devinPresentationNoticeSanitizer(selected);
+  const {
+    accountLabels: devinAccountLabels,
+    competingAccountKeys: competingDevinAccountKeys,
+    notices,
+  } = collectDevinDisplayIdentities(selected, m, devinNow, accounts, devinNoticeSanitizer);
+  const safeFailedLabels = failedLabels.map((label) => sanitizeDevinLabelPart(label, label));
   const externalLinks = collectExternalUsageLinks(selected, m);
   const colors = useProviderColors();
   const gt = useGT();
@@ -520,7 +676,7 @@ export function UsageLimitsSection({
     <View className="gap-4">
       {pools.length === 0 &&
       notices.length === 0 &&
-      failedLabels.length === 0 &&
+      safeFailedLabels.length === 0 &&
       externalLinks.length === 0 ? (
         <Text className="py-12 text-center text-base text-foreground-muted">
           {selected.size === 0
@@ -529,16 +685,32 @@ export function UsageLimitsSection({
         </Text>
       ) : null}
       {pools.map((pool) => {
-        const windows = displayLimitWindows(pool);
-        const isDevin = isDevinPool(pool);
+        const poolKind = poolUsageKind(pool);
+        const isDevin = poolKind === "devin";
+        const sectionNow = isDevin ? devinNow : now;
+        const windows = displayLimitWindows(pool).filter(
+          (window) => !isDevin || window.id !== DEVIN_RATE_LIMIT_WINDOW_ID,
+        );
         const poolLabel = isDevin
           ? PROVIDER_LABEL.devin
           : (providerClients.get(pool.driver)?.label ?? pool.driver);
         const poolIconUrl =
           pool.accounts.find((account) => account.iconUrl)?.iconUrl ??
           (isDevin ? officialAcpRegistryIconUrlForAgentId("devin") : undefined);
+        const devinLabels = isDevin ? devinAccountLabels : undefined;
+        const devinStatusAccounts = isDevin
+          ? pool.accounts.filter((account) => {
+              const presentation = devinLimitsPresentation(
+                account.limits,
+                sectionNow,
+                m,
+                devinNoticeSanitizer,
+              );
+              return presentation.notice !== null || presentation.status !== null;
+            })
+          : [];
         return (
-          <Fragment key={pool.driver}>
+          <Fragment key={poolKind ?? pool.driver}>
             <View className="gap-2">
               <View className="flex-row items-center gap-2 px-1">
                 <ProviderIcon provider={pool.driver} iconUrl={poolIconUrl} size={18} />
@@ -548,22 +720,38 @@ export function UsageLimitsSection({
                 const details =
                   pool.driver === "cursor"
                     ? cursorUsageWindowDetails(window.id, pool, m)
-                    : devinUsageWindowDetails(window, m);
+                    : isDevin
+                      ? devinUsageWindowDetails(window, m)
+                      : undefined;
                 return (
                   <PoolWindowCard
                     key={`${window.kind}:${window.id}`}
                     pool={window}
-                    color={colors[usageProviderKind(pool.driver) ?? "codex"]}
-                    now={now}
+                    color={colors[poolKind ?? "codex"]}
+                    now={sectionNow}
+                    routeNow={now}
                     environmentIds={
                       selectedEnvironmentIds === null ? null : [...selectedEnvironmentIds]
                     }
                     label={details?.label}
                     description={details?.description}
+                    accountLabels={devinLabels}
                     wide={wide}
                   />
                 );
               })}
+              {devinStatusAccounts.map((account) => (
+                <DevinPoolAccountStatus
+                  key={account.key}
+                  account={account}
+                  accountLabel={devinLabels?.get(account.key)}
+                  now={sectionNow}
+                  showAccountName={
+                    pool.accounts.length > 1 || competingDevinAccountKeys.has(account.key)
+                  }
+                  sanitizeNotice={devinNoticeSanitizer}
+                />
+              ))}
             </View>
           </Fragment>
         );
@@ -586,7 +774,7 @@ export function UsageLimitsSection({
           </Pressable>
         </View>
       ))}
-      {notices.length > 0 || failedLabels.length > 0 ? (
+      {notices.length > 0 || safeFailedLabels.length > 0 ? (
         <View
           accessible
           accessibilityRole="alert"
@@ -599,16 +787,16 @@ export function UsageLimitsSection({
             tintColorClassName="accent-warning-foreground"
           />
           <View className="min-w-0 flex-1 gap-0.5">
-            {notices.map((notice) => (
-              <Text key={notice} className="text-sm font-ec-medium text-warning-foreground">
-                {notice}
+            {keyedUsageLimitNotices(notices).map((notice) => (
+              <Text key={notice.key} className="text-sm font-ec-medium text-warning-foreground">
+                {notice.text}
               </Text>
             ))}
-            {failedLabels.length > 0 ? (
+            {safeFailedLabels.length > 0 ? (
               <Text className="text-sm font-ec-medium text-warning-foreground">
                 <T>
-                  <Var>{failedLabels.join(", ")}</Var> could not refresh limits. Showing the last
-                  known values.
+                  <Var>{safeFailedLabels.join(", ")}</Var> could not refresh limits. Showing the
+                  last known values.
                 </T>
               </Text>
             ) : null}
@@ -627,28 +815,73 @@ type AccountScreenProps = StaticScreenProps<{
   now: number;
 }>;
 
+function RedactedAccountEmail({ email }: { readonly email: string }) {
+  const [revealed, setRevealed] = useState(false);
+  const gt = useGT();
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={revealed ? gt("Hide account email") : gt("Reveal account email")}
+      onPress={() => setRevealed((value) => !value)}
+      className="min-h-[44px] justify-center"
+    >
+      <Text className="text-sm text-foreground-muted">{revealed ? email : "••••••@••••••"}</Text>
+    </Pressable>
+  );
+}
+
 export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
   const insets = useSafeAreaInsets();
   const presentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
+  const minuteNow = useNowMinuteMs();
   const { accountKey, windowId, windowKind, environmentIds, now } = route.params;
+  const evaluationNow = Math.max(now, minuteNow);
   const selectedIds =
     environmentIds === null ? null : new Set(environmentIds.map((id) => EnvironmentId.make(id)));
   const selected =
     selectedIds === null
       ? presentations
       : new Map([...presentations].filter(([id]) => selectedIds.has(id)));
-  const accounts = collectLimitAccounts(selected);
+  const devinNow = useDevinDeadlineNow(
+    (currentNow) => nextDevinPresentationsDeadlineMs(selected, currentNow),
+    evaluationNow,
+  );
+  const accounts = devinAccountsForDisplay(collectLimitAccounts(selected, devinNow), devinNow);
   const account = accounts.find((candidate) => candidate.key === accountKey);
-  const pool = collectLimitPools(accounts, now)
-    .find((candidate) => candidate.driver === account?.driver)
-    ?.windows.find((candidate) => candidate.id === windowId && candidate.kind === windowKind);
-  const window = pool?.members.find((member) => member.account.key === accountKey)?.window;
-  const evenPace = window ? paceRemainingPercent(window, now) : null;
+  const isDevin = account ? isDevinAccount(account) : false;
+  const effectiveNow = isDevin ? devinNow : evaluationNow;
+  const poolGroup = collectLimitPools(accounts, isDevin ? devinNow : now).find((candidate) =>
+    candidate.accounts.some((member) => member.key === accountKey),
+  );
+  const pool = poolGroup?.windows.find(
+    (candidate) => candidate.id === windowId && candidate.kind === windowKind,
+  );
+  const rawWindow = pool?.members.find((member) => member.account.key === accountKey)?.window;
+  const window = rawWindow && isDevin ? devinPlanWindowForDisplay(rawWindow, devinNow) : rawWindow;
+  const evenPace = window ? paceRemainingPercent(window, effectiveNow) : null;
   const reset = pool?.resets.find((candidate) => candidate.member.account.key === accountKey);
-  const [revealed, setRevealed] = useState(false);
   const gt = useGT();
   const m = useMessages();
-  const devinDetails = window ? devinUsageWindowDetails(window, m) : undefined;
+  const devinDetails = isDevin && window ? devinUsageWindowDetails(window, m) : undefined;
+  const devinNoticeSanitizer = isDevin ? devinPresentationNoticeSanitizer(selected) : undefined;
+  const devinStatus =
+    isDevin && account
+      ? devinLimitsPresentation(account.limits, devinNow, m, devinNoticeSanitizer).status
+      : null;
+  const devinStatusResetsIn = devinStatus
+    ? resetLabels(devinStatus.window, devinNow, m)?.full
+    : null;
+  const devinLabels = isDevin
+    ? collectDevinDisplayIdentities(selected, m, devinNow, accounts, devinNoticeSanitizer)
+        .accountLabels
+    : undefined;
+  const labelParts = account ? accountLabelParts(account, m, devinLabels?.get(account.key)) : null;
+  const displayName = account ? accountDisplayName(account) : null;
+  const email = account ? accountEmail(account) : undefined;
+  const sourceText =
+    account && isDevin
+      ? sanitizeDevinContextLabel(account.sourceLabel)
+      : (account?.sourceLabel ?? null);
   return (
     <SettingsScreen title={gt("Account", { $context: "screen title" })}>
       <ScrollView
@@ -669,23 +902,27 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
                   iconUrl={accountIconUrl(account)}
                   size={24}
                 />
-                <Text className="flex-1 text-xl font-ec-bold text-foreground">
-                  {account.displayName ?? accountDriverLabel(account)}
-                </Text>
-              </View>
-              {account.email ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={
-                    revealed ? gt("Hide account email") : gt("Reveal account email")
-                  }
-                  onPress={() => setRevealed((value) => !value)}
-                  className="min-h-[44px] justify-center"
-                >
-                  <Text className="text-sm text-foreground-muted">
-                    {revealed ? account.email : "••••••@••••••"}
+                {labelParts?.suffix ? (
+                  <View className="min-w-0 flex-1 flex-row items-baseline">
+                    <Text
+                      numberOfLines={1}
+                      className="min-w-0 shrink text-xl font-ec-bold text-foreground"
+                    >
+                      {labelParts.base}
+                    </Text>
+                    <Text className="shrink-0 text-xl font-ec-bold tabular-nums text-foreground">
+                      {" "}
+                      {labelParts.suffix}
+                    </Text>
+                  </View>
+                ) : (
+                  <Text className="flex-1 text-xl font-ec-bold text-foreground">
+                    {displayName ?? accountDriverLabel(account)}
                   </Text>
-                </Pressable>
+                )}
+              </View>
+              {email ? (
+                <RedactedAccountEmail key={`${account.key}\0${email}`} email={email} />
               ) : null}
               {account.plan ? (
                 <Text selectable className="text-sm text-foreground-muted">
@@ -733,6 +970,17 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
                 </Text>
               ) : null}
             </View>
+            {devinStatus ? (
+              <View className="gap-1.5 rounded-[24px] border-continuous bg-grouped-card p-4">
+                <Text className="text-sm font-ec-medium text-foreground">{devinStatus.label}</Text>
+                <Text className="text-sm text-foreground-muted">{devinStatus.description}</Text>
+                {devinStatusResetsIn ? (
+                  <Text className="text-sm tabular-nums text-foreground-muted">
+                    {devinStatusResetsIn}
+                  </Text>
+                ) : null}
+              </View>
+            ) : null}
             <View className="gap-2 rounded-[24px] border-continuous bg-grouped-card p-4">
               <Text className="text-sm font-ec-medium text-foreground">
                 {account.environments.length
@@ -744,11 +992,13 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
               {account.environments.length ? (
                 account.environments.map((environment) => (
                   <Text key={environment.environmentId} className="text-sm text-foreground-muted">
-                    {environment.label}
+                    {isDevin
+                      ? sanitizeDevinLabelPart(environment.label, environment.label)
+                      : environment.label}
                   </Text>
                 ))
               ) : (
-                <Text className="text-sm text-foreground-muted">{account.sourceLabel}</Text>
+                <Text className="text-sm text-foreground-muted">{sourceText}</Text>
               )}
             </View>
             {account.redeem && account.limits.resetCredits ? (

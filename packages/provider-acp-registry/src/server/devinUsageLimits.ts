@@ -8,25 +8,12 @@ import {
 
 const MODEL_SCOPE_PREFIX = "model:";
 
-export function devinUsageLimitsFromFailures(input: {
-  readonly failures: ReadonlyArray<UsageLimitBreakerEntry>;
-  readonly checkedAt: string;
-  readonly nowMs: number;
-}): ServerProviderUsageLimits {
-  const active = input.failures.filter((entry) => entry.expiresAtMs > input.nowMs);
-  if (active.length === 0) {
-    return makeUsageLimits({
-      checkedAt: input.checkedAt,
-      windows: [
-        {
-          id: DEVIN_RATE_LIMIT_WINDOW_ID,
-          kind: "session",
-          label: "Rate limit",
-          usedPercent: 0,
-        },
-      ],
-    });
-  }
+function activeDevinRateLimitWindow(
+  failures: ReadonlyArray<UsageLimitBreakerEntry>,
+  nowMs: number,
+): ServerProviderUsageWindow | undefined {
+  const active = failures.filter((entry) => entry.expiresAtMs > nowMs);
+  if (active.length === 0) return undefined;
 
   let latest = active[0]!;
   let appliesToWholeInstance = false;
@@ -51,7 +38,7 @@ export function devinUsageLimitsFromFailures(input: {
   const scopedModelIds =
     !appliesToWholeInstance && modelIds.size > 0 ? [...modelIds].toSorted() : undefined;
 
-  const window: ServerProviderUsageWindow = {
+  return {
     id: DEVIN_RATE_LIMIT_WINDOW_ID,
     kind: "session",
     label: "Rate limit",
@@ -59,9 +46,50 @@ export function devinUsageLimitsFromFailures(input: {
     resetsAt: latest.resetAt,
     ...(scopedModelIds === undefined ? {} : { modelIds: scopedModelIds }),
   };
+}
 
-  return makeUsageLimits({
-    checkedAt: input.checkedAt,
-    windows: [window],
-  });
+export function composeDevinUsageLimits(input: {
+  readonly plan: ServerProviderUsageLimits | undefined;
+  readonly failures: ReadonlyArray<UsageLimitBreakerEntry>;
+  readonly checkedAt: string;
+  readonly nowMs: number;
+}): ServerProviderUsageLimits | undefined {
+  const rateLimitWindow = activeDevinRateLimitWindow(input.failures, input.nowMs);
+  const { plan } = input;
+
+  if (rateLimitWindow === undefined) {
+    if (plan === undefined) return undefined;
+    const planWindows = plan.windows.filter((window) => window.id !== DEVIN_RATE_LIMIT_WINDOW_ID);
+    if (planWindows.length === plan.windows.length) return plan;
+    return {
+      ...plan,
+      ...makeUsageLimits({ checkedAt: plan.checkedAt, windows: planWindows }),
+    };
+  }
+
+  if (plan === undefined) {
+    return makeUsageLimits({
+      checkedAt: input.checkedAt,
+      windows: [rateLimitWindow],
+    });
+  }
+
+  const planWindows = plan.windows.filter((window) => window.id !== DEVIN_RATE_LIMIT_WINDOW_ID);
+  if (plan.unavailable?.reason === "unsupported") {
+    const { unavailable: _unavailable, ...planWithoutUnavailable } = plan;
+    return {
+      ...planWithoutUnavailable,
+      ...makeUsageLimits({
+        checkedAt: plan.checkedAt,
+        windows: [...planWindows, rateLimitWindow],
+      }),
+    };
+  }
+  return {
+    ...plan,
+    ...makeUsageLimits({
+      checkedAt: plan.checkedAt,
+      windows: [...planWindows, rateLimitWindow],
+    }),
+  };
 }

@@ -7,6 +7,7 @@ import {
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
+import { UsageProviderKind } from "./usage.ts";
 import { UsageLimitSourceId } from "./usageLimitSourceId.ts";
 
 /** Stable per-provider ids let sparse updates merge with full probes. */
@@ -75,6 +76,7 @@ export type ProviderUsageLimitsUpdate = typeof ProviderUsageLimitsUpdate.Type;
 export const UsageLimitSourceAccount = Schema.Struct({
   id: TrimmedNonEmptyString,
   driver: ProviderDriverKind,
+  usageProviderKind: Schema.optional(UsageProviderKind),
   email: Schema.optional(TrimmedNonEmptyString),
   plan: Schema.optional(TrimmedNonEmptyString),
   workspaceId: Schema.optional(TrimmedNonEmptyString),
@@ -145,6 +147,7 @@ export const UsageLimitsReport = Schema.Struct({
     Schema.Struct({
       id: TrimmedNonEmptyString,
       driver: ProviderDriverKind,
+      usageProviderKind: Schema.optional(UsageProviderKind),
       label: TrimmedNonEmptyString,
       plan: Schema.optional(TrimmedNonEmptyString),
       email: Schema.optional(TrimmedNonEmptyString),

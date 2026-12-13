@@ -5,6 +5,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeSqliteClient from "@egresscode/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -676,5 +677,126 @@ describe("readAntigravityUsage", () => {
         ],
       );
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "bounds Antigravity metadata probes to four concurrent entries while preserving sorted depth-first order, symlink exclusion and partial errors",
+    () =>
+      Effect.gen(function* () {
+        const liveFs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* tempDir;
+        const subDir = path.join(dir, "a-dir");
+        yield* liveFs.makeDirectory(subDir);
+        const seedStep = (filePath: string, responseId: string, inputTokens: number) =>
+          seedDatabase(filePath, (db) =>
+            Effect.gen(function* () {
+              yield* db.exec("CREATE TABLE steps (idx INTEGER, metadata BLOB)");
+              const usage = [
+                ...protoNumber(1, 246),
+                ...protoNumber(2, inputTokens),
+                ...protoText(11, responseId),
+              ];
+              yield* db.run("INSERT INTO steps VALUES (?, ?)", [
+                0,
+                new Uint8Array(protoBytes(9, usage)),
+              ]);
+            }),
+          );
+
+        const nestedDb = path.join(subDir, "01.db");
+        yield* seedStep(nestedDb, "shared-r", 100);
+        yield* seedStep(path.join(dir, "b-01.db"), "shared-r", 150);
+        yield* seedStep(path.join(dir, "b-02.db"), "r-02", 20);
+        yield* seedStep(path.join(dir, "b-03.db"), "r-03", 30);
+        yield* liveFs.writeFileString(path.join(dir, "b-04.db"), "not sqlite");
+        yield* seedStep(path.join(dir, "b-05.db"), "r-05", 50);
+        yield* seedStep(path.join(dir, "b-06.db"), "r-06", 60);
+        const fileSymlink = path.join(dir, "c-link.db");
+        yield* liveFs.writeFileString(fileSymlink, "placeholder");
+        const dirJunction = path.join(dir, "d-link-dir");
+        yield* Effect.promise(() => NodeFSP.symlink(subDir, dirJunction, "junction"));
+
+        const cache = makeAntigravityUsageCache();
+        let inFlight = 0;
+        let maxInFlight = 0;
+        let entered = 0;
+        let reachedConcurrency = yield* Deferred.make<void>();
+        const statCalledPaths = new Set<string>();
+        const holdFirst = yield* Deferred.make<void>();
+        let enableReverseGate = false;
+
+        const instrumentedFs = FileSystem.FileSystem.of({
+          ...liveFs,
+          readLink: (target) =>
+            target === fileSymlink
+              ? Effect.succeed(path.join(dir, "b-01.db"))
+              : liveFs.readLink(target),
+          stat: (target) =>
+            Effect.gen(function* () {
+              statCalledPaths.add(target);
+              const track = path.dirname(target) === dir;
+              if (!track) return yield* liveFs.stat(target);
+              const ticket = entered;
+              entered += 1;
+              inFlight += 1;
+              maxInFlight = Math.max(maxInFlight, inFlight);
+              return yield* Effect.gen(function* () {
+                if (inFlight === 4) {
+                  yield* Deferred.succeed(reachedConcurrency, undefined);
+                }
+                if (ticket < 4) {
+                  yield* Deferred.await(reachedConcurrency);
+                }
+                return yield* liveFs.stat(target);
+              }).pipe(
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    inFlight -= 1;
+                  }),
+                ),
+              );
+            }),
+          realPath: (target) =>
+            Effect.gen(function* () {
+              if (enableReverseGate) {
+                if (target === path.join(dir, "b-03.db")) {
+                  yield* Deferred.succeed(holdFirst, undefined);
+                } else if (target === path.join(dir, "b-01.db")) {
+                  yield* Deferred.await(holdFirst);
+                }
+              }
+              return yield* liveFs.realPath(target);
+            }),
+        });
+
+        const first = yield* readAntigravityUsage(dir, 0, cache).pipe(
+          Effect.provideService(FileSystem.FileSystem, instrumentedFs),
+        );
+        assert.strictEqual(maxInFlight, 4);
+        assert.isFalse(statCalledPaths.has(fileSymlink));
+        assert.isFalse(statCalledPaths.has(dirJunction));
+        assert.deepStrictEqual(first.errors, [path.join(dir, "b-04.db")]);
+        assert.deepStrictEqual(
+          first.files.map((file) => path.relative(dir, file.path)),
+          [path.join("a-dir", "01.db"), "b-01.db", "b-02.db", "b-03.db", "b-05.db", "b-06.db"],
+        );
+        assert.strictEqual(first.files[0]?.records.length, 1);
+        assert.strictEqual(first.files[0]?.records[0]?.totals.uncachedInputTokens, 150);
+        assert.strictEqual(first.files[0]?.records[0]?.sessionId, "01");
+        assert.strictEqual(first.files[1]?.records.length, 0);
+
+        // Warm cached run with out-of-order metadata completion preserves identical ordering and ownership.
+        inFlight = 0;
+        maxInFlight = 0;
+        entered = 0;
+        reachedConcurrency = yield* Deferred.make<void>();
+        enableReverseGate = true;
+        const second = yield* readAntigravityUsage(dir, 0, cache).pipe(
+          Effect.provideService(FileSystem.FileSystem, instrumentedFs),
+        );
+        assert.strictEqual(maxInFlight, 4);
+        assert.deepStrictEqual(second, first);
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

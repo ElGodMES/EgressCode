@@ -234,6 +234,8 @@ class AntigravityDatabaseDecodeError extends Schema.TaggedError<AntigravityDatab
 /** Generation rows can hold megabytes of context; read one at a time to bound blocking statement.all(). */
 const GENERATION_PAGE_ROWS = 1;
 const STEP_PAGE_ROWS = 64;
+const METADATA_CONCURRENCY = 4;
+const METADATA_BATCH_SIZE = 64;
 
 const readDatabase = Effect.fn("readDatabase")(function* (
   path: string,
@@ -487,28 +489,22 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
     }
   };
   const visited = new Set<string>();
-  const readFile = Effect.fn("readAntigravityUsage.readFile")(function* (path: string) {
-    const canonical = yield* fileSystem.realPath(path);
-    if (visited.has(canonical)) return null;
-    visited.add(canonical);
-    const fingerprintOf = (file: string) =>
-      Effect.tryPromise({
-        try: () => NodeFSP.stat(file),
-        catch: (cause) => new AntigravityDatabaseDecodeError({ path: file, cause }),
-      }).pipe(
-        Effect.map((stat) => ({ stat, part: `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}` })),
-      );
-    const { stat, part } = yield* fingerprintOf(path);
-    const wal = yield* fingerprintOf(`${path}-wal`).pipe(Effect.option);
-    const fingerprint = `${part}/${wal._tag === "Some" ? wal.value.part : "-"}`;
-    const cached = cache?.get(canonical);
-    if (cached?.fingerprint === fingerprint) return cached.data;
-    const data = yield* readDatabase(path, pathService.basename(path, ".db"), stat.mtimeMs).pipe(
-      Effect.provide(NodeSqliteClient.layer({ filename: path, readonly: true })),
-    );
-    cache?.set(canonical, { fingerprint, data });
-    return data;
-  });
+  const fingerprintOf = (file: string) =>
+    Effect.tryPromise({
+      try: () => NodeFSP.stat(file),
+      catch: (cause) => new AntigravityDatabaseDecodeError({ path: file, cause }),
+    }).pipe(Effect.map((stat) => ({ stat, part: `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}` })));
+  type ProbedEntry =
+    | { readonly kind: "skip" }
+    | { readonly kind: "directory"; readonly path: string }
+    | { readonly kind: "error"; readonly path: string }
+    | {
+        readonly kind: "database";
+        readonly path: string;
+        readonly canonical: string;
+        readonly mtimeMs: number;
+        readonly fingerprint: string;
+      };
   const walk = Effect.fn("antigravityUsageReader.walk")(function* (
     directory: string,
     root: string,
@@ -523,31 +519,77 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
     );
     if (names === null) return;
     names.sort((a, b) => a.localeCompare(b));
-    for (const name of names) {
+    // Untraced: probes thousands of directory entries; walk spans the directory.
+    const probeEntry = Effect.fnUntraced(function* (name: string): Effect.fn.Return<ProbedEntry> {
       const path = pathService.join(directory, name);
       // Like a directory listing's entry types: symlinks are neither files nor directories.
       const isLink = Exit.isSuccess(yield* Effect.exit(fileSystem.readLink(path)));
-      const type = isLink
-        ? "SymbolicLink"
-        : yield* fileSystem.stat(path).pipe(
-            Effect.map((info) => info.type),
-            Effect.orElseSucceed(() => null),
-          );
-      if (type === "Directory") {
-        yield* walk(path, root);
-      } else if ((type === "File" || type === null) && name.endsWith(".db")) {
-        const data = yield* readFile(path).pipe(
-          Effect.catch(() => {
-            errors.push(path);
-            return Effect.succeed(null);
-          }),
-        );
+      if (isLink) return { kind: "skip" };
+      const type = yield* fileSystem.stat(path).pipe(
+        Effect.map((info) => info.type),
+        Effect.orElseSucceed(() => null),
+      );
+      if (type === "Directory") return { kind: "directory", path };
+      if ((type !== "File" && type !== null) || !name.endsWith(".db")) {
+        return { kind: "skip" };
+      }
+      return yield* Effect.gen(function* () {
+        const canonical = yield* fileSystem.realPath(path);
+        if (visited.has(canonical)) return { kind: "skip" as const };
+        const { stat, part } = yield* fingerprintOf(path);
+        const wal = yield* fingerprintOf(`${path}-wal`).pipe(Effect.option);
+        return {
+          kind: "database" as const,
+          path,
+          canonical,
+          mtimeMs: stat.mtimeMs,
+          fingerprint: `${part}/${wal._tag === "Some" ? wal.value.part : "-"}`,
+        };
+      }).pipe(Effect.orElseSucceed(() => ({ kind: "error" as const, path })));
+    });
+    for (let offset = 0; offset < names.length; offset += METADATA_BATCH_SIZE) {
+      const batch = names.slice(offset, offset + METADATA_BATCH_SIZE);
+      const probed = yield* Effect.forEach(batch, probeEntry, {
+        concurrency: METADATA_CONCURRENCY,
+      });
+      for (const entry of probed) {
+        if (entry.kind === "skip") continue;
+        if (entry.kind === "directory") {
+          yield* walk(entry.path, root);
+          continue;
+        }
+        if (entry.kind === "error") {
+          errors.push(entry.path);
+          continue;
+        }
+        if (visited.has(entry.canonical)) continue;
+        visited.add(entry.canonical);
+        const cached = cache?.get(entry.canonical);
+        const data =
+          cached?.fingerprint === entry.fingerprint
+            ? cached.data
+            : yield* readDatabase(
+                entry.path,
+                pathService.basename(entry.path, ".db"),
+                entry.mtimeMs,
+              ).pipe(
+                Effect.provide(NodeSqliteClient.layer({ filename: entry.path, readonly: true })),
+                Effect.tap((decoded) =>
+                  Effect.sync(() => {
+                    cache?.set(entry.canonical, { fingerprint: entry.fingerprint, data: decoded });
+                  }),
+                ),
+                Effect.catch(() => {
+                  errors.push(entry.path);
+                  return Effect.succeed(null);
+                }),
+              );
         if (data === null) continue;
         for (const [id, model] of data.models) {
           rememberModel(models, id, model);
         }
         const fileIndex = files.length;
-        files.push({ root, path, records: [] });
+        files.push({ root, path: entry.path, records: [] });
         pending.push({ data, fileIndex });
       }
     }
