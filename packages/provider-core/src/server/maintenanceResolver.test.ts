@@ -1115,6 +1115,10 @@ it.layer(
   ] as const)("updates through vp only for the install the shim runs: $name", (fixture) =>
     Effect.gen(function* () {
       const tempDir = yield* makeTempDir("vite-plus-system-first");
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => NodeFS.rmSync(tempDir, { recursive: true, force: true })),
+      );
+      const platform: NodeJS.Platform = windowsHost ? "win32" : "linux";
       const vpHome = NodePath.join(tempDir, fixture.vpHome);
       for (const [dir, shimMode] of Object.entries(fixture.configs)) {
         NodeFS.mkdirSync(NodePath.join(tempDir, dir), { recursive: true });
@@ -1123,33 +1127,58 @@ it.layer(
           JSON.stringify({ shimMode }),
         );
       }
-      const shim = NodePath.join(vpHome, "bin", "package-tool");
-      writeExecutable(shim);
-      const otherInstall = linkIntoPackage(NodePath.join(tempDir, "npm"), "package-tool", [
-        "lib",
-        "node_modules",
-        "@example",
-        "package-tool",
-      ]);
+      const shim = NodePath.join(vpHome, "bin", windowsHost ? "package-tool.CMD" : "package-tool");
+      if (windowsHost) {
+        NodeFS.mkdirSync(NodePath.dirname(shim), { recursive: true });
+        NodeFS.writeFileSync(shim, "@echo off\r\n");
+      } else {
+        writeExecutable(shim);
+      }
+      const npmPrefix = NodePath.join(tempDir, "npm");
+      let otherInstallDir: string;
+      if (windowsHost) {
+        const packageBinDir = NodePath.join(
+          npmPrefix,
+          "lib",
+          "node_modules",
+          "@example",
+          "package-tool",
+          "bin",
+        );
+        NodeFS.mkdirSync(packageBinDir, { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(packageBinDir, "package-tool.CMD"), "@echo off\r\n");
+        otherInstallDir = NodePath.join(npmPrefix, "bin");
+        NodeFS.symlinkSync(packageBinDir, otherInstallDir, "junction");
+      } else {
+        const otherInstall = linkIntoPackage(npmPrefix, "package-tool", [
+          "lib",
+          "node_modules",
+          "@example",
+          "package-tool",
+        ]);
+        otherInstallDir = NodePath.dirname(otherInstall);
+      }
 
       const capabilities = yield* packageToolUpdate
         .resolve({
           binaryPath: "package-tool",
           resolvedCommandPath: shim,
-          realCommandPath: NodePath.join(vpHome, "current", "bin", "vp"),
+          realCommandPath: NodePath.join(vpHome, "current", "bin", windowsHost ? "vp.exe" : "vp"),
           env: {
             ...(fixture.setVpHome ? { VP_HOME: vpHome } : {}),
-            PATH: [NodePath.dirname(shim), NodePath.dirname(otherInstall)].join(":"),
+            PATH: [NodePath.dirname(shim), otherInstallDir].join(NodePath.delimiter),
           },
-          platform: "linux",
+          platform,
         })
         .pipe(
-          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(HostProcess.Platform, platform),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
           Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
         );
 
-      expect(capabilities.update?.lockKey === "vite-plus-global").toBe(fixture.vitePlus);
+      expect(capabilities.update?.lockKey).toBe(
+        fixture.vitePlus ? "vite-plus-global" : `npm-global:${normalizeCommandPath(npmPrefix)}`,
+      );
     }),
   );
 

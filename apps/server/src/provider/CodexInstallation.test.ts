@@ -21,16 +21,44 @@ import * as TestClock from "effect/testing/TestClock";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as CodexInstallation from "./CodexInstallation.ts";
 
+// Darwin platform mocks cannot run POSIX shell scripts or enforce POSIX exec bits on NTFS; use the host platform.
+const hostPlatform: NodeJS.Platform =
+  HostProcess.Platform.defaultValue() === "win32" ? "win32" : "darwin";
+const target = hostPlatform === "win32" ? "aarch64-pc-windows-msvc" : "aarch64-apple-darwin";
+const executableSuffix = hostPlatform === "win32" ? ".exe" : "";
 const archive = Buffer.from(
-  "H4sIAAAAAAAC/+3W0W6DIBQGYB/FcD0sKNSkD7J7aom6tmAQtzXL3n3QZM3qdWVt+n8XoCckJp78wLY3q8bu9Ge2HBbUUp7nYD4H8s9zrNdSsCxnWQLT6JULn8ye09K9h/u2/c0/jSM9xqGzo0+bf3Gdf15WQiD/Kdy61/CA+z8dlO9Wrv2387+c5Z9VZY38p7BY0+Gh8t/sVauLt9Ga9Pnnop7ln1e4/6fxRQ7qZCf/qt3YW0M2OX/JyfvljbCCy3XBSaiGH9VqH4tKuaZbC6qG4aDpTrmP3sQV2nh3Gmxvzqsud0vyjaABAAAAAAAAAAAAAAAk8gOq19rvACgAAA==",
+  hostPlatform === "win32"
+    ? "H4sIAAAAAAACA+2XwWrDMAxA/SlD5ziVE6eBfEjvjmuSbKsdbLdJKfv3kY5CyaWX1RSqd5B0MPggnpDawW6025s5N7NhzwERsa6qa0bEdUbE6q5GhgLLAtkHsgQcQ1SeYZK/XpBr7xnxrrQ3//kS+WEJvQvxP8fBY//lyv9SFJL8T8HSa7Lgfflzf1Sx3/juSTvAY/+Llf9CYE3+p8B35AD5Pyr9pTqTfwZn0/svZL32v5S0/yfhAt/q7I5xZ3wYnIVGZHC61YC5qLa5gAyi8p2J0IBSXvdbyUfNp8Hu3RT4IZw0ZGBs9OfRDXZ51t7flfBDohEEQbwYv4v1Dz0AFAAA"
+    : "H4sIAAAAAAAC/+3W0W6DIBQGYB/FcD0sKNSkD7J7aom6tmAQtzXL3n3QZM3qdWVt+n8XoCckJp78wLY3q8bu9Ge2HBbUUp7nYD4H8s9zrNdSsCxnWQLT6JULn8ye09K9h/u2/c0/jSM9xqGzo0+bf3Gdf15WQiD/Kdy61/CA+z8dlO9Wrv2387+c5Z9VZY38p7BY0+Gh8t/sVauLt9Ga9Pnnop7ln1e4/6fxRQ7qZCf/qt3YW0M2OX/JyfvljbCCy3XBSaiGH9VqH4tKuaZbC6qG4aDpTrmP3sQV2nh3Gmxvzqsud0vyjaABAAAAAAAAAAAAAAAk8gOq19rvACgAAA==",
   "base64",
 );
 const asset = {
   version: "0.156.1",
-  target: "aarch64-apple-darwin",
+  target,
   url: "https://github.com/openai/codex/releases/download/test/package.tar.gz",
   archiveBytes: archive.length,
 };
+const localScript = (
+  platform: NodeJS.Platform,
+  probeLog: string,
+  local: { version: string; appServerFails?: boolean; versionFails?: boolean },
+) =>
+  platform === "win32"
+    ? [
+        "@echo off",
+        "setlocal",
+        'set "line=%~1"',
+        'if not "%~2"=="" set "line=%line% %~2"',
+        `>> "${probeLog}" echo %line%`,
+        'if "%~1"=="--version" (',
+        local.versionFails ? "  exit /b 1" : `  echo codex-cli ${local.version}\r\n  exit /b 0`,
+        ")",
+        `if "%~1"=="app-server" exit /b ${local.appServerFails ? "1" : "0"}`,
+        "exit /b 0",
+        "",
+      ].join("\r\n")
+    : `#!/bin/sh\nprintf '%s\\n' "$*" >> '${probeLog}'\ncase "$1" in\n--version) ${local.versionFails ? "exit 1" : `printf '%s\\n' 'codex-cli ${local.version}'`};;\napp-server) exit ${local.appServerFails ? "1" : "0"};;\nesac\n`;
+
 const makeHarness = Effect.fn("test.makeCodexInstallation")(function* (
   input: {
     options?: Partial<CodexInstallation.CodexInstallationOptions>;
@@ -42,6 +70,7 @@ const makeHarness = Effect.fn("test.makeCodexInstallation")(function* (
     lateLocal?: boolean;
     platform?: NodeJS.Platform;
     spawner?: ChildProcessSpawner.ChildProcessSpawner["Service"];
+    realPathAliases?: ReadonlyMap<string, string>;
     runtimeRenameFailures?: number;
     /** Served by URL instead of the pinned package. */
     responses?: Readonly<Record<string, () => Response>>;
@@ -51,19 +80,18 @@ const makeHarness = Effect.fn("test.makeCodexInstallation")(function* (
   const baseDir =
     input.baseDir ?? (yield* fs.makeTempDirectoryScoped({ prefix: "eccodex-install-test-" }));
   const path = yield* Path.Path;
+  const platform = input.platform ?? hostPlatform;
   const localDirectory = path.join(baseDir, "local");
-  const localExtension = input.platform === "win32" ? (input.lateLocal ? ".CMD" : ".exe") : "";
+  const localExtension = platform === "win32" ? ".CMD" : "";
   const localBinaryPath = path.join(localDirectory, `codex${localExtension}`);
-  const probeLog = `${baseDir}/local-probes.txt`;
+  const probeLog = path.join(baseDir, "local-probes.txt");
   if (input.local || input.lateLocal) {
     yield* fs.makeDirectory(localDirectory, { recursive: true });
   }
   if (input.local) {
-    yield* fs.writeFileString(
-      localBinaryPath,
-      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${probeLog}'\ncase "$1" in\n--version) ${input.local.versionFails ? "exit 1" : `printf '%s\\n' 'codex-cli ${input.local.version}'`};;\napp-server) exit ${input.local.appServerFails ? "1" : "0"};;\nesac\n`,
-      { mode: 0o755 },
-    );
+    yield* fs.writeFileString(localBinaryPath, localScript(platform, probeLog, input.local), {
+      mode: 0o755,
+    });
   }
   let downloads = 0;
   const digest = yield* Digest.Digest;
@@ -90,6 +118,10 @@ const makeHarness = Effect.fn("test.makeCodexInstallation")(function* (
             )
           : fs.rename(from, to),
       ),
+    realPath: (targetPath) => {
+      const aliased = input.realPathAliases?.get(targetPath);
+      return aliased !== undefined ? Effect.succeed(aliased) : fs.realPath(targetPath);
+    },
   };
   const spawner = input.spawner ?? (yield* ChildProcessSpawner.ChildProcessSpawner);
   const installation = yield* CodexInstallation.makeCodexInstallation({
@@ -105,7 +137,7 @@ const makeHarness = Effect.fn("test.makeCodexInstallation")(function* (
       refreshOnDemand: Effect.succeed(ModelManifest.BUNDLED_MODEL_MANIFEST),
       refreshInBackground: Effect.void,
     }),
-    Effect.provideService(HostProcess.Platform, input.platform ?? "darwin"),
+    Effect.provideService(HostProcess.Platform, platform),
     Effect.provideService(HostProcess.Architecture, "arm64"),
     Effect.provideService(HostProcess.Environment, {
       PATH: input.local || input.lateLocal ? localDirectory : "",
@@ -172,7 +204,7 @@ it.effect.each(["0.156.0", "0.156.1", "0.156.2", "0.157.0"])(
       yield* h.installation.acquire().pipe(Effect.scoped);
       expect(h.downloads()).toBe(0);
       expect(yield* h.fs.exists(h.installation.managedDirectory)).toBe(false);
-      expect((yield* h.fs.readFileString(h.probeLog)).trim().split("\n")).toEqual([
+      expect((yield* h.fs.readFileString(h.probeLog)).trim().split(/\r?\n/u)).toEqual([
         "--version",
         "app-server --help",
         "--version",
@@ -331,9 +363,13 @@ it.effect("rechecks compatibility after the local executable is replaced", () =>
     const h = yield* makeHarness({ local: { version: "0.156.1" } });
     expect((yield* h.installation.resolve()).source).toBe("local");
     yield* h.fs.remove(h.localBinaryPath);
-    yield* h.fs.writeFileString(h.localBinaryPath, "#!/bin/sh\nprintf 'codex-cli 0.128.9\\n'\n", {
-      mode: 0o755,
-    });
+    yield* h.fs.writeFileString(
+      h.localBinaryPath,
+      hostPlatform === "win32"
+        ? "@echo off\r\necho codex-cli 0.128.9\r\n"
+        : "#!/bin/sh\nprintf 'codex-cli 0.128.9\\n'\n",
+      { mode: 0o755 },
+    );
     yield* h.installation.start;
     expect((yield* terminalState(h.installation)).phase).toBe("succeeded");
     expect((yield* h.installation.resolve()).source).toBe("managed");
@@ -367,7 +403,7 @@ it.effect("rechecks a cached local executable when the shared manifest policy ch
     expect((yield* terminalState(h.installation)).phase).toBe("succeeded");
     expect((yield* h.installation.resolve()).source).toBe("managed");
     expect(h.downloads()).toBe(1);
-    expect((yield* h.fs.readFileString(h.probeLog)).trim().split("\n")).toEqual([
+    expect((yield* h.fs.readFileString(h.probeLog)).trim().split(/\r?\n/u)).toEqual([
       "--version",
       "app-server --help",
       "--version",
@@ -397,6 +433,71 @@ it.effect.each([
   { kind: "native", name: "aqua-proxy" },
 ])("preserves the invoked name of $kind $name launcher symlinks", ({ kind, name }) =>
   Effect.gen(function* () {
+    if (hostPlatform === "win32") {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "eccodex-install-test-" });
+      const localDirectory = path.join(baseDir, "local");
+      yield* fs.makeDirectory(localDirectory, { recursive: true });
+      let localBinaryPath: string;
+      let launcher: string;
+      let spawner: ChildProcessSpawner.ChildProcessSpawner["Service"] | undefined;
+      if (kind === "native") {
+        launcher = path.join(baseDir, `${name}.exe`);
+        localBinaryPath = path.join(localDirectory, "codex.EXE");
+        const payload = path.join(baseDir, "codex-launcher.cjs");
+        yield* fs.writeFileString(
+          payload,
+          [
+            'const path = require("node:path");',
+            'if (path.basename(process.argv0).toLowerCase() !== "codex.exe") process.exit(1);',
+            'if (process.argv[2] === "--version") { process.stdout.write("codex-cli 0.156.1\\n"); process.exit(0); }',
+            'if (process.argv[2] === "app-server") process.exit(0);',
+            "process.exit(1);",
+            "",
+          ].join("\n"),
+        );
+        yield* fs.copyFile(yield* HostProcess.ExecutablePath, launcher);
+        yield* fs.link(launcher, localBinaryPath);
+        const realSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        spawner = ChildProcessSpawner.make((command) => {
+          if (
+            ChildProcess.isStandardCommand(command) &&
+            (command.command === localBinaryPath || command.command === launcher)
+          ) {
+            return realSpawner.spawn(
+              ChildProcess.make(command.command, [payload, ...command.args], command.options),
+            );
+          }
+          return realSpawner.spawn(command);
+        });
+      } else {
+        launcher = path.join(baseDir, `${name}.CMD`);
+        localBinaryPath = path.join(localDirectory, "codex.CMD");
+        yield* fs.writeFileString(
+          launcher,
+          [
+            "@echo off",
+            'if /i not "%~n0"=="codex" exit /b 1',
+            'if "%~1"=="--version" echo codex-cli 0.156.1',
+            'if "%~1"=="app-server" exit /b 0',
+            "exit /b 0",
+            "",
+          ].join("\r\n"),
+        );
+        yield* fs.link(launcher, localBinaryPath);
+      }
+      const h = yield* makeHarness({
+        baseDir,
+        lateLocal: true,
+        realPathAliases: new Map([[localBinaryPath, launcher]]),
+        ...(spawner ? { spawner } : {}),
+      });
+      expect(yield* h.installation.start).toMatchObject({ source: "local", phase: "succeeded" });
+      expect((yield* h.installation.resolve()).executablePath).toBe(localBinaryPath);
+      expect(h.downloads()).toBe(0);
+      return;
+    }
     const h = yield* makeHarness({ local: { version: "0.156.1" } });
     const launcher = `${h.baseDir}/${name}`;
     if (kind === "native") {
@@ -433,17 +534,28 @@ it.effect(
   "installs the complete verified package in tools/codex/version and survives a restart",
   () =>
     Effect.gen(function* () {
+      const path = yield* Path.Path;
       const { installation, fs, baseDir } = yield* makeHarness();
       yield* installation.start;
       expect((yield* terminalState(installation)).phase).toBe("succeeded");
       const executable = yield* installation.resolve();
-      expect(executable.executablePath).toBe(`${baseDir}/tools/codex/0.156.1/bin/codex`);
-      expect(
-        yield* fs.readFileString(`${executable.managedVersionDirectory}/bin/codex-code-mode-host`),
-      ).toBe("host");
-      expect(yield* fs.readFileString(`${executable.managedVersionDirectory}/codex-path/rg`)).toBe(
-        "rg",
+      expect(executable.executablePath).toBe(
+        path.join(baseDir, "tools", "codex", "0.156.1", "bin", `codex${executableSuffix}`),
       );
+      expect(
+        yield* fs.readFileString(
+          path.join(
+            executable.managedVersionDirectory!,
+            "bin",
+            `codex-code-mode-host${executableSuffix}`,
+          ),
+        ),
+      ).toBe("host");
+      expect(
+        yield* fs.readFileString(
+          path.join(executable.managedVersionDirectory!, "codex-path", `rg${executableSuffix}`),
+        ),
+      ).toBe("rg");
       const restarted = yield* makeHarness({ baseDir });
       expect((yield* restarted.installation.resolve()).version).toBe("0.156.1");
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
@@ -451,21 +563,22 @@ it.effect(
 
 it.effect("requires an update before running an older activated managed installation", () =>
   Effect.gen(function* () {
+    const path = yield* Path.Path;
     const first = yield* makeHarness();
     yield* first.installation.start;
     yield* terminalState(first.installation);
     const executable = yield* first.installation.resolve();
-    const oldDirectory = `${first.installation.managedDirectory}/0.155.1`;
+    const oldDirectory = path.join(first.installation.managedDirectory, "0.155.1");
     yield* first.fs.rename(executable.managedVersionDirectory!, oldDirectory);
     for (const name of ["codex-package.json", ".install-complete.json"]) {
-      const file = `${oldDirectory}/${name}`;
+      const file = path.join(oldDirectory, name);
       yield* first.fs.writeFileString(
         file,
         (yield* first.fs.readFileString(file)).replaceAll("0.156.1", "0.155.1"),
       );
     }
     yield* first.fs.writeFileString(
-      `${first.installation.managedDirectory}/active.json`,
+      path.join(first.installation.managedDirectory, "active.json"),
       '{"version":"0.155.1"}',
     );
     const restarted = yield* makeHarness({ baseDir: first.baseDir });
@@ -481,21 +594,22 @@ it.effect("requires an update before running an older activated managed installa
 
 it.effect("updates an older supported managed installation to the pinned release on startup", () =>
   Effect.gen(function* () {
+    const path = yield* Path.Path;
     const first = yield* makeHarness();
     yield* first.installation.start;
     yield* terminalState(first.installation);
     const executable = yield* first.installation.resolve();
-    const oldDirectory = `${first.installation.managedDirectory}/0.156.0`;
+    const oldDirectory = path.join(first.installation.managedDirectory, "0.156.0");
     yield* first.fs.rename(executable.managedVersionDirectory!, oldDirectory);
     for (const name of ["codex-package.json", ".install-complete.json"]) {
-      const file = `${oldDirectory}/${name}`;
+      const file = path.join(oldDirectory, name);
       yield* first.fs.writeFileString(
         file,
         (yield* first.fs.readFileString(file)).replaceAll("0.156.1", "0.156.0"),
       );
     }
     yield* first.fs.writeFileString(
-      `${first.installation.managedDirectory}/active.json`,
+      path.join(first.installation.managedDirectory, "active.json"),
       '{"version":"0.156.0"}',
     );
     const restarted = yield* makeHarness({ baseDir: first.baseDir });
@@ -712,19 +826,22 @@ it.effect("keeps an activated runtime when a later update fails verification", (
 
 const upstreamVersion = "0.163.0";
 const upstreamArchive = Buffer.from(
-  "H4sIAAAAAAACA+3WzY7CIBQF4D5Kw1oqtNQmPoh7rKStP9BQdMaYefcBE43T9RQ1nm8B7Q1Jk94cYN3peW026juZDvOqsrzO3nj2yofnUK9KwZKUJREcByet/2TymabuPby29S3/NIz0EIbWDC5u/sXf/PO8EAL5j+G/ew1vuP/TXrp2bpunnf/5KP+syCvkP4bJmg5vlf96JxuVbQej4+efi2qUf17g/h/Hhezl2RzdStmhM5osUz5Lyen+RljGF0XGiK/6H9UoF4pS2rpdCCr7fq/oRtqvTocVSjt77k2nr6vud0vyg6ABAAAAAAAAAAAAAABE8gvVbjvaACgAAA==",
+  hostPlatform === "win32"
+    ? "H4sIAAAAAAACA+2XTWvDMAyG/VOGzkn6Oh8N9Ifs7rgmybbawXa/GPvvIx2FkksvqylUz0HSweCDeITUjXal3dacCnMy4jEAQNs0lwxgmQE0NzUEJKoS4g0iAfsQlRdI8tcTcum9YF6V7up/Psd8N4fBhfif4+C+//XC/0qWNfufgrnXbMHr8uf+pOKw8v2DdoD7/pcL/6VEy/6nwPfsAPs/Kf2pelN8BGfT+y/rdul/VfP+n4Rv+lJnt4/vxofRWdrIjA7XmlDIdVWAMorK9ybShpTyeljX+aTz42i37hjyXThoysjY6M+TG+38rLu9K+mHRWMYhnkyfgGRTW8PABQAAA=="
+    : "H4sIAAAAAAACA+3WzY7CIBQF4D5Kw1oqtNQmPoh7rKStP9BQdMaYefcBE43T9RQ1nm8B7Q1Jk94cYN3peW026juZDvOqsrzO3nj2yofnUK9KwZKUJREcByet/2TymabuPby29S3/NIz0EIbWDC5u/sXf/PO8EAL5j+G/ew1vuP/TXrp2bpunnf/5KP+syCvkP4bJmg5vlf96JxuVbQej4+efi2qUf17g/h/Hhezl2RzdStmhM5osUz5Lyen+RljGF0XGiK/6H9UoF4pS2rpdCCr7fq/oRtqvTocVSjt77k2nr6vud0vyg6ABAAAAAAAAAAAAAABE8gvVbjvaACgAAA==",
   "base64",
 );
 const upstreamReleaseUrl = `https://github.com/openai/codex/releases/download/rust-v${upstreamVersion}`;
+const upstreamOtherTarget =
+  hostPlatform === "win32" ? "x86_64-pc-windows-msvc" : "x86_64-apple-darwin";
 const upstreamResponses = (checksum: string) => ({
   "https://registry.npmjs.org/@openai/codex/latest": () =>
     Response.json({ version: upstreamVersion }),
   [`${upstreamReleaseUrl}/codex-package_SHA256SUMS`]: () =>
     new Response(
-      `${"0".repeat(64)}  codex-package-x86_64-apple-darwin.tar.gz\n${checksum}  codex-package-aarch64-apple-darwin.tar.gz\n`,
+      `${"0".repeat(64)}  codex-package-${upstreamOtherTarget}.tar.gz\n${checksum}  codex-package-${target}.tar.gz\n`,
     ),
-  [`${upstreamReleaseUrl}/codex-package-aarch64-apple-darwin.tar.gz`]: () =>
-    new Response(upstreamArchive),
+  [`${upstreamReleaseUrl}/codex-package-${target}.tar.gz`]: () => new Response(upstreamArchive),
 });
 
 it.effect("updates a managed install to OpenAI's newest release and never downgrades it", () =>
