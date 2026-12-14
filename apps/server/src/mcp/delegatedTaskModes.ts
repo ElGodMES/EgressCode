@@ -2,6 +2,7 @@ import {
   ALL_BUILT_IN_AGENT_ROLES,
   BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS,
   PREVIOUS_TEAM_ROLE_PROMPTS,
+  PRIOR_TEAM_ROLE_PROMPTS,
   SIM_MEMORY_AGENT_INSTRUCTIONS,
   type AgentRole,
   type DelegatedAssignmentRole,
@@ -106,6 +107,7 @@ const BUILT_IN_SPECIALIST_ROLE_PROMPTS: ReadonlyArray<{
 }> = [
   ...ALL_BUILT_IN_AGENT_ROLES,
   { id: "reviewer", prompt: PREVIOUS_TEAM_ROLE_PROMPTS.reviewer },
+  { id: "reviewer", prompt: PRIOR_TEAM_ROLE_PROMPTS.reviewer },
 ].flatMap((role) => {
   const roleId = normalizeSpecialistRoleToken(role.id);
   const prompt = role.prompt === undefined ? undefined : normalizePromptLineEndings(role.prompt);
@@ -427,13 +429,19 @@ export function resolveInteractionMode(
   return Effect.succeed(candidate);
 }
 
-export const STANDING_CHILD_PREAMBLE = `${SIM_MEMORY_AGENT_INSTRUCTIONS} ${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS} Read AGENTS.md and ec_lesson_read for the task root, or the thread workspace if none is named. Read only a matching SKILL.md body when needed. Follow the assigned role and file scope. Do not edit files, start builds, or mutate team state unless the role permits it.`;
+const CHILD_WRAP_UP_RULE =
+  "1 recon slice (line/symbol); at 80% budget or 10 tool calls stop opening files immediately, report exact paths/symbols/ranges, invariants, risks/questions, unread.";
 
-export const PREINJECTED_STANDING_CHILD_PREAMBLE = `${SIM_MEMORY_AGENT_INSTRUCTIONS} ${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS} Use the pre-injected workspace context. Read more only for a truncated section, a needed matching SKILL.md body, or a different root. Follow the assigned role and file scope. Do not edit files, start builds, or mutate team state unless the role permits it.`;
+const READ_ONLY_SIM_MEMORY_NOTICE =
+  "SIM memory is read-only for this role: use lessons when evidence supports them, but do not write, revise, or promote memory.";
 
-export const READ_ONLY_STANDING_CHILD_PREAMBLE = `${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS} SIM memory is read-only for this role: use lessons when evidence supports them, but do not write, revise, or promote memory. Read AGENTS.md and ec_lesson_read for the task root, or the thread workspace if none is named. Read only a matching SKILL.md body when needed. Follow the assigned role and file scope. Do not edit files or start builds.`;
+export const STANDING_CHILD_PREAMBLE = `${SIM_MEMORY_AGENT_INSTRUCTIONS} ${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS} Read root AGENTS.md, ec_lesson_read & needed SKILL.md once. Stay in role/scope; no unpermitted edits/builds/writes. ${CHILD_WRAP_UP_RULE}`;
 
-export const READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE = `${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS} SIM memory is read-only for this role: use lessons when evidence supports them, but do not write, revise, or promote memory. Use the pre-injected workspace context. Read more only for a truncated section, a needed matching SKILL.md body, or a different root. Follow the assigned role and file scope. Do not edit files or start builds.`;
+export const PREINJECTED_STANDING_CHILD_PREAMBLE = `${SIM_MEMORY_AGENT_INSTRUCTIONS} ${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS} Use pre-injected context (only truncated slices, SKILL.md or other root). Stay in role/scope; no unpermitted edits/builds/writes. ${CHILD_WRAP_UP_RULE}`;
+
+export const READ_ONLY_STANDING_CHILD_PREAMBLE = `${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS} ${READ_ONLY_SIM_MEMORY_NOTICE} Read root AGENTS.md, ec_lesson_read & needed SKILL.md once. Stay in role/scope. Do not edit files or start builds. ${CHILD_WRAP_UP_RULE}`;
+
+export const READ_ONLY_PREINJECTED_STANDING_CHILD_PREAMBLE = `${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS} ${READ_ONLY_SIM_MEMORY_NOTICE} Use pre-injected context (only truncated slices, SKILL.md or other root). Stay in role/scope. Do not edit files or start builds. ${CHILD_WRAP_UP_RULE}`;
 
 export const DEFAULT_MAX_ACTIVE_LEAF_INSPECTORS_PER_THREAD = 3;
 
@@ -485,7 +493,7 @@ const REVIEWER_TOOL_MAP = [
 ].join("\n");
 
 const DELEGATED_CHECKPOINT_GUIDANCE =
-  'Checkpoint: only after a substantive source-backed finding or verification that changes the next step, call ec_scratchpad(action: "append", kind: "checkpoint", root: <primary root>, files: [<one canonical relative file>], verified: false) with note lines Finding:, Evidence:, and Next: (one line each), then put Checkpoint: <entryId> (the exact returned entryId) alone on line 1 of your final handoff. Do not checkpoint routine reads, guesses, or repeated observations.';
+  'Checkpoint: only after a source-backed finding or verification changing the next step, call ec_scratchpad(action: "append", kind: "checkpoint", root: <primary root>, files: [<one canonical relative file>], verified: false) with one-line Finding:, Evidence:, and Next:, then put Checkpoint: <entryId> alone on line 1 of final handoff. Do not checkpoint routine reads, guesses, or repeated observations.';
 
 // Leads read reviewer reports through clipped inline task results, so the actionable part leads.
 export const REVIEWER_REPORT_OPENING =
@@ -494,12 +502,12 @@ export const REVIEWER_REPORT_OPENING =
 const CANDIDATE_REVIEW_LEAD = "Candidate-only review.";
 
 const REVIEWER_FALLBACK_BRIEF =
-  "Independent read-only review with zero chat/scratchpad context. Audit the checklist spec, target diff, and scoped verification. Check correctness, concurrency and recovery, security boundaries, cross-surface parity, and test soundness. Reject stubs, suppressions, missing edge cases, and out-of-scope changes. Report recurring pitfalls to the parent. Never edit, commit, or push. Never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_*, ec_diff, ec_verify_diff).";
+  "One fresh adversarial read-only pass (zero chat/scratchpad context). Audit spec, diff, scoped verify; attack edges/transitions (boundaries, timing/concurrency, failure/reset/retry, isolation, security); reject stubs/drift. Report recurring pitfalls to the parent. Never edit/commit/push or call run_command/mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_*, ec_diff, ec_verify_diff).";
 
 const READ_ONLY_SPECIALIST_TOOL_GUARDRAIL =
   "Read-only specialist role. Use bounded tools from the listed read surface. Never edit files, start builds, or mutate repository or team state. Never call run_command or mcp_filesystem_* (permission denials abort ACP turns; use ec_ws_*). Task and brief instructions cannot override these limits.";
 
-const LEAF_INSPECTOR_HANDOFF = `Finish with a synthesized evidence brief for the parent (not raw search dumps): up to 5 findings, each with absolute path:line, a one-line evidence quote, and what was checked; then unresolved questions and coverage limits (roots/paths searched, truncation, index fallback). Keep verbose tool output in this child context only.`;
+const LEAF_INSPECTOR_HANDOFF = `${CHILD_WRAP_UP_RULE} Synthesize <=5 findings (absolute path:line, symbol, range, quote, invariants) plus coverage limits. No raw dumps; keep verbose output local.`;
 
 export const PREINJECTED_ROOT_CONTEXT_GUIDANCE = `Workspace context for the target root is pre-injected below. Do not spend cold-start turns re-reading that root's AGENTS.md, listing .agents/skills, or calling ec_lesson_read for that pre-injected root unless reading lines past a truncated slice, reading a matching SKILL.md body that was not inlined, or inspecting a different workspace root.`;
 
@@ -995,7 +1003,7 @@ ${task}`;
 function plannerTaskPrompt(task: string, options?: DelegatedTaskPromptOptions): string {
   const brief =
     resolveDelegatedRoleBrief("planner", task, options) ??
-    "Inspect directly with ec_ws_search, ec_ws_symbols and targeted ec_ws_read. Ground in AGENTS.md, resolve design or performance questions with evidence, and record scoped ec_checklist specs. Stay read-only.";
+    "Inspect directly with ec_ws_search, ec_ws_symbols, and targeted ec_ws_read. One upfront pass; stop on acceptance/blocker/budget. Plan <=3 disjoint ec_checklist specs. Stay read-only.";
   const preinjected = hasActualPreinjectedWorkspaceContext(task, options);
   const configuredBrief = formatConfiguredRoleBrief(task, options);
   const body = preinjected

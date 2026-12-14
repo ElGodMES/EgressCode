@@ -1511,11 +1511,13 @@ it.live("stock dry-run uses the shipped cap and Planner survey instructions", ()
       expect(lead).toContain(
         "For a known small change, use one checklist item, Coder, then Reviewer.",
       );
-      expect(lead).toContain("Route FAIL findings to implementation in the owning checkout");
       expect(lead).toContain(
-        'At a progress-backed cap, use ec_checklist(action:"extend_cap") once with the original item and a reason.',
+        'Route FAIL findings to implementation via isolation "shared" (reuseWorktreeFromTaskId) + recheck.',
       );
-      expect(lead).toContain("Obtain approval for further extensions.");
+      expect(lead).toContain(
+        'On cap: ec_checklist(action:"extend_cap") once + reason (approval for more extensions);',
+      );
+      expect(lead).toContain("Complete items with verificationEvidence after PASS;");
       if (isSurvey) {
         expect(lead).toContain(
           'Delegate read-only surveys to the assigned Planner with role "planner".',

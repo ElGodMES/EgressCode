@@ -16,39 +16,36 @@ interface DelegatedTaskDefaultsInput {
 }
 
 const IMPLEMENTATION_ROLE_IDS = new Set(["implementation", "implementer", "coder"]);
-const READ_ONLY_ROLE_IDS = new Set(["inspector", "planner"]);
+const PLANNER_RECON_ROLE_IDS = new Set([
+  "planner",
+  "recon",
+  "inspector",
+  "research",
+  "researcher",
+  "architect",
+  "performance-specialist",
+]);
 
-const IMPLEMENTATION_COMPLEX_BUDGET: DelegatedTokenBudget = { soft: 360_000, hard: 720_000 };
-const IMPLEMENTATION_ROUTINE_BUDGET: DelegatedTokenBudget = { soft: 200_000, hard: 400_000 };
-const REVIEW_COMPLEX_BUDGET: DelegatedTokenBudget = { soft: 240_000, hard: 480_000 };
-const REVIEW_ROUTINE_BUDGET: DelegatedTokenBudget = { soft: 128_000, hard: 256_000 };
-const READ_ONLY_BUDGET: DelegatedTokenBudget = { soft: 256_000, hard: 512_000 };
+const PLANNER_RECON_BUDGET: DelegatedTokenBudget = { soft: 28_000, hard: 35_000 };
+const DEFAULT_CHILD_BUDGET: DelegatedTokenBudget = { soft: 25_600, hard: 32_000 };
 
 function delegatedRoleGroup(
   role: string | null | undefined,
-): "implementation" | "review" | "read-only" | undefined {
+): "implementation" | "review" | "planner-recon" | undefined {
   const normalized = role?.trim().toLowerCase();
   if (normalized === undefined || normalized === "") return undefined;
   if (IMPLEMENTATION_ROLE_IDS.has(normalized)) return "implementation";
   if (isReviewRoundRole(normalized)) return "review";
-  if (READ_ONLY_ROLE_IDS.has(normalized)) return "read-only";
+  if (PLANNER_RECON_ROLE_IDS.has(normalized)) return "planner-recon";
   return undefined;
 }
 
 export function defaultDelegatedTokenBudget(
   input: DelegatedTaskDefaultsInput,
-): DelegatedTokenBudget | undefined {
-  const routine = input.tier === "routine";
-  switch (delegatedRoleGroup(input.role)) {
-    case "implementation":
-      return routine ? IMPLEMENTATION_ROUTINE_BUDGET : IMPLEMENTATION_COMPLEX_BUDGET;
-    case "review":
-      return routine ? REVIEW_ROUTINE_BUDGET : REVIEW_COMPLEX_BUDGET;
-    case "read-only":
-      return READ_ONLY_BUDGET;
-    case undefined:
-      return undefined;
-  }
+): DelegatedTokenBudget {
+  return delegatedRoleGroup(input.role) === "planner-recon"
+    ? PLANNER_RECON_BUDGET
+    : DEFAULT_CHILD_BUDGET;
 }
 
 export function routineDelegatedInteractionMode(

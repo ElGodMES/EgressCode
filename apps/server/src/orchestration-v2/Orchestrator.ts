@@ -18469,7 +18469,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           `Your delegated task is near its token budget: ${warning.usedTokens} used of ${warning.softLimit} soft limit${
             warning.hardLimit === null ? "" : ` (hard limit ${warning.hardLimit})`
           }.`,
-          "Wrap up now: finish the current step, write your final summary, and end your turn without starting new work.",
+          "Stop opening or reading new files immediately and end your turn with a final summary covering: exact file paths, symbols, and line ranges inspected; verified invariants; risks; open questions; and unread paths or items for follow-up.",
         ].join(" "),
         attachments: [],
         createdBy: "system",

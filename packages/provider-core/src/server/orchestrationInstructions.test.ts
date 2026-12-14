@@ -182,7 +182,7 @@ describe("EC orchestration instructions", () => {
     );
     assert.include(
       EC_CODE_ORCHESTRATION_INSTRUCTIONS,
-      'use `mode:"wait"` (`timeoutMs:300000`) for one sequential blocker and `mode:"async"` for parallel work',
+      'use `mode:"wait"` (`timeoutMs:300000`) for one sequential blocker, `mode:"async"` for parallel work',
     );
   });
 
@@ -388,7 +388,7 @@ describe("EC orchestration instructions", () => {
       assert.notInclude(text, "route read-only codebase surveys to a leaf Inspector");
       assert.include(
         text,
-        'land verified parallel `isolation:"worktree"` diffs cleanly into the parent checkout before dependent waves and final verification',
+        'land verified parallel `isolation:"worktree"` diffs cleanly into the parent checkout before dependent waves & final checks',
       );
     }
 
@@ -631,5 +631,66 @@ describe("EC orchestration instructions", () => {
       assert.notInclude(text, "must use an ec/<task-slug> branch");
       assert.notInclude(text, "use an `ec/<slug>` worktree for code edits");
     }
+  });
+
+  it("aligns resolved team lead and trimmed delegated child sections on numeric limits, early stop, unread reporting, and review isolation", () => {
+    const resolvedLead = EC_CODE_ORCHESTRATION_INSTRUCTIONS_RESOLVED_ROSTER;
+    for (const pattern of [
+      /25,600\/32,000/,
+      /28,000\/35,000/,
+      /explicit `tokenBudget` honored/,
+      /<=3 disjoint scopes/,
+      /1 recon slice/,
+      /80% or 10 tool calls/,
+      /honor explicit selections, never switch providers/,
+      /redact sensitive data/i,
+    ]) {
+      assert.match(resolvedLead, pattern);
+    }
+
+    const coderSections = ecCodeOrchestrationSections(true, "coder");
+    const plannerSections = ecCodeOrchestrationSections(true, "planner");
+    const reviewerSections = ecCodeOrchestrationSections(true, "reviewer");
+    const inspectorSections = ecCodeOrchestrationSections(true, "inspector");
+    const customSections = ecCodeOrchestrationSections(true, "custom-specialist");
+
+    for (const [role, sections] of [
+      ["coder", coderSections],
+      ["planner", plannerSections],
+      ["reviewer", reviewerSections],
+      ["inspector", inspectorSections],
+      ["custom-specialist", customSections],
+    ] as const) {
+      for (const section of sections) {
+        assert.isBelow(Buffer.byteLength(section, "utf8"), 4_000, role);
+        assert.notMatch(section, /\u2014/, role);
+      }
+      const joined = sections.join("\n");
+      assert.include(joined, "Delegate only if authorized.", role);
+      assert.match(joined, /1 pass, 1 recon slice/, role);
+      assert.match(joined, /80% or 10 tool calls stop opening files/, role);
+      assert.include(joined, "unread", role);
+      assert.match(joined, /redact sensitive data/i, role);
+    }
+
+    const coderText = coderSections.join("\n");
+    assert.include(
+      coderText,
+      "boundaries, timing/concurrency cadence, failure/reset/retry, module/environment isolation",
+    );
+
+    const plannerText = plannerSections.join("\n");
+    assert.include(plannerText, "Plan <=3 disjoint items, no replanning cycles");
+    assert.include(plannerText, "ec_checklist");
+
+    const reviewerText = reviewerSections.join("\n");
+    assert.include(reviewerText, "Independent reviewer mandate");
+    assert.include(reviewerText, "Attack edges/transitions");
+    assert.include(reviewerText, "PASS/FAIL");
+    assert.notInclude(reviewerText, "ec_scratchpad");
+    assert.notInclude(reviewerText, "delegate_task");
+
+    const inspectorText = inspectorSections.join("\n");
+    assert.include(inspectorText, "Inspect only. No delegation, edits or team writes.");
   });
 });

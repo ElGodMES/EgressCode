@@ -3,6 +3,7 @@ import {
   ALL_BUILT_IN_AGENT_ROLES,
   DEFAULT_AGENT_ROLES,
   PREVIOUS_TEAM_ROLE_PROMPTS,
+  PRIOR_TEAM_ROLE_PROMPTS,
   NodeId,
   ProviderInstanceId,
   SPECIALIST_AGENT_ROLE_IDS,
@@ -1065,7 +1066,19 @@ it("preserves leading role-header inference safety across updated Planner, Coder
   expect(resolveSpecialistRoleId(undefined, reviewerBrief)).toBe("reviewer");
   expect(isIndependentReviewerRole(undefined, reviewerBrief)).toBe(true);
   expect(isIndependentReviewerRole(undefined, PREVIOUS_TEAM_ROLE_PROMPTS.reviewer)).toBe(true);
+  expect(isIndependentReviewerRole(undefined, PRIOR_TEAM_ROLE_PROMPTS.reviewer)).toBe(true);
   expect(isReadOnlyDelegatedRole(undefined, reviewerBrief)).toBe(true);
+
+  const fallbackPlanner = taskPrompt({ role: "planner", task: "Plan the change." });
+  expect(fallbackPlanner).toContain("One upfront pass; stop on acceptance/blocker/budget.");
+  expect(fallbackPlanner).toContain("<=3 disjoint ec_checklist specs");
+
+  const fallbackReviewer = taskPrompt({ role: "review", task: "Review the diff." });
+  expect(fallbackReviewer).toContain("One fresh adversarial read-only pass");
+  expect(fallbackReviewer).toContain(
+    "boundaries, timing/concurrency, failure/reset/retry, isolation",
+  );
+  expect(fallbackReviewer).not.toContain("ec_scratchpad");
 
   const plannerPrompt = taskPrompt(
     { role: "planner", task: "Spec the retry protocol." },

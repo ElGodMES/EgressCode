@@ -123,7 +123,7 @@ describe("SIM memory instruction propagation", () => {
     expect(lead?.leadPrompt).toContain("cause/rationale/prediction/observation/model/domain");
     expect(lead?.leadPrompt).toContain("Manual global promotion");
     expect(lead?.leadPrompt).toContain("Use shared isolation + wait for ordinary writers");
-    expect(lead?.leadPrompt).toContain("Parallelize reads");
+    expect(lead?.leadPrompt).toMatch(/parallelize reads/i);
     expect(lead?.leadPrompt).toContain(BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS);
     expect(lead?.leadPrompt).not.toContain("never edit master/main in shared checkouts");
     expect(lead?.leadPrompt).not.toContain("use ec/<task> branch + worktree");

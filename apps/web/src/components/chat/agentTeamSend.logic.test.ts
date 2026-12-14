@@ -608,7 +608,7 @@ describe("Agent Team Send Plan", () => {
     );
     expect(plan?.leadPrompt).not.toContain("Brief:");
     expect(plan?.leadPrompt).toContain(
-      "Complete items with verificationEvidence after PASS. Run integrated verification and report results, uncertainty and blockers.",
+      "Complete items with verificationEvidence after PASS; report results, uncertainty and blockers.",
     );
   });
 

@@ -17,6 +17,7 @@ import {
   ClaudeSettings,
   DEFAULT_AGENT_ROLES,
   PREVIOUS_TEAM_ROLE_PROMPTS,
+  PRIOR_TEAM_ROLE_PROMPTS,
   DEFAULT_SERVER_SETTINGS,
   globalIdleCompaction,
   idleCompactionPatch,
@@ -733,14 +734,16 @@ describe("ServerSettings agentRoles across versions", () => {
   );
 
   it("upgrades only exact prior team briefs and preserves custom instructions and labels", () => {
-    for (const [id, prompt] of Object.entries(PREVIOUS_TEAM_ROLE_PROMPTS)) {
-      const saved = { id, label: "Custom", prompt };
-      const current = DEFAULT_AGENT_ROLES.find((role) => role.id === id)!;
-      const custom = { ...saved, prompt: prompt + " Keep this." };
-      expect(decodeServerSettings({ agentRoles: [saved] }).agentRoles).toEqual([
-        { ...saved, prompt: current.prompt },
-      ]);
-      expect(normalizeAgentRoles([custom])).toEqual([custom]);
+    for (const generation of [PREVIOUS_TEAM_ROLE_PROMPTS, PRIOR_TEAM_ROLE_PROMPTS]) {
+      for (const [id, prompt] of Object.entries(generation)) {
+        const saved = { id, label: "Custom", prompt };
+        const current = DEFAULT_AGENT_ROLES.find((role) => role.id === id)!;
+        const custom = { ...saved, prompt: prompt + " Keep this." };
+        expect(decodeServerSettings({ agentRoles: [saved] }).agentRoles).toEqual([
+          { ...saved, prompt: current.prompt },
+        ]);
+        expect(normalizeAgentRoles([custom])).toEqual([custom]);
+      }
     }
   });
 
@@ -750,6 +753,69 @@ describe("ServerSettings agentRoles across versions", () => {
       expect(role.prompt.length, role.id).toBeLessThanOrEqual(2000);
       expect(role.prompt, role.id).not.toContain("\u2014");
     }
+  });
+
+  it("bounds team roles with caps, early stop, edge tracing, redaction, and custom-prompt preservation", () => {
+    const promptFor = (id: string) => DEFAULT_AGENT_ROLES.find((role) => role.id === id)!.prompt!;
+    const orchestrator = promptFor("orchestrator");
+    const planner = promptFor("planner");
+    const coder = promptFor("coder");
+    const reviewer = promptFor("reviewer");
+
+    expect(orchestrator).toMatch(/<=3 disjoint scopes/);
+    expect(orchestrator).toMatch(/one recon slice/i);
+    expect(orchestrator).toMatch(/80% or 10 tool calls/);
+    expect(orchestrator).toMatch(/Honor explicit choices; never switch providers/);
+    expect(orchestrator).toMatch(/No transcripts or replaying history/);
+    expect(orchestrator).toContain(
+      "1 upfront pass: assigned Planner -> Coder handoff with exact roster.",
+    );
+    expect(orchestrator).not.toMatch(/\bgpt-[\w.-]+|\bgemini-[\w.-]+|\bclaude-[\w.-]+/i);
+    expect(orchestrator).toContain('ec_checklist(action:"extend_cap")');
+
+    expect(planner).toMatch(/28,000\/35,000/);
+    expect(planner).toMatch(/25,600\/32,000/);
+    expect(planner).toMatch(/<=3 disjoint items/);
+    expect(planner).toMatch(/80% cap .* or 10 tool calls, stop opening files/);
+    expect(planner).toContain("unread follow-ups");
+    expect(planner).toContain("Remain read-only on source and test files.");
+
+    for (const [id, prompt] of [
+      ["coder", coder],
+      ["reviewer", reviewer],
+    ] as const) {
+      expect(prompt, id).toMatch(/25,600\/32,000/);
+      expect(prompt, id).toMatch(/80% cap .* or 10 tool calls, stop opening files/);
+      expect(prompt, id).toContain("1 recon slice");
+      expect(prompt, id).toContain("boundaries");
+      expect(prompt, id).toContain("timing/concurrency cadence");
+      expect(prompt, id).toContain("failure/reset/retry");
+      expect(prompt, id).toContain("module/environment isolation");
+      expect(prompt, id).toContain("verified invariants");
+      expect(prompt, id).toContain("unread follow-ups");
+    }
+
+    for (const [id, prompt] of [
+      ["orchestrator", orchestrator],
+      ["planner", planner],
+      ["coder", coder],
+      ["reviewer", reviewer],
+    ] as const) {
+      expect(prompt, id).toMatch(/redact/i);
+      expect(prompt, id).toContain("diagnostic/telemetry logs");
+    }
+    expect(reviewer).toContain("Return PASS or FAIL first.");
+    expect(reviewer).toContain("Remain read-only and independent of implementer conclusions.");
+    expect(reviewer).not.toContain("ec_scratchpad");
+    expect(reviewer).not.toContain("ec_lesson_add");
+
+    const customCoder = {
+      ...DEFAULT_AGENT_ROLES.find((role) => role.id === "coder")!,
+      prompt: `${coder} Keep custom 40,000 token override.`,
+    };
+    expect(
+      normalizeAgentRoles(decodeServerSettings({ agentRoles: [customCoder] }).agentRoles),
+    ).toEqual([customCoder]);
   });
 
   it("guides ec_ws_replace for editing roles while keeping Inspector and read-only roles free of writes", () => {
@@ -790,10 +856,10 @@ describe("ServerSettings agentRoles across versions", () => {
     expect(orchestrator?.prompt).toContain("Copy the roster's role");
     expect(orchestrator?.prompt).toContain('ec_scratchpad(action:"append")');
     expect(orchestrator?.prompt).toContain(
-      "Use shared isolation + wait for ordinary writers (even fixes). Parallelize reads.",
+      "Use shared isolation + wait for ordinary writers (even fixes); parallelize reads;",
     );
     expect(orchestrator?.prompt).toContain(
-      "Use worktree + async only if asked or separate branches are needed",
+      "worktree + async only if asked or separate branches (land first).",
     );
     expect(orchestrator?.prompt).toContain('role "review"');
     expect(orchestrator?.prompt).toContain("reuseWorktreeFromTaskId");

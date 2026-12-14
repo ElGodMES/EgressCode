@@ -6,59 +6,60 @@ import {
 } from "./delegatedTaskDefaults.ts";
 
 describe("defaultDelegatedTokenBudget", () => {
-  it.each(["implementation", "implementer", "coder"])(
-    "sizes %s budgets by tier, treating a missing tier as complex",
-    (role) => {
-      expect(defaultDelegatedTokenBudget({ role, tier: "complex" })).toEqual({
-        soft: 360_000,
-        hard: 720_000,
-      });
-      expect(defaultDelegatedTokenBudget({ role })).toEqual({ soft: 360_000, hard: 720_000 });
-      expect(defaultDelegatedTokenBudget({ role, tier: "routine" })).toEqual({
-        soft: 200_000,
-        hard: 400_000,
-      });
-    },
-  );
-
-  it.each(["review", "reviewer", "security-reviewer"])(
-    "sizes %s budgets by tier, treating a missing tier as complex",
-    (role) => {
-      expect(defaultDelegatedTokenBudget({ role, tier: "complex" })).toEqual({
-        soft: 240_000,
-        hard: 480_000,
-      });
-      expect(defaultDelegatedTokenBudget({ role })).toEqual({ soft: 240_000, hard: 480_000 });
-      expect(defaultDelegatedTokenBudget({ role, tier: "routine" })).toEqual({
-        soft: 128_000,
-        hard: 256_000,
-      });
-    },
-  );
-
-  it.each(["inspector", "planner"])("gives read-only %s the same budget at every tier", (role) => {
+  it.each([
+    "planner",
+    "recon",
+    "inspector",
+    "research",
+    "researcher",
+    "architect",
+    "performance-specialist",
+  ])("gives planner/recon role %s 28,000 soft / 35,000 hard at every tier", (role) => {
     for (const tier of ["routine", "complex", undefined] as const) {
       expect(defaultDelegatedTokenBudget({ role, tier })).toEqual({
-        soft: 256_000,
-        hard: 512_000,
+        soft: 28_000,
+        hard: 35_000,
+      });
+    }
+  });
+
+  it.each([
+    "implementation",
+    "implementer",
+    "coder",
+    "review",
+    "reviewer",
+    "security-reviewer",
+    "general",
+    "test",
+    "test-engineer",
+    "design",
+    "",
+    null,
+    undefined,
+  ])("gives ordinary role %s 25,600 soft / 32,000 hard at every tier", (role) => {
+    for (const tier of ["routine", "complex", undefined] as const) {
+      expect(defaultDelegatedTokenBudget({ role, tier })).toEqual({
+        soft: 25_600,
+        hard: 32_000,
       });
     }
   });
 
   it("normalizes role case and whitespace", () => {
+    expect(defaultDelegatedTokenBudget({ role: " Planner ", tier: "routine" })).toEqual({
+      soft: 28_000,
+      hard: 35_000,
+    });
+    expect(defaultDelegatedTokenBudget({ role: " Researcher ", tier: "complex" })).toEqual({
+      soft: 28_000,
+      hard: 35_000,
+    });
     expect(defaultDelegatedTokenBudget({ role: " Coder ", tier: "routine" })).toEqual({
-      soft: 200_000,
-      hard: 400_000,
+      soft: 25_600,
+      hard: 32_000,
     });
   });
-
-  it.each(["general", "research", "test", "test-engineer", "design", "", null, undefined])(
-    "returns no budget for role %s",
-    (role) => {
-      expect(defaultDelegatedTokenBudget({ role, tier: "routine" })).toBeUndefined();
-      expect(defaultDelegatedTokenBudget({ role })).toBeUndefined();
-    },
-  );
 });
 
 describe("routineDelegatedInteractionMode", () => {

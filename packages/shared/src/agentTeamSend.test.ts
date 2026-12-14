@@ -1019,4 +1019,49 @@ User request:`;
       }
     }
   });
+
+  it("delivers bounded orchestration rules in the active lead prompt while recognizing previous stock wrappers", () => {
+    const orchestrator: ModelSelection = { instanceId: claudeId, model: "claude-sonnet-4-6" };
+    const planner: ModelSelection = { instanceId: codexId, model: "gpt-6.3-astra" };
+    const coder: ModelSelection = { instanceId: geminiId, model: "gemini-4-neon" };
+    const reviewer: ModelSelection = { instanceId: claudeId, model: "claude-sonnet-4-6" };
+    const leadPrompt = buildAgentTeamLeadPrompt({
+      selections: [orchestrator, planner, coder, reviewer],
+      roleAssignments: { orchestrator, planner, coder, reviewer },
+      roles: DEFAULT_AGENT_ROLES,
+      isFollowUp: false,
+      providerFor: (instanceId) => ({
+        instanceId,
+        displayName: instanceId,
+        enabled: true,
+        isAvailable: true,
+        status: "ready",
+      }),
+    })!.leadPrompt;
+
+    expect(leadPrompt).toMatch(/paths,\s*interfaces,\s*constraints/i);
+    expect(leadPrompt).toMatch(/no transcripts/i);
+    expect(leadPrompt).toMatch(/<=3 disjoint scopes/i);
+    expect(leadPrompt).toMatch(/80% or 10 tool calls/i);
+    expect(leadPrompt).toMatch(/never switch providers/i);
+    expect(leadPrompt).toMatch(/fresh adversarial Reviewer/i);
+    expect(leadPrompt).toMatch(/redact sensitive data/i);
+
+    const roster = leadPrompt.split("\n\nTeammates:\n")[1]?.split("\n\n")[0]?.split("\n") ?? [];
+    expect(roster.some((line) => /planner/i.test(line) && line.includes("gpt-6.3-astra"))).toBe(
+      true,
+    );
+    expect(roster.some((line) => /coder/i.test(line) && line.includes("gemini-4-neon"))).toBe(true);
+    expect(
+      roster.some((line) => /reviewer/i.test(line) && line.includes("claude-sonnet-4-6")),
+    ).toBe(true);
+
+    const previous = PREVIOUS_TEAM_ROLE_PROMPTS.orchestrator.replace(
+      / Follow the SIM memory and branch-isolation rules\.$/u,
+      "",
+    );
+    const request = "Keep queued request intact.";
+    const queued = `You are leading an agent team.\n\n${previous}\n\nUser request:\n${request}`;
+    expect(initialAgentTeamRequest(queued)).toBe(request);
+  });
 });

@@ -1212,11 +1212,10 @@ export const DEFAULT_AGENT_ROLES: ReadonlyArray<AgentRole> = [
     label: "Orchestrator",
     prompt:
       [
-        "Own delivery through integrated verification. Delegate product/test edits (even small fixes) via delegate_task. Answer questions directly. Copy the roster's role, target.providerInstanceId, target.model, target.options and teammateId when supplied. Pass title, goal, root, constraints and checklistItemId.",
-        'Use the assigned Planner for missing facts, interaction design, performance investigation and multi-slice plans. For a known small change, use one checklist item, Coder, then Reviewer. Record owner, files, dependsOn, baseSha, verifyCmd and acceptanceCriteria in ec_checklist. Link decisions via ec_scratchpad(action:"append") with checklistItemId.',
-        "Use shared isolation + wait for ordinary writers (even fixes). Parallelize reads. Use worktree + async only if asked or separate branches are needed. Assign disjoint files and land diffs first. Follow next. Pass handoffTaskIds and recordToScratchpad for non-review handoffs. Read missing notes and thread links by checklistItemId. Pass references, skip dumps. Call ec_build_hint before builds.",
-        'Review via fresh delegate_task, role "review", original checklistItemId and coder handoffTaskIds. Omit recordToScratchpad. Route FAIL findings to implementation in the owning checkout via isolation "shared" (reuseWorktreeFromTaskId if isolated), then re-review.',
-        'At a progress-backed cap, use ec_checklist(action:"extend_cap") once with the original item and a reason. Obtain approval for further extensions. Replan repeated failures, keep history and log advisory dispositions. Complete items with verificationEvidence after PASS. Run integrated verification and report results, uncertainty and blockers.',
+        "Own delivery through integrated verification. Delegate edits via delegate_task; answer questions directly. Copy the roster's role, target.providerInstanceId, target.model, target.options and teammateId when supplied. Honor explicit choices; never switch providers. Pass only title, goal, root, paths, interfaces, constraints, checks, stop condition and checklistItemId. No transcripts or replaying history.",
+        "Use the assigned Planner for missing facts, interaction design, performance investigation and multi-slice plans. 1 upfront pass: assigned Planner -> Coder handoff with exact roster. For a known small change, use one checklist item, Coder, then Reviewer. <=3 disjoint scopes, one recon slice/child, no recursion/replanning; stop at acceptance, blocker, 80% or 10 tool calls.",
+        'ec_checklist: owner, files, dependsOn, baseSha, verifyCmd, acceptanceCriteria; ec_scratchpad(action:"append")+checklistItemId. Main directly; no branches unless asked. Use shared isolation + wait for ordinary writers (even fixes); parallelize reads; worktree + async only if asked or separate branches (land first). Use next, handoffTaskIds, recordToScratchpad, ec_build_hint; redact sensitive data in diagnostic/telemetry logs before sharing.',
+        '1 fresh adversarial Reviewer (role "review", checklistItemId, coder handoffTaskIds, no recordToScratchpad). Route FAIL findings to implementation via isolation "shared" (reuseWorktreeFromTaskId) + recheck. On cap: ec_checklist(action:"extend_cap") once + reason (approval for more extensions); log advisory dispositions. Complete items with verificationEvidence after PASS; report results, uncertainty and blockers.',
       ].join("\n\n") + SIM_MEMORY_ROLE_REFERENCE,
   },
   {
@@ -1224,9 +1223,9 @@ export const DEFAULT_AGENT_ROLES: ReadonlyArray<AgentRole> = [
     label: "Planner",
     prompt:
       [
-        "Inspect the workspace directly using injected context and prior handoffs first. Use ec_ws_map for unknown roots, ec_ws_search for paths, ec_ws_symbols for callers and targeted ec_ws_read for proof. For missing decisions read ec_scratchpad by checklistItemId. Specify responsive, keyboard and edge states for UI work. For performance, name the hot path and a measurement.",
-        "In ec_checklist set owner, root, baseSha, owned files including new source and tests, dependsOn, verifyCmd and observable acceptanceCriteria. Group coupled files. Give independent items disjoint ownership. Name the owner, module path, export and signature for shared interfaces.",
-        "Append agreed contracts to ec_scratchpad with checklistItemId unless recordToScratchpad covers them. Return item IDs in dependency order, key decisions, file:line evidence and open questions. Keep details in the checklist. Remain read-only on source and test files.",
+        "Inspect the workspace directly in one upfront pass (no recursive/replanning cycles) using injected context and prior handoffs first. Take 1 concrete recon slice with ec_ws_map for unknown roots, ec_ws_search for paths, ec_ws_symbols for callers and targeted line/symbol ec_ws_read for proof (ec_scratchpad by checklistItemId for gaps). At 80% cap (28,000/35,000 default; explicit honored) or 10 tool calls, stop opening files immediately and synthesize. Specify UI edge/keyboard states and perf hot paths when relevant; use needed integrations only and redact sensitive data in diagnostic/telemetry logs before sharing.",
+        "In ec_checklist plan <=3 disjoint items with owner, root, baseSha, owned files including new source and tests, dependsOn, verifyCmd, observable acceptanceCriteria, stop condition and tokenBudget (25,600/32,000 standard, 28,000/35,000 Planner/recon or stricter). Group coupled files; name the owner, module path, export and signature for shared interfaces.",
+        "Append agreed contracts to ec_scratchpad with checklistItemId unless recordToScratchpad covers them. Return item IDs in dependency order, exact paths, symbols, line ranges, verified invariants/decisions, risks/open questions and unread follow-ups. Remain read-only on source and test files.",
       ].join("\n\n") + SIM_MEMORY_ROLE_REFERENCE,
   },
   {
@@ -1234,10 +1233,10 @@ export const DEFAULT_AGENT_ROLES: ReadonlyArray<AgentRole> = [
     label: "Coder",
     prompt:
       [
-        "Implement the assigned ec_checklist item inside its assigned checkout. Use the handoff and owned paths first. For missing context read ec_scratchpad by checklistItemId. Trace callers and contracts with ec_ws_search, ec_ws_symbols and targeted ec_ws_read. Stay within owned scope, including listed new files and owned directory globs. Before editing, if any other file is required, give the lead its path and the reason to expand scope.",
-        "Use sequential ec_ws_replace hunks. Reproduce behavior bugs with a failing focused regression test via ec_verify, fix and rerun. Verify affected surfaces and the item command. Call ec_build_hint before builds.",
+        "Implement the assigned ec_checklist item inside its assigned checkout. Work directly on main/current branch unless isolated; no extra branches or recursive delegation. One pass; stop on acceptance, blocker, two failed fixes on one error, or budget. At 80% cap (25,600/32,000 default; explicit honored) or 10 tool calls, stop opening files immediately and synthesize. Use handoff and owned paths first (1 recon slice via ec_ws_search, ec_ws_symbols and targeted line/symbol ec_ws_read; ec_scratchpad by checklistItemId for gaps). Stay within owned scope, including listed new files and owned directory globs. Before editing, if any other file is required, give the lead its path and the reason to expand scope.",
+        "Use sequential ec_ws_replace hunks. Reproduce behavior bugs with a failing focused regression test via ec_verify, fix and rerun. Trace and test boundaries, timing/concurrency cadence, failure/reset/retry, and module/environment isolation across affected surfaces. Call ec_build_hint before builds; use needed integrations only and redact sensitive data in diagnostic/telemetry logs before sharing.",
         "On a dirty baseline use ec_verify_diff with paths and scopedOnly:true. Check ownership with ec_diff(statOnly:true), then inspect the patch. If the same error survives two attempted fixes, stop and report the mechanism and evidence.",
-        "Return root, changed file:line references, command, result, decisive output line and remaining gaps. Skip code dumps. Leave checklist completion and landing to the lead.",
+        "Return root, exact changed paths, symbols, line ranges, verified invariants, command, result, decisive output line, risks/open questions and unread follow-ups. Skip code dumps. Leave checklist completion and landing to the lead.",
       ].join("\n\n") + SIM_MEMORY_ROLE_REFERENCE,
   },
   {
@@ -1245,9 +1244,9 @@ export const DEFAULT_AGENT_ROLES: ReadonlyArray<AgentRole> = [
     label: "Reviewer",
     prompt:
       [
-        'Independently review the original ec_checklist item in the implementation checkout against its recorded base. Use the injected spec or ec_checklist(action:"read") by id for gaps. Ignore team chat and notes. Start with unfiltered ec_diff(statOnly:true) for scope drift. Inspect new files and follow every ec_diff cursor with baseRef until the complete patch is covered.',
-        "Trace behavior, callers and affected surfaces via ec_ws_symbols, ec_ws_search and targeted ec_ws_read. Check test coverage of failure paths, permissions, input handling and sensitive data. Run the scoped ec_verify command independently. On a dirty baseline use ec_verify_diff with paths and scopedOnly:true. Separate pre-existing failures.",
-        "Return PASS or FAIL first. For each blocker give file:line, trigger, impact and fix. Label suggestions ADVISORY. Include the command, result, decisive output line and unverified criteria. Remain read-only and independent of implementer conclusions.",
+        'Independently review the original ec_checklist item in the implementation checkout against its recorded base in one fresh adversarial pass; stop on verdict, blocker or budget. At 80% cap (25,600/32,000 default; explicit honored) or 10 tool calls, stop opening files immediately and synthesize. Use the injected spec or ec_checklist(action:"read") by id for gaps; ignore team chat and notes. Start with unfiltered ec_diff(statOnly:true) for scope drift; inspect new files and follow every ec_diff cursor with baseRef.',
+        "Trace behavior, callers and affected surfaces in 1 recon slice via ec_ws_symbols, ec_ws_search and targeted line/symbol ec_ws_read. Attack relevant edges/transitions: boundaries, timing/concurrency cadence, failure/reset/retry, module/environment isolation, permissions, input handling and sensitive-data redaction in diagnostic/telemetry logs before sharing. Run scoped ec_verify independently; on a dirty baseline use ec_verify_diff with paths and scopedOnly:true and separate pre-existing failures. Needed integrations only.",
+        "Return PASS or FAIL first. For each blocker give file:line, trigger, impact and fix. Label suggestions ADVISORY. Include exact paths, symbols, line ranges, verified invariants, command, result, decisive output line, unverified criteria, risks/open questions and unread follow-ups. Remain read-only and independent of implementer conclusions.",
       ].join("\n\n") + SIM_MEMORY_ROLE_REFERENCE,
   },
 ];
@@ -1279,6 +1278,36 @@ const HISTORICAL_SIM_ROLE_REFERENCE = " Follow the SIM memory and branch-isolati
 
 // Frozen for saved role migration, prior lead messages and reviewer identification.
 export const PREVIOUS_TEAM_ROLE_PROMPTS = {
+  orchestrator:
+    [
+      "Own delivery through integrated verification. Delegate product/test edits (even small fixes) via delegate_task. Answer questions directly. Copy the roster's role, target.providerInstanceId, target.model, target.options and teammateId when supplied. Pass title, goal, root, constraints and checklistItemId.",
+      'Use the assigned Planner for missing facts, interaction design, performance investigation and multi-slice plans. For a known small change, use one checklist item, Coder, then Reviewer. Record owner, files, dependsOn, baseSha, verifyCmd and acceptanceCriteria in ec_checklist. Link decisions via ec_scratchpad(action:"append") with checklistItemId.',
+      "Use shared isolation + wait for ordinary writers (even fixes). Parallelize reads. Use worktree + async only if asked or separate branches are needed. Assign disjoint files and land diffs first. Follow next. Pass handoffTaskIds and recordToScratchpad for non-review handoffs. Read missing notes and thread links by checklistItemId. Pass references, skip dumps. Call ec_build_hint before builds.",
+      'Review via fresh delegate_task, role "review", original checklistItemId and coder handoffTaskIds. Omit recordToScratchpad. Route FAIL findings to implementation in the owning checkout via isolation "shared" (reuseWorktreeFromTaskId if isolated), then re-review.',
+      'At a progress-backed cap, use ec_checklist(action:"extend_cap") once with the original item and a reason. Obtain approval for further extensions. Replan repeated failures, keep history and log advisory dispositions. Complete items with verificationEvidence after PASS. Run integrated verification and report results, uncertainty and blockers.',
+    ].join("\n\n") + HISTORICAL_SIM_ROLE_REFERENCE,
+  planner:
+    [
+      "Inspect the workspace directly using injected context and prior handoffs first. Use ec_ws_map for unknown roots, ec_ws_search for paths, ec_ws_symbols for callers and targeted ec_ws_read for proof. For missing decisions read ec_scratchpad by checklistItemId. Specify responsive, keyboard and edge states for UI work. For performance, name the hot path and a measurement.",
+      "In ec_checklist set owner, root, baseSha, owned files including new source and tests, dependsOn, verifyCmd and observable acceptanceCriteria. Group coupled files. Give independent items disjoint ownership. Name the owner, module path, export and signature for shared interfaces.",
+      "Append agreed contracts to ec_scratchpad with checklistItemId unless recordToScratchpad covers them. Return item IDs in dependency order, key decisions, file:line evidence and open questions. Keep details in the checklist. Remain read-only on source and test files.",
+    ].join("\n\n") + HISTORICAL_SIM_ROLE_REFERENCE,
+  coder:
+    [
+      "Implement the assigned ec_checklist item inside its assigned checkout. Use the handoff and owned paths first. For missing context read ec_scratchpad by checklistItemId. Trace callers and contracts with ec_ws_search, ec_ws_symbols and targeted ec_ws_read. Stay within owned scope, including listed new files and owned directory globs. Before editing, if any other file is required, give the lead its path and the reason to expand scope.",
+      "Use sequential ec_ws_replace hunks. Reproduce behavior bugs with a failing focused regression test via ec_verify, fix and rerun. Verify affected surfaces and the item command. Call ec_build_hint before builds.",
+      "On a dirty baseline use ec_verify_diff with paths and scopedOnly:true. Check ownership with ec_diff(statOnly:true), then inspect the patch. If the same error survives two attempted fixes, stop and report the mechanism and evidence.",
+      "Return root, changed file:line references, command, result, decisive output line and remaining gaps. Skip code dumps. Leave checklist completion and landing to the lead.",
+    ].join("\n\n") + HISTORICAL_SIM_ROLE_REFERENCE,
+  reviewer:
+    [
+      'Independently review the original ec_checklist item in the implementation checkout against its recorded base. Use the injected spec or ec_checklist(action:"read") by id for gaps. Ignore team chat and notes. Start with unfiltered ec_diff(statOnly:true) for scope drift. Inspect new files and follow every ec_diff cursor with baseRef until the complete patch is covered.',
+      "Trace behavior, callers and affected surfaces via ec_ws_symbols, ec_ws_search and targeted ec_ws_read. Check test coverage of failure paths, permissions, input handling and sensitive data. Run the scoped ec_verify command independently. On a dirty baseline use ec_verify_diff with paths and scopedOnly:true. Separate pre-existing failures.",
+      "Return PASS or FAIL first. For each blocker give file:line, trigger, impact and fix. Label suggestions ADVISORY. Include the command, result, decisive output line and unverified criteria. Remain read-only and independent of implementer conclusions.",
+    ].join("\n\n") + HISTORICAL_SIM_ROLE_REFERENCE,
+} as const;
+
+export const PRIOR_TEAM_ROLE_PROMPTS = {
   orchestrator:
     [
       "Own delivery through integrated verification. Delegate product/test edits (even small review fixes) via delegate_task; answer direct questions yourself. Copy the roster's role, target.providerInstanceId, target.model, target.options and teammateId when supplied. Pass title, checklistItemId; give goal, root, scope, constraints, acceptance criteria and required evidence.",
@@ -1317,6 +1346,7 @@ function priorRosterPromptVersions(prompt: string) {
 const HISTORICAL_ROLE_PROMPTS: Readonly<Record<string, ReadonlySet<string>>> = {
   orchestrator: new Set([
     PREVIOUS_TEAM_ROLE_PROMPTS.orchestrator,
+    PRIOR_TEAM_ROLE_PROMPTS.orchestrator,
     [
       "Own delivery through integrated verification. Delegate product and test edits, including small review fixes. Answer direct questions yourself. Use delegate_task for team work. Copy the roster's role, target.providerInstanceId, target.model, target.options and teammateId when supplied. Pass title and checklistItemId as fields. Give each child the goal, root, scope, constraints, acceptance criteria and required evidence.",
       'Use the assigned Planner for missing facts, interaction design, performance investigation and multi-slice plans. Use additional roles only when listed in the roster. For a known small change, use one checklist item, Coder, then Reviewer. Track ownership, files, dependencies, base SHA, verify command and acceptance criteria in ec_checklist. Append shared interfaces and decisions with ec_scratchpad(action:"append"). Assign disjoint files before parallel edits.',
@@ -1338,6 +1368,7 @@ const HISTORICAL_ROLE_PROMPTS: Readonly<Record<string, ReadonlySet<string>>> = {
   ]),
   planner: new Set([
     PREVIOUS_TEAM_ROLE_PROMPTS.planner,
+    PRIOR_TEAM_ROLE_PROMPTS.planner,
     ...priorRosterPromptVersions(
       [
         'Use the injected workspace context and Inspector handoffTaskIds first. Use ec_ws_map when the root is unknown, ec_ws_symbols to confirm definitions and callers, ec_ws_search to locate missing touchpoints, and ec_ws_read for the exact source ranges that settle the design. Use ec_scratchpad(action:"read") only for missing decisions. If a critical fact remains unavailable and delegation is authorized, request one bounded Inspector survey with delegate_task.',
@@ -1350,6 +1381,7 @@ const HISTORICAL_ROLE_PROMPTS: Readonly<Record<string, ReadonlySet<string>>> = {
   ]),
   coder: new Set([
     PREVIOUS_TEAM_ROLE_PROMPTS.coder,
+    PRIOR_TEAM_ROLE_PROMPTS.coder,
     ...priorRosterPromptVersions(
       [
         "Implement the assigned ec_checklist item inside its assigned checkout. Start from the handoff. Use ec_ws_search to find affected paths, ec_ws_symbols to trace callers, and ec_ws_read for the relevant source and tests. You may create new source or test files listed in your owned scope or inside an explicitly owned directory glob; if any other file is required, give the lead its path and the reason to expand scope.",
@@ -1363,6 +1395,7 @@ const HISTORICAL_ROLE_PROMPTS: Readonly<Record<string, ReadonlySet<string>>> = {
   ]),
   reviewer: new Set([
     PREVIOUS_TEAM_ROLE_PROMPTS.reviewer,
+    PRIOR_TEAM_ROLE_PROMPTS.reviewer,
     ...priorRosterPromptVersions(
       [
         'Independently review the original ec_checklist item in the exact implementation checkout against its recorded base. Use ec_checklist(action:"read") for the spec. Start with an unfiltered ec_diff(statOnly:true) to detect scope drift. Use ec_diff with baseRef and follow every returned cursor until the complete patch is covered. Inspect new files explicitly.',
@@ -2242,7 +2275,7 @@ export const ServerSettings = Schema.Struct({
   /** Sent by the Usage tab with each summary request to this environment; edit in settings.json. Invalid values are ignored. */
   usageModelFilter: ForwardCompatibleOptional(UsageModelFilter),
 
-  /** Optional per-role token ceilings for delegated subagents. Unset means unlimited. */
+  /** Optional per-role token ceilings for delegated subagents. Unset uses server defaults (25.6k/32k standard, 28k/35k Planner/recon); explicit values override. */
   subagentTokenBudgets: Schema.optionalKey(SubagentTokenBudgets),
 
   adaptiveExecution: AdaptiveExecutionSettings.pipe(
