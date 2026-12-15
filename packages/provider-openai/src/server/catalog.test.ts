@@ -37,6 +37,7 @@ describe("OpenAI documented model profiles", () => {
         maxOut: 128_000,
         hasLongSurcharge: true,
         efforts: ["none", "low", "medium", "high", "xhigh", "max"],
+        defaultEffort: "medium",
       },
       {
         id: "gpt-6.1-terra",
@@ -47,6 +48,7 @@ describe("OpenAI documented model profiles", () => {
         maxOut: 128_000,
         hasLongSurcharge: true,
         efforts: ["none", "low", "medium", "high", "xhigh", "max"],
+        defaultEffort: "medium",
       },
       {
         id: "gpt-6.2-sol",
@@ -57,6 +59,7 @@ describe("OpenAI documented model profiles", () => {
         maxOut: 128_000,
         hasLongSurcharge: true,
         efforts: ["low", "medium", "high", "xhigh", "max"],
+        defaultEffort: "medium",
       },
       {
         id: "gpt-6.3-astra",
@@ -67,6 +70,7 @@ describe("OpenAI documented model profiles", () => {
         maxOut: 128_000,
         hasLongSurcharge: true,
         efforts: ["low", "medium", "high", "xhigh", "max"],
+        defaultEffort: "medium",
       },
       {
         id: "gpt-5.4-mini",
@@ -77,6 +81,7 @@ describe("OpenAI documented model profiles", () => {
         maxOut: 128_000,
         hasLongSurcharge: false,
         efforts: ["none", "low", "medium", "high", "xhigh"],
+        defaultEffort: "none",
       },
       {
         id: "gpt-5.4",
@@ -87,6 +92,7 @@ describe("OpenAI documented model profiles", () => {
         maxOut: 128_000,
         hasLongSurcharge: true,
         efforts: ["none", "low", "medium", "high", "xhigh"],
+        defaultEffort: "none",
       },
       {
         id: "gpt-5.5",
@@ -97,6 +103,7 @@ describe("OpenAI documented model profiles", () => {
         maxOut: 128_000,
         hasLongSurcharge: true,
         efforts: ["none", "low", "medium", "high", "xhigh"],
+        defaultEffort: "medium",
       },
     ] as const;
 
@@ -109,6 +116,7 @@ describe("OpenAI documented model profiles", () => {
       assert.strictEqual(profile!.contextWindowTokens, row.context);
       assert.strictEqual(profile!.maxOutputTokens, row.maxOut);
       assert.deepEqual(profile!.supportedReasoningEfforts, row.efforts);
+      assert.strictEqual(profile!.defaultReasoningEffort, row.defaultEffort);
       assert.deepEqual(profile!.pricing.cacheWriteMultipliers, { ttl30m: 1.25, ttl12h: 2.5 });
       if (row.hasLongSurcharge) {
         assert.deepEqual(profile!.pricing.longContext, {
@@ -161,9 +169,45 @@ describe("OpenAI documented model profiles", () => {
       assert.strictEqual(descriptor?.type, "select");
       if (descriptor?.type === "select") {
         assert.strictEqual(descriptor.role, "reasoning");
+        assert.strictEqual(descriptor.currentValue, entry.profile.defaultReasoningEffort);
+        assert.deepEqual(
+          descriptor.options.filter((option) => option.isDefault).map((option) => option.id),
+          [entry.profile.defaultReasoningEffort],
+        );
         assert.deepEqual(
           descriptor.options.map((option) => option.id),
           [...entry.profile.supportedReasoningEfforts],
+        );
+      }
+    }
+  });
+
+  it("sets GPT-5.4 and GPT-5.4 Mini catalog currentValue and isDefault reasoning effort to none", () => {
+    const discovered = buildOpenAIModelCatalog(
+      [
+        { id: "gpt-5.4", created: 1, ownedBy: "openai", shutdownDate: null },
+        { id: "gpt-5.4-mini", created: 2, ownedBy: "openai", shutdownDate: null },
+        { id: "gpt-5.5", created: 3, ownedBy: "openai", shutdownDate: null },
+      ],
+      DEC_15_2026_MS,
+    );
+    const bySlug = new Map(discovered.map((entry) => [entry.serverModel.slug, entry]));
+
+    for (const [slug, expectedDefault] of [
+      ["gpt-5.4", "none"],
+      ["gpt-5.4-mini", "none"],
+      ["gpt-5.5", "medium"],
+    ] as const) {
+      const entry = bySlug.get(slug);
+      assert.isDefined(entry, `expected discovered model ${slug}`);
+      const descriptor = entry!.serverModel.capabilities?.optionDescriptors?.[0];
+      assert.strictEqual(descriptor?.type, "select");
+      if (descriptor?.type === "select") {
+        assert.strictEqual(descriptor.currentValue, expectedDefault);
+        const defaultOptions = descriptor.options.filter((option) => option.isDefault === true);
+        assert.deepEqual(
+          defaultOptions.map((option) => option.id),
+          [expectedDefault],
         );
       }
     }

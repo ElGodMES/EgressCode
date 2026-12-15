@@ -23,17 +23,25 @@ It measures cumulative agent time, not wall-clock time. Two overlapping 30-secon
 partial, the card shows how many of the included turns contributed to it.
 **Not recorded** means the data is missing, not zero.
 
-On web and desktop, hover or focus **Total tokens** for cached input, reasoning, and other tokens
-reported by the provider. The provider's other-token count is listed separately from the input and
-output totals, which already include local delegated subagents' recorded input and output. Cost
-appears separately when the reported costs are in one currency.
+On web and desktop, hover or focus **Total tokens** for cached input (included in input),
+reasoning (included in output), and other tokens reported by the provider. On mobile, **Thread
+usage** lists cached input and reasoning subsets separately without double-counting them in the
+combined total. The provider's other-token count is listed separately from the input and output
+totals, which already include local delegated subagents' recorded input and output. Cost appears
+separately when the reported costs are in one currency.
+
+For direct **OpenAI API** threads, **Thread details** also shows the server's local monthly API
+budget (settled estimate, active reservations, unresolved holds, remaining amount, concurrency, and
+UTC reset). Local API budgets are enforced per server and are separate from Codex subscriptions;
+see [OpenAI API](./providers-openai.md#local-spend-limit-reservations-and-holds) and OpenAI's
+[ChatGPT API credits guide](https://developers.openai.com/api/docs/guides/chatgpt-api-credits).
 
 ## Understand your usage
 
-**Usage** combines Codex, Claude Code, Grok Build, OpenCode, Antigravity, Pi, Muse Code, Cursor,
+**Usage** combines Codex, Claude Code, Grok Build, OpenAI API, OpenCode, Antigravity, Pi, Muse Code, Cursor,
 and Devin CLI history from your connected environments. It shows token use, cache savings, model
 breakdowns, and estimated API-equivalent cost, split by token type and by speed. These estimates can
-differ from your subscription bill, Devin Cloud charges, and remaining plan allowance. A `$0`
+differ from your subscription bill, Devin Cloud charges, OpenAI API invoices, and remaining plan allowance. A `$0`
 estimate does not mean all usage was free. **Premium** is what Fast and Ultrafast requests cost
 above standard rates. **Other** appears when the total cost that cannot be split by token type
 reaches `$0.005`. On web and desktop, select a model under **Breakdown** to see its trend, cache hit

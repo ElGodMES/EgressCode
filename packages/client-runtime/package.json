@@ -666,6 +666,10 @@
     "./sim-memory-presentation": {
       "types": "./src/simMemoryPresentation.ts",
       "default": "./src/simMemoryPresentation.ts"
+    },
+    "./openai-provider": {
+      "types": "./src/openAIProvider.ts",
+      "default": "./src/openAIProvider.ts"
     }
   },
   "scripts": {

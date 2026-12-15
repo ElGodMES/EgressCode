@@ -16,7 +16,7 @@ import type { OpenAIManagedFetch } from "./providerHost.ts";
 export const OPENAI_MCP_PROTOCOL_VERSION = "2025-06-18" as const;
 const MAX_TOOL_LIST_PAGES = 20;
 const MAX_TOOL_RESULT_CHARS = 48_000;
-export const DEFAULT_MCP_CONTROL_TIMEOUT_MS = 30_000;
+const DEFAULT_MCP_CONTROL_TIMEOUT_MS = 30_000;
 const DEFAULT_MCP_CLOSE_TIMEOUT_MS = 5_000;
 
 export const OpenAIMcpErrorCode = Schema.Literals([

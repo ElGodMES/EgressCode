@@ -183,7 +183,7 @@ export const OPENAI_MODEL_PROFILES: ReadonlyArray<OpenAIModelProfile> = [
     contextWindowTokens: 1_050_000,
     maxOutputTokens: 128_000,
     supportedReasoningEfforts: ["none", "low", "medium", "high", "xhigh"],
-    defaultReasoningEffort: "medium",
+    defaultReasoningEffort: "none",
     pricing: {
       inputUsdPer1M: 2.5,
       cachedInputUsdPer1M: 0.25,
@@ -202,7 +202,7 @@ export const OPENAI_MODEL_PROFILES: ReadonlyArray<OpenAIModelProfile> = [
     contextWindowTokens: 400_000,
     maxOutputTokens: 128_000,
     supportedReasoningEfforts: ["none", "low", "medium", "high", "xhigh"],
-    defaultReasoningEffort: "medium",
+    defaultReasoningEffort: "none",
     pricing: {
       inputUsdPer1M: 0.75,
       cachedInputUsdPer1M: 0.075,
@@ -245,7 +245,7 @@ export function isOpenAIModelShutDown(
   return parsedMs <= nowMs;
 }
 
-export function buildOpenAIModelCapabilities(profile: OpenAIModelProfile): ModelCapabilities {
+function buildOpenAIModelCapabilities(profile: OpenAIModelProfile): ModelCapabilities {
   const options: Array<ProviderOptionChoice> = profile.supportedReasoningEfforts.map((effort) => ({
     id: effort,
     label: REASONING_EFFORT_LABELS[effort],

@@ -29,7 +29,7 @@ import {
   type OpenAIConnectionTarget,
 } from "./sdk.ts";
 
-export const OPENAI_API_KEY_METHOD_ID = "openai-api-key" as const;
+const OPENAI_API_KEY_METHOD_ID = "openai-api-key" as const;
 
 const OPENAI_AUTH_METHODS: ReadonlyArray<ProviderAuthMethod> = [
   {

@@ -570,3 +570,84 @@ it("reorders team priority with Make preferred, step buttons, and respects readO
       .toBeDisabled();
   }
 });
+
+it("preserves explicit multi-provider team assignments alongside an OpenAI API instance", async () => {
+  const openaiInstanceId = ProviderInstanceId.make("openai-work");
+  const multiProviders: ReadonlyArray<ServerProvider> = [
+    ...providers,
+    {
+      instanceId: openaiInstanceId,
+      driver: ProviderDriverKind.make("openai"),
+      displayName: "OpenAI Work",
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated", canLogout: true },
+      checkedAt: "2026-12-15T00:00:00.000Z",
+      models: [
+        {
+          slug: "gpt-5.4-mini",
+          name: "GPT-5.4 Mini",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "reasoningEffort",
+                label: "Reasoning",
+                type: "select",
+                role: "reasoning",
+                currentValue: "none",
+                options: [
+                  { id: "none", label: "None", isDefault: true },
+                  { id: "low", label: "Low" },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+      slashCommands: [],
+      skills: [],
+    },
+  ];
+  const multiEntries = deriveProviderInstanceEntries(multiProviders);
+  const claudeSel = createModelSelection(claudeInstanceId, "claude-sonnet-4-6");
+  const codexSel = createModelSelection(codexInstanceId, "gpt-5.4");
+  const openaiSel = createModelSelection(openaiInstanceId, "gpt-5.4-mini", [
+    { id: "reasoningEffort", value: "none" },
+  ]);
+  const team: AgentTeam = {
+    id: "team-mixed",
+    label: "Mixed OpenAI Team",
+    assignments: {
+      orchestrator: claudeSel,
+      coder: codexSel,
+      researcher: openaiSel,
+    },
+  };
+
+  await using screen = await render(
+    <AgentTeamSettings
+      entries={multiEntries}
+      providers={multiProviders}
+      settings={{
+        ...DEFAULT_UNIFIED_SETTINGS,
+        agentRoles: DEFAULT_AGENT_ROLES,
+        agentTeams: [team],
+        agentRoleAssignments: team.assignments,
+      }}
+      environmentId={null}
+      scopeKey="test-openai-scope"
+      mixed={false}
+      readOnly={false}
+      modelDisabledReason={() => null}
+    />,
+  );
+
+  expect(screen.container.textContent).toContain("Mixed OpenAI Team");
+  expect(screen.container.textContent).toContain("Sonnet 4.6");
+  expect(screen.container.textContent).toContain("GPT-5.4");
+  expect(screen.container.textContent).toContain("5.4 Mini");
+  expect(screen.container.textContent).toContain("None");
+});

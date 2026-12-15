@@ -10,7 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 export const OPENAI_API_BASE_URL = "https://api.openai.com/v1" as const;
-export const OPENAI_DEFAULT_TIMEOUT_MS = 15_000;
+const OPENAI_DEFAULT_TIMEOUT_MS = 15_000;
 
 const MAX_TARGET_ID_LENGTH = 128;
 const SAFE_HEADER_ID_PATTERN = /^[A-Za-z0-9._-]+$/;

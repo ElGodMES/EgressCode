@@ -121,7 +121,7 @@ const DEFAULT_MODELS: ReadonlyArray<ScriptedOpenAIModelEntry> = [
   { id: "gpt-6.3-astra", created: 1_750_000_003, owned_by: "openai" },
 ];
 
-export function formatSseEvent(event: Record<string, unknown>): string {
+function formatSseEvent(event: Record<string, unknown>): string {
   const type = typeof event.type === "string" ? event.type : "message";
   return `event: ${type}\ndata: ${JSON.stringify(event)}\n\n`;
 }

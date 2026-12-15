@@ -385,3 +385,83 @@ it("opens on a usable provider tab when activeInstanceId is the explicit-billing
   await page.getByRole("option", { name: /GPT-6 Luna/ }).click();
   expect(onSelect).toHaveBeenCalledWith(workOpenAi, "gpt-6-luna");
 });
+
+it("selects OpenAI GPT-5.4 and GPT-5.4 Mini with default reasoning effort None", async () => {
+  const workOpenAi = ProviderInstanceId.make("openai_api");
+  const codexId = ProviderInstanceId.make("codex");
+  const reasoningDescriptor = {
+    id: "reasoningEffort",
+    label: "Reasoning",
+    type: "select" as const,
+    role: "reasoning" as const,
+    currentValue: "none",
+    options: [
+      { id: "none", label: "None", isDefault: true },
+      { id: "low", label: "Low" },
+      { id: "medium", label: "Medium" },
+      { id: "high", label: "High" },
+      { id: "xhigh", label: "Extra High" },
+    ],
+  };
+  const entries = deriveProviderInstanceEntries([
+    {
+      instanceId: codexId,
+      driver: ProviderDriverKind.make("codex"),
+      displayName: "Codex",
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready" as const,
+      auth: { status: "authenticated" as const },
+      checkedAt: "2026-12-15T00:00:00.000Z",
+      models: [{ slug: "gpt-5.4", name: "GPT-5.4", isCustom: false, capabilities: {} }],
+      slashCommands: [],
+      skills: [],
+    },
+    {
+      instanceId: workOpenAi,
+      driver: ProviderDriverKind.make("openai"),
+      displayName: "OpenAI API",
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready" as const,
+      auth: { status: "authenticated" as const },
+      checkedAt: "2026-12-15T00:00:00.000Z",
+      models: [
+        {
+          slug: "gpt-5.4",
+          name: "GPT-5.4",
+          isCustom: false,
+          capabilities: { optionDescriptors: [reasoningDescriptor] },
+        },
+        {
+          slug: "gpt-5.4-mini",
+          name: "GPT-5.4 Mini",
+          isCustom: false,
+          capabilities: { optionDescriptors: [reasoningDescriptor] },
+        },
+      ],
+      slashCommands: [],
+      skills: [],
+    },
+  ]);
+  const onSelect = vi.fn();
+
+  await using screen = await render(
+    <ProviderModelPicker
+      environmentId={null}
+      activeInstanceId={workOpenAi}
+      model="gpt-5.4"
+      lockedProvider={null}
+      instanceEntries={entries}
+      modelOptionsByInstance={new Map(entries.map((entry) => [entry.instanceId, entry.models]))}
+      onInstanceModelChange={onSelect}
+    />,
+  );
+
+  await screen.getByRole("button", { name: "GPT-5.4", exact: true }).click();
+  await expect.element(page.getByRole("option", { name: /GPT-5\.4 Mini/ })).toBeVisible();
+  await page.getByRole("option", { name: /GPT-5\.4 Mini/ }).click();
+  expect(onSelect).toHaveBeenCalledWith(workOpenAi, "gpt-5.4-mini");
+});

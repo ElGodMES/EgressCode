@@ -27,6 +27,11 @@ import { useAtomValue } from "@effect/atom-react";
 import { AsyncResult } from "effect/reactivity";
 import { msg, useGT, useLocale, useMessages } from "gt-react";
 import { createThreadUsageAtom } from "@egresscode/client-runtime/state/orchestration";
+import {
+  computeOpenAIBudgetSummary,
+  formatMicroUsd,
+  formatOpenAIBudgetResetUtc,
+} from "@egresscode/client-runtime/openai-provider";
 import { formatDuration as formatTurnDuration } from "@egresscode/shared/orchestrationTimingCopy";
 
 import { usePrimarySettings } from "../../hooks/useSettings";
@@ -68,6 +73,7 @@ export function ThreadDetailsUsage({
   const now = Date.parse(`${nowMinute}:00Z`);
   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
   const gt = useGT();
+  const locale = useLocale();
   const m = useMessages();
   const report =
     providerInstanceId !== null
@@ -119,6 +125,14 @@ export function ThreadDetailsUsage({
       ? formatUpcomingTimestamp(status.resetsAt, timestampFormat, devinNow, undefined, m)
       : null;
 
+  const localBudget = limits.localBudget ? computeOpenAIBudgetSummary(limits.localBudget) : null;
+  const localBudgetLeftPercent =
+    localBudget !== null &&
+    !localBudget.blockedByZeroCap &&
+    localBudget.monthlySpendLimitMicroUsd > 0
+      ? Math.max(0, 100 - localBudget.usedPercent)
+      : null;
+
   return (
     <ThreadDetailsSection
       headingId="thread-details-usage-heading"
@@ -126,7 +140,63 @@ export function ThreadDetailsUsage({
       showHeading={false}
     >
       <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
-        {notice ? (
+        {localBudget ? (
+          <UsageRow
+            label={gt("API budget")}
+            fill={localBudget.blockedByZeroCap ? null : localBudgetLeftPercent}
+            tone={
+              localBudget.blockedByZeroCap || localBudget.isOverCap
+                ? "error"
+                : localBudget.usedPercent >= 85
+                  ? "warning"
+                  : null
+            }
+            value={
+              localBudget.blockedByZeroCap
+                ? gt("$0 cap")
+                : formatMicroUsd(localBudget.remainingMicroUsd, locale)
+            }
+            ariaValue={
+              localBudget.blockedByZeroCap
+                ? gt("$0 monthly cap blocks OpenAI API generation")
+                : gt("{remaining} remaining of {limit} local budget", {
+                    remaining: formatMicroUsd(localBudget.remainingMicroUsd, locale),
+                    limit: formatMicroUsd(localBudget.monthlySpendLimitMicroUsd, locale),
+                  })
+            }
+            tooltip={
+              <>
+                <span className="text-foreground">
+                  {localBudget.blockedByZeroCap
+                    ? gt("$0 monthly cap blocks OpenAI API generation")
+                    : gt("Local API budget: {committed} / {limit}", {
+                        committed: formatMicroUsd(localBudget.totalCommittedMicroUsd, locale),
+                        limit: formatMicroUsd(localBudget.monthlySpendLimitMicroUsd, locale),
+                      })}
+                </span>
+                <span className="text-muted-foreground">
+                  {gt("Settled: {settled} · Reserved: {reserved} · Holds: {holds}", {
+                    settled: formatMicroUsd(localBudget.settledSpendMicroUsd, locale),
+                    reserved: formatMicroUsd(localBudget.activeReservedMicroUsd, locale),
+                    holds: formatMicroUsd(localBudget.unresolvedHoldMicroUsd, locale),
+                  })}
+                </span>
+                <span className="text-muted-foreground">
+                  {gt("Concurrency: {active}/{max} · Resets {resetAt}", {
+                    active: localBudget.activeConcurrentRequests,
+                    max: localBudget.maxConcurrentRequests,
+                    resetAt: formatOpenAIBudgetResetUtc(localBudget.periodEndAt, locale),
+                  })}
+                </span>
+                <span className="text-muted-foreground">
+                  {gt("Local estimate shared across OpenAI API accounts on this server.")}
+                </span>
+              </>
+            }
+            opensUsage
+          />
+        ) : null}
+        {notice && !localBudget ? (
           <UsageRow
             label={gt("Limits")}
             fill={null}
@@ -137,14 +207,16 @@ export function ThreadDetailsUsage({
             opensUsage
           />
         ) : null}
-        {windows.map((window) => (
-          <LimitRow
-            key={window.id}
-            window={window}
-            now={isDevin ? devinNow : now}
-            isDevin={isDevin}
-          />
-        ))}
+        {localBudget
+          ? null
+          : windows.map((window) => (
+              <LimitRow
+                key={window.id}
+                window={window}
+                now={isDevin ? devinNow : now}
+                isDevin={isDevin}
+              />
+            ))}
         {status ? (
           <UsageRow
             label={status.label}
@@ -305,12 +377,16 @@ export function ThreadDetailsTokenUsage({ threadRef }: { readonly threadRef: Sco
                 <span>{tokenCoverage}</span>
                 {usage.cachedInputTokens > 0 ? (
                   <span className="text-muted-foreground">
-                    {gt("{count} cached input", { count: number.format(usage.cachedInputTokens) })}
+                    {gt("{count} cached input (included in input)", {
+                      count: number.format(usage.cachedInputTokens),
+                    })}
                   </span>
                 ) : null}
                 {usage.reasoningTokens > 0 ? (
                   <span className="text-muted-foreground">
-                    {gt("{count} reasoning", { count: number.format(usage.reasoningTokens) })}
+                    {gt("{count} reasoning (included in output)", {
+                      count: number.format(usage.reasoningTokens),
+                    })}
                   </span>
                 ) : null}
                 {usage.otherTokens > 0 ? (

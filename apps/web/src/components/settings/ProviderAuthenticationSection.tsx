@@ -1,4 +1,19 @@
+import { useAtomValue } from "@effect/atom-react";
 import { thrownErrorMessage } from "@egresscode/client-runtime/errors";
+import {
+  assessOpenAIKeyTransport,
+  canLogoutProviderAccount,
+  classifyOpenAIAuthError,
+  classifyOpenAIProviderStatus,
+  extractOpenAIConnectionTarget,
+  formatOpenAITargetScope,
+  OPENAI_API_KEY_MAX_LENGTH,
+  openAIActiveConnectionKey,
+  openAIAuthErrorMessage,
+  openAIProviderStatusMessage,
+  validateOpenAIApiKeyInput,
+  type OpenAIAuthErrorCode,
+} from "@egresscode/client-runtime/openai-provider";
 import { m } from "~/i18n/messages";
 import {
   isAtomCommandInterrupted,
@@ -13,14 +28,17 @@ import type {
   ServerProvider,
 } from "@egresscode/contracts";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
-import { lazy, Suspense, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { CopyIcon } from "lucide-react";
 
 import { writeTextToClipboard } from "../../hooks/useCopyToClipboard";
+import { useEnvironmentSettings } from "../../hooks/useSettings";
 import { isWebUrl } from "../../browser/webUrl";
 import { ensureLocalApi } from "../../localApi";
+import { useEnvironmentPresentation } from "../../state/presentation";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
+import { readPreparedConnection, usePreparedConnection } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -31,7 +49,639 @@ import { RedactedSensitiveText } from "./RedactedSensitiveText";
 
 const ProviderAuthTerminal = lazy(() => import("./ProviderAuthTerminal"));
 
+async function runWithFinalizer<T, R>(
+  run: () => Promise<T>,
+  onSuccess: (result: T) => R,
+  onError: (error: unknown) => R,
+  onFinally: () => void,
+): Promise<R> {
+  try {
+    return onSuccess(await run());
+  } catch (error) {
+    return onError(error);
+  } finally {
+    onFinally();
+  }
+}
+
+function OpenAIAuthenticationSection({
+  environmentId,
+  environmentLabel,
+  instanceId,
+  provider,
+  readOnly,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly environmentLabel: string;
+  readonly instanceId: ProviderInstanceId;
+  readonly provider: ServerProvider;
+  readonly readOnly: boolean;
+}) {
+  const gt = useGT();
+  const messages = useMessages();
+  const target = { environmentId, input: { instanceId } };
+  const query = useEnvironmentQuery(serverEnvironment.providerAuthState(target), messages);
+  const { presentation } = useEnvironmentPresentation(environmentId);
+  const prepared = usePreparedConnection(environmentId);
+  const instanceConfig = useEnvironmentSettings(
+    environmentId,
+    (settings) => settings.providerInstances?.[instanceId]?.config,
+  );
+  const commands = { reportFailure: false, reportDefect: false };
+  const start = useAtomCommand(serverEnvironment.startProviderAuth, commands);
+  const respond = useAtomCommand(serverEnvironment.respondProviderAuth, commands);
+  const cancel = useAtomCommand(serverEnvironment.cancelProviderAuth, commands);
+  const logout = useAtomCommand(serverEnvironment.logoutProviderAuth, commands);
+  const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, commands);
+
+  const canStart = useAtomValue(serverEnvironment.startProviderAuth.permissionAtom(environmentId));
+  const canRespond = useAtomValue(
+    serverEnvironment.respondProviderAuth.permissionAtom(environmentId),
+  );
+  const canCancel = useAtomValue(
+    serverEnvironment.cancelProviderAuth.permissionAtom(environmentId),
+  );
+  const canLogoutPermission = useAtomValue(
+    serverEnvironment.logoutProviderAuth.permissionAtom(environmentId),
+  );
+  const canRefresh = useAtomValue(serverEnvironment.refreshProviders.permissionAtom(environmentId));
+
+  const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
+  const primaryActionRef = useRef<HTMLButtonElement | null>(null);
+  const pendingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const sessionEpochRef = useRef(0);
+
+  const [pending, setPending] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [errorCode, setErrorCode] = useState<OpenAIAuthErrorCode | null>(null);
+  const [testFeedback, setTestFeedback] = useState<{
+    readonly tone: "status" | "alert";
+    readonly text: string;
+  } | null>(null);
+
+  const auth = query.data;
+  const interaction = auth?.interaction;
+  const activeFlowId = auth?.flowId ?? null;
+  const activeInteractionId = interaction?.id ?? null;
+  const active =
+    auth?.phase === "starting" || auth?.phase === "waiting" || auth?.phase === "verifying";
+  const signedIn =
+    provider.auth.status === "authenticated" ||
+    (provider.auth.status === "unknown" && auth?.phase === "succeeded");
+
+  const isConnected = presentation?.connection.phase === "connected";
+  const activeConnection = isConnected && prepared._tag === "Some" ? prepared.value : null;
+  const transport = assessOpenAIKeyTransport(presentation?.entry, activeConnection, {
+    connected: isConnected,
+  });
+  const activeConnectionKey = openAIActiveConnectionKey(isConnected, activeConnection);
+  const targetScope = formatOpenAITargetScope(extractOpenAIConnectionTarget(instanceConfig));
+  const destinationSummary = targetScope
+    ? gt("{environment} ({scope})", { environment: environmentLabel, scope: targetScope })
+    : environmentLabel;
+
+  const statusKind = classifyOpenAIProviderStatus(provider, auth);
+  const statusDescription = openAIProviderStatusMessage(
+    statusKind,
+    { environmentLabel, modelCount: provider.models.length },
+    messages,
+  );
+  const canManageAuth = !readOnly && canStart && canRespond;
+  const canRemoveKey =
+    !readOnly &&
+    !active &&
+    canLogoutPermission &&
+    canLogoutProviderAccount(provider, signedIn) &&
+    auth !== null;
+  const canTestConnection =
+    !active && !pending && !testing && canRefresh && provider.enabled && signedIn;
+  const controlsDisabled = readOnly || pending || testing || query.error !== null;
+
+  const latestSnapshot = {
+    environmentId,
+    instanceId,
+    readOnly,
+    providerEnabled: provider.enabled,
+    canStart,
+    canRespond,
+    canCancel,
+    canRemoveKey,
+    controlsDisabled,
+    isConnected,
+    entry: presentation?.entry,
+    activeConnection,
+    activeConnectionKey,
+    activeFlowId,
+    activeInteractionId,
+    interactionType: interaction?.type ?? null,
+    hasAuth: auth !== null,
+  };
+  const latestRef = useRef(latestSnapshot);
+  // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- keeps latest render snapshot available to async confirm and submit handlers
+  useLayoutEffect(() => {
+    latestRef.current = latestSnapshot;
+  });
+
+  function recheckLiveTransport() {
+    const latest = latestRef.current;
+    if (!latest.isConnected || latest.activeConnection === null) {
+      return assessOpenAIKeyTransport(latest.entry, null, { connected: false });
+    }
+    const livePrepared = readPreparedConnection(latest.environmentId);
+    if (livePrepared === null) {
+      return assessOpenAIKeyTransport(latest.entry, null, { connected: false });
+    }
+    if (openAIActiveConnectionKey(true, livePrepared) !== latest.activeConnectionKey) {
+      return assessOpenAIKeyTransport(latest.entry, null, { connected: false });
+    }
+    return assessOpenAIKeyTransport(latest.entry, livePrepared, {
+      connected: latest.isConnected,
+    });
+  }
+
+  function clearNativeInputSynchronously() {
+    if (apiKeyInputRef.current) {
+      apiKeyInputRef.current.value = "";
+    }
+  }
+
+  const credentialsKey = `${activeFlowId ?? ""}:${activeInteractionId ?? ""}`;
+  const sessionBoundaryKey = `${environmentId}:${instanceId}:${credentialsKey}:${activeConnectionKey}:${transport.allowed ? "1" : "0"}`;
+  const lastBoundaryKeyRef = useRef<string | null>(null);
+  const shouldFocusInput =
+    interaction?.type === "credentials" && !controlsDisabled && transport.allowed && canManageAuth;
+
+  // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- clears the uncontrolled password DOM node on unmount, route changes, and interaction switches
+  useEffect(() => {
+    mountedRef.current = true;
+    lastBoundaryKeyRef.current = sessionBoundaryKey;
+    const input = apiKeyInputRef.current;
+    if (input) {
+      input.value = "";
+    }
+    sessionEpochRef.current += 1;
+    return () => {
+      mountedRef.current = false;
+      sessionEpochRef.current += 1;
+      if (apiKeyInputRef.current) {
+        apiKeyInputRef.current.value = "";
+      }
+    };
+  }, [sessionBoundaryKey]);
+
+  // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- moves DOM focus into the uncontrolled password field when credentials entry opens
+  useEffect(() => {
+    if (shouldFocusInput && credentialsKey.length > 0) {
+      apiKeyInputRef.current?.focus();
+    }
+  }, [shouldFocusInput, credentialsKey]);
+
+  async function runGuarded(command: () => Promise<AtomCommandResult<unknown, unknown>>) {
+    if (pendingRef.current) return false;
+    pendingRef.current = true;
+    const epoch = sessionEpochRef.current;
+    setPending(true);
+    setErrorCode(null);
+    setTestFeedback(null);
+    return await runWithFinalizer(
+      command,
+      (result) => {
+        if (!mountedRef.current || epoch !== sessionEpochRef.current) {
+          return false;
+        }
+        if (result._tag === "Success") {
+          return true;
+        }
+        if (isAtomCommandInterrupted(result)) {
+          setErrorCode("interrupted");
+        } else {
+          setErrorCode(classifyOpenAIAuthError(squashAtomCommandFailure(result)));
+        }
+        return false;
+      },
+      (err) => {
+        if (mountedRef.current && epoch === sessionEpochRef.current) {
+          setErrorCode(classifyOpenAIAuthError(err));
+        }
+        return false;
+      },
+      () => {
+        pendingRef.current = false;
+        if (mountedRef.current) {
+          setPending(false);
+        }
+      },
+    );
+  }
+
+  async function handleStartOrChange() {
+    const initial = latestRef.current;
+    if (
+      !initial.canStart ||
+      initial.controlsDisabled ||
+      !initial.providerEnabled ||
+      !initial.hasAuth
+    ) {
+      return;
+    }
+    if (!recheckLiveTransport().allowed) {
+      setErrorCode("unprotected_transport");
+      return;
+    }
+    const startEpoch = sessionEpochRef.current;
+    const startEnvironmentId = initial.environmentId;
+    const startInstanceId = initial.instanceId;
+    const startRouteKey = initial.activeConnectionKey;
+    if (signedIn) {
+      const confirmed = await ensureLocalApi().dialogs.confirm(
+        gt(
+          "Replace the OpenAI API key on {destination}? Running OpenAI sessions stop immediately. Your current key stays saved if verification of the new key fails.",
+          { destination: destinationSummary },
+        ),
+      );
+      if (!confirmed || !mountedRef.current) return;
+    }
+    const current = latestRef.current;
+    if (!recheckLiveTransport().allowed) {
+      setErrorCode("unprotected_transport");
+      return;
+    }
+    if (
+      sessionEpochRef.current !== startEpoch ||
+      current.environmentId !== startEnvironmentId ||
+      current.instanceId !== startInstanceId ||
+      current.activeConnectionKey !== startRouteKey
+    ) {
+      setErrorCode("stale_session");
+      return;
+    }
+    if (current.controlsDisabled || !current.providerEnabled || !current.hasAuth) return;
+    if (!current.canStart || current.readOnly) {
+      setErrorCode("permission_denied");
+      return;
+    }
+    await runGuarded(() =>
+      start({ environmentId: current.environmentId, input: { instanceId: current.instanceId } }),
+    );
+  }
+
+  async function handleCancel() {
+    clearNativeInputSynchronously();
+    const current = latestRef.current;
+    if (!current.activeFlowId || !current.canCancel) {
+      primaryActionRef.current?.focus();
+      return;
+    }
+    const flowId = current.activeFlowId;
+    await runGuarded(() =>
+      cancel({
+        environmentId: current.environmentId,
+        input: { instanceId: current.instanceId, flowId },
+      }),
+    );
+    if (mountedRef.current) {
+      primaryActionRef.current?.focus();
+    }
+  }
+
+  async function handleSubmitApiKey(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const rawValue = apiKeyInputRef.current?.value ?? "";
+    // Always clear the uncontrolled DOM value synchronously, even on invalid or blocked submits.
+    clearNativeInputSynchronously();
+
+    const current = latestRef.current;
+    if (!mountedRef.current || pendingRef.current || current.controlsDisabled) return;
+    if (!current.canRespond || current.readOnly) {
+      setErrorCode("permission_denied");
+      return;
+    }
+    if (!recheckLiveTransport().allowed) {
+      setErrorCode("unprotected_transport");
+      return;
+    }
+    if (
+      current.environmentId !== environmentId ||
+      current.instanceId !== instanceId ||
+      current.activeFlowId !== activeFlowId ||
+      current.activeInteractionId !== activeInteractionId ||
+      current.activeConnectionKey !== activeConnectionKey ||
+      !current.activeFlowId ||
+      !current.activeInteractionId ||
+      current.interactionType !== "credentials"
+    ) {
+      setErrorCode("stale_session");
+      return;
+    }
+
+    const validated = validateOpenAIApiKeyInput(rawValue);
+    if (!validated.ok) {
+      setErrorCode("invalid_key_format");
+      return;
+    }
+
+    if (!recheckLiveTransport().allowed) {
+      setErrorCode("unprotected_transport");
+      return;
+    }
+
+    const flowId = current.activeFlowId;
+    const interactionId = current.activeInteractionId;
+    const apiKey = validated.apiKey;
+    const ok = await runGuarded(() =>
+      respond({
+        environmentId: current.environmentId,
+        input: {
+          instanceId: current.instanceId,
+          flowId,
+          interactionId,
+          response: { type: "credentials", values: { apiKey } },
+        },
+      }),
+    );
+    if (ok && mountedRef.current) {
+      primaryActionRef.current?.focus();
+    }
+  }
+
+  async function handleRemoveKey() {
+    const initial = latestRef.current;
+    if (!initial.canRemoveKey || initial.controlsDisabled) return;
+    const removeEpoch = sessionEpochRef.current;
+    const removeEnvironmentId = initial.environmentId;
+    const removeInstanceId = initial.instanceId;
+    const confirmed = await ensureLocalApi().dialogs.confirm(
+      gt(
+        "Remove the OpenAI API key for {provider} on {destination}? Running OpenAI sessions will stop and discovered models will clear. Thread history is kept.",
+        {
+          provider: provider.displayName ?? provider.driver,
+          destination: destinationSummary,
+        },
+      ),
+    );
+    if (!confirmed || !mountedRef.current) return;
+    const current = latestRef.current;
+    if (
+      sessionEpochRef.current !== removeEpoch ||
+      current.environmentId !== removeEnvironmentId ||
+      current.instanceId !== removeInstanceId
+    ) {
+      setErrorCode("stale_session");
+      return;
+    }
+    if (!current.canRemoveKey || current.controlsDisabled) return;
+    clearNativeInputSynchronously();
+    await runGuarded(() =>
+      logout({
+        environmentId: current.environmentId,
+        input: { instanceId: current.instanceId },
+      }),
+    );
+  }
+
+  async function handleTestConnection() {
+    if (!canTestConnection || pendingRef.current) return;
+    pendingRef.current = true;
+    const epoch = sessionEpochRef.current;
+    setTesting(true);
+    setErrorCode(null);
+    setTestFeedback(null);
+    await runWithFinalizer(
+      // Omit refreshModels so the server performs a single verification/discovery probe.
+      () => refreshProviders({ environmentId, input: { instanceId } }),
+      (result) => {
+        if (!mountedRef.current || epoch !== sessionEpochRef.current) return;
+        if (result._tag !== "Success") {
+          setErrorCode(classifyOpenAIAuthError(squashAtomCommandFailure(result)));
+          return;
+        }
+        const updated = result.value.providers.find((entry) => entry.instanceId === instanceId);
+        const nextStatus = updated ? classifyOpenAIProviderStatus(updated, auth) : statusKind;
+        if (nextStatus === "ready") {
+          const count = updated?.models.length ?? provider.models.length;
+          setTestFeedback({
+            tone: "status",
+            text: gt(
+              "Connection verified on {destination} ({count, plural, one {# model} other {# models}}).",
+              { destination: destinationSummary, count },
+            ),
+          });
+        } else {
+          setTestFeedback({
+            tone: "alert",
+            text: openAIProviderStatusMessage(
+              nextStatus,
+              { environmentLabel, modelCount: updated?.models.length ?? 0 },
+              messages,
+            ),
+          });
+        }
+      },
+      (err) => {
+        if (mountedRef.current && epoch === sessionEpochRef.current) {
+          setErrorCode(classifyOpenAIAuthError(err));
+        }
+      },
+      () => {
+        pendingRef.current = false;
+        if (mountedRef.current) {
+          setTesting(false);
+        }
+      },
+    );
+  }
+
+  const displayedError =
+    errorCode !== null
+      ? openAIAuthErrorMessage(errorCode, messages)
+      : query.error !== null
+        ? openAIAuthErrorMessage("unreachable", messages)
+        : auth?.phase === "failed"
+          ? openAIAuthErrorMessage(classifyOpenAIAuthError(auth.message ?? ""), messages)
+          : null;
+
+  return (
+    <SettingsRow
+      title={gt("OpenAI API key")}
+      description={
+        <span className="grid gap-1">
+          <span role="status">{statusDescription}</span>
+          <span className="text-xs text-muted-foreground">
+            {gt("Destination: {destination}. Stored per instance on the target server.", {
+              destination: destinationSummary,
+            })}
+          </span>
+        </span>
+      }
+      control={
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          {active && activeFlowId ? (
+            <Button
+              size="sm"
+              variant="ghost-muted"
+              aria-label={gt("Cancel API key entry")}
+              disabled={controlsDisabled || !canCancel}
+              onClick={() => void handleCancel()}
+            >
+              <T>Cancel</T>
+            </Button>
+          ) : (
+            <Button
+              ref={primaryActionRef}
+              size="sm"
+              variant="outline"
+              disabled={
+                controlsDisabled || !canStart || !provider.enabled || !auth || !transport.allowed
+              }
+              onClick={() => void handleStartOrChange()}
+            >
+              {signedIn ? gt("Change API key") : gt("Add API key")}
+            </Button>
+          )}
+          {!active && signedIn ? (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={!canTestConnection}
+              onClick={() => void handleTestConnection()}
+            >
+              {testing ? gt("Testing...") : gt("Test connection")}
+            </Button>
+          ) : null}
+          {canRemoveKey ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={controlsDisabled}
+              onClick={() => void handleRemoveKey()}
+            >
+              <T>Remove key</T>
+            </Button>
+          ) : null}
+        </div>
+      }
+    >
+      {!transport.allowed ? (
+        <p role="alert" className="py-2 text-xs text-destructive">
+          {openAIAuthErrorMessage("unprotected_transport", messages)}
+        </p>
+      ) : null}
+      {interaction?.type === "credentials" && transport.allowed ? (
+        <form
+          className="grid gap-2 py-2 text-sm leading-normal"
+          onSubmit={(event) => void handleSubmitApiKey(event)}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              void handleCancel();
+            }
+          }}
+        >
+          <p className="text-xs text-muted-foreground">
+            {gt(
+              "Paste an OpenAI API key for {destination}. The key is verified before saving and is never kept in browser storage or drafts.",
+              { destination: destinationSummary },
+            )}
+          </p>
+          <label htmlFor={`openai-api-key-${instanceId}`} className="grid gap-1">
+            <span>
+              <T>API key</T>
+            </span>
+            <Input
+              ref={apiKeyInputRef}
+              id={`openai-api-key-${instanceId}`}
+              name="apiKey"
+              nativeInput
+              size="sm"
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              defaultValue=""
+              disabled={controlsDisabled || !canRespond}
+              maxLength={OPENAI_API_KEY_MAX_LENGTH}
+              placeholder="sk-..."
+            />
+          </label>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="submit"
+              size="sm"
+              variant="outline"
+              disabled={controlsDisabled || !canRespond}
+            >
+              {pending ? gt("Verifying...") : gt("Verify and save")}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost-muted"
+              disabled={controlsDisabled || !canCancel}
+              onClick={() => void handleCancel()}
+            >
+              <T>Cancel</T>
+            </Button>
+          </div>
+        </form>
+      ) : null}
+      {testFeedback ? (
+        <p
+          role={testFeedback.tone}
+          className={
+            testFeedback.tone === "alert"
+              ? "py-2 text-xs text-destructive"
+              : "py-2 text-xs text-muted-foreground"
+          }
+        >
+          {testFeedback.text}
+        </p>
+      ) : null}
+      {displayedError ? (
+        <p role="alert" className="py-2 text-xs text-destructive">
+          {displayedError}
+        </p>
+      ) : null}
+    </SettingsRow>
+  );
+}
+
 export function ProviderAuthenticationSection({
+  environmentId,
+  environmentLabel,
+  instanceId,
+  provider,
+  readOnly,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly environmentLabel: string;
+  readonly instanceId: ProviderInstanceId;
+  readonly provider: ServerProvider;
+  readonly readOnly: boolean;
+}) {
+  if (provider.driver === "openai") {
+    return (
+      <OpenAIAuthenticationSection
+        key={`${environmentId}:${instanceId}`}
+        environmentId={environmentId}
+        environmentLabel={environmentLabel}
+        instanceId={instanceId}
+        provider={provider}
+        readOnly={readOnly}
+      />
+    );
+  }
+  return (
+    <StandardProviderAuthenticationSection
+      environmentId={environmentId}
+      environmentLabel={environmentLabel}
+      instanceId={instanceId}
+      provider={provider}
+      readOnly={readOnly}
+    />
+  );
+}
+
+function StandardProviderAuthenticationSection({
   environmentId,
   environmentLabel,
   instanceId,
@@ -331,7 +981,7 @@ export function ProviderAuthenticationSection({
                       : gt("Sign in")}
               </Button>
             ) : null}
-            {!active && signedIn && (provider.auth.canLogout ?? provider.setup?.canAuthenticate) ? (
+            {!active && canLogoutProviderAccount(provider, signedIn) ? (
               <Button
                 size="sm"
                 variant="ghost"

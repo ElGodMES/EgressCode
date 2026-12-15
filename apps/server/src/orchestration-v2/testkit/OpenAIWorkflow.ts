@@ -24,6 +24,7 @@ import * as ProviderEventLoggers from "@egresscode/provider-core/server/Provider
 import * as ProviderLatestVersions from "@egresscode/provider-core/server/ProviderLatestVersions";
 import {
   buildOpenAIInputTokenCountParams,
+  classifyOpenAISdkError,
   createOpenAIClient,
   executeGatedOpenAIResponse,
   getOpenAIModelProfile,
@@ -33,8 +34,10 @@ import {
   OpenAIAccounting as OpenAIAccountingServiceTag,
   OpenAIDriver,
   OpenAIGateError,
+  OpenAIGateErrorCode,
   OpenAIHistoryStore,
   OpenAISdkError,
+  OpenAISdkFailureKind,
   OpenAISdkTestTransport,
   type OpenAIAccountingService,
   type OpenAIConnectionTarget,
@@ -153,11 +156,12 @@ export class OpenAIReadProofGuardError extends Schema.TaggedError<
   }
 }
 
+const isOpenAIWorkflowError = Schema.is(OpenAIWorkflowError);
 const isOpenAIReadProofGuardError = Schema.is(OpenAIReadProofGuardError);
 const isOpenAIGateError = Schema.is(OpenAIGateError);
 const isOpenAISdkError = Schema.is(OpenAISdkError);
 
-export const DEFAULT_OPENAI_WORKFLOW_INSTANCE_ID = ProviderInstanceId.make("openai-workflow");
+const DEFAULT_OPENAI_WORKFLOW_INSTANCE_ID = ProviderInstanceId.make("openai-workflow");
 
 export interface OpenAIWorkflowBudgetOptions {
   readonly monthlySpendLimitMicroUsd?: number | undefined;
@@ -900,14 +904,16 @@ export const makeOpenAIWorkflow = Effect.fn("OpenAIWorkflow.make")(function* (
 });
 
 export const READ_PROOF_MODEL_ID = "gpt-6-luna" as const;
-export const READ_PROOF_MAX_GENERATIONS = 2 as const;
-export const READ_PROOF_MAX_COUNTED_INPUT_TOKENS = 16_000 as const;
-export const READ_PROOF_MAX_OUTPUT_TOKENS = 512 as const;
+const READ_PROOF_MAX_GENERATIONS = 2 as const;
+const READ_PROOF_MAX_COUNTED_INPUT_TOKENS = 16_000 as const;
+const READ_PROOF_MAX_OUTPUT_TOKENS = 512 as const;
 export const READ_PROOF_AGGREGATE_CAP_MICRO_USD = 50_000 as const;
+export const READ_PROOF_USD1_AGGREGATE_CAP_MICRO_USD = 1_000_000 as const;
+export const READ_PROOF_USD10_AGGREGATE_CAP_MICRO_USD = 10_000_000 as const;
 export const READ_PROOF_CONSERVATIVE_DEBIT_PER_ATTEMPT_MICRO_USD = 4_682 as const;
-export const READ_PROOF_SYNTHETIC_PROMPT =
+const READ_PROOF_SYNTHETIC_PROMPT =
   "Call the ec_ws_read tool once with empty object arguments {} to read the synthetic proof marker.";
-export const READ_PROOF_FILE_NAME = "proof.txt" as const;
+const READ_PROOF_FILE_NAME = "proof.txt" as const;
 
 const PINNED_LUNA_PROFILE = {
   id: READ_PROOF_MODEL_ID,
@@ -1041,7 +1047,7 @@ export function buildReadProofStep1Params(): OpenAIResponseParams {
   };
 }
 
-export function buildReadProofStep2Params(input: {
+function buildReadProofStep2Params(input: {
   readonly callId: string;
   readonly marker: string;
 }): OpenAIResponseParams {
@@ -1080,12 +1086,53 @@ export interface ReadProofRunCapTracker {
   readonly debitConservativeAttempt: () => Effect.Effect<void, OpenAIGateError>;
 }
 
+function validatePositiveSafeIntCap(value: number | undefined, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    !Number.isSafeInteger(value) ||
+    value <= 0
+  ) {
+    throw new OpenAIReadProofGuardError({
+      reasonCode: "invalid_aggregate_cap",
+      detail: "Read proof aggregate spend cap configuration is invalid.",
+    });
+  }
+  return value;
+}
+
+export function resolveReadProofAggregateCapMicroUsd(options?: {
+  readonly aggregateCapMicroUsd?: number | undefined;
+  readonly allowUsd1AggregateCap?: boolean | undefined;
+  readonly allowUsd10AggregateCap?: boolean | undefined;
+}): number {
+  if (options?.allowUsd1AggregateCap === true && options?.allowUsd10AggregateCap === true) {
+    throw new OpenAIReadProofGuardError({
+      reasonCode: "invalid_aggregate_cap",
+      detail: "Read proof aggregate spend cap configuration is invalid.",
+    });
+  }
+  const ceilingMicroUsd =
+    options?.allowUsd10AggregateCap === true
+      ? READ_PROOF_USD10_AGGREGATE_CAP_MICRO_USD
+      : options?.allowUsd1AggregateCap === true
+        ? READ_PROOF_USD1_AGGREGATE_CAP_MICRO_USD
+        : READ_PROOF_AGGREGATE_CAP_MICRO_USD;
+  return Math.min(
+    validatePositiveSafeIntCap(options?.aggregateCapMicroUsd, ceilingMicroUsd),
+    ceilingMicroUsd,
+  );
+}
+
 export function makeBoundedReadProofAccounting(
   delegate: OpenAIAccountingService,
   options?: {
     readonly expectedInstanceId?: ProviderInstanceId | undefined;
     readonly expectedTarget?: OpenAIConnectionTarget | undefined;
     readonly aggregateCapMicroUsd?: number | undefined;
+    readonly allowUsd1AggregateCap?: boolean | undefined;
+    readonly allowUsd10AggregateCap?: boolean | undefined;
     readonly maxAttempts?: number | undefined;
     readonly conservativeDebitPerAttemptMicroUsd?: number | undefined;
   },
@@ -1093,17 +1140,20 @@ export function makeBoundedReadProofAccounting(
   readonly accounting: OpenAIAccountingService;
   readonly tracker: ReadProofRunCapTracker;
 } {
-  const aggregateCapMicroUsd = Math.min(
-    options?.aggregateCapMicroUsd ?? READ_PROOF_AGGREGATE_CAP_MICRO_USD,
-    READ_PROOF_AGGREGATE_CAP_MICRO_USD,
-  );
+  const aggregateCapMicroUsd = resolveReadProofAggregateCapMicroUsd({
+    aggregateCapMicroUsd: options?.aggregateCapMicroUsd,
+    allowUsd1AggregateCap: options?.allowUsd1AggregateCap,
+    allowUsd10AggregateCap: options?.allowUsd10AggregateCap,
+  });
   const maxAttempts = Math.min(
-    options?.maxAttempts ?? READ_PROOF_MAX_GENERATIONS,
+    validatePositiveSafeIntCap(options?.maxAttempts, READ_PROOF_MAX_GENERATIONS),
     READ_PROOF_MAX_GENERATIONS,
   );
   const conservativeDebitPerAttemptMicroUsd = Math.max(
-    options?.conservativeDebitPerAttemptMicroUsd ??
+    validatePositiveSafeIntCap(
+      options?.conservativeDebitPerAttemptMicroUsd,
       READ_PROOF_CONSERVATIVE_DEBIT_PER_ATTEMPT_MICRO_USD,
+    ),
     READ_PROOF_CONSERVATIVE_DEBIT_PER_ATTEMPT_MICRO_USD,
   );
   const expectedOrg = options?.expectedTarget?.organizationId ?? null;
@@ -1207,13 +1257,25 @@ export interface ReadProofFetchGuardState {
   readonly expectedStep2Params: (params: OpenAIResponseParams) => void;
 }
 
-export function makeGuardedReadProofFetch(options: {
+export type GuardedReadProofFetchOptions = {
   readonly baseFetch: typeof globalThis.fetch;
   readonly allowedOrigin: string;
   readonly requireHttps: boolean;
-  readonly expectedStep1Params: OpenAIResponseParams;
+  readonly expectedApiKey?: string | undefined;
   readonly expectedTarget?: OpenAIConnectionTarget | undefined;
-}): {
+  readonly abortSignal?: AbortSignal | undefined;
+} & (
+  | {
+      readonly authOnly: true;
+      readonly expectedStep1Params?: undefined;
+    }
+  | {
+      readonly authOnly?: false | undefined;
+      readonly expectedStep1Params: OpenAIResponseParams;
+    }
+);
+
+export function makeGuardedReadProofFetch(options: GuardedReadProofFetchOptions): {
   readonly fetch: typeof globalThis.fetch;
   readonly state: ReadProofFetchGuardState;
 } {
@@ -1232,17 +1294,29 @@ export function makeGuardedReadProofFetch(options: {
 
   let stepIndex = 0;
   let step2Params: OpenAIResponseParams | null = null;
-  const expectedStep1CountParams = buildOpenAIInputTokenCountParams(options.expectedStep1Params);
+  const isAuthOnly = options.authOnly === true;
+  const expectedStep1CountParams = isAuthOnly
+    ? null
+    : buildOpenAIInputTokenCountParams(options.expectedStep1Params);
 
-  const expectedSequence = [
-    { method: "GET", path: "/v1/models" },
-    { method: "POST", path: "/v1/responses/input_tokens" },
-    { method: "POST", path: "/v1/responses" },
-    { method: "POST", path: "/v1/responses/input_tokens" },
-    { method: "POST", path: "/v1/responses" },
-  ] as const;
+  const expectedSequence: ReadonlyArray<{ readonly method: string; readonly path: string }> =
+    isAuthOnly
+      ? [{ method: "GET", path: "/v1/models" }]
+      : [
+          { method: "GET", path: "/v1/models" },
+          { method: "POST", path: "/v1/responses/input_tokens" },
+          { method: "POST", path: "/v1/responses" },
+          { method: "POST", path: "/v1/responses/input_tokens" },
+          { method: "POST", path: "/v1/responses" },
+        ];
 
   const guardedFetch: typeof globalThis.fetch = async (input, init) => {
+    if (options.abortSignal?.aborted || init?.signal?.aborted) {
+      throw new OpenAIReadProofGuardError({
+        reasonCode: "interrupted",
+        detail: "Read proof was interrupted by signal.",
+      });
+    }
     const rawUrl =
       typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     const parsed = new URL(rawUrl);
@@ -1269,7 +1343,9 @@ export function makeGuardedReadProofFetch(options: {
     if (expected === undefined) {
       throw new OpenAIReadProofGuardError({
         reasonCode: "excess_requests",
-        detail: "Rejected request beyond the strict 5-request read proof envelope.",
+        detail: isAuthOnly
+          ? "Rejected request beyond the strict 1-request auth-only envelope."
+          : "Rejected request beyond the strict 5-request read proof envelope.",
       });
     }
     const method = (
@@ -1293,6 +1369,19 @@ export function makeGuardedReadProofFetch(options: {
         });
       }
     }
+    const authHeader = headers.get("authorization");
+    if (authHeader === null || !authHeader.startsWith("Bearer ") || authHeader.length <= 7) {
+      throw new OpenAIReadProofGuardError({
+        reasonCode: "unexpected_header",
+        detail: "Rejected request missing Bearer authorization header.",
+      });
+    }
+    if (options.expectedApiKey !== undefined && authHeader !== `Bearer ${options.expectedApiKey}`) {
+      throw new OpenAIReadProofGuardError({
+        reasonCode: "auth_header_mismatch",
+        detail: "Rejected request with mismatched Bearer authorization header.",
+      });
+    }
     const sentOrg = headers.get("openai-organization");
     const sentProj = headers.get("openai-project");
     if ((sentOrg ?? null) !== (options.expectedTarget?.organizationId ?? null)) {
@@ -1309,6 +1398,12 @@ export function makeGuardedReadProofFetch(options: {
     }
 
     if (method === "POST") {
+      if (isAuthOnly || expectedStep1CountParams === null) {
+        throw new OpenAIReadProofGuardError({
+          reasonCode: "unexpected_request_order",
+          detail: "Rejected POST request in auth-only verification mode.",
+        });
+      }
       if (typeof init?.body !== "string") {
         throw new OpenAIReadProofGuardError({
           reasonCode: "non_json_body",
@@ -1365,8 +1460,14 @@ export function makeGuardedReadProofFetch(options: {
 
     stepIndex += 1;
 
+    const combinedSignal =
+      options.abortSignal && init?.signal
+        ? AbortSignal.any([options.abortSignal, init.signal])
+        : (options.abortSignal ?? init?.signal);
+
     const response = await options.baseFetch(rawUrl, {
       ...init,
+      ...(combinedSignal ? { signal: combinedSignal } : {}),
       redirect: "error",
     });
 
@@ -1438,8 +1539,11 @@ export interface RunOpenAIReadProofInput {
   readonly instanceId?: ProviderInstanceId | undefined;
   readonly expectedTarget?: OpenAIConnectionTarget | undefined;
   readonly aggregateCapMicroUsd?: number | undefined;
+  readonly allowUsd1AggregateCap?: boolean | undefined;
+  readonly allowUsd10AggregateCap?: boolean | undefined;
   readonly onStep2Prepared?: ((params: OpenAIResponseParams) => void) | undefined;
   readonly skipPinnedCatalogCheck?: boolean | undefined;
+  readonly abortSignal?: AbortSignal | undefined;
 }
 
 interface ParsedFunctionCallItem {
@@ -1449,8 +1553,12 @@ interface ParsedFunctionCallItem {
   readonly status?: string | undefined;
 }
 
+// Match only the documented gpt-6-luna alias or an exact YYYY-MM-DD dated snapshot.
+const READ_PROOF_DOCUMENTED_MODEL_PATTERN =
+  /^gpt-6-luna(?:-\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]))?$/;
+
 function validateModelMatch(actualModel: unknown): void {
-  if (typeof actualModel !== "string" || !actualModel.startsWith(READ_PROOF_MODEL_ID)) {
+  if (typeof actualModel !== "string" || !READ_PROOF_DOCUMENTED_MODEL_PATTERN.test(actualModel)) {
     throw new OpenAIReadProofGuardError({
       reasonCode: "unexpected_response_model",
       detail: "Response model did not match pinned gpt-6-luna (possible fallback).",
@@ -1627,28 +1735,232 @@ function extractFinalMarkerText(output: ReadonlyArray<unknown>): string {
   return texts[0]!.trim();
 }
 
+const READ_PROOF_GUARD_REASON_MESSAGES: Readonly<Record<string, string>> = {
+  unexpected_cli_arguments: "Command-line arguments are not accepted.",
+  ambient_openai_env_rejected: "Ambient OpenAI environment variables are forbidden.",
+  live_opt_in_required: "Explicit live opt-in is required.",
+  invalid_max_usd_env:
+    "Unsupported EC_OPENAI_VERIFY_MAX_USD value; omit it for the $0.05 default or set exactly 1 for the $1 cap or 10 for the $10 cap.",
+  invalid_auth_only_env:
+    "Unsupported EC_OPENAI_VERIFY_AUTH_ONLY value; omit it for the ordinary read proof or set it to exactly 1 for auth-only models verification.",
+  live_mode_not_authorized: "Live HTTPS OpenAI calls require explicit lead opt-in.",
+  missing_key_file_env: "One-use secret key file path environment variable is missing.",
+  invalid_key_file_path: "One-use secret key file path is invalid.",
+  relative_key_file_path: "One-use secret key file path must be absolute.",
+  project_root_unresolvable: "Repository root could not be resolved.",
+  key_file_inside_project: "One-use secret key file must be located outside the repository.",
+  key_file_unreadable: "One-use secret key file could not be accessed.",
+  key_file_not_regular_file: "One-use secret key file must be a regular non-symlink file.",
+  key_file_hardlink_rejected: "One-use secret key file must not have multiple hard links.",
+  key_file_permissions_too_broad: "One-use secret key file permissions must be owner-only.",
+  key_file_invalid_size: "One-use secret key file size is outside valid bounds.",
+  key_file_identity_changed: "One-use secret key file changed during validation.",
+  invalid_api_key_format: "One-use secret key file did not contain a valid OpenAI API key.",
+  key_file_unlink_failed: "Failed to unlink verified one-use secret key file before network.",
+  interrupted: "Read proof was interrupted by signal.",
+  invalid_expected_marker: "Expected synthetic marker format is invalid.",
+  invalid_marker: "Synthetic marker format is invalid.",
+  invalid_aggregate_cap: "Read proof aggregate spend cap configuration is invalid.",
+  pinned_model_missing: "Pinned model profile is missing from the local catalog.",
+  pinned_pricing_drift: "Pinned model pricing or limits drifted from verification constants.",
+  unsafe_live_origin: "Live verification allows only https://api.openai.com.",
+  non_https_destination: "Rejected non-HTTPS destination in live verification.",
+  unexpected_origin: "Rejected request to an unexpected origin.",
+  unexpected_query_or_pagination: "Rejected unexpected query string or pagination parameter.",
+  excess_requests: "Rejected request beyond the strict 5-request envelope.",
+  unexpected_request_order: "Rejected out-of-order HTTP request.",
+  unexpected_header: "Rejected unexpected HTTP request header.",
+  auth_header_mismatch: "Rejected mismatched Bearer authorization header.",
+  target_header_mismatch: "Rejected mismatched OpenAI organization or project header.",
+  non_json_body: "Rejected non-string POST request body.",
+  invalid_json_body: "Rejected invalid JSON POST request body.",
+  step1_count_body_mismatch: "Step 1 token count payload did not match expected fixed shape.",
+  step1_generation_body_mismatch: "Step 1 generation payload did not match expected fixed shape.",
+  step2_unprepared: "Step 2 count attempted before Step 1 verification.",
+  step2_count_body_mismatch: "Step 2 token count payload did not match expected fixed shape.",
+  step2_generation_body_mismatch: "Step 2 generation payload did not match expected fixed shape.",
+  redirect_rejected: "Rejected HTTP redirect response.",
+  malformed_models_response: "Model discovery response was not valid JSON.",
+  models_pagination_or_shape_rejected:
+    "Model discovery response had pagination or invalid structure.",
+  models_pagination_rejected: "Model discovery returned multiple pages.",
+  models_discovery_failed: "Model discovery request failed.",
+  luna_model_not_discovered: "Pinned model was not present in discovered models.",
+  luna_model_shut_down: "Pinned model reported a shutdown date.",
+  unexpected_response_model: "Response model did not match pinned gpt-6-luna.",
+  step1_not_completed: "Step 1 response status was not completed.",
+  step1_unsettled: "Accounting settlement was not finalized for step 1.",
+  step1_missing_usage: "Response usage was missing for step 1.",
+  step1_excessive_usage: "Reported token usage exceeded bounds on step 1.",
+  step1_malformed_output_item: "Step 1 response contained a malformed output item.",
+  step1_unexpected_output_type: "Step 1 response contained an unexpected output type.",
+  step1_wrong_call_count: "Step 1 did not return exactly one tool call.",
+  step1_wrong_tool_name: "Step 1 invoked an unexpected tool name.",
+  step1_call_incomplete: "Step 1 tool call status was not completed.",
+  step1_invalid_call_id: "Step 1 tool call identifier failed validation.",
+  step1_invalid_call_arguments: "Step 1 tool call arguments were not valid JSON.",
+  step1_non_empty_arguments: "Step 1 tool call arguments must be an empty object.",
+  step1_validation_failed: "Step 1 response validation failed.",
+  mcp_initialize_failed: "Failed to initialize authenticated MCP session.",
+  mcp_read_tool_missing: "Authenticated MCP catalog did not expose ec_ws_read.",
+  excess_mcp_reads: "Refused second MCP read during read proof.",
+  thread_authority_mismatch: "Isolated plan-mode thread authority check failed.",
+  mcp_call_failed: "Authenticated MCP read call failed.",
+  mcp_read_error: "Authenticated MCP read returned an error.",
+  mcp_read_unexpected_blocks: "Authenticated MCP read did not return a single text block.",
+  mcp_read_marker_mismatch: "Authenticated MCP read output did not match expected marker.",
+  step2_not_completed: "Step 2 response status was not completed.",
+  step2_unsettled: "Accounting settlement was not finalized for step 2.",
+  step2_missing_usage: "Response usage was missing for step 2.",
+  step2_excessive_usage: "Reported token usage exceeded bounds on step 2.",
+  step2_malformed_output_item: "Step 2 response contained a malformed output item.",
+  step2_unexpected_tool_call: "Step 2 response attempted an unexpected tool call.",
+  step2_unexpected_output_type: "Step 2 response contained an unexpected output type.",
+  step2_message_incomplete: "Step 2 assistant message status was not completed.",
+  step2_missing_content: "Step 2 assistant message had no content array.",
+  step2_unexpected_content_part: "Step 2 assistant message contained an unexpected content part.",
+  step2_wrong_text_part_count: "Step 2 did not return exactly one text part.",
+  step2_validation_failed: "Step 2 response validation failed.",
+  step2_marker_mismatch: "Step 2 final text did not match expected marker.",
+};
+
+const READ_PROOF_SDK_REASON_MESSAGES: Readonly<Record<OpenAISdkFailureKind, string>> = {
+  invalid_target: "OpenAI organization or project target configuration is invalid.",
+  invalid_api_key: "OpenAI API key format is invalid.",
+  corrupt_credentials: "Stored OpenAI credentials could not be read.",
+  storage_error: "Local credential storage failed.",
+  rejected: "OpenAI rejected the API key or organization/project authentication.",
+  restricted: "OpenAI denied permission for this API key, organization, or project.",
+  credit_exhausted: "OpenAI reported insufficient API credit balance.",
+  spend_limit_reached: "OpenAI reported an API spend or usage limit was reached.",
+  rate_limited: "OpenAI rate-limited the API request.",
+  upstream_error: "OpenAI API returned a temporary server error.",
+  unreachable: "Could not reach api.openai.com due to a network or timeout error.",
+  aborted: "OpenAI API request was aborted.",
+  unknown: "OpenAI API rejected the request.",
+};
+
+const ALLOWED_GATE_ERROR_CODES = new Set<string>(OpenAIGateErrorCode.literals);
+const ALLOWED_SDK_ERROR_KINDS = new Set<string>(OpenAISdkFailureKind.literals);
+
+interface ClassifiedReadProofError {
+  readonly reasonCode: string;
+  readonly message: string;
+}
+
+const READ_PROOF_SDK_REJECTED_INVALID_API_KEY: ClassifiedReadProofError = {
+  reasonCode: "sdk_rejected_invalid_api_key",
+  message: "OpenAI rejected the API key as invalid or revoked.",
+};
+
+const READ_PROOF_SDK_REJECTED_INVALID_ORGANIZATION: ClassifiedReadProofError = {
+  reasonCode: "sdk_rejected_invalid_organization",
+  message: "OpenAI rejected the organization scope for this API key.",
+};
+
+const READ_PROOF_SDK_REJECTED_INVALID_PROJECT: ClassifiedReadProofError = {
+  reasonCode: "sdk_rejected_invalid_project",
+  message: "OpenAI rejected the project scope for this API key.",
+};
+
+const READ_PROOF_SDK_REJECTED_IP_RESTRICTED: ClassifiedReadProofError = {
+  reasonCode: "sdk_rejected_ip_restricted",
+  message: "OpenAI rejected the request due to an IP allowlist or network restriction.",
+};
+
+// Fixed allowlist mapping known 401 structured codes to static non-secret categories.
+const READ_PROOF_SDK_REJECTED_CODE_CATEGORIES: ReadonlyMap<string, ClassifiedReadProofError> =
+  new Map<string, ClassifiedReadProofError>([
+    ["invalid_api_key", READ_PROOF_SDK_REJECTED_INVALID_API_KEY],
+    ["incorrect_api_key", READ_PROOF_SDK_REJECTED_INVALID_API_KEY],
+    ["api_key_invalid", READ_PROOF_SDK_REJECTED_INVALID_API_KEY],
+    ["revoked_api_key", READ_PROOF_SDK_REJECTED_INVALID_API_KEY],
+    ["api_key_revoked", READ_PROOF_SDK_REJECTED_INVALID_API_KEY],
+    ["expired_api_key", READ_PROOF_SDK_REJECTED_INVALID_API_KEY],
+    ["api_key_expired", READ_PROOF_SDK_REJECTED_INVALID_API_KEY],
+    ["invalid_organization", READ_PROOF_SDK_REJECTED_INVALID_ORGANIZATION],
+    ["organization_not_found", READ_PROOF_SDK_REJECTED_INVALID_ORGANIZATION],
+    ["mismatched_organization", READ_PROOF_SDK_REJECTED_INVALID_ORGANIZATION],
+    ["invalid_project", READ_PROOF_SDK_REJECTED_INVALID_PROJECT],
+    ["project_not_found", READ_PROOF_SDK_REJECTED_INVALID_PROJECT],
+    ["mismatched_project", READ_PROOF_SDK_REJECTED_INVALID_PROJECT],
+    ["ip_not_allowed", READ_PROOF_SDK_REJECTED_IP_RESTRICTED],
+    ["ip_restricted", READ_PROOF_SDK_REJECTED_IP_RESTRICTED],
+    ["invalid_ip", READ_PROOF_SDK_REJECTED_IP_RESTRICTED],
+    ["ip_blocked", READ_PROOF_SDK_REJECTED_IP_RESTRICTED],
+    ["ip_address_not_allowed", READ_PROOF_SDK_REJECTED_IP_RESTRICTED],
+    ["unauthorized_ip", READ_PROOF_SDK_REJECTED_IP_RESTRICTED],
+  ]);
+
+function findNestedReadProofGuardError(cause: unknown): OpenAIReadProofGuardError | undefined {
+  let current: unknown = cause;
+  const seen = new Set<unknown>();
+  for (let depth = 0; depth < 8 && current !== null && current !== undefined; depth += 1) {
+    if (seen.has(current)) return undefined;
+    seen.add(current);
+    if (isOpenAIReadProofGuardError(current)) {
+      return current;
+    }
+    if (typeof current !== "object" || !("cause" in current)) {
+      return undefined;
+    }
+    current = (current as { readonly cause?: unknown }).cause;
+  }
+  return undefined;
+}
+
 export function classifyReadProofError(cause: unknown): {
   readonly reasonCode: string;
   readonly message: string;
 } {
   if (isOpenAIReadProofGuardError(cause)) {
-    return { reasonCode: cause.reasonCode, message: cause.detail };
+    const fixedMessage = Object.hasOwn(READ_PROOF_GUARD_REASON_MESSAGES, cause.reasonCode)
+      ? READ_PROOF_GUARD_REASON_MESSAGES[cause.reasonCode]
+      : undefined;
+    if (fixedMessage !== undefined) {
+      return { reasonCode: cause.reasonCode, message: fixedMessage };
+    }
+    return {
+      reasonCode: "unexpected_error",
+      message: "Read proof failed with an unexpected error.",
+    };
   }
-  if (isOpenAIGateError(cause)) {
+  if (isOpenAIGateError(cause) && ALLOWED_GATE_ERROR_CODES.has(cause.code)) {
     return { reasonCode: `gate_${cause.code}`, message: "Local accounting gate refused request." };
   }
-  if (isOpenAISdkError(cause)) {
-    return { reasonCode: `sdk_${cause.kind}`, message: "OpenAI SDK request failed." };
-  }
-  if (typeof cause === "object" && cause !== null && "_tag" in cause) {
-    const tag = String((cause as { readonly _tag: unknown })._tag).replace(/[^A-Za-z0-9_-]+/g, "_");
-    const code =
-      "code" in cause && typeof (cause as { readonly code?: unknown }).code === "string"
-        ? `_${(cause as { readonly code: string }).code.replace(/[^A-Za-z0-9_-]+/g, "_")}`
-        : "";
+  if (isOpenAISdkError(cause) && ALLOWED_SDK_ERROR_KINDS.has(cause.kind)) {
+    if (cause.kind === "unknown" && (cause.status === 400 || cause.status === 422)) {
+      return {
+        reasonCode: "sdk_bad_request",
+        message: "OpenAI API rejected the request as malformed.",
+      };
+    }
+    if (cause.kind === "rejected" && (cause.status === undefined || cause.status === 401)) {
+      const normalizedCode =
+        typeof cause.code === "string" ? cause.code.trim().toLowerCase() : undefined;
+      const allowlisted =
+        normalizedCode !== undefined
+          ? READ_PROOF_SDK_REJECTED_CODE_CATEGORIES.get(normalizedCode)
+          : undefined;
+      if (allowlisted !== undefined) {
+        return allowlisted;
+      }
+    }
+    const fixedMessage = Object.hasOwn(READ_PROOF_SDK_REASON_MESSAGES, cause.kind)
+      ? READ_PROOF_SDK_REASON_MESSAGES[cause.kind]
+      : undefined;
+    if (fixedMessage !== undefined) {
+      return { reasonCode: `sdk_${cause.kind}`, message: fixedMessage };
+    }
     return {
-      reasonCode: `${tag}${code}`.slice(0, 80),
-      message: "Read proof failed with a structured runtime error.",
+      reasonCode: "unexpected_error",
+      message: "Read proof failed with an unexpected error.",
+    };
+  }
+  if (isOpenAIWorkflowError(cause)) {
+    return {
+      reasonCode: "workflow_error",
+      message: "Isolated read proof workflow failed.",
     };
   }
   return {
@@ -1686,18 +1998,45 @@ export const runOpenAIReadProof = Effect.fn("OpenAIWorkflow.runOpenAIReadProof")
     });
   }
 
+  const assertNotAborted = (): Effect.Effect<void, OpenAIReadProofGuardError> =>
+    input.abortSignal?.aborted
+      ? Effect.fail(
+          new OpenAIReadProofGuardError({
+            reasonCode: "interrupted",
+            detail: "Read proof was interrupted by signal.",
+          }),
+        )
+      : Effect.void;
+
+  yield* assertNotAborted();
+
   const instanceId = input.instanceId ?? ProviderInstanceId.make("openai-read-proof");
   const proofAttemptId = `read-proof-${NodeCrypto.randomBytes(6).toString("hex")}`;
-  const { accounting, tracker } = makeBoundedReadProofAccounting(input.accounting, {
-    expectedInstanceId: instanceId,
-    expectedTarget: input.expectedTarget,
-    aggregateCapMicroUsd: input.aggregateCapMicroUsd,
+  const { accounting, tracker } = yield* Effect.try({
+    try: () =>
+      makeBoundedReadProofAccounting(input.accounting, {
+        expectedInstanceId: instanceId,
+        expectedTarget: input.expectedTarget,
+        aggregateCapMicroUsd: input.aggregateCapMicroUsd,
+        allowUsd1AggregateCap: input.allowUsd1AggregateCap,
+        allowUsd10AggregateCap: input.allowUsd10AggregateCap,
+      }),
+    catch: (cause) =>
+      isOpenAIReadProofGuardError(cause)
+        ? cause
+        : new OpenAIReadProofGuardError({
+            reasonCode: "invalid_aggregate_cap",
+            detail: "Read proof aggregate spend cap configuration is invalid.",
+          }),
   });
 
   // 1) Single-page model discovery requiring gpt-6-luna without shutdown date.
   const discoveredModels = yield* Effect.tryPromise({
     try: async (signal) => {
-      const page = await input.client.models.list({ signal });
+      const combinedSignal = input.abortSignal
+        ? AbortSignal.any([input.abortSignal, signal])
+        : signal;
+      const page = await input.client.models.list({ signal: combinedSignal });
       const rawData: ReadonlyArray<{ readonly id: string; readonly shutdown_date?: unknown }> =
         Array.isArray(page.data) ? page.data : [];
       if (page.hasNextPage()) {
@@ -1708,13 +2047,19 @@ export const runOpenAIReadProof = Effect.fn("OpenAIWorkflow.runOpenAIReadProof")
       }
       return rawData;
     },
-    catch: (cause) =>
-      isOpenAIReadProofGuardError(cause)
-        ? cause
-        : new OpenAIReadProofGuardError({
-            reasonCode: "models_discovery_failed",
-            detail: "Model discovery request failed.",
-          }),
+    catch: (cause) => {
+      if (input.abortSignal?.aborted) {
+        return new OpenAIReadProofGuardError({
+          reasonCode: "interrupted",
+          detail: "Read proof was interrupted by signal.",
+        });
+      }
+      const nestedGuard = findNestedReadProofGuardError(cause);
+      if (nestedGuard !== undefined) {
+        return nestedGuard;
+      }
+      return classifyOpenAISdkError(cause);
+    },
   });
 
   const lunaEntry = discoveredModels.find((entry) => entry.id === READ_PROOF_MODEL_ID);
@@ -1740,6 +2085,7 @@ export const runOpenAIReadProof = Effect.fn("OpenAIWorkflow.runOpenAIReadProof")
   };
 
   // 2) Generation 1: fixed synthetic prompt with forced zero-arg ec_ws_read tool.
+  yield* assertNotAborted();
   const step1Params = buildReadProofStep1Params();
   const step1Result = yield* executeGatedOpenAIResponse({
     client: input.client,
@@ -1780,6 +2126,7 @@ export const runOpenAIReadProof = Effect.fn("OpenAIWorkflow.runOpenAIReadProof")
   });
 
   // 3) Invoke MCP read exactly once and strictly verify exact proof marker text.
+  yield* assertNotAborted();
   const readText = yield* input.readMarker();
   const expectedReadBlock = `${READ_PROOF_FILE_NAME} L1-1/1 (text, 33B)\n1| ${input.expectedMarker}`;
   if (readText !== expectedReadBlock) {
@@ -1791,6 +2138,7 @@ export const runOpenAIReadProof = Effect.fn("OpenAIWorkflow.runOpenAIReadProof")
   }
 
   // 4) Generation 2: stateless continuation with fixed prompt, matching call_id, and marker only.
+  yield* assertNotAborted();
   const step2Params = buildReadProofStep2Params({
     callId: call.call_id,
     marker: input.expectedMarker,
@@ -1868,7 +2216,10 @@ export interface IsolatedOpenAIReadProofOptions {
   readonly allowLiveHttps?: boolean | undefined;
   readonly fixtureTransport?: OpenAISdkTestTransport | undefined;
   readonly aggregateCapMicroUsd?: number | undefined;
+  readonly allowUsd1AggregateCap?: boolean | undefined;
+  readonly allowUsd10AggregateCap?: boolean | undefined;
   readonly fixedMarkerHex?: string | undefined;
+  readonly abortSignal?: AbortSignal | undefined;
 }
 
 export const runIsolatedOpenAIReadProof = Effect.fn("OpenAIWorkflow.runIsolatedOpenAIReadProof")(
@@ -1885,6 +2236,22 @@ export const runIsolatedOpenAIReadProof = Effect.fn("OpenAIWorkflow.runIsolatedO
         detail: "Live HTTPS OpenAI calls require explicit lead opt-in.",
       });
     }
+
+    const resolvedAggregateCapMicroUsd = yield* Effect.try({
+      try: () =>
+        resolveReadProofAggregateCapMicroUsd({
+          aggregateCapMicroUsd: options.aggregateCapMicroUsd,
+          allowUsd1AggregateCap: options.allowUsd1AggregateCap,
+          allowUsd10AggregateCap: options.allowUsd10AggregateCap,
+        }),
+      catch: (cause) =>
+        isOpenAIReadProofGuardError(cause)
+          ? cause
+          : new OpenAIReadProofGuardError({
+              reasonCode: "invalid_aggregate_cap",
+              detail: "Read proof aggregate spend cap configuration is invalid.",
+            }),
+    });
 
     yield* Effect.try({
       try: () => verifyPinnedLunaCatalogProfile(),
@@ -1934,12 +2301,19 @@ export const runIsolatedOpenAIReadProof = Effect.fn("OpenAIWorkflow.runIsolatedO
       includeScratchpadTools: false,
       syntheticApiKey: null,
       budget: {
-        monthlySpendLimitMicroUsd: READ_PROOF_AGGREGATE_CAP_MICRO_USD,
+        monthlySpendLimitMicroUsd: resolvedAggregateCapMicroUsd,
         billingPeriodAnchorDay: 1,
         maxConcurrentRequests: 1,
         maxOutputTokens: READ_PROOF_MAX_OUTPUT_TOKENS,
       },
     });
+    const initialLedgerSnapshot = yield* workflow.accounting.snapshot({ scope: "application" });
+    if (initialLedgerSnapshot.monthlySpendLimitMicroUsd !== resolvedAggregateCapMicroUsd) {
+      return yield* new OpenAIReadProofGuardError({
+        reasonCode: "invalid_aggregate_cap",
+        detail: "Isolated ledger monthly spend limit did not match resolved read proof cap.",
+      });
+    }
 
     // Create isolated project and plan-mode thread (no chat dispatch).
     const projectId = ProjectId.make(
@@ -2033,13 +2407,16 @@ export const runIsolatedOpenAIReadProof = Effect.fn("OpenAIWorkflow.runIsolatedO
     const baseFetch = options.fixtureTransport?.fetch ?? globalThis.fetch;
     const baseURL = options.fixtureTransport?.baseURL ?? OPENAI_API_BASE_URL;
     const allowedOrigin = new URL(baseURL).origin;
+    const isOfficialHttpsTarget = baseURL.replace(/\/+$/, "") === OPENAI_API_BASE_URL;
     const step1Params = buildReadProofStep1Params();
     const guarded = makeGuardedReadProofFetch({
       baseFetch,
       allowedOrigin,
-      requireHttps: options.fixtureTransport === undefined,
+      requireHttps: options.fixtureTransport === undefined || isOfficialHttpsTarget,
       expectedStep1Params: step1Params,
+      expectedApiKey: options.apiKey,
       expectedTarget: options.target,
+      abortSignal: options.abortSignal,
     });
 
     const client = yield* createOpenAIClient({
@@ -2127,10 +2504,128 @@ export const runIsolatedOpenAIReadProof = Effect.fn("OpenAIWorkflow.runIsolatedO
       expectedMarker: marker,
       instanceId,
       expectedTarget: options.target,
-      aggregateCapMicroUsd: options.aggregateCapMicroUsd,
+      aggregateCapMicroUsd: resolvedAggregateCapMicroUsd,
+      allowUsd1AggregateCap: options.allowUsd1AggregateCap,
+      allowUsd10AggregateCap: options.allowUsd10AggregateCap,
       onStep2Prepared: guarded.state.expectedStep2Params,
       skipPinnedCatalogCheck: true,
+      abortSignal: options.abortSignal,
     });
+  },
+);
+
+export interface OpenAIAuthCheckResult {
+  readonly outcome: "passed";
+  readonly mode: "auth_only";
+  readonly discoveredModelCount: number;
+  readonly generationCount: 0;
+}
+
+export interface IsolatedOpenAIAuthCheckOptions {
+  readonly apiKey: string;
+  readonly target?: OpenAIConnectionTarget | undefined;
+  /** Must be true ONLY from the lead-only CLI after opt-in; offline tests pass fixture transport. */
+  readonly allowLiveHttps?: boolean | undefined;
+  readonly fixtureTransport?: OpenAISdkTestTransport | undefined;
+  readonly abortSignal?: AbortSignal | undefined;
+}
+
+export const runIsolatedOpenAIAuthCheck = Effect.fn("OpenAIWorkflow.runIsolatedOpenAIAuthCheck")(
+  function* (
+    options: IsolatedOpenAIAuthCheckOptions,
+  ): Effect.fn.Return<OpenAIAuthCheckResult, OpenAIReadProofError> {
+    if (options.fixtureTransport === undefined && options.allowLiveHttps !== true) {
+      return yield* new OpenAIReadProofGuardError({
+        reasonCode: "live_mode_not_authorized",
+        detail: "Live HTTPS OpenAI calls require explicit lead opt-in.",
+      });
+    }
+
+    if (options.abortSignal?.aborted) {
+      return yield* new OpenAIReadProofGuardError({
+        reasonCode: "interrupted",
+        detail: "Read proof was interrupted by signal.",
+      });
+    }
+
+    const baseFetch = options.fixtureTransport?.fetch ?? globalThis.fetch;
+    const baseURL = options.fixtureTransport?.baseURL ?? OPENAI_API_BASE_URL;
+    const isOfficialHttpsTarget = baseURL.replace(/\/+$/, "") === OPENAI_API_BASE_URL;
+
+    const guarded = yield* Effect.try({
+      try: () =>
+        makeGuardedReadProofFetch({
+          baseFetch,
+          allowedOrigin: new URL(baseURL).origin,
+          requireHttps: options.fixtureTransport === undefined || isOfficialHttpsTarget,
+          authOnly: true,
+          expectedApiKey: options.apiKey,
+          expectedTarget: options.target,
+          abortSignal: options.abortSignal,
+        }),
+      catch: (cause) =>
+        isOpenAIReadProofGuardError(cause)
+          ? cause
+          : new OpenAIReadProofGuardError({
+              reasonCode: "unexpected_origin",
+              detail: "Invalid base URL configured for auth-only verification.",
+            }),
+    });
+
+    const client = yield* createOpenAIClient({
+      apiKey: options.apiKey,
+      target: options.target ?? {},
+    }).pipe(
+      Effect.provideService(OpenAISdkTestTransport, {
+        baseURL,
+        fetch: guarded.fetch,
+        timeoutMs: options.fixtureTransport?.timeoutMs ?? 15_000,
+      }),
+    );
+
+    const discoveredModels = yield* Effect.tryPromise({
+      try: async (signal) => {
+        const combinedSignal = options.abortSignal
+          ? AbortSignal.any([options.abortSignal, signal])
+          : signal;
+        const page = await client.models.list({ signal: combinedSignal });
+        const rawData: ReadonlyArray<unknown> = Array.isArray(page.data) ? page.data : [];
+        if (page.hasNextPage()) {
+          throw new OpenAIReadProofGuardError({
+            reasonCode: "models_pagination_rejected",
+            detail: "Model discovery returned multiple pages.",
+          });
+        }
+        return rawData;
+      },
+      catch: (cause) => {
+        if (options.abortSignal?.aborted) {
+          return new OpenAIReadProofGuardError({
+            reasonCode: "interrupted",
+            detail: "Read proof was interrupted by signal.",
+          });
+        }
+        const nestedGuard = findNestedReadProofGuardError(cause);
+        if (nestedGuard !== undefined) {
+          return nestedGuard;
+        }
+        return classifyOpenAISdkError(cause);
+      },
+    });
+
+    if (guarded.state.requestCount() !== 1) {
+      return yield* new OpenAIReadProofGuardError({
+        reasonCode: "excess_requests",
+        detail: "Auth-only verification did not execute exactly one models request.",
+      });
+    }
+
+    return {
+      outcome: "passed",
+      mode: "auth_only",
+      discoveredModelCount: discoveredModels.length,
+      generationCount: 0,
+    };
   },
 );
 

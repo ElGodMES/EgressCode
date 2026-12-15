@@ -119,11 +119,18 @@ function setup() {
 describe("ThreadUsageSection", () => {
   it("shows combined tokens without double-counting cached input or reasoning tokens", async () => {
     using screen = setup();
-    await screen.succeed(threadRef, completeUsage);
+    await screen.succeed(threadRef, {
+      ...completeUsage,
+      costAmount: 0.0125,
+      costCurrency: "USD",
+    });
     expect(screen.container.innerHTML).toContain("Input tokens</span><span>1,200");
+    expect(screen.container.innerHTML).toContain("Cached input (in input)</span><span>200");
     expect(screen.container.innerHTML).toContain("Output tokens</span><span>300");
+    expect(screen.container.innerHTML).toContain("Reasoning (in output)</span><span>20");
     expect(screen.container.innerHTML).toContain("Total tokens</span><span>1,500");
     expect(screen.container.innerHTML).toContain("Turn time</span><span>12s");
+    expect(screen.container.innerHTML).toContain("Cost</span><span>$0.01");
   });
 
   it("keeps the selected thread's partial usage when the previous thread responds late", async () => {

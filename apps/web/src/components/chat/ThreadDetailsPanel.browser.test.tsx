@@ -273,9 +273,66 @@ it("opens a persisted thread's usage at default settings and shows partial recor
     .not.toBeInTheDocument();
 
   await act(() => usage.getByLabelText("Total tokens: 1,200").element().focus());
-  await expect.element(page.getByText("60 cached input")).toBeVisible();
-  await expect.element(page.getByText("3 reasoning")).toBeVisible();
+  await expect.element(page.getByText("60 cached input (included in input)")).toBeVisible();
+  await expect.element(page.getByText("3 reasoning (included in output)")).toBeVisible();
   await expect.element(page.getByText("20 other tokens reported by the provider")).toBeVisible();
+});
+
+it("shows OpenAI local API budget status and tooltip details in ThreadDetailsUsage", async () => {
+  const { ThreadDetailsUsage } = await import("./ThreadDetailsUsage");
+  const { ProviderDriverKind, ProviderInstanceId } = await import("@egresscode/contracts");
+  const openaiId = ProviderInstanceId.make("openai_main");
+  await using screen = await render(
+    <ThreadDetailsUsage
+      providerInstanceId={openaiId}
+      sources={[]}
+      providers={[
+        {
+          instanceId: openaiId,
+          driver: ProviderDriverKind.make("openai"),
+          displayName: "OpenAI API",
+          enabled: true,
+          installed: true,
+          version: null,
+          status: "ready",
+          auth: { status: "authenticated", canLogout: true },
+          checkedAt: "2026-12-15T12:00:00.000Z",
+          models: [],
+          slashCommands: [],
+          skills: [],
+          usageLimits: {
+            checkedAt: "2026-12-15T12:00:00.000Z",
+            windows: [],
+            localBudget: {
+              scope: "application",
+              periodStartAt: "2026-12-01T00:00:00.000Z",
+              periodEndAt: "2027-01-01T00:00:00.000Z",
+              anchorDay: 1,
+              monthlySpendLimitMicroUsd: 25_000_000,
+              settledSpendMicroUsd: 4_000_000,
+              activeReservedMicroUsd: 1_000_000,
+              unresolvedHoldMicroUsd: 250_000,
+              totalCommittedMicroUsd: 5_250_000,
+              remainingMicroUsd: 19_750_000,
+              activeConcurrentRequests: 1,
+              maxConcurrentRequests: 2,
+              maxOutputTokens: 4_096,
+              unresolvedRequestCount: 1,
+              blockedByZeroCap: false,
+              isLocalEstimateOnly: true,
+            },
+          },
+        },
+      ]}
+    />,
+  );
+
+  const row = screen.getByLabelText(/API budget: \$19\.75 remaining of \$25\.00 local budget/);
+  await expect.element(row).toBeVisible();
+  await act(() => row.element().focus());
+  await expect
+    .element(page.getByText("Settled: $4.00 · Reserved: $1.00 · Holds: $0.25"))
+    .toBeVisible();
 });
 
 it("keeps known turn timing when token counts are missing", async () => {

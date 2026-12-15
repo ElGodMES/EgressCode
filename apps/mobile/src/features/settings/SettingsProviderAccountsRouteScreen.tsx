@@ -1,5 +1,18 @@
 import { errorDisplayMessage } from "@egresscode/client-runtime/errors";
-import { T, useGT, Var } from "gt-react-native";
+import {
+  assessOpenAIKeyTransport,
+  canLogoutProviderAccount,
+  classifyOpenAIAuthError,
+  classifyOpenAIProviderStatus,
+  extractOpenAIConnectionTarget,
+  formatOpenAITargetScope,
+  openAIActiveConnectionKey,
+  openAIAuthErrorMessage,
+  openAIProviderStatusMessage,
+  validateOpenAIApiKeyInput,
+  type OpenAIAuthErrorCode,
+} from "@egresscode/client-runtime/openai-provider";
+import { T, useGT, useMessages, Var } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
 import {
   isAtomCommandInterrupted,
@@ -13,7 +26,7 @@ import {
   type ServerProvider,
 } from "@egresscode/contracts";
 import { useAtomValue } from "@effect/atom-react";
-import { useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Linking, Pressable, ScrollView, TextInput, useWindowDimensions, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { m } from "../../i18n/messages";
@@ -28,7 +41,7 @@ import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { environmentPresentations } from "../../state/presentation";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
-import { useEnvironmentsWithScope } from "../../state/session";
+import { useEnvironmentsWithScope, usePreparedConnection } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { ListActionRow as SettingsActionRow } from "../../components/ui/ListActionRow";
 import { useSettingsEnvironmentMenu } from "./components/SettingsEnvironmentFilterHeader";
@@ -36,6 +49,7 @@ import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
 import { AddClaudeAccount, ClaudeAccount } from "./ClaudeAccounts";
 import { CLAUDE_DRIVER } from "./claude-accounts";
+import { OpenAIProviderSettings } from "./OpenAIProviderSettings";
 import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-environment-filter";
 
 export function SettingsProviderAccountsRouteScreen() {
@@ -102,6 +116,7 @@ function EnvironmentProviders({
     environment.serverConfig.managedPolicy,
     CLAUDE_DRIVER,
   );
+  const hasOpenAIProvider = providers.some((provider) => provider.driver === "openai");
   return (
     <>
       {accounts.map((provider, index) => (
@@ -116,6 +131,9 @@ function EnvironmentProviders({
         <Text className="p-4 text-foreground-muted">
           <T>Configure a provider with in-app sign-in in web or desktop Settings.</T>
         </Text>
+      ) : null}
+      {hasOpenAIProvider ? (
+        <OpenAIProviderSettings environment={environment} providers={providers} />
       ) : null}
       {claudeAccounts.map((provider) => (
         <ClaudeAccount key={provider.instanceId} environment={environment} provider={provider} />
@@ -137,11 +155,642 @@ function managedProviders(
 
 function canManageProvider(provider: ServerProvider) {
   return Boolean(
-    provider.setup?.canAuthenticate || (provider.driver === "acpRegistry" && provider.installed),
+    provider.setup?.canAuthenticate ||
+    provider.driver === "openai" ||
+    (provider.driver === "acpRegistry" && provider.installed),
+  );
+}
+
+async function runWithFinalizer<TResult, TOutput>(
+  run: () => Promise<TResult>,
+  onSuccess: (result: TResult) => TOutput,
+  onError: (error: unknown) => TOutput,
+  onFinally: () => void,
+): Promise<TOutput> {
+  try {
+    return onSuccess(await run());
+  } catch (error) {
+    return onError(error);
+  } finally {
+    onFinally();
+  }
+}
+
+function OpenAIProviderAccount({
+  environment,
+  provider,
+  divider,
+}: {
+  readonly environment: SettingsTarget;
+  readonly provider: ServerProvider;
+  readonly divider: boolean;
+}) {
+  const gt = useGT();
+  const messages = useMessages();
+  const environmentId = environment.environmentId;
+  const instanceId = provider.instanceId;
+  const target = { environmentId, input: { instanceId } };
+  const auth = useEnvironmentQuery(serverEnvironment.providerAuthState(target));
+  const options = { reportFailure: false, reportDefect: false };
+  const start = useAtomCommand(serverEnvironment.startProviderAuth, options);
+  const respond = useAtomCommand(serverEnvironment.respondProviderAuth, options);
+  const cancel = useAtomCommand(serverEnvironment.cancelProviderAuth, options);
+  const logout = useAtomCommand(serverEnvironment.logoutProviderAuth, options);
+  const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, options);
+
+  const canStart = useAtomValue(serverEnvironment.startProviderAuth.permissionAtom(environmentId));
+  const canRespond = useAtomValue(
+    serverEnvironment.respondProviderAuth.permissionAtom(environmentId),
+  );
+  const canCancel = useAtomValue(
+    serverEnvironment.cancelProviderAuth.permissionAtom(environmentId),
+  );
+  const canLogoutPermission = useAtomValue(
+    serverEnvironment.logoutProviderAuth.permissionAtom(environmentId),
+  );
+  const canRefresh = useAtomValue(serverEnvironment.refreshProviders.permissionAtom(environmentId));
+
+  const stacked = useWindowDimensions().fontScale >= 1.5;
+  const [pending, setPending] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [errorCode, setErrorCode] = useState<OpenAIAuthErrorCode | null>(null);
+  const [testFeedback, setTestFeedback] = useState<{
+    readonly tone: "status" | "alert";
+    readonly text: string;
+  } | null>(null);
+
+  const pendingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const sessionEpochRef = useRef(0);
+  const promptedInteractionRef = useRef<string | null>(null);
+
+  const state = auth.data;
+  const interaction = state?.interaction;
+  const activeFlowId = state?.flowId ?? null;
+  const activeInteractionId = interaction?.id ?? null;
+  const active =
+    state?.phase === "starting" || state?.phase === "waiting" || state?.phase === "verifying";
+  const signedIn =
+    provider.auth.status === "authenticated" ||
+    (provider.auth.status === "unknown" && state?.phase === "succeeded");
+
+  const prepared = usePreparedConnection(environmentId);
+  const isConnected = environment.connection.phase === "connected";
+  const activeConnection = isConnected && prepared._tag === "Some" ? prepared.value : null;
+  const transport = assessOpenAIKeyTransport(environment.entry, activeConnection, {
+    connected: isConnected,
+  });
+  const activeConnectionKey = openAIActiveConnectionKey(isConnected, activeConnection);
+  const credentialsKey = `${activeFlowId ?? ""}:${activeInteractionId ?? ""}`;
+  const instanceConfig = environment.serverConfig.settings.providerInstances?.[instanceId]?.config;
+  const targetScope = formatOpenAITargetScope(extractOpenAIConnectionTarget(instanceConfig));
+  const destinationSummary = targetScope
+    ? gt("{environment} ({scope})", { environment: environment.label, scope: targetScope })
+    : environment.label;
+
+  const name = provider.displayName ?? provider.driver;
+  const statusKind = classifyOpenAIProviderStatus(provider, state);
+  const statusText = openAIProviderStatusMessage(
+    statusKind,
+    { environmentLabel: environment.label, modelCount: provider.models.length },
+    messages,
+  );
+  const controlsDisabled = pending || testing || auth.error !== null;
+  const canRemoveKey =
+    !active &&
+    canLogoutPermission &&
+    canLogoutProviderAccount(provider, signedIn) &&
+    state !== null;
+  const canTestConnection =
+    !active && !pending && !testing && canRefresh && provider.enabled && signedIn;
+
+  const latestSnapshot = {
+    environmentId,
+    instanceId,
+    providerEnabled: provider.enabled,
+    canStart,
+    canRespond,
+    canCancel,
+    canRemoveKey,
+    controlsDisabled,
+    isConnected,
+    entry: environment.entry,
+    activeConnection,
+    activeConnectionKey,
+    activeFlowId,
+    activeInteractionId,
+    interactionType: interaction?.type ?? null,
+    hasState: state !== null,
+  };
+  const latestRef = useRef(latestSnapshot);
+  // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- keeps latest render snapshot available to delayed native prompt and confirm callbacks
+  useLayoutEffect(() => {
+    latestRef.current = latestSnapshot;
+  });
+
+  function assessLatestTransport() {
+    const latest = latestRef.current;
+    return assessOpenAIKeyTransport(
+      latest.entry,
+      latest.isConnected ? latest.activeConnection : null,
+      { connected: latest.isConnected },
+    );
+  }
+
+  const sessionBoundaryKey = `${environmentId}:${instanceId}:${credentialsKey}:${activeConnectionKey}`;
+  const lastBoundaryKeyRef = useRef<string | null>(null);
+
+  // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- tracks mount lifecycle and invalidates delayed native prompt callbacks on route, destination, or interaction changes
+  useEffect(() => {
+    mountedRef.current = true;
+    lastBoundaryKeyRef.current = sessionBoundaryKey;
+    sessionEpochRef.current += 1;
+    return () => {
+      mountedRef.current = false;
+      sessionEpochRef.current += 1;
+    };
+  }, [sessionBoundaryKey]);
+
+  async function runGuarded(command: () => Promise<AtomCommandResult<unknown, unknown>>) {
+    if (pendingRef.current) return false;
+    pendingRef.current = true;
+    const epoch = sessionEpochRef.current;
+    setPending(true);
+    setErrorCode(null);
+    setTestFeedback(null);
+    return runWithFinalizer(
+      command,
+      (result) => {
+        if (!mountedRef.current || epoch !== sessionEpochRef.current) return false;
+        if (result._tag === "Success") {
+          return true;
+        }
+        if (isAtomCommandInterrupted(result)) {
+          setErrorCode("interrupted");
+        } else {
+          setErrorCode(classifyOpenAIAuthError(squashAtomCommandFailure(result)));
+        }
+        return false;
+      },
+      (err) => {
+        if (mountedRef.current && epoch === sessionEpochRef.current) {
+          setErrorCode(classifyOpenAIAuthError(err));
+        }
+        return false;
+      },
+      () => {
+        pendingRef.current = false;
+        if (mountedRef.current) {
+          setPending(false);
+        }
+      },
+    );
+  }
+
+  function openNativeSecureKeyPrompt(flowId: string, interactionId: string) {
+    const initial = latestRef.current;
+    if (!assessLatestTransport().allowed) {
+      setErrorCode("unprotected_transport");
+      return;
+    }
+    if (!initial.canRespond) {
+      setErrorCode("permission_denied");
+      return;
+    }
+    const promptEpoch = sessionEpochRef.current;
+    const promptEnvironmentId = initial.environmentId;
+    const promptInstanceId = initial.instanceId;
+    const promptRouteKey = initial.activeConnectionKey;
+    Dialog.prompt({
+      title: signedIn ? gt("Change OpenAI API key") : gt("Add OpenAI API key"),
+      message: gt(
+        "Destination: {destination}. Stored per instance on the target server and verified before saving.",
+        { destination: destinationSummary },
+      ),
+      initialValue: "",
+      secureTextEntry: true,
+      confirmText: gt("Verify and save"),
+      onCancel: () => {
+        if (!mountedRef.current) return;
+        const current = latestRef.current;
+        if (
+          promptEpoch !== sessionEpochRef.current ||
+          current.environmentId !== promptEnvironmentId ||
+          current.instanceId !== promptInstanceId ||
+          current.activeFlowId !== flowId
+        ) {
+          return;
+        }
+        if (current.canCancel) {
+          void runGuarded(() =>
+            cancel({
+              environmentId: current.environmentId,
+              input: { instanceId: current.instanceId, flowId },
+            }),
+          );
+        }
+      },
+      onConfirm: (rawValue) => {
+        if (!mountedRef.current) return;
+        const current = latestRef.current;
+        if (!assessLatestTransport().allowed) {
+          setErrorCode("unprotected_transport");
+          return;
+        }
+        if (
+          promptEpoch !== sessionEpochRef.current ||
+          current.environmentId !== promptEnvironmentId ||
+          current.instanceId !== promptInstanceId ||
+          current.activeConnectionKey !== promptRouteKey ||
+          current.activeFlowId !== flowId ||
+          current.activeInteractionId !== interactionId ||
+          current.interactionType !== "credentials"
+        ) {
+          setErrorCode("stale_session");
+          return;
+        }
+        if (!current.canRespond) {
+          setErrorCode("permission_denied");
+          return;
+        }
+        if (current.controlsDisabled) return;
+        const validated = validateOpenAIApiKeyInput(rawValue);
+        if (!validated.ok) {
+          setErrorCode("invalid_key_format");
+          return;
+        }
+        const apiKey = validated.apiKey;
+        void runGuarded(() =>
+          respond({
+            environmentId: current.environmentId,
+            input: {
+              instanceId: current.instanceId,
+              flowId,
+              interactionId,
+              response: { type: "credentials", values: { apiKey } },
+            },
+          }),
+        );
+      },
+    });
+  }
+
+  // oxlint-disable-next-line eccode/no-unreasoned-state-sync -- opens native iOS Alert.prompt once per active credentials interaction on a protected active route
+  useEffect(() => {
+    if (
+      interaction?.type !== "credentials" ||
+      !activeFlowId ||
+      !activeInteractionId ||
+      controlsDisabled ||
+      !transport.allowed ||
+      !canRespond
+    ) {
+      return;
+    }
+    const key = `${activeFlowId}:${activeInteractionId}:${activeConnectionKey}`;
+    if (promptedInteractionRef.current === key) return;
+    promptedInteractionRef.current = key;
+    openNativeSecureKeyPrompt(activeFlowId, activeInteractionId);
+  }, [
+    interaction?.type,
+    activeFlowId,
+    activeInteractionId,
+    controlsDisabled,
+    transport.allowed,
+    canRespond,
+    activeConnectionKey,
+    openNativeSecureKeyPrompt,
+  ]);
+
+  function startOrChangeKey() {
+    const initial = latestRef.current;
+    if (
+      !initial.canStart ||
+      initial.controlsDisabled ||
+      !initial.providerEnabled ||
+      !initial.hasState
+    ) {
+      return;
+    }
+    if (!assessLatestTransport().allowed) {
+      setErrorCode("unprotected_transport");
+      return;
+    }
+    const startEpoch = sessionEpochRef.current;
+    const startEnvironmentId = initial.environmentId;
+    const startInstanceId = initial.instanceId;
+    const startRouteKey = initial.activeConnectionKey;
+    if (signedIn) {
+      Dialog.confirm({
+        title: gt("Replace OpenAI API key?"),
+        message: gt(
+          "Running OpenAI sessions on {destination} stop immediately. Your current key stays saved if verification of the new key fails.",
+          { destination: destinationSummary },
+        ),
+        confirmText: gt("Replace key"),
+        destructive: true,
+        onConfirm: () => {
+          if (!mountedRef.current) return;
+          const current = latestRef.current;
+          if (!assessLatestTransport().allowed) {
+            setErrorCode("unprotected_transport");
+            return;
+          }
+          if (
+            startEpoch !== sessionEpochRef.current ||
+            current.environmentId !== startEnvironmentId ||
+            current.instanceId !== startInstanceId ||
+            current.activeConnectionKey !== startRouteKey
+          ) {
+            setErrorCode("stale_session");
+            return;
+          }
+          if (current.controlsDisabled || !current.providerEnabled || !current.hasState) return;
+          if (!current.canStart) {
+            setErrorCode("permission_denied");
+            return;
+          }
+          void runGuarded(() =>
+            start({
+              environmentId: current.environmentId,
+              input: { instanceId: current.instanceId },
+            }),
+          );
+        },
+      });
+      return;
+    }
+    void runGuarded(() =>
+      start({ environmentId: initial.environmentId, input: { instanceId: initial.instanceId } }),
+    );
+  }
+
+  function removeKey() {
+    const initial = latestRef.current;
+    if (!initial.canRemoveKey || initial.controlsDisabled) return;
+    const removeEpoch = sessionEpochRef.current;
+    const removeEnvironmentId = initial.environmentId;
+    const removeInstanceId = initial.instanceId;
+    Dialog.confirm({
+      title: gt("Remove OpenAI API key?"),
+      message: gt(
+        "Remove the OpenAI API key for {provider} on {destination}? Running OpenAI sessions stop and discovered models clear. Thread history is kept.",
+        { provider: name, destination: destinationSummary },
+      ),
+      confirmText: gt("Remove key"),
+      destructive: true,
+      onConfirm: () => {
+        if (!mountedRef.current) return;
+        const current = latestRef.current;
+        if (
+          removeEpoch !== sessionEpochRef.current ||
+          current.environmentId !== removeEnvironmentId ||
+          current.instanceId !== removeInstanceId
+        ) {
+          setErrorCode("stale_session");
+          return;
+        }
+        if (!current.canRemoveKey || current.controlsDisabled) return;
+        void runGuarded(() =>
+          logout({
+            environmentId: current.environmentId,
+            input: { instanceId: current.instanceId },
+          }),
+        );
+      },
+    });
+  }
+
+  async function testConnection() {
+    if (!canTestConnection || pendingRef.current) return;
+    pendingRef.current = true;
+    const epoch = sessionEpochRef.current;
+    setTesting(true);
+    setErrorCode(null);
+    setTestFeedback(null);
+    await runWithFinalizer(
+      () => refreshProviders({ environmentId, input: { instanceId } }),
+      (result) => {
+        if (!mountedRef.current || epoch !== sessionEpochRef.current) return;
+        if (result._tag !== "Success") {
+          setErrorCode(classifyOpenAIAuthError(squashAtomCommandFailure(result)));
+          return;
+        }
+        const updated = result.value.providers.find((entry) => entry.instanceId === instanceId);
+        const nextStatus = updated ? classifyOpenAIProviderStatus(updated, state) : statusKind;
+        if (nextStatus === "ready") {
+          const count = updated?.models.length ?? provider.models.length;
+          setTestFeedback({
+            tone: "status",
+            text: gt(
+              "Connection verified on {destination} ({count, plural, one {# model} other {# models}}).",
+              { destination: destinationSummary, count },
+            ),
+          });
+        } else {
+          setTestFeedback({
+            tone: "alert",
+            text: openAIProviderStatusMessage(
+              nextStatus,
+              { environmentLabel: environment.label, modelCount: updated?.models.length ?? 0 },
+              messages,
+            ),
+          });
+        }
+      },
+      (err) => {
+        if (mountedRef.current && epoch === sessionEpochRef.current) {
+          setErrorCode(classifyOpenAIAuthError(err));
+        }
+      },
+      () => {
+        pendingRef.current = false;
+        if (mountedRef.current) {
+          setTesting(false);
+        }
+      },
+    );
+  }
+
+  const displayedError =
+    errorCode !== null
+      ? openAIAuthErrorMessage(errorCode, messages)
+      : auth.error !== null
+        ? openAIAuthErrorMessage("unreachable", messages)
+        : state?.phase === "failed"
+          ? openAIAuthErrorMessage(classifyOpenAIAuthError(state.message ?? ""), messages)
+          : null;
+
+  const accountActions: MenuAction[] = [
+    ...(canTestConnection
+      ? [{ id: "test", title: gt("Test connection"), image: "checkmark.circle" }]
+      : []),
+    ...(canStart && provider.enabled
+      ? [
+          {
+            id: "change",
+            title: gt("Change API key"),
+            image: "key",
+            attributes: { disabled: controlsDisabled || state === null || !transport.allowed },
+          },
+        ]
+      : []),
+    ...(canRemoveKey
+      ? [
+          {
+            id: "remove",
+            title: gt("Remove key"),
+            image: "trash",
+            attributes: { destructive: true, disabled: controlsDisabled },
+          },
+        ]
+      : []),
+  ];
+
+  function onMenuAction(id: string) {
+    if (id === "test") void testConnection();
+    else if (id === "change") startOrChangeKey();
+    else if (id === "remove") removeKey();
+  }
+
+  const trailing =
+    pending || testing ? (
+      <View className="h-11 w-11 items-center justify-center">
+        <AppActivityIndicator colorClassName="accent-icon" />
+      </View>
+    ) : active && activeFlowId ? (
+      <ControlPill
+        variant="pill"
+        label={gt("Cancel")}
+        accessibilityLabel={gt("Cancel {provider} API key entry", { provider: name })}
+        disabled={controlsDisabled || !canCancel}
+        onPress={() => {
+          void runGuarded(() =>
+            cancel({ environmentId, input: { instanceId, flowId: activeFlowId } }),
+          );
+        }}
+      />
+    ) : signedIn && accountActions.length > 0 ? (
+      <Menu
+        accessible
+        accessibilityRole="button"
+        accessibilityLabel={gt("{provider} account options", { provider: name })}
+        title={name}
+        actions={accountActions}
+        onPressAction={({ nativeEvent }) => onMenuAction(nativeEvent.event)}
+      >
+        <ControlPill
+          icon="ellipsis"
+          accessibilityLabel={gt("{provider} account options", { provider: name })}
+        />
+      </Menu>
+    ) : (
+      <View className="flex-row items-center gap-2">
+        {provider.enabled && canStart ? (
+          <ControlPill
+            variant="primary"
+            label={gt("Add API key")}
+            accessibilityLabel={gt("Add API key for {provider}", { provider: name })}
+            disabled={controlsDisabled || state === null || !transport.allowed}
+            onPress={startOrChangeKey}
+          />
+        ) : null}
+        {canRemoveKey ? (
+          <ControlPill
+            variant="pill"
+            label={gt("Remove key")}
+            accessibilityLabel={gt("Remove API key for {provider}", { provider: name })}
+            disabled={controlsDisabled}
+            onPress={removeKey}
+          />
+        ) : null}
+      </View>
+    );
+
+  return (
+    <View className={divider ? "border-t border-border-subtle" : undefined}>
+      <View
+        className={
+          stacked
+            ? "min-h-16 items-start gap-3 px-4 py-3"
+            : "min-h-16 flex-row items-center gap-3 px-4 py-3"
+        }
+      >
+        <View className="min-w-0 flex-1">
+          <Text className="text-base text-foreground">{name}</Text>
+          <Text className="text-sm text-foreground-muted">{statusText}</Text>
+          <Text className="text-xs text-foreground-muted">
+            {gt("Destination: {destination}", { destination: destinationSummary })}
+          </Text>
+        </View>
+        {trailing}
+      </View>
+      {interaction?.type === "credentials" &&
+      activeFlowId &&
+      activeInteractionId &&
+      transport.allowed ? (
+        <View className="px-4 pb-2">
+          <ControlPill
+            variant="primary"
+            label={gt("Enter API key")}
+            accessibilityLabel={gt("Enter API key for {provider}", { provider: name })}
+            disabled={controlsDisabled || !canRespond}
+            onPress={() => openNativeSecureKeyPrompt(activeFlowId, activeInteractionId)}
+          />
+        </View>
+      ) : null}
+      {!transport.allowed ? (
+        <View className="px-4 pb-2">
+          <Text accessibilityRole="alert" className="text-xs text-danger-foreground">
+            {openAIAuthErrorMessage("unprotected_transport", messages)}
+          </Text>
+        </View>
+      ) : null}
+      {testFeedback ? (
+        <View className="px-4 pb-2">
+          <Text
+            accessibilityRole={testFeedback.tone === "alert" ? "alert" : undefined}
+            className={
+              testFeedback.tone === "alert"
+                ? "text-xs text-danger-foreground"
+                : "text-xs text-foreground-muted"
+            }
+          >
+            {testFeedback.text}
+          </Text>
+        </View>
+      ) : null}
+      {displayedError ? (
+        <View className="px-4 pb-3">
+          <Text accessibilityRole="alert" className="text-xs text-danger-foreground">
+            {displayedError}
+          </Text>
+        </View>
+      ) : null}
+    </View>
   );
 }
 
 function ProviderAccount({
+  environment,
+  provider,
+  divider,
+}: {
+  readonly environment: SettingsTarget;
+  readonly provider: ServerProvider;
+  readonly divider: boolean;
+}) {
+  if (provider.driver === "openai") {
+    return (
+      <OpenAIProviderAccount environment={environment} provider={provider} divider={divider} />
+    );
+  }
+  return (
+    <StandardProviderAccount environment={environment} provider={provider} divider={divider} />
+  );
+}
+
+function StandardProviderAccount({
   environment,
   provider,
   divider,
@@ -252,8 +901,7 @@ function ProviderAccount({
     provider.enabled &&
     provider.installed;
   const signInDisabled = disabled || state === null;
-  const canSignOut =
-    !active && signedIn && (provider.auth.canLogout ?? provider.setup?.canAuthenticate);
+  const canSignOut = !active && canLogoutProviderAccount(provider, signedIn);
   const showCallback =
     Boolean(url) && (interaction?.type === "browser" ? interaction.acceptsCallback : !interaction);
   const usesCredentials =

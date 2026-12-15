@@ -2030,14 +2030,14 @@ const UsageHistoryRetentionDays = Schema.Union([
 
 export const OPENAI_MICRO_USD_PER_USD = 1_000_000 as const;
 export const OPENAI_MAX_MONTHLY_SPEND_LIMIT_MICRO_USD = 1_000_000_000_000 as const;
-export const OPENAI_DEFAULT_MONTHLY_SPEND_LIMIT_MICRO_USD = 0 as const;
-export const OPENAI_DEFAULT_BILLING_PERIOD_ANCHOR_DAY = 1 as const;
+const OPENAI_DEFAULT_MONTHLY_SPEND_LIMIT_MICRO_USD = 0 as const;
+const OPENAI_DEFAULT_BILLING_PERIOD_ANCHOR_DAY = 1 as const;
 export const OPENAI_MIN_CONCURRENT_REQUESTS = 1 as const;
 export const OPENAI_MAX_CONCURRENT_REQUESTS = 32 as const;
-export const OPENAI_DEFAULT_MAX_CONCURRENT_REQUESTS = 2 as const;
+const OPENAI_DEFAULT_MAX_CONCURRENT_REQUESTS = 2 as const;
 export const OPENAI_MIN_MAX_OUTPUT_TOKENS = 16 as const;
 export const OPENAI_MAX_MAX_OUTPUT_TOKENS = 128_000 as const;
-export const OPENAI_DEFAULT_MAX_OUTPUT_TOKENS = 4_096 as const;
+const OPENAI_DEFAULT_MAX_OUTPUT_TOKENS = 4_096 as const;
 
 export const OpenAIMonthlySpendLimitMicroUsd = Schema.Int.check(
   Schema.isBetween({

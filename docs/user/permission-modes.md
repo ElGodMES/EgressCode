@@ -57,4 +57,9 @@ approvals for actions that support them.
 Kiro offers only **Supervised** and **Full access**. In **Supervised** Kiro also asks you to
 review a turn's file changes. See [Kiro permissions](./providers-kiro.md#permission-modes).
 
+Direct **OpenAI API** executes Egress Code's workspace tools under the thread's chosen permission
+mode (**Supervised**, **Auto-accept edits**, **Auto** falling back to asking where automatic review
+is unavailable, and **Full access**), and enforces the server's local OpenAI API budget before each
+request. See [OpenAI API](./providers-openai.md).
+
 See the [provider guides](./install.md#providers) for setup and provider-specific limits.

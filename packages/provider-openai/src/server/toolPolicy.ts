@@ -10,7 +10,7 @@ import { mcpToolToOpenAIFunctionTool } from "./mcp.ts";
 
 export const OPENAI_LOCAL_RUN_COMMAND_TOOL = "run_command" as const;
 
-export const OPENAI_LOCAL_RUN_COMMAND_DEFINITION: FunctionTool = {
+const OPENAI_LOCAL_RUN_COMMAND_DEFINITION: FunctionTool = {
   type: "function",
   name: OPENAI_LOCAL_RUN_COMMAND_TOOL,
   description:
@@ -223,7 +223,7 @@ function isLessonWriteBlocked(ctx: OpenAIToolPolicyContext, roles: ReadonlySet<s
   return false;
 }
 
-export function classifyOpenAITool(
+function classifyOpenAITool(
   toolName: string,
   args?: Readonly<Record<string, unknown>>,
 ): OpenAIToolCategory {

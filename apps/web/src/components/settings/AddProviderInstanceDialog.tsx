@@ -40,6 +40,7 @@ import { Badge } from "../ui/badge";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { Input } from "../ui/input";
 import { RadioGroup } from "../ui/radio-group";
+import { Switch } from "../ui/switch";
 import { toastManager } from "../ui/toast";
 import { providerClients } from "./providerDriverMeta";
 import { ProviderAccentColorPicker } from "./ProviderAccentColorPicker";
@@ -201,6 +202,7 @@ export function AddProviderInstanceDialog({
   const [isManualAcpConfiguration, setIsManualAcpConfiguration] = useState(false);
   const [showMoreProviders, setShowMoreProviders] = useState(initialShowMoreProviders);
   const [configByDriver, setConfigByDriver] = useState<Record<string, Record<string, unknown>>>({});
+  const [openAIEnabled, setOpenAIEnabled] = useState(false);
   const [hasAttemptedSubmit, setHasAttemptedSubmit] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [createdInstanceId, setCreatedInstanceId] = useState<ProviderInstanceId | null>(null);
@@ -396,13 +398,15 @@ export function AddProviderInstanceDialog({
     const config =
       driver === "codex"
         ? { ...configByDriver[driver], setupMode: "existing" }
-        : (configByDriver[driver] ?? {});
+        : driver === "openai"
+          ? { ...configByDriver[driver], enabled: openAIEnabled }
+          : (configByDriver[driver] ?? {});
     const hasConfig = Object.keys(config).length > 0;
     const normalizedAccentColor = normalizeProviderAccentColor(accentColor);
 
     const nextInstance: ProviderInstanceConfig = {
       driver,
-      enabled: true,
+      enabled: driver === "openai" ? openAIEnabled : true,
       ...(label.trim().length > 0 ? { displayName: label.trim() } : {}),
       ...(normalizedAccentColor ? { accentColor: normalizedAccentColor } : {}),
       ...(hasConfig ? { config } : {}),
@@ -740,6 +744,30 @@ export function AddProviderInstanceDialog({
 
               {!isAcpRegistry && driverSettingsFields.length > 0 ? (
                 <SettingsGroup variant="plain" className={cn(wizardStep !== 2 && "hidden")}>
+                  {driver === "openai" ? (
+                    <SettingsRow
+                      title={
+                        <label htmlFor="add-provider-openai-enabled">
+                          <T>Enable OpenAI API</T>
+                        </label>
+                      }
+                      description={
+                        <T>
+                          Direct OpenAI API requests bill your API organization or project credits
+                          separately from Codex. Add your API key and raise the $0 monthly limit
+                          after creating this instance.
+                        </T>
+                      }
+                      control={
+                        <Switch
+                          id="add-provider-openai-enabled"
+                          checked={openAIEnabled}
+                          onCheckedChange={(checked) => setOpenAIEnabled(Boolean(checked))}
+                          aria-label={gt("Enable OpenAI API")}
+                        />
+                      }
+                    />
+                  ) : null}
                   <ProviderSettingsForm
                     definition={driverOption}
                     value={configDraft}

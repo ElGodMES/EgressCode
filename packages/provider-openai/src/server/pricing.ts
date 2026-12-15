@@ -5,8 +5,6 @@ import * as Schema from "effect/Schema";
 
 import type { OpenAIModelProfile } from "./catalog.ts";
 
-export { OPENAI_MICRO_USD_PER_USD };
-
 /**
  * Exact BigInt denominator:
  * 1_000_000 (tokens per 1M) * 10_000 (long-context multiplier scale) * 10_000 (cache multiplier scale).

@@ -130,7 +130,7 @@ export function makeAssistantMessageHistoryPayload(text: string): ResponseInputI
   } as unknown as ResponseInputItem;
 }
 
-export function makeAssistantOutputMessageHistoryPayload(
+function makeAssistantOutputMessageHistoryPayload(
   item: ResponseOutputMessage,
 ): ResponseInputItem | null {
   const content: ResponseOutputMessage["content"] = [];
@@ -178,7 +178,7 @@ export function makeFunctionCallHistoryPayload(
   };
 }
 
-export function canonicalizeOpenAIJsonValue(value: unknown): unknown {
+function canonicalizeOpenAIJsonValue(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map((entry) => canonicalizeOpenAIJsonValue(entry));
   }
@@ -200,7 +200,7 @@ export function canonicalizeOpenAIToolArguments(args: Readonly<Record<string, un
   return JSON.stringify(canonicalizeOpenAIJsonValue(args));
 }
 
-export function tryCanonicalizeOpenAIToolArgumentsJson(raw: string): string | null {
+function tryCanonicalizeOpenAIToolArgumentsJson(raw: string): string | null {
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
     return "{}";

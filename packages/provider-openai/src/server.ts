@@ -1,11 +1,9 @@
-export { OPENAI_DRIVER_KIND } from "./client.ts";
 export { OpenAISettings } from "./settings.ts";
 export {
   areOpenAISpendSnapshotsEquivalent,
   buildOpenAIInputTokenCountParams,
   executeGatedOpenAIResponse,
   formatOpenAIBudgetPolicyFingerprint,
-  inferOpenAIWorstCaseCacheWriteTtl,
   makeOpenAIRequestId,
   OpenAIAccounting,
   OpenAIGateError,
@@ -28,21 +26,15 @@ export {
   type OpenAIUnresolvedHoldReason,
   type WithGatedOpenAIGenerationInput,
 } from "./server/accounting.ts";
-export {
-  makeOpenAIAuth,
-  OPENAI_API_KEY_METHOD_ID,
-  type OpenAIAuth,
-  type OpenAIAuthOptions,
-  type OpenAIStoredCredentialVerification,
-  type OpenAIVerifiedConnection,
-  type StoredOpenAICredential,
+export type {
+  OpenAIAuth,
+  OpenAIAuthOptions,
+  OpenAIStoredCredentialVerification,
+  OpenAIVerifiedConnection,
+  StoredOpenAICredential,
 } from "./server/auth.ts";
 export {
-  buildOpenAIModelCapabilities,
-  buildOpenAIModelCatalog,
   getOpenAIModelProfile,
-  isOpenAIModelShutDown,
-  OPENAI_MODEL_PROFILES,
   type OpenAICacheWriteMultipliers,
   type OpenAIDiscoveredModel,
   type OpenAILongContextSurcharge,
@@ -50,12 +42,7 @@ export {
   type OpenAIModelProfile,
   type OpenAIReasoningEffort,
 } from "./server/catalog.ts";
-export {
-  makeOpenAIAdapterV2,
-  OPENAI_PROVIDER_CAPABILITIES_V2,
-  type OpenAIAdapterV2Env,
-  type OpenAIAdapterV2Options,
-} from "./server/adapter.ts";
+export type { OpenAIAdapterV2Env, OpenAIAdapterV2Options } from "./server/adapter.ts";
 export {
   OpenAIProviderHost,
   OpenAIProviderHostError,
@@ -82,11 +69,8 @@ export {
 export {
   buildOpenAIReplayInput,
   collectUnresolvedInterruptedToolCalls,
-  extractOpenAIReplayableOutputItems,
   formatOpenAIHistoryTargetKey,
-  layerInMemoryOpenAIHistoryStore,
   makeAssistantMessageHistoryPayload,
-  makeAssistantOutputMessageHistoryPayload,
   makeFunctionCallHistoryPayload,
   makeFunctionCallOutputHistoryPayload,
   makeReasoningHistoryPayload,
@@ -96,7 +80,6 @@ export {
   OpenAIHistoryItemKind,
   OpenAIHistoryStatus,
   OpenAIHistoryStore,
-  selectCommittedStepReplayEntries,
   type OpenAIExtractedOutputItem,
   type OpenAIHistoryEntry,
   type OpenAIHistoryScope,
@@ -104,12 +87,7 @@ export {
   type OpenAIUnresolvedToolCall,
 } from "./server/history.ts";
 export {
-  DEFAULT_MCP_CONTROL_TIMEOUT_MS,
-  formatMcpToolResultForOpenAI,
   makeOpenAIMcpClient,
-  mcpCredentialsMatch,
-  mcpToolToOpenAIFunctionTool,
-  OPENAI_MCP_PROTOCOL_VERSION,
   OpenAIMcpError,
   OpenAIMcpErrorCode,
   type OpenAIMcpCallToolResult,
@@ -117,19 +95,10 @@ export {
   type OpenAIMcpClientSession,
   type OpenAIMcpToolDefinition,
 } from "./server/mcp.ts";
-export {
-  authorizeOpenAIToolExecution,
-  buildAuthorizedOpenAIFunctionTools,
-  canOfferLocalCommandTool,
-  classifyOpenAITool,
-  evaluateOpenAIToolPolicy,
-  isEffectfulOpenAITool,
-  OPENAI_LOCAL_RUN_COMMAND_DEFINITION,
-  OPENAI_LOCAL_RUN_COMMAND_TOOL,
-  resolveEffectiveOpenAIRuntimeMode,
-  type OpenAIToolCategory,
-  type OpenAIToolPolicyContext,
-  type OpenAIToolPolicyDecision,
+export type {
+  OpenAIToolCategory,
+  OpenAIToolPolicyContext,
+  OpenAIToolPolicyDecision,
 } from "./server/toolPolicy.ts";
 export {
   makeOpenAIDriver,
@@ -143,17 +112,13 @@ export {
   calculateOpenAIReservationUpperBound,
   calculateOpenAIUsageCost,
   microUsdToUsd,
-  normalizeOpenAISdkResponseUsage,
-  normalizeOpenAIUsage,
   normalizeOpenAIUsageTokens,
-  OPENAI_MICRO_USD_PER_USD,
   OpenAICacheWriteTtl,
   OpenAILongContextRateSnapshot,
   OpenAIRateSnapshot,
   resolveUnattributedCacheWriteTtl,
   resolveUtcMonthlyBillingPeriod,
   snapshotOpenAIModelRates,
-  usdToMicroUsdCeil,
   type OpenAICategoryCostMicroUsd,
   type OpenAICostBreakdown,
   type OpenAIUsageNormalizationOptions,
@@ -164,22 +129,14 @@ export {
 } from "./server/pricing.ts";
 export {
   classifyOpenAISdkError,
-  classifyOpenAIStreamFailureCode,
-  countOpenAIInputTokens,
   createOpenAIClient,
-  formatOpenAITargetLabel,
-  isProvenUnsentOpenAISdkError,
   listOpenAIProjectModels,
-  normalizeOpenAIConnectionTarget,
   OPENAI_API_BASE_URL,
-  OPENAI_DEFAULT_TIMEOUT_MS,
   OPENAI_DOCUMENTED_SPEND_LIMIT_CODES,
-  openAIConnectionTargetsEqual,
   OpenAISdkError,
   OpenAISdkFailureKind,
   OpenAISdkTestTransport,
-  validateOpenAIApiKeyFormat,
   type OpenAIConnectionTarget,
   type OpenAIDiscoveredRawModel,
 } from "./server/sdk.ts";
-export { openAIUsageReader, type OpenAIUsageReaderEnv } from "./server/usage.ts";
+export type { OpenAIUsageReaderEnv } from "./server/usage.ts";
