@@ -23,7 +23,7 @@ const activeDiscovery = {
       detail: "Database URL configured",
     },
     { ...available, id: "deepwiki", configStatus: "not_configured" },
-    { ...available, id: "blender", runtimeAvailable: false, configStatus: "unavailable" },
+    { ...available, id: "sculta", runtimeAvailable: false, configStatus: "unavailable" },
   ],
 } satisfies McpServersDiscoveryResult;
 
@@ -38,6 +38,7 @@ describe("McpServersDiscoveryResult", () => {
         { ...available, id: "ponytail" },
         { ...available, id: "playwright" },
         { ...available, id: "superpowers" },
+        { ...available, id: "blender" },
       ],
     };
     expect(decodeDiscovery(legacyDiscovery)).toEqual(activeDiscovery);

@@ -33,7 +33,7 @@ const KNOWN_CATALOG_DESCRIPTIONS = [
     "Read-only Postgres query access via @bytebase/dbhub. Uses DATABASE_URL as the connection string.",
   ),
   msg("Ask questions and read documentation for public repositories indexed on DeepWiki."),
-  msg("3D modeling, scene inspection, and rendering in Blender via mcp-for-blender."),
+  msg("Headless 3D modeling, scene inspection, and rendering in the workspace via sculta-3d."),
 ] as const;
 
 function translateCatalogDescription(description: string, resolve: MFunctionType): string {
@@ -67,11 +67,6 @@ export function mcpServerStatus(
   if (!discoveryItem.runtimeAvailable || discoveryItem.configStatus === "unavailable") {
     if (discoveryItem.detail) {
       return discoveryItem.detail;
-    }
-    if (server.runtime === "uvx") {
-      return resolve(
-        msg("uvx is not available on the server host. Install uv to run this server."),
-      );
     }
     return resolve(
       msg("npx is not available on the server host. Install Node.js to run this server."),

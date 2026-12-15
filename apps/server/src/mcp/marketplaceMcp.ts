@@ -114,17 +114,13 @@ const resolveMarketplaceEnv = Effect.fn("MarketplaceMcp.resolveMarketplaceEnv")(
   {
     readonly env: NodeJS.ProcessEnv;
     readonly npxAvailable: boolean;
-    readonly uvxAvailable: boolean;
-    readonly uvxCommand: string | undefined;
   },
   never,
   FileSystem.FileSystem | Path.Path
 > {
   let effectiveEnv = env;
   let npxPath = yield* resolveCommandPath("npx", { env });
-  let uvxPath = yield* resolveCommandPath("uvx", { env });
   const path = yield* Path.Path;
-  const workingDirectory = yield* HostProcess.WorkingDirectory;
 
   if (npxPath === null) {
     const npxExtraEntries: string[] = [];
@@ -154,40 +150,9 @@ const resolveMarketplaceEnv = Effect.fn("MarketplaceMcp.resolveMarketplaceEnv")(
     }
   }
 
-  if (uvxPath === null) {
-    const uvxExtraEntries: string[] = [];
-    if (platform === "win32") {
-      const userProfile = readEnvMatch(env, ["USERPROFILE"], platform)?.value;
-      if (userProfile !== undefined) {
-        uvxExtraEntries.push(path.join(userProfile, ".local", "bin"));
-        uvxExtraEntries.push(path.join(userProfile, ".cargo", "bin"));
-      }
-      const localAppData = readEnvMatch(env, ["LOCALAPPDATA"], platform)?.value;
-      if (localAppData !== undefined) {
-        uvxExtraEntries.push(path.join(localAppData, "Microsoft", "WinGet", "Links"));
-      }
-    } else {
-      const home = readEnvMatch(env, ["HOME"], platform)?.value;
-      if (home !== undefined) {
-        uvxExtraEntries.push(path.join(home, ".local", "bin"));
-        uvxExtraEntries.push(path.join(home, ".cargo", "bin"));
-      }
-      if (platform === "darwin") {
-        uvxExtraEntries.push("/opt/homebrew/bin");
-      }
-    }
-
-    const uvxEnv = augmentPathEnv(env, uvxExtraEntries, platform);
-    if (uvxEnv !== undefined) {
-      uvxPath = yield* resolveCommandPath("uvx", { env: uvxEnv });
-    }
-  }
-
   return {
     env: effectiveEnv,
     npxAvailable: npxPath !== null,
-    uvxAvailable: uvxPath !== null,
-    uvxCommand: uvxPath !== null ? path.resolve(workingDirectory, uvxPath) : undefined,
   };
 });
 
@@ -300,12 +265,9 @@ const makeMarketplaceMcp = Effect.gen(function* () {
       if (scopedIds.length === 0) return [];
 
       const platform = yield* HostProcess.Platform;
-      const {
-        env: effectiveEnv,
-        npxAvailable,
-        uvxAvailable,
-        uvxCommand,
-      } = yield* provideFsPath(resolveMarketplaceEnv(input.env, platform));
+      const { env: effectiveEnv, npxAvailable } = yield* provideFsPath(
+        resolveMarketplaceEnv(input.env, platform),
+      );
 
       const needsPostgres = scopedIds.includes("postgres");
       const postgres = needsPostgres
@@ -330,8 +292,6 @@ const makeMarketplaceMcp = Effect.gen(function* () {
         env: effectiveEnv,
         platform,
         npxAvailable,
-        uvxAvailable,
-        uvxCommand,
         credentials,
         postgresConfigPath:
           npxAvailable && postgres?.value !== undefined ? yield* postgresConfigPath : undefined,
@@ -358,11 +318,9 @@ const makeMcpServersDiscovery = Effect.gen(function* () {
       const settings = yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => null));
       const platform = yield* HostProcess.Platform;
       const env = yield* HostProcess.Environment;
-      const {
-        env: effectiveEnv,
-        npxAvailable,
-        uvxAvailable,
-      } = yield* provideFsPath(resolveMarketplaceEnv(env, platform));
+      const { env: effectiveEnv, npxAvailable } = yield* provideFsPath(
+        resolveMarketplaceEnv(env, platform),
+      );
 
       const postgres = yield* resolvePostgresCredential({
         settings,
@@ -388,14 +346,6 @@ const makeMcpServersDiscovery = Effect.gen(function* () {
                 : "not_configured",
             credentialSource: postgres.source,
             ...(detail !== undefined ? { detail } : {}),
-          };
-        }
-        if (server.runtime === "uvx") {
-          return {
-            id: server.id,
-            runtimeAvailable: uvxAvailable,
-            configStatus: uvxAvailable ? "ready" : "unavailable",
-            credentialSource: "none",
           };
         }
         const runtimeAvailable = server.runtime === "embedded" || npxAvailable;

@@ -1,6 +1,6 @@
 import type { McpMarketplaceServerId } from "@egresscode/contracts";
 
-export type McpMarketplaceServerRuntime = "npx" | "uvx" | "embedded";
+export type McpMarketplaceServerRuntime = "npx" | "embedded";
 
 export interface McpMarketplaceServer {
   readonly id: McpMarketplaceServerId;
@@ -26,7 +26,6 @@ export interface McpMarketplaceResolvedCredentials {
 export interface MarketplaceHelperOptions {
   readonly platform?: NodeJS.Platform | undefined;
   readonly npxAvailable?: boolean | undefined;
-  readonly uvxAvailable?: boolean | undefined;
 }
 
 export interface OpenCodeMarketplaceMcpServer {
@@ -60,12 +59,13 @@ export const MCP_MARKETPLACE_SERVERS: readonly McpMarketplaceServer[] = [
     runtime: "npx",
   },
   {
-    id: "blender",
-    name: "Blender",
-    description: "3D modeling, scene inspection, and rendering in Blender via mcp-for-blender.",
-    command: "uvx",
-    args: ["mcp-for-blender"],
-    runtime: "uvx",
+    id: "sculta",
+    name: "Sculta",
+    description:
+      "Headless 3D modeling, scene inspection, and rendering in the workspace via sculta-3d.",
+    command: "npx",
+    args: ["-y", "-p", "sculta-3d@0.4.7", "sculta-mcp"],
+    runtime: "npx",
   },
 ];
 
@@ -78,7 +78,7 @@ export const CORE_DEV_MCP_MARKETPLACE_IDS: readonly McpMarketplaceServerId[] = [
 export const HEAVY_SPECIALIZED_MCP_MARKETPLACE_IDS: readonly McpMarketplaceServerId[] = [
   "postgres",
   "deepwiki",
-  "blender",
+  "sculta",
 ];
 
 export interface McpMarketplaceScopeInput {
@@ -260,7 +260,7 @@ function buildSpawnEnv(
 /**
  * Stdio servers a turn should start. Unknown ids are ignored. When `npxAvailable` is false,
  * npx-backed entries are skipped while embedded entries remain available. Postgres requires a
- * credential from settings or environment.
+ * credential from settings or environment, and Sculta requires a non-blank workspace cwd.
  */
 export function marketplaceStdioServers(
   input: {
@@ -269,8 +269,6 @@ export function marketplaceStdioServers(
     readonly env?: MarketplaceEnv | undefined;
     readonly platform?: NodeJS.Platform | undefined;
     readonly npxAvailable?: boolean | undefined;
-    readonly uvxAvailable?: boolean | undefined;
-    readonly uvxCommand?: string | undefined;
     readonly credentials?: McpMarketplaceResolvedCredentials | undefined;
     readonly postgresConfigPath?: string | undefined;
   } & McpMarketplaceScopeInput,
@@ -283,11 +281,7 @@ export function marketplaceStdioServers(
     const server = MCP_MARKETPLACE_SERVER_BY_ID.get(id);
     if (server === undefined) continue;
     if (server.runtime === "npx" && input.npxAvailable === false) continue;
-    if (server.runtime === "uvx" && input.uvxAvailable === false) continue;
-    const command =
-      server.runtime === "uvx" && input.uvxCommand?.trim()
-        ? input.uvxCommand.trim()
-        : resolveMarketplaceCommand(server.command, platform);
+    const command = resolveMarketplaceCommand(server.command, platform);
     if (id === "postgres") {
       const url = resolvePostgresUrl(env, platform, input.credentials);
       if (url === undefined || input.postgresConfigPath === undefined) continue;
@@ -297,6 +291,17 @@ export function marketplaceStdioServers(
         args: [...server.args, "--config", input.postgresConfigPath],
         runtime: server.runtime,
         env: buildSpawnEnv(env, platform, { DSN: url, DATABASE_URL: url }),
+      });
+      continue;
+    }
+    if (id === "sculta") {
+      const workspaceRoot = input.cwd?.trim();
+      if (!workspaceRoot) continue;
+      servers.push({
+        id,
+        command,
+        args: [...server.args, "--root", workspaceRoot],
+        runtime: server.runtime,
       });
       continue;
     }
@@ -320,7 +325,6 @@ function availableForHelper(
 ): readonly MarketplaceStdioServer[] {
   return servers.filter((server) => {
     if (server.runtime === "npx" && options?.npxAvailable === false) return false;
-    if (server.runtime === "uvx" && options?.uvxAvailable === false) return false;
     return true;
   });
 }

@@ -398,12 +398,15 @@ describe("source control host search items", () => {
 });
 
 describe("MCP server search items", () => {
-  it.each(["filesystem", "memory"])("does not find retired MCP servers for %s", (query) => {
-    expect(searchSettings(query).map((item) => item.id)).not.toContain("mcp-servers");
-  });
+  it.each(["filesystem", "memory", "blender", "uvx"])(
+    "does not find retired MCP servers for %s",
+    (query) => {
+      expect(searchSettings(query).map((item) => item.id)).not.toContain("mcp-servers");
+    },
+  );
 
   it("routes MCP server searches to Providers & tools", () => {
-    for (const query of ["mcp", "marketplace", "postgres", "deepwiki", "blender"]) {
+    for (const query of ["mcp", "marketplace", "postgres", "deepwiki", "sculta", "sculta-3d"]) {
       const results = searchSettings(query);
       expect(results).toContainEqual(
         expect.objectContaining({
@@ -428,7 +431,7 @@ describe("MCP server search items", () => {
   });
 
   it("does not match retired marketplace servers", () => {
-    for (const query of ["filesystem", "memory", "ponytail", "superpowers"]) {
+    for (const query of ["filesystem", "memory", "ponytail", "superpowers", "blender"]) {
       expect(searchSettings(query)).not.toContainEqual(
         expect.objectContaining({ id: "mcp-servers" }),
       );

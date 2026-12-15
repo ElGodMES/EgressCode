@@ -58,7 +58,7 @@ const ICON_SIZE = Platform.OS === "android" ? 20 : 18;
 const SERVER_SYMBOLS: Readonly<Record<McpMarketplaceServerId, AppSymbolName>> = {
   postgres: "internaldrive",
   deepwiki: "globe",
-  blender: "cube",
+  sculta: "cube",
 };
 
 const saveFailure = (result: Parameters<typeof squashAtomCommandFailure>[0]) => {

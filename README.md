@@ -193,12 +193,12 @@ Manage every local and remote harness from one place without token markups:
 
 Keep tools, secrets, checkpoints, and pull requests tightly integrated:
 
-- **Built-in MCP servers marketplace.** Enable **Postgres**, **DeepWiki**, and **Blender** in **Settings → Providers & tools**, alongside the shared **Agent browser access** toggle ([MCP marketplace](./docs/user/mcp-marketplace.md)).
+- **Built-in MCP servers marketplace.** Enable **Postgres**, **DeepWiki**, and **Sculta** in **Settings → Providers & tools**, alongside the shared **Agent browser access** toggle ([MCP marketplace](./docs/user/mcp-marketplace.md)).
 - **Per-turn hidden Git checkpoints:** Every turn captures an automatic checkpoint for instant diff inspection and rollback.
 - **6-forge source control, Linear, and 1Password:** Commit, push, open PRs, and watch PR checks across **GitHub**, **GitLab**, **Bitbucket**, **Azure DevOps**, **Forgejo**, and **GitCafe** ([source control](./docs/user/source-control.md)), link **Linear** issues, resolve secrets via **1Password** ([secrets](./docs/user/secrets.md)), and enforce granular [permission modes](./docs/user/permission-modes.md).
 
 <p align="center">
-  <img src="./.github/readme/mcp-servers.webp" width="880" alt="MCP servers list with Postgres, DeepWiki, and Blender enabled above a separate Agent browser access toggle." />
+  <img src="./.github/readme/mcp-servers.webp" width="880" alt="MCP servers list with Sculta enabled and Postgres and DeepWiki off, above a separate enabled Agent browser access toggle." />
   <br />
   <sub>Toggle built-in MCP servers for an environment, with shared <code>Agent browser access</code> configured separately below.</sub>
 </p>
@@ -264,7 +264,7 @@ See the [MCP marketplace](./docs/user/mcp-marketplace.md) for configuration and 
 
 - **[DBHub](https://github.com/bytebase/dbhub)** (`@bytebase/dbhub`, Bytebase, MIT) — read-only Postgres database MCP server.
 - **[DeepWiki](https://deepwiki.com)** (`https://mcp.deepwiki.com/mcp`) and **[mcp-remote](https://github.com/punkpeye/mcp-remote)** (`mcp-remote`, Glen Maddern, MIT) — public repository documentation and Q&A over remote MCP.
-- **[MCP for Blender](https://github.com/ahujasid/mcp-for-blender)** (`mcp-for-blender`, Siddharth Ahuja, GPL-3.0-or-later) — 3D modeling, scene inspection, and rendering in Blender via `uvx`.
+- **[Sculta](https://github.com/wrong-nebula/sculta)** (`sculta-3d`, wrong-nebula, GPL-3.0-or-later) — headless 3D modeling, scene inspection, rendering, and mesh export via `npx`.
 
 ### Protocols & Open-Source Components
 

@@ -3163,6 +3163,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
             "github",
             "filesystem",
             "memory",
+            "blender",
             "postgres",
             "postgres",
             "bogus",
@@ -3177,6 +3178,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           const updated = yield* serverSettings.updateSettings({ enabledMcpMarketplaceIds });
           assert.deepEqual(updated.enabledMcpMarketplaceIds, ["postgres"]);
           assert.equal(yield* fileSystem.readFileString(config.settingsPath), raw);
+
+          const withSculta = yield* serverSettings.updateSettings({
+            enabledMcpMarketplaceIds: ["blender", "sculta", "postgres", "sculta"],
+          });
+          assert.deepEqual(withSculta.enabledMcpMarketplaceIds, ["sculta", "postgres"]);
         }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
     );
 

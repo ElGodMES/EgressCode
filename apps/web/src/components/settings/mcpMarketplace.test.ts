@@ -16,7 +16,7 @@ describe("toggleMcpMarketplaceServer", () => {
 
   it("disables a server and deduplicates without dropping unrelated ids", () => {
     expect(
-      toggleMcpMarketplaceServer(["blender", "deepwiki", "custom", "deepwiki"], "blender", false),
+      toggleMcpMarketplaceServer(["sculta", "deepwiki", "custom", "deepwiki"], "sculta", false),
     ).toEqual(["deepwiki", "custom"]);
   });
 
@@ -30,6 +30,7 @@ describe("toggleMcpMarketplaceServer", () => {
         "superpowers",
         "filesystem",
         "memory",
+        "blender",
         "postgres",
         "unknown",
         "postgres",
@@ -38,7 +39,7 @@ describe("toggleMcpMarketplaceServer", () => {
     expect(MCP_MARKETPLACE_SERVERS.map((server) => server.id)).toEqual([
       "postgres",
       "deepwiki",
-      "blender",
+      "sculta",
     ]);
   });
 });

@@ -30,46 +30,57 @@ const decodeServerSettings = Schema.decodeSync(ServerSettings);
 
 describe("marketplaceStdioServers", () => {
   it("starts active servers as cataloged and ignores retired IDs", () => {
+    const workspace = "/workspace/my 3d project";
+    const expectedScultaArgs = ["-y", "-p", "sculta-3d@0.4.7", "sculta-mcp", "--root", workspace];
+    const expectedDeepWikiArgs = ["-y", "mcp-remote@0.17.2", "https://mcp.deepwiki.com/mcp"];
     const servers = marketplaceStdioServers({
       enabledIds: [
         "filesystem",
         "playwright",
         "blender",
+        "sculta",
         "memory",
         "deepwiki",
         "ponytail",
         "superpowers",
-        "blender",
+        "sculta",
         "missing",
       ],
-      cwd: "/workspace",
+      cwd: workspace,
       platform: "linux",
     });
-    expect(servers.map((server) => server.id)).toEqual(["blender", "deepwiki"]);
-    expect(servers[0]?.args).toEqual(["mcp-for-blender"]);
-    expect(claudeMarketplaceMcpServers(servers).blender).toMatchObject({
+    expect(servers.map((server) => server.id)).toEqual(["sculta", "deepwiki"]);
+    expect(servers[0]?.args).toEqual(expectedScultaArgs);
+    expect(claudeMarketplaceMcpServers(servers).sculta).toMatchObject({
       type: "stdio",
-      command: "uvx",
+      command: "npx",
+      args: expectedScultaArgs,
     });
     expect(cursorMarketplaceMcpServers(servers).deepwiki?.command).toBe("npx");
-    expect(codexMarketplaceConfig(servers)["mcp_servers.deepwiki"]?.args).toEqual([
-      "-y",
-      "mcp-remote@0.17.2",
-      "https://mcp.deepwiki.com/mcp",
-    ]);
+    expect(codexMarketplaceConfig(servers)["mcp_servers.sculta"]?.args).toEqual(expectedScultaArgs);
+    expect(codexMarketplaceConfig(servers)["mcp_servers.deepwiki"]?.args).toEqual(
+      expectedDeepWikiArgs,
+    );
+    expect(acpMarketplaceMcpServers(servers)[0]).toEqual({
+      type: "stdio",
+      name: "sculta",
+      command: "npx",
+      args: expectedScultaArgs,
+      env: [],
+    });
     expect(acpMarketplaceMcpServers(servers)[1]).toEqual({
       type: "stdio",
       name: "deepwiki",
       command: "npx",
-      args: ["-y", "mcp-remote@0.17.2", "https://mcp.deepwiki.com/mcp"],
+      args: expectedDeepWikiArgs,
       env: [],
     });
     expect(openCodeMarketplaceMcpServers(servers)).toEqual([
       {
-        name: "blender",
+        name: "sculta",
         config: {
           type: "local",
-          command: ["uvx", "mcp-for-blender"],
+          command: ["npx", ...expectedScultaArgs],
           enabled: true,
         },
       },
@@ -77,24 +88,61 @@ describe("marketplaceStdioServers", () => {
         name: "deepwiki",
         config: {
           type: "local",
-          command: ["npx", "-y", "mcp-remote@0.17.2", "https://mcp.deepwiki.com/mcp"],
+          command: ["npx", ...expectedDeepWikiArgs],
           enabled: true,
         },
       },
     ]);
   });
 
-  it("preserves a resolved Windows uvx executable in Claude's configuration", () => {
-    const uvxCommand = "C:\\Users\\alice\\.local\\bin\\uvx.exe";
+  it("passes Windows workspace paths with spaces to Sculta as one discrete --root arg using npx.cmd", () => {
+    const workspace = "C:\\Users\\Alice Smith\\My 3D Project";
     const servers = marketplaceStdioServers({
-      enabledIds: ["blender"],
-      cwd: null,
+      enabledIds: ["sculta"],
+      cwd: workspace,
       platform: "win32",
-      uvxCommand,
     });
-    expect(claudeMarketplaceMcpServers(servers, { platform: "win32" }).blender?.command).toBe(
-      uvxCommand,
-    );
+    const expectedArgs = ["-y", "-p", "sculta-3d@0.4.7", "sculta-mcp", "--root", workspace];
+    expect(servers).toEqual([
+      {
+        id: "sculta",
+        command: "npx.cmd",
+        args: expectedArgs,
+        runtime: "npx",
+      },
+    ]);
+    expect(claudeMarketplaceMcpServers(servers, { platform: "win32" }).sculta).toEqual({
+      type: "stdio",
+      command: "npx.cmd",
+      args: expectedArgs,
+    });
+    expect(cursorMarketplaceMcpServers(servers, { platform: "win32" }).sculta).toEqual({
+      command: "npx.cmd",
+      args: expectedArgs,
+    });
+    expect(codexMarketplaceConfig(servers, { platform: "win32" })["mcp_servers.sculta"]).toEqual({
+      command: "npx.cmd",
+      args: expectedArgs,
+    });
+    expect(acpMarketplaceMcpServers(servers, { platform: "win32" })).toEqual([
+      {
+        type: "stdio",
+        name: "sculta",
+        command: "npx.cmd",
+        args: expectedArgs,
+        env: [],
+      },
+    ]);
+    expect(openCodeMarketplaceMcpServers(servers, { platform: "win32" })).toEqual([
+      {
+        name: "sculta",
+        config: {
+          type: "local",
+          command: ["npx.cmd", ...expectedArgs],
+          enabled: true,
+        },
+      },
+    ]);
   });
 
   it("emits npx.cmd on win32 and npx on POSIX across all provider helpers", () => {
@@ -143,7 +191,7 @@ describe("marketplaceStdioServers", () => {
 
   it("returns no npx-backed servers and empty provider configs when npxAvailable is false", () => {
     const servers = marketplaceStdioServers({
-      enabledIds: ["deepwiki", "postgres"],
+      enabledIds: ["deepwiki", "postgres", "sculta"],
       cwd: "/repo",
       platform: "linux",
       npxAvailable: false,
@@ -161,14 +209,15 @@ describe("marketplaceStdioServers", () => {
 
   it("skips retired marketplace IDs and requires npx for the remaining servers", () => {
     const input = {
-      enabledIds: ["ponytail", "playwright", "superpowers", "deepwiki"],
-      cwd: null,
+      enabledIds: ["ponytail", "playwright", "superpowers", "blender", "deepwiki", "sculta"],
+      cwd: "/workspace",
       platform: "linux",
     } as const;
 
     expect(marketplaceStdioServers({ ...input, npxAvailable: false })).toEqual([]);
     expect(marketplaceStdioServers(input).map((server) => [server.id, server.args])).toEqual([
       ["deepwiki", ["-y", "mcp-remote@0.17.2", "https://mcp.deepwiki.com/mcp"]],
+      ["sculta", ["-y", "-p", "sculta-3d@0.4.7", "sculta-mcp", "--root", "/workspace"]],
     ]);
   });
 
@@ -221,35 +270,19 @@ describe("marketplaceStdioServers", () => {
     expect(MCP_MARKETPLACE_SERVERS.map((server) => server.id)).toEqual([
       "postgres",
       "deepwiki",
-      "blender",
+      "sculta",
     ]);
   });
 
-  it("gates uvx-backed servers on uvxAvailable independently of npxAvailable", () => {
-    const withUvxOnly = marketplaceStdioServers({
-      enabledIds: ["deepwiki", "blender"],
-      cwd: null,
-      platform: "linux",
-      npxAvailable: false,
-      uvxAvailable: true,
-    });
-    expect(withUvxOnly).toEqual([
-      {
-        id: "blender",
-        command: "uvx",
-        args: ["mcp-for-blender"],
-        runtime: "uvx",
-      },
-    ]);
-
-    const withoutUvx = marketplaceStdioServers({
-      enabledIds: ["deepwiki", "blender"],
-      cwd: null,
-      platform: "linux",
-      npxAvailable: true,
-      uvxAvailable: false,
-    });
-    expect(withoutUvx.map((server) => server.id)).toEqual(["deepwiki"]);
+  it("skips Sculta when cwd is null or blank without affecting other servers", () => {
+    for (const cwd of [null, "", "   "]) {
+      const servers = marketplaceStdioServers({
+        enabledIds: ["deepwiki", "sculta"],
+        cwd,
+        platform: "linux",
+      });
+      expect(servers.map((server) => server.id)).toEqual(["deepwiki"]);
+    }
   });
 
   it("prefers explicit credentials over environment variables and falls back when blank", () => {
@@ -399,7 +432,7 @@ describe("marketplaceStdioServers", () => {
   });
 
   it("normalizes and toggles enabled MCP marketplace IDs", () => {
-    const retired = ["filesystem", "memory", "playwright", "ponytail", "superpowers"];
+    const retired = ["filesystem", "memory", "playwright", "ponytail", "superpowers", "blender"];
     expect(normalizeEnabledMcpMarketplaceIds(undefined)).toEqual([]);
     expect(normalizeEnabledMcpMarketplaceIds([...retired, "github"])).toEqual([]);
     expect(normalizeEnabledMcpMarketplaceIds(["postgres", ...retired, "postgres"])).toEqual([
@@ -416,7 +449,7 @@ describe("marketplaceStdioServers", () => {
       "deepwiki",
     ]);
     expect(
-      toggleMcpMarketplaceServer(["blender", "deepwiki", "custom", "deepwiki"], "blender", false),
+      toggleMcpMarketplaceServer(["sculta", "deepwiki", "custom", "deepwiki"], "sculta", false),
     ).toEqual(["deepwiki", "custom"]);
   });
 });
@@ -540,9 +573,12 @@ describe("scopeEnabledMcpMarketplaceIds", () => {
 
   it("ignores retired marketplace IDs when applying role scope", () => {
     expect(
-      scopeEnabledMcpMarketplaceIds(["filesystem", "memory", "ponytail", "superpowers"], {
-        role: "coder",
-      }),
+      scopeEnabledMcpMarketplaceIds(
+        ["filesystem", "memory", "ponytail", "superpowers", "blender"],
+        {
+          role: "coder",
+        },
+      ),
     ).toEqual([]);
   });
 
@@ -551,14 +587,14 @@ describe("scopeEnabledMcpMarketplaceIds", () => {
       scopeEnabledMcpMarketplaceIds(allIds, {
         subagent: true,
         role: "coder",
-        allowedMarketplaceIds: ["deepwiki", "postgres"],
+        allowedMarketplaceIds: ["deepwiki", "postgres", "sculta"],
       }),
-    ).toEqual(["postgres", "deepwiki"]);
+    ).toEqual(["postgres", "deepwiki", "sculta"]);
     expect(
-      scopeEnabledMcpMarketplaceIds(["deepwiki", "ponytail"], {
+      scopeEnabledMcpMarketplaceIds(["deepwiki", "ponytail", "blender"], {
         subagent: true,
         role: "coder",
-        allowedMarketplaceIds: ["deepwiki", "postgres"],
+        allowedMarketplaceIds: ["deepwiki", "postgres", "sculta"],
       }),
     ).toEqual(["deepwiki"]);
     expect(
@@ -587,8 +623,8 @@ describe("scopeEnabledMcpMarketplaceIds", () => {
       postgresConfigPath: "/tmp/dbhub.toml",
       subagent: true,
       role: "coder",
-      allowedMarketplaceIds: ["deepwiki", "postgres"],
+      allowedMarketplaceIds: ["deepwiki", "postgres", "sculta"],
     });
-    expect(servers.map((server) => server.id)).toEqual(["postgres", "deepwiki"]);
+    expect(servers.map((server) => server.id)).toEqual(["postgres", "deepwiki", "sculta"]);
   });
 });

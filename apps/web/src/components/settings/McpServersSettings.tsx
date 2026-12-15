@@ -63,7 +63,7 @@ interface PendingToggleState {
 const SERVER_ICONS: Readonly<Record<McpMarketplaceServerId, ServerIconComponent>> = {
   postgres: DatabaseIcon,
   deepwiki: GlobeIcon,
-  blender: BoxIcon,
+  sculta: BoxIcon,
 };
 
 function isConfigurableServerId(id: McpMarketplaceServerId): id is ConfigurableMcpServerId {

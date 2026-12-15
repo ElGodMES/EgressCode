@@ -4,7 +4,7 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { SettingsSecretValue } from "./settingsSecretValue.ts";
 
-export const McpMarketplaceServerId = Schema.Literals(["postgres", "deepwiki", "blender"]);
+export const McpMarketplaceServerId = Schema.Literals(["postgres", "deepwiki", "sculta"]);
 export type McpMarketplaceServerId = typeof McpMarketplaceServerId.Type;
 
 const McpMarketplaceCredential = Schema.optionalKey(SettingsSecretValue).pipe(

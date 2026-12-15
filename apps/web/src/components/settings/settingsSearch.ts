@@ -1203,7 +1203,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/providers",
     scope: "environment-defaults",
     searchTerms: [
-      "mcp server marketplace install tools stdio npx uvx catalog postgres dbhub deepwiki blender 3d docs",
+      "mcp server marketplace install tools stdio npx catalog postgres dbhub deepwiki sculta sculta-3d 3d modeling docs",
     ],
   },
   {

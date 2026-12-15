@@ -8,7 +8,7 @@ import {
   codexMarketplaceConfig,
   openCodeMarketplaceMcpServers,
 } from "@egresscode/shared/mcpMarketplace";
-import { CommandResolutionCache, resolveCommandPath } from "@egresscode/shared/shell";
+import { CommandResolutionCache } from "@egresscode/shared/shell";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -38,8 +38,6 @@ const withHarness = Effect.fn("marketplaceMcp.test.withHarness")(function* <A, E
     readonly platform?: NodeJS.Platform;
     readonly extraEnv?: NodeJS.ProcessEnv;
     readonly binFiles?: ReadonlyArray<string>;
-    readonly workingDirectory?: string;
-    readonly fileSystemOverride?: FileSystem.FileSystem;
     readonly secretValues?: Readonly<Record<string, string>>;
     readonly failConfigCreation?: boolean;
   },
@@ -76,7 +74,7 @@ const withHarness = Effect.fn("marketplaceMcp.test.withHarness")(function* <A, E
                 directory: path.join(binDir, "missing"),
               }),
           }
-        : (input.fileSystemOverride ?? fileSystem),
+        : fileSystem,
     ),
     Layer.succeed(Path.Path, path),
     makeSecretResolver(input.secretValues ?? {}),
@@ -91,7 +89,6 @@ const withHarness = Effect.fn("marketplaceMcp.test.withHarness")(function* <A, E
     Effect.provide(serviceLayer),
     Effect.provideService(HostProcess.Platform, platform),
     Effect.provideService(HostProcess.Environment, env),
-    Effect.provideService(HostProcess.WorkingDirectory, input.workingDirectory ?? binDir),
     Effect.provideService(HostProcess.ExecutablePath, path.join(binDir, "node")),
     Effect.provideService(CommandResolutionCache, new Map()),
   );
@@ -105,13 +102,22 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
         extraEnv: { SystemRoot: "C:\\Windows" },
         binFiles: ["npx.cmd"],
         settings: {
-          enabledMcpMarketplaceIds: ["deepwiki"],
+          enabledMcpMarketplaceIds: ["deepwiki", "sculta"],
         },
       },
       ({ env, marketplace, discovery }) =>
         Effect.gen(function* () {
+          const workspace = "C:\\Users\\Alice Smith\\My 3D Repo";
+          const expectedScultaArgs = [
+            "-y",
+            "-p",
+            "sculta-3d@0.4.7",
+            "sculta-mcp",
+            "--root",
+            workspace,
+          ];
           const servers = yield* marketplace.servers({
-            cwd: "C:\\repo",
+            cwd: workspace,
             env,
           });
           assert.deepEqual(
@@ -126,12 +132,35 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
                 command: "npx.cmd",
                 args: ["-y", "mcp-remote@0.17.2", "https://mcp.deepwiki.com/mcp"],
               },
+              {
+                id: "sculta",
+                command: "npx.cmd",
+                args: expectedScultaArgs,
+              },
             ],
+          );
+
+          assert.deepEqual(claudeMarketplaceMcpServers(servers, { platform: "win32" }).sculta, {
+            type: "stdio",
+            command: "npx.cmd",
+            args: expectedScultaArgs,
+          });
+          assert.deepEqual(
+            codexMarketplaceConfig(servers, { platform: "win32" })["mcp_servers.sculta"],
+            {
+              command: "npx.cmd",
+              args: expectedScultaArgs,
+            },
+          );
+          assert.deepEqual(
+            openCodeMarketplaceMcpServers(servers, { platform: "win32" })[1]?.config.command,
+            ["npx.cmd", ...expectedScultaArgs],
           );
 
           const result = yield* discovery.discover;
           assert.isTrue(result.npxAvailable);
           assert.equal(result.servers.find((s) => s.id === "deepwiki")?.configStatus, "ready");
+          assert.equal(result.servers.find((s) => s.id === "sculta")?.configStatus, "ready");
         }),
     ),
   );
@@ -144,7 +173,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
           platform: "linux",
           binFiles: [],
           settings: {
-            enabledMcpMarketplaceIds: ["deepwiki", "postgres"],
+            enabledMcpMarketplaceIds: ["deepwiki", "postgres", "sculta"],
             mcpMarketplaceCredentials: {
               postgresDatabaseUrl: "postgres://ro:pw@localhost:5432/app",
             },
@@ -170,192 +199,119 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
               [
                 { id: "postgres", runtimeAvailable: false, configStatus: "unavailable" },
                 { id: "deepwiki", runtimeAvailable: false, configStatus: "unavailable" },
-                { id: "blender", runtimeAvailable: false, configStatus: "unavailable" },
+                { id: "sculta", runtimeAvailable: false, configStatus: "unavailable" },
               ],
             );
-            const blender = result.servers.find((item) => item.id === "blender");
-            assert.isDefined(blender);
-            assert.isFalse("detail" in blender!);
+            const sculta = result.servers.find((item) => item.id === "sculta");
+            assert.isDefined(sculta);
+            assert.isFalse("detail" in sculta!);
             assert.notInclude(JSON.stringify(result), "postgres://ro:pw@localhost:5432/app");
           }),
       ),
   );
 
-  it.effect("resolves blender when uvx is available even if npx is missing", () =>
+  it.effect("does not resolve Sculta when only uvx is on PATH and npx is missing", () =>
     withHarness(
       {
         platform: "linux",
         binFiles: ["uvx"],
         settings: {
-          enabledMcpMarketplaceIds: ["deepwiki", "blender"],
-        },
-      },
-      ({ env, binDir, marketplace, discovery }) =>
-        Effect.gen(function* () {
-          const path = yield* Path.Path;
-          const servers = yield* marketplace.servers({ cwd: "/workspace", env });
-          assert.deepEqual(servers, [
-            {
-              id: "blender",
-              command: path.join(binDir, "uvx"),
-              args: ["mcp-for-blender"],
-              runtime: "uvx",
-            },
-          ]);
-
-          const result = yield* discovery.discover;
-          assert.isFalse(result.npxAvailable);
-          const blender = result.servers.find((item) => item.id === "blender");
-          assert.deepEqual(blender, {
-            id: "blender",
-            runtimeAvailable: true,
-            configStatus: "ready",
-            credentialSource: "none",
-          });
-        }),
-    ),
-  );
-
-  it.effect("resolves Blender's provider command when uvx is only in the Windows user bin", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const userProfile = yield* fs.makeTempDirectoryScoped({ prefix: "ec-mcp-profile-" });
-      const userBin = path.join(userProfile, ".local", "bin");
-      const expectedUvxExePath = path.join(userBin, "uvx.exe");
-      yield* fs.makeDirectory(userBin, { recursive: true });
-      yield* fs.writeFileString(expectedUvxExePath, "");
-
-      yield* withHarness(
-        {
-          platform: "win32",
-          extraEnv: { USERPROFILE: userProfile, SystemRoot: "C:\\Windows" },
-          settings: { enabledMcpMarketplaceIds: ["blender"] },
-        },
-        ({ env, binDir, marketplace, discovery }) =>
-          Effect.gen(function* () {
-            const result = yield* discovery.discover;
-            assert.deepEqual(
-              result.servers.find((item) => item.id === "blender"),
-              {
-                id: "blender",
-                runtimeAvailable: true,
-                configStatus: "ready",
-                credentialSource: "none",
-              },
-            );
-
-            const servers = yield* marketplace.servers({ cwd: "C:\\repo", env });
-            const command = claudeMarketplaceMcpServers(servers, { platform: "win32" }).blender!
-              .command;
-            const resolvedCommand = yield* resolveCommandPath(command, {
-              env: { PATH: binDir, SystemRoot: "C:\\Windows" },
-            });
-            assert.equal(resolvedCommand?.toLowerCase(), expectedUvxExePath.toLowerCase());
-            assert.equal(command.toLowerCase(), expectedUvxExePath.toLowerCase());
-            assert.equal(servers.find((server) => server.id === "blender")?.command, command);
-            assert.equal(
-              codexMarketplaceConfig(servers, { platform: "win32" })["mcp_servers.blender"]
-                ?.command,
-              command,
-            );
-            assert.deepEqual(
-              openCodeMarketplaceMcpServers(servers, { platform: "win32" })[0]?.config.command,
-              [command, "mcp-for-blender"],
-            );
-          }),
-      );
-    }),
-  );
-
-  it.effect("resolves uvx on a relative Windows PATH for providers in another cwd", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const serverCwd = yield* fs.makeTempDirectoryScoped({ prefix: "ec-mcp-server-" });
-      const projectCwd = yield* fs.makeTempDirectoryScoped({ prefix: "ec-mcp-project-" });
-      const toolsDir = path.join(serverCwd, "local-tools");
-      const expectedCommand = path.join(toolsDir, "uvx.exe");
-      yield* fs.makeDirectory(toolsDir);
-      yield* fs.writeFileString(expectedCommand, "");
-
-      const fileSystemAt = (cwd: string): FileSystem.FileSystem => ({
-        ...fs,
-        // PATHEXT probing uses ".EXE", even when running this fixture on a case-sensitive host.
-        stat: (candidate) => fs.stat(path.resolve(cwd, candidate).replace(/\.EXE$/, ".exe")),
-      });
-
-      yield* withHarness(
-        {
-          platform: "win32",
-          workingDirectory: serverCwd,
-          fileSystemOverride: fileSystemAt(serverCwd),
-          extraEnv: { PATH: "local-tools", SystemRoot: "C:\\Windows" },
-          settings: { enabledMcpMarketplaceIds: ["blender"] },
-        },
-        ({ env, marketplace, discovery }) =>
-          Effect.gen(function* () {
-            const result = yield* discovery.discover;
-            const blender = result.servers.find((item) => item.id === "blender");
-            assert.isTrue(blender?.runtimeAvailable);
-            assert.equal(blender?.configStatus, "ready");
-
-            const servers = yield* marketplace.servers({ cwd: projectCwd, env });
-            const command = claudeMarketplaceMcpServers(servers, { platform: "win32" }).blender!
-              .command;
-            assert.isTrue(path.isAbsolute(command), command);
-            assert.equal(command.replace(/\.EXE$/, ".exe"), expectedCommand);
-            assert.equal(
-              codexMarketplaceConfig(servers, { platform: "win32" })["mcp_servers.blender"]
-                ?.command,
-              command,
-            );
-            assert.deepEqual(
-              openCodeMarketplaceMcpServers(servers, { platform: "win32" })[0]?.config.command,
-              [command, "mcp-for-blender"],
-            );
-
-            const projectCommand = yield* resolveCommandPath(command, {
-              env: { PATH: "", SystemRoot: "C:\\Windows" },
-            }).pipe(
-              Effect.provideService(FileSystem.FileSystem, fileSystemAt(projectCwd)),
-              Effect.provideService(HostProcess.WorkingDirectory, projectCwd),
-            );
-            assert.equal(projectCommand, command);
-          }),
-      );
-    }),
-  );
-
-  it.effect("ignores retired marketplace IDs while resolving active servers", () =>
-    withHarness(
-      {
-        binFiles: ["npx"],
-        settings: {
-          enabledMcpMarketplaceIds: [
-            "filesystem",
-            "memory",
-            "ponytail",
-            "playwright",
-            "superpowers",
-            "deepwiki",
-          ],
+          enabledMcpMarketplaceIds: ["deepwiki", "sculta"],
         },
       },
       ({ env, marketplace, discovery }) =>
         Effect.gen(function* () {
           const servers = yield* marketplace.servers({ cwd: "/workspace", env });
-          assert.deepEqual(
-            servers.map(({ id }) => id),
-            ["deepwiki"],
-          );
+          assert.deepEqual(servers, []);
+
           const result = yield* discovery.discover;
+          assert.isFalse(result.npxAvailable);
           assert.deepEqual(
-            result.servers.map(({ id }) => id),
-            ["postgres", "deepwiki", "blender"],
+            result.servers.find((item) => item.id === "sculta"),
+            {
+              id: "sculta",
+              runtimeAvailable: false,
+              configStatus: "unavailable",
+              credentialSource: "none",
+            },
           );
         }),
     ),
+  );
+
+  it.effect("skips Sculta when cwd is null or blank while resolving other servers", () =>
+    withHarness(
+      {
+        platform: "linux",
+        binFiles: ["npx"],
+        settings: {
+          enabledMcpMarketplaceIds: ["deepwiki", "sculta"],
+        },
+      },
+      ({ env, marketplace }) =>
+        Effect.gen(function* () {
+          for (const cwd of [null, "", "   "]) {
+            const servers = yield* marketplace.servers({ cwd, env });
+            assert.deepEqual(
+              servers.map((server) => server.id),
+              ["deepwiki"],
+            );
+          }
+
+          const withWorkspace = yield* marketplace.servers({
+            cwd: "/workspace/scene dir",
+            env,
+          });
+          assert.deepEqual(withWorkspace, [
+            {
+              id: "deepwiki",
+              command: "npx",
+              args: ["-y", "mcp-remote@0.17.2", "https://mcp.deepwiki.com/mcp"],
+              runtime: "npx",
+            },
+            {
+              id: "sculta",
+              command: "npx",
+              args: ["-y", "-p", "sculta-3d@0.4.7", "sculta-mcp", "--root", "/workspace/scene dir"],
+              runtime: "npx",
+            },
+          ]);
+        }),
+    ),
+  );
+
+  it.effect(
+    "ignores retired marketplace IDs including blender while resolving active servers",
+    () =>
+      withHarness(
+        {
+          binFiles: ["npx"],
+          settings: {
+            enabledMcpMarketplaceIds: [
+              "filesystem",
+              "memory",
+              "ponytail",
+              "playwright",
+              "superpowers",
+              "blender",
+              "deepwiki",
+            ],
+          },
+        },
+        ({ env, marketplace, discovery }) =>
+          Effect.gen(function* () {
+            const servers = yield* marketplace.servers({ cwd: "/workspace", env });
+            assert.deepEqual(
+              servers.map(({ id }) => id),
+              ["deepwiki"],
+            );
+            const result = yield* discovery.discover;
+            assert.deepEqual(
+              result.servers.map(({ id }) => id),
+              ["postgres", "deepwiki", "sculta"],
+            );
+          }),
+      ),
   );
 
   it.effect(
@@ -572,7 +528,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
           assert.isTrue(result.npxAvailable);
           assert.deepEqual(
             result.servers.map((item) => item.id),
-            ["postgres", "deepwiki", "blender"],
+            ["postgres", "deepwiki", "sculta"],
           );
         }).pipe(
           Effect.provide(serviceLayer),
@@ -679,9 +635,9 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
         const userProfileDir = yield* fileSystem.makeTempDirectoryScoped({
           prefix: "ec-mcp-user-profile-",
         });
-        const uvxBinDir = path.join(userProfileDir, ".local", "bin");
-        yield* fileSystem.makeDirectory(uvxBinDir, { recursive: true });
-        yield* fileSystem.writeFileString(path.join(uvxBinDir, "npx.cmd"), "@echo off\r\n");
+        const userLocalBinDir = path.join(userProfileDir, ".local", "bin");
+        yield* fileSystem.makeDirectory(userLocalBinDir, { recursive: true });
+        yield* fileSystem.writeFileString(path.join(userLocalBinDir, "npx.cmd"), "@echo off\r\n");
 
         const deepWikiEnv: NodeJS.ProcessEnv = {
           Path: emptyPathDir,
@@ -738,7 +694,7 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
         yield* fileSystem.chmod(path.join(binDir, "npx"), 0o755).pipe(Effect.ignore);
         yield* fileSystem.writeFileString(path.join(binDir, "npx.cmd"), "@echo off\r\n");
 
-        const allEnabled = ["postgres", "deepwiki"] as const;
+        const allEnabled = ["postgres", "deepwiki", "sculta"] as const;
         const postgresRef = {
           kind: "secret-ref" as const,
           provider: SecretProviderId.make("op-1"),
@@ -815,6 +771,19 @@ it.layer(NodeServices.layer)("MarketplaceMcp and McpServersDiscovery", (it) => {
             allowedMarketplaceIds: [],
           });
           assert.deepEqual(emptyAllowedServers, []);
+          assert.equal(secretReadCount, 0);
+
+          const explicitScultaServers = yield* marketplace.servers({
+            cwd: "/repo",
+            env,
+            subagent: true,
+            role: "coder",
+            allowedMarketplaceIds: ["sculta"],
+          });
+          assert.deepEqual(
+            explicitScultaServers.map((server) => server.id),
+            ["sculta"],
+          );
           assert.equal(secretReadCount, 0);
 
           const explicitServers = yield* marketplace.servers({

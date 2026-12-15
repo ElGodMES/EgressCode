@@ -172,30 +172,30 @@ describe("mcpServerStatus", () => {
     expect(mcpServerStatus(postgres, undefined, true)).toBeNull();
   });
 
-  it("uses the Blender runtime hint when discovery omits the unavailable detail", () => {
-    const blender = MCP_MARKETPLACE_SERVERS.find((server) => server.id === "blender")!;
+  it("uses the npx runtime hint for Sculta when discovery omits the unavailable detail", () => {
+    const sculta = MCP_MARKETPLACE_SERVERS.find((server) => server.id === "sculta")!;
     const unavailable: McpServerDiscoveryItem = {
-      id: "blender",
+      id: "sculta",
       runtimeAvailable: false,
       configStatus: "unavailable",
       credentialSource: "none",
     };
-    expect(mcpServerStatus(blender, unavailable, true)).toBe(
-      "uvx is not available on the server host. Install uv to run this server.",
+    expect(mcpServerStatus(sculta, unavailable, true)).toBe(
+      "npx is not available on the server host. Install Node.js to run this server.",
     );
     const customResolve = ((descriptor: Parameters<typeof mFallback>[0]) =>
       `i18n:${mFallback(descriptor)}`) as unknown as MFunctionType;
-    expect(mcpServerStatus(blender, unavailable, false, customResolve)).toBe(
-      "i18n:uvx is not available on the server host. Install uv to run this server.",
+    expect(mcpServerStatus(sculta, unavailable, false, customResolve)).toBe(
+      "i18n:npx is not available on the server host. Install Node.js to run this server.",
     );
     expect(
       mcpServerStatus(
-        blender,
-        { ...unavailable, detail: "Install uv on this host." },
+        sculta,
+        { ...unavailable, detail: "Install Node.js on this host." },
         false,
         customResolve,
       ),
-    ).toBe("Install uv on this host.");
+    ).toBe("Install Node.js on this host.");
   });
 
   it("describes unavailable and not_configured states truthfully", () => {

@@ -132,7 +132,7 @@ const READY_DISCOVERY: McpServersDiscoveryResult = {
       credentialSource: "none",
     },
     {
-      id: "blender",
+      id: "sculta",
       runtimeAvailable: true,
       configStatus: "ready",
       credentialSource: "none",
@@ -177,7 +177,8 @@ describe("McpServersSettings", () => {
     expect(screen.getByText("Ponytail").query()).toBeNull();
     expect(screen.getByText("Superpowers").query()).toBeNull();
     await expect.element(screen.getByText("DeepWiki")).toBeVisible();
-    await expect.element(screen.getByText("Blender")).toBeVisible();
+    await expect.element(screen.getByText("Sculta")).toBeVisible();
+    expect(screen.getByText("Blender").query()).toBeNull();
     expect(screen.getByText("GitHub").query()).toBeNull();
 
     // Enabled rows still show what the server does alongside their runtime status.
@@ -208,21 +209,22 @@ describe("McpServersSettings", () => {
     await expect
       .element(
         screen.getByText(
-          "3D modeling, scene inspection, and rendering in Blender via mcp-for-blender.",
+          "Headless 3D modeling, scene inspection, and rendering in the workspace via sculta-3d.",
         ),
       )
       .toBeVisible();
-    const blenderRowText =
-      screen.getByText("Blender").element().closest("div.space-y-1")?.textContent ?? "";
-    expect(blenderRowText).toBe(
-      "Blender3D modeling, scene inspection, and rendering in Blender via mcp-for-blender.",
+    const scultaRowText =
+      screen.getByText("Sculta").element().closest("div.space-y-1")?.textContent ?? "";
+    expect(scultaRowText).toBe(
+      "ScultaHeadless 3D modeling, scene inspection, and rendering in the workspace via sculta-3d.",
     );
+    expect(screen.getByText("Blender").query()).toBeNull();
 
     await expect.element(screen.getByText("Not configured")).toBeVisible();
 
     // Only Postgres renders a chevron disclosure button.
     expect(screen.getByRole("button", { name: "Toggle DeepWiki details" }).query()).toBeNull();
-    expect(screen.getByRole("button", { name: "Toggle Blender details" }).query()).toBeNull();
+    expect(screen.getByRole("button", { name: "Toggle Sculta details" }).query()).toBeNull();
     await expect
       .element(screen.getByRole("button", { name: "Toggle Postgres details" }))
       .toBeVisible();
@@ -273,12 +275,12 @@ describe("McpServersSettings", () => {
     });
   });
 
-  it("reconciles Blender when a 0.1.37 host saves only supported IDs", async () => {
+  it("reconciles Sculta when an older host saves only supported IDs", async () => {
     setup();
     state.enabledIds = ["playwright"];
     state.discovery.data = {
       ...READY_DISCOVERY,
-      servers: READY_DISCOVERY.servers.filter((item) => item.id !== "blender"),
+      servers: READY_DISCOVERY.servers.filter((item) => item.id !== "sculta"),
     };
     state.updateSettings.mockResolvedValueOnce({
       _tag: "Success",
@@ -286,13 +288,13 @@ describe("McpServersSettings", () => {
     });
     await using screen = await renderSection();
 
-    const blenderSwitch = screen.getByRole("switch", { name: "Enable Blender MCP server" });
-    await userEvent.click(blenderSwitch);
+    const scultaSwitch = screen.getByRole("switch", { name: "Enable Sculta MCP server" });
+    await userEvent.click(scultaSwitch);
     expect(state.updateSettings).toHaveBeenNthCalledWith(1, {
       environmentId: envId,
-      input: { patch: { enabledMcpMarketplaceIds: ["playwright", "blender"] } },
+      input: { patch: { enabledMcpMarketplaceIds: ["playwright", "sculta"] } },
     });
-    await expect.element(blenderSwitch).toHaveAttribute("aria-checked", "false");
+    await expect.element(scultaSwitch).toHaveAttribute("aria-checked", "false");
 
     await userEvent.click(screen.getByRole("switch", { name: "Enable DeepWiki MCP server" }));
     expect(state.updateSettings).toHaveBeenNthCalledWith(2, {
@@ -469,12 +471,12 @@ describe("McpServersSettings", () => {
     await expect
       .element(screen.getByRole("switch", { name: "Enable DeepWiki MCP server" }))
       .toBeEnabled();
-    const blenderSwitch = screen.getByRole("switch", { name: "Enable Blender MCP server" });
-    await expect.element(blenderSwitch).toBeEnabled();
-    await userEvent.click(blenderSwitch);
+    const scultaSwitch = screen.getByRole("switch", { name: "Enable Sculta MCP server" });
+    await expect.element(scultaSwitch).toBeEnabled();
+    await userEvent.click(scultaSwitch);
     expect(state.updateSettings).toHaveBeenCalledWith({
       environmentId: envId,
-      input: { patch: { enabledMcpMarketplaceIds: ["deepwiki", "blender"] } },
+      input: { patch: { enabledMcpMarketplaceIds: ["deepwiki", "sculta"] } },
     });
   });
 
@@ -499,13 +501,13 @@ describe("McpServersSettings", () => {
     await using screen = await renderSection();
 
     const deepWikiSwitch = screen.getByRole("switch", { name: "Enable DeepWiki MCP server" });
-    const blenderSwitch = screen.getByRole("switch", { name: "Enable Blender MCP server" });
+    const scultaSwitch = screen.getByRole("switch", { name: "Enable Sculta MCP server" });
 
     await userEvent.click(deepWikiSwitch);
     await expect.element(deepWikiSwitch).toHaveAttribute("aria-checked", "true");
 
-    await userEvent.click(blenderSwitch);
-    await expect.element(blenderSwitch).toHaveAttribute("aria-checked", "true");
+    await userEvent.click(scultaSwitch);
+    await expect.element(scultaSwitch).toHaveAttribute("aria-checked", "true");
 
     expect(state.updateSettings).toHaveBeenNthCalledWith(1, {
       environmentId: envId,
@@ -513,14 +515,34 @@ describe("McpServersSettings", () => {
     });
     expect(state.updateSettings).toHaveBeenNthCalledWith(2, {
       environmentId: envId,
-      input: { patch: { enabledMcpMarketplaceIds: ["deepwiki", "blender"] } },
+      input: { patch: { enabledMcpMarketplaceIds: ["deepwiki", "sculta"] } },
     });
 
     resolveFirst({ _tag: "Success", value: {} });
     resolveSecond({ _tag: "Failure" });
 
     await expect.element(deepWikiSwitch).toHaveAttribute("aria-checked", "true");
-    await expect.element(blenderSwitch).toHaveAttribute("aria-checked", "false");
+    await expect.element(scultaSwitch).toHaveAttribute("aria-checked", "false");
+  });
+
+  it("supports keyboard toggling on Sculta and fits cleanly in a narrow layout", async () => {
+    setup();
+    await using screen = await renderSection();
+
+    screen.container.style.width = "340px";
+    const scultaSwitch = screen.getByRole("switch", { name: "Enable Sculta MCP server" });
+    const switchEl = scultaSwitch.element() as HTMLElement;
+    switchEl.focus();
+    expect(document.activeElement).toBe(switchEl);
+
+    await userEvent.keyboard(" ");
+    await expect.element(scultaSwitch).toHaveAttribute("aria-checked", "true");
+    expect(state.updateSettings).toHaveBeenCalledWith({
+      environmentId: envId,
+      input: { patch: { enabledMcpMarketplaceIds: ["sculta"] } },
+    });
+
+    expect(screen.container.scrollWidth).toBeLessThanOrEqual(screen.container.clientWidth + 1);
   });
 
   it("keeps rendering server rows and working switches when discovery fails", async () => {
@@ -533,7 +555,7 @@ describe("McpServersSettings", () => {
     await expect.element(screen.getByText("Could not inspect MCP servers")).toBeVisible();
     await expect.element(screen.getByText("MCP discovery RPC timed out")).toBeVisible();
     await expect.element(screen.getByText("DeepWiki")).toBeVisible();
-    await expect.element(screen.getByText("Blender")).toBeVisible();
+    await expect.element(screen.getByText("Sculta")).toBeVisible();
     await expect.element(screen.getByText("Postgres")).toBeVisible();
 
     const deepWikiSwitch = screen.getByRole("switch", { name: "Enable DeepWiki MCP server" });
