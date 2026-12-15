@@ -1,6 +1,7 @@
 import {
   ALL_BUILT_IN_AGENT_ROLES,
   BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS,
+  PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS,
   PREVIOUS_TEAM_ROLE_PROMPTS,
   PRIOR_TEAM_ROLE_PROMPTS,
   SIM_MEMORY_AGENT_INSTRUCTIONS,
@@ -106,6 +107,7 @@ const BUILT_IN_SPECIALIST_ROLE_PROMPTS: ReadonlyArray<{
   readonly prompt: string;
 }> = [
   ...ALL_BUILT_IN_AGENT_ROLES,
+  { id: "reviewer", prompt: PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS.reviewer },
   { id: "reviewer", prompt: PREVIOUS_TEAM_ROLE_PROMPTS.reviewer },
   { id: "reviewer", prompt: PRIOR_TEAM_ROLE_PROMPTS.reviewer },
 ].flatMap((role) => {
@@ -497,7 +499,7 @@ const DELEGATED_CHECKPOINT_GUIDANCE =
 
 // Leads read reviewer reports through clipped inline task results, so the actionable part leads.
 export const REVIEWER_REPORT_OPENING =
-  'Open your final report with a block the lead can act on if the rest is clipped: line 1 PASS or FAIL; one "Blocker:" line per blocker (file:line, trigger, impact, fix) or "Blockers: none"; "Verification:" with each command, result and decisive output line, or what could not run; unverified acceptance criteria. Detail and ADVISORY notes follow.';
+  'FAIL only for an unmet original criterion (always blocks, even if pre-existing) or a demonstrated patch regression; on re-review, check only prior blockers and repair regressions; label pre-existing defects outside the requested fix and suggestions ADVISORY (never FAIL for them). Open your final report with an actionable block: line 1 PASS or FAIL; one "Blocker:" line per blocker (file:line, trigger, requirement/patch evidence, impact, fix) or "Blockers: none"; "Verification:" with each command, result and decisive output line, or what could not run; unverified acceptance criteria. Detail and ADVISORY notes follow.';
 
 const CANDIDATE_REVIEW_LEAD = "Candidate-only review.";
 

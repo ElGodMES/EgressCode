@@ -75,6 +75,12 @@ const INDEPENDENT_REVIEWER_ROLES: ReadonlySet<string> = new Set([
   "test-engineer",
 ]);
 
+const REVIEW_SCOPE_ROLES: ReadonlySet<string> = new Set([
+  "reviewer",
+  "review",
+  "security-reviewer",
+]);
+
 const simMemoryIsolationSection = (): string =>
   `### SIM memory and branch isolation\n\n- ${SIM_MEMORY_AGENT_INSTRUCTIONS}\n- ${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS}`;
 
@@ -155,6 +161,7 @@ const delegatedSections = (
   ].includes(role);
   const checklist = capabilities === undefined || capabilities.includes("checklist");
   const notes = !reviewer && (capabilities === undefined || capabilities.includes("scratchpad"));
+  const reviewScope = REVIEW_SCOPE_ROLES.has(role);
   const lines = [
     "## Egress Code orchestration",
     "Delegate only if authorized. 1 pass, 1 recon slice. At 80% or 10 tool calls stop opening files. Report paths/symbols/ranges, invariants, risks/questions, unread. Redact sensitive data.",
@@ -162,7 +169,9 @@ const delegatedSections = (
     ...(reviewer
       ? [
           EC_CODE_INDEPENDENT_REVIEWER_BULLET,
-          "No chat/team writes. Attack edges/transitions (scope, diff, tests); return PASS/FAIL, file:line blockers, command/output.",
+          reviewScope
+            ? "No chat/team writes. Attack edges/transitions (scope, diff, tests); FAIL only for unmet original criteria (always block, even if pre-existing) or patch regressions (file:line, evidence, link); re-review prior blockers and repair regressions only; pre-existing defects outside the requested fix and suggestions stay ADVISORY; return PASS/FAIL, blockers, command/output."
+            : "No chat/team writes. Attack edges/transitions (scope, diff, tests); return PASS/FAIL, file:line blockers, command/output.",
         ]
       : observer
         ? ["Inspect only. No delegation, edits or team writes."]
@@ -297,7 +306,9 @@ export const ecCodeOrchestrationSections = (
       ? EC_CODE_ORCHESTRATION_RESOLVED_ROSTER_BULLET
       : EC_CODE_ORCHESTRATION_DISCOVERY_BULLET,
     "- Use a fresh `delegate_task` per review, never `ec_thread_send`. " +
-      (resolvedTeamLead ? "Route fixes to Coder." : "Fix small findings yourself.") +
+      (resolvedTeamLead
+        ? "Route only proven FAIL blockers (unmet original criteria, even if pre-existing, or demonstrated patch regressions) to Coder on that item; pass prior blocker triggers and latest Coder `handoffTaskIds` on re-review for those blockers and repair regressions only; keep pre-existing defects outside the requested fix and suggestions ADVISORY (log dispositions; no new tasks, prerequisites or Coder work unless the user opts in); an advisory-only FAIL needs a fresh verdict, not auto-PASS or Coder work."
+        : "Fix small findings yourself.") +
       " When told to use fewer delegates, `task_cancel` extras without replacement.",
     "- Follow a running delegate's `next`. Don't poll it (`task_status`, `sleep`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with `task_cancel`, never `ec_thread_interrupt` on a `childThreadId`.",
     resolvedTeamLead

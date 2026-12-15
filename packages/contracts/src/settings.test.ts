@@ -16,6 +16,7 @@ import {
   ClientServerSettingsPatch,
   ClaudeSettings,
   DEFAULT_AGENT_ROLES,
+  PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS,
   PREVIOUS_TEAM_ROLE_PROMPTS,
   PRIOR_TEAM_ROLE_PROMPTS,
   DEFAULT_SERVER_SETTINGS,
@@ -818,6 +819,58 @@ describe("ServerSettings agentRoles across versions", () => {
     ).toEqual([customCoder]);
   });
 
+  it("bounds Team review blockers and migrates the outgoing orchestrator and reviewer defaults while preserving custom prompts", () => {
+    const orchestrator = DEFAULT_AGENT_ROLES.find((role) => role.id === "orchestrator")!.prompt!;
+    const reviewer = DEFAULT_AGENT_ROLES.find((role) => role.id === "reviewer")!.prompt!;
+
+    expect(orchestrator).toMatch(/proven FAIL blockers/i);
+    expect(orchestrator).toMatch(
+      /unmet original criteria,\s*even pre-existing,\s*or patch regressions/i,
+    );
+    expect(orchestrator).toMatch(/prior blocker triggers \+ latest Coder handoffTaskIds/i);
+    expect(orchestrator).toMatch(/pre-existing defects outside the requested fix/i);
+    expect(orchestrator).toMatch(/log dispositions/i);
+    expect(orchestrator).toMatch(/without user opt-in/i);
+    expect(orchestrator).toMatch(/advisory-only FAIL -> fresh verdict/i);
+    expect(orchestrator).toMatch(/approval for more extensions/i);
+    expect(orchestrator).toMatch(/uncertainty/i);
+    expect(orchestrator.length).toBeLessThanOrEqual(2000);
+
+    expect(reviewer).toMatch(
+      /FAIL only for an unmet original requirement\/acceptance criterion \(always blocks, even if pre-existing\) or a demonstrated patch-caused regression/i,
+    );
+    expect(reviewer).toMatch(/evidence linking it to the requirement or patch/i);
+    expect(reviewer).toMatch(
+      /On re-review, check only prior blockers and regressions caused by their fixes/i,
+    );
+    expect(reviewer).toMatch(
+      /Label pre-existing defects outside the requested fix and suggestions ADVISORY \(never FAIL for them\)/i,
+    );
+    expect(reviewer.length).toBeLessThanOrEqual(2000);
+
+    const outgoingDefaults = [
+      {
+        id: "orchestrator",
+        label: "Custom Lead",
+        prompt: PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS.orchestrator,
+      },
+      {
+        id: "reviewer",
+        label: "Custom Reviewer",
+        prompt: PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS.reviewer,
+      },
+    ];
+
+    for (const saved of outgoingDefaults) {
+      const current = DEFAULT_AGENT_ROLES.find((role) => role.id === saved.id)!;
+      expect(decodeServerSettings({ agentRoles: [saved] }).agentRoles).toEqual([
+        { ...saved, prompt: current.prompt },
+      ]);
+      const custom = { ...saved, prompt: `${saved.prompt} Preserve custom team policy.` };
+      expect(normalizeAgentRoles([custom])).toEqual([custom]);
+    }
+  });
+
   it("guides ec_ws_replace for editing roles while keeping Inspector and read-only roles free of writes", () => {
     for (const editingId of ["coder", "integration-specialist", "debugger"] as const) {
       const role = ALL_BUILT_IN_AGENT_ROLES.find((candidate) => candidate.id === editingId);
@@ -1278,7 +1331,9 @@ describe("ServerSettings agentRoles across versions", () => {
     }
 
     const orchestrator = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "orchestrator");
-    expect(orchestrator?.prompt).toContain("Route FAIL findings to implementation");
+    expect(orchestrator?.prompt).toContain(
+      "Route only proven FAIL blockers (unmet original criteria, even pre-existing, or patch regressions) to implementation",
+    );
     expect(orchestrator?.prompt).toContain('isolation "shared"');
     expect(orchestrator?.prompt).toContain("reuseWorktreeFromTaskId");
     expect(orchestrator?.prompt).not.toContain("\u2014");

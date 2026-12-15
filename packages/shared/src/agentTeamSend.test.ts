@@ -2,6 +2,7 @@ import {
   ALL_BUILT_IN_AGENT_ROLES,
   BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS,
   DEFAULT_AGENT_ROLES,
+  PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS,
   PREVIOUS_TEAM_ROLE_PROMPTS,
   type ModelSelection,
   ProviderInstanceId,
@@ -1063,5 +1064,65 @@ User request:`;
     const request = "Keep queued request intact.";
     const queued = `You are leading an agent team.\n\n${previous}\n\nUser request:\n${request}`;
     expect(initialAgentTeamRequest(queued)).toBe(request);
+  });
+
+  it("reinforces bounded review routing in lead and follow-up prompts and recognizes outgoing lead wrappers", () => {
+    const leadPrompt = buildAgentTeamLeadPrompt({
+      selections: [
+        { instanceId: claudeId, model: "claude-opus-4-6" },
+        { instanceId: codexId, model: "gpt-5.4" },
+      ],
+      roleAssignments: {
+        orchestrator: { instanceId: claudeId, model: "claude-opus-4-6" },
+        coder: { instanceId: codexId, model: "gpt-5.4" },
+        reviewer: { instanceId: claudeId, model: "claude-sonnet-4-6" },
+      },
+      isFollowUp: false,
+      providerFor,
+    })!.leadPrompt;
+
+    expect(leadPrompt).toMatch(/proven FAIL blockers/i);
+    expect(leadPrompt).toMatch(/unmet original criteria,\s*even pre-existing/i);
+    expect(leadPrompt).toMatch(/prior blocker triggers \+ latest Coder handoffTaskIds/i);
+    expect(leadPrompt).toMatch(/pre-existing defects outside the requested fix/i);
+    expect(leadPrompt).toMatch(/log dispositions/i);
+    expect(leadPrompt).toMatch(/without user opt-in/i);
+
+    const followUp = buildAgentTeamLeadPrompt({
+      selections: [
+        { instanceId: claudeId, model: "claude-opus-4-6" },
+        { instanceId: codexId, model: "gpt-5.4" },
+      ],
+      roleAssignments: {
+        orchestrator: { instanceId: claudeId, model: "claude-opus-4-6" },
+        coder: { instanceId: codexId, model: "gpt-5.4" },
+      },
+      isFollowUp: true,
+      providerFor,
+    })!.leadPrompt;
+
+    expect(followUp).toMatch(/proven blockers/i);
+    expect(followUp).toMatch(/unmet original criteria,\s*even if pre-existing/i);
+    expect(followUp).toMatch(/pre-existing defects outside the requested fix/i);
+    expect(followUp).toMatch(/log dispositions/i);
+    expect(followUp).toMatch(/latest Coder `handoffTaskIds`/i);
+    expect(followUp).toMatch(/fresh verdict for advisory-only FAIL/i);
+
+    const outgoingOrchestratorProse = PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS.orchestrator.replace(
+      / Follow the SIM memory and branch-isolation rules\.$/u,
+      "",
+    );
+    const simFooter = `SIM memory: reuse evidence lessons; log cause/rationale/prediction/observation/model/domain on recurring fixes. Manual global promotion; reviewers/read-only never write memory. ${BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS}`;
+    const request = "Preserve queued request across outgoing lead prompt update.";
+    expect(
+      initialAgentTeamRequest(
+        `You are leading an agent team.\n\n${outgoingOrchestratorProse}\n\nUser request:\n${request}`,
+      ),
+    ).toBe(request);
+    expect(
+      initialAgentTeamRequest(
+        `You are leading an agent team.\n\n${outgoingOrchestratorProse}\n\n${simFooter}\n\nUser request:\n${request}`,
+      ),
+    ).toBe(request);
   });
 });

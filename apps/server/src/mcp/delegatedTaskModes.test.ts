@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   ALL_BUILT_IN_AGENT_ROLES,
   DEFAULT_AGENT_ROLES,
+  PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS,
   PREVIOUS_TEAM_ROLE_PROMPTS,
   PRIOR_TEAM_ROLE_PROMPTS,
   NodeId,
@@ -295,6 +296,32 @@ describe("reviewer report opening", () => {
         taskPrompt({ role: "review", task: ordinaryTask }, { preinjectedRootContext: workspace }),
       ).toContain(REVIEWER_REPORT_OPENING);
     }
+  });
+
+  it("enforces bounded blocker and re-review rules in ordinary review openings including custom briefs while leaving candidate reviews unchanged", () => {
+    expect(REVIEWER_REPORT_OPENING).toMatch(
+      /FAIL only for an unmet original criterion \(always blocks, even if pre-existing\) or a demonstrated patch regression/i,
+    );
+    expect(REVIEWER_REPORT_OPENING).toMatch(
+      /on re-review, check only prior blockers and repair regressions/i,
+    );
+    expect(REVIEWER_REPORT_OPENING).toMatch(
+      /label pre-existing defects outside the requested fix and suggestions ADVISORY \(never FAIL for them\)/i,
+    );
+    expect(REVIEWER_REPORT_OPENING).toMatch(/requirement\/patch evidence/i);
+
+    const customBrief = "Custom team reviewer instructions: check database migrations carefully.";
+    const customReviewPrompt = taskPrompt(
+      { role: "review", task, configuredRoleBrief: customBrief },
+      { preinjectedRootContext: workspace },
+    );
+    expect(customReviewPrompt).toContain(REVIEWER_REPORT_OPENING);
+    expect(customReviewPrompt).toContain(`<role_brief>\n${customBrief}\n</role_brief>`);
+
+    const outgoingReviewerBrief = PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS.reviewer;
+    expect(resolveSpecialistRoleId(undefined, outgoingReviewerBrief)).toBe("reviewer");
+    expect(isIndependentReviewerRole(undefined, outgoingReviewerBrief)).toBe(true);
+    expect(isReadOnlyDelegatedRole(undefined, outgoingReviewerBrief)).toBe(true);
   });
 });
 

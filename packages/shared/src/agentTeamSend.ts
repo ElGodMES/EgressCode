@@ -4,6 +4,7 @@ import {
   DEFAULT_AGENT_ROLES,
   legacyTeam2Assignments,
   normalizeAgentRoles,
+  PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS,
   PREVIOUS_TEAM_ROLE_PROMPTS,
   PRIOR_TEAM_ROLE_PROMPTS,
   type AgentRole,
@@ -123,6 +124,10 @@ const TEAM_LEAD_PROSE_INSTRUCTIONS = `${TEAM_LEAD_HEADER}\n\n${
 }`;
 const TEAM_LEAD_INSTRUCTIONS = `${TEAM_LEAD_PROSE_INSTRUCTIONS}\n\n${TEAM_LEAD_SIM_INSTRUCTIONS}`;
 
+const PRE_BOUNDED_REVIEW_TEAM_LEAD_PROSE = `${TEAM_LEAD_HEADER}\n\n${PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS.orchestrator.replace(
+  / Follow the SIM memory and branch-isolation rules\.$/u,
+  "",
+)}`;
 const PREVIOUS_TEAM_LEAD_PROSE = `${TEAM_LEAD_HEADER}\n\n${PREVIOUS_TEAM_ROLE_PROMPTS.orchestrator.replace(
   / Follow the SIM memory and branch-isolation rules\.$/u,
   "",
@@ -134,6 +139,8 @@ const PRIOR_GENERATION_TEAM_LEAD_PROSE = `${TEAM_LEAD_HEADER}\n\n${PRIOR_TEAM_RO
 const RECOGNIZED_TEAM_LEAD_INSTRUCTIONS = [
   TEAM_LEAD_INSTRUCTIONS,
   TEAM_LEAD_PROSE_INSTRUCTIONS,
+  `${PRE_BOUNDED_REVIEW_TEAM_LEAD_PROSE}\n\n${TEAM_LEAD_SIM_INSTRUCTIONS}`,
+  PRE_BOUNDED_REVIEW_TEAM_LEAD_PROSE,
   `${PREVIOUS_TEAM_LEAD_PROSE}\n\n${TEAM_LEAD_SIM_INSTRUCTIONS}`,
   PREVIOUS_TEAM_LEAD_PROSE,
   `${PRIOR_GENERATION_TEAM_LEAD_PROSE}\n\n${TEAM_LEAD_SIM_INSTRUCTIONS}`,
@@ -158,7 +165,7 @@ const TEAM_PLANNER_INSTRUCTIONS =
 const PREVIOUS_TEAM_PLANNER_INSTRUCTIONS = `Reuse Inspector \`handoffTaskIds\` for planning.`;
 const LEGACY_TEAM_PLANNER_INSTRUCTIONS = `Multi-step: Planner first (role: "planner"); reuse Inspector \`handoffTaskIds\`.`;
 
-const TEAM_LEAD_FOLLOWUP_INSTRUCTIONS = `You are leading this agent team. Read \`ec_checklist\` and \`ec_scratchpad\` if current state is missing (filter by id and checklistItemId respectively). Turn 1 team instructions and teammate roster still apply.`;
+const TEAM_LEAD_FOLLOWUP_INSTRUCTIONS = `You are leading this agent team. Read \`ec_checklist\` and \`ec_scratchpad\` if current state is missing (filter by id and checklistItemId respectively). Turn 1 team instructions and teammate roster still apply. Route only proven blockers (unmet original criteria, even if pre-existing, or demonstrated patch regressions) to Coder; keep pre-existing defects outside the requested fix and suggestions ADVISORY (log dispositions; no new tasks or work unless the user opts in); re-review with prior blocker triggers and latest Coder \`handoffTaskIds\` for those blockers and repair regressions only, and request a fresh verdict for advisory-only FAIL.`;
 
 const BUILTIN_TEAMMATE_CAPABILITIES = new Map<string, readonly [OrchestratorMcpTaskRole, string]>([
   ["planner", ["planner", "read-only inspection, interaction design, performance and planning"]],

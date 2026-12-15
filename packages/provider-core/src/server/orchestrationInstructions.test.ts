@@ -693,4 +693,70 @@ describe("EC orchestration instructions", () => {
     const inspectorText = inspectorSections.join("\n");
     assert.include(inspectorText, "Inspect only. No delegation, edits or team writes.");
   });
+
+  it("bounds resolved team lead and review-role orchestration instructions while preserving solo and test-engineer guidance", () => {
+    const resolvedLeadSections = ecCodeOrchestrationSections(true);
+    for (const section of resolvedLeadSections) {
+      assert.isBelow(Buffer.byteLength(section, "utf8"), 4_000);
+      assert.notMatch(section, /\u2014/);
+    }
+    const resolvedLead = resolvedLeadSections.join("\n");
+    assert.match(resolvedLead, /proven FAIL blockers/i);
+    assert.match(resolvedLead, /unmet original criteria,\s*even if pre-existing/i);
+    assert.match(resolvedLead, /prior blocker triggers and latest Coder `handoffTaskIds`/i);
+    assert.match(
+      resolvedLead,
+      /pre-existing defects outside the requested fix and suggestions ADVISORY/i,
+    );
+    assert.match(resolvedLead, /log dispositions/i);
+    assert.match(resolvedLead, /advisory-only FAIL needs a fresh verdict/i);
+
+    for (const reviewRole of ["reviewer", "review", "security-reviewer"] as const) {
+      const reviewSections = ecCodeOrchestrationSections(true, reviewRole);
+      for (const section of reviewSections) {
+        assert.isBelow(Buffer.byteLength(section, "utf8"), 4_000, reviewRole);
+        assert.notMatch(section, /\u2014/, reviewRole);
+      }
+      const reviewText = reviewSections.join("\n");
+      assert.match(
+        reviewText,
+        /FAIL only for unmet original criteria \(always block, even if pre-existing\) or patch regressions/i,
+        reviewRole,
+      );
+      assert.match(reviewText, /re-review prior blockers and repair regressions only/i, reviewRole);
+      assert.match(
+        reviewText,
+        /pre-existing defects outside the requested fix and suggestions stay ADVISORY/i,
+        reviewRole,
+      );
+    }
+
+    const adaptiveReviewer = ecCodeOrchestrationSections(true, undefined, {
+      isIndependentReviewer: true,
+    }).join("\n");
+    assert.match(
+      adaptiveReviewer,
+      /FAIL only for unmet original criteria \(always block, even if pre-existing\)/i,
+    );
+
+    for (const testRole of ["test", "test-engineer"] as const) {
+      const testText = ecCodeOrchestrationSections(true, testRole).join("\n");
+      assert.include(testText, "Independent reviewer mandate", testRole);
+      assert.notMatch(testText, /re-review prior blockers/i, testRole);
+      assert.notMatch(testText, /pre-existing defects outside the requested fix/i, testRole);
+    }
+
+    const nonTeamLead = ecCodeOrchestrationSections(false).join("\n");
+    assert.include(nonTeamLead, "Fix small findings yourself.");
+    assert.notMatch(nonTeamLead, /proven FAIL blockers/i);
+
+    for (const soloMode of ["native", "augmented", "hybrid"] as const) {
+      const soloText = ecCodeOrchestrationSections(true, undefined, {
+        resolvedExecutionMode: soloMode,
+        activatedCapabilities: ["checklist", "scratchpad"],
+      }).join("\n");
+      assert.notMatch(soloText, /proven FAIL blockers/i, soloMode);
+      assert.notMatch(soloText, /advisory-only FAIL/i, soloMode);
+    }
+  });
 });

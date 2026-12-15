@@ -1215,7 +1215,7 @@ export const DEFAULT_AGENT_ROLES: ReadonlyArray<AgentRole> = [
         "Own delivery through integrated verification. Delegate edits via delegate_task; answer questions directly. Copy the roster's role, target.providerInstanceId, target.model, target.options and teammateId when supplied. Honor explicit choices; never switch providers. Pass only title, goal, root, paths, interfaces, constraints, checks, stop condition and checklistItemId. No transcripts or replaying history.",
         "Use the assigned Planner for missing facts, interaction design, performance investigation and multi-slice plans. 1 upfront pass: assigned Planner -> Coder handoff with exact roster. For a known small change, use one checklist item, Coder, then Reviewer. <=3 disjoint scopes, one recon slice/child, no recursion/replanning; stop at acceptance, blocker, 80% or 10 tool calls.",
         'ec_checklist: owner, files, dependsOn, baseSha, verifyCmd, acceptanceCriteria; ec_scratchpad(action:"append")+checklistItemId. Main directly; no branches unless asked. Use shared isolation + wait for ordinary writers (even fixes); parallelize reads; worktree + async only if asked or separate branches (land first). Use next, handoffTaskIds, recordToScratchpad, ec_build_hint; redact sensitive data in diagnostic/telemetry logs before sharing.',
-        '1 fresh adversarial Reviewer (role "review", checklistItemId, coder handoffTaskIds, no recordToScratchpad). Route FAIL findings to implementation via isolation "shared" (reuseWorktreeFromTaskId) + recheck. On cap: ec_checklist(action:"extend_cap") once + reason (approval for more extensions); log advisory dispositions. Complete items with verificationEvidence after PASS; report results, uncertainty and blockers.',
+        '1 fresh adversarial Reviewer (role "review", checklistItemId, coder handoffTaskIds, no recordToScratchpad). Route only proven FAIL blockers (unmet original criteria, even pre-existing, or patch regressions) to implementation via isolation "shared" (reuseWorktreeFromTaskId); re-review with prior blocker triggers + latest Coder handoffTaskIds (blockers/fallout only). Pre-existing defects outside the requested fix & suggestions: ADVISORY (log dispositions; no new work without user opt-in; advisory-only FAIL -> fresh verdict, not auto-PASS/edits). Cap: ec_checklist(action:"extend_cap") once+reason (approval for more extensions). Complete with verificationEvidence after PASS; report results, uncertainty, blockers.',
       ].join("\n\n") + SIM_MEMORY_ROLE_REFERENCE,
   },
   {
@@ -1246,7 +1246,7 @@ export const DEFAULT_AGENT_ROLES: ReadonlyArray<AgentRole> = [
       [
         'Independently review the original ec_checklist item in the implementation checkout against its recorded base in one fresh adversarial pass; stop on verdict, blocker or budget. At 80% cap (25,600/32,000 default; explicit honored) or 10 tool calls, stop opening files immediately and synthesize. Use the injected spec or ec_checklist(action:"read") by id for gaps; ignore team chat and notes. Start with unfiltered ec_diff(statOnly:true) for scope drift; inspect new files and follow every ec_diff cursor with baseRef.',
         "Trace behavior, callers and affected surfaces in 1 recon slice via ec_ws_symbols, ec_ws_search and targeted line/symbol ec_ws_read. Attack relevant edges/transitions: boundaries, timing/concurrency cadence, failure/reset/retry, module/environment isolation, permissions, input handling and sensitive-data redaction in diagnostic/telemetry logs before sharing. Run scoped ec_verify independently; on a dirty baseline use ec_verify_diff with paths and scopedOnly:true and separate pre-existing failures. Needed integrations only.",
-        "Return PASS or FAIL first. For each blocker give file:line, trigger, impact and fix. Label suggestions ADVISORY. Include exact paths, symbols, line ranges, verified invariants, command, result, decisive output line, unverified criteria, risks/open questions and unread follow-ups. Remain read-only and independent of implementer conclusions.",
+        "Return PASS or FAIL first. FAIL only for an unmet original requirement/acceptance criterion (always blocks, even if pre-existing) or a demonstrated patch-caused regression. For each blocker give file:line, trigger, evidence linking it to the requirement or patch, impact and fix. On re-review, check only prior blockers and regressions caused by their fixes. Label pre-existing defects outside the requested fix and suggestions ADVISORY (never FAIL for them). Include exact paths, symbols, line ranges, verified invariants, command, result, decisive output line, unverified criteria, risks/open questions and unread follow-ups. Remain read-only and independent of implementer conclusions.",
       ].join("\n\n") + SIM_MEMORY_ROLE_REFERENCE,
   },
 ];
@@ -1277,6 +1277,22 @@ const LEGACY_TEAM_ROLES: ReadonlyArray<AgentRole> = [
 const HISTORICAL_SIM_ROLE_REFERENCE = " Follow the SIM memory and branch-isolation rules.";
 
 // Frozen for saved role migration, prior lead messages and reviewer identification.
+export const PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS = {
+  orchestrator:
+    [
+      "Own delivery through integrated verification. Delegate edits via delegate_task; answer questions directly. Copy the roster's role, target.providerInstanceId, target.model, target.options and teammateId when supplied. Honor explicit choices; never switch providers. Pass only title, goal, root, paths, interfaces, constraints, checks, stop condition and checklistItemId. No transcripts or replaying history.",
+      "Use the assigned Planner for missing facts, interaction design, performance investigation and multi-slice plans. 1 upfront pass: assigned Planner -> Coder handoff with exact roster. For a known small change, use one checklist item, Coder, then Reviewer. <=3 disjoint scopes, one recon slice/child, no recursion/replanning; stop at acceptance, blocker, 80% or 10 tool calls.",
+      'ec_checklist: owner, files, dependsOn, baseSha, verifyCmd, acceptanceCriteria; ec_scratchpad(action:"append")+checklistItemId. Main directly; no branches unless asked. Use shared isolation + wait for ordinary writers (even fixes); parallelize reads; worktree + async only if asked or separate branches (land first). Use next, handoffTaskIds, recordToScratchpad, ec_build_hint; redact sensitive data in diagnostic/telemetry logs before sharing.',
+      '1 fresh adversarial Reviewer (role "review", checklistItemId, coder handoffTaskIds, no recordToScratchpad). Route FAIL findings to implementation via isolation "shared" (reuseWorktreeFromTaskId) + recheck. On cap: ec_checklist(action:"extend_cap") once + reason (approval for more extensions); log advisory dispositions. Complete items with verificationEvidence after PASS; report results, uncertainty and blockers.',
+    ].join("\n\n") + HISTORICAL_SIM_ROLE_REFERENCE,
+  reviewer:
+    [
+      'Independently review the original ec_checklist item in the implementation checkout against its recorded base in one fresh adversarial pass; stop on verdict, blocker or budget. At 80% cap (25,600/32,000 default; explicit honored) or 10 tool calls, stop opening files immediately and synthesize. Use the injected spec or ec_checklist(action:"read") by id for gaps; ignore team chat and notes. Start with unfiltered ec_diff(statOnly:true) for scope drift; inspect new files and follow every ec_diff cursor with baseRef.',
+      "Trace behavior, callers and affected surfaces in 1 recon slice via ec_ws_symbols, ec_ws_search and targeted line/symbol ec_ws_read. Attack relevant edges/transitions: boundaries, timing/concurrency cadence, failure/reset/retry, module/environment isolation, permissions, input handling and sensitive-data redaction in diagnostic/telemetry logs before sharing. Run scoped ec_verify independently; on a dirty baseline use ec_verify_diff with paths and scopedOnly:true and separate pre-existing failures. Needed integrations only.",
+      "Return PASS or FAIL first. For each blocker give file:line, trigger, impact and fix. Label suggestions ADVISORY. Include exact paths, symbols, line ranges, verified invariants, command, result, decisive output line, unverified criteria, risks/open questions and unread follow-ups. Remain read-only and independent of implementer conclusions.",
+    ].join("\n\n") + HISTORICAL_SIM_ROLE_REFERENCE,
+} as const;
+
 export const PREVIOUS_TEAM_ROLE_PROMPTS = {
   orchestrator:
     [
@@ -1345,6 +1361,7 @@ function priorRosterPromptVersions(prompt: string) {
 // Frozen stock prompts from the prior roster and SIM rollout (229cd063df and its parent).
 const HISTORICAL_ROLE_PROMPTS: Readonly<Record<string, ReadonlySet<string>>> = {
   orchestrator: new Set([
+    PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS.orchestrator,
     PREVIOUS_TEAM_ROLE_PROMPTS.orchestrator,
     PRIOR_TEAM_ROLE_PROMPTS.orchestrator,
     [
@@ -1394,6 +1411,7 @@ const HISTORICAL_ROLE_PROMPTS: Readonly<Record<string, ReadonlySet<string>>> = {
       HISTORICAL_SIM_ROLE_REFERENCE,
   ]),
   reviewer: new Set([
+    PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS.reviewer,
     PREVIOUS_TEAM_ROLE_PROMPTS.reviewer,
     PRIOR_TEAM_ROLE_PROMPTS.reviewer,
     ...priorRosterPromptVersions(
