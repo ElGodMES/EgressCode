@@ -1,6 +1,7 @@
 import {
   ALL_BUILT_IN_AGENT_ROLES,
   BRANCH_WORKTREE_ISOLATION_INSTRUCTIONS,
+  PRE_250K_BUDGET_TEAM_ROLE_PROMPTS,
   PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS,
   PREVIOUS_TEAM_ROLE_PROMPTS,
   PRIOR_TEAM_ROLE_PROMPTS,
@@ -107,6 +108,7 @@ const BUILT_IN_SPECIALIST_ROLE_PROMPTS: ReadonlyArray<{
   readonly prompt: string;
 }> = [
   ...ALL_BUILT_IN_AGENT_ROLES,
+  { id: "reviewer", prompt: PRE_250K_BUDGET_TEAM_ROLE_PROMPTS.reviewer },
   { id: "reviewer", prompt: PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS.reviewer },
   { id: "reviewer", prompt: PREVIOUS_TEAM_ROLE_PROMPTS.reviewer },
   { id: "reviewer", prompt: PRIOR_TEAM_ROLE_PROMPTS.reviewer },
@@ -432,7 +434,7 @@ export function resolveInteractionMode(
 }
 
 const CHILD_WRAP_UP_RULE =
-  "1 recon slice (line/symbol); at 80% budget or 10 tool calls stop opening files immediately, report exact paths/symbols/ranges, invariants, risks/questions, unread.";
+  "1 recon slice (line/symbol); at 80% budget or 50 tool calls, whichever comes first, stop opening files immediately, report exact paths/symbols/ranges, invariants, risks/questions, unread.";
 
 const READ_ONLY_SIM_MEMORY_NOTICE =
   "SIM memory is read-only for this role: use lessons when evidence supports them, but do not write, revise, or promote memory.";

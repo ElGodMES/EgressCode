@@ -25,7 +25,7 @@ const EC_CODE_SUBAGENTS_BULLET =
   "- Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude `Agent`, `run_in_background:false`; Codex `spawn_agent`, then wait). Use `delegate_task` for another provider's model, user-asked settings, a separate checkout (`isolation:\"worktree\"`), or `delegate_task` by name. A native type on another provider's model counts too. Background agent: `delegate_task`, never a background `Agent`. Workflow only when asked.";
 
 const EC_CODE_TEAM_DELEGATION_BULLET =
-  "- Team delegation: dispatch roster teammates via `delegate_task` (never native subagents, background `Agent`, or Workflow); honor explicit selections, never switch providers. Use finite hard token cap (25,600/32,000 standard, 28,000/35,000 Planner/recon; explicit `tokenBudget` honored); <=3 disjoint scopes, 1 recon slice, 1 pass stopping at acceptance, blocker, 80% or 10 tool calls.";
+  "- Team delegation: dispatch roster teammates via `delegate_task` (never native subagents, background `Agent`, or Workflow); honor explicit selections, never switch providers. Use finite hard token cap (200,000/250,000 default; explicit `tokenBudget` honored); <=3 disjoint scopes, 1 recon slice, 1 pass stopping at acceptance, blocker, 80% or 50 tool calls, whichever comes first.";
 
 const EC_CODE_ORCHESTRATOR_TEAM_LEAD_BULLET =
   '- Orchestrator leading an agent team: use `mode:"wait"` (`timeoutMs:300000`) for one sequential blocker, `mode:"async"` for parallel work. <=3 scopes, 1 recon slice, finite hard token cap, 1 pass; wake: `task_status` for gaps; verify all.';
@@ -152,7 +152,7 @@ const delegatedSections = (
   const reviewScope = REVIEW_SCOPE_ROLES.has(role);
   const lines = [
     "## Egress Code orchestration",
-    "Delegate only if authorized. 1 pass, 1 recon slice. At 80% or 10 tool calls stop opening files. Report paths/symbols/ranges, invariants, risks/questions, unread. Redact sensitive data.",
+    "Delegate only if authorized. 1 pass, 1 recon slice. At 80% or 50 tool calls, whichever comes first, stop opening files. Report paths/symbols/ranges, invariants, risks/questions, unread. Redact sensitive data.",
     WORKSPACE_SCOPE_GUIDANCE,
     ...(reviewer
       ? [

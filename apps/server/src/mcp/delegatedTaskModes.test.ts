@@ -132,6 +132,30 @@ it.each(["general", "implementation", "planner", "inspector"] as const)(
   },
 );
 
+it.each([
+  ["planner", "planner"],
+  ["implementation", "coder"],
+  ["review", "reviewer"],
+] as const)(
+  "delivers the unified 50 tool-call stop ceiling without 10/14 conflicts for %s",
+  (role, roleId) => {
+    const task = "Inspect and report.";
+    const brief = DEFAULT_AGENT_ROLES.find((entry) => entry.id === roleId)?.prompt;
+    expect(brief).toBeDefined();
+    const workspace =
+      '<preinjected_workspace_context root="/repo">rules</preinjected_workspace_context>';
+    for (const preinjectedRootContext of [undefined, workspace]) {
+      const prompt = taskPrompt(
+        { role, task },
+        { preinjectedRootContext, configuredRoleBrief: brief },
+      );
+      expect(prompt).toMatch(/80% budget or 50 tool calls, whichever comes first/);
+      expect(prompt).toMatch(/80% of token budget .* or 50 tool calls, whichever comes first/);
+      expect(prompt).not.toMatch(/\b(?:10|14) tool calls/);
+    }
+  },
+);
+
 describe("candidate-only reviewer verdict guidance", () => {
   const target = "a".repeat(64);
   const workspace =

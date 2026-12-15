@@ -1042,10 +1042,13 @@ User request:`;
 
     expect(leadPrompt).toMatch(/paths,\s*interfaces,\s*constraints/i);
     expect(leadPrompt).toMatch(/no transcripts/i);
-    expect(leadPrompt).toMatch(/<=3 disjoint scopes/i);
-    expect(leadPrompt).toMatch(/80% or 10 tool calls/i);
+    expect(leadPrompt).toMatch(/<=3 disjoint items/i);
+    expect(leadPrompt).toMatch(
+      /80% budget \(200,000\/250,000\) or 50 tool calls, whichever comes first/i,
+    );
+    expect(leadPrompt).not.toMatch(/\b(?:10|14)\b.*(?:Planner|Coder|Reviewer|tool)/i);
     expect(leadPrompt).toMatch(/never switch providers/i);
-    expect(leadPrompt).toMatch(/fresh adversarial Reviewer/i);
+    expect(leadPrompt).toMatch(/Trivial 1-file fix/i);
     expect(leadPrompt).toMatch(/redact sensitive data/i);
 
     const roster = leadPrompt.split("\n\nTeammates:\n")[1]?.split("\n\n")[0]?.split("\n") ?? [];
@@ -1082,10 +1085,9 @@ User request:`;
     })!.leadPrompt;
 
     expect(leadPrompt).toMatch(/proven FAIL blockers/i);
-    expect(leadPrompt).toMatch(/unmet original criteria,\s*even pre-existing/i);
-    expect(leadPrompt).toMatch(/prior blocker triggers \+ latest Coder handoffTaskIds/i);
-    expect(leadPrompt).toMatch(/pre-existing defects outside the requested fix/i);
-    expect(leadPrompt).toMatch(/log dispositions/i);
+    expect(leadPrompt).toMatch(/unmet original criteria or patch regressions/i);
+    expect(leadPrompt).toMatch(/re-review blockers\/fallout only/i);
+    expect(leadPrompt).toMatch(/pre-existing defects outside scope and suggestions as ADVISORY/i);
     expect(leadPrompt).toMatch(/without user opt-in/i);
 
     const followUp = buildAgentTeamLeadPrompt({

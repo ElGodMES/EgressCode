@@ -20727,21 +20727,21 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
         yield* runScenario("defaults", undefined, ({ service, scope, remoteForwardedRef }) =>
           Effect.gen(function* () {
             const localCases = [
-              ["implementation", "complex", { soft: 25_600, hard: 32_000 }],
-              ["implementation", undefined, { soft: 25_600, hard: 32_000 }],
-              ["implementation", "routine", { soft: 25_600, hard: 32_000 }],
-              ["review", "complex", { soft: 25_600, hard: 32_000 }],
-              ["review", undefined, { soft: 25_600, hard: 32_000 }],
-              ["review", "routine", { soft: 25_600, hard: 32_000 }],
-              ["inspector", "complex", { soft: 28_000, hard: 35_000 }],
-              ["inspector", "routine", { soft: 28_000, hard: 35_000 }],
-              ["planner", "complex", { soft: 28_000, hard: 35_000 }],
-              ["planner", "routine", { soft: 28_000, hard: 35_000 }],
-              ["research", "complex", { soft: 28_000, hard: 35_000 }],
-              ["general", "routine", { soft: 25_600, hard: 32_000 }],
-              ["test", "routine", { soft: 25_600, hard: 32_000 }],
-              ["design", "complex", { soft: 25_600, hard: 32_000 }],
-              [undefined, "routine", { soft: 25_600, hard: 32_000 }],
+              ["implementation", "complex", { soft: 200_000, hard: 250_000 }],
+              ["implementation", undefined, { soft: 200_000, hard: 250_000 }],
+              ["implementation", "routine", { soft: 200_000, hard: 250_000 }],
+              ["review", "complex", { soft: 200_000, hard: 250_000 }],
+              ["review", undefined, { soft: 200_000, hard: 250_000 }],
+              ["review", "routine", { soft: 200_000, hard: 250_000 }],
+              ["inspector", "complex", { soft: 200_000, hard: 250_000 }],
+              ["inspector", "routine", { soft: 200_000, hard: 250_000 }],
+              ["planner", "complex", { soft: 200_000, hard: 250_000 }],
+              ["planner", "routine", { soft: 200_000, hard: 250_000 }],
+              ["research", "complex", { soft: 200_000, hard: 250_000 }],
+              ["general", "routine", { soft: 200_000, hard: 250_000 }],
+              ["test", "routine", { soft: 200_000, hard: 250_000 }],
+              ["design", "complex", { soft: 200_000, hard: 250_000 }],
+              [undefined, "routine", { soft: 200_000, hard: 250_000 }],
             ] as const;
             for (const [index, [role, tier, expected]] of localCases.entries()) {
               const delegated = yield* service.delegateTask(scope, {
@@ -20759,13 +20759,13 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
             }
 
             const remoteCases = [
-              ["implementation", "complex", { soft: 25_600, hard: 32_000 }],
-              ["implementation", "routine", { soft: 25_600, hard: 32_000 }],
-              ["review", "complex", { soft: 25_600, hard: 32_000 }],
-              ["review", "routine", { soft: 25_600, hard: 32_000 }],
-              ["planner", "routine", { soft: 28_000, hard: 35_000 }],
-              ["research", "complex", { soft: 28_000, hard: 35_000 }],
-              ["general", "routine", { soft: 25_600, hard: 32_000 }],
+              ["implementation", "complex", { soft: 200_000, hard: 250_000 }],
+              ["implementation", "routine", { soft: 200_000, hard: 250_000 }],
+              ["review", "complex", { soft: 200_000, hard: 250_000 }],
+              ["review", "routine", { soft: 200_000, hard: 250_000 }],
+              ["planner", "routine", { soft: 200_000, hard: 250_000 }],
+              ["research", "complex", { soft: 200_000, hard: 250_000 }],
+              ["general", "routine", { soft: 200_000, hard: 250_000 }],
             ] as const;
             for (const [index, [role, tier]] of remoteCases.entries()) {
               yield* service.delegateTask(scope, {
@@ -21023,8 +21023,8 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                   clientRequestId: `retained-custom-${mode}-local-impl`,
                 });
                 assert.deepEqual(localImpl.tokenBudget, expectedImpl);
-                assert.isAtLeast(localImpl.tokenBudget?.soft ?? 0, 25_600);
-                assert.isAtLeast(localImpl.tokenBudget?.hard ?? 0, 32_000);
+                assert.isAtLeast(localImpl.tokenBudget?.soft ?? 0, 200_000);
+                assert.isAtLeast(localImpl.tokenBudget?.hard ?? 0, 250_000);
 
                 const localRev = yield* service.delegateTask(scope, {
                   role: "review",
@@ -21035,7 +21035,7 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                 });
                 assert.deepEqual(localRev.tokenBudget, expectedRev);
                 assert.isUndefined(localRev.tokenBudget?.hard);
-                assert.isAtLeast(localRev.tokenBudget?.soft ?? 0, 25_600);
+                assert.isAtLeast(localRev.tokenBudget?.soft ?? 0, 200_000);
 
                 yield* service.delegateTask(scope, {
                   role: "implementation",
@@ -21055,11 +21055,11 @@ describe("OrchestratorMcpService reservations and completion receipts", () => {
                 });
                 const forwarded = yield* Ref.get(remoteForwardedRef);
                 assert.deepEqual(forwarded[0]?.tokenBudget, expectedImpl);
-                assert.isAtLeast(forwarded[0]?.tokenBudget?.soft ?? 0, 25_600);
-                assert.isAtLeast(forwarded[0]?.tokenBudget?.hard ?? 0, 32_000);
+                assert.isAtLeast(forwarded[0]?.tokenBudget?.soft ?? 0, 200_000);
+                assert.isAtLeast(forwarded[0]?.tokenBudget?.hard ?? 0, 250_000);
                 assert.deepEqual(forwarded[1]?.tokenBudget, expectedRev);
                 assert.isUndefined(forwarded[1]?.tokenBudget?.hard);
-                assert.isAtLeast(forwarded[1]?.tokenBudget?.soft ?? 0, 25_600);
+                assert.isAtLeast(forwarded[1]?.tokenBudget?.soft ?? 0, 200_000);
               }),
           );
         }

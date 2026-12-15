@@ -17,6 +17,7 @@ import {
   ClientServerSettingsPatch,
   ClaudeSettings,
   DEFAULT_AGENT_ROLES,
+  PRE_250K_BUDGET_TEAM_ROLE_PROMPTS,
   PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS,
   PREVIOUS_TEAM_ROLE_PROMPTS,
   PRIOR_TEAM_ROLE_PROMPTS,
@@ -765,21 +766,27 @@ describe("ServerSettings agentRoles across versions", () => {
     const coder = promptFor("coder");
     const reviewer = promptFor("reviewer");
 
-    expect(orchestrator).toMatch(/<=3 disjoint scopes/);
-    expect(orchestrator).toMatch(/one recon slice/i);
-    expect(orchestrator).toMatch(/80% or 10 tool calls/);
-    expect(orchestrator).toMatch(/Honor explicit choices; never switch providers/);
-    expect(orchestrator).toMatch(/No transcripts or replaying history/);
+    expect(orchestrator).toMatch(/<=3 disjoint items/);
+    expect(orchestrator).toMatch(/1 recon slice\/child/i);
+    expect(orchestrator).toMatch(
+      /80% budget \(200,000\/250,000\) or 50 tool calls, whichever comes first/,
+    );
+    expect(orchestrator).not.toMatch(/\b(?:10|14)\b.*tool|tool.*(?:10|14)/i);
+    expect(orchestrator).toMatch(/honor explicit choices and never switch providers/i);
+    expect(orchestrator).toMatch(/no transcripts or history/i);
+    expect(orchestrator).toContain("Trivial 1-file fix");
+    expect(orchestrator).toContain("Known small change");
+    expect(orchestrator).toContain("Multi-slice or unknown scope");
     expect(orchestrator).toContain(
-      "1 upfront pass: assigned Planner -> Coder handoff with exact roster.",
+      "1 upfront Planner pass (<=3 disjoint items) -> Coder -> Reviewer.",
     );
     expect(orchestrator).not.toMatch(/\bgpt-[\w.-]+|\bgemini-[\w.-]+|\bclaude-[\w.-]+/i);
     expect(orchestrator).toContain('ec_checklist(action:"extend_cap")');
 
-    expect(planner).toMatch(/28,000\/35,000/);
-    expect(planner).toMatch(/25,600\/32,000/);
+    expect(planner).toMatch(/200,000\/250,000 default/);
     expect(planner).toMatch(/<=3 disjoint items/);
-    expect(planner).toMatch(/80% cap .* or 10 tool calls, stop opening files/);
+    expect(planner).toMatch(/80% of token budget .* or 50 tool calls, whichever comes first/);
+    expect(planner).not.toMatch(/\b(?:10|14) tool calls/);
     expect(planner).toContain("unread follow-ups");
     expect(planner).toContain("Remain read-only on source and test files.");
 
@@ -787,8 +794,9 @@ describe("ServerSettings agentRoles across versions", () => {
       ["coder", coder],
       ["reviewer", reviewer],
     ] as const) {
-      expect(prompt, id).toMatch(/25,600\/32,000/);
-      expect(prompt, id).toMatch(/80% cap .* or 10 tool calls, stop opening files/);
+      expect(prompt, id).toMatch(/200,000\/250,000 default/);
+      expect(prompt, id).toMatch(/80% of token budget .* or 50 tool calls, whichever comes first/);
+      expect(prompt, id).not.toMatch(/\b(?:10|14) tool calls/);
       expect(prompt, id).toContain("1 recon slice");
       expect(prompt, id).toContain("boundaries");
       expect(prompt, id).toContain("timing/concurrency cadence");
@@ -826,39 +834,52 @@ describe("ServerSettings agentRoles across versions", () => {
     const reviewer = DEFAULT_AGENT_ROLES.find((role) => role.id === "reviewer")!.prompt!;
 
     expect(orchestrator).toMatch(/proven FAIL blockers/i);
-    expect(orchestrator).toMatch(
-      /unmet original criteria,\s*even pre-existing,\s*or patch regressions/i,
-    );
-    expect(orchestrator).toMatch(/prior blocker triggers \+ latest Coder handoffTaskIds/i);
-    expect(orchestrator).toMatch(/pre-existing defects outside the requested fix/i);
-    expect(orchestrator).toMatch(/log dispositions/i);
+    expect(orchestrator).toMatch(/unmet original criteria or patch regressions/i);
+    expect(orchestrator).toMatch(/re-review blockers\/fallout only/i);
+    expect(orchestrator).toMatch(/pre-existing defects outside scope and suggestions as ADVISORY/i);
     expect(orchestrator).toMatch(/without user opt-in/i);
-    expect(orchestrator).toMatch(/advisory-only FAIL -> fresh verdict/i);
-    expect(orchestrator).toMatch(/approval for more extensions/i);
-    expect(orchestrator).toMatch(/uncertainty/i);
+    expect(orchestrator).toMatch(/approval required beyond once/i);
     expect(orchestrator.length).toBeLessThanOrEqual(2000);
 
     expect(reviewer).toMatch(
-      /FAIL only for an unmet original requirement\/acceptance criterion \(always blocks, even if pre-existing\) or a demonstrated patch-caused regression/i,
+      /FAIL only for unmet original criteria or demonstrated patch regressions/i,
     );
-    expect(reviewer).toMatch(/evidence linking it to the requirement or patch/i);
+    expect(reviewer).toMatch(/requirement\/patch link/i);
     expect(reviewer).toMatch(
-      /On re-review, check only prior blockers and regressions caused by their fixes/i,
+      /On re-review, check only prior blockers and regressions from their fixes/i,
     );
-    expect(reviewer).toMatch(
-      /Label pre-existing defects outside the requested fix and suggestions ADVISORY \(never FAIL for them\)/i,
-    );
+    expect(reviewer).toMatch(/Mark out-of-scope defects and suggestions ADVISORY/i);
     expect(reviewer.length).toBeLessThanOrEqual(2000);
 
     const outgoingDefaults = [
       {
         id: "orchestrator",
         label: "Custom Lead",
+        prompt: PRE_250K_BUDGET_TEAM_ROLE_PROMPTS.orchestrator,
+      },
+      {
+        id: "orchestrator",
+        label: "Custom Lead Legacy",
         prompt: PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS.orchestrator,
+      },
+      {
+        id: "planner",
+        label: "Custom Planner",
+        prompt: PRE_250K_BUDGET_TEAM_ROLE_PROMPTS.planner,
+      },
+      {
+        id: "coder",
+        label: "Custom Coder",
+        prompt: PRE_250K_BUDGET_TEAM_ROLE_PROMPTS.coder,
       },
       {
         id: "reviewer",
         label: "Custom Reviewer",
+        prompt: PRE_250K_BUDGET_TEAM_ROLE_PROMPTS.reviewer,
+      },
+      {
+        id: "reviewer",
+        label: "Custom Reviewer Legacy",
         prompt: PRE_BOUNDED_REVIEW_TEAM_ROLE_PROMPTS.reviewer,
       },
     ];
@@ -911,12 +932,12 @@ describe("ServerSettings agentRoles across versions", () => {
     expect(orchestrator?.prompt).toContain("Copy the roster's role");
     expect(orchestrator?.prompt).toContain('ec_scratchpad(action:"append")');
     expect(orchestrator?.prompt).toContain(
-      "Use shared isolation + wait for ordinary writers (even fixes); parallelize reads;",
+      "Use shared isolation + wait for ordinary writers; parallelize reads;",
     );
     expect(orchestrator?.prompt).toContain(
-      "worktree + async only if asked or separate branches (land first).",
+      "worktree + async only if requested or on separate branches (land first).",
     );
-    expect(orchestrator?.prompt).toContain('role "review"');
+    expect(orchestrator?.prompt).toContain("Reviewer");
     expect(orchestrator?.prompt).toContain("reuseWorktreeFromTaskId");
     expect(orchestrator?.prompt).toContain('ec_checklist(action:"extend_cap")');
     expect(orchestrator?.prompt).not.toContain("Assign disjoint files before parallel edits.");
@@ -1051,7 +1072,7 @@ describe("ServerSettings agentRoles across versions", () => {
 
   it("keeps Coder edits inside its assigned checkout and migrates previous defaults", () => {
     const coder = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "coder");
-    expect(coder?.prompt).toContain("inside its assigned checkout");
+    expect(coder?.prompt).toContain("Work directly on main/current branch unless isolated");
     expect(coder?.prompt).toContain("owned scope");
     expect(coder?.prompt?.length).toBeLessThanOrEqual(2_000);
 
@@ -1187,7 +1208,7 @@ describe("ServerSettings agentRoles across versions", () => {
     const coder = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "coder");
     const reviewer = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "reviewer");
 
-    expect(planner?.prompt).toContain("Inspect the workspace directly");
+    expect(planner?.prompt).toContain("Inspect workspace in 1 upfront read-only pass");
     expect(planner?.prompt).toContain("ec_ws_map");
     expect(planner?.prompt).toContain("ec_ws_symbols");
     expect(planner?.prompt).toContain("acceptanceCriteria");
@@ -1199,8 +1220,8 @@ describe("ServerSettings agentRoles across versions", () => {
     expect(coder?.prompt).toContain("sequential ec_ws_replace hunks");
     expect(coder?.prompt).toContain("ec_verify_diff");
     expect(coder?.prompt).toContain("ec_diff(statOnly:true)");
-    expect(coder?.prompt).toContain("two attempted fixes");
-    expect(coder?.prompt).toContain("Leave checklist completion and landing to the lead.");
+    expect(coder?.prompt).toContain("2 failed fixes on the same error");
+    expect(coder?.prompt).toContain("request lead approval");
     expect(coder?.prompt?.length).toBeLessThanOrEqual(2_000);
 
     expect(reviewer?.prompt).toContain("Independently review the original ec_checklist item");
@@ -1334,7 +1355,7 @@ describe("ServerSettings agentRoles across versions", () => {
 
     const orchestrator = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "orchestrator");
     expect(orchestrator?.prompt).toContain(
-      "Route only proven FAIL blockers (unmet original criteria, even pre-existing, or patch regressions) to implementation",
+      "Route only proven FAIL blockers (unmet original criteria or patch regressions) back to Coder",
     );
     expect(orchestrator?.prompt).toContain('isolation "shared"');
     expect(orchestrator?.prompt).toContain("reuseWorktreeFromTaskId");

@@ -170,13 +170,12 @@ describe("Agent Team Send Plan", () => {
     const coder = ALL_BUILT_IN_AGENT_ROLES.find((role) => role.id === "coder");
     expect(coder).toBeDefined();
     expect(coder?.label).toBe("Coder");
-    expect(coder?.prompt).toContain(
-      "Implement the assigned ec_checklist item inside its assigned checkout.",
+    expect(coder?.prompt).toMatch(/Implement the assigned ec_checklist item/i);
+    expect(coder?.prompt).toMatch(/owned scope/i);
+    expect(coder?.prompt).toMatch(
+      /request lead approval with path \+ reason before touching unlisted files/i,
     );
-    expect(coder?.prompt).toContain(
-      "if any other file is required, give the lead its path and the reason to expand scope.",
-    );
-    expect(coder?.prompt).toContain("Leave checklist completion and landing to the lead.");
+    expect(coder?.prompt).toMatch(/Work directly on main\/current branch unless isolated/i);
     for (const tool of [
       "ec_ws_search",
       "ec_ws_symbols",
@@ -265,9 +264,10 @@ describe("Agent Team Send Plan", () => {
     expect(plan?.leadPrompt).toContain(
       'Reviewer (Reviewer Prov): providerInstanceId "reviewer-inst", model "o3-mini", options [{"id":"reasoningEffort","value":"medium"}]',
     );
-    expect(plan?.leadPrompt).toContain(
-      "Copy the roster's role, target.providerInstanceId, target.model, target.options and teammateId when supplied.",
+    expect(plan?.leadPrompt).toMatch(
+      /Copy the roster's role, target\.providerInstanceId, target\.model, target\.options and teammateId verbatim/i,
     );
+    expect(plan?.leadPrompt).toMatch(/honor explicit choices and never switch providers/i);
   });
 
   it("keeps each role's effort when roles share a model, including the orchestrator's", () => {
@@ -500,8 +500,8 @@ describe("Agent Team Send Plan", () => {
       ]),
       roles: DEFAULT_AGENT_ROLES,
     });
-    expect(plan?.leadPrompt).toContain(
-      "Use the assigned Planner for missing facts, interaction design, performance investigation and multi-slice plans.",
+    expect(plan?.leadPrompt).toMatch(
+      /Multi-slice or unknown scope.*1 upfront Planner pass \(<=3 disjoint items\)/i,
     );
     expect(plan?.leadPrompt).not.toContain('role "inspector".');
     expect(plan?.leadPrompt).toContain(
@@ -607,9 +607,7 @@ describe("Agent Team Send Plan", () => {
       'role "review". Use for: independent read-only verification and security review.',
     );
     expect(plan?.leadPrompt).not.toContain("Brief:");
-    expect(plan?.leadPrompt).toContain(
-      "Complete items with verificationEvidence after PASS; report results, uncertainty and blockers.",
-    );
+    expect(plan?.leadPrompt).toMatch(/Complete with verificationEvidence after PASS/i);
   });
 
   it("resolves team selections from role assignments", () => {

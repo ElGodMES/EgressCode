@@ -737,17 +737,17 @@ describe("EC orchestration instructions", () => {
   it("aligns resolved team lead and trimmed delegated child sections on numeric limits, early stop, unread reporting, and review isolation", () => {
     const resolvedLead = EC_CODE_ORCHESTRATION_INSTRUCTIONS_RESOLVED_ROSTER;
     for (const pattern of [
-      /25,600\/32,000/,
-      /28,000\/35,000/,
+      /200,000\/250,000 default/,
       /explicit `tokenBudget` honored/,
       /<=3 disjoint scopes/,
       /1 recon slice/,
-      /80% or 10 tool calls/,
+      /80% or 50 tool calls, whichever comes first/,
       /honor explicit selections, never switch providers/,
       /redact sensitive data/i,
     ]) {
       assert.match(resolvedLead, pattern);
     }
+    assert.notMatch(resolvedLead, /\b(?:10|14)\b.*tool|tool.*(?:10|14)/i);
 
     const coderSections = ecCodeOrchestrationSections(true, "coder");
     const plannerSections = ecCodeOrchestrationSections(true, "planner");
@@ -769,7 +769,8 @@ describe("EC orchestration instructions", () => {
       const joined = sections.join("\n");
       assert.include(joined, "Delegate only if authorized.", role);
       assert.match(joined, /1 pass, 1 recon slice/, role);
-      assert.match(joined, /80% or 10 tool calls stop opening files/, role);
+      assert.match(joined, /80% or 50 tool calls, whichever comes first, stop opening files/, role);
+      assert.notMatch(joined, /\b(?:10|14) tool calls/, role);
       assert.include(joined, "unread", role);
       assert.match(joined, /redact sensitive data/i, role);
     }

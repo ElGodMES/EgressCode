@@ -1542,18 +1542,15 @@ it.live("stock dry-run uses the shipped cap and Planner survey instructions", ()
       const lead = body.messages
         .flatMap((m) => m.content)
         .find((block) => block.text?.includes("You are leading an agent team."))?.text;
-      expect(lead).toContain(
-        "For a known small change, use one checklist item, Coder, then Reviewer.",
+      expect(lead).toMatch(/Known small change.*1 checklist item -> Coder -> Reviewer/i);
+      expect(lead).toMatch(
+        /Route only proven FAIL blockers \(unmet original criteria or patch regressions\) back to Coder via isolation "shared" \(reuseWorktreeFromTaskId\)/i,
       );
-      expect(lead).toContain(
-        'Route only proven FAIL blockers (unmet original criteria, even pre-existing, or patch regressions) to implementation via isolation "shared" (reuseWorktreeFromTaskId);',
+      expect(lead).toMatch(/pre-existing defects outside scope and suggestions as ADVISORY/i);
+      expect(lead).toMatch(
+        /ec_checklist\(action:"extend_cap"\) once \+ reason \(approval required beyond once\)/i,
       );
-      expect(lead).toContain(
-        'Cap: ec_checklist(action:"extend_cap") once+reason (approval for more extensions).',
-      );
-      expect(lead).toContain(
-        "Complete with verificationEvidence after PASS; report results, uncertainty, blockers.",
-      );
+      expect(lead).toMatch(/Complete with verificationEvidence after PASS/i);
       if (isSurvey) {
         expect(lead).toContain(
           'Delegate read-only surveys to the assigned Planner with role "planner".',

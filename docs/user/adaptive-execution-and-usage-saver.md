@@ -41,7 +41,7 @@ Fresh settings and **Reset agent team** use four roles in **Settings → Threads
 
 Saved teams and custom roles still work. Reset the team to restore the standard roles and clear assignments. **Use default role prompts** resets preset instructions without clearing assignments.
 
-Delegated teammates run with default per-task token limits of 32,000 tokens for standard roles (80% warning at 25,600) and 35,000 tokens for planner and reconnaissance roles (80% warning at 28,000). Teammates stop opening new files when they reach the 80% warning or 10 tool calls, whichever comes first, and report their findings and any unread paths. The server checks limits when providers report usage, so a single update can cross both thresholds. Explicit user budget or role settings can override these defaults.
+Delegated teammates run with a default per-task token limit of 250,000 tokens (80% warning at 200,000). Teammates stop opening new files when they reach the 80% warning or 50 tool calls, whichever comes first, and report their findings and any unread paths. The server checks limits when providers report usage, so a single update can cross both thresholds. Explicit user budget or role settings can override this default.
 
 ### Following a checklist item across teammates
 

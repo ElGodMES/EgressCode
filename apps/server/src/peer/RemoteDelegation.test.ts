@@ -4888,37 +4888,37 @@ it.effect("forwards remote tier and default role tokenBudget to RemoteDelegation
         {
           role: "implementation",
           tier: "routine",
-          expectedBudget: { soft: 25_600, hard: 32_000 },
+          expectedBudget: { soft: 200_000, hard: 250_000 },
         },
         {
           role: "implementation",
           tier: "complex",
-          expectedBudget: { soft: 25_600, hard: 32_000 },
+          expectedBudget: { soft: 200_000, hard: 250_000 },
         },
         {
           role: "review",
           tier: "routine",
-          expectedBudget: { soft: 25_600, hard: 32_000 },
+          expectedBudget: { soft: 200_000, hard: 250_000 },
         },
         {
           role: "review",
           tier: "complex",
-          expectedBudget: { soft: 25_600, hard: 32_000 },
+          expectedBudget: { soft: 200_000, hard: 250_000 },
         },
         {
           role: "planner",
           tier: "routine",
-          expectedBudget: { soft: 28_000, hard: 35_000 },
+          expectedBudget: { soft: 200_000, hard: 250_000 },
         },
         {
           role: "planner",
           tier: "complex",
-          expectedBudget: { soft: 28_000, hard: 35_000 },
+          expectedBudget: { soft: 200_000, hard: 250_000 },
         },
         {
           role: "general",
           tier: "routine",
-          expectedBudget: { soft: 25_600, hard: 32_000 },
+          expectedBudget: { soft: 200_000, hard: 250_000 },
         },
       ] as const;
 
