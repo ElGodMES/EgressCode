@@ -6193,6 +6193,57 @@ export const layer: Layer.Layer<
             stoppedUnsent.byRunId.size > 0 ? yield* readAcceptedResumeCoverage : undefined;
           const boundary = contextBoundaryOrdinal({ runs: projection.runs, turnItems: history });
           const from = Math.max(1, boundary);
+          const earlierCurrentRunAcceptedAttempts = projection.attempts.filter(
+            (candidateAttempt) =>
+              candidateAttempt.runId === run.id &&
+              candidateAttempt.attemptOrdinal < attempt.attemptOrdinal &&
+              deliveredAttemptIds.has(candidateAttempt.id),
+          );
+          const currentRunAcceptedByRun =
+            earlierCurrentRunAcceptedAttempts.length === 0
+              ? undefined
+              : buildDestinationAcceptedByRun({
+                  matchingAttempts: earlierCurrentRunAcceptedAttempts,
+                  freshBoundaryOrdinal: boundary,
+                  mixedSteeringByRunId: new Map(),
+                });
+          const hasAcceptedInitialCurrentRunAttempt = earlierCurrentRunAcceptedAttempts.some(
+            (candidateAttempt) => candidateAttempt.reason !== "steering_restart",
+          );
+          const isCurrentAttemptItem = (item: OrchestrationV2TurnItem): boolean =>
+            item.runId === run.id &&
+            (item.nodeId === attempt.rootNodeId ||
+              (item.type === "user_message" &&
+                item.messageId === run.userMessageId &&
+                (item.nodeId === null || item.nodeId === attempt.rootNodeId)));
+          const isEarlierAcceptedCurrentRunItem = (item: OrchestrationV2TurnItem): boolean => {
+            if (
+              currentRunAcceptedByRun === undefined ||
+              item.runId !== run.id ||
+              run.ordinal < boundary ||
+              run.status === "rolled_back" ||
+              isCurrentAttemptItem(item)
+            ) {
+              return false;
+            }
+            if (
+              isItemAcceptedOnDestinationRun({
+                item,
+                destAcceptedByRun: currentRunAcceptedByRun,
+                stoppedUnsent,
+                mixedSteeringByRunId: new Map(),
+              })
+            ) {
+              return true;
+            }
+            return (
+              hasAcceptedInitialCurrentRunAttempt &&
+              item.type === "user_message" &&
+              item.nodeId === null &&
+              item.providerTurnId === null &&
+              item.messageId !== run.userMessageId
+            );
+          };
           const rawItems = [
             ...(boundary === 0
               ? yield* ContextHandoffService.readInheritedHandoffItems(
@@ -6203,13 +6254,15 @@ export const layer: Layer.Layer<
             ...history.filter((item) =>
               item.runId === null
                 ? boundary === 0
-                : projection.runs.some(
-                    (source) =>
-                      source.id === item.runId &&
-                      source.ordinal >= boundary &&
-                      source.ordinal < run.ordinal &&
-                      source.status !== "rolled_back",
-                  ),
+                : item.runId === run.id
+                  ? isEarlierAcceptedCurrentRunItem(item)
+                  : projection.runs.some(
+                      (source) =>
+                        source.id === item.runId &&
+                        source.ordinal >= boundary &&
+                        source.ordinal < run.ordinal &&
+                        source.status !== "rolled_back",
+                    ),
             ),
           ].filter((item) => {
             if (isSelectedUnsentResumeItem(item)) return false;
@@ -6230,6 +6283,10 @@ export const layer: Layer.Layer<
             );
           });
           const items = yield* sanitizeHistoricalUserItems(rawItems);
+          const coveredTo =
+            earlierCurrentRunAcceptedAttempts.length > 0 && run.ordinal >= boundary
+              ? Math.max(from, run.ordinal)
+              : Math.max(from, run.ordinal - 1);
           const handoff = yield* contextHandoffService.prepareProviderHandoff({
             threadId: projection.thread.id,
             targetRunId: run.id,
@@ -6238,7 +6295,7 @@ export const layer: Layer.Layer<
             toProviderThreadId: providerThread.id,
             fromProviderInstanceId: providerThread.providerInstanceId,
             toProviderInstanceId: run.providerInstanceId,
-            coveredRunOrdinals: { from, to: Math.max(from, run.ordinal - 1) },
+            coveredRunOrdinals: { from, to: coveredTo },
             strategy: "full_thread_summary",
             runs: projection.runs,
             items,
@@ -6249,13 +6306,16 @@ export const layer: Layer.Layer<
       );
       const recoveryHandoff = yield* Effect.cached(prepareRecoveryHandoff());
       const withRecoveryHandoff = (handoff: OrchestrationV2ContextHandoff) => {
-        // Delivery ranks later handoffs as newer history. Pending handoffs from
-        // earlier runs predate this summary; handoffs for this run (provider-switch
-        // delta, merge-back) are newer and must stay last.
+        // Delivery ranks later handoffs as newer history. Pending earlier-run handoffs
+        // predate this summary; unsettled current-run handoffs stay last. Settled local
+        // handoffs belong to an earlier native session and must keep immutable receipts.
+        const activeHandoffs = effectiveHandoffs.filter(
+          (candidate) => !isSettledLocalHandoff(candidate),
+        );
         return [
-          ...effectiveHandoffs.filter((candidate) => candidate.targetRunId !== run.id),
+          ...activeHandoffs.filter((candidate) => candidate.targetRunId !== run.id),
           handoff,
-          ...effectiveHandoffs.filter((candidate) => candidate.targetRunId === run.id),
+          ...activeHandoffs.filter((candidate) => candidate.targetRunId === run.id),
         ];
       };
       let resumedRetryHandoff: Effect.Success<ReturnType<typeof prepareRetryHandoff>> | undefined;
@@ -6513,12 +6573,27 @@ export const layer: Layer.Layer<
             candidate.ordinal < run.ordinal &&
             candidate.startedAt !== null,
         );
+        const previousAcceptedAttempt = projection.attempts.findLast(
+          (candidate) =>
+            candidate.runId === run.id &&
+            candidate.attemptOrdinal < attempt.attemptOrdinal &&
+            candidate.providerThreadId === providerThread.id &&
+            deliveredAttemptIds.has(candidate.id),
+        );
+        const hasSettledHandoffOnPreviousNative = projection.contextHandoffs.some(
+          (handoff) =>
+            handoff.toProviderThreadId === providerThread.id &&
+            handoff.delivery?.nativeThreadId === providerThread.nativeThreadRef?.nativeId &&
+            handoff.delivery?.status !== "pending",
+        );
         const rotatedThread =
           resumed._tag === "Success" &&
           providerThread.nativeThreadRef?.nativeId != null &&
           resumed.success.nativeThreadRef?.nativeId != null &&
           resumed.success.nativeThreadRef.nativeId !== providerThread.nativeThreadRef.nativeId &&
-          previousRun !== undefined
+          (previousRun !== undefined ||
+            previousAcceptedAttempt !== undefined ||
+            hasSettledHandoffOnPreviousNative)
             ? resumed.success
             : undefined;
         if (resumed._tag === "Success" && rotatedThread === undefined) {
@@ -6701,7 +6776,12 @@ export const layer: Layer.Layer<
           toProviderThreadId: handoff.toProviderThreadId,
           fromProviderInstanceIds: [providerThread.providerInstanceId],
           toProviderInstanceId: run.providerInstanceId,
-          fromModelSelections: previousRun === undefined ? [] : [previousRun.modelSelection],
+          fromModelSelections:
+            previousRun !== undefined
+              ? [previousRun.modelSelection]
+              : previousAcceptedAttempt !== undefined
+                ? [run.modelSelection]
+                : [],
           toModel: run.modelSelection.model,
           strategy: handoff.strategy,
           summary: handoff.summaryText,

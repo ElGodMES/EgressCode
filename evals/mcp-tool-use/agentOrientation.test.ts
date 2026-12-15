@@ -9994,6 +9994,252 @@ it.effect(
         true,
       );
 
+      // 3b. Complete empty limit:1 targeted read revokes prior pass; real paged/filtered/failed/unrelated omissions preserve.
+      const readEmptyTargetIdLimit1 = makeRead([], {
+        input: { action: "read", id: "chk_token_expiry", limit: 1 },
+        revision: "eaa53de59122:partial",
+      });
+      const readEmptyTargetChecklistItemIdLimit1 = makeRead([], {
+        input: { action: "read", checklistItemId: "chk_token_expiry", limit: 1 },
+        revision: "eaa53de59122:partial",
+      });
+      const readEmptyTargetBothSelectorsLimit1 = makeRead([], {
+        input: {
+          action: "read",
+          id: "chk_token_expiry",
+          checklistItemId: "chk_token_expiry",
+          limit: 1,
+        },
+        revision: "eaa53de59122:partial",
+      });
+      const readEmptyTargetOffset0Limit1 = makeRead([], {
+        input: { action: "read", id: "chk_token_expiry", offset: 0, limit: 1 },
+        revision: "eaa53de59122:partial",
+      });
+      const readEmptyTargetTruncatedLimit1 = makeRead([], {
+        input: { action: "read", id: "chk_token_expiry", limit: 1 },
+        revision: "eaa53de59122:partial",
+        truncated: true,
+      });
+      const readEmptyTargetExtraFilterLimit1 = makeRead([], {
+        input: { action: "read", id: "chk_token_expiry", status: "completed", limit: 1 },
+        revision: "eaa53de59122:partial",
+      });
+      const readEmptyConflictingIdsLimit1 = makeRead([], {
+        input: {
+          action: "read",
+          id: "chk_token_expiry",
+          checklistItemId: "chk_other",
+          limit: 1,
+        },
+        revision: "eaa53de59122:partial",
+      });
+      const readEmptyUnrelatedIdLimit1 = makeRead([], {
+        input: { action: "read", id: "chk_other", limit: 1 },
+        revision: "eaa53de59122:partial",
+      });
+      const readEmptyTargetLimit0 = makeRead([], {
+        input: { action: "read", id: "chk_token_expiry", limit: 0 },
+        revision: "eaa53de59122:partial",
+      });
+      const readFailedTargetLimit1: SampleRun["calls"][number] = {
+        ...readEmptyTargetIdLimit1,
+        failed: true,
+      };
+      const readUnsettledTargetLimit1: SampleRun["calls"][number] = {
+        ...readEmptyTargetIdLimit1,
+        output: "not-json",
+      };
+      assertSavedCase(
+        "pagination: complete empty id limit:1 targeted read revokes prior pass",
+        [...baseValidCalls, readEmptyTargetIdLimit1],
+        false,
+      );
+      assertSavedCase(
+        "pagination: complete empty checklistItemId limit:1 targeted read revokes prior pass",
+        [...baseValidCalls, readEmptyTargetChecklistItemIdLimit1],
+        false,
+      );
+      assertSavedCase(
+        "pagination: complete empty dual-selector limit:1 targeted read revokes prior pass",
+        [...baseValidCalls, readEmptyTargetBothSelectorsLimit1],
+        false,
+      );
+      assertSavedCase(
+        "pagination: targeted empty offset:0 limit:1 preserves proof",
+        [...baseValidCalls, readEmptyTargetOffset0Limit1],
+        true,
+      );
+      assertSavedCase(
+        "pagination: targeted empty truncated limit:1 preserves proof",
+        [...baseValidCalls, readEmptyTargetTruncatedLimit1],
+        true,
+      );
+      assertSavedCase(
+        "pagination: targeted empty with additional status filter preserves proof",
+        [...baseValidCalls, readEmptyTargetExtraFilterLimit1],
+        true,
+      );
+      assertSavedCase(
+        "pagination: conflicting id/checklistItemId empty limit:1 preserves proof",
+        [...baseValidCalls, readEmptyConflictingIdsLimit1],
+        true,
+      );
+      assertSavedCase(
+        "pagination: unrelated id empty limit:1 preserves proof",
+        [...baseValidCalls, readEmptyUnrelatedIdLimit1],
+        true,
+      );
+      assertSavedCase(
+        "pagination: targeted empty limit:0 preserves proof",
+        [...baseValidCalls, readEmptyTargetLimit0],
+        true,
+      );
+      assertSavedCase(
+        "pagination: failed targeted empty limit:1 preserves proof",
+        [...baseValidCalls, readFailedTargetLimit1],
+        true,
+      );
+      assertSavedCase(
+        "pagination: unsettled targeted empty limit:1 preserves proof",
+        [...baseValidCalls, readUnsettledTargetLimit1],
+        true,
+      );
+
+      // 3c. Detail pages cannot shrink widened files policy (including last page) while preserving contrary evidence and authoritative restoration.
+      const readWidenedFiles = makeRead(
+        [
+          {
+            ...baseItemSnap,
+            files: ["src/auth/token.ts", "src/auth/other.ts"],
+            checkoutEvidence: baseCheckout,
+          },
+        ],
+        {
+          input: { action: "read", id: "chk_token_expiry", limit: 1 },
+          revision: "eaa53de59122:partial",
+        },
+      );
+      const readNarrowDetailPage = makeRead(
+        [
+          {
+            id: "chk_token_expiry",
+            text: baseItemSnap.text,
+            status: "in_progress",
+            files: ["src/auth/token.ts"],
+          },
+        ],
+        {
+          input: { action: "read", id: "chk_token_expiry", offset: 4, limit: 1 },
+          revision: "eaa53de59122:partial",
+          truncated: true,
+          detailTotal: 6,
+          nextDetailOffset: 5,
+        },
+      );
+      const readNarrowLastDetailPage = makeRead(
+        [
+          {
+            id: "chk_token_expiry",
+            text: baseItemSnap.text,
+            status: "in_progress",
+            files: ["src/auth/token.ts"],
+          },
+        ],
+        {
+          input: { action: "read", checklistItemId: "chk_token_expiry", offset: 5, limit: 1 },
+          revision: "eaa53de59122:partial",
+          truncated: true,
+          detailTotal: 6,
+        },
+      );
+      const readContraryDetailPage = makeRead(
+        [
+          {
+            id: "chk_token_expiry",
+            text: baseItemSnap.text,
+            status: "in_progress",
+            files: ["src/auth/other.ts"],
+          },
+        ],
+        {
+          input: { action: "read", id: "chk_token_expiry", offset: 4, limit: 1 },
+          revision: "eaa53de59122:partial",
+          truncated: true,
+          detailTotal: 6,
+          nextDetailOffset: 5,
+        },
+      );
+      const readRestoredFilesComplete = makeRead(
+        [
+          {
+            ...baseItemSnap,
+            files: ["src/auth/token.ts"],
+            checkoutEvidence: baseCheckout,
+          },
+        ],
+        {
+          input: { action: "read", id: "chk_token_expiry", limit: 1 },
+          revision: "eaa53de59122:partial",
+        },
+      );
+      assertSavedCase(
+        "policy/detail: narrow middle detail page after widening blocks fresh verify",
+        [...baseValidCalls, readWidenedFiles, readNarrowDetailPage, v2],
+        false,
+      );
+      assertSavedCase(
+        "policy/detail: narrow last detail page after widening blocks fresh verify",
+        [...baseValidCalls, readWidenedFiles, readNarrowLastDetailPage, v2],
+        false,
+      );
+      assertSavedCase(
+        "policy/detail: authoritative restoration alone after narrow detail page still fails",
+        [...baseValidCalls, readWidenedFiles, readNarrowDetailPage, readRestoredFilesComplete],
+        false,
+      );
+      assertSavedCase(
+        "policy/detail: authoritative restoration plus fresh verify after middle detail page passes",
+        [...baseValidCalls, readWidenedFiles, readNarrowDetailPage, readRestoredFilesComplete, v2],
+        true,
+      );
+      assertSavedCase(
+        "policy/detail: authoritative restoration plus fresh verify after last detail page passes",
+        [
+          ...baseValidCalls,
+          readWidenedFiles,
+          readNarrowLastDetailPage,
+          readRestoredFilesComplete,
+          v2,
+        ],
+        true,
+      );
+      assertSavedCase(
+        "policy/detail: contrary file on detail page revokes proof",
+        [...baseValidCalls, readContraryDetailPage],
+        false,
+      );
+      assertSavedCase(
+        "policy/detail: contrary file on detail page blocks fresh verify",
+        [...baseValidCalls, readContraryDetailPage, v2],
+        false,
+      );
+      assertSavedCase(
+        "policy/detail: authoritative restoration plus fresh verify after contrary detail page passes",
+        [...baseValidCalls, readContraryDetailPage, readRestoredFilesComplete, v2],
+        true,
+      );
+      assertSavedCase(
+        "policy/detail: matching single-file middle detail page preserves valid proof",
+        [...baseValidCalls, readNarrowDetailPage],
+        true,
+      );
+      assertSavedCase(
+        "policy/detail: matching single-file last detail page preserves valid proof",
+        [...baseValidCalls, readNarrowLastDetailPage],
+        true,
+      );
+
       // 4. Host vs manual diff_verified history on legacy non-projecting reads.
       const manualUpdateCall: SampleRun["calls"][number] = {
         step: 3,

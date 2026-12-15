@@ -9174,11 +9174,25 @@ const checkoutEvidenceMatchesEarned = (
   observed.digest === earned.digest &&
   observed.recordedAt === earned.recordedAt;
 
+const mergeObservedStringList = (
+  prev: ReadonlyArray<string> | undefined,
+  obs: ReadonlyArray<string> | undefined,
+  preservePrevOnPartial: boolean,
+): ReadonlyArray<string> | undefined => {
+  if (obs === undefined) return prev;
+  if (!preservePrevOnPartial || prev === undefined || prev.length === 0) return obs;
+  const merged = [...prev];
+  for (const entry of obs) {
+    if (!merged.includes(entry)) merged.push(entry);
+  }
+  return merged.length === prev.length ? prev : merged;
+};
+
 const mergeObservedChecklistItem = (
   prev: TeamScratchpadChecklistItem | undefined,
   rawObs: OrchestrationV2ThreadScratchpadItem,
   expectedRoot: string | undefined,
-  allowTruncatedTextFallback: boolean,
+  preservePartialFields: boolean,
 ): TeamScratchpadChecklistItem => {
   const obs = toTeamChecklistItem(rawObs, expectedRoot);
   if (prev === undefined) return obs;
@@ -9190,15 +9204,15 @@ const mergeObservedChecklistItem = (
       (prev.baseSha !== undefined && obs.baseSha === undefined) ||
       (prev.acceptanceCriteria !== undefined && obs.acceptanceCriteria === undefined));
   const text =
-    (allowTruncatedTextFallback && (obs.text === "" || obs.text.endsWith("...[truncated]"))) ||
+    (preservePartialFields && (obs.text === "" || obs.text.endsWith("...[truncated]"))) ||
     isAbbreviatedLegacyRecord
       ? prev.text
       : obs.text;
   const owner = obs.owner !== undefined ? obs.owner : prev.owner;
   const claim = obs.claim !== undefined ? obs.claim : prev.claim;
   const root = obs.root !== undefined ? obs.root : prev.root;
-  const files = obs.files !== undefined ? obs.files : prev.files;
-  const dependsOn = obs.dependsOn !== undefined ? obs.dependsOn : prev.dependsOn;
+  const files = mergeObservedStringList(prev.files, obs.files, preservePartialFields);
+  const dependsOn = mergeObservedStringList(prev.dependsOn, obs.dependsOn, preservePartialFields);
   const verifyCmd = obs.verifyCmd !== undefined ? obs.verifyCmd : prev.verifyCmd;
   const acceptanceCriteria =
     obs.acceptanceCriteria !== undefined ? obs.acceptanceCriteria : prev.acceptanceCriteria;
@@ -9434,12 +9448,7 @@ const reconcileReviewedChecklistObservation = (input: {
     };
   }
 
-  if (
-    hasReturnedTruncationOrDetailMeta ||
-    args.offset !== undefined ||
-    args.limit !== undefined ||
-    hasNonIdFilter
-  ) {
+  if (hasReturnedTruncationOrDetailMeta || args.offset !== undefined || hasNonIdFilter) {
     return {
       state: nextState,
       policyChanged,
@@ -9449,7 +9458,15 @@ const reconcileReviewedChecklistObservation = (input: {
   }
   if (requestedIds.length > 0) {
     const explicitlyRequestedTarget = requestedIds.every((id) => id === targetChecklistItemId);
-    if (earnedCheckoutEvidence !== undefined && explicitlyRequestedTarget) {
+    const limitAllowsSingleTarget =
+      args.limit === undefined ||
+      (typeof args.limit === "number" && Number.isInteger(args.limit) && args.limit >= 1);
+    if (
+      earnedCheckoutEvidence !== undefined &&
+      explicitlyRequestedTarget &&
+      limitAllowsSingleTarget &&
+      (args.limit === undefined || decodedOutput.items.length === 0)
+    ) {
       revokeProof = true;
     }
     return {
@@ -9459,7 +9476,7 @@ const reconcileReviewedChecklistObservation = (input: {
       observedTargetCheckoutProjection: observedProjection,
     };
   }
-  if (isPartialRevision) {
+  if (args.limit !== undefined || isPartialRevision) {
     return {
       state: nextState,
       policyChanged,

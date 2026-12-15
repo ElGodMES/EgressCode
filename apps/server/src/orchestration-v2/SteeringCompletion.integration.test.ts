@@ -51,6 +51,7 @@ import * as EventSink from "./EventSink.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -11709,7 +11710,19 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-const chainedActiveSwitchScenarios = [
+interface ChainedActiveSwitchScenario {
+  readonly name: string;
+  readonly kind: "explicit_resume" | "ordinary" | "stop_without_resume";
+  readonly mixedTeam: boolean;
+  readonly rotateB5: boolean;
+  readonly sameProviderRotateB4?: true;
+  readonly b3: ReadonlyArray<number>;
+  readonly a4: ReadonlyArray<number>;
+  readonly b5: ReadonlyArray<number>;
+  readonly b4?: ReadonlyArray<number>;
+}
+
+const chainedActiveSwitchScenarios: ReadonlyArray<ChainedActiveSwitchScenario> = [
   {
     name: "explicit_resume solo warm",
     kind: "explicit_resume" as const,
@@ -11782,7 +11795,40 @@ const chainedActiveSwitchScenarios = [
     a4: [3, 4],
     b5: [0, 1, 3, 4, 5],
   },
-] as const;
+  {
+    name: "ordinary solo same-provider rotated B4",
+    kind: "ordinary" as const,
+    mixedTeam: false,
+    rotateB5: false,
+    sameProviderRotateB4: true,
+    b3: [0, 1, 2, 3],
+    a4: [],
+    b5: [],
+    b4: [0, 1, 2, 3, 4],
+  },
+  {
+    name: "explicit_resume solo same-provider rotated B4",
+    kind: "explicit_resume" as const,
+    mixedTeam: false,
+    rotateB5: false,
+    sameProviderRotateB4: true,
+    b3: [0, 1, 3],
+    a4: [],
+    b5: [],
+    b4: [0, 1, 3, 4],
+  },
+  {
+    name: "stop_without_resume solo same-provider rotated B4",
+    kind: "stop_without_resume" as const,
+    mixedTeam: false,
+    rotateB5: false,
+    sameProviderRotateB4: true,
+    b3: [0, 2, 3],
+    a4: [],
+    b5: [],
+    b4: [0, 2, 3, 4],
+  },
+];
 
 it.effect.each(chainedActiveSwitchScenarios)(
   "preserves destination receipts and exact accepted history across chained active provider switches ($name)",
@@ -11889,7 +11935,7 @@ it.effect.each(chainedActiveSwitchScenarios)(
       });
 
       const tempDir = yield* fs.makeTempDirectoryScoped({
-        prefix: `ec-chain-${scenario.kind}-${scenario.mixedTeam ? "mixed" : "solo"}-${scenario.rotateB5 ? "rot" : "warm"}-`,
+        prefix: `ec-chain-${scenario.kind}-${scenario.mixedTeam ? "mixed" : "solo"}-${scenario.sameProviderRotateB4 ? "b4rot" : scenario.rotateB5 ? "rot" : "warm"}-`,
       });
       const dbPath = path.join(tempDir, "statev2.sqlite");
       const databaseLayer = SqlitePersistence.layerFromPath(dbPath).pipe(
@@ -11897,7 +11943,7 @@ it.effect.each(chainedActiveSwitchScenarios)(
       );
 
       for (const mode of ["inline", "inject", "inject_declined"] as const) {
-        const tag = `${scenario.kind}-${scenario.mixedTeam ? "mixed" : "solo"}-${scenario.rotateB5 ? "rot" : "warm"}-${mode}`;
+        const tag = `${scenario.kind}-${scenario.mixedTeam ? "mixed" : "solo"}-${scenario.sameProviderRotateB4 ? "b4rot" : scenario.rotateB5 ? "rot" : "warm"}-${mode}`;
         const threadId = ThreadId.make(`thread-chain-${tag}`);
         const nativeA = `native-chain-A1-${tag}`;
         let nativeB = `native-chain-B1-${tag}`;
@@ -12216,6 +12262,217 @@ it.effect.each(chainedActiveSwitchScenarios)(
               );
               const b3CmdMarker = `cmd-B-${b3AttemptId}`;
 
+              if (scenario.sameProviderRotateB4) {
+                const priorB = startedB[0]!;
+                assert.isNotNull(
+                  priorB.providerThread.providerSessionId,
+                  `${tag}:B3 providerSessionId`,
+                );
+                yield* (yield* ProviderSessionManager.ProviderSessionManagerV2).forgetLoadedProviderThread(
+                  {
+                    providerSessionId: priorB.providerThread.providerSessionId!,
+                    threadId,
+                    providerThread: priorB.providerThread,
+                    modelSelection: priorB.modelSelection,
+                    runtimePolicy: priorB.runtimePolicy,
+                  },
+                );
+                const rotatedNativeB = `native-chain-B2-rotated-${tag}`;
+                nativeB = rotatedNativeB;
+
+                const injBBeforeB4 = injectedB.length;
+                const injectCallsBBeforeB4 = injectCallsB;
+                yield* dispatchAndWaitForTerminal(orchestrator, worker, {
+                  type: "message.dispatch",
+                  commandId: CommandId.make(`chain-4-B-${tag}`),
+                  threadId,
+                  messageId: MessageId.make(`msg-chain-4-${tag}`),
+                  modelSelection: selectionB,
+                  teamSlot: null,
+                  text: "4-original.",
+                  attachments: [],
+                  dispatchMode: { type: "restart_active", targetRunId: activeRunId },
+                  createdBy: "user",
+                  creationSource: "web",
+                });
+                assert.lengthOf(startedB, 2, `${tag}:B4 startedB`);
+                const b4Turn = startedB[1]!;
+                assert.equal(
+                  b4Turn.providerThread.nativeThreadRef?.nativeId,
+                  rotatedNativeB,
+                  `${tag}:B4 uses rotated native thread`,
+                );
+                const b4Injected = injectedB.slice(injBBeforeB4);
+                const b4Payload = [
+                  ...b4Injected.flatMap((h) => h.messages.map((m) => m.text)),
+                  b4Turn.message.text,
+                ].join("\n");
+                assertExactMarkers(b4Payload, scenario.b4!, `${tag}:B4`);
+                assert.equal(
+                  countSubstr(b4Payload, b3CmdMarker),
+                  1,
+                  `${tag}:B4 gets B3 command output once`,
+                );
+                assert.deepEqual(b4Turn.message.attachments, [], `${tag}:B4 no old images`);
+                assert.equal(
+                  countSubstr(b4Turn.message.text, "4-original."),
+                  1,
+                  `${tag}:B4 immediate prompt`,
+                );
+                if (useInject) {
+                  assert.lengthOf(b4Injected, 1, `${tag}:B4 exactly one successful injection`);
+                  assert.equal(
+                    countSubstr(b4Turn.message.text, "0-original."),
+                    0,
+                    `${tag}:B4 no inline dup 0`,
+                  );
+                  assert.equal(
+                    countSubstr(b4Turn.message.text, "3-original."),
+                    0,
+                    `${tag}:B4 no inline dup 3`,
+                  );
+                  assert.equal(
+                    countSubstr(b4Turn.message.text, b3CmdMarker),
+                    0,
+                    `${tag}:B4 no inline dup cmd`,
+                  );
+                }
+                if (mode === "inject_declined") {
+                  assert.isAbove(injectCallsB, injectCallsBBeforeB4, `${tag}:B4 tried inject`);
+                  assert.lengthOf(injectedB, 0, `${tag}:B4 declined not recorded as injected`);
+                }
+
+                const projAfterB4 = yield* orchestrator.getThreadProjection(threadId);
+                assert.deepEqual(
+                  snapshotReceipt(
+                    projAfterB4.contextHandoffs.find((h) => h.id === b3ReceiptSnapshot.id)!,
+                  ),
+                  b3ReceiptSnapshot,
+                  `${tag}:B3 receipt immutable after rotated B4`,
+                );
+                const b4RecoveryHandoffs = projAfterB4.contextHandoffs.filter(
+                  (h) => h.targetRunId === activeRunId && h.id !== b3ReceiptSnapshot.id,
+                );
+                assert.lengthOf(b4RecoveryHandoffs, 1, `${tag}:B4 distinct recovery handoff`);
+                const b4RecoverySnapshot = snapshotReceipt(b4RecoveryHandoffs[0]!);
+                assert.equal(
+                  b4RecoverySnapshot.delivery?.nativeThreadId,
+                  rotatedNativeB,
+                  `${tag}:B4 recovery receipt native`,
+                );
+                assert.equal(
+                  b4RecoverySnapshot.delivery?.status,
+                  useInject ? "injected" : "inline",
+                  `${tag}:B4 recovery receipt status`,
+                );
+                const activeAttempts = projAfterB4.attempts.filter((a) => a.runId === activeRunId);
+                assert.equal(
+                  new Set(activeAttempts.map((a) => a.rootNodeId)).size,
+                  activeAttempts.length,
+                  `${tag}:distinct rootNodeIds across replacements`,
+                );
+                if (scenario.kind === "explicit_resume" && msg1Id !== undefined) {
+                  const sourceItem1 = projAfterB4.turnItems.find(
+                    (i) => i.type === "user_message" && i.messageId === msg1Id,
+                  );
+                  assert.equal(
+                    sourceItem1?.type === "user_message"
+                      ? sourceItem1.retryAttachmentsAcceptedByAttemptId
+                      : undefined,
+                    initialAttachmentReceipt,
+                    `${tag}:attachment receipt unchanged`,
+                  );
+                  const sortedActiveAttempts = activeAttempts.toSorted(
+                    (l, r) => l.attemptOrdinal - r.attemptOrdinal,
+                  );
+                  assert.equal(
+                    sortedActiveAttempts[0]!.id,
+                    resumeAttempt1Id,
+                    `${tag}:attempt 1 resume identity preserved`,
+                  );
+                }
+
+                // Follow-ups 5 & 6 on rotated B2 get ONLY their own messages and no extra injection
+                const injBBeforeB5 = injectedB.length;
+                yield* dispatchAndWaitForTerminal(orchestrator, worker, {
+                  type: "message.dispatch",
+                  commandId: CommandId.make(`chain-5-B-${tag}`),
+                  threadId,
+                  messageId: MessageId.make(`msg-chain-5-${tag}`),
+                  modelSelection: selectionB,
+                  teamSlot: null,
+                  text: "5-original.",
+                  attachments: [],
+                  dispatchMode: { type: "start_immediately" },
+                  createdBy: "user",
+                  creationSource: "web",
+                });
+                assert.lengthOf(startedB, 3, `${tag}:B5 followup startedB`);
+                assert.equal(
+                  startedB[2]!.providerThread.nativeThreadRef?.nativeId,
+                  rotatedNativeB,
+                  `${tag}:B5 followup native`,
+                );
+                assert.lengthOf(
+                  injectedB.slice(injBBeforeB5),
+                  0,
+                  `${tag}:B5 followup no extra injection`,
+                );
+                assertExactMarkers(startedB[2]!.message.text, [5], `${tag}:B5 followup`);
+                assert.deepEqual(startedB[2]!.message.attachments, [], `${tag}:B5 followup images`);
+
+                const injBBeforeB6 = injectedB.length;
+                yield* dispatchAndWaitForTerminal(orchestrator, worker, {
+                  type: "message.dispatch",
+                  commandId: CommandId.make(`chain-6-B-${tag}`),
+                  threadId,
+                  messageId: MessageId.make(`msg-chain-6-${tag}`),
+                  modelSelection: selectionB,
+                  teamSlot: null,
+                  text: "6-original.",
+                  attachments: [],
+                  dispatchMode: { type: "start_immediately" },
+                  createdBy: "user",
+                  creationSource: "web",
+                });
+                assert.lengthOf(startedB, 4, `${tag}:B6 followup startedB`);
+                assert.equal(
+                  startedB[3]!.providerThread.nativeThreadRef?.nativeId,
+                  rotatedNativeB,
+                  `${tag}:B6 followup native`,
+                );
+                assert.lengthOf(
+                  injectedB.slice(injBBeforeB6),
+                  0,
+                  `${tag}:B6 followup no extra injection`,
+                );
+                assertExactMarkers(startedB[3]!.message.text, [6], `${tag}:B6 followup`);
+                assert.deepEqual(startedB[3]!.message.attachments, [], `${tag}:B6 followup images`);
+
+                const projAfterFollowups = yield* orchestrator.getThreadProjection(threadId);
+                assert.deepEqual(
+                  snapshotReceipt(
+                    projAfterFollowups.contextHandoffs.find((h) => h.id === b3ReceiptSnapshot.id)!,
+                  ),
+                  b3ReceiptSnapshot,
+                  `${tag}:B3 receipt immutable after follow-ups`,
+                );
+                assert.deepEqual(
+                  snapshotReceipt(
+                    projAfterFollowups.contextHandoffs.find((h) => h.id === b4RecoverySnapshot.id)!,
+                  ),
+                  b4RecoverySnapshot,
+                  `${tag}:B4 recovery receipt immutable after follow-ups`,
+                );
+
+                return {
+                  b3ReceiptSnapshot,
+                  a4ReceiptSnapshot: undefined,
+                  b3CmdMarker,
+                  a4CmdMarker: "",
+                };
+              }
+
               // Step 4: restart_active -> warm A4 (left running!)
               const injABeforeA4 = injectedA.length;
               const startedABeforeA4 = startedA.length;
@@ -12428,7 +12685,12 @@ it.effect.each(chainedActiveSwitchScenarios)(
         );
 
         // Phase 2 (warm journeys): reopen SQLite and verify ordinary return switch A8 -> B9!
-        if (!scenario.rotateB5) {
+        if (
+          !scenario.rotateB5 &&
+          !scenario.sameProviderRotateB4 &&
+          phase1.a4ReceiptSnapshot !== undefined
+        ) {
+          const a4ReceiptSnapshot = phase1.a4ReceiptSnapshot;
           yield* Effect.scoped(
             Effect.gen(function* () {
               const startedA2: Array<ProviderAdapter.ProviderAdapterV2TurnInput> = [];
@@ -12538,9 +12800,9 @@ it.effect.each(chainedActiveSwitchScenarios)(
                 );
                 assert.deepEqual(
                   snapshotReceipt(
-                    finalProj.contextHandoffs.find((h) => h.id === phase1.a4ReceiptSnapshot.id)!,
+                    finalProj.contextHandoffs.find((h) => h.id === a4ReceiptSnapshot.id)!,
                   ),
-                  phase1.a4ReceiptSnapshot,
+                  a4ReceiptSnapshot,
                   `${tag}:A4 receipt still immutable after A8/B9`,
                 );
               }).pipe(Effect.provide(layer2));
